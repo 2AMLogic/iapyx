@@ -15,6 +15,7 @@ phase. Of what it describes, the SDF file reader
 | Source | What was read | Used for |
 |---|---|---|
 | IEEE Std 1364-2001, *Verilog hardware description language* | Clauses 3.7, 4.3, 5, 6.1, 7, 8, 12.1, 14, 15, 16, 17.2.9 | Specify blocks, timing checks, SDF annotation, gate and net delays |
+| [IEEE Std 1800-2017, *SystemVerilog*](https://ieeexplore.ieee.org/document/8299595) | Clause 31 | Timing check evaluation, including window boundaries, conditioned events and notifiers |
 | Open Verilog International, *Standard Delay Format Specification, Version 3.0*, May 1995 | Chapters 2 to 4 | SDF file anatomy and the meaning of each SDF entry; this is the text IEEE Std 1497 standardised |
 | `google/skywater-pdk-libs-sky130_fd_sc_hd` at `ac7fb61f06e6470b94e8afdf7c25268f62fbd7b1` | `cells/**/*.v`, `models/**/*.v`, `cells/**/*tt_025C_1v80.lib.json` | Census |
 | `fossi-foundation/globalfoundries-pdk-libs-gf180mcu_fd_sc_mcu7t5v0` at `0ef8889a8df0acf959683fbe73013f342a2206a2` | `cells/**/*.v`, `models/**/*.v`, `cells/**/*tt_025C_5v00.lib` | Census |
@@ -614,25 +615,26 @@ check that `RETAIN` delays increase: the Verilog annotator ignores `RETAIN`
 ## Timing check coverage
 
 `iapyx::timing::evaluate` takes one elaborated check, its limits and `$width`
-threshold, and the timed transitions of its signals with the value of each
-`&&&` condition, and returns the violations. `toggle_notifier` gives the
+threshold, and the timed transitions with the sampled bit of each `&&&`
+conditioning signal, and returns the violations. `toggle_notifier` gives the
 notifier's next value. Nothing schedules either one: the simulation kernel
-will call them. Clause numbers here are those of IEEE 1800.
+will call them. This section cites IEEE 1800-2017.
 
-**Neither pinned reference evaluates timing checks, so these results have no
-differential test.** A probe with violated `$setup`, `$hold`, `$width` and
-`$period` sharing one notifier left the notifier at `0` in both: Icarus
-Verilog 13.0, with `-gspecify`, warns `Timing checks are not supported.`, and
-Verilator 5.050 (the pin is 5.054, which was not run) warns `SPECIFYIGN` and
-ignores the specify block. The tests in `iapyx/tests/timing.rs` are written by
-hand from the clauses.
+**Neither pinned reference evaluates these timing checks.** The
+[reference probe](../iapyx/tests/timing/oracle_probe.v) violates `$setup`,
+`$hold`, `$width` and `$period` once each, with a separate notifier for
+each check. Icarus Verilog 13.0 with `-gspecify` warns that timing checks
+are unsupported. Verilator 5.054 with `--timing -Wwarn-SPECIFYIGN` reports
+`SPECIFYIGN`. Both print `setup=0 hold=0 width=0 period=0`.
+The evaluator therefore uses hand-written clause tests in
+`iapyx/tests/timing.rs` and has no differential test for violations.
 
 | Construct | Evaluation |
 |---|---|
 | `$setup`, `$hold`, `$setuphold`, `$recovery`, `$removal`, `$recrem`, `$width`, `$period` | evaluated (§31.3, §31.4.4, §31.4.5) |
 | `posedge`, `negedge`, `edge`, `edge [...]`, `z` read as `x` | evaluated (§31.5) |
-| `&&&` conditions | evaluated; an `x` or `z` condition enables the check only when written with `==` or `!=` (§31.7) |
-| Notifier | `x` to `0`, `0` to `1`, `1` to `0`, `z` stays (§31.6) |
+| `&&&` conditions | evaluated from the low bit of the conditioning signal (§31.7) |
+| Notifier | `0` and `1` toggle and `z` stays. For `x`, iapyx chooses `0` from the two values allowed by §31.6, Table 31-13 |
 | Delayed reference and data arguments | accepted and not read: with limits that are not negative the delayed signals are copies (§31.9). Driving them is left to the kernel |
 | Negative limits and thresholds | refused |
 | Timestamp and timecheck condition arguments | refused |
@@ -640,12 +642,23 @@ hand from the clauses.
 
 The refused rows are tracked in issue #1211.
 
-The boundaries are these, with `t` the time of the event that records and `c`
-that of the event that checks: `$setup` and `$removal` break when
-`0 < c - t < limit`, `$hold` and `$recovery` when `0 <= c - t < limit`,
-`$width` when `threshold < c - t < limit` and `$period` when `c - t < limit`.
-`$setuphold` and `$recrem` are their two halves, so events at one time break
-the hold or the recovery side, and only when its limit is not zero.
+With `t` the timestamp and `c` the time of the checking event, §31.3.1
+and §31.3.4 put both endpoints outside the `$setup` and `$removal`
+violation window (`0 < c - t < limit`). Sections 31.3.2 and 31.3.5 include
+the starting endpoint for `$hold` and `$recovery` (`0 <= c - t < limit`).
+Thus only the latter two can fail on simultaneous events, and a zero limit
+makes each window empty. For non-negative limits, §31.3.3 and §31.3.6 give
+the equivalence to the individual checks. For a simultaneous pair iapyx
+reports the hold or recovery half when its limit is positive.
+The `$width` and `$period` tests use `threshold < c - t < limit` and
+`c - t < limit`, respectively (§31.4.4–5).
+
+Section 31.7 distinguishes a scalar `==` or `!=` comparison, which enables
+the event on an `x` input, from `===`, `!==`, `~` and a bare expression,
+which disable it on `x`. For example, in `en !== 0` the sampled bit is
+the low bit of `en`. Testing the ordinary comparison result would lose
+the distinction between `en = 1` and `en = x`. The evaluator treats a
+sampled `z` like `x` for these conditions.
 
 Three points are this implementation's reading: an event at the time of the
 checking one does not hide an earlier event from a window that leaves out its

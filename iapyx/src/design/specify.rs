@@ -6,7 +6,7 @@ use iapyx_value::Bit;
 
 use super::source::Loc;
 use super::stmt::Edge;
-use super::{ExprId, InstanceId, ObjectId, ScopeId};
+use super::{Design, ExprId, InstanceId, ObjectId, ScopeId};
 
 /// The polarity operator of a module path, before its `=>` or `*>`, or of
 /// the data source of an edge-sensitive path, before its `:` (IEEE 1800
@@ -401,6 +401,16 @@ pub enum TimingCheckEdge {
     Transitions(Box<[EdgeTransition]>),
 }
 
+/// The expression sampled for a conditioned timing event and the values
+/// that enable it (IEEE 1800-2017 §31.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimingCheckCondition {
+    /// Sample the least significant bit of this expression at the event.
+    pub signal: ExprId,
+    pub(crate) active: Bit,
+    pub(crate) unknown_enables: bool,
+}
+
 /// An event of a system timing check: a transition of a port.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimingCheckEvent {
@@ -410,9 +420,28 @@ pub struct TimingCheckEvent {
     /// whose index or bounds are constants of the instance. A transition of
     /// one or more bits of a vector is one transition (IEEE 1800 §31.8).
     pub signal: ExprId,
-    /// The condition after `&&&`: the event counts only while its least
-    /// significant bit is true (IEEE 1800 §31.7).
+    /// The whole expression after `&&&`, as written. For evaluation use
+    /// [`Self::conditioning`] to identify the signal to sample.
     pub condition: Option<ExprId>,
+}
+
+impl TimingCheckEvent {
+    /// The timing predicate, including its conditioning signal before a
+    /// scalar comparison can turn an unknown input into a known result.
+    pub fn conditioning(&self, design: &Design) -> Option<TimingCheckCondition> {
+        self.condition.map(|expr| {
+            design
+                .specify_facts()
+                .timing_conditions
+                .get(&expr)
+                .copied()
+                .unwrap_or(TimingCheckCondition {
+                    signal: expr,
+                    active: Bit::One,
+                    unknown_enables: false,
+                })
+        })
+    }
 }
 
 /// A system timing check of a specify block (IEEE 1364-2005 clause 15; IEEE

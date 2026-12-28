@@ -44,17 +44,17 @@
 //! The opposite edge of `$width` has each pair of the reference edge
 //! reversed. That is this module's reading for an `edge [ ... ]` list.
 //!
-//! A conditioned event counts when its condition is `1`, and not when it is
-//! `0`. For `x` or `z` it depends on the condition: one written with `==` or
-//! `!=` enables the check, any other (`===`, `!==`, `~`, or no operator)
-//! does not (§31.7).
+//! The caller samples the low bit of the conditioning signal. For a
+//! scalar comparison such as `en !== 0` this is `en`. An `x` input enables
+//! the event only for scalar `==` and `!=` comparisons (IEEE 1800-2017
+//! §31.7). This module treats `z` like `x` here.
 
 use std::fmt;
 
 use iapyx_value::Bit;
 
 use crate::design::{
-    BinaryOp, Design, Edge, ExprKind, TimingCheck, TimingCheckArgument, TimingCheckEdge,
+    Design, Edge, TimingCheck, TimingCheckArgument, TimingCheckCondition, TimingCheckEdge,
     TimingCheckEvent, TimingCheckKind,
 };
 
@@ -77,9 +77,10 @@ pub struct Event {
     pub port: Port,
     pub from: Bit,
     pub to: Bit,
-    /// The least significant bit of the `&&&` condition of that event at this
-    /// time: `Some` exactly when the event of the check has a condition. For
-    /// `$width` and `$period` it is that of the reference event.
+    /// The least significant bit of the signal identified by
+    /// [`TimingCheckEvent::conditioning`] at this time. For `en !== 0`,
+    /// supply `en` itself. For `$width` and `$period` sample the reference
+    /// event's condition. Supply `None` for an unconditional event.
     pub condition: Option<Bit>,
 }
 
@@ -164,8 +165,8 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// The value of a notifier after a violation (IEEE 1800 §31.6): `x` becomes
-/// `0`, `0` and `1` swap, and `z` stays.
+/// The notifier after a violation (IEEE 1800-2017 §31.6, Table 31-13).
+/// For `x`, iapyx chooses `0` from the two permitted values.
 pub fn toggle_notifier(value: Bit) -> Bit {
     match value {
         Bit::X | Bit::One => Bit::Zero,
@@ -177,33 +178,24 @@ pub fn toggle_notifier(value: Bit) -> Bit {
 /// An event of the check, as it is matched against a transition.
 struct Matcher<'a> {
     edge: Option<&'a TimingCheckEdge>,
-    /// Whether an `x` or `z` condition enables the event; `None` without a
-    /// condition.
-    unknown_enables: Option<bool>,
+    condition: Option<TimingCheckCondition>,
 }
 
 impl<'a> Matcher<'a> {
     fn new(design: &Design, event: &'a TimingCheckEvent) -> Self {
         Matcher {
             edge: event.edge.as_ref(),
-            unknown_enables: event.condition.map(|condition| {
-                matches!(
-                    design.expr(condition).kind,
-                    ExprKind::Binary {
-                        op: BinaryOp::Eq | BinaryOp::Ne,
-                        ..
-                    }
-                )
-            }),
+            condition: event.conditioning(design),
         }
     }
 
-    /// Whether the condition lets the event count.
-    fn enabled(&self, condition: Option<Bit>) -> bool {
-        match condition {
-            None | Some(Bit::One) => true,
-            Some(Bit::Zero) => false,
-            Some(Bit::X | Bit::Z) => self.unknown_enables == Some(true),
+    /// The sample and the predicate were checked for presence together.
+    fn enabled(&self, sample: Option<Bit>) -> bool {
+        match (self.condition, sample) {
+            (None, None) => true,
+            (Some(test), Some(Bit::X | Bit::Z)) => test.unknown_enables,
+            (Some(test), Some(bit)) => bit == test.active,
+            _ => false,
         }
     }
 
@@ -283,7 +275,7 @@ pub fn evaluate(
             Port::Reference => &reference,
             Port::Data => data.as_ref().ok_or(Error::Port(index))?,
         };
-        if event.condition.is_some() != matcher.unknown_enables.is_some() {
+        if event.condition.is_some() != matcher.condition.is_some() {
             return Err(Error::Condition(index));
         }
     }

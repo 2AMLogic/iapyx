@@ -11,7 +11,7 @@ use iapyx_value::Bit::{self, One as I, Zero as O, X, Z};
 /// A module with one timing check, elaborated.
 fn elaborated(check: &str) -> Elaborated {
     let text = format!(
-        "module m(input clk, input d, input en, output q);\n\
+        "module m(input clk, input d, input en, input [3:0] bus, output q);\n\
          reg n; wire dclk, dd;\n\
          specify\n {check};\n endspecify\n\
          endmodule\n"
@@ -279,25 +279,51 @@ fn edges() {
     assert_eq!(matched("").len(), 16);
 }
 
-/// Whether a data event under `condition`, with that value, counts.
-fn counts(condition: &str, value: Bit) -> bool {
-    let check = format!("$setup(d &&& {condition}, posedge clk, 1)");
-    !run(&check, &[10], &[when(value, d(1)), r(2)]).is_empty()
-}
-
-/// §31.7: `x` enables a check conditioned by `==` or `!=`, and no other.
+/// §31.7 applies the scalar timing operator to the conditioning signal.
 #[test]
 fn conditions() {
-    for condition in ["en", "~en", "(en === 1'b1)", "(en !== 1'b0)"] {
-        assert!(counts(condition, I), "{condition}");
-        for value in [O, X, Z] {
-            assert!(!counts(condition, value), "{condition} {value}");
-        }
-    }
-    for condition in ["(en == 1'b1)", "(en != 1'b0)"] {
-        assert!(!counts(condition, O), "{condition}");
-        for value in [I, X, Z] {
-            assert!(counts(condition, value), "{condition} {value}");
+    // (condition, expression to sample, enabling values of its low bit).
+    // In particular, ordinary case inequality would yield 1 for x !== 0.
+    // The timing check needs to see the x on en to disable that event.
+    let cases: &[(&str, &str, &[Bit])] = &[
+        ("en", "en", &[I]),
+        ("~en", "en", &[O]),
+        ("(en === 1'b1)", "en", &[I]),
+        ("(en !== 0)", "en", &[I]),
+        ("(en !== 1'B1)", "en", &[O]),
+        ("(en == 1'b0)", "en", &[O, X, Z]),
+        ("(en != 'B0)", "en", &[I, X, Z]),
+        ("(en != 1)", "en", &[O, X, Z]),
+        ("(bus == 1 /* size */ 'b 1)", "bus", &[I, X, Z]),
+        // A comparison with another signal is a general expression.
+        ("(en == clk)", "en == clk", &[I]),
+    ];
+    for &(condition, expression, enabled) in cases {
+        let found = elaborated(&format!("$setup(d &&& {condition}, posedge clk, 1)"));
+        let check = only(&found);
+        let predicate = check
+            .data
+            .as_ref()
+            .unwrap()
+            .conditioning(&found.design)
+            .unwrap();
+        assert_eq!(
+            found.design.expr_text(predicate.signal),
+            expression,
+            "{condition}"
+        );
+        for sample in [O, I, X, Z] {
+            let limits = Limits {
+                limits: &[10],
+                threshold: 0,
+            };
+            let violations =
+                evaluate(&found.design, check, limits, &[when(sample, d(1)), r(2)]).unwrap();
+            assert_eq!(
+                !violations.is_empty(),
+                enabled.contains(&sample),
+                "{condition} with {sample}"
+            );
         }
     }
 }
@@ -388,7 +414,7 @@ fn inputs_that_do_not_fit_the_check() {
     assert_eq!(wrong(conditioned, &[1], &[r(1)]), Err(Error::Condition(0)));
 }
 
-/// §31.6, Table 31-15.
+/// IEEE 1800-2017 §31.6, Table 31-13. iapyx chooses zero for an unknown notifier.
 #[test]
 fn notifier() {
     for (before, after) in [(X, O), (O, I), (I, O), (Z, Z)] {
