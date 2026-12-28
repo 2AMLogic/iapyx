@@ -15961,6 +15961,78 @@ fn inherited_interface_names_through_a_typedef_a_class_and_a_dimensioned_type_fo
 }
 
 #[test]
+fn a_collision_in_a_used_specialization_of_an_interface_class_follows_the_standard_where_verilator_differs(
+) {
+    // A specialization of a generic interface class that inherits a name
+    // from two specializations of a base shall override it, whoever names
+    // that specialization (§8.26.6.2, §8.26.6.3): a handle, a typedef, an
+    // `implements` clause, the specialization of a generic class that
+    // implements it, and an instantiation of the module the classes are
+    // declared in (§6.20.3). Verilator 5.054 lints each of these programs,
+    // the ones the standard refuses too. Icarus Verilog 13.0 reads no class.
+    const BASES: &str = concat!(
+        "interface class Base #(type T = int); typedef int t; endclass\n",
+        "interface class B #(type U = int) extends Base#(U), Base#(bit); endclass\n",
+    );
+    let collides = |class: &str, member: &str| {
+        format!(
+            "`{class}` inherits `{member}` from two specializations of interface class `Base`, and declares no parameter or type `{member}` to override them (§8.26.6.2, §8.26.6.3)"
+        )
+    };
+    let of_b = || vec![collides("B", "T"), collides("B", "t")];
+    let in_top = |body: &str| format!("{BASES}module top; {body} endmodule\n");
+    let programs = [
+        (
+            "a_handle",
+            in_top("B#(logic) b;"),
+            of_b(),
+        ),
+        (
+            "the_default_specialization",
+            in_top("B b;"),
+            of_b(),
+        ),
+        ("a_legal_specialization", in_top("B#(bit) b;"), Vec::new()),
+        (
+            "a_typedef",
+            format!("{BASES}typedef B#(logic) BL;\nmodule top; endmodule\n"),
+            of_b(),
+        ),
+        (
+            "an_implements_clause",
+            format!("{BASES}class D implements B#(logic); endclass\nmodule top; endmodule\n"),
+            of_b(),
+        ),
+        (
+            "an_implements_clause_naming_the_legal_specialization",
+            format!("{BASES}class D implements B#(bit); endclass\nmodule top; endmodule\n"),
+            Vec::new(),
+        ),
+        (
+            "a_generic_class_implementing_it_through_its_parameter",
+            format!(
+                "{BASES}class D #(type V = int) implements B#(V); endclass\nmodule top; D#(logic) d; endmodule\n"
+            ),
+            of_b(),
+        ),
+        (
+            "an_instantiation_of_the_module",
+            format!(
+                "{BASES}module m #(type P = int);\n  interface class E1 extends Base#(P); endclass\n  interface class E2 extends Base#(bit); endclass\n  interface class E3 extends E1, E2; endclass\nendmodule\nmodule top; m #(.P(logic)) u(); endmodule\n"
+            ),
+            vec![collides("E3", "T"), collides("E3", "t")],
+        ),
+    ];
+    check_with_verilator_by(
+        "used-interface-specializations",
+        programs
+            .into_iter()
+            .map(|(name, program, ours)| (name, program, Vec::<String>::new(), ours)),
+        verilator,
+    );
+}
+
+#[test]
 fn interface_class_disagreements_with_verilator_follow_the_standard() {
     // An interface class shall not be nested within another class, and a
     // nested class and a method that is not pure virtual shall not be

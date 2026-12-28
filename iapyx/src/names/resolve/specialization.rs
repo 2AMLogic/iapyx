@@ -251,11 +251,15 @@ impl Builder {
 
     pub(super) fn check_specialized_receivers(&mut self) {
         let members = std::mem::take(&mut self.scoped_members);
+        // The specializations the design uses are read for the names each
+        // interface class inherits too (§8.26.6), where no member waits.
+        let interfaces = self.elements.iter().any(|element| element.interface_class);
         if members.is_empty()
             && self.dependent_members.is_empty()
             && self.dependent_news.is_empty()
             && self.dependent_scopes.is_empty()
             && self.dependent_bases.is_empty()
+            && !interfaces
         {
             return;
         }
@@ -277,6 +281,7 @@ impl Builder {
         }
         self.check_dependent_uses(&specializations);
         self.check_dependent_bases(&specializations);
+        self.check_used_interface_names(&specializations);
         for class in incomplete {
             let declaration = &self.elements[class];
             self.error(declaration.file, declaration.node.text_range(), format!(
@@ -418,7 +423,7 @@ impl Builder {
     /// The body of a module, an interface or a program having a type
     /// parameter is elaborated in each of its instantiations (IEEE 1800
     /// §6.20.3, §23.3.2.1).
-    fn used_specializations(
+    pub(super) fn used_specializations(
         &self,
         scope: ScopeId,
         found: &BTreeMap<ElementId, Vec<ClassBindings>>,
@@ -1774,7 +1779,7 @@ impl Builder {
 
     /// Parameter bindings for each active instance of the enclosing module.
     /// A class outside the instance tree has one lexical context.
-    fn instance_parameter_bindings(
+    pub(super) fn instance_parameter_bindings(
         &self,
         scope: ScopeId,
     ) -> Vec<(Option<InstanceId>, ClassBindings)> {
@@ -2193,7 +2198,7 @@ impl Builder {
         Some(enclosing)
     }
 
-    fn specialization_bindings(
+    pub(super) fn specialization_bindings(
         &self,
         class: ElementId,
         given: &[(SymbolId, ClassArgument)],

@@ -22,6 +22,7 @@ use std::rc::Rc;
 
 mod interface_names;
 mod specialization;
+pub(super) use interface_names::Conflicts;
 use specialization::{ConstructorTarget, HandlePath, MemberPrefix};
 pub(super) use specialization::{
     DependentBase, DependentMember, DependentNew, DependentScope, ScopedMember,
@@ -7278,7 +7279,7 @@ impl Builder {
             // the base class whose clause names it (§8.26).
             let mut implemented: Vec<(ElementId, usize)> = Vec::new();
             for (index, &class) in chain.iter().enumerate().rev() {
-                for &(interface, _) in &self.elements[class].implemented {
+                for &(interface, _, _) in &self.elements[class].implemented {
                     if !implemented.iter().any(|&(other, _)| other == interface) {
                         implemented.push((interface, index));
                     }
@@ -7290,8 +7291,8 @@ impl Builder {
                 let own = self.elements[element]
                     .implemented
                     .iter()
-                    .find(|&&(other, _)| other == interface)
-                    .map(|&(_, site)| site);
+                    .find(|&&(other, _, _)| other == interface)
+                    .map(|&(_, _, site)| site);
                 for name in self.interface_prototypes(interface) {
                     let Some(lack) = self.lacks_method(&chain, &name, virtual_class) else {
                         continue;
@@ -7536,7 +7537,11 @@ impl Builder {
         }
         // An interface class inherits from every interface class it extends
         // (§8.26). The cycle check uses every resolved base, even if the
-        // first is unbound.
+        // first is unbound. What `implements` names is kept for the check
+        // that the class has a method for each pure virtual method of the
+        // interface class (§8.26), and with what the clause gives the type
+        // parameters of that class, for the names it inherits in that
+        // specialization.
         if clause == Clause::Extends && first {
             self.elements[element].base = Some(target);
             self.elements[element].base_arguments = arguments;
@@ -7545,14 +7550,10 @@ impl Builder {
             if !further.iter().any(|&(base, _)| base == target) {
                 further.push((target, arguments));
             }
-        }
-        // What `implements` names is kept for the check that the class has
-        // a method for each pure virtual method of the interface class
-        // (§8.26).
-        if clause == Clause::Implements && target_interface {
+        } else if clause == Clause::Implements && target_interface {
             let implemented = &mut self.elements[element].implemented;
-            if !implemented.iter().any(|&(other, _)| other == target) {
-                implemented.push((target, range));
+            if !implemented.iter().any(|&(other, _, _)| other == target) {
+                implemented.push((target, arguments, range));
             }
         }
         // Only what `extends` names closes a cycle of base classes.

@@ -47,11 +47,16 @@ type Members = BTreeMap<String, Vec<Origin>>;
 type Read = HashMap<ElementId, Vec<(ClassBindings, Rc<Members>)>>;
 
 /// The collisions each interface class fails to override, each once.
-type Conflicts = BTreeMap<ElementId, BTreeSet<String>>;
+pub(in crate::names) type Conflicts = BTreeMap<ElementId, BTreeSet<String>>;
 
 impl Builder {
     /// Report each parameter or type name an interface class inherits from
-    /// two different declarations and does not override (§8.26.6.2).
+    /// two different declarations and does not override (§8.26.6.2). A
+    /// generic class is read for what every specialization of it inherits,
+    /// and the type parameters of the element it is declared in are given
+    /// nothing; what one specialization, or one instantiation, alone
+    /// inherits is read where the design uses it, in
+    /// `check_used_interface_names`.
     pub(super) fn check_interface_names(&mut self) {
         let mut read = Read::new();
         let mut conflicts = Conflicts::new();
@@ -66,11 +71,7 @@ impl Builder {
             // which each instantiation of that element gives (§6.20.3).
             let nothing =
                 |parameter: SymbolId| (parameter, ClassArgument::Type(TypeRef::unknown()));
-            let outer: ClassBindings = self
-                .enclosing_type_parameters(element)
-                .into_iter()
-                .map(nothing)
-                .collect();
+            let outer = self.interface_outer(element, &[]);
             let mut bindings = outer.to_vec();
             bindings.extend(
                 self.overridable_parameters(element)
@@ -86,13 +87,136 @@ impl Builder {
                 &mut conflicts,
             );
         }
-        for (element, messages) in conflicts {
-            let file = self.elements[element].file;
-            let site = self.class_name_site(element);
-            for message in messages {
-                self.error(file, site, message);
+        self.report_interface_conflicts(&conflicts);
+        self.interface_conflicts = conflicts;
+    }
+
+    /// Report, in each interface class, the names one specialization of it
+    /// alone inherits from two declarations or two specializations, and does
+    /// not override (§8.26.6.2, §8.26.6.3). The declaration of a generic
+    /// class does not say which specializations the design uses, so those
+    /// are read here, once the design's receivers are known: each
+    /// specialization of the class the design uses, as a handle, a typedef,
+    /// a typed constructor call, an actual or the base of a class names it
+    /// (`found`); each one an `implements` clause names, in every
+    /// specialization of the class that writes the clause; and each one the
+    /// instantiation of the element the class is declared in gives its type
+    /// parameters (§6.20.3). What the first reading reported is not
+    /// reported again.
+    pub(super) fn check_used_interface_names(
+        &mut self,
+        found: &BTreeMap<ElementId, Vec<ClassBindings>>,
+    ) {
+        let mut read = Read::new();
+        let mut conflicts = Conflicts::new();
+        for (class, uses) in found {
+            if !self.elements[*class].interface_class {
+                continue;
+            }
+            for bindings in uses {
+                self.read_used_interface(*class, bindings.clone(), &mut read, &mut conflicts);
             }
         }
+        for element in 0..self.elements.len() {
+            if !self.elements[element].interface_class
+                || self.enclosing_type_parameters(element).is_empty()
+            {
+                continue;
+            }
+            // The body of a module with a type parameter is elaborated in
+            // each of its instantiations (§6.20.3, §23.3.2.1), so the class
+            // is read with what each gives the parameters. An instantiation
+            // that gives the same as one read needs no second reading.
+            let nothing =
+                |parameter: SymbolId| (parameter, ClassArgument::Type(TypeRef::unknown()));
+            let own: ClassBindings = self
+                .overridable_parameters(element)
+                .into_iter()
+                .map(nothing)
+                .collect();
+            let mut seen: Vec<ClassBindings> = Vec::new();
+            for (_, given) in self.instance_parameter_bindings(self.elements[element].scope) {
+                if seen.contains(&given) {
+                    continue;
+                }
+                let mut bindings = given;
+                bindings.extend(own.iter().cloned());
+                seen.push(bindings.clone());
+                self.read_used_interface(element, bindings, &mut read, &mut conflicts);
+            }
+        }
+        for element in 0..self.elements.len() {
+            let scope = self.elements[element].scope;
+            let implemented = &self.elements[element].implemented;
+            if implemented.is_empty() {
+                continue;
+            }
+            for &(interface, ref arguments, _) in implemented {
+                self.used_specializations(scope, found, |_, enclosing| {
+                    let bindings = self.specialization_bindings(interface, arguments, enclosing);
+                    self.read_used_interface(interface, bindings, &mut read, &mut conflicts);
+                });
+            }
+        }
+        // What the first reading reported is not reported again.
+        let reported = &self.interface_conflicts;
+        let fresh = conflicts
+            .into_iter()
+            .map(|(class, messages)| {
+                let known = reported.get(&class);
+                let messages = messages
+                    .into_iter()
+                    .filter(|message| !known.is_some_and(|known| known.contains(message)))
+                    .collect();
+                (class, messages)
+            })
+            .filter(|(_, messages): &(ElementId, BTreeSet<String>)| !messages.is_empty())
+            .collect();
+        self.report_interface_conflicts(&fresh);
+    }
+
+    /// Read the interface class `class` specialized with `bindings`,
+    /// recording what that specialization fails to override.
+    fn read_used_interface(
+        &self,
+        class: ElementId,
+        bindings: ClassBindings,
+        read: &mut Read,
+        conflicts: &mut Conflicts,
+    ) {
+        let outer = self.interface_outer(class, &bindings);
+        self.interface_members(class, &bindings, &outer, read, &mut Vec::new(), conflicts);
+    }
+
+    /// Report each collision at the name of the interface class it arises in.
+    fn report_interface_conflicts(&mut self, conflicts: &Conflicts) {
+        for (element, messages) in conflicts {
+            let file = self.elements[*element].file;
+            let site = self.class_name_site(*element);
+            for message in messages {
+                self.error(file, site, message.clone());
+            }
+        }
+    }
+
+    /// What the type parameters of the module, the interface or the program
+    /// the class `element` is declared in are given (IEEE 1800 §6.20.3):
+    /// what `bindings` gives them, else nothing, as each instantiation of
+    /// the element gives them and the class is read before any does.
+    fn interface_outer(
+        &self,
+        element: ElementId,
+        bindings: &[(SymbolId, ClassArgument)],
+    ) -> ClassBindings {
+        self.enclosing_type_parameters(element)
+            .into_iter()
+            .map(|parameter| {
+                bindings.iter().find(|(id, _)| *id == parameter).map_or(
+                    (parameter, ClassArgument::Type(TypeRef::unknown())),
+                    |(_, given)| (parameter, given.clone()),
+                )
+            })
+            .collect()
     }
 
     /// The members of the interface class `class` specialized with

@@ -128,8 +128,9 @@ pub struct Element {
     /// (§8.26), each with what the clause gives its type parameters.
     pub(super) further_bases: Vec<(ElementId, ClassBindings)>,
     /// The interface classes the `implements` clause of a class names
-    /// (§8.26), each with where its name is written in the clause.
-    pub(super) implemented: Vec<(ElementId, TextRange)>,
+    /// (§8.26), each with what the clause gives its type parameters and
+    /// where its name is written in the clause.
+    pub(super) implemented: Vec<(ElementId, ClassBindings, TextRange)>,
     /// Whether the class is an `interface class` (§8.26).
     pub interface_class: bool,
 }

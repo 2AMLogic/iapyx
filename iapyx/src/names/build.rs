@@ -520,6 +520,9 @@ pub(crate) struct Builder {
     /// class they are written in, `extends T` (§8.25, §8.13), checked in
     /// each specialization of the class the design uses.
     pub(super) dependent_bases: Vec<resolve::DependentBase>,
+    /// The names each interface class inherits in collision and does not
+    /// override, which are reported once for the class (§8.26.6.2).
+    pub(super) interface_conflicts: resolve::Conflicts,
     /// The declaration reached by a path in each instance and the parameters
     /// in which to read its type when the path is assigned a `new` (§8.7).
     pub(super) member_bindings: BTreeMap<resolve::Use, Vec<(SymbolId, ClassBindings)>>,
@@ -720,6 +723,7 @@ impl Builder {
             held_news: Vec::new(),
             dependent_scopes: BTreeMap::new(),
             dependent_bases: Vec::new(),
+            interface_conflicts: BTreeMap::new(),
             member_bindings: BTreeMap::new(),
             class_type_uses: BTreeMap::new(),
             module_type_actuals: BTreeMap::new(),
