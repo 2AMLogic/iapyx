@@ -15793,6 +15793,174 @@ fn inherited_interface_class_names_that_collide_follow_the_standard_where_verila
 }
 
 #[test]
+fn inherited_interface_names_through_a_typedef_a_class_and_a_dimensioned_type_follow_the_standard_where_verilator_differs(
+) {
+    // There is no diamond between specializations of an interface class that
+    // differ in what a typedef, a class or a dimensioned type gives a
+    // parameter (§8.26.6.3, §6.18, §8.25.1), so the parameter and the type
+    // of both are inherited and shall be overridden (§8.26.6.2). Verilator
+    // 5.054 lints each of these programs, the ones the standard refuses too.
+    // Icarus Verilog 13.0 reads no class.
+    const BASE: &str = "interface class Base #(type T = int); typedef int t; endclass\n";
+    let diamond = |declarations: &str, first: &str, second: &str| {
+        format!(
+            "{declarations}{BASE}interface class E1 extends Base{first}; endclass\ninterface class E2 extends Base{second}; endclass\ninterface class E3 extends E1, E2; endclass\nmodule top; endmodule\n"
+        )
+    };
+    fn refused_in(
+        class: &'static str,
+        name: &'static str,
+        program: String,
+    ) -> (&'static str, String, Vec<String>) {
+        let collides = |member: &str| {
+            format!(
+                "`{class}` inherits `{member}` from two specializations of interface class `Base`, and declares no parameter or type `{member}` to override them (§8.26.6.2, §8.26.6.3)"
+            )
+        };
+        (name, program, vec![collides("T"), collides("t")])
+    }
+    let refused = |name: &'static str, program: String| refused_in("E3", name, program);
+    fn accepted(name: &'static str, program: String) -> (&'static str, String, Vec<String>) {
+        (name, program, Vec::new())
+    }
+    let programs = [
+        refused(
+            "a_typedef",
+            diamond("typedef int TI; typedef bit TB;\n", "#(TI)", "#(TB)"),
+        ),
+        refused(
+            "a_typedef_and_a_keyword",
+            diamond("typedef int TI;\n", "#(TI)", "#(bit)"),
+        ),
+        refused(
+            "a_chain_of_typedefs",
+            diamond(
+                "typedef int TI; typedef TI TA; typedef bit TB;\n",
+                "#(TA)",
+                "#(TB)",
+            ),
+        ),
+        refused(
+            "a_typedef_in_a_package",
+            diamond(
+                "package pk; typedef int TI; typedef bit TB; endpackage\n",
+                "#(pk::TI)",
+                "#(pk::TB)",
+            ),
+        ),
+        refused(
+            "a_class",
+            diamond("class C; endclass\nclass D; endclass\n", "#(C)", "#(D)"),
+        ),
+        refused(
+            "a_class_and_a_keyword",
+            diamond("class C; endclass\n", "#(C)", "#(int)"),
+        ),
+        refused(
+            "a_class_specialization",
+            diamond(
+                "class C #(type X = int); endclass\n",
+                "#(C #(bit))",
+                "#(C #(logic))",
+            ),
+        ),
+        refused(
+            "a_typedef_of_a_class",
+            diamond(
+                "class C; endclass\nclass D; endclass\ntypedef C CA; typedef D CB;\n",
+                "#(CA)",
+                "#(CB)",
+            ),
+        ),
+        refused(
+            "a_packed_dimension",
+            diamond("", "#(logic [1:0])", "#(logic [3:0])"),
+        ),
+        refused(
+            "a_packed_array_and_a_vector",
+            diamond("", "#(logic [1:0])", "#(logic)"),
+        ),
+        refused(
+            "a_typedef_of_a_packed_array",
+            diamond(
+                "typedef logic [1:0] L2; typedef logic [3:0] L4;\n",
+                "#(L2)",
+                "#(L4)",
+            ),
+        ),
+        refused(
+            "a_typedef_of_an_unpacked_array",
+            diamond(
+                "typedef int IA2 [2]; typedef int IA3 [3];\n",
+                "#(IA2)",
+                "#(IA3)",
+            ),
+        ),
+        refused(
+            "a_struct",
+            diamond(
+                "typedef struct {int a;} s1; typedef struct {int a;} s2;\n",
+                "#(s1)",
+                "#(s2)",
+            ),
+        ),
+        refused(
+            "an_enum",
+            diamond(
+                "typedef enum {A1, A2} e1; typedef enum {B1, B2} e2;\n",
+                "#(e1)",
+                "#(e2)",
+            ),
+        ),
+        accepted(
+            "one_type_through_a_typedef",
+            diamond("typedef int TI;\n", "#(TI)", "#(int)"),
+        ),
+        accepted(
+            "one_class_through_a_typedef",
+            diamond(
+                "package pk; class C; endclass typedef C CA; endpackage\nimport pk::C;\n",
+                "#(C)",
+                "#(pk::CA)",
+            ),
+        ),
+        accepted(
+            "one_packed_array",
+            diamond("", "#(logic [1:0])", "#(reg [1:0])"),
+        ),
+        refused_in(
+            "B",
+            "a_specialization_of_a_generic_interface_class",
+            concat!(
+                "interface class Base #(type T = int); typedef int t; endclass\n",
+                "interface class B #(type U = int) extends Base#(U), Base#(bit); endclass\n",
+                "interface class C extends B#(logic); endclass\n",
+                "module top; endmodule\n",
+            )
+            .to_owned(),
+        ),
+        (
+            "the_specialization_of_a_generic_interface_class_that_inherits_one",
+            concat!(
+                "interface class Base #(type T = int); typedef int t; endclass\n",
+                "interface class B #(type U = int) extends Base#(U), Base#(bit); endclass\n",
+                "interface class C extends B#(bit); endclass\n",
+                "module top; endmodule\n",
+            )
+            .to_owned(),
+            Vec::new(),
+        ),
+    ];
+    check_with_verilator_by(
+        "inherited-interface-specializations",
+        programs
+            .into_iter()
+            .map(|(name, program, ours)| (name, program, Vec::<String>::new(), ours)),
+        verilator,
+    );
+}
+
+#[test]
 fn interface_class_disagreements_with_verilator_follow_the_standard() {
     // An interface class shall not be nested within another class, and a
     // nested class and a method that is not pure virtual shall not be

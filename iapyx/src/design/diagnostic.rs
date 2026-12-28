@@ -91,7 +91,8 @@ pub enum Code {
     /// language: a name that is no timing check, an argument that is
     /// missing or one too many, an event that is not on a port or lacks the
     /// edge its check needs, a limit that is no constant or is negative
-    /// where the check takes none, or a notifier that is no variable.
+    /// where the check takes none, a notifier that is no variable, or a
+    /// check called as a statement outside a specify block.
     TimingCheck,
     /// An immediate assertion that breaks a rule of the language: a
     /// `cover` deferred by `#0` or by `final`.

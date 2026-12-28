@@ -565,26 +565,27 @@ impl Evaluator<'_> {
     }
 
     fn eval_node(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
-        match ast::expr_kind(node.clone()) {
-            Some(ExprKind::Number(number)) => self.number(&number, ctx),
+        let kind = ast::expr_kind(node.clone());
+        match &kind {
+            Some(ExprKind::Number(number)) => self.number(number, ctx),
             Some(ExprKind::Path(path)) if path.is_system() => {
-                self.system_function(&path, None, want)
+                self.system_function(path, None, want)
             }
-            Some(ExprKind::Path(path)) => self.path(&path, ctx, want),
-            Some(ExprKind::Unary(unary)) => self.unary(&unary, ctx, want),
-            Some(ExprKind::Binary(binary)) => self.binary(&binary, ctx, want),
-            Some(ExprKind::Conditional(conditional)) => self.conditional(&conditional, ctx, want),
+            Some(ExprKind::Path(path)) => self.path(path, ctx, want),
+            Some(ExprKind::Unary(unary)) => self.unary(unary, ctx, want),
+            Some(ExprKind::Binary(binary)) => self.binary(binary, ctx, want),
+            Some(ExprKind::Conditional(conditional)) => self.conditional(conditional, ctx, want),
             Some(ExprKind::Concat(concat)) => self.concat(concat.syntax(), ctx, want),
-            Some(ExprKind::Replication(replication)) => self.replication(&replication, ctx, want),
-            Some(ExprKind::Call(call)) => self.call(&call, want),
-            Some(ExprKind::Member(member)) => self.member_of_value(&member, ctx, want, false),
-            Some(ExprKind::Select(select)) => self.select_of_value(&select, ctx, want),
+            Some(ExprKind::Replication(replication)) => self.replication(replication, ctx, want),
+            Some(ExprKind::Call(call)) => self.call(call, want),
+            Some(ExprKind::Member(member)) => self.member_of_value(member, ctx, want, false),
+            Some(ExprKind::Select(select)) => self.select_of_value(select, ctx, want),
             Some(ExprKind::Paren(paren)) => match paren.inner() {
                 Some(inner) => self.eval(&inner, ctx, want),
                 None => self.error(paren.syntax().text_range(), "the parentheses are empty"),
             },
-            Some(ExprKind::MinTypMax(min_typ_max)) => self.min_typ_max(&min_typ_max, ctx, want),
-            Some(ExprKind::Cast(cast)) => self.cast(&cast, want),
+            Some(ExprKind::MinTypMax(min_typ_max)) => self.min_typ_max(min_typ_max, ctx, want),
+            Some(ExprKind::Cast(cast)) => self.cast(cast, want),
             Some(ExprKind::Type(reference)) if self.in_type_reference => Evaluated {
                 is_type: true,
                 ..Evaluated::new(self.type_reference(reference.syntax()), None)
@@ -592,8 +593,8 @@ impl Evaluator<'_> {
             Some(ExprKind::Type(reference)) => {
                 self.error(reference.syntax().text_range(), TYPE_AS_VALUE)
             }
-            Some(ExprKind::Inside(inside)) => self.inside(&inside, want),
-            Some(ExprKind::Streaming(streaming)) => self.streaming(&streaming, want),
+            Some(ExprKind::Inside(inside)) => self.inside(inside, want),
+            Some(ExprKind::Streaming(streaming)) => self.streaming(streaming, want),
             Some(ExprKind::Macro(macro_item)) => self.unsupported(
                 macro_item.syntax().text_range(),
                 "a text macro in an expression",

@@ -20,7 +20,7 @@ workspace member as `Cargo.toml` names it.
 
 | Crate | Stage | Status | What it does |
 |---|---|---|---|
-| `iapyx` | driver | built | The published crate holds [name resolution](../iapyx/src/names/mod.rs), [expression typing and constant evaluation](typing.md), the elaborator, the kernel-facing [design tables](elaborated-design.md) and the [text of the display tasks](display-formatting.md). See the coverage by language section for [name resolution](name-resolution-coverage.md), [typing](typing-coverage.md) and [elaboration](elaboration-coverage.md). A stage that has no crate of its own yet starts here. |
+| `iapyx` | driver | built | The published crate holds [name resolution](../iapyx/src/names/mod.rs), [expression typing and constant evaluation](typing.md), the elaborator, the kernel-facing [design tables](elaborated-design.md), the [text of the display tasks](display-formatting.md) and the [memory files](memory-files.md) of `$readmemh` and `$writememh`. See the coverage by language section for [name resolution](name-resolution-coverage.md), [typing](typing-coverage.md) and [elaboration](elaboration-coverage.md). A stage that has no crate of its own yet starts here. |
 | `tools/preproc-fuzz` | tool | built | The fuzz target of `iapyx-preproc`: random directive soup preprocessed for a bounded time in CI, with the source map checked on every input. It takes no part in a run. |
 | `tools/result-compare` | tool | built | Compares two simulation runs: value change dumps signal by signal at each time with four-state values, `$display` output as text under a normalisation list, and exit status and `$finish` time ([README](../tools/result-compare/README.md), [rules](comparison.md)). It takes no part in a run. |
 | `tools/timing-census` | tool | built | Counts the gate-level timing and SDF constructs in pinned cell libraries; the census behind [`gate-level.md`](gate-level.md). It takes no part in a run. |
@@ -58,6 +58,7 @@ stage's input.
 | Parsing | Preprocessed text | A lossless syntax tree that keeps every token, and a typed view over it. | `iapyx-syntax` | built |
 | Elaboration | Parsed compilation units with source maps | Design tables for instances, scopes, objects and processes, with parameters and generate constructs resolved. See [coverage](elaboration-coverage.md). | `iapyx` | built |
 | SDF reading | An SDF file | Typed delay and timing-check tables, times in femtoseconds, one diagnostic per bad construct. See [coverage](gate-level.md#sdf-reader-coverage). | `iapyx` | built |
+| Memory files | The text of a memory file, or the words of a memory | The writes of `$readmemb` or `$readmemh` with a diagnostic per broken rule, or the text of `$writememb` or `$writememh` for the words. See [coverage](memory-files.md). | `iapyx` | built |
 | Annotation | An elaborated gate-level design and the SDF tables | The same design with delays attached. | `iapyx` | planned |
 | Compilation | An elaborated design, annotated where it has an SDF file | The kernel's intermediate representation. | `iapyx` | planned |
 | Simulation | The intermediate representation and the run options | Value changes over simulated time, under the standard's scheduling semantics, until the design finishes. | `iapyx`, `iapyx-value` | planned |

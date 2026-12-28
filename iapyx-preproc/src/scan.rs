@@ -1,8 +1,6 @@
 //! Byte-level scanning of Verilog text: the shapes every file, macro
 //! definition and macro argument is cut into.
 
-use std::ops::Range;
-
 /// A character that can start a simple identifier (IEEE 1364-2005 §2.7.1).
 pub fn is_ident_start(byte: u8) -> bool {
     byte.is_ascii_alphabetic() || byte == b'_'
@@ -139,101 +137,6 @@ pub fn continuation_len(text: &str) -> Option<usize> {
         (Some(b'\\'), Some(b'\r'), Some(b'\n')) => Some(3),
         (Some(b'\\'), Some(b'\n'), _) => Some(2),
         _ => None,
-    }
-}
-
-/// A number literal at the start of a text (IEEE 1364-2005 §2.5): how far
-/// it extends, and the boundaries its value is read from.
-pub(crate) struct NumberSpan {
-    /// The end of the width digits, which is 0 when the literal has none.
-    pub(crate) width_end: usize,
-    /// The end of the literal.
-    pub(crate) end: usize,
-    /// What follows the width digits.
-    pub(crate) kind: NumberKind,
-}
-
-/// How a number literal continues after its width digits.
-pub(crate) enum NumberKind {
-    /// A decimal integer, or a real number when `real` is set.
-    Plain { real: bool },
-    /// A based literal such as `8'shFF`: its base, whether an `s` marks it
-    /// signed, and the range of its digits.
-    Based {
-        signed: bool,
-        base: u32,
-        digits: Range<usize>,
-    },
-    /// A `'` that no radix letter follows: the literal ends after the `'`
-    /// and its `s`, and has no value.
-    BadRadix,
-}
-
-/// The number literal at the start of `text`, which begins with a digit or
-/// a `'`: its width digits, then a based literal's `'`, optional `s`, radix
-/// letter and digits, or a real number's fraction and exponent.
-pub(crate) fn number_span(text: &str) -> NumberSpan {
-    let bytes = text.as_bytes();
-    let mut pos = 0;
-    while matches!(bytes.get(pos), Some(b) if b.is_ascii_digit() || *b == b'_') {
-        pos += 1;
-    }
-    let width_end = pos;
-    let kind = if bytes.get(pos) == Some(&b'\'') {
-        pos += 1;
-        let signed = matches!(bytes.get(pos), Some(b's') | Some(b'S'));
-        if signed {
-            pos += 1;
-        }
-        let radix = match bytes.get(pos) {
-            Some(b'd') | Some(b'D') => 10,
-            Some(b'b') | Some(b'B') => 2,
-            Some(b'o') | Some(b'O') => 8,
-            Some(b'h') | Some(b'H') => 16,
-            _ => {
-                return NumberSpan {
-                    width_end,
-                    end: pos,
-                    kind: NumberKind::BadRadix,
-                }
-            }
-        };
-        pos += 1;
-        let digits_start = pos;
-        while matches!(bytes.get(pos), Some(b) if b.is_ascii_alphanumeric() || *b == b'_' || *b == b'?')
-        {
-            pos += 1;
-        }
-        NumberKind::Based {
-            signed,
-            base: radix,
-            digits: digits_start..pos,
-        }
-    } else {
-        let mut real = false;
-        if bytes.get(pos) == Some(&b'.') && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit) {
-            real = true;
-            pos += 1;
-            while matches!(bytes.get(pos), Some(b) if b.is_ascii_digit() || *b == b'_') {
-                pos += 1;
-            }
-        }
-        if matches!(bytes.get(pos), Some(b'e') | Some(b'E')) {
-            real = true;
-            pos += 1;
-            if matches!(bytes.get(pos), Some(b'+') | Some(b'-')) {
-                pos += 1;
-            }
-            while matches!(bytes.get(pos), Some(b) if b.is_ascii_digit()) {
-                pos += 1;
-            }
-        }
-        NumberKind::Plain { real }
-    };
-    NumberSpan {
-        width_end,
-        end: pos,
-        kind,
     }
 }
 

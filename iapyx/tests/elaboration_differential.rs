@@ -2037,6 +2037,26 @@ const REJECTED: &[&str] = &[
     // The name of a module as a value (IEEE 1800 §23.6): a scope is no
     // object, and the instance is named only where a system task takes one.
     "module top; reg y; assign y = top; endmodule\n",
+    // A destination with more selects than its object has dimensions
+    // (IEEE 1800 §11.5.1), in a procedural assignment, in an operator
+    // assignment, in an increment, under procedural `force`, `assign` and
+    // `release`, and in a continuous assignment. This includes a part select
+    // past the last dimension, a select of a scalar or real, and two of an
+    // integer atom.
+    "module top; logic [1:0][3:0] pk; initial pk[1][2][0] = 1'b1; endmodule\n",
+    "module top; logic [1:0][3:0] pk; initial pk[1][2][0] <= 1'b1; endmodule\n",
+    "module top; logic [1:0][3:0] pk; initial {pk[1][2][0]} = 1'b1; endmodule\n",
+    "module top; logic [1:0][3:0] pk; initial pk[1][2][0] += 1; endmodule\n",
+    "module top; logic [1:0][3:0] pk; initial pk[1][2][0]++; endmodule\n",
+    "module top; logic [1:0][3:0] pk; initial force pk[1][2][0] = 1'b1; endmodule\n",
+    "module top; logic [1:0][3:0] pk; initial assign pk[1][2][0] = 1'b1; endmodule\n",
+    "module top; logic [1:0][3:0] pk; initial release pk[1][2][0]; endmodule\n",
+    "module top; wire [1:0][3:0] w; assign w[1][2][0] = 1'b1; endmodule\n",
+    "module top; logic [3:0] v; initial v[1][0] = 1'b1; endmodule\n",
+    "module top; logic [1:0][3:0] pk; initial pk[1][2][0:0] = 1'b1; endmodule\n",
+    "module top; logic x; initial x[0] = 1'b1; endmodule\n",
+    "module top; real r; initial r[0] = 1.0; endmodule\n",
+    "module top; byte b; initial b[0][3] = 1; endmodule\n",
 ];
 
 /// Programs Icarus Verilog refuses for their syntax and Verilator accepts.
@@ -4087,9 +4107,10 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_verilator_rejects_it(
 /// with a range, reading a parameter each instance overrides and a specparam
 /// of the body, and elaboration declares it in each instance. With a path,
 /// a timing check, a pulse style declaration or a `PATHPULSE$` specparam
-/// beside it the references and elaboration read the block; a range before a
-/// `PATHPULSE$` specparam the references read and elaboration reports as not
-/// read. Both references refuse a specparam of a specify block that repeats
+/// beside it the three read the block, a range before a `PATHPULSE$`
+/// specparam too, which elaboration reads and gives no limit its width
+/// (`pulse_control_is_read_as_clause_30_7_gives_it_beside_the_references`).
+/// Both references refuse a specparam of a specify block that repeats
 /// the name of a specparam of the body or of a net, a specify block inside a generate
 /// block, and one in an interface, and elaboration refuses each, and the
 /// generate region it stands in when that region is itself in the block. Three
@@ -4101,8 +4122,6 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_verilator_rejects_it(
 /// Verilog reads with a warning and Verilator and elaboration refuse.
 #[test]
 fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
-    const SECTION: &str =
-        " (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5, clause 30, clause 31) is not elaborated yet";
     const IN_GENERATE: &str = "a specify block may not be declared inside a generate block";
     const IN_KIND: &str = "a specify block may not be declared in";
     const READ: &str = "`t` is a specparam: its value is unavailable in this constant expression";
@@ -4114,15 +4133,12 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
         prints: &'static str,
     }
     /// What elaboration does with a program: reads it; refuses it with an
-    /// error at each `@`, whose `line:column` the rule follows; refuses it
-    /// with one error for each `@` and no other, a syntax error among them;
-    /// or reads it but for the items it names, each reported as not
-    /// elaborated yet.
+    /// error at each `@`, whose `line:column` the rule follows; or refuses it
+    /// with one error for each `@` and no other, a syntax error among them.
     enum Ours {
         Read,
         Refuses(&'static str),
         Reports(&'static [&'static str]),
-        Unread(&'static [&'static str]),
     }
     const READS: Reference = Reference {
         refuses: false,
@@ -4257,7 +4273,7 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
                 "endmodule\n",
             ),
             Language::SystemVerilog,
-            Ours::Unread(&["the range of a `PATHPULSE$` specparam"]),
+            Ours::Read,
             READS,
             READS,
         ),
@@ -4499,27 +4515,6 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
                     ));
                 }
             }
-            Ours::Unread(items) => match result {
-                Err(error) => {
-                    let reported = error.lines().collect::<Vec<_>>();
-                    let complete = reported.len() == items.len()
-                        && reported
-                            .iter()
-                            .all(|line| line.contains("is not elaborated yet"))
-                        && items
-                            .iter()
-                            .all(|item| error.contains(&format!("{item}{SECTION}")));
-                    if !complete {
-                        failures.push(format!(
-                            "specify block case {index}: iapyx reports otherwise than the unread \
-                             items {items:?}: {error}"
-                        ));
-                    }
-                }
-                Ok(lines) => failures.push(format!(
-                    "specify block case {index}: iapyx read the program whole: {lines:?}"
-                )),
-            },
         }
         let source = work.path().join(format!(
             "case{index}.{}",
@@ -5093,6 +5088,13 @@ fn module_paths_are_read_as_clause_30_gives_them_beside_the_references() {
 /// pulse style or a showcancelled declaration after a path to its output
 /// (§30.7.4.1, §30.7.4.2). A specparam that names other than the first
 /// terminals of a path is ignored by all three (§30.7.1).
+///
+/// A range before the names of a `PATHPULSE$` specparam,
+/// `specparam [3:0] PATHPULSE$a$y = (2, 9)`, the three read, in the block
+/// and in the body of the module, and elaboration gives no limit its width
+/// (§3.12; IEEE 1800 §6.20.5). A bound of it that is no constant integer is
+/// refused by Verilator, in the body of the module, and by elaboration,
+/// as the range of any specparam is; Icarus Verilog reads it.
 #[test]
 fn pulse_control_is_read_as_clause_30_7_gives_it_beside_the_references() {
     enum Ours {
@@ -5155,6 +5157,43 @@ fn pulse_control_is_read_as_clause_30_7_gives_it_beside_the_references() {
             Ours::Holds(&["(a => y) = (10) ((3 + 1) * 2)"]),
             SILENT,
             IGNORED,
+        ),
+        (
+            "(a => y) = 12; (b => y) = 10;\n\
+             specparam [3:0] PATHPULSE$a$y = (2, 9), PATHPULSE$ = 3;",
+            Ours::Holds(&["(a => y) = (12) (2, 9)", "(b => y) = (10) (3)"]),
+            SILENT,
+            IGNORED,
+        ),
+        (
+            "endspecify specparam [3:0] PATHPULSE$a$y = (1, 2);\n\
+             specify (a => y) = 5; (b => y) = 6;",
+            Ours::Holds(&["(a => y) = (5) (1, 2)", "(b => y) = (6)"]),
+            SILENT,
+            IGNORED,
+        ),
+        (
+            "endspecify specparam [@a:0] PATHPULSE$ = (1, 2);\n\
+             specify (a => y) = 5;",
+            Ours::Refuses(
+                "`a` is a variable: a constant expression may only read parameters, localparams, \
+                 specparams",
+            ),
+            SILENT,
+            (
+                false,
+                "Expecting expression to be constant, but variable isn't const: 'a'",
+            ),
+        ),
+        (
+            "endspecify specparam [@2.5:0] PATHPULSE$a$y = (1, 2);\n\
+             specify (a => y) = 5;",
+            Ours::Refuses("`real` is not an integer"),
+            SILENT,
+            (
+                false,
+                "Value too wide for 32-bits expected in this context 2.5",
+            ),
         ),
         (
             "(a => y) = 10; specparam PATHPULSE$ = (3, 4) @+ 7;",
@@ -13121,6 +13160,229 @@ endmodule"#;
             ],
             "{simulator} {version}"
         );
+    }
+}
+
+/// An operator expression as the actual of an instance array binds by bit,
+/// as a name does (IEEE 1364-2005 clause 7, §12.1; IEEE 1800 §23.3.3,
+/// §28.3.6): as wide as the port, every element takes it whole, and as wide
+/// as the port times the elements, each takes its share, the element of the
+/// left bound as written taking the most significant bits. The width is the
+/// self-determined one (IEEE 1364-2005 §5.4.1; IEEE 1800 §11.6.1), so the
+/// expression is evaluated once, at its own width, and its bits are
+/// distributed. Icarus Verilog 13.0 and Verilator 5.054 read each form so,
+/// in Verilog-2005 and in SystemVerilog, and refuse an actual of another
+/// width as elaboration does; what they print is pinned beside the
+/// connections elaboration gives each element. A real operand leaves the
+/// expression with no bits: elaboration reports it as not elaborated yet,
+/// Verilator refuses the connection, and Icarus Verilog compiles the program
+/// and stops its model on an assertion of its own; the record has the row.
+/// Measured on 2026-12-27.
+#[test]
+fn an_operator_expression_as_an_actual_of_an_instance_array_binds_as_the_references_bind_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "instance-array-operator-expression");
+    let program = r#"module pair(input [1:0] b, output [1:0] z); assign z = ~b; endmodule
+module top;
+  reg a, b, e;
+  reg [1:0] c, d, m, n;
+  wire [1:0] y1, y2, y3, y4, y5, y6, y7, y8, y9;
+  wire [3:0] z;
+  buf g1[1:0] (y1, a + b);
+  buf g2[1:0] (y2, a == b);
+  buf g3[1:0] (y3, c + d);
+  buf g4[1:0] (y4, c << a);
+  buf g5[1:0] (y5, ~c);
+  buf g6[1:0] (y6, e ? m : n);
+  buf g7[1:0] (y7, {a, n[0]} | c);
+  buf g8[1:0] (y8, {c & d});
+  and g9[1:0] (y9, c & d, c);
+  pair p[1:0] (.b({c + d, {c & d}}), .z(z));
+  initial begin
+    a = 1; b = 1; e = 1; c = 2'b01; d = 2'b11; m = 2'b10; n = 2'b01;
+    #1 $display("y1=%b y2=%b y3=%b y4=%b y5=%b y6=%b y7=%b y8=%b y9=%b z=%b", y1, y2, y3, y4, y5, y6, y7, y8, y9, z);
+    a = 0; b = 0; e = 0; c = 2'b10; d = 2'b01; m = 2'b11; n = 2'b01;
+    #1 $display("y1=%b y2=%b y3=%b y4=%b y5=%b y6=%b y7=%b y8=%b y9=%b z=%b", y1, y2, y3, y4, y5, y6, y7, y8, y9, z);
+  end
+endmodule"#;
+    const PRINTED: [&str; 2] = [
+        "y1=00 y2=11 y3=00 y4=10 y5=10 y6=10 y7=11 y8=01 y9=01 z=1110",
+        "y1=00 y2=11 y3=11 y4=10 y5=01 y6=01 y7=11 y8=00 y9=00 z=0011",
+    ];
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let parsed = language.parse(program);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+        let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete(), "{}", found.render());
+        // As wide as the port: the expression itself, to each element.
+        for (gate, expression) in [("g1", "a + b"), ("g2", "a == b")] {
+            for element in [0, 1] {
+                assert_eq!(
+                    connections_of(&found, &format!("top.{gate}[{element}]")),
+                    [format!("y{}[{element}]", &gate[1..]), expression.to_owned()],
+                    "{language:?}"
+                );
+            }
+        }
+        // As wide as the port times the elements: a select of the
+        // expression per element, from its least significant bit.
+        for (index, expression) in [
+            (3, "c + d"),
+            (4, "c << a"),
+            (5, "~c"),
+            (6, "e ? m : n"),
+            (7, "{a, n[0]} | c"),
+        ] {
+            for element in [0, 1] {
+                assert_eq!(
+                    connections_of(&found, &format!("top.g{index}[{element}]")),
+                    [
+                        format!("y{index}[{element}]"),
+                        format!("({expression})[{element}]")
+                    ],
+                    "{language:?}"
+                );
+            }
+        }
+        assert_eq!(
+            connections_of(&found, "top.g8[1]"),
+            ["y8[1]", "(c & d)[1]"],
+            "{language:?}"
+        );
+        assert_eq!(
+            connections_of(&found, "top.g8[0]"),
+            ["y8[0]", "(c & d)[0]"],
+            "{language:?}"
+        );
+        assert_eq!(
+            connections_of(&found, "top.g9[1]"),
+            ["y9[1]", "(c & d)[1]", "c[1]"],
+            "{language:?}"
+        );
+        assert_eq!(
+            connections_of(&found, "top.g9[0]"),
+            ["y9[0]", "(c & d)[0]", "c[0]"],
+            "{language:?}"
+        );
+        // A port of two bits takes a whole part of the concatenation for
+        // its share.
+        assert_eq!(connections_of(&found, "top.p[1]"), ["c + d", "z[3:2]"]);
+        assert_eq!(connections_of(&found, "top.p[0]"), ["c & d", "z[1:0]"]);
+
+        let source = work.path().join("case0.v");
+        fs::write(&source, program).expect("the source");
+        for (simulator, _, version) in &references {
+            let printed = match *simulator {
+                "iverilog" if language == Language::Verilog2005 => {
+                    run_iverilog_as("-g2005", &source, work.path(), 0)
+                }
+                "iverilog" => run_iverilog(&source, work.path(), 0),
+                _ if language == Language::Verilog2005 => {
+                    run_verilator_as(Some("1364-2005"), &source, work.path(), 0)
+                }
+                _ => run_verilator(&source, work.path(), 0),
+            }
+            .unwrap_or_else(|error| panic!("{simulator} {version} reads the program: {error}"));
+            assert_eq!(
+                lines(&printed),
+                PRINTED,
+                "{simulator} {version}, {language:?}: binds an operator expression otherwise; make                  the record in docs/elaboration-coverage.md again"
+            );
+        }
+    }
+
+    // An actual of another width is refused by both references and by
+    // elaboration, once at the connection.
+    let program = r#"module top;
+  reg [2:0] a, b;
+  wire [1:0] y1;
+  buf g1[1:0] (y1, a & b);
+  initial begin
+    a = 3'b101; b = 3'b011; #1 $display("y1=%b", y1);
+  end
+endmodule"#;
+    let source = work.path().join("case1.v");
+    fs::write(&source, program).expect("the source");
+    let errors =
+        errors_without_notes(program, Language::Verilog2005).expect("the parser reads the program");
+    assert_eq!(
+        errors,
+        [(
+            "4:20".to_owned(),
+            "a terminal of a gate array of 2 gates takes `1` bit, to each gate, or `2` bits, split \
+             between them, and `a & b` has 3"
+                .to_owned()
+        )]
+    );
+    let model = work.path().join("case1.vvp");
+    for (simulator, _, version) in &references {
+        let refusal = match *simulator {
+            "iverilog" => "Expression width 3 does not match width 2 of logic gate array",
+            _ => {
+                "Gate primitive connection expects 2 bits or 1 bit on the gate port, but the \
+                 connection generates 3 bits"
+            }
+        };
+        let flags = reference_flags(simulator, Language::Verilog2005);
+        let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+        assert!(
+            !accepted && printed.contains(refusal),
+            "{simulator} {version} reads the program otherwise than docs/elaboration-coverage.md \
+             records; make the record again: {printed}"
+        );
+    }
+
+    // A real operand gives the expression no bits. Elaboration reports the
+    // actual as not elaborated yet, Verilator refuses the connection for its
+    // 64 bits, and Icarus Verilog compiles the program and stops its model
+    // on an assertion of its own.
+    let program = r#"module top;
+  wire [1:0] a, two;
+  real q;
+  buf b[1:0] (two, q + a);
+  initial $display("two=%b", two);
+endmodule"#;
+    let source = work.path().join("case2.v");
+    fs::write(&source, program).expect("the source");
+    let errors =
+        errors_without_notes(program, Language::Verilog2005).expect("the parser reads the program");
+    assert_eq!(
+        errors,
+        [(
+            "4:20".to_owned(),
+            "an actual of an instance array of another kind, `q + a` (IEEE 1364-2005 clauses 7, 8, \
+             §12.1; IEEE 1800 clauses 23, 28, 29) is not elaborated yet"
+                .to_owned()
+        )]
+    );
+    for (simulator, _, version) in &references {
+        if *simulator == "verilator" {
+            let flags = reference_flags(simulator, Language::Verilog2005);
+            let model = work.path().join("case2.vvp");
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            assert!(
+                !accepted
+                    && printed.contains(
+                        "Gate primitive connection expects 2 bits or 1 bit on the gate port, but \
+                         the connection generates 64 bits"
+                    ),
+                "{simulator} {version} reads the program otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {printed}"
+            );
+            continue;
+        }
+        match run_iverilog_as("-g2005", &source, work.path(), 2) {
+            Err(error) if error.contains("vvp did not end cleanly") => {}
+            Err(error) => panic!(
+                "{simulator} {version} reads the program otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {error}"
+            ),
+            Ok(printed) => panic!(
+                "{simulator} {version} runs the program otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {printed}"
+            ),
+        }
     }
 }
 

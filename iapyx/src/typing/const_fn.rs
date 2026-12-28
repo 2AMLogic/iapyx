@@ -1040,9 +1040,7 @@ impl<'a> Evaluator<'a> {
                 ))
             })
             .collect();
-        let return_type = self
-            .in_scope(declaring_scope)
-            .function_return_type(function);
+        let return_type = self.function_return_type_in(declaring_scope, function);
         if return_type == DataType::Error {
             return None;
         }
@@ -1094,10 +1092,7 @@ impl<'a> Evaluator<'a> {
     ) -> Evaluated {
         let range = node.text_range();
         let lexical = FunctionScope::new(self.scope, function);
-        let declaring_scope = lexical.resolver();
-        let return_type = self
-            .in_scope(declaring_scope)
-            .function_return_type(function);
+        let return_type = self.function_return_type_in(lexical.resolver(), function);
         if return_type == DataType::Error {
             return Self::poison();
         }
@@ -1129,6 +1124,17 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
+    }
+
+    /// [`Self::function_return_type`] of `function`, read where the function
+    /// declares its names rather than where it is called.
+    fn function_return_type_in(
+        &mut self,
+        declaring_scope: &dyn Resolver,
+        function: &ast::FunctionDecl,
+    ) -> DataType {
+        self.in_scope(declaring_scope)
+            .function_return_type(function)
     }
 
     /// A constant function called one level deeper than the limit allows.
@@ -1423,9 +1429,7 @@ impl<'a> Evaluator<'a> {
         range: TextRange,
     ) -> Option<MatchedArguments> {
         let ports: Vec<ast::TfPort> = function.ports().collect();
-        let actuals = validate::match_arguments(name, &ports, args, range)
-            .map_err(|(range, message)| self.diags.error(range, message))
-            .ok()?;
+        let actuals = self.matched_actuals(name, &ports, args, range)?;
         let lexical = FunctionScope::new(self.scope, function);
         let port_types = self.port_types(function, &ports, lexical.resolver(), range)?;
         Some(MatchedArguments {
@@ -1433,6 +1437,21 @@ impl<'a> Evaluator<'a> {
             actuals,
             port_types,
         })
+    }
+
+    /// The argument written for each port, `None` where its default applies,
+    /// or `None` altogether after the diagnostic of a call that does not
+    /// match its ports.
+    fn matched_actuals(
+        &mut self,
+        name: &str,
+        ports: &[ast::TfPort],
+        args: Option<&ast::ArgList>,
+        range: TextRange,
+    ) -> Option<Vec<Option<ast::Arg>>> {
+        validate::match_arguments(name, ports, args, range)
+            .map_err(|(range, message)| self.diags.error(range, message))
+            .ok()
     }
 
     /// Read the arguments [`Self::match_arguments`] placed, in the order of
@@ -1972,6 +1991,13 @@ impl<'a> Frame<'a> {
             bound: RefCell::new(Vec::new()),
         }
     }
+
+    /// [`Self::declarations`] of a signature, on the heap: a call the body
+    /// makes while its argument types are read resolves its own, and each
+    /// level of that recursion holds one.
+    fn signature(site: &'a dyn Resolver, function: &ast::FunctionDecl) -> Box<Self> {
+        Box::new(Self::declarations(site, function, FrameMode::Signature))
+    }
 }
 
 impl Frame<'_> {
@@ -2107,9 +2133,7 @@ impl Frame<'_> {
     ) -> Result<(), ()> {
         let range = decl.syntax().text_range();
         if let Some(parameters) = self.parameters.get(&range).cloned() {
-            for (name, binding) in parameters {
-                self.bind(&name, Local::ConstantOrType(binding));
-            }
+            self.rebind_parameters(&parameters);
             return Ok(());
         }
         let (signing, written) = self.read_declarations(evaluator, |inner| {
@@ -2128,25 +2152,64 @@ impl Frame<'_> {
             .as_ref()
             .filter(|_| declares_enum(decl.syntax()).is_some())
         {
-            bind_enum_names(ty, |name, binding| {
-                self.bind(name, Local::ConstantOrType(binding.clone()));
-                parameters.push((name.to_owned(), binding));
-            });
+            self.declare_parameter_enum(ty, &mut parameters);
         }
         for assign in decl.assignments() {
-            let (name, binding) = self
-                .read_declarations(evaluator, |inner| {
-                    inner.parameter(&assign, written.as_ref(), signing, decl.is_type())
-                })
-                .ok_or(())?;
-            if mode == FrameMode::CheckDeclarations {
-                parameters.push((name.clone(), binding.clone()));
-            }
-            self.bind(&name, Local::ConstantOrType(binding));
+            self.declare_parameter(
+                evaluator,
+                &assign,
+                written.as_ref(),
+                signing,
+                decl.is_type(),
+                (mode == FrameMode::CheckDeclarations).then_some(&mut parameters),
+            )?;
         }
         if mode == FrameMode::CheckDeclarations {
             Rc::make_mut(&mut self.parameters).insert(range, parameters);
         }
+        Ok(())
+    }
+
+    /// Binds again, in the scopes of the execution, the parameters resolved
+    /// for a declaration when its declarations were checked.
+    fn rebind_parameters(&mut self, parameters: &[(String, Binding)]) {
+        for (name, binding) in parameters {
+            self.bind(name, Local::ConstantOrType(binding.clone()));
+        }
+    }
+
+    /// Binds the names of an enum written as the type of a parameter
+    /// declaration: the function's before a value reads them (IEEE 1800-2017
+    /// §6.19).
+    fn declare_parameter_enum(&mut self, ty: &DataType, parameters: &mut Vec<(String, Binding)>) {
+        bind_enum_names(ty, |name, binding| {
+            self.bind(name, Local::ConstantOrType(binding.clone()));
+            parameters.push((name.to_owned(), binding));
+        });
+    }
+
+    /// One assignment of a parameter declaration of the body, read among the
+    /// declarations before it. It is recorded in `parameters` when the
+    /// declarations are checked.
+    fn declare_parameter(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        assign: &ast::ParamAssign,
+        written: Option<&DataType>,
+        signing: Option<Sign>,
+        is_type: bool,
+        mut parameters: Option<&mut Vec<(String, Binding)>>,
+    ) -> Result<(), ()> {
+        let Some(parameter) = self.read_declarations(evaluator, |inner| {
+            inner.parameter(assign, written, signing, is_type)
+        }) else {
+            return Err(());
+        };
+        let (name, binding) = parameter;
+        if let Some(parameters) = &mut parameters {
+            parameters.push((name.clone(), binding.clone()));
+        }
+        self.bind(&name, Local::ConstantOrType(binding));
         Ok(())
     }
 

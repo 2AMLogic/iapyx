@@ -25,7 +25,7 @@ use iapyx::typing::{
     Evaluator, MapScope, Member, Options, PackedArrayType, Range, Resolver, Sign, StructType,
     Value, VectorType,
 };
-use iapyx_syntax::Language;
+use iapyx_syntax::{Language, SyntaxNode};
 use iapyx_value::Vec4;
 
 fn vector(element: ElementType, sign: Sign, dims: &[Range]) -> DataType {
@@ -10001,6 +10001,94 @@ fn nested_assignment_patterns_are_bounded_in_depth() {
     );
     assert_eq!(eval_sv(&wide, &first).to_i128(), Some(1));
     assert_eq!(eval_sv(&wide, &second).to_i128(), Some(2));
+}
+
+/// Each pair of grouping parentheses before an assignment pattern or a
+/// sized `new`, and the construct itself, is one level of nesting, and one
+/// walk reads either (IEEE 1800-2017 §10.9, §7.5.1): a limit that holds
+/// them reaches the construct, whose operands are one level deeper again,
+/// and one that does not leaves the expression to its ordinary evaluation,
+/// which reports the limit at the whole expression.
+#[test]
+fn a_grouped_pattern_and_a_grouped_new_are_bounded_in_depth_alike() {
+    let scope = scope_of_sv("int a[2]; int d[];");
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    let (array, dynamic) = (ty("a"), ty("d"));
+    let limit = |levels: u32| format!("the expression nests deeper than {levels} levels");
+    let runtime =
+        "`new` gives a dynamic array its elements at run time, and a constant expression \
+                   outside a constant function cannot hold it";
+    for parens in 0..=3u32 {
+        let grouped = |text: &str| {
+            expr_sv(&format!(
+                "{}{text}{}",
+                "(".repeat(parens as usize),
+                ")".repeat(parens as usize)
+            ))
+        };
+        let read = |node: &SyntaxNode, target: &DataType, max_depth: u32, want: bool| {
+            let options = Options {
+                max_depth,
+                ..Options::default()
+            };
+            let mut diagnostics = Diagnostics::new();
+            let mut evaluator = Evaluator::with_options(&scope, &mut diagnostics, options);
+            let value = if want {
+                evaluator.evaluate(node, Some(target))
+            } else {
+                evaluator.check_assignment(node, target);
+                None
+            };
+            (value.is_some(), diagnostics.messages())
+        };
+        let (pattern, new) = (grouped("'{1, 2}"), grouped("new[2]"));
+        // The construct is beyond the limit, whichever is written.
+        for max_depth in 0..=parens {
+            for (node, target, want) in [
+                (&pattern, &array, true),
+                (&new, &dynamic, true),
+                (&new, &dynamic, false),
+            ] {
+                assert_eq!(
+                    read(node, target, max_depth, want),
+                    (false, vec![limit(max_depth)]),
+                    "{parens} grouping levels, a limit of {max_depth}, a value: {want}"
+                );
+            }
+        }
+        // The construct is reached at the last level, and its operand is one deeper.
+        assert_eq!(
+            read(&pattern, &array, parens + 1, true),
+            (false, vec![limit(parens + 1)]),
+            "{parens} grouping levels, a limit of {}",
+            parens + 1
+        );
+        assert_eq!(
+            read(&pattern, &array, parens + 2, true),
+            (true, vec![]),
+            "{parens} grouping levels, a limit of {}",
+            parens + 2
+        );
+        // Outside a constant function a `new` that is read gives no value, and is typed alone.
+        assert_eq!(
+            read(&new, &dynamic, parens + 1, true),
+            (false, vec![runtime.to_owned()]),
+            "{parens} grouping levels, a limit of {}",
+            parens + 1
+        );
+        assert_eq!(
+            read(&new, &dynamic, parens + 1, false),
+            (false, vec![limit(parens + 1)]),
+            "{parens} grouping levels, a limit of {}",
+            parens + 1
+        );
+        assert_eq!(
+            read(&new, &dynamic, parens + 2, false),
+            (false, vec![]),
+            "{parens} grouping levels, a limit of {}",
+            parens + 2
+        );
+    }
 }
 
 /// The declarations of a module body, and the diagnostics reading them

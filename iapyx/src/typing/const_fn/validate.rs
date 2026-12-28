@@ -992,7 +992,7 @@ fn check_header(node: &SyntaxNode, locals: &[(String, Local)]) -> Result<(), Bod
                 // The selects of the path read names of their own.
                 pending.extend(node.children());
             }
-            ATTRIBUTE => {}
+            ATTRIBUTE | REJECTED_PORT_DEFAULT => {}
             // A bare key may name a struct member, as in the body.
             PATTERN_ITEM => {
                 let item = ast::PatternItem::from_syntax(node);

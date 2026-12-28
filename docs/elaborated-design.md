@@ -46,8 +46,11 @@ its escape sequences decoded, or a time literal); a reference to an
 object; a scope of the design, which the argument of a system task that
 takes a module names, `$dumpvars(0, top.u)`, and which is no value; a
 unary, binary or conditional operator over its operands; a
-concatenation or a replication; a select of a name, of a concatenation or of
-a replication (a bit, a part, or the indexed `+:` and `-:` forms); a call,
+concatenation or a replication; a select of a name, of another select, of
+a concatenation, of a replication, of an operator expression or of a call
+(a bit, a part, or the indexed `+:` and `-:` forms), the last two the share
+of an actual that an instance array splits, counting from the least
+significant bit of the base's value; a call,
 of a system task or function by the name after the `$`, or of a task or a
 function of the design by its index, with its actuals in the order the
 declaration lists its arguments, the index being the subroutine of the
@@ -88,7 +91,23 @@ A continuous assignment is one process per statement, holding each of its
 declaration assignment (`wire w = a;`, `reg r = 0;`) is a continuous
 assignment for a net (IEEE 1364-2005 §6.1). A variable declaration
 uses `Construct::VariableInit` so the kernel can apply its assignment
-before starting procedural blocks (see [scheduling §S4](specs/scheduling.md#s4-initial-values-before-any-process--standard)). The value of a variable initializer, of the initializer of a `for` header's declaration and of a blocking or a nonblocking assignment shall be assignment-compatible with the type of the target (IEEE 1800 §6.22, §7.6): the type of the target is read from the lowered object, an element or a slice of an unpacked array, and the type of the value by the typing layer's evaluator in the scope of the assignment, which also reports a type error inside the value that lowering does not, such as a select of a `real` or an unpacked array as an operand of a concatenation. A scalar into an unpacked array, an unpacked array into a scalar and arrays of different lengths are errors at the value, and the statement or the initializer is held as it is written. A call the evaluator cannot read as a constant function has the type its function returns, and what the evaluator reports of the callee's own declarations stays with the callee. Braces whose value is assigned to an unpacked array are an unpacked array concatenation (IEEE 1800 §10.10), reported as not elaborated yet and not lowered as a concatenation of bits. A gate instantiation is one instance of the gate's built-in
+before starting procedural blocks (see [scheduling §S4](specs/scheduling.md#s4-initial-values-before-any-process--standard)). The value of a variable initializer, of the initializer of a `for` header's declaration and of a blocking or a nonblocking assignment shall be assignment-compatible with the type of the target (IEEE 1800 §6.22, §7.6): the type of the target is read from the lowered object, an element or a slice of an unpacked array, and the type of the value by the typing layer's evaluator in the scope of the assignment, which also reports a type error inside the value that lowering does not, such as a select of a `real` or an unpacked array as an operand of a concatenation. A scalar into an unpacked array, an unpacked array into a scalar and arrays of different lengths are errors at the value, and the statement or the initializer is held as it is written.
+
+A procedural or continuous assignment target consumes one dimension per select
+(IEEE 1800 §11.5.1), starting with unpacked dimensions, then packed dimensions.
+An integer atom allows one more select for its bits (§7.4.1). Thus
+`pk[1][2][0]` for `logic [1:0][3:0] pk` and `v[1][0]` for `logic [3:0] v`
+are errors at the target. A hierarchical target is checked once its name
+resolves.
+
+Indexing a `string` selects a byte (§6.16). As in a constant function,
+iapyx accepts assignments to a bit or part of that byte, such as
+`s[0][0] = 0;` and `s[1][3:0] += 3;`. Icarus Verilog 13.0 rejects both
+writes. Verilator 5.054 accepts both during linting. The
+[differential test record](elaboration-coverage/disagreements/1168-string-byte-writes.md)
+gives the cases and their results.
+
+A call the evaluator cannot read as a constant function has the type its function returns, and what the evaluator reports of the callee's own declarations stays with the callee. Braces whose value is assigned to an unpacked array are an unpacked array concatenation (IEEE 1800 §10.10), reported as not elaborated yet and not lowered as a concatenation of bits. A gate instantiation is one instance of the gate's built-in
 definition and one process per instance, with the gate's drive strength
 and delay on the process and its terminals, in order, on the instance.
 
@@ -270,12 +289,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   than 1048576 bits in its own words, holds a zero for a literal it
   refuses, of no bits and of 1048576 bits for those two and of 32
   otherwise, and warns of a literal with more digits than its size keeps,
-  which the constant evaluator does not. A
-  string's escape
-  sequences are read by one reader, `iapyx_syntax::string::unescape`,
-  which the typing layer, expression elaboration, the plan's constant
-  evaluation and the preprocessor's `` `elsif `` expression all use, so no
-  two stages disagree on what a literal holds. `\n`, `\t`, `\\`, `\"` and
+  which the constant evaluator does not. The typing layer, expression
+  elaboration and the plan's constant evaluation all read a string's
+  escape sequences through `iapyx_syntax::string::unescape`, so they
+  agree on what a literal holds. `\n`, `\t`, `\\`, `\"` and
   the octal `\ddd` are IEEE 1364-2005 §2.6.1; `\v`, `\f`, `\a` and `\xhh`,
   one or two hexadecimal digits, are IEEE 1800-2017 §5.9.2, as is a
   backslash that ends a line and continues the string on the next. Every
@@ -343,8 +360,15 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   The declared right bound of a packed vector
   is its least significant bit; a size-only instance array `[N]` has
   the bounds `[0:N-1]`. The bits are read of a name, a select of a name,
-  a concatenation, a replication or an integer literal (IEEE 1800 §23.3.3,
-  §28.3.6, numbered as Verilator 5.054 cites them). An input can have a
+  a concatenation, a replication, an integer literal, an operator
+  expression, a call or a select of a name that is no select of a single
+  packed vector (IEEE 1800 §23.3.3, §28.3.6, numbered as Verilator 5.054
+  cites them). An operator expression is as wide as its self-determined
+  type, which the typing layer reads as the actual is lowered (IEEE
+  1364-2005 §5.4.1; IEEE 1800 §11.6.1); a share of it is a select of the
+  expression from its least significant bit, a zero-based descending
+  vector as the result of an indexed part select is, so the expression is
+  evaluated once, at its own width. An input can have a
   variable integral bit index or indexed part-select base. A non-integral
   select operand is reported at its source and leaves the connection empty
   on every element. Splitting an indexed part select on an input preserves
@@ -353,19 +377,55 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   The elaborator reports a variable select once and leaves the destination
   unconnected for every element. The width of a port is
   the one its instance gives it, so an override reaches it. An actual of
-  another width is an error at the connection, reported once for the
-  array, and the port or the terminal is left unconnected. Both references
+  another width, an operator expression or a call included, is an error at
+  the connection, reported once for the array, and the port or the
+  terminal is left unconnected. Both references
   reject a two-bit actual on a four-element module array with scalar ports.
   For a three-bit actual on a one-element module array with a scalar port,
   Icarus Verilog 13.0 warns and truncates. Elaboration follows Verilator
   5.054 and rejects it. An unpacked formal port is reported and left
   unconnected. A scalar wire cannot be selected. A wire declared `[0:0]`
-  can be selected at index zero. An
-  operator expression or a call as the actual is read by both references
-  and reported here as not elaborated yet: the bits a process expression
-  holds are not known until it is typed. Selects of unpacked array words
-  or multidimensional packed values, and part selects with reversed or
-  out-of-range bounds, are reported and left unconnected.
+  can be selected at index zero. A
+  call as the actual is read so too, as wide as the self-determined type
+  of the value its function returns, a system function among them (IEEE
+  1364-2005 §10.3; IEEE 1800 §13.4), and a share of it is a select of the
+  call from its least significant bit, so the function is called once, at
+  the width of its result. A user function supplies its declared result
+  range. For a result declared `[0:1]`, the elements of `buf b[1:0]`
+  read `f(x)[0]` and `f(x)[1]`, respectively. Each argument is checked
+  against its elaborated formal, including a whole unpacked array or a
+  fixed slice such as `x[1:2]` for a two-element input.
+  A select of a name that is no select of a single
+  packed vector is read the same way, as one unsigned vector as wide as
+  its type: a word of an unpacked array with every dimension indexed, a
+  packed select of such a word, a word selected with a variable index on
+  an input, or a slice of a multidimensional packed value (IEEE 1364-2005
+  §5.2.1; IEEE 1800 §11.5.1), and a share of it names its bits by the
+  packed indices the declaration leaves, in their direction: `words[0][5]`
+  and `words[0][4]` of a word declared `[5:4]`. A gate or module array can
+  drive a packed select of a word. For `wire [7:4] words [0:1]`, the outputs
+  of `buf b[1:0](words[0][6:5], a)` connect to `words[0][6]` and
+  `words[0][5]` in that order. A share that does not start
+  and end between the elements of a multidimensional value is a
+  concatenation of selects of them. An indexed part select with a variable
+  base keeps the written base and uses the packed dimensions of its result.
+  For `logic [4:3][2:1] p`, `p[idx +: 1]` has the word type `logic [2:1]`,
+  so the two bits are `p[idx +: 1][2]` and `p[idx +: 1][1]`.
+  The elements of an array share one evaluation of an actual that
+  calls a function: the actual is lowered once, and the connections of the
+  elements are that one expression, or select from it, by its `ExprId`. A task, or a function declared `void`,
+  called as an actual is the error of the call alone (§13.4.1), and an
+  expression elaboration could not read is not reported of the connection
+  again. An operator expression or a call whose type is no integral one,
+  as one with a real operand or a function that returns a real is, an
+  unpacked array whole or with a dimension left unindexed are reported and
+  left unconnected. When splitting a part select of a single packed vector,
+  the elaborator reports reversed or out-of-range bounds and leaves the
+  connection empty. For a partly out-of-range input select of an array word,
+  the connections preserve the written select. With `wire [4:1] words [0:0]`,
+  the two elements of `buf b[1:0](y, words[0][5:4])` read `words[0][5:4][1]`
+  and `words[0][5:4][0]`. Icarus Verilog 13.0 reads `x1` when the word
+  holds `4'b1010`.
   An array of several dimensions is a syntax error
   read as Verilog-2005, as Icarus Verilog 13.0 refuses it under `-g2005`,
   and is reported as not supported read as IEEE 1800.
@@ -533,6 +593,25 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   including through a nested call, is read. When a `defparam` changes the
   hierarchy, function uses come from the final hierarchy and from resolving
   the targets and values of the applied overrides.
+- **`defparam` dependencies.** The hierarchy is elaborated once with the
+  defparams collected, and then again with their values applied; a value is
+  read in the scope the defparam stands in, as a constant expression of the
+  parameters there (IEEE 1364-2005 §12.2.1; IEEE 1800 §23.10.2). After each
+  pass the defparams are resolved again in the hierarchy the pass left, and
+  a value that changed is applied in another pass, until none changes: a
+  defparam whose value reads a parameter another defparam sets takes the
+  final value of that parameter, `defparam m.P = 7;` with `defparam u.W =
+  P + 1;` in `m` giving `W = 8`, as both references read it. A defparam in
+  a scope the defparams removed keeps the target and the value it had. A
+  cycle of defparams, each reading a parameter another sets, directly or
+  through a parameter, is an error with code `parameter` at each defparam
+  of the cycle, `` `P` is defined in terms of itself: a recursive parameter
+  reference `` (IEEE 1364-2005 §12.2.2); a defparam that only reads a
+  parameter of the cycle reports nothing. The hierarchy is rebuilt on each
+  applying pass, with a limit of one pass per defparam plus a final
+  convergence check. A chain whose hierarchy grows with its length can
+  therefore take quadratic work. An assignment still changing at the
+  limit reports that its target or value did not settle.
 - **Tasks and functions.** A task or a function declared in a module, or in
   a generate block, is a subroutine of each instance (IEEE 1364-2005
   clause 10; IEEE 1800 clause 13). Its name shares the namespace of the
@@ -580,7 +659,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   read at `P` in all three.
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
   records how the pinned references handle each call.
-  A default on an `output`, an `inout` or a `ref` argument is not read. A
+  A default on an `output`, an `inout` or a `ref` argument is read as the
+  default of an input is (IEEE 1800 §13.5.3), and a call that leaves the
+  argument out passes it as its actual; where a call passes it, the
+  default is checked as an actual of its direction is (§13.5.1, §13.5.2),
+  so a constant in place of an lvalue or of a variable is an error at the
+  default, and a default no call passes is not read. A
   variable or an event the body declares is an object of the scope of the
   subroutine, `top.f.c` for a `c` declared in `f`. An initializer of a
   variable the body declares, `int c = 0`, is the blocking assignment the
@@ -647,7 +731,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   a call with no arguments. A named argument binds to the argument of its
   name, and the call holds its actuals in the order the declaration lists
   its arguments. An argument a call leaves out takes the default of its
-  declaration (IEEE 1800 §13.5.4): by position, `f(5)`, by name,
+  declaration (IEEE 1800 §13.5.3), for an `output`, an `inout` or a `ref`
+  argument as for an `input`: by position, `f(5)`, by name,
   `f(.c(7))`, with an empty argument, `f(, 6)`, an empty named argument,
   `f(1, .b())`, or a comma that ends the list, `f(5, 6,)`, which both
   references read as an argument left out; the call holds the default as
@@ -658,7 +743,14 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   errors at the call. Read as Verilog-2005, a default value is a syntax
   error at the default, reported with the declaration whether or not a
   call reaches the subroutine, as Icarus Verilog refuses it where Verilator
-  reads it. An actual of an output or an inout argument shall
+  reads it. A default value written after a port the body of a task or a
+  function declares, `task t; input a = 1;` and `output q = a;` alike, is
+  a syntax error at the default in either language, reported with the
+  declaration in the same places: only a declaration of the ANSI style
+  takes a default (IEEE 1800-2017 §13.5.3), and the argument has no
+  default, as Icarus Verilog 13.0 refuses it where Verilator reads the
+  declaration and takes no default from it. An actual of an output or an
+  inout argument shall
   be an lvalue, of a `ref` argument a variable, for a task and for a
   function alike, where Icarus Verilog 13.0 refuses an output, an inout
   or a `ref` argument of a function and Verilator 5.054 reads it. The
@@ -680,7 +772,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   task of the design, a function declared `void` and a system task are
   read, and so are they in the step of a `for` header, alone or in a list,
   in SystemVerilog (IEEE 1800 §12.7.1 and A.6.8), which Verilator 5.054
-  runs and Icarus Verilog 13.0 refuses with a syntax error. A function
+  runs and Icarus Verilog 13.0 refuses with a syntax error. A system
+  timing check called as a statement, `initial $setup(a, b, 1);` or
+  `$setup;`, is an error at its name with the code `timing_check`, in each
+  of those places: a specify block alone holds it (IEEE 1364-2005
+  clause 15; IEEE 1800 §31.2, A.7.5.1), and both references refuse it
+  with a syntax error. A function
   calls no task (§13.4), so in the body of a function a task of the design,
   called as a statement or in that step, is one error at the call, in
   Verilog-2005 and in SystemVerilog, but for a call in a
@@ -1017,8 +1114,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   Anything else is an error, and a declaration that is reported gives nothing
   to an instance: a name declared twice under the code `duplicate`, a terminal
   or an output nothing declares under `undeclared`, and what breaks a rule
-  of clause 30 under `path`. The range of a specparam declaration
-  that gives pulse limits is reported as not elaborated yet. Neither
+  of clause 30 under `path`. A range written before the names of a specparam
+  declaration that gives pulse limits, `specparam [3:0] PATHPULSE$a$y = (2, 9)`,
+  is read as the range of any specparam is, once per instance, and no limit
+  takes its width: the limits are the constant expressions written (IEEE
+  1364-2005 §3.12; IEEE 1800 §6.20.5). Neither
   reference applies a limit or a style, so
   [the standard decides](elaboration-coverage.md#where-the-references-disagree)
   what is an error.
@@ -1054,7 +1154,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `v[(0:1:2)]` is held as `v[1]`, and the design keeps no other corner of
   it, where a limit keeps its three. Anything else is an error at the argument,
   under the code `timing_check`, and a check that is reported is held by no
-  instance, one the parser reports among them.
+  instance, one the parser reports among them. A timing check is written in
+  a specify block alone: called as a statement elsewhere, `initial
+  $setup(a, b, 1);`, it is an error at its name under the same code, as the
+  rule for calls gives it.
 - **Time scale.** A module's delays are read in the scale of the
   `` `timescale `` in force where it starts, of the compilation unit's
   `timeunit`, with the module's own `timeunit` and `timeprecision` over

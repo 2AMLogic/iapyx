@@ -86,12 +86,18 @@ disagreement is recorded. The reference versions are pinned in
 builds and verifies them for local runs and CI. The public SystemVerilog
 conformance suite is run by [`tools/conformance`](tools/conformance/README.md),
 which records an outcome per test by IEEE clause against any simulator and
-keeps both references' baselines.
+keeps both references' baselines. The pass rate of iapyx itself, by clause
+and by corpus design, is [`docs/status.md`](docs/status.md): regenerated
+from `main` after every merge by [`tools/status`](tools/status/README.md),
+with the change since the previous report.
 
 ## Documentation
 
 - [`docs/display-formatting.md`](docs/display-formatting.md): what the display
   tasks write, and where the two references part.
+- [`docs/memory-files.md`](docs/memory-files.md): how `$readmemb`, `$readmemh`,
+  `$writememb` and `$writememh` read and write a memory file, and where the
+  two references part.
 - [`docs/architecture.md`](docs/architecture.md): the crate layout and the
   path from source text to results.
 - [`docs/syntax.md`](docs/syntax.md): the syntax tree, how it is built,
@@ -124,6 +130,9 @@ keeps both references' baselines.
 - [`docs/comparison.md`](docs/comparison.md): how two simulation runs are
   compared, waveforms, output text and exit status, and the rule for the
   ordering differences the standard leaves open.
+- [`docs/status.md`](docs/status.md): the pass rate of iapyx on `main` by
+  IEEE clause and by corpus design, and its change since the previous
+  report; written by [`tools/status`](tools/status/README.md).
 
 ## Licence
 

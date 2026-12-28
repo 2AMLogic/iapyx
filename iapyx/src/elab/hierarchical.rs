@@ -377,11 +377,8 @@ impl Elaborator<'_> {
 
     /// Whether the type of an expression is that of a hierarchical name or
     /// of a select of one.
-    pub(super) fn awaits_type(&self, mut expr: ExprId) -> bool {
-        while let ExprKind::Select { base, .. } = self.design().expr(expr).kind {
-            expr = base;
-        }
-        self.is_reference(expr)
+    pub(super) fn awaits_type(&self, expr: ExprId) -> bool {
+        self.is_reference(self.select_base(expr))
     }
 
     /// Whether a hierarchical name of a process stands at `loc`. The typing
@@ -405,19 +402,17 @@ impl Elaborator<'_> {
     /// §14.16). `control` is where the delay or the event control of the
     /// assignment stands.
     pub(super) fn drive_reference(&mut self, expr: ExprId, control: Option<Loc>) {
-        match &self.design().expr(expr).kind {
-            ExprKind::Select { base, .. } => self.drive_reference(*base, control),
-            ExprKind::Concat(parts) => {
-                let parts = parts.to_vec();
-                for part in parts {
-                    self.drive_reference(part, control);
-                }
-            }
-            _ => {
-                if let Some(&index) = self.references.by_expr.get(&expr) {
-                    let reference = &mut self.references.met[index];
-                    reference.drive = true;
-                    reference.drive_control = control;
+        let mut pending = vec![expr];
+        while let Some(expr) = pending.pop() {
+            match &self.design().expr(expr).kind {
+                ExprKind::Select { base, .. } => pending.push(*base),
+                ExprKind::Concat(parts) => pending.extend(parts.iter().rev().copied()),
+                _ => {
+                    if let Some(&index) = self.references.by_expr.get(&expr) {
+                        let reference = &mut self.references.met[index];
+                        reference.drive = true;
+                        reference.drive_control = control;
+                    }
                 }
             }
         }
@@ -426,11 +421,9 @@ impl Elaborator<'_> {
     /// Notes that a reference, or a select of one, is the actual of a `ref`
     /// argument that is not `const` (IEEE 1800 §13.5.2). Only the rules of a
     /// clockvar read this: it is no write of any other object.
-    pub(super) fn pass_by_ref(&mut self, mut expr: ExprId) {
-        while let ExprKind::Select { base, .. } = self.design().expr(expr).kind {
-            expr = base;
-        }
-        if let Some(&index) = self.references.by_expr.get(&expr) {
+    pub(super) fn pass_by_ref(&mut self, expr: ExprId) {
+        let base = self.select_base(expr);
+        if let Some(&index) = self.references.by_expr.get(&base) {
             self.references.met[index].by_ref = true;
         }
     }
@@ -439,10 +432,7 @@ impl Elaborator<'_> {
     /// `@(u.cb)`: where its path leads to a clocking block, the item waits
     /// for the clocking event of the block and reads no value.
     pub(super) fn event_item(&mut self, expr: ExprId, edge: Option<Edge>) {
-        let mut base = expr;
-        while let ExprKind::Select { base: inner, .. } = self.design().expr(base).kind {
-            base = inner;
-        }
+        let base = self.select_base(expr);
         if let Some(&index) = self.references.by_expr.get(&base) {
             self.references.met[index].event = Some(EventUse { edge });
         }
@@ -451,10 +441,7 @@ impl Elaborator<'_> {
     /// Notes that a reference is a whole argument of a system task or
     /// function, the selects after the name included.
     pub(super) fn pass_reference(&mut self, expr: ExprId) {
-        let mut base = expr;
-        while let ExprKind::Select { base: inner, .. } = self.design().expr(base).kind {
-            base = inner;
-        }
+        let base = self.select_base(expr);
         if let Some(&index) = self.references.by_expr.get(&base) {
             let reference = &mut self.references.met[index];
             reference.argument = true;
@@ -1004,30 +991,22 @@ impl Elaborator<'_> {
                 .index = Some(value);
         }
         let reference = &indexed;
-        let object = match self.find(tree, reference) {
-            Ok(Target::Object(object)) => object,
-            Ok(Target::Node(Node::Clocking(block))) => {
+        let Some(target) = self.find_or_report(tree, reference, loc, "a hierarchical reference")
+        else {
+            return;
+        };
+        let object = match target {
+            Target::Object(object) => object,
+            Target::Node(Node::Clocking(block)) => {
                 self.clocking_block_named(tree, reference, block);
                 return;
             }
-            Ok(Target::Clockvar(var)) => {
+            Target::Clockvar(var) => {
                 self.clocking_var_named(reference, var);
                 return;
             }
-            Ok(Target::Node(node)) => {
+            Target::Node(node) => {
                 self.scope_as_value(tree, reference, node, loc);
-                return;
-            }
-            Err(Miss::Unread) => {
-                self.unsupported(Section::Names, loc, "a hierarchical reference");
-                return;
-            }
-            Err(Miss::Member { object, member }) => {
-                self.member_select(object, &member.name, member.loc, loc);
-                return;
-            }
-            Err(Miss::Fault(diagnostic)) => {
-                self.report_fault(reference, diagnostic);
                 return;
             }
         };
@@ -1043,6 +1022,16 @@ impl Elaborator<'_> {
             self.refuse_select_of_vectored_net(reference.expr, select);
         }
         if reference.written {
+            // A hierarchical destination's dimensions become known here.
+            if let Some((last, indices)) = reference.selects.split_last() {
+                if !self.can_select_after(object, indices.len()) {
+                    self.error(
+                        Code::Assignment,
+                        *last,
+                        "no dimension left to select in the destination".to_owned(),
+                    );
+                }
+            }
             self.check_writable_target(reference.expr);
         }
     }
@@ -1060,6 +1049,30 @@ impl Elaborator<'_> {
         }
     }
 
+    fn find_or_report(
+        &mut self,
+        tree: &Tree,
+        reference: &Reference,
+        loc: Loc,
+        unread: &str,
+    ) -> Option<Target> {
+        match self.find(tree, reference) {
+            Ok(target) => Some(target),
+            Err(Miss::Unread) => {
+                self.unsupported(Section::Names, loc, unread);
+                None
+            }
+            Err(Miss::Member { object, member }) => {
+                self.member_select(object, &member.name, member.loc, loc);
+                None
+            }
+            Err(Miss::Fault(diagnostic)) => {
+                self.report_fault(reference, diagnostic);
+                None
+            }
+        }
+    }
+
     /// A call through a hierarchy, once every scope is lowered: its path
     /// names the task or the function it calls, in the instance, the
     /// generate block or the scope around it that it leads to (IEEE
@@ -1072,8 +1085,16 @@ impl Elaborator<'_> {
         let expr = reference.expr;
         let loc = self.design().expr(expr).loc;
         let name = reference_text(reference.root, &reference.segments);
-        let id = match self.find(tree, reference) {
-            Ok(Target::Node(Node::Scope(scope))) => match tree.subroutines.get(&scope) {
+        let Some(target) = self.find_or_report(
+            tree,
+            reference,
+            loc,
+            "a call through what is not elaborated",
+        ) else {
+            return;
+        };
+        let id = match target {
+            Target::Node(Node::Scope(scope)) => match tree.subroutines.get(&scope) {
                 Some(&id) => id,
                 None => {
                     let (what, _) = self.called_node(tree, Node::Scope(scope));
@@ -1085,7 +1106,7 @@ impl Elaborator<'_> {
                     return;
                 }
             },
-            Ok(Target::Node(Node::Instance(_))) => {
+            Target::Node(Node::Instance(_)) => {
                 self.error(
                     Code::Undeclared,
                     loc,
@@ -1093,7 +1114,7 @@ impl Elaborator<'_> {
                 );
                 return;
             }
-            Ok(target @ (Target::Node(Node::Clocking(_)) | Target::Clockvar(_))) => {
+            target @ (Target::Node(Node::Clocking(_)) | Target::Clockvar(_)) => {
                 let what = self.called_target(tree, &target);
                 self.error(
                     Code::Undeclared,
@@ -1102,21 +1123,9 @@ impl Elaborator<'_> {
                 );
                 return;
             }
-            Ok(Target::Object(object)) => {
+            Target::Object(object) => {
                 let message = self.object_not_callable(object, &name);
                 self.error(Code::Undeclared, loc, message);
-                return;
-            }
-            Err(Miss::Unread) => {
-                self.unsupported(Section::Names, loc, "a call through what is not elaborated");
-                return;
-            }
-            Err(Miss::Member { object, member }) => {
-                self.member_select(object, &member.name, member.loc, loc);
-                return;
-            }
-            Err(Miss::Fault(diagnostic)) => {
-                self.report_fault(reference, diagnostic);
                 return;
             }
         };
@@ -1149,8 +1158,16 @@ impl Elaborator<'_> {
         };
         *written = name.clone();
         self.builder.set_stmt(stmt, statement);
-        let found = match self.find(tree, reference) {
-            Ok(Target::Node(Node::Scope(scope))) => {
+        let Some(target) = self.find_or_report(
+            tree,
+            reference,
+            loc,
+            "a disable through what is not elaborated",
+        ) else {
+            return;
+        };
+        let found = match target {
+            Target::Node(Node::Scope(scope)) => {
                 if let Some(&id) = tree.subroutines.get(&scope) {
                     let subroutine = self.design().subroutine(id);
                     if subroutine.kind != SubroutineKind::Task {
@@ -1180,7 +1197,7 @@ impl Elaborator<'_> {
                     return;
                 }
             }
-            Ok(Target::Node(Node::Instance(_))) => {
+            Target::Node(Node::Instance(_)) => {
                 self.error(
                     Code::Undeclared,
                     loc,
@@ -1188,7 +1205,7 @@ impl Elaborator<'_> {
                 );
                 return;
             }
-            Ok(target @ (Target::Node(Node::Clocking(_)) | Target::Clockvar(_))) => {
+            target @ (Target::Node(Node::Clocking(_)) | Target::Clockvar(_)) => {
                 let what = self.called_target(tree, &target);
                 self.error(
                     Code::Undeclared,
@@ -1197,7 +1214,7 @@ impl Elaborator<'_> {
                 );
                 return;
             }
-            Ok(Target::Object(object)) => {
+            Target::Object(object) => {
                 let declared = self.design().object(object).loc;
                 self.report(
                     Diagnostic::error(
@@ -1207,22 +1224,6 @@ impl Elaborator<'_> {
                     )
                     .with_note(declared, "declared here"),
                 );
-                return;
-            }
-            Err(Miss::Unread) => {
-                self.unsupported(
-                    Section::Names,
-                    loc,
-                    "a disable through what is not elaborated",
-                );
-                return;
-            }
-            Err(Miss::Member { object, member }) => {
-                self.member_select(object, &member.name, member.loc, loc);
-                return;
-            }
-            Err(Miss::Fault(diagnostic)) => {
-                self.report_fault(reference, diagnostic);
                 return;
             }
         };
@@ -1576,12 +1577,9 @@ impl Elaborator<'_> {
         let Node::Scope(scope) = node else {
             return false;
         };
-        self.plan_scopes.get(&scope).is_some_and(|&scope| {
-            matches!(
-                self.hierarchy.scopes[scope].kind,
-                plan::ScopeKind::Generate { named: false, .. }
-            )
-        })
+        self.plan_scopes
+            .get(&scope)
+            .is_some_and(|&scope| self.hierarchy.scopes[scope].is_unnamed_generate())
     }
 
     /// Follows the names after the first down from what the first names.

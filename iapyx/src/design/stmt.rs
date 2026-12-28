@@ -459,11 +459,9 @@ impl Stmt {
             }
             StmtKind::Wait { body, .. } => body.iter().copied().collect(),
             StmtKind::Disable { .. } => Vec::new(),
-            StmtKind::ImmediateAssertion { pass, fail, .. } => {
-                pass.iter().chain(fail).copied().collect()
-            }
+            StmtKind::ImmediateAssertion { pass, fail, .. }
+            | StmtKind::WaitOrder { pass, fail, .. } => pass.iter().chain(fail).copied().collect(),
             StmtKind::RandCase { arms } => arms.iter().filter_map(|arm| arm.body).collect(),
-            StmtKind::WaitOrder { pass, fail, .. } => pass.iter().chain(fail).copied().collect(),
             StmtKind::CycleDelay { body, .. } => body.iter().copied().collect(),
         }
     }

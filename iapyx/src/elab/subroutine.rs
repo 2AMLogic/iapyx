@@ -82,8 +82,8 @@ struct Formal {
     /// A direction declaration with an implicit type can be completed by
     /// a separate variable declaration.
     can_complete: bool,
-    /// The default value the header writes for an input (IEEE 1800
-    /// §13.5.4), read as IEEE 1800.
+    /// The default value the header writes for the argument, whatever its
+    /// direction (IEEE 1800 §13.5.3), read as IEEE 1800.
     default: Option<SyntaxNode>,
     /// Whether the argument is `const ref` (IEEE 1800 §13.5.2).
     constant: bool,
@@ -127,6 +127,37 @@ struct Actual {
     /// an empty one, `,`, `.b()`, or the comma that ends the list, `(a,)`.
     expr: Option<ExprId>,
     loc: Loc,
+}
+
+/// Every port the body of a task or a function declares, `input a;` and
+/// `output q = a;` alike, in the order of the body: a declaration that
+/// names several ports, `input a, b;`, gives one node per port.
+fn body_ports(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
+    node.child_nodes(BLOCK_ITEM)
+        .flat_map(|item| item.child_nodes(TF_PORT))
+}
+
+/// The parser keeps a rejected default inside the SystemVerilog declarator
+/// or directly on the Verilog-2005 port.
+fn rejected_port_default(port: &SyntaxNode) -> Option<SyntaxNode> {
+    port.child_node(DECL_ITEM)
+        .as_ref()
+        .unwrap_or(port)
+        .child_node(REJECTED_PORT_DEFAULT)
+}
+
+/// What the body declares its ports in: a task, a function or a
+/// constructor, and the clause of IEEE 1800-2017 that derives its body.
+fn body_kind(node: &SyntaxNode) -> (&'static str, &'static str) {
+    let constructor = node
+        .child_node(NAME)
+        .and_then(|name| name.descendant_tokens().last())
+        .is_some_and(|token| token.kind() == KW_new);
+    match node.kind() {
+        TASK_DECL => ("task", "A.2.7"),
+        _ if constructor => ("function", "A.1.9"),
+        _ => ("function", "A.2.6"),
+    }
 }
 
 /// Whether a declaration is a task, and what its header says.
@@ -290,16 +321,9 @@ impl Elaborator<'_> {
         if node.child_node(ARG_LIST).is_none() {
             return;
         }
-        let constructor = node
-            .child_node(NAME)
-            .and_then(|name| name.descendant_tokens().last())
-            .is_some_and(|token| token.kind() == KW_new);
-        let (what, clause) = match node.kind() {
-            TASK_DECL => ("task", "A.2.7"),
-            _ if constructor => ("function", "A.1.9"),
-            _ => ("function", "A.2.6"),
-        };
-        // One declaration can name several ports, `input a, b;`.
+        let (what, clause) = body_kind(node);
+        // One declaration can name several ports, `input a, b;`, and is
+        // reported once, at its first.
         for port in node
             .child_nodes(BLOCK_ITEM)
             .filter_map(|item| item.child_node(TF_PORT))
@@ -316,21 +340,60 @@ impl Elaborator<'_> {
         }
     }
 
-    /// Read as Verilog-2005, a default value of an argument is a syntax
-    /// error at the default: the grammar of a port of a task or a function
-    /// gives none (IEEE 1364-2005 A.2.4, A.2.5; IEEE 1800 A.2.4, A.2.5),
-    /// as Icarus Verilog refuses it where Verilator reads it. The parser
-    /// reads it as an expression after the name of the port. The error is
+    /// A default value written after a port the body of a task or a
+    /// function declares, `task t; input a = 1;` and `output q = a;` alike,
+    /// is a syntax error at the default, in both languages: in Verilog-2005
+    /// the grammar of a port declaration of a body gives no value (IEEE
+    /// 1364-2005 A.2.4, A.2.5), and IEEE 1800, whose grammar permits the
+    /// expression (IEEE 1800-2017 A.2.3, A.2.7), allows a default in a
+    /// declaration of the ANSI style alone (§13.5.3). Icarus
+    /// Verilog refuses it where Verilator reads the declaration and takes
+    /// no default from it. The rejected expression supplies the location
+    /// of the diagnostic. Each port is reported once. As for a default of
+    /// Verilog-2005 ([`Self::refuse_verilog_2005_defaults`]), the error is
     /// of the text and not of the design, so each task and function a file
     /// writes is checked, once: in a generate branch the design does not
     /// take and in a definition no instance reaches too, whether or not a
     /// call reaches the subroutine.
+    pub(super) fn refuse_body_port_defaults(&mut self, node: &SyntaxNode) {
+        let (what, _) = body_kind(node);
+        for port in body_ports(node) {
+            if let Some(written) = rejected_port_default(&port) {
+                let at = self.loc(&written);
+                self.error(
+                    Code::Syntax,
+                    at,
+                    format!(
+                        "a port the body of a {what} declares takes no default value (IEEE \
+                         1364-2005 A.2.4, A.2.5; IEEE 1800-2017 §13.5.3)"
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Read as Verilog-2005, a default value of an argument of the header
+    /// is a syntax error at the default: the grammar of a port of a task or
+    /// a function gives none (IEEE 1364-2005 A.2.4, A.2.5; IEEE 1800 A.2.4,
+    /// A.2.5), as Icarus Verilog refuses it where Verilator reads it. A
+    /// default of a port of the body is refused in either language by
+    /// [`Self::refuse_body_port_defaults`]. The parser reads it as an
+    /// expression after the name of the port. The error is of the text and
+    /// not of the design, so each task and function a file writes is
+    /// checked, once: in a generate branch the design does not take and in
+    /// a definition no instance reaches too, whether or not a call reaches
+    /// the subroutine.
     pub(super) fn refuse_verilog_2005_defaults(&mut self, node: &SyntaxNode) {
         if node.language().is_systemverilog() {
             return;
         }
-        for port in node.descendants().filter(|port| port.kind() == TF_PORT) {
-            if let Some(written) = ast::exprs(&port).last() {
+        // The ports of the header alone: a port of the body is refused in
+        // either language by the check that reads it.
+        for port in node
+            .child_nodes(ARG_LIST)
+            .flat_map(|list| list.child_nodes(TF_PORT))
+        {
+            if let Some(written) = rejected_port_default(&port) {
                 let at = self.loc(&written);
                 self.error(
                     Code::Syntax,
@@ -408,8 +471,8 @@ impl Elaborator<'_> {
     /// arguments are the ones the header lists, or the declarations of the
     /// body; a function's return variable takes the type its header
     /// writes, a bit when it writes none, and a function declared `void`
-    /// has none. The default value of an input is lowered in the scope of
-    /// the subroutine, as the body is.
+    /// has none. The default value of an argument is lowered in the scope
+    /// of the subroutine, as the body is.
     fn declare_subroutine_declaration(
         &mut self,
         ctx: Ctx,
@@ -564,7 +627,9 @@ impl Elaborator<'_> {
         // read where it is declared (§13.5.3). The constant evaluator reads
         // a default by the same rule (`SignatureScope` in
         // `typing/const_fn.rs`). A call that leaves the argument out
-        // passes it.
+        // passes it, whatever the direction of the argument (§13.5.3);
+        // the checks of an actual of an `output`, an `inout` or a `ref`
+        // argument are made where the call passes it (`bind_arguments`).
         for (index, default) in defaults {
             arguments[index].default = Some(self.lower_expr(inner, &default));
         }
@@ -630,7 +695,7 @@ impl Elaborator<'_> {
                     value,
                     quiet,
                 );
-                self.initializer_slices.clear();
+                self.fixed_slices.clear();
                 Initializer {
                     object: initializer.object,
                     value,
@@ -687,7 +752,7 @@ impl Elaborator<'_> {
             return;
         }
         let queried =
-            self.initializer_query(ctx, &[value], node, |evaluator| evaluator.type_of(node));
+            self.expression_query(ctx, &[value], node, |evaluator| evaluator.type_of(node));
         let queried = match queried {
             Ok(ty) => Some(ty),
             Err(found) => {
@@ -714,17 +779,16 @@ impl Elaborator<'_> {
         }
         // A resolved object or function has a declared type even if typing
         // an operand encountered an unsupported construct.
-        let Some(source) = self.initializer_stored_type(value).or(queried) else {
+        let Some(source) = self.checked_slice_type(value).or(queried) else {
             return;
         };
         self.compare_assignment_types(&target, &source, loc, node.text());
     }
 
-    /// Query an initializer or one of its bounds in its lexical scope. Calls
-    /// and reads of a function's return variable have separate lookups (§13.4).
-    /// A function `lowered` calls takes its actuals in the types its
-    /// declaration elaborated to.
-    fn initializer_query<T>(
+    /// Query an initializer, array connection or bound in its lexical scope.
+    /// Calls and reads of a function's return variable have separate lookups
+    /// (§13.4). The actuals take the types of the elaborated formals.
+    pub(super) fn expression_query<T>(
         &self,
         ctx: Ctx,
         lowered: &[ExprId],
@@ -732,26 +796,27 @@ impl Elaborator<'_> {
         read: impl FnOnce(&mut crate::typing::Evaluator<'_>) -> T,
     ) -> Result<T, Vec<Diagnostic>> {
         let loc = self.loc(node);
-        let site = plan::Site {
-            reference: Some(loc),
-            in_specparam: true,
-            declaration: &|name| self.procedural_declaration(ctx, name, loc),
-        };
         let mut formals = Vec::new();
         for expr in lowered {
             self.called_formals(*expr, &mut formals);
         }
-        plan::query_expression_resolved(
-            self.hierarchy,
-            ctx.plan_scope,
-            site,
-            plan::Lowered {
-                fixed_slices: &self.initializer_slices,
-                formals: &formals,
-                untaken: self.untaken_branch(),
-            },
-            read,
-        )
+        let lowered = plan::Lowered {
+            fixed_slices: &self.fixed_slices,
+            formals: &formals,
+            untaken: self.untaken_branch(),
+        };
+        let query = |site: plan::Site<'_>| {
+            plan::query_expression_resolved(self.hierarchy, ctx.plan_scope, site, lowered, read)
+        };
+        if ctx.array_actual {
+            self.with_array_operand_site(ctx, query)
+        } else {
+            query(plan::Site {
+                reference: Some(loc),
+                in_specparam: true,
+                declaration: &|name| self.procedural_declaration(ctx, name, loc),
+            })
+        }
     }
 
     /// The types of the arguments of each function the expression calls, as
@@ -793,7 +858,7 @@ impl Elaborator<'_> {
     /// the direction of the array, or a constant positive width (IEEE 1800
     /// §7.4.6). Check the operands before supplying the resulting array
     /// type to the enclosing expression.
-    pub(super) fn check_initializer_slice(
+    pub(super) fn check_fixed_slice(
         &mut self,
         ctx: Ctx,
         node: &SyntaxNode,
@@ -801,7 +866,7 @@ impl Elaborator<'_> {
         bounds: &[(SyntaxNode, ExprId)],
         select: &Select,
     ) {
-        let Some(DataType::Array(mut array)) = self.initializer_stored_type(base) else {
+        let Some(DataType::Array(mut array)) = self.checked_slice_type(base) else {
             return;
         };
         let Some(ArrayDimension::Fixed(declared)) = array.dims.first() else {
@@ -816,7 +881,7 @@ impl Elaborator<'_> {
             if matches!(self.design().expr(*operand).kind, ExprKind::Unsupported) {
                 return;
             }
-            let queried = self.initializer_query(ctx, &[*operand], bound, |evaluator| {
+            let queried = self.expression_query(ctx, &[*operand], bound, |evaluator| {
                 evaluator.type_of(bound)
             });
             let at = self.loc(bound);
@@ -847,7 +912,7 @@ impl Elaborator<'_> {
             // A fixed-size type query needs only its operand's declared
             // type. Value reads elsewhere in the bound must still be constant.
             let value = self
-                .initializer_query(ctx, &[*operand], bound, |evaluator| {
+                .expression_query(ctx, &[*operand], bound, |evaluator| {
                     let value = evaluator.evaluate(bound, None)?.to_i128()?;
                     evaluator.check_constant_expression(bound).then_some(value)
                 })
@@ -908,48 +973,45 @@ impl Elaborator<'_> {
             _ => return,
         };
         array.dims[0] = ArrayDimension::Fixed(range);
-        self.initializer_slices
+        self.fixed_slices
             .push((node.clone(), DataType::Array(array)));
     }
 
     /// The declared type of an object or function result, or the type of
     /// an element or validated slice of a fixed array (§7.4.5, §7.4.6).
-    /// An initializer of a subroutine variable reads a slice as
-    /// `check_initializer_slice` validated it, where `stored_type` computes
-    /// one from the lowered bounds for a statement.
-    fn initializer_stored_type(&self, expr: ExprId) -> Option<DataType> {
-        match &self.design().expr(expr).kind {
-            ExprKind::Ref(id) => Some(plan::data_type(
-                self.design().r#type(self.design().object(*id).ty),
-            )),
-            ExprKind::Call {
-                callee: Callee::Function(id),
-                ..
-            } => {
-                let SubroutineKind::Function {
-                    returns: Some(result),
-                } = self.design().subroutine(*id).kind
-                else {
-                    return None;
-                };
-                Some(plan::data_type(
-                    self.design().r#type(self.design().object(result).ty),
-                ))
+    /// An initializer or array connection reads a slice as
+    /// `check_fixed_slice` validated it, where `stored_type` computes
+    /// one from the lowered bounds for a statement. The indices of a chain
+    /// of selects are read from its name outwards, without a frame per
+    /// index.
+    fn checked_slice_type(&self, expr: ExprId) -> Option<DataType> {
+        let mut indices = 0;
+        let mut base = expr;
+        let mut ty = loop {
+            match &self.design().expr(base).kind {
+                ExprKind::Select {
+                    base: inner,
+                    select: Select::Bit(_),
+                } => {
+                    indices += 1;
+                    base = *inner;
+                }
+                ExprKind::Select { .. } => {
+                    let end = self.design().expr(base).loc.end;
+                    break self
+                        .fixed_slices
+                        .iter()
+                        .rev()
+                        .find(|(select, _)| select.text_range().end.as_u32() == end)
+                        .map(|(_, ty)| ty.clone());
+                }
+                _ => break self.stored_type(base),
             }
-            ExprKind::Select {
-                base,
-                select: Select::Bit(_),
-            } => Some(self.initializer_stored_type(*base)?.array()?.element_type()),
-            ExprKind::Select { .. } => {
-                let end = self.design().expr(expr).loc.end;
-                self.initializer_slices
-                    .iter()
-                    .rev()
-                    .find(|(select, _)| select.text_range().end.as_u32() == end)
-                    .map(|(_, ty)| ty.clone())
-            }
-            _ => None,
+        };
+        for _ in 0..indices {
+            ty = Some(ty?.array()?.element_type());
         }
+        ty
     }
 
     /// Declares one argument in the scope of the subroutine, before the next
@@ -1003,9 +1065,11 @@ impl Elaborator<'_> {
     /// that of the argument before it, and `input` for the first. A bare
     /// name inherits the whole declaration before it, and is of type `logic`
     /// when it is the first (IEEE 1800 §13.3, §13.4). The default value of
-    /// an input is read (IEEE 1800 §13.5.4); one on an `output`, an
-    /// `inout` or a `ref` argument is reported where it stands. Read as
-    /// Verilog-2005, a default is refused with the declaration.
+    /// an argument is read, of an `input`, an `output`, an `inout` or a
+    /// `ref` one alike (IEEE 1800 §13.5.3); a call that passes the default
+    /// checks it as an actual of its direction
+    /// ([`Self::bind_arguments`]). Read as Verilog-2005, a default is
+    /// refused with the declaration.
     fn header_arguments(&mut self, ctx: Ctx, list: &ast::ArgList, formals: &mut Formals) {
         let mut previous: Option<(Direction, View)> = None;
         let mut constant = false;
@@ -1018,7 +1082,7 @@ impl Elaborator<'_> {
                 .and_then(|item| item.child_node(NAME))
                 .or_else(|| node.child_node(NAME))
                 .map_or_else(|| self.loc(node), |name| self.loc(&name));
-            let mut default = port.default_value();
+            let default = port.default_value();
             let Some(name) = port.name().map(str::to_owned) else {
                 self.unsupported(
                     Section::TasksFunctions,
@@ -1035,16 +1099,6 @@ impl Elaborator<'_> {
             // A name without a direction inherits `const` with it.
             if port.direction().is_some() {
                 constant = port.is_const();
-            }
-            if let Some(written) = &default {
-                if direction != Direction::Input {
-                    self.unsupported(
-                        Section::TasksFunctions,
-                        self.loc(written),
-                        "a default value of an `output`, an `inout` or a `ref` argument",
-                    );
-                    default = None;
-                }
             }
             let base = match &previous {
                 Some((_, view)) if port.inherits_type() => view.clone(),
@@ -1158,7 +1212,9 @@ impl Elaborator<'_> {
             },
             None => {
                 let scan = self.scan(&syntax);
-                let written = syntax.children().filter(|part| part.kind() != DECL_ITEM);
+                let written = syntax
+                    .children()
+                    .filter(|part| !matches!(part.kind(), DECL_ITEM | REJECTED_PORT_DEFAULT));
                 let evaluated =
                     !(scan.takes_type_from_typing() && self.names_undeclared(ctx, written, body));
                 let view = if evaluated {
@@ -1999,28 +2055,15 @@ impl Elaborator<'_> {
                 ),
             );
         }
-        let formals: Vec<(String, Direction, ObjectId, Option<ExprId>)> = self
-            .design()
-            .subroutine(id)
-            .arguments
-            .iter()
-            .map(|formal| {
-                let Argument {
-                    name,
-                    direction,
-                    object,
-                    default,
-                    ..
-                } = formal;
-                (name.clone(), *direction, *object, *default)
-            })
-            .collect();
+        // The arguments are read before the checks, which report.
+        let arguments: Vec<Argument> = self.design().subroutine(id).arguments.clone();
         let mut ordered = Vec::with_capacity(count);
-        for ((formal, direction, object, default), actual) in formals.into_iter().zip(bound) {
+        for (argument, actual) in arguments.iter().zip(bound) {
             // An argument the call leaves out takes the default of its
-            // declaration (IEEE 1800 §13.5.4), and is missing without one.
+            // declaration (IEEE 1800 §13.5.3), and is missing without one.
+            let formal = &argument.name;
             let supplied = actual.and_then(|actual| actual.expr);
-            let Some(expr) = supplied.or(default) else {
+            let Some(expr) = supplied.or(argument.default) else {
                 valid = false;
                 self.error(
                     Code::Call,
@@ -2031,53 +2074,89 @@ impl Elaborator<'_> {
                 );
                 continue;
             };
-            if supplied.is_some() {
-                let takes = match direction {
-                    Direction::Output => "an output argument",
-                    Direction::Inout => "an inout argument",
-                    Direction::Ref => "a `ref` argument",
-                    Direction::Input => "",
-                };
-                match direction {
-                    // The actual is an expression a procedural assignment
-                    // can write (IEEE 1364-2005 §10.2.2; IEEE 1800 §13.5):
-                    // a name it cannot write is the assignment's error, and
-                    // the only one of the actual.
-                    Direction::Output | Direction::Inout => {
-                        if !self.check_writable_target(expr) {
-                            valid = false;
-                        } else if !self.is_lvalue(expr) {
-                            valid = false;
-                            self.actual_error(
-                                expr,
-                                Code::Call,
-                                format!(
-                                    "the actual of {takes} `{formal}` of the {the} `{name}` shall \
-                                     be an lvalue (IEEE 1364-2005 §10.2.2; IEEE 1800 §13.5.2)"
-                                ),
-                            );
-                        }
-                    }
-                    Direction::Ref if !self.names_object(expr) => {
-                        valid = false;
-                        self.actual_error(
-                            expr,
-                            Code::Call,
-                            format!(
-                                "the actual of {takes} `{formal}` of the {the} `{name}` shall be a \
-                                 variable (IEEE 1800 §13.5.2)"
-                            ),
-                        );
-                    }
-                    Direction::Ref if !self.const_ref_formals.contains(&object) => {
-                        self.pass_by_ref(expr);
-                    }
-                    _ => {}
-                }
+            // The actual of an `output`, an `inout` or a `ref` argument is
+            // checked as §13.5 gives it, the one the call writes and the
+            // default the call passes alike: the compiler inserts the
+            // default where the call leaves the argument out (§13.5.3).
+            if !self.check_driven_actual(argument, expr, supplied.is_some(), the, name) {
+                valid = false;
             }
             ordered.push(expr);
         }
         valid.then_some(ordered)
+    }
+
+    /// Checks the actual of an argument of an `output`, an `inout` or a
+    /// `ref` direction as IEEE 1800 §13.5 gives it, and returns whether it
+    /// stands. `written` says whether the call writes the actual or passes
+    /// the default of the declaration in its place, as it does when it
+    /// leaves the argument out (§13.5.3); a default no call passes is not
+    /// read. The actual of an output or an inout is an expression a
+    /// procedural assignment can write (IEEE 1364-2005 §10.2.2; IEEE 1800
+    /// §13.5.1): a name it cannot write is the assignment's error, and the
+    /// only one of the actual. The actual of a `ref` is a variable (IEEE
+    /// 1800 §13.5.2). `called` is how the call writes the subroutine.
+    fn check_driven_actual(
+        &mut self,
+        argument: &Argument,
+        expr: ExprId,
+        written: bool,
+        the: &str,
+        called: &str,
+    ) -> bool {
+        let takes = match argument.direction {
+            Direction::Output => "an output argument",
+            Direction::Inout => "an inout argument",
+            Direction::Ref => "a `ref` argument",
+            Direction::Input => return true,
+        };
+        let formal = &argument.name;
+        // A default stands in the header of the subroutine, not at the call.
+        let which = if written { "the actual" } else { "the default" };
+        let of = format!("{which} of {takes} `{formal}` of the {the} `{called}`");
+        match argument.direction {
+            Direction::Output | Direction::Inout => {
+                if !self.check_writable_target(expr) {
+                    return false;
+                }
+                if self.is_lvalue(expr) {
+                    return true;
+                }
+                let clause = if written {
+                    "IEEE 1364-2005 §10.2.2; IEEE 1800 §13.5.2"
+                } else {
+                    "IEEE 1800 §13.5.1, §13.5.3"
+                };
+                self.actual_error(
+                    expr,
+                    Code::Call,
+                    format!("{of} shall be an lvalue ({clause})"),
+                );
+                false
+            }
+            // The actual of a `ref` is a variable; a select of bits of one
+            // is no whole object.
+            Direction::Ref if !self.names_object(expr) => {
+                let clause = if written {
+                    "IEEE 1800 §13.5.2"
+                } else {
+                    "IEEE 1800 §13.5.2, §13.5.3"
+                };
+                self.actual_error(
+                    expr,
+                    Code::Call,
+                    format!("{of} shall be a variable ({clause})"),
+                );
+                false
+            }
+            Direction::Ref => {
+                if !self.const_ref_formals.contains(&argument.object) {
+                    self.pass_by_ref(expr);
+                }
+                true
+            }
+            Direction::Input => true,
+        }
     }
 
     /// A `return` statement (IEEE 1800 §12.8, §9.3.2): it ends the

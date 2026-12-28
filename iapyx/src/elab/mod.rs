@@ -45,7 +45,7 @@ use iapyx_syntax::{
 use crate::design::{
     Builder, Code, Const, Def, DefId, DefKind, Diagnostic, Dim, Direction, Element, ExprId,
     ExprKind, GateKind, Instance, InstanceId, Loc, NetType, ObjKind, Object, ObjectId, Param,
-    ParameterOrigin, Port, Scope, ScopeId, Section, Severity, SourceUnit, Sources, StmtId,
+    ParameterOrigin, Port, Scope, ScopeId, Section, Select, Severity, SourceUnit, Sources, StmtId,
     SubroutineId, Type, TypeId,
 };
 use crate::typing::scope::identifier_key;
@@ -234,8 +234,19 @@ pub(crate) struct Elaborator<'a> {
     /// Self-determined values of nonliteral operands in instance-array connections.
     /// The design keeps the original expression when a port takes it whole.
     array_constants: HashMap<ExprId, i128>,
-    /// Validated fixed-array slices of the initializer currently being lowered.
-    initializer_slices: Vec<(SyntaxNode, crate::typing::DataType)>,
+    /// Self-determined types of array operands whose layout is not in the
+    /// design: operators, system functions and selects beyond a single vector.
+    array_types: HashMap<ExprId, crate::typing::DataType>,
+    /// The actual of an instance array that calls a function, by the scope
+    /// the array is written in and the place of the connection, so that
+    /// every element connects the one expression.
+    array_calls: HashMap<(ScopeId, Loc), ExprId>,
+    /// How many operands of operator expressions are being lowered, one
+    /// within another: an instance array types its actual, not an operand
+    /// within an operator of it.
+    operator_operands: usize,
+    /// Validated fixed-array slices in the current initializer or connection.
+    fixed_slices: Vec<(SyntaxNode, crate::typing::DataType)>,
     /// The named blocks a statement is in, innermost last.
     blocks: Vec<(Loc, StmtId)>,
     /// What the statements of the process or of the body of a subroutine
@@ -365,7 +376,10 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         port_conflicts: std::collections::HashSet::new(),
         port_selects: HashMap::new(),
         array_constants: HashMap::new(),
-        initializer_slices: Vec::new(),
+        array_types: HashMap::new(),
+        array_calls: HashMap::new(),
+        operator_operands: 0,
+        fixed_slices: Vec::new(),
         blocks: Vec::new(),
         refusals: None,
         loop_variables: std::collections::HashSet::new(),
@@ -844,7 +858,8 @@ impl Elaborator<'_> {
     /// ([`Self::no_place_for_specparams`]) and reports none again. Where
     /// each task and function declares its ports is checked in the same
     /// walk, in a package, a checker and a class too, whose other items it
-    /// does not read. The walk also refuses the defaults and the
+    /// does not read: a default value written after a port of the body is
+    /// refused there too. The walk also refuses the defaults and the
     /// initializers Verilog-2005 does not give a task, a function or a
     /// block, and a declaration in a block without a name. The stack is
     /// explicit: it passes through expressions, which nest as deep as an
@@ -881,12 +896,14 @@ impl Elaborator<'_> {
                     for inner in node.descendants() {
                         if matches!(inner.kind(), FUNCTION_DECL | TASK_DECL) {
                             self.refuse_body_ports_beside_a_list(&inner);
+                            self.refuse_body_port_defaults(&inner);
                         }
                     }
                     continue;
                 }
                 FUNCTION_DECL | TASK_DECL => {
                     self.refuse_body_ports_beside_a_list(&node);
+                    self.refuse_body_port_defaults(&node);
                     self.refuse_verilog_2005_defaults(&node);
                     self.refuse_verilog_2005_initializers(&node);
                     place
@@ -2070,7 +2087,60 @@ impl Elaborator<'_> {
     ) -> ExprId {
         let expr = self.lvalue(ctx, node, implicit);
         self.check_writable_target(expr);
+        self.check_target_selects(expr);
         expr
+    }
+
+    /// Refuses a destination that applies more selects than its object has
+    /// dimensions for (IEEE 1800-2017 §11.5.1): each index consumes one, an
+    /// unpacked one first and a packed one next, then the bits of an integer
+    /// atom (§7.4.1), or the byte of a `string` (§6.16) and then the bits of
+    /// that byte, and the select past the last names nothing to write. A hierarchical name is checked where
+    /// it resolves, and unread types already have a diagnostic.
+    fn check_target_selects(&mut self, expr: ExprId) {
+        match &self.design().expr(expr).kind {
+            ExprKind::Concat(parts) => {
+                let parts = parts.to_vec();
+                for part in parts {
+                    self.check_target_selects(part);
+                }
+            }
+            ExprKind::Select { base, .. } => {
+                let mut object = *base;
+                let mut indices = 1;
+                while let ExprKind::Select { base, .. } = self.design().expr(object).kind {
+                    indices += 1;
+                    object = base;
+                }
+                let ExprKind::Ref(id) = self.design().expr(object).kind else {
+                    return;
+                };
+                let object = self.design().object(id);
+                let ty = self.design().r#type(object.ty);
+                if ty.is_error() {
+                    return;
+                }
+                // An assignment can write a string byte, or bits of that
+                // byte, beyond the dimensions the lvalue check counts.
+                let string_selects = if ty.element == Element::String { 2 } else { 0 };
+                let selectable = Self::selectable_dimensions(ty) + string_selects;
+                if indices <= selectable {
+                    return;
+                }
+                // Quoted from the source, as written. A target written
+                // over several lines is joined into one.
+                let loc = self.design().expr(expr).loc;
+                let target = self.design().sources().text(loc).unwrap_or(&object.name);
+                let message = format!(
+                    "`{}` selects {indices} dimension{} of `{}`, which allows {selectable}",
+                    target.replace(['\r', '\n'], " "),
+                    if indices == 1 { "" } else { "s" },
+                    object.name,
+                );
+                self.error(Code::Assignment, loc, message);
+            }
+            _ => {}
+        }
     }
 
     /// Checks the written objects of a target. Select operands may still read constants.
@@ -2102,14 +2172,51 @@ impl Elaborator<'_> {
         writable
     }
 
+    /// Follow the bases of nested selects, leaving their index expressions alone.
+    fn select_base(&self, mut expr: ExprId) -> ExprId {
+        while let ExprKind::Select { base, .. } = self.design().expr(expr).kind {
+            expr = base;
+        }
+        expr
+    }
+
     /// Whether an expression can take a value: a name, a select of one,
     /// or a concatenation of those.
     pub(crate) fn is_lvalue(&self, expr: ExprId) -> bool {
         match &self.design().expr(expr).kind {
-            ExprKind::Select { base, .. } => self.names_object(*base),
             ExprKind::Concat(parts) => parts.iter().all(|part| self.is_lvalue(*part)),
+            ExprKind::Select { base, .. } => {
+                // Each preceding index must leave a dimension for this
+                // select. Only the outermost select may be a part-select.
+                let mut object = *base;
+                let mut indices = 0;
+                while let ExprKind::Select { base, select } = &self.design().expr(object).kind {
+                    if !matches!(select, Select::Bit(_)) {
+                        return false;
+                    }
+                    indices += 1;
+                    object = *base;
+                }
+                let ExprKind::Ref(id) = self.design().expr(object).kind else {
+                    return self.is_name_reference(object);
+                };
+                self.can_select_after(id, indices)
+            }
             _ => self.names_object(expr),
         }
+    }
+
+    fn can_select_after(&self, object: ObjectId, indices: usize) -> bool {
+        let ty = self.design().r#type(self.design().object(object).ty);
+        indices < Self::selectable_dimensions(ty)
+    }
+
+    /// Each bit or element index consumes a dimension. An integer atom
+    /// has one implicit packed dimension after any declared ranges (§7.4.1).
+    fn selectable_dimensions(ty: &Type) -> usize {
+        ty.unpacked.len()
+            + ty.packed.len()
+            + usize::from(ty.element.bits().is_some_and(|bits| bits > 1))
     }
 
     /// Whether an expression is the name of an object, a hierarchical one

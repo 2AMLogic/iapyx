@@ -301,8 +301,7 @@ impl Plan {
                 (name.starts_with("genblk")
                     && scope.children.iter().any(|&child| {
                         let child = &self.scopes[child];
-                        matches!(child.kind, ScopeKind::Generate { named: false, .. })
-                            && child.identifier() == name
+                        child.is_unnamed_generate() && child.identifier() == name
                     }))
                 .then_some(Declaration::Other)
             };
@@ -1898,8 +1897,7 @@ fn read_typed(
                     evaluator
                         .with_elaboration_constant(|evaluator| {
                             evaluator
-                                .assignment_pattern(node, None, true)
-                                .or_else(|| evaluator.new_array(node, None, true))
+                                .pattern_or_new(node, None, true)
                                 .unwrap_or_else(|| evaluator.eval(node, context, true))
                         })
                         .value

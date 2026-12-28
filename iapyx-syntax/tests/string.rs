@@ -1,8 +1,8 @@
 //! The one reader of a string literal's escape sequences, which the typing
-//! layer, expression elaboration, the plan's constant evaluation and the
-//! preprocessor's `` `elsif `` expression all use (IEEE 1364-2005 §2.6.1;
-//! IEEE 1800-2017 §5.9). A string is a vector of eight bits a character, so
-//! every escape reads exactly one byte, or none for a line continuation.
+//! layer, expression elaboration and the plan's constant evaluation all use
+//! (IEEE 1364-2005 §2.6.1 and IEEE 1800-2017 §5.9). A string is a vector of
+//! eight bits a character, so every escape reads exactly one byte, or none
+//! for a line continuation.
 
 use iapyx_syntax::string::{unescape, Undefined, Unescaped};
 

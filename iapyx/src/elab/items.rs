@@ -304,14 +304,26 @@ impl Elaborator<'_> {
     /// A bare name in a connection can declare an implicit net. Literal
     /// tokens have no syntax node and lower directly to their expression.
     fn connection_expr(&mut self, ctx: Ctx, written: &ast::Expr, driven: bool) -> Option<ExprId> {
+        // The elements of an instance array share one evaluation of an
+        // actual that calls a function: it is lowered once, and every
+        // element connects, or selects from, that one expression.
+        let shared = written
+            .node()
+            .filter(|_| ctx.array_actual)
+            .map(|node| (ctx.scope, self.loc(node)));
+        if let Some(expr) = shared.and_then(|key| self.array_calls.get(&key)) {
+            return Some(*expr);
+        }
         let expr = match written.node() {
             Some(node) => {
                 let expr = self.lvalue(ctx, node, true);
-                if ctx.array_actual
-                    && (self.calls_a_system_task(expr)
-                        || !self.validate_array_actual(ctx, node, expr))
-                {
-                    return None;
+                if ctx.array_actual {
+                    let valid = !self.calls_a_system_task(expr)
+                        && self.validate_array_actual(ctx, node, expr);
+                    self.fixed_slices.clear();
+                    if !valid {
+                        return None;
+                    }
                 }
                 expr
             }
@@ -335,6 +347,16 @@ impl Elaborator<'_> {
                     format!("{kind} `{text}` driven by an instance array requires a known constant {selector}"),
                 );
                 return None;
+            }
+        }
+        if let Some(key) = shared {
+            let calls = self
+                .design()
+                .walk_expr(expr)
+                .into_iter()
+                .any(|expr| matches!(expr.kind, ExprKind::Call { .. }));
+            if calls {
+                self.array_calls.insert(key, expr);
             }
         }
         Some(expr)

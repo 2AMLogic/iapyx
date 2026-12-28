@@ -376,6 +376,8 @@ pub struct Connection {
     /// The port, by its index in the definition's list.
     pub port: Option<u32>,
     /// The expression; `None` for an unconnected port or a rejected ref actual.
+    /// Where the elements of an instance array reach one [`ExprId`] that
+    /// calls a function, it is one evaluation, whose result they share.
     pub expr: Option<ExprId>,
     pub loc: Loc,
 }
@@ -1810,32 +1812,23 @@ impl Design {
                 self.write_list(out, parts, 1);
                 out.push_str("}}");
             }
-            ExprKind::Select { base, select } => {
-                self.write_expr(out, *base, 14);
-                match select {
-                    Select::Bit(index) => {
-                        out.push('[');
-                        self.write_expr(out, *index, 1);
-                        out.push(']');
-                    }
-                    Select::Part { left, right } => {
-                        out.push('[');
-                        self.write_expr(out, *left, 1);
-                        out.push(':');
-                        self.write_expr(out, *right, 1);
-                        out.push(']');
-                    }
-                    Select::Up { base, width } | Select::Down { base, width } => {
-                        out.push('[');
-                        self.write_expr(out, *base, 1);
-                        out.push_str(if matches!(select, Select::Up { .. }) {
-                            " +: "
-                        } else {
-                            " -: "
-                        });
-                        self.write_expr(out, *width, 1);
-                        out.push(']');
-                    }
+            ExprKind::Select { .. } => {
+                // A select binds as tightly as the select it is the base
+                // of, so a chain is written from its base outwards without
+                // a frame per select.
+                let mut selects = Vec::new();
+                let mut base = id;
+                while let ExprKind::Select {
+                    base: inner,
+                    select,
+                } = &self.expr(base).kind
+                {
+                    selects.push(select);
+                    base = *inner;
+                }
+                self.write_expr(out, base, 14);
+                for select in selects.into_iter().rev() {
+                    self.write_select(out, select);
                 }
             }
             ExprKind::Call { callee, args } => match callee {
@@ -1868,6 +1861,35 @@ impl Design {
         }
         if parens {
             out.push(')');
+        }
+    }
+
+    /// The `[ ... ]` after the expression it selects.
+    fn write_select(&self, out: &mut String, select: &Select) {
+        match select {
+            Select::Bit(index) => {
+                out.push('[');
+                self.write_expr(out, *index, 1);
+                out.push(']');
+            }
+            Select::Part { left, right } => {
+                out.push('[');
+                self.write_expr(out, *left, 1);
+                out.push(':');
+                self.write_expr(out, *right, 1);
+                out.push(']');
+            }
+            Select::Up { base, width } | Select::Down { base, width } => {
+                out.push('[');
+                self.write_expr(out, *base, 1);
+                out.push_str(if matches!(select, Select::Up { .. }) {
+                    " +: "
+                } else {
+                    " -: "
+                });
+                self.write_expr(out, *width, 1);
+                out.push(']');
+            }
         }
     }
 
@@ -2227,20 +2249,7 @@ impl Design {
                 out.push_str(" (");
                 out.push_str(&self.expr_text(*cond));
                 out.push(')');
-                match (pass, fail) {
-                    (Some(pass), Some(fail)) => {
-                        out.push(' ');
-                        self.write_stmt(out, *pass);
-                        out.push_str(" else ");
-                        self.write_stmt(out, *fail);
-                    }
-                    (Some(pass), None) => self.write_body(out, Some(*pass)),
-                    (None, Some(fail)) => {
-                        out.push_str(" else ");
-                        self.write_stmt(out, *fail);
-                    }
-                    (None, None) => out.push(';'),
-                }
+                self.write_actions(out, *pass, *fail);
             }
             StmtKind::RandCase { arms } => {
                 out.push_str("randcase");
@@ -2264,20 +2273,7 @@ impl Design {
                     out.push_str(&self.expr_text(*event));
                 }
                 out.push(')');
-                match (pass, fail) {
-                    (Some(pass), Some(fail)) => {
-                        out.push(' ');
-                        self.write_stmt(out, *pass);
-                        out.push_str(" else ");
-                        self.write_stmt(out, *fail);
-                    }
-                    (Some(pass), None) => self.write_body(out, Some(*pass)),
-                    (None, Some(fail)) => {
-                        out.push_str(" else ");
-                        self.write_stmt(out, *fail);
-                    }
-                    (None, None) => out.push(';'),
-                }
+                self.write_actions(out, *pass, *fail);
             }
             StmtKind::CycleDelay { count, body } => {
                 out.push_str("##");
@@ -2303,6 +2299,20 @@ impl Design {
                 self.write_stmt(out, body);
             }
             None => out.push(';'),
+        }
+    }
+
+    fn write_actions(&self, out: &mut String, pass: Option<StmtId>, fail: Option<StmtId>) {
+        match fail {
+            None => self.write_body(out, pass),
+            Some(fail) => {
+                if let Some(pass) = pass {
+                    out.push(' ');
+                    self.write_stmt(out, pass);
+                }
+                out.push_str(" else ");
+                self.write_stmt(out, fail);
+            }
         }
     }
 
