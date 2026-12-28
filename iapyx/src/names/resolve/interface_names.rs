@@ -46,20 +46,26 @@ type Members = BTreeMap<String, Vec<Origin>>;
 /// The members of each specialization of an interface class already read.
 type Read = HashMap<ElementId, Vec<(ClassBindings, Rc<Members>)>>;
 
-/// The collisions each interface class fails to override, each once.
-pub(in crate::names) type Conflicts = BTreeMap<ElementId, BTreeSet<String>>;
+#[derive(Default)]
+pub(super) struct InterfaceChecks {
+    /// Diagnostics collected across declarations, instances, and used types.
+    conflicts: BTreeMap<ElementId, BTreeSet<String>>,
+    /// Classes that inherit the same generic declaration along multiple
+    /// paths. Concrete arguments can distinguish those origins (§8.26.6.3).
+    pub(super) conditional: BTreeSet<ElementId>,
+}
 
 impl Builder {
-    /// Report each parameter or type name an interface class inherits from
+    /// Collect each parameter or type name an interface class inherits from
     /// two different declarations and does not override (§8.26.6.2). A
     /// generic class is read for what every specialization of it inherits,
     /// and the type parameters of the element it is declared in are given
     /// nothing; what one specialization, or one instantiation, alone
     /// inherits is read where the design uses it, in
     /// `check_used_interface_names`.
-    pub(super) fn check_interface_names(&mut self) {
+    pub(super) fn check_interface_names(&mut self) -> InterfaceChecks {
         let mut read = Read::new();
-        let mut conflicts = Conflicts::new();
+        let mut checks = InterfaceChecks::default();
         for element in 0..self.elements.len() {
             if !self.elements[element].interface_class {
                 continue;
@@ -84,37 +90,32 @@ impl Builder {
                 &outer,
                 &mut read,
                 &mut Vec::new(),
-                &mut conflicts,
+                &mut checks,
             );
         }
-        self.report_interface_conflicts(&conflicts);
-        self.interface_conflicts = conflicts;
+        checks
     }
 
-    /// Report, in each interface class, the names one specialization of it
+    /// Collect, in each interface class, the names one specialization of it
     /// alone inherits from two declarations or two specializations, and does
     /// not override (§8.26.6.2, §8.26.6.3). The declaration of a generic
     /// class does not say which specializations the design uses, so those
     /// are read here, once the design's receivers are known: each
-    /// specialization of the class the design uses, as a handle, a typedef,
-    /// a typed constructor call, an actual or the base of a class names it
-    /// (`found`); each one an `implements` clause names, in every
-    /// specialization of the class that writes the clause; and each one the
-    /// instantiation of the element the class is declared in gives its type
-    /// parameters (§6.20.3). What the first reading reported is not
-    /// reported again.
+    /// specialization selected by a type use or a class header is in
+    /// `found`. Each instance also supplies the type parameters of locally
+    /// declared interface classes (§6.20.3).
     pub(super) fn check_used_interface_names(
-        &mut self,
+        &self,
         found: &BTreeMap<ElementId, Vec<ClassBindings>>,
+        checks: &mut InterfaceChecks,
     ) {
         let mut read = Read::new();
-        let mut conflicts = Conflicts::new();
         for (class, uses) in found {
             if !self.elements[*class].interface_class {
                 continue;
             }
             for bindings in uses {
-                self.read_used_interface(*class, bindings.clone(), &mut read, &mut conflicts);
+                self.read_used_interface(*class, bindings, &mut read, checks);
             }
         }
         for element in 0..self.elements.len() {
@@ -134,45 +135,11 @@ impl Builder {
                 .into_iter()
                 .map(nothing)
                 .collect();
-            let mut seen: Vec<ClassBindings> = Vec::new();
-            for (_, given) in self.instance_parameter_bindings(self.elements[element].scope) {
-                if seen.contains(&given) {
-                    continue;
-                }
-                let mut bindings = given;
+            for mut bindings in self.distinct_instance_bindings(self.elements[element].scope) {
                 bindings.extend(own.iter().cloned());
-                seen.push(bindings.clone());
-                self.read_used_interface(element, bindings, &mut read, &mut conflicts);
+                self.read_used_interface(element, &bindings, &mut read, checks);
             }
         }
-        for element in 0..self.elements.len() {
-            let scope = self.elements[element].scope;
-            let implemented = &self.elements[element].implemented;
-            if implemented.is_empty() {
-                continue;
-            }
-            for &(interface, ref arguments, _) in implemented {
-                self.used_specializations(scope, found, |_, enclosing| {
-                    let bindings = self.specialization_bindings(interface, arguments, enclosing);
-                    self.read_used_interface(interface, bindings, &mut read, &mut conflicts);
-                });
-            }
-        }
-        // What the first reading reported is not reported again.
-        let reported = &self.interface_conflicts;
-        let fresh = conflicts
-            .into_iter()
-            .map(|(class, messages)| {
-                let known = reported.get(&class);
-                let messages = messages
-                    .into_iter()
-                    .filter(|message| !known.is_some_and(|known| known.contains(message)))
-                    .collect();
-                (class, messages)
-            })
-            .filter(|(_, messages): &(ElementId, BTreeSet<String>)| !messages.is_empty())
-            .collect();
-        self.report_interface_conflicts(&fresh);
     }
 
     /// Read the interface class `class` specialized with `bindings`,
@@ -180,21 +147,21 @@ impl Builder {
     fn read_used_interface(
         &self,
         class: ElementId,
-        bindings: ClassBindings,
+        bindings: &[(SymbolId, ClassArgument)],
         read: &mut Read,
-        conflicts: &mut Conflicts,
+        checks: &mut InterfaceChecks,
     ) {
-        let outer = self.interface_outer(class, &bindings);
-        self.interface_members(class, &bindings, &outer, read, &mut Vec::new(), conflicts);
+        let outer = self.interface_outer(class, bindings);
+        self.interface_members(class, bindings, &outer, read, &mut Vec::new(), checks);
     }
 
     /// Report each collision at the name of the interface class it arises in.
-    fn report_interface_conflicts(&mut self, conflicts: &Conflicts) {
-        for (element, messages) in conflicts {
-            let file = self.elements[*element].file;
-            let site = self.class_name_site(*element);
+    pub(super) fn report_interface_conflicts(&mut self, checks: InterfaceChecks) {
+        for (element, messages) in checks.conflicts {
+            let file = self.elements[element].file;
+            let site = self.class_name_site(element);
             for message in messages {
-                self.error(file, site, message.clone());
+                self.error(file, site, message);
             }
         }
     }
@@ -220,7 +187,7 @@ impl Builder {
     }
 
     /// The members of the interface class `class` specialized with
-    /// `bindings`, recording in `conflicts` what `class` itself fails to
+    /// `bindings`, recording in `checks` what `class` itself fails to
     /// override in that specialization: a collision that arises in one
     /// specialization of a generic class alone is read where a class that
     /// extends the specialization is. `outer` gives nothing to each type
@@ -234,7 +201,7 @@ impl Builder {
         outer: &[(SymbolId, ClassArgument)],
         read: &mut Read,
         path: &mut Vec<ElementId>,
-        conflicts: &mut Conflicts,
+        checks: &mut InterfaceChecks,
     ) -> Rc<Members> {
         // The class being checked is read again, for its conflicts.
         if !path.is_empty() {
@@ -245,6 +212,7 @@ impl Builder {
         }
         path.push(class);
         let mut members = Members::new();
+        let mut shared = BTreeSet::new();
         let element = &self.elements[class];
         let first = element.base.map(|base| (base, &element.base_arguments));
         let further = element
@@ -260,11 +228,15 @@ impl Builder {
             let mut specialization = outer.to_vec();
             self.bind_parameters(base, &given, outer, &mut specialization);
             let inherited =
-                self.interface_members(base, &specialization, outer, read, path, conflicts);
+                self.interface_members(base, &specialization, outer, read, path, checks);
             for (name, origins) in inherited.iter() {
                 let held = members.entry(name.clone()).or_default();
                 for origin in origins {
-                    if !held.iter().any(|other| other.same(self, origin)) {
+                    if held.iter().any(|other| other.same(self, origin)) {
+                        if !origin.specialization.is_empty() {
+                            shared.insert(name.clone());
+                        }
+                    } else {
                         held.push(origin.clone());
                     }
                 }
@@ -285,15 +257,21 @@ impl Builder {
             .map(|(name, &symbol)| (name.clone(), symbol))
             .collect();
         for (name, origins) in &mut members {
-            if origins.len() < 2 || origins.iter().all(|origin| self.is_method(origin.symbol)) {
+            if origins.iter().all(|origin| self.is_method(origin.symbol)) {
                 continue;
             }
             // Only a parameter or type declaration overrides the collision.
             if own.get(name).is_none_or(|&symbol| self.is_method(symbol)) {
-                conflicts
-                    .entry(class)
-                    .or_default()
-                    .insert(self.collision_message(class, name, origins));
+                if shared.contains(name) {
+                    checks.conditional.insert(class);
+                }
+                if origins.len() > 1 {
+                    checks
+                        .conflicts
+                        .entry(class)
+                        .or_default()
+                        .insert(self.collision_message(class, name, origins));
+                }
             }
             origins.truncate(1);
         }

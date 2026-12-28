@@ -22,7 +22,6 @@ use std::rc::Rc;
 
 mod interface_names;
 mod specialization;
-pub(super) use interface_names::Conflicts;
 use specialization::{ConstructorTarget, HandlePath, MemberPrefix};
 pub(super) use specialization::{
     DependentBase, DependentMember, DependentNew, DependentScope, ScopedMember,
@@ -2361,7 +2360,7 @@ impl Builder {
         self.check_port_dimensions();
         self.resolve_deferred_types();
         self.resolve_type_members();
-        self.check_interface_names();
+        let mut interface_checks = self.check_interface_names();
         self.classify_binds();
         let parameterized = self.resolve_targets();
         self.check_method_lifetimes();
@@ -2383,7 +2382,8 @@ impl Builder {
         }
         self.resolve_configs();
         self.check_wildcard_conflicts();
-        self.check_specialized_receivers();
+        self.check_specialized_receivers(&mut interface_checks);
+        self.report_interface_conflicts(interface_checks);
         self.check_forward_typedefs();
     }
 
@@ -7546,15 +7546,13 @@ impl Builder {
             self.elements[element].base = Some(target);
             self.elements[element].base_arguments = arguments;
         } else if clause == Clause::Extends && interface {
-            let further = &mut self.elements[element].further_bases;
-            if !further.iter().any(|&(base, _)| base == target) {
-                further.push((target, arguments));
-            }
+            self.elements[element]
+                .further_bases
+                .push((target, arguments));
         } else if clause == Clause::Implements && target_interface {
-            let implemented = &mut self.elements[element].implemented;
-            if !implemented.iter().any(|&(other, _, _)| other == target) {
-                implemented.push((target, arguments, range));
-            }
+            self.elements[element]
+                .implemented
+                .push((target, arguments, range));
         }
         // Only what `extends` names closes a cycle of base classes.
         (clause == Clause::Extends).then_some((target, last.node.text_range()))

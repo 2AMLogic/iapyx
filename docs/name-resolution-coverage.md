@@ -1414,8 +1414,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - see the class probes below.
 - Receiver specialization checks read class types and scope qualifiers inside and outside generic class bodies, and follow the specialization a generic class or a module instance forwards to `C#(Q)` through the parameters of each elaborated caller.
 - Specializations reached only through the unresolved chained member reads described above remain open.
-- Recursive class references that produce an unbounded sequence of specializations (`C#(P+1) h;` in `C #(int P)`, with a scoped read of a hidden member in the class) are checked up to 256 distinct revisits of a class from a starting use;
-- past that the check is reported as incomplete at the class declaration.
+- Recursive class references that produce an unbounded sequence of specializations (`C#(P+1) h;` in `C #(int P)`, with a scoped read of a hidden member in the class) are checked up to 256 distinct revisits of a class from a starting use.
+- Past that limit, the resolver reports incomplete member-access or inherited-name checks at the recursive class declaration when the class supplies specializations to those checks.
 - A base named by a class header type parameter (`extends T`) resolves to the parameter.
 - Member lookup and cycle detection do not follow that base through individual specializations.
 - A typedef of a type parameter (`extends B` for `typedef T B`) is still reported as no class.
@@ -1627,6 +1627,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::module_type_parameters_forward_the_elaborated_type`
 - `tests/name_resolution.rs::escaped_module_parameters_forward_the_instance_overrides`
 - `tests/name_resolution.rs::recursive_specializations_report_the_member_access_limit`
+- `tests/name_resolution.rs::unrelated_interface_names_do_not_require_recursive_member_checks`
+- `tests/name_resolution.rs::a_recursive_caller_reports_a_limit_for_interface_names_that_depend_on_it`
 - `tests/name_resolution.rs::a_member_of_a_value_whose_type_parameter_is_given_an_aggregate_in_place_is_read`
 - `tests/name_resolution.rs::a_member_an_aggregate_given_to_a_type_parameter_does_not_declare_is_reported_at_the_member`
 - `tests/name_resolution.rs::the_names_inside_an_aggregate_given_to_a_type_parameter_are_read_where_it_is_written`
@@ -1708,6 +1710,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_type_parameter_of_the_element_an_interface_class_is_declared_in_tells_nothing_apart`
 - `tests/name_resolution.rs::a_collision_in_a_specialization_of_an_interface_class_is_read_where_the_design_uses_it`
 - `tests/name_resolution.rs::a_specialization_an_implements_clause_names_is_read_in_each_specialization_of_its_class`
+- `tests/name_resolution.rs::every_implements_entry_selects_its_own_specialization`
+- `tests/name_resolution.rs::additional_bases_of_an_interface_keep_each_specialization`
+- `tests/name_resolution.rs::an_implemented_interface_discovers_specializations_in_its_actuals_and_body`
+- `tests/name_resolution.rs::implemented_interfaces_use_the_inherited_and_enclosing_class_arguments`
 - `tests/name_resolution.rs::a_virtual_class_that_implements_an_interface_class_defines_or_inherits_what_each_method_needs`
 - `tests/name_resolution.rs::a_subclass_implements_the_interface_classes_its_base_classes_implement`
 - `tests/name_resolution.rs::every_interface_class_a_class_implements_requires_each_of_its_methods_once`
@@ -4304,6 +4310,9 @@ The same specialization is read wherever the design names it (§8.26.6.2,
 | `typedef B#(logic) BL;` | A typedef names it: they collide. | Accept |
 | `class D implements B#(logic); endclass` | An `implements` clause names it: they collide, at `B`. | Accept |
 | `class D implements B#(bit); endclass` | The specialization inherits `T` once. | Accept |
+| `class D implements B#(bit), B#(logic); endclass`, in either order | Both entries select specializations. `B#(logic)` reports both collisions once. | Accept both |
+| `class D implements W#(B#(logic)); endclass` with `interface class W #(type X=int)` | The type actual selects `B#(logic)`. | Accept |
+| `class D implements W#(logic); endclass` with `typedef B#(X) Alias;` in `W` | The typedef selects `B#(logic)` in the implemented specialization. | Accept |
 | `class D #(type V = int) implements B#(V); endclass` with `D#(logic) d;` | The clause names one specialization per its own; the one the design uses has the collision. | Accept |
 | `module m #(type P = int);` with `E1 extends Base#(P)`, `E2 extends Base#(bit)` and `E3 extends E1, E2`; `m #(.P(logic)) u();` | Each instantiation of `m` reads its classes with what it gives `P`; in this one `E3` inherits `T` from two specializations. | Accept |
 

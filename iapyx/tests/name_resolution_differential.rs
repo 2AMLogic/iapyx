@@ -16009,6 +16009,26 @@ fn a_collision_in_a_used_specialization_of_an_interface_class_follows_the_standa
             Vec::new(),
         ),
         (
+            "two_implemented_specializations",
+            format!("{BASES}class D implements B#(bit), B#(logic); endclass\nmodule top; endmodule\n"),
+            of_b(),
+        ),
+        (
+            "two_implemented_specializations_reversed",
+            format!("{BASES}class D implements B#(logic), B#(bit); endclass\nmodule top; endmodule\n"),
+            of_b(),
+        ),
+        (
+            "an_actual_of_an_implemented_interface",
+            format!("{BASES}interface class W #(type X=int); endclass\nclass D implements W#(B#(logic)); endclass\nmodule top; endmodule\n"),
+            of_b(),
+        ),
+        (
+            "a_typedef_in_an_implemented_interface",
+            format!("{BASES}interface class W #(type X=int); typedef B#(X) Alias; endclass\nclass D implements W#(logic); endclass\nmodule top; endmodule\n"),
+            of_b(),
+        ),
+        (
             "a_generic_class_implementing_it_through_its_parameter",
             format!(
                 "{BASES}class D #(type V = int) implements B#(V); endclass\nmodule top; D#(logic) d; endmodule\n"

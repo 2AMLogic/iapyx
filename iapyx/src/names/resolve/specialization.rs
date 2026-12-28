@@ -2,6 +2,7 @@
 //! access depend on the selected specialization (§8.10, §8.18, §8.25). The method
 //! body is resolved once. Its handles can be declared later or in another file.
 
+use super::interface_names::InterfaceChecks;
 use super::{
     lookup, path, ArrayShape, Builder, Callees, ClassArgument, ClassBindings, Cursor, ElementId,
     FileId, HeldArgument, HeldAssignments, InstanceId, ResultReceiver, ResultTail, ScopeId,
@@ -21,6 +22,40 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 // Recursive qualifiers can produce an unbounded sequence of distinct classes.
 // Independent uses and acyclic forwarding chains do not consume this budget.
 const MAX_RECURSIVE_SPECIALIZATIONS: usize = 256;
+
+/// Concrete class uses and the callers whose bodies selected them. A
+/// recursive cutoff only leaves checks reachable from that class incomplete.
+#[derive(Default)]
+struct ReceiverSpecializations {
+    uses: BTreeMap<ElementId, Vec<ClassBindings>>,
+    callers: BTreeMap<ElementId, BTreeSet<ElementId>>,
+    truncated: BTreeSet<ElementId>,
+    member_reads: BTreeSet<ElementId>,
+}
+
+impl ReceiverSpecializations {
+    fn for_member_check(&mut self, class: ElementId) -> Option<&[ClassBindings]> {
+        let uses = self.uses.get(&class)?;
+        if !self.truncated.is_empty() {
+            self.member_reads.insert(class);
+        }
+        Some(uses)
+    }
+
+    fn incomplete_for(&self, checked: impl Iterator<Item = ElementId>) -> BTreeSet<ElementId> {
+        if self.truncated.is_empty() {
+            return BTreeSet::new();
+        }
+        let mut pending: Vec<_> = checked.collect();
+        let mut needed = BTreeSet::new();
+        while let Some(class) = pending.pop() {
+            if needed.insert(class) {
+                pending.extend(self.callers.get(&class).into_iter().flatten());
+            }
+        }
+        self.truncated.intersection(&needed).copied().collect()
+    }
+}
 
 /// The packed dimensions of a type already evaluated by elaboration.
 fn resolved_packed_dimensions(mut ty: &DataType) -> Vec<PackedDimension> {
@@ -249,43 +284,50 @@ impl Builder {
             .filter_map(|id| self.scopes[id].element)
     }
 
-    pub(super) fn check_specialized_receivers(&mut self) {
+    pub(super) fn check_specialized_receivers(&mut self, interface_checks: &mut InterfaceChecks) {
         let members = std::mem::take(&mut self.scoped_members);
-        // The specializations the design uses are read for the names each
-        // interface class inherits too (§8.26.6), where no member waits.
-        let interfaces = self.elements.iter().any(|element| element.interface_class);
+        let check_interfaces = !interface_checks.conditional.is_empty();
         if members.is_empty()
             && self.dependent_members.is_empty()
             && self.dependent_news.is_empty()
             && self.dependent_scopes.is_empty()
             && self.dependent_bases.is_empty()
-            && !interfaces
+            && !check_interfaces
         {
             return;
         }
-        let mut incomplete = BTreeSet::new();
-        let specializations = self.receiver_specializations(&mut incomplete);
+        let mut discovered = self.receiver_specializations();
+        let interface_limits =
+            discovered.incomplete_for(interface_checks.conditional.iter().copied());
         for (at, member) in members {
             let mismatched = if !self.in_generic_class(self.elements[member.receiver].scope) {
                 self.concrete_class_bindings(member.receiver)
                     .any(|(_, args)| self.selects_other(&member, &args))
             } else {
-                specializations
-                    .get(&member.receiver)
+                discovered
+                    .for_member_check(member.receiver)
                     .is_some_and(|uses| uses.iter().any(|args| self.selects_other(&member, args)))
             };
             if mismatched {
-                incomplete.remove(&member.receiver);
+                discovered.truncated.remove(&member.receiver);
                 self.report_other_specialization(at, member);
             }
         }
-        self.check_dependent_uses(&specializations);
-        self.check_dependent_bases(&specializations);
-        self.check_used_interface_names(&specializations);
-        for class in incomplete {
+        self.check_dependent_uses(&mut discovered);
+        self.check_dependent_bases(&mut discovered);
+        let member_limits = discovered.incomplete_for(discovered.member_reads.iter().copied());
+        if check_interfaces {
+            self.check_used_interface_names(&discovered.uses, interface_checks);
+        }
+        for &class in member_limits.union(&interface_limits) {
+            let check = if member_limits.contains(&class) {
+                "member access"
+            } else {
+                "inherited interface names"
+            };
             let declaration = &self.elements[class];
             self.error(declaration.file, declaration.node.text_range(), format!(
-                "cannot finish checking member access in class `{}`: recursive class references exceed {MAX_RECURSIVE_SPECIALIZATIONS} distinct specializations",
+                "cannot finish checking {check} in class `{}`: recursive class references exceed {MAX_RECURSIVE_SPECIALIZATIONS} distinct specializations",
                 declaration.name
             ));
         }
@@ -423,10 +465,10 @@ impl Builder {
     /// The body of a module, an interface or a program having a type
     /// parameter is elaborated in each of its instantiations (IEEE 1800
     /// §6.20.3, §23.3.2.1).
-    pub(super) fn used_specializations(
+    fn used_specializations(
         &self,
         scope: ScopeId,
-        found: &BTreeMap<ElementId, Vec<ClassBindings>>,
+        found: &mut ReceiverSpecializations,
         mut read: impl FnMut(Option<InstanceId>, &ClassBindings),
     ) {
         if !self.in_generic_class(scope) {
@@ -451,7 +493,7 @@ impl Builder {
         // the outside in, where its type arguments are bound.
         let mut derived = Vec::new();
         for class in self.lexical_classes(scope) {
-            if let Some(uses) = found.get(&class) {
+            if let Some(uses) = found.for_member_check(class) {
                 for bindings in uses {
                     if derived.is_empty() {
                         read(None, bindings);
@@ -482,7 +524,7 @@ impl Builder {
     /// written in that the design uses. A specialization whose type lacks
     /// the member or hides it is reported, once for each distinct report; a
     /// class no specialization of which is used is not read.
-    fn check_dependent_uses(&mut self, found: &BTreeMap<ElementId, Vec<ClassBindings>>) {
+    fn check_dependent_uses(&mut self, found: &mut ReceiverSpecializations) {
         let mut targets = BTreeMap::new();
         for (at, member) in std::mem::take(&mut self.dependent_members) {
             let mut reported = BTreeSet::new();
@@ -779,7 +821,7 @@ impl Builder {
     /// that definition in its own instances: the reference in the scope of
     /// each has what the path names there, and what two of them report
     /// alike is said once.
-    fn check_dependent_scopes(&mut self, found: &BTreeMap<ElementId, Vec<ClassBindings>>) {
+    fn check_dependent_scopes(&mut self, found: &mut ReceiverSpecializations) {
         let mut targets = HashMap::new();
         // What the scopes read before this one reported of the path written
         // at the same place.
@@ -981,7 +1023,7 @@ impl Builder {
     /// interface class or a non-class type, including an array of class
     /// handles (§7.4), is reported at the parameter. Each distinct
     /// diagnostic is reported once. Unused specializations are not checked.
-    fn check_dependent_bases(&mut self, found: &BTreeMap<ElementId, Vec<ClassBindings>>) {
+    fn check_dependent_bases(&mut self, found: &mut ReceiverSpecializations) {
         for base in std::mem::take(&mut self.dependent_bases) {
             let mut readings = Vec::new();
             self.used_specializations(self.elements[base.element].scope, found, |_, enclosing| {
@@ -1567,10 +1609,7 @@ impl Builder {
 
     /// Start with class uses outside generic classes. A use inside a generic
     /// class only becomes a receiver once the caller supplies its arguments.
-    fn receiver_specializations(
-        &self,
-        incomplete: &mut BTreeSet<ElementId>,
-    ) -> BTreeMap<ElementId, Vec<ClassBindings>> {
+    fn receiver_specializations(&self) -> ReceiverSpecializations {
         let declarations = self
             .named_types
             .iter()
@@ -1580,23 +1619,47 @@ impl Builder {
             .class_type_uses
             .values()
             .map(|(scope, ty)| (*scope, ty));
-        let bases: Vec<_> = self
-            .elements
-            .iter()
-            .filter(|element| !self.in_generic_class(element.scope))
-            .filter_map(|element| {
-                let base = element.base?;
-                let symbol = self.class_symbol(self.elements[base].scope)?;
-                Some((
-                    element.scope,
-                    TypeRef {
-                        shape: Default::default(),
-                        name: TypeName::Symbol(symbol),
-                        arguments: element.base_arguments.clone(),
-                    },
-                ))
-            })
-            .collect();
+        let mut headers = Vec::new();
+        // A concrete nested class belongs to each specialization of its
+        // enclosing class (§8.23), even without a handle of its own.
+        let mut nested: BTreeMap<ElementId, Vec<ElementId>> = BTreeMap::new();
+        for (id, element) in self.elements.iter().enumerate() {
+            if element.kind != ElementKind::Class {
+                continue;
+            }
+            let generic = self.in_generic_class(element.scope);
+            if generic && self.class_parameters(id).is_empty() {
+                if let Some(parent) = self.lexical_classes(element.scope).nth(1) {
+                    nested.entry(parent).or_default().push(id);
+                }
+            }
+            // A receiver already carries its first base's bindings. A
+            // concrete class also selects that base without a handle.
+            let first = element
+                .base
+                .filter(|_| !generic)
+                .map(|base| (base, &element.base_arguments));
+            let further = element
+                .further_bases
+                .iter()
+                .map(|(base, args)| (*base, args));
+            let implemented = element
+                .implemented
+                .iter()
+                .map(|(interface, args, _)| (*interface, args));
+            for (target, arguments) in first.into_iter().chain(further).chain(implemented) {
+                if let Some(symbol) = self.class_symbol(self.elements[target].scope) {
+                    headers.push((
+                        element.scope,
+                        TypeRef {
+                            shape: Default::default(),
+                            name: TypeName::Symbol(symbol),
+                            arguments: arguments.clone(),
+                        },
+                    ));
+                }
+            }
+        }
         // A module's selected type actual is also a concrete use, even
         // when the module declares no value of the type.
         let module_parameters: Vec<_> = self
@@ -1623,7 +1686,7 @@ impl Builder {
         let mut roots: BTreeMap<ScopeId, Vec<&TypeRef>> = BTreeMap::new();
         let mut dependent: BTreeMap<ElementId, Vec<&TypeRef>> = BTreeMap::new();
         for (scope, ty) in declarations.chain(type_uses).chain(
-            bases
+            headers
                 .iter()
                 .chain(&module_parameters)
                 .map(|(scope, ty)| (*scope, ty)),
@@ -1646,30 +1709,34 @@ impl Builder {
         for (scope, uses) in roots {
             // Class discovery needs each specialization only once, even if
             // many instances supply the same arguments.
-            let mut seen = Vec::new();
-            for (_, enclosing) in self.instance_parameter_bindings(scope) {
-                if seen.contains(&enclosing) {
-                    continue;
+            let class = self.lexical_classes(scope).next();
+            for mut enclosing in self.distinct_instance_bindings(scope) {
+                if let Some(class) = class {
+                    enclosing = self.specialization_bindings(class, &[], &enclosing);
                 }
                 for ty in &uses {
                     if let Some(receiver) = self.concrete_receiver(ty, &enclosing) {
                         pending.push_back((receiver, pending.len(), Vec::new()));
                     }
                 }
-                seen.push(enclosing);
             }
         }
-        let mut found: BTreeMap<ElementId, Vec<ClassBindings>> = BTreeMap::new();
+        let mut found = ReceiverSpecializations::default();
         let mut recursive_expansions = BTreeMap::new();
         while let Some(((class, bindings), root, callers)) = pending.pop_front() {
             // The inherited body sees the bindings supplied by 'extends'.
             let mut bases = BTreeSet::new();
             let mut current = Some(class);
+            let mut parent = callers.last().copied();
             while let Some(caller) = current {
                 if !bases.insert(caller) {
                     break;
                 }
-                let contexts = found.entry(caller).or_default();
+                if let Some(parent) = parent {
+                    found.callers.entry(caller).or_default().insert(parent);
+                }
+                parent = Some(caller);
+                let contexts = found.uses.entry(caller).or_default();
                 current = self.elements[caller].base;
                 if contexts.contains(&bindings) {
                     continue;
@@ -1681,13 +1748,18 @@ impl Builder {
                 if callers.contains(&caller) {
                     let count = recursive_expansions.entry((root, caller)).or_insert(0);
                     if *count >= MAX_RECURSIVE_SPECIALIZATIONS {
-                        incomplete.insert(caller);
+                        found.truncated.insert(caller);
                         continue;
                     }
                     *count += 1;
                 }
                 let mut path = callers.clone();
                 path.push(caller);
+                for &inner in nested.get(&caller).into_iter().flatten() {
+                    let mut enclosing = bindings.clone();
+                    self.bind_class_bases(inner, &mut enclosing, 0, true, Substitution::Concrete);
+                    pending.push_back(((inner, enclosing), root, path.clone()));
+                }
                 // Type actuals themselves select specializations (e.g.
                 // Outer#(Box#(Hidden))), including inherited and default
                 // actuals. Process them through the same bounded queue.
@@ -1777,9 +1849,21 @@ impl Builder {
             .unwrap_or(scope)
     }
 
+    /// Specialization discovery and inherited-name checks depend on the
+    /// module's parameter values, independently of which instance supplied them.
+    pub(super) fn distinct_instance_bindings(&self, scope: ScopeId) -> Vec<ClassBindings> {
+        let mut distinct = Vec::new();
+        for (_, bindings) in self.instance_parameter_bindings(scope) {
+            if !distinct.contains(&bindings) {
+                distinct.push(bindings);
+            }
+        }
+        distinct
+    }
+
     /// Parameter bindings for each active instance of the enclosing module.
     /// A class outside the instance tree has one lexical context.
-    pub(super) fn instance_parameter_bindings(
+    fn instance_parameter_bindings(
         &self,
         scope: ScopeId,
     ) -> Vec<(Option<InstanceId>, ClassBindings)> {
@@ -2198,7 +2282,7 @@ impl Builder {
         Some(enclosing)
     }
 
-    pub(super) fn specialization_bindings(
+    fn specialization_bindings(
         &self,
         class: ElementId,
         given: &[(SymbolId, ClassArgument)],
