@@ -2579,34 +2579,32 @@ impl Frame<'_> {
                     )? {
                         continue;
                     }
-                    // The path alone is the statement: a method written
-                    // without its parentheses (Annex A.8.2), checked as the
-                    // path it is, and a name alone refused where the
-                    // statement does not run as where it does.
-                    // Every pass over a body refuses such a name, so a
-                    // function that is checked and not called refuses it too.
-                    if call.is_none() {
-                        if let Some(callee) = callee {
-                            if mode == FrameMode::CheckDeclarations {
-                                let path = callee.syntax().clone();
-                                self.check_expression_type(evaluator, mode, &path, true);
-                                self.name_alone(evaluator, &callee);
-                                continue;
-                            }
-                            if self.name_alone(evaluator, &callee) {
-                                continue;
-                            }
+                    // A standalone path must call a subroutine even when
+                    // only checking a body that will not run (Annex A.6.10).
+                    if let Some(callee) = callee.filter(|_| call.is_none()) {
+                        self.check_bare_method_receiver(evaluator, &callee)?;
+                        if self.name_alone(evaluator, &callee) {
+                            continue;
+                        }
+                        if mode == FrameMode::CheckDeclarations {
+                            self.check_expression_type(evaluator, mode, callee.syntax(), true);
+                            continue;
                         }
                     }
                 }
-                EXPR_STMT if mode == FrameMode::CheckDeclarations => {
+                EXPR_STMT => {
                     let statement = ast::ExprStmt::from_syntax(node.clone());
                     match void_operand(&statement).and_then(ast::expr_kind) {
-                        Some(ast::ExprKind::Call(call)) => {
+                        Some(ast::ExprKind::Path(callee)) => {
+                            self.check_bare_method_receiver(evaluator, &callee)?;
+                        }
+                        Some(ast::ExprKind::Call(call)) if mode == FrameMode::CheckDeclarations => {
                             self.read_declarations(evaluator, |inner| inner.call(&call, false));
                             continue;
                         }
-                        Some(ast::ExprKind::Member(member)) => {
+                        Some(ast::ExprKind::Member(member))
+                            if mode == FrameMode::CheckDeclarations =>
+                        {
                             self.check_expression_type(evaluator, mode, member.syntax(), true);
                             continue;
                         }
@@ -3408,7 +3406,7 @@ impl Frame<'_> {
         array: &ast::PathExpr,
     ) -> Option<DataType> {
         self.read_declarations(evaluator, |inner| {
-            let names = inner.path_binding_names(array.syntax());
+            let names = inner.path_binding_names(array.syntax(), None);
             let (len, binding) = inner.lookup_path_binding(&names, false)?;
             let mut ty = binding.ty()?.clone();
             for selection in value_selections(array.syntax(), len) {
@@ -4483,7 +4481,8 @@ impl Frame<'_> {
         if receiver.ty == DataType::Error {
             return Err(());
         }
-        if method_of(&receiver.ty, text).is_none()
+        if receiver.is_type
+            || method_of(&receiver.ty, text).is_none()
             || (!named && !matches!(receiver.ty, DataType::Enum(_)))
         {
             return Ok(None);
@@ -4493,6 +4492,40 @@ impl Frame<'_> {
             return Err(());
         }
         Ok(Some(Flow::Next))
+    }
+
+    /// An enum literal may share the method's name. Use the receiver's
+    /// binding, before the dot, when validating a bare statement.
+    fn check_bare_method_receiver(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        callee: &ast::PathExpr,
+    ) -> Result<(), ()> {
+        let Some(method) = dotted_method_name(callee) else {
+            return Ok(());
+        };
+        if callee.selects().next().is_some() {
+            return Ok(());
+        }
+        let is_type = self.read_declarations(evaluator, |inner| {
+            let names = inner.path_binding_names(callee.syntax(), Some(&method));
+            matches!(inner.scope.lookup_type(&names), Some(Binding::Type(_)))
+        });
+        if is_type {
+            let receiver = callee
+                .syntax()
+                .child_nodes(SyntaxKind::PATH_NAME)
+                .take_while(|part| part != &method)
+                .last();
+            if let Some(receiver) = receiver {
+                return report(
+                    evaluator,
+                    receiver.text_range(),
+                    "a method receiver must be a value",
+                );
+            }
+        }
+        Ok(())
     }
 
     /// A path that is a statement of its own and names a value: `s;`, `x;`,

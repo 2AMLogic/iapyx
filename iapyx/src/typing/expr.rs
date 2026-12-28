@@ -1129,12 +1129,17 @@ impl Evaluator<'_> {
         self.resolve_path(path, SELF, false, None, None, true).ty
     }
 
-    /// Only uninterrupted names can identify a binding. An index and
-    /// everything after it select from that binding's value.
-    pub(super) fn path_binding_names<'p>(&self, node: &'p SyntaxNode) -> Vec<&'p str> {
+    /// Only uninterrupted names before the selection boundary can identify a
+    /// binding. A method name after the receiver cannot extend that binding.
+    pub(super) fn path_binding_names<'p>(
+        &self,
+        node: &'p SyntaxNode,
+        before: Option<&SyntaxNode>,
+    ) -> Vec<&'p str> {
         node.children_with_tokens()
             .take_while(|child| {
                 child.kind() != SyntaxKind::SELECT
+                    && !matches!(child, SyntaxElement::Node(part) if Some(part) == before)
                     && !(self.in_type_reference && child.kind() == SyntaxKind::DOT)
             })
             .filter_map(SyntaxElement::into_node)
@@ -1173,7 +1178,7 @@ impl Evaluator<'_> {
         write_target: bool,
     ) -> Evaluated {
         let node = path.syntax();
-        let names = self.path_binding_names(node);
+        let names = self.path_binding_names(node, before);
         if let Some(message) = names
             .first()
             .and_then(|name| self.scope.reference_error(name, node.text_range()))

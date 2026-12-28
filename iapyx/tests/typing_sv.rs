@@ -31009,3 +31009,52 @@ fn enum_methods_of_a_module_variable_as_statements() {
         );
     }
 }
+
+#[test]
+fn bare_enum_method_statements_require_a_value_receiver() {
+    for method in ["first", "name"] {
+        for cast_to_void in [false, true] {
+            let statement = |receiver: &str| {
+                if cast_to_void {
+                    format!("void'({receiver}.{method});")
+                } else {
+                    format!("{receiver}.{method};")
+                }
+            };
+            let invalid = statement("state_t");
+            for (body, call) in [
+                (invalid.clone(), "f()"),
+                (format!("if (0) {invalid}"), "f()"),
+                (invalid, "1 ? 4 : f()"),
+            ] {
+                let source = format!(
+                    "module m;
+                     function automatic int f();
+                         typedef enum {{ first, second, name }} state_t;
+                         {body}
+                         return 1;
+                     endfunction
+                     localparam int R = {call};
+                     endmodule"
+                );
+                assert_call_diagnostic(&source, "state_t", "a method receiver must be a value");
+            }
+
+            let valid = statement("state");
+            let source = format!(
+                "module m;
+                 function automatic int f();
+                     typedef enum {{ first, second, name }} state_t;
+                     state_t state = second;
+                     {valid}
+                     return state == second;
+                 endfunction
+                 localparam int R = f();
+                 endmodule"
+            );
+            let (scope, diagnostics) = module_reporting_sv(&source);
+            assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+            assert_eq!(eval_sv(&scope, "R").to_i128(), Some(1), "{source}");
+        }
+    }
+}
