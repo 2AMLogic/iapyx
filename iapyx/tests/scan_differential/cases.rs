@@ -486,6 +486,8 @@ pub fn cases() -> Vec<Case> {
             }),
         },
         one!("%c into a signed byte", "A", "%c", sint(8), bits(8, 0x5a)),
+        one!("%c into 7 bits", "a", "%c", uint(7), bits(7, 0x55)),
+        one!("%c into 12 bits", "a", "%c", uint(12), bits(12, 0x555)),
         Case {
             name: "a number and a character",
             input: "5 x",
@@ -570,6 +572,8 @@ pub fn cases() -> Vec<Case> {
             uint(8),
             bits(8, 0x5a)
         ),
+        one!("%s into 7 bits", "a", "%s", uint(7), bits(7, 0x55)),
+        one!("%s into 12 bits", "ab", "%s", uint(12), bits(12, 0x555)),
         Case {
             name: "%*s then a number",
             input: "12 34",
