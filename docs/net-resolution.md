@@ -85,10 +85,11 @@ Verilog 13.0 and Verilator 5.054:
 - Icarus Verilog, value and `%v` strength: `wire`, `tri`, `tri0`, `tri1`,
   `supply0` and `supply1` with no driver, one, or two of every drive strength;
   `uwire` with at most one; `wand`, `triand`, `wor` and `trior` with up to
-  three `strong` drivers. 49468 bits, no mismatch. `%v` prints no lower bound
+  three `strong` drivers. 56076 bits, no mismatch. `%v` prints no lower bound
   for an `x`, so only the upper one is compared there.
 - Verilator, value only: the same net types but `uwire`, with up to two
-  `strong` drivers of `0` and `1`. 68 bits, no mismatch.
+  `strong` drivers of `0` and `1`. The bits are those the net type's rule makes
+  `0` or `1`, chosen from the drivers alone. 68 bits, no mismatch.
 
 What is left out, with what the references do:
 
@@ -98,10 +99,10 @@ What is left out, with what the references do:
 | wired net, strength | `wand` driven `1` by `(weak1, weak0)` alone | Icarus prints `St1` | §28.12.4: the combined strength, `We1` |
 | `trireg` | `trireg (small) s;` | Icarus: `sorry: trireg nets not supported.` Verilator: `Unsupported: trireg` | §6.6.4, in `tests/net.rs` |
 | `uwire`, two drivers | two assignments to one `uwire` | Icarus rejects it: `cannot have multiple drivers` | §6.6.2 |
-| `tri0`, `tri1` with two drivers, one an ambiguous strength | see below | Icarus's answer depends on source order | §28.12 gives drivers no order |
+| some `tri0`, `tri1` bits with two drivers, one an ambiguous strength | see below | Icarus's answer depends on source order | §28.12 gives drivers no order |
 
-The last row is 6880 bits. The implicit pull is a third driver, and Icarus
-resolves three drivers with an ambiguous strength in the order they are
+The last row is 272 bits. The implicit pull is a third driver, and Icarus can
+resolve three drivers with an ambiguous strength in the order they are
 written. On a `wire`, these print `651` while the third line is last and `56X`
 when it is not:
 
@@ -110,3 +111,9 @@ assign (pull1, weak0)    w = 1'b1;
 assign (strong1, highz0) w = 1'bx;
 assign (highz1, pull0)   w = 1'b0;  // what a tri0 adds
 ```
+
+Most such nets do not depend on the order, so the test leaves a bit out only
+where Icarus shows that it does. It runs each `tri0` and `tri1` case of this
+shape with the two assignments in both orders, and as a `wire` with the pull
+written out in all six orders. A value or a `%v` field that is the same in
+every run is compared.

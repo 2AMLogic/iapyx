@@ -39,17 +39,52 @@ impl Case {
         resolve_net(self.kind, self.width as u32, &drivers).unwrap()
     }
 
-    /// Whether Icarus's answer for a bit can depend on the order the drivers
-    /// are written in, so that it is no oracle: the implicit pull of `tri0`
-    /// or `tri1` is a third driver, and three drivers with an ambiguous
-    /// strength among them resolve in source order (`iapyx-value/README.md`,
-    /// "Differential record").
-    fn order_dependent(&self, bit: usize) -> bool {
+    /// Whether Icarus's answer for a bit might depend on the order the
+    /// drivers are written in: the implicit pull of `tri0` or `tri1` is a
+    /// third driver, and three drivers with an ambiguous strength among them
+    /// can resolve in source order (`iapyx-value/README.md`, "Differential
+    /// record"). Such a bit is put to Icarus in every order by [`unstable`],
+    /// and left out only where the answers differ.
+    fn may_depend_on_order(&self, bit: usize) -> bool {
         matches!(self.kind, NetKind::Tri0 | NetKind::Tri1)
             && self.drivers.len() == 2
             && self.drivers.iter().any(|(drive, bits)| {
                 bits[self.width - 1 - bit] == Bit::X && drive.strength0 != drive.strength1
             })
+    }
+
+    /// The same net written other ways, for a two-driver `tri0` or `tri1`:
+    /// the two drivers swapped, and a `wire` with the pull written out as a
+    /// third driver, in all six orders.
+    fn reorderings(&self) -> Vec<Case> {
+        let pulled = match self.kind {
+            NetKind::Tri0 => Bit::Zero,
+            NetKind::Tri1 => Bit::One,
+            _ => unreachable!("only `tri0` and `tri1` are reordered"),
+        };
+        let with = |keyword, kind, drivers| Case {
+            keyword,
+            kind,
+            drivers,
+            width: self.width,
+        };
+        let mut swapped = self.drivers.clone();
+        swapped.reverse();
+        let mut cases = vec![with(self.keyword, self.kind, swapped)];
+        let mut all = self.drivers.clone();
+        all.push((Drive::PULL, vec![pulled; self.width]));
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let drivers = order.iter().map(|&i| all[i].clone()).collect();
+            cases.push(with("wire", NetKind::Wire, drivers));
+        }
+        cases
     }
 
     fn describe(&self) -> String {
@@ -126,15 +161,74 @@ fn strength_of(field: &str) -> Option<(Option<u8>, u8)> {
     Some((low, a.max(b)))
 }
 
-fn mismatches(name: &str, cases: &[Case], output: &str, strengths: bool) -> Vec<String> {
-    let seen: BTreeMap<usize, Vec<&str>> = output
+/// What [`module`] printed, by case: the value and then any `%v` fields.
+fn printed(output: &str) -> BTreeMap<usize, Vec<&str>> {
+    output
         .lines()
         .filter_map(|line| {
             let mut parts = line.split_whitespace();
             let id = parts.next()?.parse().ok()?;
             Some((id, parts.collect()))
         })
+        .collect()
+}
+
+/// The observations of one bit that are no oracle.
+#[derive(Clone, Copy, Default)]
+struct Unstable {
+    value: bool,
+    strength: bool,
+}
+
+/// Run every case that may depend on the driver order in all the orders of
+/// [`Case::reorderings`], and mark what Icarus does not answer the same way
+/// each time. Only Icarus's own output decides this, never `resolve_net`.
+/// Indexed by case, then by bit.
+fn unstable(cases: &[Case], output: &str) -> Vec<Vec<Unstable>> {
+    let mut masks: Vec<Vec<Unstable>> = cases
+        .iter()
+        .map(|c| vec![Unstable::default(); c.width])
         .collect();
+    let mut again = Vec::new();
+    let mut origin = Vec::new();
+    for (id, case) in cases.iter().enumerate() {
+        if (0..case.width).any(|bit| case.may_depend_on_order(bit)) {
+            for other in case.reorderings() {
+                again.push(other);
+                origin.push(id);
+            }
+        }
+    }
+    let dir = Scratch::new("iapyx-value-differential", "net-types-orders");
+    let reordered = run_iverilog(&dir, &module(&again, true));
+    let (first, second) = (printed(output), printed(&reordered));
+    for (n, &id) in origin.iter().enumerate() {
+        let case = &cases[id];
+        let (a, b) = (&first[&id], &second[&n]);
+        assert_eq!(a.len(), case.width + 1, "{}", case.describe());
+        assert_eq!(b.len(), case.width + 1, "{}", again[n].describe());
+        for (k, (x, y)) in a[0].chars().zip(b[0].chars()).enumerate() {
+            let bit = case.width - 1 - k;
+            if case.may_depend_on_order(bit) {
+                masks[id][bit].value |= x != y;
+                masks[id][bit].strength |= a[k + 1] != b[k + 1];
+            }
+        }
+    }
+    masks
+}
+
+/// The cases whose printed answer is not what `resolve_net` gives. `skip` is
+/// empty, or the result of [`unstable`].
+fn mismatches(
+    name: &str,
+    cases: &[Case],
+    output: &str,
+    strengths: bool,
+    skip: &[Vec<Unstable>],
+) -> Vec<String> {
+    let seen = printed(output);
+    let skipped = |id: usize, bit: usize| skip.get(id).map_or_else(Unstable::default, |m| m[bit]);
     let mut found = Vec::new();
     for (id, case) in cases.iter().enumerate() {
         let want = case.expected();
@@ -147,14 +241,14 @@ fn mismatches(name: &str, cases: &[Case], output: &str, strengths: bool) -> Vec<
                     .chars()
                     .zip(value.chars())
                     .enumerate()
-                    .all(|(k, (g, w))| g == w || case.order_dependent(case.width - 1 - k))
+                    .all(|(k, (g, w))| g == w || skipped(id, case.width - 1 - k).value)
         });
         if same && strengths {
             let fields = &got.unwrap()[1..];
             same = fields.len() == case.width
                 && fields.iter().enumerate().all(|(k, field)| {
                     let bit = case.width - 1 - k;
-                    case.order_dependent(bit)
+                    skipped(id, bit).strength
                         || strength_of(field).is_some_and(|(low, high)| {
                             high == want.strength_high[bit]
                                 && low.is_none_or(|low| low == want.strength_low[bit])
@@ -173,17 +267,18 @@ fn mismatches(name: &str, cases: &[Case], output: &str, strengths: bool) -> Vec<
     found
 }
 
-fn report(name: &str, cases: &[Case], output: &str, strengths: bool) {
-    let found = mismatches(name, cases, output, strengths);
+fn report(name: &str, cases: &[Case], output: &str, strengths: bool, skip: &[Vec<Unstable>]) {
+    let found = mismatches(name, cases, output, strengths, skip);
     let bits: usize = cases.iter().map(|c| c.width).sum();
-    // Only Icarus is given the cases where its answer depends on the order.
-    let excluded: usize = cases
+    // Bits with a value or a strength Icarus changes with the driver order.
+    let excluded = skip
         .iter()
-        .map(|c| (0..c.width).filter(|&b| c.order_dependent(b)).count())
-        .sum();
+        .flatten()
+        .filter(|u| u.value || u.strength)
+        .count();
     eprintln!("{name}: {}", version_banner(name));
     eprintln!(
-        "{} net-type bits on {} nets checked against {name}, {excluded} order-dependent bits left out, {} mismatches",
+        "{} net-type bits on {} nets checked against {name}, {excluded} order-dependent bits partly or wholly left out, {} mismatches",
         bits - excluded,
         cases.len(),
         found.len()
@@ -295,7 +390,25 @@ fn net_types_match_icarus_verilog() {
     }
     let dir = Scratch::new("iapyx-value-differential", "net-types");
     let output = run_iverilog(&dir, &module(&cases, true));
-    report("iverilog", &cases, &output, true);
+    let skip = unstable(&cases, &output);
+    report("iverilog", &cases, &output, true, &skip);
+}
+
+/// Whether a one-bit net with `strong` drivers of these `0`s and `1`s is `0`
+/// or `1` by the rules of its type. Taken from the inputs alone, so a wrong
+/// `x` or `z` from `resolve_net` cannot drop its own comparison.
+fn is_two_state(kind: NetKind<'_>, values: &[Bit]) -> bool {
+    let agree = values.windows(2).all(|pair| pair[0] == pair[1]);
+    match kind {
+        // The supply beats every `strong` driver.
+        NetKind::Supply0 | NetKind::Supply1 => true,
+        // The pull holds an undriven net and loses to any driver.
+        NetKind::Tri0 | NetKind::Tri1 => agree,
+        // Wired logic decides a conflict.
+        NetKind::Wand | NetKind::Triand | NetKind::Wor | NetKind::Trior => !values.is_empty(),
+        NetKind::Wire | NetKind::Tri | NetKind::Uwire => !values.is_empty() && agree,
+        NetKind::Trireg { .. } => unreachable!("no reference has `trireg`"),
+    }
 }
 
 /// Verilator is two-state: nets driven by `0` and `1` with `strong` drivers,
@@ -326,7 +439,8 @@ fn net_types_match_verilator() {
                     drivers,
                     width: 1,
                 };
-                if !one.expected().value.to_string().contains(['x', 'z']) {
+                let values: Vec<Bit> = one.drivers.iter().map(|d| d.1[0]).collect();
+                if is_two_state(kind, &values) {
                     cases.push(one);
                 }
             }
@@ -334,5 +448,5 @@ fn net_types_match_verilator() {
     }
     let dir = Scratch::new("iapyx-value-differential", "net-types-verilator");
     let output = run_verilator(&dir, &module(&cases, false));
-    report("verilator", &cases, &output, false);
+    report("verilator", &cases, &output, false, &[]);
 }
