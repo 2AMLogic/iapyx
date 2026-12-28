@@ -3,10 +3,10 @@
 //! [`names`] resolves scopes, packages, hierarchical names and interfaces
 //! over the syntax tree. [`typing`] types expressions and evaluates constants.
 //! [`elab`] reads parsed compilation units directly and builds the [`design`]
-//! tables for the planned simulation kernel. [`sdf`] reads delay files; nothing
-//! annotates a design with them yet. [`memfile`] reads and writes the memory
-//! files of `$readmemb`, `$readmemh`, `$writememb` and `$writememh`. These
-//! tasks await execution support. [`vcd`] writes a waveform from a stream of
+//! tables for the planned simulation kernel. [`sdf`] reads delay files and
+//! [`sdf::annotate`] matches them against an elaborated design. [`memfile`]
+//! reads and writes the memory files of `$readmemb`, `$readmemh`, `$writememb` and
+//! `$writememh`. These tasks await execution support. [`vcd`] writes a waveform from a
 //! changes. Coverage by language section is in
 //! `docs/name-resolution-coverage.md`, `docs/typing-coverage.md` and
 //! `docs/elaboration-coverage.md`. See `docs/elaborated-design.md` for the
