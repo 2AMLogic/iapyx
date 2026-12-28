@@ -48408,11 +48408,10 @@ fn cycle_drives(found: &Elaborated) -> Vec<String> {
 /// control of the assignment, `cb.q <= ##2 x;`, where it was reported as
 /// not elaborated yet: `TimingControl::Cycle` holds the count, lowered in
 /// the scope the assignment stands in as the count of a cycle delay of a
-/// statement is, and the drive waits for the default clocking block of the
-/// module as a cycle delay of a statement does (§14.11). A drive through a
-/// hierarchy and a concatenation of two clockvars are held so too. The
-/// text of the assignment prints the delay as written. When the drive is
-/// made is the kernel's.
+/// statement is. The drive counts cycles of the clocking block of its
+/// clockvar and needs no default clocking block (§14.16). A drive through a
+/// hierarchy is held too. The text of the assignment prints the delay as
+/// written. When the drive is made is the kernel's.
 #[test]
 fn a_cycle_delay_is_held_on_the_drive_of_a_signal_of_a_clocking_block() {
     let found = systemverilog(concat!(

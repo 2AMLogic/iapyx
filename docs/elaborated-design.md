@@ -1644,38 +1644,39 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   is written (IEEE 1800 §14.13), `StmtKind::CycleDelay`, where it was
   reported as not elaborated yet: its count, a number, a name or an
   expression in parentheses (A.6.2), and its statement, when it has one.
-  The count and the statement are lowered in the scope the statement stands
-  in: in a process, in a loop and in a task a call reaches; in the body of
-  a function the statement is an error at the control. A cycle delay waits
-  for the event of the default clocking block of its module (§14.11),
-  which the clocking blocks of the instance name: where the module declares
-  none, the statement is an error at the `##` with the code `clocking`, as
-  Verilator 5.054 refuses it, and which event is waited for is the
-  kernel's. Elaboration
-  reads the type of the count nowhere, as the clause that gives it was not
-  found: a real and a string are held as written, where Verilator 5.054
-  reads a real and stops with an internal error on a string. A cycle delay
-  written inside a nonblocking assignment is held on the drive of a signal
-  of a clocking block as the timing control of the assignment (§14.16),
-  `TimingControl::Cycle` with its count, `cb.q <= ##2 y;`: the drive counts
-  cycles of the block of its clockvar and needs no default clocking block, the
-  count is lowered in the scope the assignment stands in, and when the
-  drive is made is the kernel's. Inside any other assignment, a concatenation, a variable of
-  the instance or a hierarchical name that leads to any other object, the
-  delay is an error at the `##` with the code `clocking`, as Verilator
-  5.054 refuses it, `Cycle delays not allowed as intra-assignment delays`.
-  In the body of a constant function the statement is
-  reported by the typing layer as a timing control. The statement is of
-  IEEE 1800: read as Verilog-2005, `##` is no token the grammar has and
-  the statement, or the assignment that holds it, is a syntax error of the
-  parser. With the pinned
-  references, Verilator 5.054 runs a cycle delay as the standard says, in
-  a process, in a task and in the drive of a clocking block signal, and
-  Icarus Verilog 13.0 refuses every one with a syntax error.
+  The count and the statement are lowered in the scope the statement
+  stands in: in a process, in a loop and in a task a call reaches; in
+  the body of a function the statement is an error at the control. A
+  cycle delay waits for the event of the default clocking block of its
+  module (§14.11), which the clocking blocks of the instance name: where
+  the module declares none, the statement is an error at the `##` with
+  the code `clocking`, as Verilator 5.054 refuses it, and which event is
+  waited for is the kernel's. Elaboration reads the type of the count
+  nowhere, as the clause that gives it was not found: a real and a
+  string are held as written, where Verilator 5.054 reads a real and
+  stops with an internal error on a string. A cycle delay written inside
+  a nonblocking assignment is held on the drive of a signal of a
+  clocking block as the timing control of the assignment (§14.16),
+  `TimingControl::Cycle` with its count, `cb.q <= ##2 y;`: the drive
+  counts cycles of the block of its clockvar and needs no default
+  clocking block, the count is lowered in the scope the assignment
+  stands in, and when the drive is made is the kernel's. Inside any
+  other assignment, a concatenation, a variable of the instance or a
+  hierarchical name that leads to any other object, the delay is an
+  error at the `##` with the code `clocking`, as Verilator 5.054 refuses
+  it, `Cycle delays not allowed as intra-assignment delays`. In the body
+  of a constant function the statement is reported by the typing layer
+  as a timing control. The statement is of IEEE 1800: read as
+  Verilog-2005, `##` is no token the grammar has and the statement, or
+  the assignment that holds it, is a syntax error of the parser. With
+  the pinned references, Verilator 5.054 runs a cycle delay as the
+  standard says, in a process, in a task and in the drive of a clocking
+  block signal, and Icarus Verilog 13.0 refuses every one with a syntax
+  error.
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
   records the disagreements. The text of IEEE 1800 was not opened for
-  this increment: the clauses follow the syntax crate's citations and the
-  clause Verilator cites.
+  this increment: the clauses follow the syntax crate's citations and
+  the clause Verilator cites.
 - **Clocking blocks.** A clocking block is held by each instance of its
   module as it is written (IEEE 1800 clause 14), where it was reported as
   not elaborated yet: `clocking cb @(posedge clk); ... endclocking`,
