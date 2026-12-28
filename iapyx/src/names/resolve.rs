@@ -5180,10 +5180,10 @@ impl Builder {
     /// The label after the keyword that closes a declaration, `endmodule : m`,
     /// `endfunction : f` and `endgroup : cg`, and after the `end` of a
     /// generate block, is the name of what the construct declares (IEEE 1800
-    /// A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.6.11). A label of another name is reported at the label; one that
-    /// names the declaration is a reference to it. The label of `endconfig`
-    /// is read with its configuration (A.1.5), and the label of a named
-    /// procedural block by the parser (A.6.3).
+    /// A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.6.11). A mismatched
+    /// label is reported at the label. A match refers to the declaration.
+    /// The label of `endconfig` is read with its configuration (A.1.5).
+    /// The parser checks the label of a named procedural block (A.6.3).
     fn check_end_labels(&mut self) {
         let mut closed = Vec::new();
         for (element, declaration) in self.elements.iter().enumerate() {
@@ -5223,9 +5223,7 @@ impl Builder {
                 (SymbolKind::Sequence, _) => ("sequence", KW_endsequence, "endsequence", "A.2.10"),
                 (SymbolKind::Property, _) => ("property", KW_endproperty, "endproperty", "A.2.10"),
                 (_, COVERGROUP_DECL) => ("covergroup", KW_endgroup, "endgroup", "A.2.11"),
-                // An unnamed default or global clocking block has no name
-                // for a label to be compared with.
-                (SymbolKind::Clocking, _) if !declaration.name.is_empty() => {
+                (SymbolKind::Clocking, _) => {
                     ("clocking block", KW_endclocking, "endclocking", "A.6.11")
                 }
                 _ => continue,
@@ -17525,7 +17523,7 @@ impl Builder {
                 let members = declaration.members.filter(|&scope| {
                     !matches!(
                         self.scopes[scope].kind,
-                        ScopeKind::Function | ScopeKind::Task
+                        ScopeKind::Function | ScopeKind::Task | ScopeKind::Clocking
                     )
                 });
                 match members {

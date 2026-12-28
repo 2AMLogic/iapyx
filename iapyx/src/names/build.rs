@@ -1730,16 +1730,7 @@ impl Builder {
                 let element = self.new_element(ElementKind::Class, name, scope, node.clone(), file);
                 self.build_class(self.elements[element].scope, &ClassDecl::from_syntax(node));
             }
-            Item::Clocking(clocking) => {
-                let name = clocking.name().unwrap_or_default();
-                self.declare(
-                    scope,
-                    name,
-                    SymbolKind::Clocking,
-                    clocking.syntax().clone(),
-                    file,
-                );
-            }
+            Item::Clocking(clocking) => self.build_clocking(scope, file, &clocking),
             Item::Property(property) => {
                 let node = property.syntax().clone();
                 self.declare_subprogram(scope, file, &node, ScopeKind::Block, SymbolKind::Property);
@@ -1795,6 +1786,31 @@ impl Builder {
             | Item::Dpi(_)
             | Item::ExternHeader(_)
             | Item::Error(_) => {}
+        }
+    }
+
+    /// A clocking block has its own scope for assertion item declarations
+    /// (IEEE 1800 §14.2, A.6.11), even when its header omits the name.
+    fn build_clocking(&mut self, scope: ScopeId, file: FileId, clocking: &ast::ClockingDecl) {
+        if clocking.is_default_reference() {
+            return;
+        }
+        let node = clocking.syntax();
+        let name = clocking.name();
+        let symbol = name
+            .and_then(|name| self.declare(scope, name, SymbolKind::Clocking, node.clone(), file));
+        let inner = self.new_scope(
+            ScopeKind::Clocking,
+            name.map(|name| identifier_key(name).to_owned()),
+            Some(scope),
+            Some(node.clone()),
+            file,
+        );
+        if let Some(symbol) = symbol {
+            self.symbols[symbol].members = Some(inner);
+        }
+        for item in clocking.items() {
+            self.declare_item(inner, file, Item::from_node(item.syntax().clone()));
         }
     }
 

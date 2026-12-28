@@ -11307,6 +11307,14 @@ fn end_labels_a_reference_does_not_read_follow_the_standard() {
 /// constructs. The standard decides, and the resolver follows it.
 #[test]
 fn end_labels_of_verification_constructs_follow_the_standard() {
+    let clocking = |sequence_label: &str, property_label: &str| {
+        format!(
+            "module top; logic c; clocking ck @(posedge c);\n\
+             sequence s; 1; endsequence : {sequence_label}\n\
+             property p; 1; endproperty : {property_label}\n\
+             endclocking : ck endmodule\n"
+        )
+    };
     check_typed(
         "end-labels-verification",
         &[
@@ -11374,6 +11382,27 @@ fn end_labels_of_verification_constructs_follow_the_standard() {
                     "module top; logic c; clocking ck @(posedge c); endclocking : ck endmodule\n",
                 iverilog: "syntax error",
                 verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_mislabeled_sequence_in_a_clocking_block",
+                program: &clocking("wrong_s", "p"),
+                iverilog: "syntax error",
+                verilator: "End label 'wrong_s' does not match begin label 's'",
+                ours: &["`wrong_s` does not name the sequence `s` it closes"],
+            },
+            Typed {
+                name: "a_mislabeled_property_in_a_clocking_block",
+                program: &clocking("s", "wrong_p"),
+                iverilog: "syntax error",
+                verilator: "End label 'wrong_p' does not match begin label 'p'",
+                ours: &["`wrong_p` does not name the property `p` it closes"],
+            },
+            Typed {
+                name: "matched_assertion_labels_in_a_clocking_block",
+                program: &clocking("s", "p"),
+                iverilog: "syntax error",
+                verilator: "Unsupported: assertion items in clocking blocks",
                 ours: &[],
             },
         ],

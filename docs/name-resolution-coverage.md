@@ -2004,6 +2004,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A label of another name is reported at the label and names nothing, whatever else the design declares of that name; an escaped name is compared without its backslash.
 - A label that names the declaration is a reference to it: the element, the subprogram, the block, and the alternatives of a conditional share one symbol (§27.5).
 - `endgroup : cg` (A.2.11), of an embedded covergroup too, `endsequence : s` and `endproperty : p` (A.2.10) and `endclocking : ck` (A.6.11) are compared in the same way.
+- Inside a clocking block, sequence and property end labels refer to declarations in the block's own scope (A.6.11).
 - The label of a method whose body a declaration outside the class gives names the method (§8.24).
 - The label of `endconfig` is the name of the configuration it closes (A.1.5), and the label of a named procedural block is compared by the parser (A.6.3).
 - Icarus Verilog 13.0 and Verilator 5.054 refuse a label of another name after `endmodule`, `endprogram`, `endpackage`, `endclass`, `endfunction` and `endtask` and after the `end` of a generate block; Verilator 5.054 reads no label after `endinterface`, and Icarus Verilog 13.0 reads no checker and no method declared outside its class. Verilator 5.054 refuses a label of another name after `endgroup`, `endsequence` and `endproperty` and accepts one after `endclocking`; Icarus Verilog 13.0 reports a syntax error on all four constructs. See the end label probes below.
@@ -2011,7 +2012,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 **What is not resolved**
 
 - The resolver accepts an end label on an unnamed generate block, such as `if (1) begin end : other`.
-- The resolver accepts an end label on an unnamed default or global clocking block, `default clocking @(posedge c); endclocking : other`.
+- The resolver accepts an end label on an unnamed default or global clocking block, `default clocking @(posedge c); endclocking : other`. The label remains unbound and introduces no name.
 
 **Read by**
 
@@ -2024,6 +2025,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - `tests/name_resolution.rs::an_end_label_names_the_declaration_it_closes`
 - `tests/name_resolution.rs::the_end_label_of_a_verification_construct_names_the_declaration_it_closes`
+- `tests/name_resolution.rs::assertion_end_labels_in_a_clocking_block_name_its_local_declarations`
+- `tests/name_resolution.rs::an_unnamed_clocking_block_does_not_declare_its_end_label`
 
 ### §19.3–§19.10
 
@@ -4776,6 +4779,7 @@ A.4.2, A.6.11).
 | `module top; sequence s; 1; endsequence : other endmodule` | `endsequence [ : sequence_identifier ]` (A.2.10). | Reject, `syntax error` | Reject, `End label 'other' does not match begin label 's'` |
 | `module top; property p; 1; endproperty : other endmodule` | `endproperty [ : property_identifier ]` (A.2.10). | Reject, `syntax error` | Reject, `End label 'other' does not match begin label 'p'` |
 | `module top; logic c; clocking ck @(posedge c); endclocking : other endmodule` | `endclocking [ : clocking_identifier ]` (A.6.11). | Reject, `syntax error`, with `: ck` too | Accept |
+| A sequence and a property declared in `clocking ck @(posedge c)`, each with an end label | Each label must name its own declaration (A.2.10, A.6.11). | Reject, `syntax error` | Reject a mismatch with `ENDLABEL`. With matching labels, report unsupported assertion items in clocking blocks. |
 
 `end_labels_match_the_references` holds all three to the verdicts they share,
 and `end_labels_a_reference_does_not_read_follow_the_standard` each to its

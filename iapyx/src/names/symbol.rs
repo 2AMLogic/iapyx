@@ -161,6 +161,8 @@ pub enum ScopeKind {
     Class,
     /// The body of a checker.
     Checker,
+    /// The body of a clocking block (IEEE 1800 §14.2).
+    Clocking,
     Function,
     Task,
     /// A sequential or parallel block, or the header of a `for`.
@@ -195,6 +197,7 @@ impl ScopeKind {
             Self::Package => "package",
             Self::Class => "class",
             Self::Checker => "checker",
+            Self::Clocking => "clocking block",
             Self::Function => "function",
             Self::Task => "task",
             Self::Block => "block",

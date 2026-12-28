@@ -11974,8 +11974,7 @@ fn the_end_label_of_a_verification_construct_names_the_declaration_it_closes() {
             design.render()
         );
     }
-    // A label that names the declaration is a reference to it, escaped or
-    // not; an unnamed clocking block has no name to compare a label with.
+    // A label that names the declaration is a reference to it, escaped or not.
     let design = resolve(concat!(
         "module top;\n",
         "  logic c;\n",
@@ -11983,7 +11982,6 @@ fn the_end_label_of_a_verification_construct_names_the_declaration_it_closes() {
         "  sequence s; 1; endsequence : s\n",
         "  property p; 1; endproperty : p\n",
         "  clocking \\ck @(posedge c); endclocking : ck\n",
-        "  default clocking @(posedge c); endclocking : unnamed\n",
         "endmodule\n",
     ));
     clean(&design);
@@ -11992,6 +11990,82 @@ fn the_end_label_of_a_verification_construct_names_the_declaration_it_closes() {
         let declared = symbols.get(name).copied().map(Target::Symbol);
         assert!(declared.is_some(), "{name}");
         assert_eq!(Some(target(&design, name)), declared, "{name}");
+    }
+}
+
+#[test]
+fn assertion_end_labels_in_a_clocking_block_name_its_local_declarations() {
+    let program = concat!(
+        "module top; logic c, s, p;\n",
+        "  clocking ck @(posedge c);\n",
+        "    sequence s; c; endsequence : s\n",
+        "    property p; s; endproperty : p\n",
+        "    assert property (p);\n",
+        "  endclocking : ck\n",
+        "  default clocking ck;\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let module = design.symbols_of(body(&design, "top"));
+    let clocking = design.symbol(module["ck"]).members.unwrap();
+    for (name, kind) in [("s", SymbolKind::Sequence), ("p", SymbolKind::Property)] {
+        let local = design.symbols_of(clocking)[name];
+        assert_eq!(design.symbol(local).kind, kind);
+        assert_ne!(local, module[name]);
+        // Both the closing label and the use in the next item name the local.
+        let targets: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|r| r.node.text() == name)
+            .map(|r| r.target)
+            .collect();
+        assert_eq!(targets, [Some(Target::Symbol(local)); 2], "{name}");
+    }
+
+    let wrong = program
+        .replace("endsequence : s", "endsequence : p")
+        .replace("endproperty : p", "endproperty : s");
+    let design = resolve(&wrong);
+    reports(
+        &design,
+        &[
+            "`p` does not name the sequence `s` it closes",
+            "`s` does not name the property `p` it closes",
+        ],
+    );
+    for diagnostic in design.diagnostics() {
+        let label = design
+            .references()
+            .iter()
+            .find(|r| r.node.text_range() == diagnostic.range)
+            .unwrap();
+        assert_eq!(label.target, None);
+    }
+
+    // A clocking block's lexical scope is not a type or package scope for `::`.
+    let scoped = program.replace("property (p)", "property (ck::p)");
+    one_error(
+        &resolve(&scoped),
+        &["`::` needs a package, a type or a class (ck::p)"],
+    );
+}
+
+#[test]
+fn an_unnamed_clocking_block_does_not_declare_its_end_label() {
+    for qualifier in ["default", "global"] {
+        let program = format!(
+            "module top; logic c; {qualifier} clocking @(posedge c); endclocking : ghost endmodule"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert!(!design
+            .symbols_of(body(&design, "top"))
+            .contains_key("ghost"));
+        assert!(!design
+            .references()
+            .iter()
+            .any(|r| r.node.text() == "ghost" && r.target.is_some()));
     }
 }
 
