@@ -17060,7 +17060,7 @@ fn a_hierarchical_name_in_a_constant_expression_is_rejected_where_it_stands() {
             ),
             "top.sv:3:19",
             Code::Parameter,
-            "a value of type `int $ [0:1]` has no method `x`",
+            "`x` is not a method of a value of type `int $ [0:1]`",
         ),
     ] {
         let found = systemverilog(program);

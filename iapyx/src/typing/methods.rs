@@ -1463,10 +1463,7 @@ impl Evaluator<'_> {
             ),
             None => match deferred_array_method(&receiver.ty, text) {
                 Some(construct) => self.unsupported(method.text_range(), construct),
-                None => self.error(
-                    method.text_range(),
-                    no_such_method(text, &receiver.ty, true),
-                ),
+                None => self.error(method.text_range(), no_such_method(text, &receiver.ty)),
             },
         })
     }
@@ -1562,15 +1559,15 @@ impl Evaluator<'_> {
         let Some(found) = method_of(&receiver.ty, text) else {
             return match deferred_array_method(&receiver.ty, text) {
                 Some(construct) => self.unsupported(name.text_range(), construct),
-                None => self.error(
-                    name.text_range(),
-                    no_such_method(text, &receiver.ty, with_parentheses || require_method),
-                ),
+                None => self.error(name.text_range(), no_such_method(text, &receiver.ty)),
             };
         };
         // Constant functions only write to receivers named directly by a
         // path. Iterator methods write their argument and are handled below.
-        if found.array_write().is_some() || (found.writes().is_some() && !want) {
+        // A statement of its own reads no value of the call, so a method
+        // that writes its string is not read there either.
+        if found.array_write().is_some() || (found.writes().is_some() && (!want || require_method))
+        {
             let kind = if found.writes().is_some() {
                 "a string"
             } else {
@@ -1605,7 +1602,7 @@ impl Evaluator<'_> {
             if let Some(construct) = deferred_array_method(ty, text) {
                 return self.unsupported(name.text_range(), construct);
             }
-            return self.error(name.text_range(), no_such_method(text, ty, false));
+            return self.error(name.text_range(), no_such_method(text, ty));
         };
         self.method_call(
             Evaluated::new(ty.clone(), value),
@@ -1618,17 +1615,14 @@ impl Evaluator<'_> {
     }
 }
 
-/// The error of a name that is no method of a value of type `ty`, where
-/// the name stands: called with parentheses, `` `len` is not a method of a
-/// value of type `int $ [$]` ``, or written without them after the value,
-/// where a member would be (IEEE 1800-2017 §6.16, §6.19.5, §7.5, §7.8,
-/// §7.10.2; Annex A.8.2).
-pub(crate) fn no_such_method(name: &str, ty: &DataType, parentheses: bool) -> String {
-    if parentheses {
-        format!("`{name}` is not a method of a value of type `{ty}`")
-    } else {
-        format!("a value of type `{ty}` has no method `{name}`")
-    }
+/// The error of a name that is no method of a value of type `ty`, in one
+/// wording wherever the name stands: called with parentheses, `` `len` is
+/// not a method of a value of type `int $ [$]` ``, written without them
+/// where a member would be, or as a path that is a statement of its own
+/// (IEEE 1800-2017 §6.16, §6.19.5, §7.5, §7.8, §7.10.2; Annex A.8.2,
+/// A.6.10).
+pub(crate) fn no_such_method(name: &str, ty: &DataType) -> String {
+    format!("`{name}` is not a method of a value of type `{ty}`")
 }
 
 /// The diagnostic for an array method that exists on this receiver but is

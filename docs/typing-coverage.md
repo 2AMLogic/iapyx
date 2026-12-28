@@ -636,8 +636,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - Verilator 5.054 widens that arithmetic to 64 bits for `inside`, so the result can differ from its own `==` and `case`.
 - Indexed assignments in a constant function write the converted byte to the selected character (§6.16.2)
 - A method of a string value is called on the value of an expression as it is on what a path names (Annex A.8.1): what stands before the `.` is the value of a method call, `S.substr(0, 1).len()`, of a parenthesized expression, `(S).len()`, of a cast, `string'(S).len()`, or of a member or a select of one of those, read first, on its own; a select of the value reads a byte, `S.substr(0, 1)[0]`, and a name without its parentheses is a method written without them;
-- the value is what no variable holds: a method that writes its string is not called on it, giving no value where one is read and reported as not read otherwise, at the method;
-- a name that is no method, a wrong count of arguments and a method that needs its parentheses are errors once, at the name or at the call, in a statement that runs and in one that does not.
+- the value is what no variable holds: a method that writes its string is not called on it, giving no value where one is read and reported as not read where none is, as a statement of its own or under `void'`, at the method;
+- a name that is no method, a wrong count of arguments and a method that needs its parentheses are errors once, at the name or at the call, in a statement that runs and in one that does not;
+- a name that is no method of its receiver is one error in one wording, `` `bogus` is not a method of a value of type `string` ``, wherever the name stands (Annex A.8.2, A.6.10): in a call, `s.bogus();` or `x = s.bogus();`, written where a member would be, `x = s.bogus;`, and in a path that is a statement of its own, `s.bogus;`, on a string, an enum, an array, a struct, whose methods are none, or a constant of the scope, where the statement runs and where it does not.
 
 **Implemented by**
 
@@ -653,6 +654,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `member_of_value`
 - `select_of_value`
 - `check_expression_method`
+- `bare_statement`
+- `no_such_method`
 - `string_result`
 - `string_written`
 - `putc`
@@ -708,6 +711,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::the_errors_of_a_method_on_the_value_of_an_expression_are_reported_where_it_is_written`
 - `tests/typing_sv.rs::a_method_is_called_on_the_value_of_an_expression_in_a_constant_function`
 - `tests/typing_sv.rs::a_method_on_the_value_of_an_expression_is_checked_where_its_statement_does_not_run`
+- `tests/typing_sv.rs::a_name_that_is_no_method_of_its_receiver_is_an_error_where_its_statement_does_not_run`
+- `tests/typing_differential.rs::verilator_refuses_a_name_that_is_no_method_in_a_statement_that_does_not_run`
 - `tests/typing_differential.rs::methods_on_the_value_of_an_expression_match_verilator_at_runtime`
 - `tests/typing_differential.rs::verilator_refuses_receivers_of_a_method`
 - `tests/typing_sv.rs::an_index_of_a_string_reads_the_byte_that_getc_returns`
@@ -4470,17 +4475,26 @@ the one of an associative array, which it refuses for another reason
 
 A method of a constant of the scope is counted there too, and a name that
 is no method of the value it is written after is an error of the language
-there, in the words the statement is refused in where it runs: `if (0) x =
+there, in the same words as where the statement runs: `if (0) x =
 P.len(3);` and `if (0) x = P.bogus();` for a string constant `P`, `if (0)
 x = E.next(1, 2);` for an enum constant, `if (0) x = q.bogus();` and `if
 (0) x = q.len();`, a method of another kind of value, and, without the
-parentheses, `if (0) x = s.bogus;`. The receiver is typed and nothing its
-typing reports is kept, so a name the body reports is reported once, by the
-names (`validate.rs`). A method this crate does not read yet, as `q.sum()`,
-is left to where the statement is typed, as every construct is, and so are
-a type as the receiver and a value of another type; a method called on the
-result of a call, a cast or a parenthesized expression is checked there too
-(`check_expression_method`). Verilator 5.054 refuses each of the 18 functions of
+parentheses, `if (0) x = s.bogus;`. A path that is a statement of its own
+and ends in such a name is refused the same way, `if (0) s.bogus;`, `s.bogus;`,
+`if (0) e.bogus;`, `if (0) P.bogus;`, `if (0) E.bogus;`, and on a struct or
+a member of one, `if (0) t.bogus;`, `if (0) t.a;` and `if (0) t.name.bogus;`,
+where the statement runs (`Frame::bare_statement`) and where it does not
+(`check_method_arguments`), as on an array of the function. The one wording
+is `` `bogus` is not a method of a value of type `string` ``, where before a
+path in an expression and a path that is a statement of its own on another
+value than an array were refused as a value that has no method. The receiver
+is typed and nothing its typing reports is kept, so a name the body reports
+is reported once, by the names (`validate.rs`). A method this crate does not
+read yet, as `q.sum()`, is left to where the statement is typed, as every
+construct is, and so are a type as the receiver and a value of another type;
+a method called on the result of a call, a cast or a parenthesized
+expression is checked there too (`check_expression_method`). Verilator 5.054
+refuses each of the 27 functions of
 `verilator_refuses_a_name_that_is_no_method_in_a_statement_that_does_not_run`,
 naming the method, as `Unknown built-in queue method 'bogus'`, or the
 count. Icarus Verilog 13.0, asked on 2026-12-25 of the bodies that declare
@@ -4840,9 +4854,17 @@ query the receiver's type and can be written without parentheses. A key
 iterator can update a variable as part of a selector or method argument.
 The evaluator then rereads the variable through its already resolved
 selectors, including a grouped array such as `(b)`. Methods that write the
-receiver require a directly named path. The declaration walk checks the
+receiver require a directly named path: on such a value a method that
+writes an array is reported as not read wherever it is typed, and one that
+writes its string where no value is read, as a statement of its own,
+`s.substr(0, 1).putc(0, "z");`, or under `void'`, and where one is read it
+gives none, as on a path. The declaration walk checks the
 receiver, member and argument count, along with nested method calls in the
-arguments. A standalone subroutine call requires a callable member.
+arguments. A standalone subroutine call requires a callable member, so a
+path that is a statement of its own and ends in a name after a dot is
+refused at the name when the name is no method, on a string, an enum, a
+struct or a constant of the scope, as on an array of the function, where
+the statement runs and where it does not.
 
 Verilator 5.054 reads at run time the 31 functions of
 `methods_on_the_value_of_an_expression_match_verilator_at_runtime`: a

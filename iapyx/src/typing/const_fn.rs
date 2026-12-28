@@ -2804,10 +2804,15 @@ impl Frame<'_> {
             if receiver.ty == DataType::Error || receiver.is_type {
                 continue;
             }
+            // A path that is a statement of its own is a subroutine call,
+            // which requires a method (A.6.10): on a struct too, a member
+            // is no method.
+            let alone = statement && call.is_none() && node == *expression;
             if !matches!(
                 receiver.ty,
                 DataType::String | DataType::Enum(_) | DataType::Array(_)
-            ) {
+            ) && !(alone && matches!(receiver.ty, DataType::Struct(_)))
+            {
                 continue;
             }
             let text = identifier_key(name.first_token_text().unwrap_or_default());
@@ -2817,23 +2822,16 @@ impl Frame<'_> {
                 if deferred_array_method(&receiver.ty, text).is_some() {
                     continue;
                 }
-                // A path that is a statement of its own is refused where it
-                // runs in the words of a call on an array of the function
-                // (`array_method`), and on another value as a call of what
-                // it names; in an expression, in the words of a member
-                // (`named_method`).
-                let alone = statement && call.is_none() && node == *expression;
-                let written = callee
-                    .segments()
-                    .next()
-                    .is_some_and(|base| self.writable(&base));
-                if !alone || (written && receiver.ty.array().is_some()) {
-                    evaluator.diags.error(
-                        name.text_range(),
-                        no_such_method(text, &receiver.ty, call.is_some() || alone),
-                    );
-                    valid = false;
-                }
+                // The name is an error at the name, in the words of a call:
+                // a path in an expression (`named_method`) and a path that
+                // is a statement of its own, which where the statement runs
+                // is refused as the call is, on an array of the function
+                // (`array_method`) and on a string, an enum, a struct or a
+                // constant of the scope (`bare_statement`).
+                evaluator
+                    .diags
+                    .error(name.text_range(), no_such_method(text, &receiver.ty));
+                valid = false;
                 continue;
             };
             // The receiver's rule comes before any check of the arguments,
@@ -2883,10 +2881,9 @@ impl Frame<'_> {
                 if deferred_array_method(&ty, text).is_some() {
                     return true;
                 }
-                inner.diags.error(
-                    name.text_range(),
-                    no_such_method(text, &ty, call.args.is_some() || require_method),
-                );
+                inner
+                    .diags
+                    .error(name.text_range(), no_such_method(text, &ty));
                 return false;
             };
             if inner.check_method_clause(method, &call).is_err() {
@@ -2905,9 +2902,10 @@ impl Frame<'_> {
     }
 
     /// Whether a method is looked for on what the first name of `callee`
-    /// holds, in a statement that does not run: a variable of the function
-    /// or a constant of its scope. A type has no method, and any other name
-    /// is the names of the body's to report.
+    /// holds, in a statement that does not run and in a path that is a
+    /// statement of its own: a variable of the function or a constant of
+    /// its scope. A type has no method, and any other name is the names of
+    /// the body's to report.
     fn method_receiver_named(&self, callee: &ast::PathExpr) -> bool {
         callee.segments().next().is_some_and(|base| {
             let base = identifier_key(&base);
@@ -3222,6 +3220,9 @@ impl Frame<'_> {
                         None,
                     )? {
                         return Ok(Flow::Next);
+                    }
+                    if self.bare_statement(evaluator, &callee)? {
+                        return Err(());
                     }
                 }
                 let name = task
@@ -4199,7 +4200,7 @@ impl Frame<'_> {
             return report(
                 evaluator,
                 method.text_range(),
-                no_such_method(method.text(), &ty, true),
+                no_such_method(method.text(), &ty),
             );
         }
         let at = callee.syntax().text_range();
@@ -4398,8 +4399,59 @@ impl Frame<'_> {
         } else {
             evaluator
                 .diags
-                .error(method.text_range(), no_such_method(text, &ty, true));
+                .error(method.text_range(), no_such_method(text, &ty));
         }
+        Ok(true)
+    }
+
+    /// A path that is a statement of its own and ends in a name after a
+    /// dot, on a value a variable of the function or a constant of its
+    /// scope holds (IEEE 1800-2017 Annex A.8.2, A.6.10): a subroutine-call
+    /// statement requires a method, so the name shall be a method of a
+    /// string, an enum or an array, and on a struct, whose methods are
+    /// none, no name is one. A name that is not is an error at the name,
+    /// in the words of the call. `Ok(false)` when the path names another
+    /// receiver, or the name is a method or one this crate does not read
+    /// yet, which the statement is refused for elsewhere.
+    fn bare_statement(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        callee: &ast::PathExpr,
+    ) -> Result<bool, ()> {
+        let Some(method) = dotted_method_name(callee) else {
+            return Ok(false);
+        };
+        if !self.method_receiver_named(callee) {
+            return Ok(false);
+        }
+        let errors = evaluator.diags.error_count();
+        let receiver = self.read_declarations(evaluator, |inner| {
+            inner.path_before(callee, SELF, false, Some(&method))
+        });
+        // An error in the receiver is reported by it, and ends the call.
+        if receiver.ty == DataType::Error || evaluator.diags.error_count() != errors {
+            return Err(());
+        }
+        // A type has no method, and any other name is the names of the
+        // body's to report.
+        if receiver.is_type {
+            return Ok(false);
+        }
+        if !matches!(
+            receiver.ty,
+            DataType::String | DataType::Enum(_) | DataType::Array(_) | DataType::Struct(_)
+        ) {
+            return Ok(false);
+        }
+        let text = identifier_key(method.first_token_text().unwrap_or_default());
+        if method_of(&receiver.ty, text).is_some()
+            || deferred_array_method(&receiver.ty, text).is_some()
+        {
+            return Ok(false);
+        }
+        evaluator
+            .diags
+            .error(method.text_range(), no_such_method(text, &receiver.ty));
         Ok(true)
     }
 
@@ -4702,10 +4754,7 @@ impl Frame<'_> {
         }
         let text = method.first_token_text()?;
         let Some(Method::Array(pop)) = method_of(&receiver.ty, identifier_key(text)) else {
-            return Some(evaluator.error(
-                method.text_range(),
-                no_such_method(text, &receiver.ty, true),
-            ));
+            return Some(evaluator.error(method.text_range(), no_such_method(text, &receiver.ty)));
         };
         let arguments = match call {
             Some(call) => evaluator.method_arguments(
