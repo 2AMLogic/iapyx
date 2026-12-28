@@ -22,6 +22,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 // Recursive qualifiers can produce an unbounded sequence of distinct classes.
 // Independent uses and acyclic forwarding chains do not consume this budget.
 const MAX_RECURSIVE_SPECIALIZATIONS: usize = 256;
+// `C#(Wrap#(T)) next` in `C` gives each revisit a larger type argument, and
+// each comparison and substitution walks all of it. Stop once a revisit's
+// arguments grow past this many types, well before the count above would.
+const MAX_RECURSIVE_TYPE_ARGUMENTS: usize = 64;
 
 pub(super) type ClassUses = BTreeMap<ElementId, Vec<ClassBindings>>;
 
@@ -39,6 +43,29 @@ struct ReceiverSpecializations {
     uses: ClassUses,
     after_limit: BTreeMap<ElementId, ClassUses>,
     member_reads: BTreeSet<ElementId>,
+    /// Classes cut off because their type arguments kept growing.
+    growing: BTreeSet<ElementId>,
+}
+
+/// How many types the arguments of a specialization name, nested ones and
+/// associative index types included.
+fn type_arguments(bindings: &[(SymbolId, ClassArgument)]) -> usize {
+    fn types(reference: &TypeRef) -> usize {
+        let indices = reference
+            .shape
+            .unpacked
+            .iter()
+            .map(|dimension| match dimension {
+                UnpackedDimension::IndexType(index) => types(index),
+                _ => 1,
+            });
+        1 + indices.sum::<usize>() + type_arguments(&reference.arguments)
+    }
+    bindings
+        .iter()
+        .filter_map(|(_, argument)| argument.as_type())
+        .map(types)
+        .sum()
 }
 
 impl ReceiverSpecializations {
@@ -392,10 +419,19 @@ impl Builder {
                 "inherited interface names"
             };
             let declaration = &self.elements[class];
-            self.error(declaration.file, declaration.node.text_range(), format!(
-                "cannot finish checking {check} in class `{}`: recursive class references exceed {MAX_RECURSIVE_SPECIALIZATIONS} distinct specializations",
-                declaration.name
-            ));
+            let limit = if discovered.growing.contains(&class) {
+                format!("give type arguments that grow past {MAX_RECURSIVE_TYPE_ARGUMENTS} types")
+            } else {
+                format!("exceed {MAX_RECURSIVE_SPECIALIZATIONS} distinct specializations")
+            };
+            self.error(
+                declaration.file,
+                declaration.node.text_range(),
+                format!(
+                    "cannot finish checking {check} in class `{}`: recursive class references {limit}",
+                    declaration.name
+                ),
+            );
         }
     }
 
@@ -1812,7 +1848,13 @@ impl Builder {
                     }
                     if let Some(index) = previous {
                         let count = recursive_expansions.entry((root, class)).or_insert(0);
-                        if *count >= MAX_RECURSIVE_SPECIALIZATIONS {
+                        let size = type_arguments(&bindings);
+                        let growing = size > MAX_RECURSIVE_TYPE_ARGUMENTS
+                            && size > type_arguments(&contexts[index]);
+                        if growing || *count >= MAX_RECURSIVE_SPECIALIZATIONS {
+                            if growing {
+                                found.growing.insert(class);
+                            }
                             let remaining = common_bindings(&contexts[index], &bindings);
                             contexts.push(bindings);
                             cutoffs.push_back((

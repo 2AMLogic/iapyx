@@ -21178,6 +21178,35 @@ fn recursive_interface_checks_follow_the_arguments_that_can_change() {
     }
 }
 
+/// Each revisit names a larger type, so following 256 of them would not finish.
+#[test]
+fn recursive_specializations_stop_following_a_growing_type_argument() {
+    let wrap = "class Wrap #(type X=int); endclass
+                class Pair #(type L=int, type R=int); endclass";
+    for actual in ["Wrap#(X)", "Wrap#(Wrap#(Wrap#(Wrap#(X))))", "Pair#(X, X)"] {
+        clean(&with_specialization_collision(&format!(
+            "{wrap}
+             class C #(type X=int); C#({actual}) next; endclass
+             module top; C#(int) c; B#(bit) b; endmodule"
+        )));
+    }
+    let design = resolve(&format!(
+        "{wrap}
+         class C #(type X=int); local static int s;
+           C#(Wrap#(Wrap#(Wrap#(X)))) next;
+           function int f(); return C#(X)::s; endfunction
+         endclass
+         module top; C#(int) c; endmodule"
+    ));
+    one_error(
+        &design,
+        &[
+            "cannot finish checking member access in class `C`",
+            "recursive class references give type arguments that grow past 64 types",
+        ],
+    );
+}
+
 #[test]
 fn a_recursive_caller_reports_a_limit_for_interface_names_that_depend_on_it() {
     // The first unequal base arguments would be selected beyond the limit.

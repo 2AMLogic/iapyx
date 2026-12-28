@@ -1414,7 +1414,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - see the class probes below.
 - Receiver specialization checks read class types and scope qualifiers inside and outside generic class bodies, and follow the specialization a generic class or a module instance forwards to `C#(Q)` through the parameters of each elaborated caller.
 - Specializations reached only through the unresolved chained member reads described above remain open.
-- Recursive class references that produce an unbounded sequence of specializations (`C#(P+1) h;` in `C #(int P)`, with a scoped read of a hidden member in the class) are checked up to 256 distinct revisits of a class from a starting use.
+- Recursive class references that produce an unbounded sequence of specializations (`C#(P+1) h;` in `C #(int P)`, with a scoped read of a hidden member in the class) are checked up to 256 distinct revisits of a class from a starting use. Where each revisit names a larger type (`C#(Wrap#(X)) next` in `C #(type X)`), they are checked until the type arguments grow past 64 types.
 - Past that limit, the resolver reports incomplete member-access or inherited-name checks at the recursive class declaration when the remaining specializations can affect those checks. Inherited-name checks follow the particular receiver with the changing arguments left open. A fixed diamond or an independently specialized handle adds no cutoff diagnostic.
 - A base named by a class header type parameter (`extends T`) resolves to the parameter.
 - Member lookup and cycle detection do not follow that base through individual specializations.
