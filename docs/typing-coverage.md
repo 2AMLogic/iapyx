@@ -1467,7 +1467,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - and two associative arrays agree when each key of one names an entry of the other whose element agrees, whatever the order of the entries.
 - The bit is `bit` when each operand is of a two-state type in every part and `logic` otherwise.
 - Both operands are read.
-- The other comparison operators take no unpacked operand, and operands of types that are not equivalent are an error at the comparison
+- `===` and `!==` compare the same operands part by part (§11.2.2, §11.4.5), an `x` or a `z` bit matching the same bit alone, so the bit they give is always `0` or `1`.
+- The relational operators, and as operators of this row the wildcard ones, take no unpacked operand, and operands of types that are not equivalent are an error at the comparison
 
 **Implemented by**
 
@@ -2553,8 +2554,8 @@ Measured on 2026-12-21 with `iverilog -g2012` and `vvp -n`, and with
 
 ### Equality of unpacked values
 
-IEEE 1800-2017 §11.4.6 lets `==` and `!=` compare two values of one
-unpacked type, and the operands shall be of equivalent types (§6.22.2), as
+IEEE 1800-2017 §11.2.2 lets the equality operators, `==`, `!=`, `===` and
+`!==`, compare two values of one unpacked type, and the operands shall be of equivalent types (§6.22.2), as
 Verilator 5.054 requires. Each pair of elements or members compares under
 `==`, and the results combine as `&&` combines them: a pair that differs
 gives `0`, and otherwise a pair that is ambiguous gives `x`, so an `x` or a
@@ -2563,7 +2564,9 @@ corresponds by length, so `int A[2]` compares with `int B[-1:0]`, two
 variable-size arrays of different lengths differ, and two associative arrays
 agree when each key of one names an entry of the other whose element agrees.
 The bit is `bit` when each operand is of a two-state type in every part, and
-`logic` otherwise. The other comparison operators take no unpacked operand.
+`logic` otherwise. `===` and `!==` walk the same parts and compare each bit,
+an `x` or a `z` included (§11.4.5), so their result is known. The relational
+and wildcard operators take no unpacked operand.
 
 | Comparison, of `localparam int D[2] = '{5, 6}`, `E[2] = '{7, 8}`, `F[2] = '{5, 6}`, `G[3] = '{5, 6, 7}`, `H[-1:0] = '{5, 6}`, `logic L[2] = '{1'bx, 1'b0}`, `L2[2]` of that value and `L3[2] = '{1'bx, 1'b1}`, of `s_t` a struct of an `int` and a `byte` with `S = '{1, 2}`, `T = '{1, 2}` and `U = '{1, 3}`, and of `s2_t`, a struct declared apart with the same members | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
 |---|---|---|---|
@@ -2572,7 +2575,8 @@ The bit is `bit` when each operand is of a two-state type in every part, and
 | `D == G`, `D != G` | the same | `%Error: Comparison requires matching data types`, `Left-hand data type: 'int$[0:1]'` and `Right-hand data type: 'int$[0:2]'` | an error at the comparison: `` `==` compares operands of equivalent types, not `int $ [0:1]` and `int $ [0:2]` `` |
 | `S == T`, `S == U`, `S == S2` | `sorry: Unpacked structs not supported.` | `1`; `%Error: Internal Error: ... Unknown node type in emitInitializerBody: EQ` for `S == U` where a parameter holds it, and `0` for it in an initial block; `Comparison requires matching data types` for `S == S2` | `1`, `0`, and an error at the comparison for `S == S2` |
 | `L == L2`, `L == L3` | the same as the arrays | `1` and `0`: it reads `x` as 0 | `x` and `0` |
-| `D === F` | the same | `1` | an error: `` `===` needs integral or real operands ``, as for a string and a real operand |
+| `D === F` | the same; of two arrays in an initial block, `error: Array d needs an array index here.` | `1` | `1` |
+| `L === Z` and `L !== Z`, `Z[2] = '{1'b0, 1'b0}` | the same as the arrays | `1` and `0`: it reads `x` as 0 | `0` and `1` |
 | `D < F` | the same | `%Error: Operator LTS expects a numeric LHS operand, but it has data type 'int$[0:1]'` | an error: `` `<` needs integral or real operands `` |
 | `int d[] = '{1, 2}`, `e[] = '{1, 2}`, `f[] = '{1}`, `q[$] = '{1, 2}`, `r[$] = '{1, 2}` and `a[string]`, `b[string]` each holding `k` in an initial block: `d == e`, `d == f`, `q == r`, `a == b`, and `a == b` after `b["j"] = 2` | not measured: it stops on the dynamic array declarations, `error: Type names are not valid expressions here.` | `1`, `0`, `1`, `1`, `0` | the same |
 | `d == D`, `d == q`, `L == bit G[2]`, `D == byte G[2]`, `D == 5`, `D == S`, `int q[$:3] == r[$:5]` | not measured: it stops on the declarations, as in the rows above | `Comparison requires matching data types` for each but the last; for the last the C++ build fails, no `operator==` for `VlQueue<unsigned int, 4>` and `VlQueue<unsigned int, 6>` | an error at the comparison for each |
@@ -2580,8 +2584,10 @@ The bit is `bit` when each operand is of a two-state type in every part, and
 
 Verilator 5.054 reads the form with the rules of a two-state simulator, and
 this crate follows it on the values and on the types it requires; where it
-holds `x`, the standard's rule decides here. The case equality on unpacked
-values is not read, as it is not on a string or a real.
+holds `x`, the standard's rule decides here. The case equality is read on
+unpacked values, their string and real parts comparing as under `==`; on two
+operands that are a string or a real themselves it is not read. The rows of
+`===` and `!==` were measured on 2026-12-28.
 
 The regressions are
 `tests/typing_sv.rs::equality_of_unpacked_values_compares_each_part`,
@@ -2589,8 +2595,9 @@ The regressions are
 `tests/typing_sv.rs::equality_of_unpacked_values_is_read_in_a_constant_function`
 and
 `tests/typing_sv.rs::equality_of_unpacked_values_reads_both_operands`,
+`tests/typing_sv.rs::case_equality_of_unpacked_values_compares_each_bit`,
 and `tests/typing_differential.rs::equality_of_unpacked_values_match_verilator`
-compares 20 cases with Verilator 5.054 alone. Measured on 2026-12-21 with
+compares 30 cases with Verilator 5.054 alone. Measured on 2026-12-21 with
 `iverilog -g2012` and `vvp -n`, and with `verilator --binary -Wno-fatal
 -Wno-lint -Wno-style --Mdir obj_dir`.
 

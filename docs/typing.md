@@ -136,7 +136,9 @@ ambiguous, so an `x` or a `z` bit is not equal to itself; two variable-size
 arrays of different lengths differ, and two associative arrays agree when
 each key of one names an entry of the other whose element agrees. The bit is
 `bit` when each operand is of a two-state type in every part, and `logic`
-otherwise. The other comparison operators take no unpacked operand.
+otherwise. `===` and `!==` compare the same operands, each bit of a part, an
+`x` or a `z` included, matching the same bit alone (§11.4.5). The relational
+and wildcard operators take no unpacked operand.
 
 An assignment pattern has the type of its target (IEEE 1800-2017 §10.9),
 so it is read where a target is known: at the top of an initializer, in

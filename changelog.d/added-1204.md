@@ -1,0 +1,1 @@
+- `iapyx::path_delay` chooses the delay of a module path and filters pulses, as pure functions; no simulation uses them yet (#1204).
