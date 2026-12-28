@@ -1681,57 +1681,35 @@ fn max_opt(a: Option<Femtoseconds>, b: Option<Femtoseconds>) -> Option<Femtoseco
 
 /// The delays a design path declares, expanded to the twelve transitions by
 /// Table 30-2 of IEEE 1800 §30.5.1 (Table 47 of IEEE 1364-2001 §14.3.1).
+/// The table differs from the one of SDF in the transitions from `x`.
 fn expand_design(values: &[Option<Femtoseconds>]) -> Transitions {
-    let pick = |index: usize| values.get(index).copied().flatten();
-    let min = |a: usize, b: usize| min_opt(pick(a), pick(b));
-    let max = |a: usize, b: usize| max_opt(pick(a), pick(b));
-    match values.len() {
-        1 => [values[0]; 12],
-        2 => [
-            pick(0),
-            pick(1),
-            min(0, 1),
-            pick(0),
-            min(0, 1),
-            pick(1),
-            min(0, 1),
-            pick(0),
-            min(0, 1),
-            pick(1),
-            min(0, 1),
-            min(0, 1),
-        ],
-        3 => [
-            pick(0),
-            pick(1),
-            pick(2),
-            pick(2),
-            pick(2),
-            pick(2),
-            min(0, 2),
-            max(0, 2),
-            min(1, 2),
-            max(1, 2),
-            pick(2),
-            min(0, 1),
-        ],
-        6 => [
-            pick(0),
-            pick(1),
-            pick(2),
-            pick(3),
-            pick(4),
-            pick(5),
-            min(0, 2),
-            max(0, 3),
-            min(1, 4),
-            max(1, 5),
-            max(2, 4),
-            min(3, 5),
-        ],
-        12 => values.try_into().expect("twelve values"),
-        _ => [None; 12],
-    }
+    // Two and three values are short forms of the six of the transitions
+    // between `0`, `1` and `z`.
+    let order: [usize; 6] = match values.len() {
+        1 => return [values[0]; 12],
+        2 => [0, 1, 0, 0, 1, 1],
+        3 => [0, 1, 2, 0, 2, 1],
+        6 => [0, 1, 2, 3, 4, 5],
+        12 => return values.try_into().expect("twelve values"),
+        _ => return [None; 12],
+    };
+    let six = order.map(|index| values[index]);
+    let min = |a: usize, b: usize| min_opt(six[a], six[b]);
+    let max = |a: usize, b: usize| max_opt(six[a], six[b]);
+    [
+        six[0],
+        six[1],
+        six[2],
+        six[3],
+        six[4],
+        six[5],
+        min(0, 2),
+        max(0, 3),
+        min(1, 4),
+        max(1, 5),
+        max(2, 4),
+        min(3, 5),
+    ]
 }
 
 /// The delays of a list of `delval`s over the twelve transitions, with the

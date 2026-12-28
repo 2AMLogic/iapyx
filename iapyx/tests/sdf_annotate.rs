@@ -320,6 +320,44 @@ fn value_lists_expand_by_the_tables_of_the_standards() {
     }
 }
 
+/// IEEE 1800 §30.5.1, Table 30-2: the two, three, six and twelve values the
+/// design declares, over the twelve transitions.
+#[test]
+fn design_value_lists_expand_by_table_30_2() {
+    let expanded = |values: &str| {
+        let design = design(&format!("`timescale 1ps/1ps\nmodule gate (output wire y, input wire a);\n    assign y = a;\n    specify (a => y) = ({values}); endspecify\nendmodule\nmodule top; wire y, a; gate u (.y(y), .a(a)); endmodule\n"));
+        let id = path(&design, instance(&design, "top.u"), "(a => y)");
+        let found = annotate(
+            &design,
+            &file(GATE_U, "", ""),
+            instance(&design, "top"),
+            Corner::Typ,
+        );
+        found
+            .path(id)
+            .delay
+            .map(|delay| delay.expect("a delay") / 1_000)
+    };
+    // The order is that of `Transition`: 01, 10, 0z, z1, 1z, z0, 0x, x1,
+    // 1x, x0, xz, zx. Rise above fall and below it, so that neither the
+    // lesser nor the greater value passes for one of them.
+    assert_eq!(expanded("3, 7"), [3, 7, 3, 3, 7, 7, 3, 3, 7, 7, 7, 3]);
+    assert_eq!(expanded("7, 3"), [7, 3, 7, 7, 3, 3, 7, 7, 3, 3, 7, 3]);
+    // The third value is the turn-off delay, of the transitions to `z`.
+    assert_eq!(
+        expanded("3, 7, 11"),
+        [3, 7, 11, 3, 11, 7, 3, 3, 7, 7, 11, 3]
+    );
+    assert_eq!(
+        expanded("2, 3, 4, 5, 6, 7"),
+        [2, 3, 4, 5, 6, 7, 2, 5, 3, 7, 6, 5]
+    );
+    assert_eq!(
+        expanded("13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2"),
+        [13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2]
+    );
+}
+
 /// SDF 3.0 §3-27, §3-28, §3-33; IEEE 1364-2001 §16.2.2, Table 63: a timing
 /// check entry matches by type, terminals, edges and conditions.
 #[test]
