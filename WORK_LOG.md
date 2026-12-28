@@ -10,6 +10,48 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-28
+
+- **PR #1212**: Match $test$plusargs and $value$plusargs against a list of arguments
+- **PR #1215**: Read === and !== between two unpacked values (#179)
+- **PR #1208**: Select module path delays and apply pulse filtering as pure functions
+- **PR #1186**: A method that gives a value as a statement without its parentheses, and a name alone
+- **PR #1202**: fix(scan): preserve partial bytes in packed destinations
+- **PR #1193**: Annotate an elaborated design with the delays and timing checks of an SDF file
+- **PR #1199**: names: the label after endmodule, endfunction and the end of a generate block names what it closes
+- **PR #1196**: Read the formatted input of $sscanf and $fscanf into four-state values
+- **PR #1195**: chore(loom): resync installed Loom to v0.20.196
+- **PR #253**: refactor(elab): take the conformance test's inputs from the runner
+- **PR #1184**: feat(elab): a block variable inherits an automatic lifetime and initializes on each entry of the block
+- **PR #1192**: fix: check pure virtual methods in concrete classes
+- **PR #1188**: Reuse the resolved object and type when reading block constants
+- **PR #1182**: Read a colliding interface class name in each specialization the design uses (§8.26.6.2, §8.26.6.3)
+- **PR #1185**: One wording for a name that is no method, and a path as a statement where it does not run
+- **PR #1183**: Read a constant function that returns a string, a struct or an array
+- **PR #1179**: feat(elab): read a multidimensional packed name read whole as the actual of an instance array
+- **PR #1133**: Read a method called on the value of an expression
+- **PR #1181**: refactor(elab): reuse the borrowed simple-path check in parameter diagnostics
+- **PR #1132**: Tell interface class specializations apart through a typedef, a class and dimensions (§8.26.6.3)
+- **PR #1178**: fix(elab): walk long chains of selects without overflowing the stack
+- **PR #1177**: style(format): rewrite the e/f/g OR patterns as a range for clippy 1.101
+- **PR #1170**: fix(elab): refuse an over-indexed local assignment target
+- **PR #1175**: test(coverage): share the separator cell rule across coverage and disagreement checks
+- **PR #1172**: test(typing): pass header defaults directly to the scope fixture
+- **PR #1167**: Bump Repo Skills 0.29.29 -> 0.31.2
+- **Issue #1207** (closed): Match $test$plusargs and $value$plusargs against a list of arguments
+- **Issue #1204** (closed): Select module path delays and apply pulse filtering as a pure function
+- **Issue #1201** (closed): Replace the conversion copies in scan.rs with the shared helpers (%s and %c lose bits at odd widths)
+- **Issue #1189** (closed): Annotate an elaborated design with the delays and timing checks of an SDF file
+- **Issue #1191** (closed): Read formatted input text for $sscanf and $fscanf into four-state values
+- **Issue #249** (closed): Reuse the conformance runner’s resolved test inputs in the elaboration harness
+- **Issue #1187** (closed): Reuse the resolved object and type when reading block constants
+- **Issue #1180** (closed): Reuse the borrowed simple-path check in parameter diagnostics
+- **Issue #1176** (closed): elab: a long chain of selects overflows the stack
+- **Issue #1174** (closed): clippy 1.101 manual_range_patterns fails -D warnings in iapyx/src/format/mod.rs
+- **Issue #1168** (closed): Elaboration accepts an over-indexed local procedural assignment target
+- **Issue #1173** (closed): Share the separator cell rule across coverage and disagreement checks
+- **Issue #1171** (closed): Route the six typing scope helpers directly through fixture_with_header
+
 ### 2026-12-27
 
 - **PR #1163**: feat(elab): read a call and a select of an array word as the actual of an instance array
