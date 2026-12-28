@@ -98,13 +98,18 @@ jobs:
         env:
           IAPYX_REQUIRE_ORACLES: "1"
 
+      - name: Compare seeded random functions with the pinned references
+        run: cargo test -p iapyx --test random_differential -- --nocapture
+        env:
+          IAPYX_REQUIRE_ORACLES: "1"
+
       - name: Run the formatted input differential test against the pinned references
         run: cargo test -p iapyx --test scan_differential -- --nocapture
         env:
           IAPYX_REQUIRE_ORACLES: "1"
 
-      - name: Compare seeded random functions with the pinned references
-        run: cargo test -p iapyx --test random_differential -- --nocapture
+      - name: Run the module path delay differential test against the pinned references
+        run: cargo test -p iapyx --test path_delay_differential -- --nocapture
         env:
           IAPYX_REQUIRE_ORACLES: "1"
 
