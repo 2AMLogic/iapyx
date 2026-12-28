@@ -7,6 +7,7 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
+use crate::typing::case::{CaseComparison, DontCares};
 use crate::typing::constructs::flag;
 use crate::typing::data_type::{DataType, ElementType, RealType, VectorType};
 use crate::typing::diagnostics::Diagnostics;
@@ -690,9 +691,9 @@ impl Evaluator<'_> {
     /// ordering accepts two strings or a string and a string literal
     /// (§6.16, Table 6-9), and gives a two-state bit in the lexicographic
     /// order whose sign `compare` gives (§6.16.6). `===` and `!==` take two
-    /// strings as `==` and `!=` do (§11.3, Table 11-1: any operand but a
-    /// real). `==`, `!=`, `===` and `!==` compare two values of one unpacked
-    /// type part by part.
+    /// strings or a string and an integral operand, using plain `case`
+    /// matching (§11.3, Table 11-1). `==`, `!=`, `===` and `!==` compare
+    /// two values of one unpacked type part by part.
     fn comparison(
         &mut self,
         kind: SyntaxKind,
@@ -726,13 +727,18 @@ impl Evaluator<'_> {
             }
             let left = self.eval_element(lhs, SELF, want);
             let right = self.eval_element(rhs, SELF, want);
-            let value = match (
-                left.value.as_ref().and_then(string_of),
-                right.value.as_ref().and_then(string_of),
-            ) {
-                (Some(left), Some(right)) => Some(compare_strings(kind, &left, &right)),
-                _ => None,
-            };
+            let value = left
+                .value
+                .as_ref()
+                .zip(right.value.as_ref())
+                .and_then(|(left, right)| {
+                    if case_equality {
+                        let equal = CaseComparison::String.matches(left, right, DontCares::None)?;
+                        Some(Bit::from_bool(equal == (kind == SyntaxKind::EQ3)))
+                    } else {
+                        Some(compare_strings(kind, &string_of(left)?, &string_of(right)?))
+                    }
+                });
             return flag(value, two_state);
         }
         if (equality || case_equality) && (first.is_aggregate() || second.is_aggregate()) {
@@ -1695,9 +1701,8 @@ pub(super) fn compare_strings(kind: SyntaxKind, first: &[u8], second: &[u8]) -> 
         SyntaxKind::LE => order <= 0,
         SyntaxKind::GT => order > 0,
         SyntaxKind::GE => order >= 0,
-        // A string holds no `x` or `z` bit, so `===` reads as `==`.
-        SyntaxKind::EQ2 | SyntaxKind::EQ3 => order == 0,
-        SyntaxKind::NE | SyntaxKind::NE3 => order != 0,
+        SyntaxKind::EQ2 => order == 0,
+        SyntaxKind::NE => order != 0,
         _ => unreachable!("a string comparison operator"),
     })
 }

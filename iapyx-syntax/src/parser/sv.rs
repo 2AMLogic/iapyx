@@ -638,7 +638,7 @@ impl<'s> Parser<'s> {
         } else {
             self.sv_data_type();
         }
-        self.decl_items();
+        self.decl_items(Self::variable_initializer);
         self.expect(SEMI);
         self.complete(mark);
     }
@@ -743,21 +743,24 @@ impl<'s> Parser<'s> {
 
     /// The data declaration without the `;` that ends it. A `var` may
     /// stand without a data type, which is then implicit (§A.2.1.1
-    /// `var_data_type`), wherever `implicit_type` holds: a declaration of
-    /// a body. The header of a `for` requires the type (§12.7.1
-    /// `for_variable_declaration`).
-    pub(super) fn sv_data_declaration_body(&mut self, implicit_type: bool) {
+    /// `var_data_type`), in a body. The header of a `for` requires a data
+    /// type and an expression for the initializer (§12.7.1, Annex A.6.8).
+    pub(super) fn sv_data_declaration_body(&mut self, in_body: bool) {
         let mut var = false;
         while self.at_any(&[KW_const, KW_var]) || self.kind().is_lifetime() {
             var |= self.at(KW_var);
             self.bump();
         }
-        if var && implicit_type {
+        if var && in_body {
             self.sv_data_type_or_implicit();
         } else {
             self.sv_data_type();
         }
-        self.decl_items();
+        self.decl_items(if in_body {
+            Self::variable_initializer
+        } else {
+            Self::expr
+        });
     }
 
     /// A declaration whose type is named by an identifier: `pkg::type
@@ -765,7 +768,7 @@ impl<'s> Parser<'s> {
     pub(super) fn sv_typed_decl(&mut self) {
         let mark = self.start(VAR_DECL);
         self.sv_data_type();
-        self.decl_items();
+        self.decl_items(Self::variable_initializer);
         self.expect(SEMI);
         self.complete(mark);
     }
@@ -1038,7 +1041,7 @@ impl<'s> Parser<'s> {
         let mark = self.start(PORT_DECL);
         self.bump();
         self.port_data_type();
-        self.decl_items();
+        self.decl_items(Self::expr);
         self.expect(SEMI);
         self.complete(mark);
     }
@@ -1861,6 +1864,7 @@ impl<'s> Parser<'s> {
         match self.kind() {
             APOSTROPHE => self.assign_pattern(false),
             KW_type if self.nth(1) == LPAREN => self.type_expr(),
+            KW_new if self.nth(1) == LBRACKET => self.dynamic_array_new(ERROR),
             KW_new => self.new_expr(),
             KW_null => self.bump(),
             KW_tagged => self.tagged_expr(),
@@ -1901,15 +1905,44 @@ impl<'s> Parser<'s> {
         true
     }
 
-    /// `new [size] [(value)]`, the dynamic array's, or `new [(arguments)]`,
-    /// the class's (§7.7.1, §8.7).
+    /// A variable declaration or an undelayed blocking assignment admits
+    /// dynamic_array_new as the entire RHS (Annex A.2.4 and A.6.2).
+    pub(super) fn variable_initializer(&mut self) {
+        if self.at(KW_new) && self.nth(1) == LBRACKET {
+            let rhs = self.start(EXPR);
+            self.dynamic_array_new(NEW_EXPR);
+            self.complete(rhs);
+        } else {
+            self.expr();
+        }
+    }
+
+    /// `new [size] [(value)]` (§7.5.1). In expression position consume
+    /// the entire misplaced allocation as one error for parser recovery.
+    fn dynamic_array_new(&mut self, kind: SyntaxKind) {
+        let start = self.range();
+        let mark = self.start(kind);
+        self.bump();
+        self.select();
+        if self.at_paren_expr() {
+            self.call_args(false);
+        }
+        self.complete(mark);
+        if kind == ERROR {
+            self.diagnostics.push(Diagnostic::error(
+                start.cover(self.tokens[self.pos - 1].range),
+                "`new[...]` stands only as the whole right-hand side of a declaration \
+                 assignment or of a blocking assignment to a dynamic array",
+            ));
+        }
+    }
+
+    /// A class constructor or shallow copy (§8.7, §8.12).
     fn new_expr(&mut self) {
-        let sized = self.nth(1) == LBRACKET;
-        let invalid = self.in_return_or_call_args && !sized;
+        let invalid = self.in_return_or_call_args;
         if invalid {
-            // Annex A requires an expression in both positions. Each class_new
-            // can be consumed in full, so report it without suppressing errors
-            // at other allocations in the same statement.
+            // Each class_new can be consumed in full, so diagnose all
+            // misplaced constructors in the same statement.
             self.diagnostics.push(Diagnostic::error(
                 self.range(),
                 "a class `new` cannot appear in a return value or call argument",
@@ -1917,13 +1950,9 @@ impl<'s> Parser<'s> {
         }
         let mark = self.start(if invalid { ERROR } else { NEW_EXPR });
         self.bump();
-        if sized {
-            self.select();
-        }
         if self.at_paren_expr() {
             self.call_args(false);
-        } else if !sized && self.at_expr_start() && !self.at(LBRACE) {
-            // `new handle`: a shallow copy of an object (§8.12).
+        } else if self.at_expr_start() && !self.at(LBRACE) {
             self.expr();
         }
         self.complete(mark);
@@ -1954,23 +1983,27 @@ impl<'s> Parser<'s> {
         let mark = self.start(ASSIGN_PATTERN);
         self.bump();
         self.expect(LBRACE);
+        let mut first_keyed = None;
         while !self.at_any(&[RBRACE, EOF]) {
             let before = self.raw();
             let item = self.start(PATTERN_ITEM);
-            if pattern && self.at(DOT) {
+            let keyed = if pattern && self.at(DOT) {
                 self.bump();
                 self.unqualified_name();
                 if self.eat(COLON) {
                     self.pattern();
                 }
+                false
             } else if self.at(KW_default) && self.nth(1) == COLON {
                 self.bump();
                 self.bump();
                 self.pattern_value(pattern);
+                true
             } else if self.pattern_key_ahead() {
                 self.pattern_key();
                 self.expect(COLON);
                 self.pattern_value(pattern);
+                true
             } else {
                 let start = self.events.len();
                 self.pattern_value(pattern);
@@ -1980,6 +2013,19 @@ impl<'s> Parser<'s> {
                     self.concat(ConcatContext::Bare);
                     self.complete(start);
                 }
+                false
+            };
+            // Matching patterns (§12.6) have a separate grammar. An
+            // assignment pattern (A.6.7.1) uses one form throughout.
+            if !pattern && *first_keyed.get_or_insert(keyed) != keyed {
+                let range = self.tokens[before]
+                    .range
+                    .cover(self.tokens[self.pos - 1].range);
+                self.error_at(
+                    range,
+                    "an assignment pattern gives a key to every value or to none",
+                );
+                self.retype(mark, ERROR);
             }
             self.complete(item);
             if !self.eat(COMMA) || self.raw() == before {

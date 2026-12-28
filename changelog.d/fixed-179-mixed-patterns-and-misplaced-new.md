@@ -1,5 +1,4 @@
-- An assignment pattern that mixes values with a key and values without
-  (IEEE 1800-2017 Annex A.6.7.1), and `new[...]` anywhere but the whole
-  right-hand side of a declaration or blocking assignment (§7.5.1), are
-  reported as errors, not as unsupported constructs: the language has
-  neither form.
+- The parser diagnoses mixed keyed and positional assignment pattern entries
+  (IEEE 1800-2017 Annex A.6.7.1) and misplaced dynamic array allocations
+  (§7.5.1), including in branches that never execute. An allocation may
+  initialize a variable or appear directly after `=` in a blocking assignment.

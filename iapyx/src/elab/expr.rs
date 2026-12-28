@@ -25,6 +25,11 @@ impl Elaborator<'_> {
     /// Lowers an expression node to an expression of the design.
     pub(crate) fn lower_expr(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
         let loc = self.loc(node);
+        // A recovered expression may be missing operands or have an ERROR
+        // in their place. Its parser diagnostic already explains the failure.
+        if node.contains_error_node() {
+            return self.unread_expr(loc);
+        }
         match node.kind() {
             EXPR => {
                 let Some(inner) = node

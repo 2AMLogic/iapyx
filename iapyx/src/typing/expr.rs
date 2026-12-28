@@ -487,6 +487,9 @@ impl Evaluator<'_> {
     /// context gives it. The depth is bounded: a deeper expression is
     /// reported, never allowed to overflow the stack.
     pub(crate) fn eval(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
+        if let Some(error) = self.recovered_expression(node) {
+            return error;
+        }
         let depth = self.spendings.depth.get();
         if depth >= self.options.max_depth {
             return self.depth_error(node.text_range());

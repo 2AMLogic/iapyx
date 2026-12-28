@@ -9126,7 +9126,7 @@ fn an_untaken_constant_call_types_a_new_against_its_target() {
             "int d[]; for (real n = 0; n < 1; n++) d = new[n];",
             Some(size),
         ),
-        ("int x; begin int x[] = new[2]; x = (new[3]); end", None),
+        ("int x; begin int x[] = new[2]; x = new[3]; end", None),
         ("real n; int d[]; begin int n; d = new[n]; end", None),
         (
             "real n; int d[]; begin int n; d = new[n]; end d = new[n];",
