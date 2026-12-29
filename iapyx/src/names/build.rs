@@ -479,6 +479,9 @@ pub(crate) struct Builder {
     /// declaration of the type in the scope, each forward declaration and
     /// the definition, in the order they are read.
     pub(super) forward_typedefs: BTreeMap<SymbolId, Vec<TypeDeclaration>>,
+    /// Where each typedef declaration is written, forward ones included:
+    /// its file, start and end, to find the one that holds a use.
+    pub(super) typedef_ranges: BTreeSet<(FileId, TextSize, TextSize)>,
     /// The named types of the fields of those aggregates, to be read once
     /// the declarations of every scope have been read.
     pub(super) deferred_types: Vec<(ScopeId, PendingType)>,
@@ -542,6 +545,9 @@ pub(crate) struct Builder {
     /// type, which only a net type may be (§23.2.2.1), with that
     /// declaration.
     pub(super) typed_net_ports: BTreeMap<SymbolId, SyntaxNode>,
+    /// The declarator of each variable that a net declaration of a named
+    /// type may declare, for a port declaration that follows it.
+    net_candidates: BTreeMap<SymbolId, SyntaxNode>,
     /// The input ports whose header declaration gives them a default value,
     /// `input logic a = 1'b0` (IEEE 1800 §23.2.2.4). A `.*` that finds no
     /// name of such a port in the instantiating scope reports nothing and
@@ -724,6 +730,7 @@ impl Builder {
             virtual_interfaces: BTreeMap::new(),
             union_members: BTreeSet::new(),
             forward_typedefs: BTreeMap::new(),
+            typedef_ranges: BTreeSet::new(),
             inline_aggregates: HashMap::new(),
             inline_reported: Vec::new(),
             deferred_types: Vec::new(),
@@ -745,6 +752,7 @@ impl Builder {
             variable_lifetimes: BTreeMap::new(),
             split_ports: BTreeSet::new(),
             typed_net_ports: BTreeMap::new(),
+            net_candidates: BTreeMap::new(),
             defaulted_ports: BTreeSet::new(),
             typed: Vec::new(),
             binding_ports: false,
@@ -1472,8 +1480,17 @@ impl Builder {
                 .symbols
                 .get(identifier_key(name))
                 .copied()
-                .filter(|&symbol| split && split_port_type(direction, &self.symbols[symbol].kind));
+                .filter(|&symbol| {
+                    split
+                        && (split_port_type(direction, &self.symbols[symbol].kind)
+                            || direction != Direction::Ref
+                                && self.net_candidates.contains_key(&symbol))
+                });
             let symbol = if let Some(symbol) = prior {
+                // `nt n; output n;`: keep where the net is declared.
+                if let Some(declarator) = self.net_candidates.remove(&symbol) {
+                    self.typed_net_ports.insert(symbol, declarator);
+                }
                 let declaration = &mut self.symbols[symbol];
                 declaration.kind = kind.clone();
                 declaration.node = item.syntax().clone();
@@ -2174,7 +2191,7 @@ impl Builder {
                         && matches!(
                             self.symbols[symbol].kind,
                             SymbolKind::Port {
-                                direction: Direction::Input | Direction::Inout
+                                direction: Direction::Input | Direction::Inout | Direction::Output
                             }
                         )
                         && self.split_ports.remove(&symbol)
@@ -2194,6 +2211,9 @@ impl Builder {
             self.symbols[symbol].array |= item.dimensions().next().is_some();
             if let Some(automatic) = automatic {
                 self.variable_lifetimes.insert(symbol, automatic);
+            }
+            if net && named && self.symbols[symbol].kind == SymbolKind::Var {
+                self.net_candidates.insert(symbol, item.syntax().clone());
             }
             symbols.push(symbol);
         }
@@ -2529,6 +2549,8 @@ impl Builder {
     }
 
     fn declare_typedef(&mut self, scope: ScopeId, file: FileId, typedef: &ast::TypedefDecl) {
+        let range = typedef.syntax().text_range();
+        self.typedef_ranges.insert((file, range.start, range.end));
         let Some(name) = typedef.name() else {
             return;
         };

@@ -29938,8 +29938,6 @@ fn a_component_of_a_virtual_interface_is_used_in_a_procedural_statement_alone() 
         "initial begin x = vif.a; vif.a = c; @(posedge vif.a); wait (vif.b) x = vif.f(); end",
         "initial forever @(vif.a) x = vif.W;",
         "always begin @(vif.a); x = c; end",
-        // A known gap (#1254): its inferred sensitivity list is not checked.
-        "always_comb x = vif.a;",
         "always @(posedge c) x <= vif.a;",
         "bus u(); wire w = u.a; assign x = u.b; always @(u.a) c = u.b;",
         "virtual bus arr[2]; wire [31:0] n; assign n = arr.size();",
@@ -30013,16 +30011,121 @@ fn a_component_of_a_virtual_interface_is_not_in_an_implicit_sensitivity_list() {
         "always @* begin @(vif.a); x = c; end",
         "always @* y = vif.W;",
         "always @* x = vif.f();",
-        // Known gaps (#1254), not the standard's verdict: §9.4.2.2 gives
-        // this `@*` a list too, and §9.2.2.2.1 and §9.2.2.3 give
-        // `always_comb` and `always_latch` an inferred one.
+        // A known gap, not the standard's verdict: §9.4.2.2 gives this `@*`
+        // a list too.
         "initial @* x = vif.a;",
-        "always_comb x = vif.a;",
-        "always_latch if (c) x = vif.a;",
         "bus u(); always @* x = u.a;",
     ] {
         clean(&resolve(&top(body)));
     }
+}
+
+/// A module with a virtual interface `vif` and `body`, for the inferred
+/// sensitivity lists of `always_comb` and `always_latch`.
+fn with_virtual_bus(body: &str) -> String {
+    format!(
+        "interface bus; logic a, b; logic [3:0] d; struct packed {{ logic f, g; }} s; \
+         parameter W = 4; function logic f(); return a; endfunction endinterface\n\
+         module top; virtual bus vif; virtual bus arr[2]; logic x, c, i; logic [3:0] y; \
+         {body} endmodule\n"
+    )
+}
+
+fn in_a_sensitivity_list(member: &str, path: &str) -> String {
+    format!(
+        "`{member}` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) ({path})"
+    )
+}
+
+#[test]
+fn a_component_of_a_virtual_interface_is_not_in_an_inferred_sensitivity_list() {
+    // The inferred list of `always_comb`, and of `always_latch`, holds what
+    // the procedure reads (§9.2.2.2.1, §9.2.2.3).
+    for (body, path, member) in [
+        ("x = vif.a;", "vif.a", "a"),
+        ("if (vif.a) x = c;", "vif.a", "a"),
+        ("if (c) y = vif.a;", "vif.a", "a"),
+        ("y[vif.d] = c;", "vif.d", "d"),
+        ("vif.d[vif.a] = c;", "vif.a", "a"),
+        ("$display(vif.a);", "vif.a", "a"),
+        ("x = arr[1].a;", "arr[1].a", "a"),
+        // A write to another component, or to another virtual interface.
+        ("begin vif.b = c; x = vif.a; end", "vif.a", "a"),
+        ("begin arr[0].a = c; x = arr[1].a; end", "arr[1].a", "a"),
+        // A write of the virtual interface writes no component of it.
+        ("begin vif = arr[0]; x = vif.a; end", "vif.a", "a"),
+        // The longest static prefix (§11.5.3): another part is written.
+        ("begin vif.d[0] = c; x = vif.d[1]; end", "vif.d[1]", "d"),
+        ("begin vif.d[1:0] = y; x = vif.d[2]; end", "vif.d[2]", "d"),
+        ("begin vif.d[0] = c; x = ^vif.d; end", "vif.d", "d"),
+        (
+            "begin vif.d[0] = c; x = ^vif.d[1:0]; end",
+            "vif.d[1:0]",
+            "d",
+        ),
+        (
+            "begin vif.d[0+:2] = y; x = vif.d[3-:2]; end",
+            "vif.d[3-:2]",
+            "d",
+        ),
+        ("begin vif.s.f = c; x = vif.s.g; end", "vif.s.g", "s"),
+    ] {
+        for kind in ["always_comb", "always_latch"] {
+            one_error(
+                &resolve(&with_virtual_bus(&format!("{kind} {body}"))),
+                &[&in_a_sensitivity_list(member, path)],
+            );
+        }
+    }
+}
+
+#[test]
+fn what_an_always_comb_or_always_latch_writes_is_not_in_its_sensitivity_list() {
+    // An expression the procedure also writes is not in the inferred list
+    // (§9.2.2.2.1, §9.2.2.3), wherever in the procedure it is written.
+    for body in [
+        "vif.a = c;",
+        "vif.a <= c;",
+        "vif.d[0] = c;",
+        "{vif.a, x} = y;",
+        "begin vif.a = c; x = vif.a; end",
+        "begin x = vif.a; vif.a = c; end",
+        "begin x = vif.a; if (c) vif.a <= x; end",
+        "vif.d += y;",
+        "vif.d++;",
+        "begin arr[0].a = c; x = arr[0].a; end",
+        "begin arr[i].a = c; x = arr[i].a; end",
+        "begin vif.d = y; x = vif.d[1]; end",
+        "begin vif.d[1] = c; x = vif.d[1]; end",
+        "begin x = vif.d[1]; vif.d[1:0] = y; end",
+        "begin vif.d[0] = c; vif.d[1] = c; x = ^vif.d[1:0]; end",
+        "begin vif.d[0+:2] = y; x = vif.d[1-:2]; end",
+        "begin vif.s = y; x = vif.s.f; end",
+        "begin vif.s.f = c; x = vif.s.f; end",
+        // An index that is not static ends the prefix written.
+        "begin vif.d[i] = c; x = ^vif.d; end",
+        // Nor is another index known to select another part.
+        "begin vif.d[0] = c; x = vif.d[i]; end",
+        // A method and a parameter are no net and no variable.
+        "x = vif.f();",
+        "x = vif.W;",
+    ] {
+        for kind in ["always_comb", "always_latch"] {
+            clean(&resolve(&with_virtual_bus(&format!("{kind} {body}"))));
+        }
+    }
+    for body in [
+        "bus u(); always_comb x = u.a;",
+        "bus u(); always_latch if (c) y = u.a;",
+        "initial x = vif.a;",
+        "always_ff @(posedge c) x <= vif.a;",
+    ] {
+        clean(&resolve(&with_virtual_bus(body)));
+    }
+    one_error(
+        &resolve(&with_virtual_bus("always_ff @(vif.a) x <= c;")),
+        &[&in_a_sensitivity_list("a", "vif.a")],
+    );
 }
 
 #[test]
@@ -31093,6 +31196,93 @@ fn a_completed_forward_typedef_is_the_definition_of_its_type() {
             )],
         );
     }
+}
+
+#[test]
+fn an_incomplete_forward_type_is_a_scope_in_a_typedef_declaration_alone() {
+    // Before the final definition, only a typedef declaration may select a
+    // type with `::` through a forward typedef (§6.18).
+    let class = concat!(
+        "class C; typedef logic [3:0] T;\n",
+        "  class D; typedef int U; endclass\n",
+        "  static int P = 1;\n",
+        "endclass\n",
+    );
+    for (before, path) in [
+        ("module top; C::T x; endmodule\n", "C::T"),
+        ("module top; C::D::U x; endmodule\n", "C::D::U"),
+        ("module top(input C::T a); endmodule\n", "C::T"),
+        ("module top; parameter C::T p = 1; endmodule\n", "C::T"),
+        (
+            "module top; int x; initial x = C::T'(3); endmodule\n",
+            "C::T",
+        ),
+        (
+            "module top; int x; initial x = $bits(C::T); endmodule\n",
+            "C::T",
+        ),
+        (
+            "class E extends C::D; endclass module top; endmodule\n",
+            "C::D",
+        ),
+        ("typedef C A; module top; A::T x; endmodule\n", "A::T"),
+        (
+            "class K #(type X = int); C::T m; endclass\n\
+             module top; K#(int) a; K#(byte) b; endmodule\n",
+            "C::T",
+        ),
+    ] {
+        let source = format!("typedef class C;\n{before}{class}");
+        let diagnostics = rendered(&resolve(&source));
+        assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+        let expected = format!(
+            "`C` is an incomplete forward type before its definition, so only a typedef declaration may select a type with `::` through it ({path}) (§6.18)"
+        );
+        assert!(diagnostics[0].contains(&expected), "{diagnostics:?}");
+    }
+    for before in [
+        "module top; typedef C::T c_t; c_t x; endmodule\n",
+        "typedef struct { C::T a; C::D::U b; } s_t; module top; s_t s; endmodule\n",
+        "module top; int x; initial x = C::P; endmodule\n",
+    ] {
+        clean(&resolve(&format!("typedef class C;\n{before}{class}")));
+    }
+    // After the definition the type is complete, and the class is complete
+    // in its own body.
+    clean(&resolve(&format!(
+        "typedef class C;\n{class}module top; C::T x; endmodule\n"
+    )));
+    clean(&resolve(
+        "typedef class C;\nclass C; typedef int T; C::T x; endclass\nmodule top; endmodule\n",
+    ));
+}
+
+#[test]
+fn a_typedef_used_as_a_qualifier_is_incomplete_until_its_own_definition() {
+    // The class is complete, but the forward typedef that stands for it is
+    // not before its definition (§6.18), directly or through another one.
+    let class = "class C; typedef int T; endclass\ntypedef class A;\n";
+    for (before, name, path) in [
+        ("module top; A::T x; endmodule\n", "A", "A::T"),
+        ("typedef A B; module top; B::T x; endmodule\n", "A", "B::T"),
+    ] {
+        let source = format!("{class}{before}typedef C A;\n");
+        let diagnostics = rendered(&resolve(&source));
+        assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+        let expected = format!(
+            "`{name}` is an incomplete forward type before its definition, so only a typedef declaration may select a type with `::` through it ({path}) (§6.18)"
+        );
+        assert!(diagnostics[0].contains(&expected), "{diagnostics:?}");
+    }
+    clean(&resolve(&format!(
+        "{class}module top; typedef A::T X; X x; endmodule\ntypedef C A;\n"
+    )));
+    clean(&resolve(&format!(
+        "{class}typedef C A;\nmodule top; A::T x; endmodule\n"
+    )));
+    clean(&resolve(&format!(
+        "{class}typedef A B;\ntypedef C A;\nmodule top; B::T x; endmodule\n"
+    )));
 }
 
 #[test]
@@ -36633,5 +36823,87 @@ fn a_component_of_a_virtual_interface_does_not_drive_a_nettype_net() {
             &resolve(&program),
             &["`a`", "continuous assignment (§25.9)"],
         );
+    }
+}
+
+#[test]
+fn the_delay_of_a_nettype_net_is_read_as_one_delay_value() {
+    let program = |item: &str| {
+        format!(
+            "package p; parameter d = 1; endpackage\n\
+             module top; timeunit 1ns; timeprecision 1ps;\n\
+             \x20 nettype logic nt;\n\
+             \x20 typedef logic t;\n\
+             \x20 {item}\n\
+             endmodule\n"
+        )
+    };
+    for item in [
+        "nt #5ns n;",
+        "nt #1.5ns n, m;",
+        "nt #p::d n;",
+        "nt #(1:2:3) n;",
+        "nt #(5ns) n;",
+    ] {
+        clean(&resolve(&program(item)));
+    }
+    for item in ["nt #(int) n;", "nt #($) n;", "nt #() n;", "nt #(1) #2 n;"] {
+        one_error(&resolve(&program(item)), &["takes one delay"]);
+    }
+}
+
+#[test]
+fn a_specialized_class_scope_is_read_for_a_resolution_function() {
+    let program = |function: &str| {
+        format!(
+            "class C #(type T = logic);\n\
+             \x20 static function T s(input T d[]); return d[0]; endfunction\n\
+             \x20 function T o(input T d[]); return d[0]; endfunction\n\
+             endclass\n\
+             module top; nettype logic nt with C#(logic)::{function}; endmodule\n"
+        )
+    };
+    clean(&resolve(&program("s")));
+    one_error(
+        &resolve(&program("missing")),
+        &["`missing` is not declared"],
+    );
+    one_error(&resolve(&program("o")), &["not static"]);
+}
+
+#[test]
+fn a_virtual_interface_does_not_name_a_net_type() {
+    for item in ["virtual interface nt v;", "virtual nt v;"] {
+        let program = format!("module top; nettype logic nt; {item} endmodule\n");
+        one_error(
+            &resolve(&program),
+            &["`nt` is a net type, not an interface"],
+        );
+    }
+}
+
+#[test]
+fn a_split_port_and_its_nettype_declaration_stand_in_either_order() {
+    for direction in ["input", "output", "inout"] {
+        for items in [
+            format!("{direction} i; nt i;"),
+            format!("nt i; {direction} i;"),
+        ] {
+            let program = format!("module top(i); nettype logic nt; {items} endmodule\n");
+            let design = resolve(&program);
+            clean(&design);
+        }
+    }
+    for items in ["output n; nt n = v.a;", "nt n = v.a; output n;"] {
+        let program = format!(
+            "interface ifc; logic a; endinterface\n\
+             module top(n); virtual ifc v; nettype logic nt; {items} endmodule\n"
+        );
+        one_error(&resolve(&program), &["continuous assignment (§25.9)"]);
+    }
+    // A type that is no net type does not declare the net of an input.
+    for items in ["input i; t i;", "t i; input i;"] {
+        let program = format!("module top(i); typedef logic t; {items} endmodule\n");
+        one_error(&resolve(&program), &["`i` is already declared"]);
     }
 }

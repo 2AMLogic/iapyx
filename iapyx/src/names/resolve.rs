@@ -3872,15 +3872,31 @@ impl Builder {
                     let Some(node) = self.typed_net_ports.remove(&declared) else {
                         continue;
                     };
-                    if self.symbols[symbol].kind != SymbolKind::Nettype {
-                        let port = &self.symbols[declared];
+                    let port = &self.symbols[declared];
+                    if self.symbols[symbol].kind == SymbolKind::Nettype {
+                        self.nettype_declarations
+                            .insert((file, node.text_range().start));
+                    } else if matches!(
+                        port.kind,
+                        SymbolKind::Port {
+                            direction: Direction::Input | Direction::Inout
+                        }
+                    ) {
+                        // An `output` may be a variable of any type; an
+                        // `input` or `inout` is a net. Report the later of
+                        // the two declarations.
+                        let (mut first, mut second) = (port.node.text_range(), node.text_range());
+                        let mut kind = port.kind.as_str();
+                        if second.start < first.start {
+                            std::mem::swap(&mut first, &mut second);
+                            kind = SymbolKind::Var.as_str();
+                        }
                         let message = format!(
-                            "`{}` is already declared in this scope as {}; the first declaration is at {}",
+                            "`{}` is already declared in this scope as {kind}; the first declaration is at {}",
                             port.name,
-                            port.kind.as_str(),
-                            self.position(port.file, port.node.text_range())
+                            self.position(port.file, first)
                         );
-                        self.error(file, node.text_range(), message);
+                        self.error(file, second, message);
                     }
                 }
                 if pending.delayed && self.symbols[symbol].kind != SymbolKind::Nettype {
@@ -3894,6 +3910,18 @@ impl Builder {
                     );
                 }
                 match self.symbols[symbol].kind {
+                    SymbolKind::Nettype
+                        if Self::virtual_type(pending.data_type.as_ref()).is_some() =>
+                    {
+                        self.error(
+                            file,
+                            pending.node.text_range(),
+                            format!(
+                                "`{}` is a net type, not an interface; a virtual interface names an interface (§25.9)",
+                                parsed.text()
+                            ),
+                        );
+                    }
                     SymbolKind::Nettype
                         if pending.net || self.symbols[first].kind == SymbolKind::Nettype =>
                     {
@@ -4119,7 +4147,16 @@ impl Builder {
                     .into_iter()
                     .flat_map(|list| list.child_nodes(PARAM_VALUE).collect::<Vec<_>>())
                     .collect();
-                if !matches!(&values_written[..], [value] if value.child_node(NAME).is_none()) {
+                // A delay is one expression, neither named, a data type nor
+                // `$`, and nothing follows it.
+                let one_delay = !pending.delayed
+                    && matches!(
+                        &values_written[..],
+                        [value] if value.child_node(NAME).is_none()
+                            && value.child_node(DATA_TYPE).is_none()
+                            && value.text() != "$"
+                    );
+                if !one_delay {
                     self.error(
                         file,
                         values.text_range(),
@@ -8416,8 +8453,14 @@ impl Builder {
                         }
                         self.walk(scope, file, &data_type);
                     }
-                    if function.kind() == PATH_EXPR {
-                        self.resolution_function(scope, file, function);
+                    // `C#(T)::f` is written as a class type holding the path.
+                    let path = if function.kind() == CLASS_TYPE {
+                        function.child_node(PATH_EXPR)
+                    } else {
+                        Some(function)
+                    };
+                    if let Some(path) = path {
+                        self.resolution_function(scope, file, path);
                     }
                 } else {
                     queue(pending, scope, child);
@@ -11708,6 +11751,70 @@ impl Builder {
             .copied()
     }
 
+    /// `::` selects a type through `class`, named by the segment `prefix` of
+    /// the path at `node`; `written` is what that segment names. While it,
+    /// a typedef it stands for or the class is an incomplete forward type,
+    /// which each is before its definition, only a typedef declaration may
+    /// do that (IEEE 1800 §6.18).
+    fn incomplete_type_prefix(
+        &mut self,
+        written: Option<SymbolId>,
+        class: ElementId,
+        prefix: &path::Segment,
+        node: &SyntaxNode,
+        file: FileId,
+        parsed: &Path,
+    ) {
+        if self.wildcard_uses.is_some() {
+            return;
+        }
+        let range = node.text_range();
+        // Typedef declarations do not nest, so only the last one to start
+        // before the path, which its keyword does, can hold it.
+        let in_typedef = self
+            .typedef_ranges
+            .range(..(file, range.start, range.start))
+            .next_back()
+            .is_some_and(|&(holder, _, end)| holder == file && range.end <= end);
+        if in_typedef {
+            return;
+        }
+        let used = Use::at(file, node);
+        let incomplete = |symbol: &SymbolId| {
+            let definition = &self.symbols[*symbol];
+            self.forward_typedefs.contains_key(symbol)
+                && used < Use::at(definition.file, &definition.node)
+        };
+        // The class of a typedef is complete no sooner than each typedef
+        // that leads to it.
+        let mut visited = BTreeSet::new();
+        let aliases = std::iter::successors(written, |symbol| {
+            matches!(self.symbols[*symbol].kind, SymbolKind::Typedef { .. })
+                .then(|| self.named_types.get(symbol)?.symbol())
+                .flatten()
+        })
+        .take_while(|&symbol| visited.insert(symbol));
+        let Some(symbol) = aliases
+            .chain(self.class_symbol(self.elements[class].scope))
+            .find(incomplete)
+        else {
+            return;
+        };
+        let range = prefix.node.text_range();
+        let message = format!(
+            "`{}` is an incomplete forward type before its definition, so only a typedef declaration may select a type with `::` through it ({parsed}) (§6.18)",
+            self.symbols[symbol].name
+        );
+        // A path is read once for each instance and specialization.
+        let reported = self
+            .diagnostics
+            .iter()
+            .any(|seen| seen.file == file && seen.range == range && seen.message == message);
+        if !reported {
+            self.error(file, range, message);
+        }
+    }
+
     /// A class name may resolve to its declaration or to its qualified scope.
     fn require_type(&self, target: Target) -> Result<(), &'static str> {
         match target {
@@ -13972,6 +14079,10 @@ impl Builder {
                         }
                         _ => None,
                     };
+                    let written = match &current {
+                        Cursor::Symbol(id) => Some(*id),
+                        _ => None,
+                    };
                     let stepped = self.step_scope(
                         qualifier,
                         segment,
@@ -14058,6 +14169,9 @@ impl Builder {
                             _ => false,
                         });
                         if selects_type {
+                            self.incomplete_type_prefix(
+                                written, class, previous, node, file, parsed,
+                            );
                             if !current_specialization {
                                 self.bind_scope_type_defaults(class, &mut scope_arguments);
                                 self.bind_class_bases(

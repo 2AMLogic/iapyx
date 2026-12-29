@@ -803,10 +803,19 @@ impl<'s> Parser<'s> {
         if self.nth(n) != HASH || self.nth(n + 1) == LPAREN {
             return false;
         }
-        // The delay: one token, or a name in a package.
-        let mut n = n + 2;
-        while self.nth(n) == COLON2 {
-            n += 2;
+        // The delay: a number with its time unit, or a name, in a package or
+        // the compilation unit.
+        let mut n = n + 1;
+        if matches!(self.nth(n), INT_NUMBER | REAL_NUMBER) {
+            n += 1;
+            if self.nth(n) == TIME_UNIT {
+                n += 1;
+            }
+        } else {
+            n += 1;
+            while self.nth(n) == COLON2 {
+                n += 2;
+            }
         }
         matches!(self.nth(n), IDENT | ESCAPED_IDENT)
             && matches!(

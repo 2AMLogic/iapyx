@@ -183,16 +183,18 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - The name of a user-defined nettype is the type of a net declaration and of a net port (§A.2.1.3, §A.2.2.1): through another name of the nettype (`nettype nt other;`), a package or an import, with a declaration assignment and an unpacked dimension.
 - Such a net has the data type of its nettype, so its members are those of that type.
-- One delay may follow the name, `nt #5 n;` or `nt #(d) n;`; more than one, a packed dimension, and a delay after a name that is no net type are reported.
+- One delay may follow the name, `nt #5ns n;` or `nt #(1:2:3) n;`; more than one, a named value, a data type or `$` in its place, a packed dimension, and a delay after a name that is no net type are reported.
+- A virtual interface type that names a net type is reported (§25.9).
+- A non-ANSI port and its net declaration stand in either order.
 - A nettype name written where a data type stands (a variable, `var` included, a `typedef`, a net of a built-in net type, a member, a subprogram argument or result, a type given to a type parameter) is reported.
-- The name after `with` is a declared function, through a package or a class scope; a method of a class is static. Another name for a nettype takes no `with`.
+- The name after `with` is a declared function, through a package or a class scope, a specialized one included; a method of a class is static. Another name for a nettype takes no `with`.
 - A component of a virtual interface is not read in the declaration assignment of such a net, or in a continuous assignment to it (§25.9).
 
 **What is not resolved**
 
 - A nettype name written as a value, or as the operand of `$bits`, `type()` or a cast, is not reported.
 - Which data types a nettype may have, and the arguments and result of a resolution function, need the type system (§6.6.7).
-- Icarus Verilog and Verilator 5.050 both reject `nettype`, so these rules rest on the standard alone, with no differential test.
+- Icarus Verilog 13.0 (`-g2012 -s top`, `syntax error`) and Verilator 5.054 (`--lint-only --timing -Wno-fatal --top-module top`, `Unsupported: nettype`) both reject `module top; nettype logic nt; nt n; endmodule`, so these rules rest on the standard alone, with no differential test.
 
 **Read by**
 
@@ -225,6 +227,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Each declaration is held to the definition once it is written and, until then, to the first forward declaration that names a basic data type;
 - a forward declaration by name alone conforms to any.
 - A name a variable declares is no type, so a forward typedef of it is a second declaration.
+- A forward type is incomplete before its definition: only a typedef declaration may select a type with `::` through it, so `C::T x;` is reported and `typedef C::T c_t;` is not (§6.18). Selecting a value or calling a method, `C::P` and `C::f()`, is not a selection of a type.
+- The same sentence of §6.18 restricts `::` through a type parameter and through an interface based typedef, which is not read: `P::T x;` is accepted.
 - See the forward typedef probes below.
 
 **Read by**
@@ -235,11 +239,13 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `declared_before`
 - `defined_as`
 - `check_forward_typedefs`
+- `incomplete_type_prefix`
 
 **Tests**
 
 - `tests/name_resolution.rs::a_forward_typedef_is_completed_by_the_definition_of_its_type`
 - `tests/name_resolution.rs::a_completed_forward_typedef_is_the_definition_of_its_type`
+- `tests/name_resolution.rs::an_incomplete_forward_type_is_a_scope_in_a_typedef_declaration_alone`
 - `tests/name_resolution.rs::a_forward_typedef_is_completed_by_a_definition_in_a_later_file`
 - `tests/name_resolution.rs::a_forward_typedef_of_an_escaped_identifier_is_the_identifier`
 - `tests/name_resolution.rs::a_forward_typedef_no_definition_completes_is_reported_at_its_declaration`
@@ -1007,12 +1013,14 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A virtual interface is not connected to an interface port, being a variable (§25.3).
 - The components reached through a virtual interface are used in procedural statements alone (§25.9): one read or written in a continuous assignment, a net declaration assignment, a port or gate terminal connection (§23.3.3) and a procedural `assign` or `force` (§10.6) included, or in the sensitivity list of an `always` procedure, the event control written before its statement, is reported at the member.
 - The list of `always @*` and `always @(*)` holds the nets and variables the statement reads: a component read only in a `wait` or an event expression, one that is only the target of an assignment, a parameter and a method are not in it (§9.4.2.2). An event control within a statement is a procedural one, and the actual of a checker instance is no continuous assignment (§17.3).
+- The inferred lists of `always_comb` and `always_latch` hold the nets and variables the procedure reads, without what it also writes, anywhere in it, by longest static prefix (§9.2.2.2.1, §9.2.2.3, §11.5.3): a component read is reported unless the procedure writes all of what is read. Only an integer literal is read as the value of an index; any other index is taken as possibly selecting the same part, so it reports nothing against a write of a part. Verilator 5.054 accepts a component read in these procedures, which §25.9 prohibits.
 - An instance the interface declares is reached through a virtual interface by its definition, as a virtual interface denotes no one instance of it.
 
 **What is not resolved**
 
 - Whether two virtual interface types are the same, the parameters of the interface included, and so whether one may be assigned to the other, needs the type system (§25.9, §6.22.3).
-- A component of a virtual interface read in the inferred sensitivity list of `always_comb` or `always_latch` is not reported (§9.2.2.2.1, §9.2.2.3), nor is one read under `@*` outside an `always` procedure, as in `initial @* x = vif.a;` (§9.4.2.2).
+- A component of a virtual interface is not reported when only the body of a function called in `always_comb` or `always_latch` reads it (§9.2.2.2.1), nor is one read under `@*` outside an `always` procedure, as in `initial @* x = vif.a;` (§9.4.2.2).
+- In `always_comb` and `always_latch`, a write by a called function or through an `output` or `inout` argument is not seen, so a component written only that way and read in the procedure is reported. So is one read in whole whose every bit is written by selects, or read as a member of a union another member of which is written, both of which need the types.
 - An instance array the interface declares is not indexed through a virtual interface: `vo.sub[0].x` is reported as an instance unavailable in the static instance tree.
 - A virtual interface of an interface that contains a hierarchical reference or a port that references another interface is not reported (§25.9), which needs elaboration.
 
@@ -1037,6 +1045,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_virtual_interface_is_not_connected_to_an_interface_port`
 - `tests/name_resolution.rs::a_component_of_a_virtual_interface_is_not_continuously_assigned_in_a_procedure`
 - `tests/name_resolution.rs::a_component_of_a_virtual_interface_is_not_in_an_implicit_sensitivity_list`
+- `tests/name_resolution.rs::a_component_of_a_virtual_interface_is_not_in_an_inferred_sensitivity_list`
+- `tests/name_resolution.rs::what_an_always_comb_or_always_latch_writes_is_not_in_its_sensitivity_list`
 
 ### §6.19, §6.20, §7
 
@@ -4450,6 +4460,9 @@ declaration names (§6.18, §8.27).
 | `typedef struct S; typedef T S;` for `typedef struct packed { int a; } T;`, and `typedef class S; typedef C S;` for a class `C` | The same: the named type is the basic data type the forward declaration names, so the definition conforms. | Accept | Accept |
 | `typedef struct S; typedef T S;` for `typedef enum { A, B } T;`, and for a class `T` | The same: the named type is another basic data type, reported at the definition. | Accept | Refuse, `It was forward declared as \`struct\`` |
 | `typedef enum S; typedef enum { A, B } S[2];` and `typedef struct S; typedef struct packed { int a; } [1:0] S;` | A definition with a dimension defines an array, which is not the basic data type of its element (§6.18). | Accept | Refuse, `It was forward declared as \`enum\`` and `\`struct\`` |
+| `typedef class C; C::T x;` in a module, with `class C;` declared after it | Only a typedef declaration may select a type through an incomplete forward type (§6.18). | Accept | Refuse, `syntax error` (no class is read) |
+| `typedef class A; module top; A::T x; endmodule typedef C A;` for a class `C` declared before | The typedef the path selects through is incomplete before its own definition, whatever it stands for (§6.18). | Accept | Refuse, `syntax error` |
+| `typedef class C; typedef C::T c_t; c_t y;` with the same class | A typedef declaration may (§6.18). | Accept | Refuse, `syntax error` |
 | `typedef S; typedef struct S; typedef enum { A } S;`, and the last two in the other order | The later of the two declarations that disagree is reported, naming the earlier where it is written: the second line. | Accept | Refuse, `It was forward declared as \`struct\``, naming line 1 |
 
 `forward_typedefs_match_the_references` runs each through name resolution,

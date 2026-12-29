@@ -12,13 +12,13 @@
 //! `IAPYX_REQUIRE_ORACLES` is set.
 
 mod differential_common;
+#[path = "differential_common/run.rs"]
+mod run;
 #[path = "../../tools/oracle/scratch.rs"]
 mod scratch;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
 use std::sync::Arc;
 
 use iapyx::design::{Const, Found, ObjKind, SourceUnit};
@@ -311,48 +311,10 @@ fn our_constants() -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-fn build(simulator: &str, dir: &Path, name: &str, source: &str) -> Result<Command, Output> {
-    let file = dir.join(format!("{name}.sv"));
-    fs::write(&file, source).expect("the source");
-    let (mut compile, run) = if simulator == "iverilog" {
-        let program = dir.join(format!("{name}.vvp"));
-        let mut compile = Command::new("iverilog");
-        compile.arg("-g2012").arg("-o").arg(&program).arg(&file);
-        let mut run = Command::new("vvp");
-        run.arg("-n").arg(program);
-        (compile, run)
-    } else {
-        let objects = dir.join(format!("{name}-obj"));
-        let mut compile = Command::new("verilator");
-        compile
-            .args(["--binary", "--timing", "-j", "2"])
-            .args(["-Wno-fatal", "-Wno-lint", "-Wno-style", "--Mdir"])
-            .arg(&objects)
-            .args(["-o", "model"])
-            .arg(&file)
-            .current_dir(dir);
-        (compile, Command::new(objects.join("model")))
-    };
-    let built = compile.output().expect("run a reference");
-    if built.status.success() {
-        Ok(run)
-    } else {
-        Err(built)
-    }
-}
-
 /// The `label=value` lines a reference prints for a module.
 fn printed(simulator: &str, dir: &Path, name: &str, source: &str) -> BTreeMap<String, Vec<u8>> {
-    let mut run = build(simulator, dir, name, source).unwrap_or_else(|out| {
-        panic!(
-            "{simulator} failed to build:\n{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )
-    });
-    let out = run.output().expect("run the model");
-    assert!(out.status.success(), "{simulator}: {name} failed");
-    out.stdout
+    let program = run::build(simulator, dir, name, source);
+    run::stdout(&mut program.command())
         .split(|&byte| byte == b'\n')
         .filter_map(|line| {
             let at = line.iter().position(|&byte| byte == b'=')?;
@@ -434,6 +396,19 @@ const RECORDS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// The references run in the build directory, so what `run` hands them must
+/// not depend on the directory it is read from.
+#[test]
+fn the_search_path_of_a_reference_does_not_depend_on_its_directory() {
+    let relative = std::env::join_paths(["bin", "", ".", "/usr/bin"]).expect("a `PATH`");
+    let here = std::env::current_dir().expect("the working directory");
+    let found: Vec<_> = std::env::split_paths(&run::absolute_search_path(&relative)).collect();
+    assert_eq!(
+        found,
+        [here.join("bin"), here.clone(), here, "/usr/bin".into()]
+    );
+}
+
 #[test]
 fn destinations_and_constants_hold_what_the_references_hold() {
     let calls = calls();
@@ -472,7 +447,7 @@ fn destinations_and_constants_hold_what_the_references_hold() {
             let source = format!(
                 "module top;\n{DECLARATIONS}  initial {name} = $sformatf(\"%0d\", 42);\nendmodule\n"
             );
-            if build(simulator, work.path(), "refused", &source).is_ok() {
+            if run::try_build(simulator, work.path(), "refused", &source).is_ok() {
                 failures.push(format!("{simulator} builds now; compare it:\n{source}"));
             }
         }
@@ -481,7 +456,7 @@ fn destinations_and_constants_hold_what_the_references_hold() {
             let source =
                 "module top;\n  localparam [31:0] P = $sformatf(\"%0d\", 42);\nendmodule\n";
             assert!(
-                build(simulator, work.path(), "constant", source).is_err(),
+                run::try_build(simulator, work.path(), "constant", source).is_err(),
                 "Icarus Verilog took a constant `$sformatf`; compare the constants with it"
             );
         } else {
@@ -503,7 +478,7 @@ fn destinations_and_constants_hold_what_the_references_hold() {
                 .map(|c| format!("{HEADER}{}endmodule\n", declaration(c)))
                 .chain([format!("{HEADER}{SCOPED}endmodule\n")]);
             for source in refused {
-                if build(simulator, work.path(), "refused", &source).is_ok() {
+                if run::try_build(simulator, work.path(), "refused", &source).is_ok() {
                     failures.push(format!("{simulator} builds now; compare it:\n{source}"));
                 }
             }
