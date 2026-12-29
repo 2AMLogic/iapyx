@@ -7589,6 +7589,11 @@ fn class_member_access_agrees_with_verilator() {
     let ours_hidden = |member: &str, qualifier: &str, owner: &str| {
         format!("`{member}` is `{qualifier}` in the class `{owner}`")
     };
+    let ours_static_init = |member: &str, what: &str, verb: &str, text: &str| {
+        format!(
+            "`{member}` is a {what} of the class `C` that is not static, so the initializer of the static property `y` does not {verb} it without an object ({text})"
+        )
+    };
     let ours_reads = |member: &str, owner: &str, method: &str| {
         format!(
             "`{member}` is a property of the class `{owner}` that is not static, so the static method `{method}` does not read it without an object"
@@ -8206,6 +8211,27 @@ fn class_member_access_agrees_with_verilator() {
         (
             "static_property_initializer_reads_nonstatic_property",
             declared("class C; int x = 2; static int y = x + 1; endclass\n"),
+            // Verilator accepts the read; no object holds `x` there (§8.9).
+            (Vec::new(), vec![ours_static_init("x", "property", "read", "x")]),
+        ),
+        (
+            "static_property_initializer_reads_this",
+            declared("class C; int x = 2; static int y = this.x; endclass\n"),
+            (Vec::new(), vec![ours_static_init("x", "property", "read", "this.x")]),
+        ),
+        (
+            "static_property_initializer_calls_nonstatic_method",
+            declared("class C; function int f(); return 1; endfunction static int y = f(); endclass\n"),
+            refused(calls("f"), ours_static_init("f", "method", "call", "f")),
+        ),
+        (
+            "static_property_initializer_calls_this_method",
+            declared("class C; function int f(); return 1; endfunction static int y = this.f(); endclass\n"),
+            refused(calls("f"), ours_static_init("f", "method", "call", "this.f")),
+        ),
+        (
+            "static_property_initializer_reads_static_members",
+            declared("class C; static int s = 2; static function int g(); return 1; endfunction static int y = s + g() + this.s; endclass\n"),
             accepted.clone(),
         ),
         (
