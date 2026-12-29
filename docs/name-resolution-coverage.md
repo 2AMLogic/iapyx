@@ -4423,6 +4423,7 @@ declaration names (§6.18, §8.27).
 | `typedef struct S; typedef T S;` for `typedef enum { A, B } T;`, and for a class `T` | The same: the named type is another basic data type, reported at the definition. | Accept | Refuse, `It was forward declared as \`struct\`` |
 | `typedef enum S; typedef enum { A, B } S[2];` and `typedef struct S; typedef struct packed { int a; } [1:0] S;` | A definition with a dimension defines an array, which is not the basic data type of its element (§6.18). | Accept | Refuse, `It was forward declared as \`enum\`` and `\`struct\`` |
 | `typedef class C; C::T x;` in a module, with `class C;` declared after it | Only a typedef declaration may select a type through an incomplete forward type (§6.18). | Accept | Refuse, `syntax error` (no class is read) |
+| `typedef class A; module top; A::T x; endmodule typedef C A;` for a class `C` declared before | The typedef the path selects through is incomplete before its own definition, whatever it stands for (§6.18). | Accept | Refuse, `syntax error` |
 | `typedef class C; typedef C::T c_t; c_t y;` with the same class | A typedef declaration may (§6.18). | Accept | Refuse, `syntax error` |
 | `typedef S; typedef struct S; typedef enum { A } S;`, and the last two in the other order | The later of the two declarations that disagree is reported, naming the earlier where it is written: the second line. | Accept | Refuse, `It was forward declared as \`struct\``, naming line 1 |
 

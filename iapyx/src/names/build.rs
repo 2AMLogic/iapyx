@@ -473,6 +473,9 @@ pub(crate) struct Builder {
     /// declaration of the type in the scope, each forward declaration and
     /// the definition, in the order they are read.
     pub(super) forward_typedefs: BTreeMap<SymbolId, Vec<TypeDeclaration>>,
+    /// Where each typedef declaration is written, forward ones included:
+    /// its file, start and end, to find the one that holds a use.
+    pub(super) typedef_ranges: BTreeSet<(FileId, TextSize, TextSize)>,
     /// The named types of the fields of those aggregates, to be read once
     /// the declarations of every scope have been read.
     pub(super) deferred_types: Vec<(ScopeId, PendingType)>,
@@ -711,6 +714,7 @@ impl Builder {
             virtual_interfaces: BTreeMap::new(),
             union_members: BTreeSet::new(),
             forward_typedefs: BTreeMap::new(),
+            typedef_ranges: BTreeSet::new(),
             inline_aggregates: HashMap::new(),
             inline_reported: Vec::new(),
             deferred_types: Vec::new(),
@@ -2427,6 +2431,8 @@ impl Builder {
     }
 
     fn declare_typedef(&mut self, scope: ScopeId, file: FileId, typedef: &ast::TypedefDecl) {
+        let range = typedef.syntax().text_range();
+        self.typedef_ranges.insert((file, range.start, range.end));
         let Some(name) = typedef.name() else {
             return;
         };

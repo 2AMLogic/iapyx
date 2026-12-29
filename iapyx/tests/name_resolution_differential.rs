@@ -11356,6 +11356,14 @@ fn a_type_selected_through_an_incomplete_forward_type_follows_the_standard() {
                 verilator: "",
                 ours: &[],
             },
+            Typed {
+                name: "an_alias_of_a_complete_class",
+                program: "class C; typedef int T; endclass typedef class A;\n\
+                          module top; A::T x; endmodule typedef C A;\n",
+                iverilog: "syntax error",
+                verilator: "",
+                ours: &["`A` is an incomplete forward type before its definition"],
+            },
         ],
     );
 }

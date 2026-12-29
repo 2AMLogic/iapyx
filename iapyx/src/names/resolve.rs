@@ -11550,11 +11550,13 @@ impl Builder {
     }
 
     /// `::` selects a type through `class`, named by the segment `prefix` of
-    /// the path at `node`. While the class is an incomplete forward type,
-    /// which it is before its definition, only a typedef declaration may do
-    /// that (IEEE 1800 §6.18).
+    /// the path at `node`; `written` is what that segment names. While it,
+    /// a typedef it stands for or the class is an incomplete forward type,
+    /// which each is before its definition, only a typedef declaration may
+    /// do that (IEEE 1800 §6.18).
     fn incomplete_type_prefix(
         &mut self,
+        written: Option<SymbolId>,
         class: ElementId,
         prefix: &path::Segment,
         node: &SyntaxNode,
@@ -11564,29 +11566,42 @@ impl Builder {
         if self.wildcard_uses.is_some() {
             return;
         }
-        let Some(symbol) = self.class_symbol(self.elements[class].scope) else {
-            return;
-        };
-        let definition = &self.symbols[symbol];
-        let defined = Use::at(definition.file, &definition.node);
-        if !self.forward_typedefs.contains_key(&symbol) || Use::at(file, node) >= defined {
-            return;
-        }
         let range = node.text_range();
-        let in_typedef = self.symbols.iter().any(|declaration| {
-            let outer = declaration.node.text_range();
-            declaration.file == file
-                && declaration.node.kind() == TYPEDEF_DECL
-                && outer.start <= range.start
-                && range.end <= outer.end
-        });
+        // Typedef declarations do not nest, so only the last one to start
+        // before the path, which its keyword does, can hold it.
+        let in_typedef = self
+            .typedef_ranges
+            .range(..(file, range.start, range.start))
+            .next_back()
+            .is_some_and(|&(holder, _, end)| holder == file && range.end <= end);
         if in_typedef {
             return;
         }
+        let used = Use::at(file, node);
+        let incomplete = |symbol: &SymbolId| {
+            let definition = &self.symbols[*symbol];
+            self.forward_typedefs.contains_key(symbol)
+                && used < Use::at(definition.file, &definition.node)
+        };
+        // The class of a typedef is complete no sooner than each typedef
+        // that leads to it.
+        let mut visited = BTreeSet::new();
+        let aliases = std::iter::successors(written, |symbol| {
+            matches!(self.symbols[*symbol].kind, SymbolKind::Typedef { .. })
+                .then(|| self.named_types.get(symbol)?.symbol())
+                .flatten()
+        })
+        .take_while(|&symbol| visited.insert(symbol));
+        let Some(symbol) = aliases
+            .chain(self.class_symbol(self.elements[class].scope))
+            .find(incomplete)
+        else {
+            return;
+        };
         let range = prefix.node.text_range();
         let message = format!(
             "`{}` is an incomplete forward type before its definition, so only a typedef declaration may select a type with `::` through it ({parsed}) (§6.18)",
-            self.elements[class].name
+            self.symbols[symbol].name
         );
         // A path is read once for each instance and specialization.
         let reported = self
@@ -13862,6 +13877,10 @@ impl Builder {
                         }
                         _ => None,
                     };
+                    let written = match &current {
+                        Cursor::Symbol(id) => Some(*id),
+                        _ => None,
+                    };
                     let stepped = self.step_scope(
                         qualifier,
                         segment,
@@ -13948,7 +13967,9 @@ impl Builder {
                             _ => false,
                         });
                         if selects_type {
-                            self.incomplete_type_prefix(class, previous, node, file, parsed);
+                            self.incomplete_type_prefix(
+                                written, class, previous, node, file, parsed,
+                            );
                             if !current_specialization {
                                 self.bind_scope_type_defaults(class, &mut scope_arguments);
                                 self.bind_class_bases(

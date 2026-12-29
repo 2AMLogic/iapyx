@@ -31155,6 +31155,34 @@ fn an_incomplete_forward_type_is_a_scope_in_a_typedef_declaration_alone() {
 }
 
 #[test]
+fn a_typedef_used_as_a_qualifier_is_incomplete_until_its_own_definition() {
+    // The class is complete, but the forward typedef that stands for it is
+    // not before its definition (§6.18), directly or through another one.
+    let class = "class C; typedef int T; endclass\ntypedef class A;\n";
+    for (before, name, path) in [
+        ("module top; A::T x; endmodule\n", "A", "A::T"),
+        ("typedef A B; module top; B::T x; endmodule\n", "A", "B::T"),
+    ] {
+        let source = format!("{class}{before}typedef C A;\n");
+        let diagnostics = rendered(&resolve(&source));
+        assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+        let expected = format!(
+            "`{name}` is an incomplete forward type before its definition, so only a typedef declaration may select a type with `::` through it ({path}) (§6.18)"
+        );
+        assert!(diagnostics[0].contains(&expected), "{diagnostics:?}");
+    }
+    clean(&resolve(&format!(
+        "{class}module top; typedef A::T X; X x; endmodule\ntypedef C A;\n"
+    )));
+    clean(&resolve(&format!(
+        "{class}typedef C A;\nmodule top; A::T x; endmodule\n"
+    )));
+    clean(&resolve(&format!(
+        "{class}typedef A B;\ntypedef C A;\nmodule top; B::T x; endmodule\n"
+    )));
+}
+
+#[test]
 fn a_forward_typedef_is_completed_by_a_definition_in_a_later_file() {
     // The files of a compilation unit are one scope (§3.12.1), so a
     // definition in a later file completes a forward typedef (§6.18), and
