@@ -559,6 +559,9 @@
 //! one reference as well: it accepts each, and
 //! `interface_classes_declared_after_their_use_follow_the_standard` holds
 //! the resolver to the standard.
+//! `a_type_selected_through_an_incomplete_forward_type_follows_the_standard`
+//! has `::` select a type through a class before its definition (§6.18),
+//! which Verilator 5.054 accepts outside a typedef declaration too.
 //!
 //! The programs about the package name space (IEEE 1800 §3.13, §23.7.1)
 //! have a package `p` and another use of its name. Icarus Verilog 13.0
@@ -11319,6 +11322,37 @@ fn end_labels_a_reference_does_not_read_follow_the_standard() {
                 name: "an_interface_named_by_its_label",
                 program: "interface i; endinterface : i\nmodule top; endmodule\n",
                 iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+        ],
+    );
+}
+
+/// Before its definition a forward type is incomplete, and only a typedef
+/// declaration may select a type through it with `::` (IEEE 1800 §6.18).
+/// Verilator 5.054 accepts the selection anywhere, and Icarus Verilog 13.0
+/// reads none of these programs. The standard decides, and the resolver
+/// follows it.
+#[test]
+fn a_type_selected_through_an_incomplete_forward_type_follows_the_standard() {
+    let program = |body: &str| {
+        format!("module top; typedef class C; {body}\nclass C; typedef int T; endclass endmodule\n")
+    };
+    check_typed(
+        "incomplete-forward-type",
+        &[
+            Typed {
+                name: "a_variable",
+                program: &program("C::T x;"),
+                iverilog: "syntax error",
+                verilator: "",
+                ours: &["`C` is an incomplete forward type before its definition"],
+            },
+            Typed {
+                name: "a_typedef",
+                program: &program("typedef C::T c_t; c_t y;"),
+                iverilog: "syntax error",
                 verilator: "",
                 ours: &[],
             },

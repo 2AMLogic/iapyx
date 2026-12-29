@@ -11549,6 +11549,55 @@ impl Builder {
             .copied()
     }
 
+    /// `::` selects a type through `class`, named by the segment `prefix` of
+    /// the path at `node`. While the class is an incomplete forward type,
+    /// which it is before its definition, only a typedef declaration may do
+    /// that (IEEE 1800 §6.18).
+    fn incomplete_type_prefix(
+        &mut self,
+        class: ElementId,
+        prefix: &path::Segment,
+        node: &SyntaxNode,
+        file: FileId,
+        parsed: &Path,
+    ) {
+        if self.wildcard_uses.is_some() {
+            return;
+        }
+        let Some(symbol) = self.class_symbol(self.elements[class].scope) else {
+            return;
+        };
+        let definition = &self.symbols[symbol];
+        let defined = Use::at(definition.file, &definition.node);
+        if !self.forward_typedefs.contains_key(&symbol) || Use::at(file, node) >= defined {
+            return;
+        }
+        let range = node.text_range();
+        let in_typedef = self.symbols.iter().any(|declaration| {
+            let outer = declaration.node.text_range();
+            declaration.file == file
+                && declaration.node.kind() == TYPEDEF_DECL
+                && outer.start <= range.start
+                && range.end <= outer.end
+        });
+        if in_typedef {
+            return;
+        }
+        let range = prefix.node.text_range();
+        let message = format!(
+            "`{}` is an incomplete forward type before its definition, so only a typedef declaration may select a type with `::` through it ({parsed}) (§6.18)",
+            self.elements[class].name
+        );
+        // A path is read once for each instance and specialization.
+        let reported = self
+            .diagnostics
+            .iter()
+            .any(|seen| seen.file == file && seen.range == range && seen.message == message);
+        if !reported {
+            self.error(file, range, message);
+        }
+    }
+
     /// A class name may resolve to its declaration or to its qualified scope.
     fn require_type(&self, target: Target) -> Result<(), &'static str> {
         match target {
@@ -13899,6 +13948,7 @@ impl Builder {
                             _ => false,
                         });
                         if selects_type {
+                            self.incomplete_type_prefix(class, previous, node, file, parsed);
                             if !current_specialization {
                                 self.bind_scope_type_defaults(class, &mut scope_arguments);
                                 self.bind_class_bases(

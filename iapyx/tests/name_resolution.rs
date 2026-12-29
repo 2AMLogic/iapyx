@@ -31096,6 +31096,65 @@ fn a_completed_forward_typedef_is_the_definition_of_its_type() {
 }
 
 #[test]
+fn an_incomplete_forward_type_is_a_scope_in_a_typedef_declaration_alone() {
+    // Before the final definition, only a typedef declaration may select a
+    // type with `::` through a forward typedef (§6.18).
+    let class = concat!(
+        "class C; typedef logic [3:0] T;\n",
+        "  class D; typedef int U; endclass\n",
+        "  static int P = 1;\n",
+        "endclass\n",
+    );
+    for (before, path) in [
+        ("module top; C::T x; endmodule\n", "C::T"),
+        ("module top; C::D::U x; endmodule\n", "C::D::U"),
+        ("module top(input C::T a); endmodule\n", "C::T"),
+        ("module top; parameter C::T p = 1; endmodule\n", "C::T"),
+        (
+            "module top; int x; initial x = C::T'(3); endmodule\n",
+            "C::T",
+        ),
+        (
+            "module top; int x; initial x = $bits(C::T); endmodule\n",
+            "C::T",
+        ),
+        (
+            "class E extends C::D; endclass module top; endmodule\n",
+            "C::D",
+        ),
+        ("typedef C A; module top; A::T x; endmodule\n", "A::T"),
+        (
+            "class K #(type X = int); C::T m; endclass\n\
+             module top; K#(int) a; K#(byte) b; endmodule\n",
+            "C::T",
+        ),
+    ] {
+        let source = format!("typedef class C;\n{before}{class}");
+        let diagnostics = rendered(&resolve(&source));
+        assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+        let expected = format!(
+            "`C` is an incomplete forward type before its definition, so only a typedef declaration may select a type with `::` through it ({path}) (§6.18)"
+        );
+        assert!(diagnostics[0].contains(&expected), "{diagnostics:?}");
+    }
+    for before in [
+        "module top; typedef C::T c_t; c_t x; endmodule\n",
+        "typedef struct { C::T a; C::D::U b; } s_t; module top; s_t s; endmodule\n",
+        "module top; int x; initial x = C::P; endmodule\n",
+    ] {
+        clean(&resolve(&format!("typedef class C;\n{before}{class}")));
+    }
+    // After the definition the type is complete, and the class is complete
+    // in its own body.
+    clean(&resolve(&format!(
+        "typedef class C;\n{class}module top; C::T x; endmodule\n"
+    )));
+    clean(&resolve(
+        "typedef class C;\nclass C; typedef int T; C::T x; endclass\nmodule top; endmodule\n",
+    ));
+}
+
+#[test]
 fn a_forward_typedef_is_completed_by_a_definition_in_a_later_file() {
     // The files of a compilation unit are one scope (§3.12.1), so a
     // definition in a later file completes a forward typedef (§6.18), and
