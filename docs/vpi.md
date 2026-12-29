@@ -495,6 +495,71 @@ support `vpi_handle_by_name("pkg::member", NULL)` and should report
 warning, and iteration continues. `vpi_get_str(vpiType)` must still return
 a name for it, because cocotb formats that name into a log message.
 
+## Object lookup
+
+`iapyx::vpi::Lookup` answers name lookup, iteration and static properties
+over an elaborated design. It is read-only safe Rust: no C ABI, callbacks,
+time or values, so no checklist row above is ticked by it.
+`iapyx/tests/vpi_lookup.rs` asserts what follows.
+
+**Names.** A name without a reference starts at a root; with one, it starts
+in that scope and does not search upward. An index selects an element of an
+instance array or an iteration of a generate loop, and an unnamed generate
+block is `genblk<n>`. A missing name is `None`.
+
+**Order.** An iteration yields instances, then generate blocks, then
+objects. Objects are in declaration order; instances and generate blocks are
+in the order elaboration builds them. The same input gives the same
+sequence.
+
+**Types.**
+
+- Module and interface instances are `vpiModule` and `vpiInterface`, gates
+  and switches `vpiGate` and `vpiSwitch`. Instance and generate arrays have
+  no array object; their elements are listed one by one (W11).
+- A retained interface instance is a `vpiInterface` scope with its
+  declarations. Elaboration still reports the interface as not fully
+  elaborated, and modports and interface ports are not there.
+- Only a generate block is `vpiGenScope`.
+- Four-state vector nets are `vpiNet` and net arrays `vpiNetArray`. A net of
+  `integer`, `int`, `byte`, `shortint`, `longint`, `real` or `realtime` is
+  `vpiIntegerNet`, `vpiIntNet`, `vpiByteNet`, `vpiShortIntNet`,
+  `vpiLongIntNet` or `vpiRealNet`. IEEE 1800-2017 §6.7.1 allows only the
+  `integer` one of these without a `nettype`; elaboration accepts the rest.
+  The numbers of those that IEEE 1800-2017 does not list are the ones in the
+  `sv_vpi_user.h` cocotb 2.1.0 ships. `reg` and `logic` are
+  `vpiReg`, the number `vpiLogicVar` shares; `bit`, the integer types, `real`,
+  `realtime` and `string` have their own variable types. A variable with
+  unpacked dimensions is `vpiRegArray` (IEEE 1800-2017 §37.10 detail 4).
+- The design keeps a structure, union or enumeration as its bits, so one is
+  reported by its element type and not as `vpiStructVar` or `vpiEnumVar`.
+- No type is reported for a program, a user-defined primitive, a block of
+  statements, a task or function, an event, a specparam, a type parameter, a
+  `time` or `shortreal` variable or net, or a `bit` net. Each can still be found by name, its type is
+  `Unavailable::Unsupported`, and no iteration yields it. A variable in a
+  block of statements is therefore reached by name only.
+
+**Properties.** A property an object does not have is
+`Unavailable::Inapplicable`, and one the lookup does not give yet is
+`Unavailable::Unsupported`. `vpiVector` and `vpiSigned` of an array are those
+of its element. `vpiRange` yields the unpacked dimensions of an array and
+else the packed ones; the direct bounds are the first of these, and for an
+integer type, which declares none, those of its bits. The design-wide
+precision is the finest that any `` `timescale ``, `timeunit` or
+`timeprecision` of the sources gives (IEEE 1800-2017 §3.14.3), and 1 ps when
+none does.
+
+**Where Icarus Verilog 13.0 differs**, seen with a VPI application on
+2026-12-28; the lookup follows the standard.
+
+| Query | iapyx | Icarus Verilog | IEEE 1800-2017 |
+|---|---|---|---|
+| `vpiVector` of an array of vectors | true | false | §37.16 detail 25, said of array nets |
+| type of a variable array | `vpiRegArray` | `vpiMemory` | §37.10 detail 4 |
+| `vpiSize` of a `real` variable | inapplicable | 1 | §37.17 detail 9 leaves it undefined |
+| bounds of a scalar | inapplicable | `[0:0]` | §37.16 detail 23 gives bounds of a packed dimension, which it has not |
+| full name through an escaped identifier | spelled as written, `top.\esc.net ` | backslash dropped, `top.esc.net` | §5.6.1 covers the identifier, not the joined path |
+
 ## Measurements
 
 Environment: Linux x86_64 on an Intel Xeon Platinum 8488C, cocotb 2.1.0
