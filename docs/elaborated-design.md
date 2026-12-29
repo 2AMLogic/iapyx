@@ -1742,7 +1742,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   one; the output of a row is `0`, `1` or `x`, and the next state of a
   sequential row one of them or `-`. An `initial` statement names the
   output and gives it `1'b0`, `1'b1` or `1'bx`. An instance takes one
-  terminal per port. A rule broken is an error with the code `udp` where
+  terminal per port. Rows of one kind that match the same event and state
+  and give different outputs, and a row of all-`x` inputs that gives
+  another output than `x`, break a rule too (IEEE 1800-2017 §29.3.4);
+  those rows are held. A rule broken is an error with the code `udp` where
   it stands: a primitive a rule leaves without a known output or input is
   held by none, and another is held with the rows that could be read, so a
   design with an error is not run. With the pinned references, both read a

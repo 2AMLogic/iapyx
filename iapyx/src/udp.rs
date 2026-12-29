@@ -148,8 +148,9 @@ pub fn initial(udp: &Udp) -> Bit {
 /// `x`. A next state of `-` keeps the output. The previous values of a
 /// combinational primitive are not read.
 ///
-/// A table that gives the same inputs and edges two outputs is illegal
-/// (IEEE 1800 §29.3.4). It is not diagnosed: the first such row is taken.
+/// A table that gives the same inputs, edges and current state two outputs
+/// is illegal (IEEE 1800 §29.3.4). Elaboration refuses it with the code
+/// `udp` and the design still holds its rows: the first such row is taken.
 ///
 /// Several inputs changing at once are one event each, applied in the
 /// order the caller chooses, each given the output of the one before
@@ -296,7 +297,7 @@ fn level(value: Bit) -> UdpLevel {
 
 /// Whether the level symbol `0`, `1`, `x`, `b` or `?` matches `value`
 /// (IEEE 1364-2005 §8.1.6, Table 8-1).
-fn accepts(symbol: UdpLevel, value: UdpLevel) -> bool {
+pub(crate) fn accepts(symbol: UdpLevel, value: UdpLevel) -> bool {
     symbol == value
         || symbol == UdpLevel::Any
         || (symbol == UdpLevel::Bit && matches!(value, UdpLevel::Zero | UdpLevel::One))
@@ -305,7 +306,7 @@ fn accepts(symbol: UdpLevel, value: UdpLevel) -> bool {
 /// Whether the edge indicator matches the change of one input from
 /// `before` to `after` (IEEE 1364-2005 §8.1.6, Table 8-1; §8.4): an input that
 /// does not change fires no edge.
-fn fires(edge: UdpEdge, before: UdpLevel, after: UdpLevel) -> bool {
+pub(crate) fn fires(edge: UdpEdge, before: UdpLevel, after: UdpLevel) -> bool {
     if before == after {
         return false;
     }

@@ -10,6 +10,7 @@
 //! and `$writememh`, and [`scan`] reads the formatted input of `$sscanf` and
 //! `$fscanf` into the values they assign. [`files`] is the file table of one
 //! simulation instance, behind `$fopen`, `$fread` and the other file calls.
+//! [`timing`] says whether a timing check is violated by a list of events.
 //! [`path_delay`] chooses the delay of
 //! a module path and filters pulses. [`plusargs`] evaluates `$test$plusargs`
 //! and `$value$plusargs` over a list of arguments, and [`random`] computes
@@ -42,6 +43,7 @@ pub mod random;
 pub mod scan;
 pub mod sdf;
 mod time_rules;
+pub mod timing;
 pub mod typing;
 pub mod udp;
 pub mod vcd;

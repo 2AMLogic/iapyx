@@ -534,3 +534,115 @@ fn user_defined_primitives_run_as_the_references_run_them() {
         assert_eq!(lines(&ran), expected, "{simulator} {version}: {ran}");
     }
 }
+
+/// Neither reference reports the rows IEEE 1800-2017 §29.3.4 rules out, and
+/// each decides for itself which row of a disagreeing pair gives the output,
+/// as `1197-rows-of-a-primitive-that-disagree.md` records. Icarus Verilog 13.0
+/// takes the row that gives `0` in either order. Verilator 5.054 takes the
+/// later row, and the `p` row over the `*` row in either order. Icarus
+/// Verilog runs an all-`x` row that gives `1`; Verilator, two-state, reads
+/// the input as `0`. Elaboration reports each table.
+#[test]
+fn rows_that_disagree_are_read_by_both_references_and_reported_here() {
+    const LEVEL: &str = "0 ? : ? : 0 ; 1 0 : ? : - ; ";
+    const HOLD: &str = "? * : ? : - ; ";
+    // A name, the rows that agree, the two rows that do not, and whether
+    // the primitive is sequential.
+    let pairs: [(&str, &str, [&str; 2], bool); 5] = [
+        ("twice", "0 ? : 0 ; ", ["1 ? : 0 ; ", "1 ? : 1 ; "], false),
+        (
+            "wild",
+            "0 0 : 0 ; 1 0 : 0 ; ",
+            ["? 1 : 0 ; ", "b 1 : 1 ; "],
+            false,
+        ),
+        ("level", LEVEL, ["1 1 : ? : 0 ; ", "1 1 : ? : 1 ; "], true),
+        (
+            "rising",
+            HOLD,
+            ["r 1 : ? : 0 ; ", "(01) 1 : ? : 1 ; "],
+            true,
+        ),
+        ("positive", HOLD, ["p 1 : ? : 0 ; ", "* 1 : ? : 1 ; "], true),
+    ];
+    let mut primitives = String::new();
+    let mut instances = String::new();
+    let mut shown = Vec::new();
+    for (name, agreed, [first, second], sequential) in pairs {
+        for (order, rows) in [[first, second], [second, first]].iter().enumerate() {
+            let name = format!("{name}{order}");
+            // Icarus Verilog reads no `initial` after an ANSI header.
+            let declarations = if sequential {
+                "output y; reg y; input a, b; initial y = 1'b0; "
+            } else {
+                "output y; input a, b; "
+            };
+            primitives.push_str(&format!(
+                "primitive {name} (y, a, b); {declarations}table {agreed}{}{} endtable endprimitive\n",
+                rows[0], rows[1]
+            ));
+            instances.push_str(&format!(
+                "  wire {name}_y; {name} u_{name} ({name}_y, a, b);\n"
+            ));
+            shown.push(name);
+        }
+    }
+    primitives.push_str(
+        "primitive unknown (output y, input a); table 0 : 0 ; 1 : 0 ; x : 1 ; endtable endprimitive\n\
+         primitive held (output reg y, input a); table 0 : ? : 0 ; 1 : ? : 0 ; x : ? : 1 ; endtable endprimitive\n",
+    );
+    let format: Vec<String> = shown.iter().map(|name| format!("{name}=%b")).collect();
+    let values: Vec<String> = shown.iter().map(|name| format!("{name}_y")).collect();
+    let text = format!(
+        "module top;\n  reg a, b, c;\n{instances}  wire m, n; unknown u_m (m, c); held u_n (n, c);\n  initial begin\n    a = 0; b = 0; c = 0;\n    #1 b = 1;\n    #1 a = 1; c = 1'bx;\n    #1 $display(\"{}\", {});\n    $display(\"unknown=%b held=%b\", m, n);\n  end\nendmodule\n{primitives}",
+        format.join(" "),
+        values.join(", ")
+    );
+
+    let parsed = Language::Verilog2005.parse(&text);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+    let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+    assert!(
+        found
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code == Code::Udp),
+        "{}",
+        found.render()
+    );
+    // One for each of the ten tables with a disagreeing pair and the two
+    // with an all-`x` row.
+    assert_eq!(found.diagnostics.len(), 12, "{}", found.render());
+
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "user-defined-primitives-disagreeing");
+    let source = work.path().join("top.v");
+    fs::write(&source, &text).expect("the source");
+    for (index, (simulator, _, version)) in references.iter().enumerate() {
+        let flags = reference_flags(simulator, Language::Verilog2005);
+        let model = work.path().join("lint.vvp");
+        let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+        assert!(
+            accepted && !stderr.contains("warning") && !stderr.contains("Warning"),
+            "{simulator} {version}: {stderr}"
+        );
+        let ran = if *simulator == "iverilog" {
+            run_iverilog_as("-g2005", &source, work.path(), index)
+        } else {
+            run_verilator_as(Some("1364-2005"), &source, work.path(), index)
+        }
+        .unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+        let expected: [&str; 2] = if *simulator == "iverilog" {
+            [
+                "twice0=0 twice1=0 wild0=0 wild1=0 level0=0 level1=0 rising0=0 rising1=0 positive0=0 positive1=0",
+                "unknown=1 held=1",
+            ]
+        } else {
+            [
+                "twice0=1 twice1=0 wild0=1 wild1=0 level0=1 level1=0 rising0=1 rising1=0 positive0=0 positive1=0",
+                "unknown=0 held=0",
+            ]
+        };
+        assert_eq!(lines(&ran), expected, "{simulator} {version}: {ran}");
+    }
+}

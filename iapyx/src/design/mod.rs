@@ -51,8 +51,8 @@ pub use expr::{BinaryOp, Callee, Const, Expr, ExprKind, Select, UnaryOp};
 pub use source::{Expansion, Loc, Place, Position, SourceUnit, Sources};
 pub use specify::{
     DataSource, EdgeTransition, ModulePath, PathCondition, PathConnection, Polarity, PulseLimits,
-    PulseStyle, PulseStyleDeclaration, TimingCheck, TimingCheckArgument, TimingCheckEdge,
-    TimingCheckEvent, TimingCheckKind,
+    PulseStyle, PulseStyleDeclaration, TimingCheck, TimingCheckArgument, TimingCheckCondition,
+    TimingCheckEdge, TimingCheckEvent, TimingCheckKind,
 };
 pub use stmt::{
     AssertionKind, CaseArm, CaseKind, Deferred, Delay, Edge, EventControl, Join, LoopDimension,
@@ -645,6 +645,8 @@ pub(crate) struct SpecifyFacts {
     pub constants: HashMap<ExprId, [Option<Const>; 3]>,
     /// Each condition as the source spells it, white space apart.
     pub conditions: HashMap<ExprId, Box<str>>,
+    /// Timing conditions with a scalar operator applied to a sampled signal.
+    pub timing_conditions: HashMap<ExprId, TimingCheckCondition>,
     /// The bits each terminal names: the lowest, counted from the least
     /// significant bit of its object, and how many.
     pub terminals: HashMap<ExprId, (u64, u64)>,
