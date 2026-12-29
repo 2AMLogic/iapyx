@@ -842,30 +842,10 @@ impl<'a> Evaluator<'a> {
             }
         }
         active.pop();
-        let (reads, others): (Vec<_>, Vec<_>) = diagnostics
-            .all()
-            .into_iter()
-            .partition(|error| diagnostics.is_undetermined_read(error));
-        let other = others.first().map(|error| {
-            if diagnostics.is_declared_twice(error) {
-                validate::BodyError::DeclaredTwice(error.range, error.message.clone())
-            } else if diagnostics.failed_constant_probe() {
-                validate::BodyError::Invalid(error.range, error.message.clone())
-            } else {
-                validate::BodyError::VariableRead(error.range, error.message.clone())
-            }
-        });
-        if !reads.is_empty() {
-            let reads = reads
-                .iter()
-                .map(|error| (error.range, error.message.clone()))
-                .collect();
-            return Err(validate::BodyError::Undetermined(
-                reads,
-                other.map(Box::new),
-            ));
+        if diagnostics.has_errors() {
+            return Err(validate::BodyError::Reported(Box::new(diagnostics)));
         }
-        other.map_or(Ok(()), Err)
+        Ok(())
     }
 
     /// Fold a value needed to decide which reads a skipped call requires.
@@ -929,14 +909,51 @@ impl<'a> Evaluator<'a> {
     /// Check a variable initializer and the bodies it calls without running
     /// them. Typing each body can discover more callees, including itself.
     pub(super) fn check_variable_initializer(&mut self, value: &SyntaxNode, target: &DataType) {
+        self.check_initializer_bodies(value, Some(target));
+    }
+
+    /// A failed operand can prevent the evaluator from entering a sibling
+    /// call or reading later pattern entries. Resolve those reads with the
+    /// normal target types and lexical scopes, without executing the calls.
+    pub(super) fn check_parameter_reads(
+        &mut self,
+        value: &SyntaxNode,
+        target: Option<&DataType>,
+        needs_value: bool,
+    ) {
+        if self.checking_parameter_reads {
+            return;
+        }
+        let mut diagnostics = Diagnostics::new();
+        let mut inner = self.in_scope(self.scope);
+        inner.checking_parameter_reads = true;
+        inner.diags = &mut diagnostics;
+        if needs_value {
+            inner.check_initializer_bodies(value, target);
+        } else {
+            inner.check_initializer_type(value, target);
+        }
+        self.diags.extend_undetermined(diagnostics);
+    }
+
+    fn check_initializer_bodies(&mut self, value: &SyntaxNode, target: Option<&DataType>) {
         let calls = RefCell::new(Vec::new());
         let mut inner = self.in_scope(self.scope);
         inner.initializer_calls = Some(&calls);
-        inner.check_assignment(value, target);
+        inner.check_initializer_type(value, target);
         for index in 0.. {
             let function = calls.borrow().get(index).cloned();
             let Some(function) = function else { break };
             let _ = inner.check_body_types(&function, FrameMode::CheckRuntime);
+        }
+    }
+
+    fn check_initializer_type(&mut self, value: &SyntaxNode, target: Option<&DataType>) {
+        match target {
+            Some(target) => self.check_assignment(value, target),
+            None => {
+                self.eval(value, SELF, false);
+            }
         }
     }
 
@@ -1076,26 +1093,8 @@ impl<'a> Evaluator<'a> {
     }
 
     fn invalid_function_body(&mut self, error: validate::BodyError) -> Evaluated {
-        match error {
-            validate::BodyError::Invalid(range, message) => self.error(range, message),
-            validate::BodyError::DeclaredTwice(range, message) => {
-                self.diags.declared_twice_error(range, message);
-                Self::poison()
-            }
-            validate::BodyError::VariableRead(range, message) => {
-                self.diags.runtime_value_error(range, message);
-                Self::poison()
-            }
-            validate::BodyError::Undetermined(reads, then) => {
-                for (range, message) in reads {
-                    self.diags.undetermined_read(range, message);
-                }
-                if let Some(error) = then {
-                    self.invalid_function_body(*error);
-                }
-                Self::poison()
-            }
-        }
+        error.report(self.diags);
+        Self::poison()
     }
 
     /// A call of a function the scope knows: its return type, and its value
@@ -1575,6 +1574,11 @@ impl<'a> Evaluator<'a> {
                 }
             };
             if evaluated.ty == DataType::Error {
+                if self.checking_parameter_reads && !want {
+                    // The formal still shadows the enclosing scope in later defaults.
+                    variables.insert(key.to_owned(), Binding::variable(port_type));
+                    continue;
+                }
                 return None;
             }
             if want && evaluated.value.is_none() {

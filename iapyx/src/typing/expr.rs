@@ -485,6 +485,12 @@ pub(super) fn undetermined_parameter_read(name: &str) -> String {
     format!("`{name}` is a parameter port with neither a type nor a default value: an instance gives it its type and its value, and neither is known here")
 }
 
+pub(super) fn path_name_range(node: &SyntaxNode) -> TextRange {
+    node.child_node(SyntaxKind::PATH_NAME)
+        .and_then(|name| name.first_token())
+        .map_or(node.text_range(), |token| token.text_range())
+}
+
 pub(crate) fn specparam_read(name: &str) -> String {
     format!("`{name}` is a specparam: its value is unavailable in this constant expression")
 }
@@ -502,7 +508,6 @@ impl Evaluator<'_> {
             return self.depth_error(node.text_range());
         }
         self.spendings.depth.set(depth + 1);
-        let met = self.diags.undetermined_met();
         let result = match Evaluator::unwrap(node) {
             Unwrapped::Node(inner) => {
                 if self.selector_reads.is_some() {
@@ -515,9 +520,6 @@ impl Evaluator<'_> {
             Unwrapped::Empty(range) => self.error(range, "the expression is empty"),
         };
         self.spendings.depth.set(depth);
-        if self.diags.undetermined_met() > met {
-            self.report_undetermined_reads(node);
-        }
         result
     }
 
@@ -1162,30 +1164,6 @@ impl Evaluator<'_> {
             .collect()
     }
 
-    /// Report every read in `node` of a parameter port with neither a type
-    /// nor a default value. A reader that stops at its first failed operand
-    /// has not met those of the others.
-    pub(super) fn report_undetermined_reads(&mut self, node: &SyntaxNode) {
-        for (at, message) in self.undetermined_reads(node) {
-            self.diags.undetermined_read(at, message);
-        }
-    }
-
-    /// Each read in `node` of a parameter port with neither a type nor a
-    /// default value: the range of the name, and the error of reading it.
-    fn undetermined_reads(&self, node: &SyntaxNode) -> Vec<(TextRange, String)> {
-        std::iter::once(node.clone())
-            .chain(node.descendants())
-            .filter(|node| node.kind() == SyntaxKind::PATH_EXPR)
-            .filter_map(|node| {
-                let name = node.child_text(SyntaxKind::PATH_NAME)?;
-                let message = self.scope.reference_error(name, node.text_range())?;
-                let at = node.child_node(SyntaxKind::PATH_NAME)?.first_token()?;
-                (message == undetermined_parameter_read(name)).then(|| (at.text_range(), message))
-            })
-            .collect()
-    }
-
     /// Find the binding with the longest matching prefix of the names.
     pub(super) fn lookup_path_binding(
         &self,
@@ -1224,9 +1202,16 @@ impl Evaluator<'_> {
             if message != undetermined_parameter_read(name) {
                 return self.error(node.text_range(), message);
             }
-            // Such a read is reported at the name it reads, and so are those
-            // in the selects after it, which are not typed any further.
-            self.report_undetermined_reads(node);
+            self.diags.undetermined_read(path_name_range(node), message);
+            // The receiver's type is unknown. The index expressions still
+            // resolve their own names, including calls in those expressions.
+            for index in path.selects().flat_map(|select| ast::exprs(&select)) {
+                if self.checking_parameter_reads {
+                    self.eval(&index, SELF, false);
+                } else {
+                    self.check_parameter_reads(&index, None, want);
+                }
+            }
             return Self::poison();
         }
         if let Some(error) = self.hierarchical_constant_reference(node) {

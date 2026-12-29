@@ -107,9 +107,11 @@ impl Diagnostics {
         !(self.errors.is_empty() && self.unsupported.is_empty())
     }
 
-    /// How many diagnostics of either kind are held.
+    /// How many errors evaluation has encountered, including repeated reads.
     pub(crate) fn error_count(&self) -> usize {
-        self.errors.len() + self.unsupported.len()
+        self.errors.len()
+            + self.unsupported.len()
+            + (self.undetermined_met - self.undetermined.len())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -154,11 +156,26 @@ impl Diagnostics {
         render_all(&ordered, file, source, lines)
     }
 
+    /// Keep only the resolved parameter reads from a diagnostic type check.
+    pub(super) fn extend_undetermined(&mut self, other: Diagnostics) {
+        for read in other.undetermined {
+            self.undetermined_read(read.range, read.message);
+        }
+    }
+
     /// Adds every diagnostic of `other` to this list.
     pub fn extend(&mut self, mut other: Diagnostics) {
         self.evaluation_limited |= other.evaluation_limited;
         self.encountered_syntax_error |= other.encountered_syntax_error;
         self.runtime_value_errors += other.runtime_value_errors;
+        // Each evaluation fails independently, but two evaluations of the
+        // same source read share a diagnostic in the combined list.
+        other
+            .errors
+            .retain(|error| !self.is_undetermined_read(error));
+        other
+            .undetermined
+            .retain(|error| !self.is_undetermined_read(error));
         self.errors.append(&mut other.errors);
         self.declared_twice.append(&mut other.declared_twice);
         self.undetermined.append(&mut other.undetermined);

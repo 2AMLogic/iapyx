@@ -1426,7 +1426,6 @@ impl Evaluator<'_> {
         // neither a type nor a default value, itself or in a function it
         // calls, leaves its name unbound.
         if self.diags.undetermined_met() > met {
-            self.report_undetermined_reads(&value);
             return None;
         }
         Some(Binding::Type(ty))
@@ -1483,11 +1482,12 @@ impl Evaluator<'_> {
         signing: Option<Sign>,
         dimensions: &[SyntaxNode],
     ) -> Option<Binding> {
+        let met = self.diags.undetermined_met();
         let inferred = declared_element.is_none();
         let element = match declared_element {
             Some(ty) => ty,
             None => {
-                let ty = self.type_of(value);
+                let ty = self.eval(value, SELF, false).ty;
                 match signing {
                     Some(sign) => ty.with_sign(sign),
                     None => ty,
@@ -1495,6 +1495,11 @@ impl Evaluator<'_> {
             }
         };
         let ty = self.with_unpackaged(element, dimensions.iter().cloned());
+        if self.diags.undetermined_met() != met {
+            // Inference stopped before the value pass could enter the calls.
+            self.check_parameter_reads(value, Some(&ty), true);
+            return None;
+        }
         if ty == DataType::Error {
             return None;
         }
