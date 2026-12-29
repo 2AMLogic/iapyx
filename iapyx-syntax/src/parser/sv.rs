@@ -481,39 +481,11 @@ impl<'s> Parser<'s> {
     /// (§A.2.2.1 `data_type_or_implicit`). An identifier is a type only
     /// when a declared name stands after it; alone it is the name.
     pub(super) fn sv_data_type_or_implicit(&mut self) {
-        match self.kind() {
-            kind if kind.is_data_type_keyword() => {
-                self.bump();
-                self.opt_signing();
-                self.packed_dimensions();
-            }
-            KW_event => self.bump(),
-            KW_struct | KW_union | KW_enum => {
-                let mark = self.start(DATA_TYPE);
-                self.struct_union_or_enum();
-                self.packed_dimensions();
-                self.complete(mark);
-            }
-            KW_type if self.nth(1) == LPAREN => {
-                let mark = self.start(DATA_TYPE);
-                self.type_expr();
-                self.packed_dimensions();
-                self.complete(mark);
-            }
-            KW_virtual => {
-                let mark = self.start(DATA_TYPE);
-                self.virtual_type();
-                self.complete(mark);
-            }
-            IDENT | ESCAPED_IDENT | SYSTEM_IDENT if self.sv_at_type_name() => {
-                let mark = self.start(DATA_TYPE);
-                self.named_type();
-                self.complete(mark);
-            }
-            _ => {
-                self.opt_signing();
-                self.packed_dimensions();
-            }
+        if self.sv_at_data_type() {
+            self.sv_data_type();
+        } else {
+            self.opt_signing();
+            self.packed_dimensions();
         }
     }
 
