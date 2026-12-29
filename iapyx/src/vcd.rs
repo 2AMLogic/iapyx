@@ -201,6 +201,8 @@ pub enum Error {
         actual: u32,
     },
     Kind(usize),
+    /// Header text that would end its own section, named by its keyword.
+    Text(&'static str),
     Io(io::Error),
 }
 
@@ -217,6 +219,7 @@ impl fmt::Display for Error {
                 actual,
             } => write!(f, "signal {signal} expects {expected} bits, got {actual}"),
             Self::Kind(id) => write!(f, "real and bit vector mismatch for signal {id}"),
+            Self::Text(section) => write!(f, "$end in the text of {section}"),
             Self::Io(e) => e.fmt(f),
         }
     }

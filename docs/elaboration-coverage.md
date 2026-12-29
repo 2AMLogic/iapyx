@@ -601,7 +601,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::type_array_and_string_parameters_are_read_into_the_design`
 - `tests/elaboration.rs::string_length_in_a_constant_expression_returns_a_signed_int`
 - `tests/elaboration.rs::string_methods_are_read_in_a_parameter_initializer_and_in_a_constant_function`
-- `tests/elaboration.rs::string_methods_report_a_misused_call_and_keep_other_methods_unread`
+- `tests/elaboration.rs::string_methods_report_a_misused_call_and_other_types_have_none`
 - `tests/elaboration_differential.rs::string_lengths_select_generate_blocks_per_instance`
 - `tests/elaboration_differential.rs::string_methods_in_parameter_initializers_match_verilator`
 - `tests/elaboration.rs::assignment_patterns_are_read_in_the_types_of_their_elements`
