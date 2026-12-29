@@ -8,11 +8,14 @@
 //! [`sdf::annotate`] matches them against an elaborated design. [`memfile`]
 //! reads and writes the memory files of `$readmemb`, `$readmemh`, `$writememb`
 //! and `$writememh`, and [`scan`] reads the formatted input of `$sscanf` and
-//! `$fscanf` into the values they assign. [`path_delay`] chooses the delay of
+//! `$fscanf` into the values they assign. [`files`] is the file table of one
+//! simulation instance, behind `$fopen`, `$fread` and the other file calls.
+//! [`path_delay`] chooses the delay of
 //! a module path and filters pulses. [`plusargs`] evaluates `$test$plusargs`
 //! and `$value$plusargs` over a list of arguments. These tasks and functions
 //! await execution support. [`vcd`] writes a waveform from a stream of
-//! changes. Coverage by language section is in
+//! changes. [`vpi`] is the read-only object lookup over a design that the VPI
+//! routines will use. Coverage by language section is in
 //! `docs/name-resolution-coverage.md`, `docs/typing-coverage.md` and
 //! `docs/elaboration-coverage.md`. See `docs/elaborated-design.md` for the
 //! design representation. The connections of an instantiation are matched
@@ -28,6 +31,7 @@ mod connections;
 
 pub mod design;
 pub mod elab;
+pub mod files;
 pub mod format;
 pub mod memfile;
 pub mod names;
@@ -39,4 +43,5 @@ mod time_rules;
 pub mod typing;
 pub mod udp;
 pub mod vcd;
+pub mod vpi;
 pub mod vpi_value;

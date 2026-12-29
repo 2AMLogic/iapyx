@@ -4,10 +4,12 @@
 //! `iapyx-value/tests/differential.rs`, `iapyx-preproc/tests/differential.rs`,
 //! `iapyx-preproc/tests/preprocess.rs`, `iapyx-syntax/tests/conformance.rs`,
 //! `tools/result-compare/tests/common/mod.rs` and, under `iapyx/tests/`,
-//! `typing_differential.rs`, `elaboration_differential.rs`,
+//! `typing_differential.rs`, `elaboration_differential.rs`, `files.rs`,
+//! `file_differential.rs`,
 //! `name_resolution_differential.rs`, `display_differential.rs`,
 //! `memfile_differential.rs`, `plusargs_differential.rs`,
-//! `scan_differential.rs`, `udp_differential.rs`, `elaboration_conformance.rs`
+//! `scan_differential.rs`, `gate_differential.rs`, `udp_differential.rs`,
+//! `elaboration_conformance.rs`
 //! and `cli.rs` include this file with `#[path]`.
 
 use std::env;

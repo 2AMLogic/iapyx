@@ -19,7 +19,8 @@ use crate::design::{
     AssertionKind, BinaryOp, Callee, CaseArm, CaseKind, Code, Const, Deferred, Delay, Diagnostic,
     Dim, Edge, Element, EventControl, Expr, ExprId, ExprKind, Join, Loc, LoopDimension,
     LoopVariable, ObjKind, Object, ProcdAssignKind, Qualifier, RandCaseArm, Scope, ScopeId,
-    Section, Sensitivity, Severity, Stmt, StmtId, StmtKind, SubroutineKind, TimingControl, Type,
+    ScopeKind, Section, Sensitivity, Severity, Stmt, StmtId, StmtKind, SubroutineKind,
+    TimingControl, Type,
 };
 use crate::typing::data_type::DataType;
 
@@ -488,6 +489,7 @@ impl Elaborator<'_> {
 
     fn open_block_scope(&mut self, ctx: &mut Ctx, name: String, node: &SyntaxNode, loc: Loc) {
         ctx.scope = self.builder.add_scope(Scope {
+            kind: ScopeKind::Block,
             name,
             parent: Some(ctx.scope),
             instance: ctx.instance,

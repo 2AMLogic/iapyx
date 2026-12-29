@@ -37,29 +37,8 @@ impl TransitionDelays {
     /// to the same value from a known one (§30.5.2, Table 30-3).
     pub fn new(values: &[i64]) -> Option<Self> {
         let v: Vec<Time> = values.iter().map(|&v| v.max(0) as Time).collect();
-        // The changes among 0, 1 and z, in the order six values are written:
-        // 0->1, 1->0, 0->z, z->1, 1->z, z->0.
-        let known = match v[..] {
-            [t] => [t; 6],
-            [r, f] => [r, f, r, r, f, f],
-            [r, f, z] => [r, f, z, r, z, f],
-            [a, b, c, d, e, f] | [a, b, c, d, e, f, _, _, _, _, _, _] => [a, b, c, d, e, f],
-            _ => return None,
-        };
-        let [t01, t10, t0z, tz1, t1z, tz0] = known;
-        // 0->x, x->1, 1->x, x->0, x->z, z->x.
-        let unknown = match v[..] {
-            [_, _, _, _, _, _, a, b, c, d, e, f] => [a, b, c, d, e, f],
-            _ => [
-                t01.min(t0z),
-                t01.max(tz1),
-                t10.min(t1z),
-                t10.max(tz0),
-                t0z.max(t1z),
-                tz0.min(tz1),
-            ],
-        };
-        let [t0x, tx1, t1x, tx0, txz, tzx] = unknown;
+        let [t01, t10, t0z, tz1, t1z, tz0, t0x, tx1, t1x, tx0, txz, tzx] =
+            expand_delays(&v, Time::min, Time::max)?;
         // Rows are the value before, columns the value after: 0, 1, z, x.
         Some(TransitionDelays([
             [0, t01, t0z, t0x],
@@ -74,6 +53,43 @@ impl TransitionDelays {
     pub fn delay(&self, from: Bit, to: Bit) -> Option<Time> {
         (from != to).then(|| self.0[index(from)][index(to)])
     }
+}
+
+/// A list of one, two, three, six or twelve delays expanded to the twelve
+/// transitions (IEEE 1800 §30.5.1, Table 30-2), in the order 0->1, 1->0,
+/// 0->z, z->1, 1->z, z->0, 0->x, x->1, 1->x, x->0, x->z, z->x. `None` for any
+/// other number. A negative delay is for the caller to treat first.
+///
+/// With fewer than twelve, `min` and `max` give the delays of the transitions
+/// to and from `x` (§30.5.2, Table 30-3).
+pub(crate) fn expand_delays<T: Copy>(
+    values: &[T],
+    min: impl Fn(T, T) -> T,
+    max: impl Fn(T, T) -> T,
+) -> Option<[T; 12]> {
+    // Two and three values are short forms of the six of the transitions
+    // between `0`, `1` and `z`.
+    let [t01, t10, t0z, tz1, t1z, tz0] = match *values {
+        [t] => [t; 6],
+        [r, f] => [r, f, r, r, f, f],
+        [r, f, z] => [r, f, z, r, z, f],
+        [a, b, c, d, e, f] => [a, b, c, d, e, f],
+        _ => return values.try_into().ok(),
+    };
+    Some([
+        t01,
+        t10,
+        t0z,
+        tz1,
+        t1z,
+        tz0,
+        min(t01, t0z),
+        max(t01, tz1),
+        min(t10, t1z),
+        max(t10, tz0),
+        max(t0z, t1z),
+        min(tz0, tz1),
+    ])
 }
 
 /// The pulse limits of a path (§30.7): a pulse narrower than `reject` is
