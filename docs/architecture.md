@@ -64,11 +64,12 @@ stage's input.
 | Annotation | An elaborated gate-level design and the SDF tables, the instance a file is applied at and the `min:typ:max` member a run uses | The delay of every transition of every module path and interconnect, the pulse limits, the limit of every timing check and the value of every annotated specparam, in femtoseconds, with a warning per unmatched entry. The design and the tables are not changed. See [coverage](gate-level.md#annotation). | `iapyx` | built |
 | Compilation | An elaborated design, annotated where it has an SDF file | The kernel's intermediate representation. | `iapyx` | planned |
 | Simulation | The intermediate representation and the run options | Value changes over simulated time, under the standard's scheduling semantics, until the design finishes. | `iapyx`, `iapyx-value` | planned |
-| VCD writing | A time scale, signal declarations, selected scopes and a stream of changes | A four-state [value change dump](comparison.md#the-waveform-rule-the-end-of-each-time-step) on any Rust writer. | `iapyx`, `iapyx-value` | built |
+| VCD writing | Header text, a time scale, signal declarations, selected scopes and a stream of changes | A four-state [value change dump](comparison.md#the-waveform-rule-the-end-of-each-time-step) on any Rust writer. | `iapyx`, `iapyx-value` | built |
 | Results | Value changes and process output | The log, the waveform dump and an exit status. | `iapyx` | planned |
 
-[`iapyx::vcd`](../iapyx/src/vcd.rs) takes a `design::Scale` and declarations
-with scope paths. Names for the same signal share one identifier code.
+[`iapyx::vcd`](../iapyx/src/vcd.rs) takes a `Header` (the `$date` and
+`$version` texts and a `design::Scale`) and declarations with scope paths. It
+reads no clock, so equal inputs give identical bytes. Names for the same signal share one identifier code.
 Selection follows `$dumpvars(levels, scope)`, counting the named scope as
 level one and taking the whole subtree for zero. The writer accepts
 `iapyx_value::Vec4` and real values directly. Running the dump system tasks

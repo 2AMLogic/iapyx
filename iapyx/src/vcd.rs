@@ -1,6 +1,6 @@
 //! Four-state value change dumps (IEEE 1364-2005 §18.2).
 //!
-//! Give [`Writer::new`] the declarations and scope selections. Call
+//! Give [`Writer::new`] the header text, declarations and scope selections. Call
 //! [`Writer::time`] and [`Writer::change`] as values arrive. Advancing the
 //! time commits the previous step, with one final value per changed signal.
 //! [`Writer::finish`] commits the last step and checks the sink's flush.
@@ -8,7 +8,7 @@
 //!
 //! ```
 //! use iapyx::design::Scale;
-//! use iapyx::vcd::{Scope, Value, VarKind, Variable, Writer};
+//! use iapyx::vcd::{Header, Scope, Value, VarKind, Variable, Writer};
 //! use iapyx_value::Vec4;
 //!
 //! let flag = Variable {
@@ -19,7 +19,12 @@
 //!     width: 1,
 //!     range: None,
 //! };
-//! let mut dump = Writer::new(Vec::new(), Scale::parse("1ns").unwrap(), &[flag], &[])?;
+//! let header = Header {
+//!     date: "Tue Dec 29 2026",
+//!     version: "iapyx $dumpfile(\"dump.vcd\")",
+//!     scale: Scale::parse("1ns").unwrap(),
+//! };
+//! let mut dump = Writer::new(Vec::new(), &header, &[flag], &[])?;
 //! dump.change(0, Value::Bits(Vec4::zero(1)))?;
 //! dump.time(5)?;
 //! dump.change(0, Value::Bits(Vec4::ones(1)))?;
@@ -34,6 +39,45 @@ use std::io::{self, Write};
 use iapyx_value::{Bit, Vec4};
 
 use crate::design::{Dim, NetType, Scale};
+
+/// The header sections of a dump (§21.7.2.3), shared with the extended
+/// writer [`crate::evcd`] (§21.7.4.1). The writers read no clock: the caller
+/// supplies every text.
+#[derive(Clone, Copy, Debug)]
+pub struct Header<'a> {
+    /// The text of `$date`.
+    pub date: &'a str,
+    /// The text of `$version`: the name and version of the simulator, then
+    /// the system task that opened the file.
+    pub version: &'a str,
+    pub scale: Scale,
+}
+
+impl Header<'_> {
+    // Refuse a bad header before anything reaches the sink.
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        for (section, text) in [("$date", self.date), ("$version", self.version)] {
+            if text.contains("$end") {
+                return Err(Error::Text(section));
+            }
+        }
+        if !matches!(self.scale.magnitude, 1 | 10 | 100) {
+            return Err(Error::Scale(self.scale.magnitude));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        writeln!(out, "$date\n{}\n$end", self.date)?;
+        writeln!(out, "$version\n{}\n$end", self.version)?;
+        writeln!(
+            out,
+            "$timescale {}{} $end",
+            self.scale.magnitude,
+            self.scale.unit.name()
+        )
+    }
+}
 
 /// One component of a variable's path, outermost scope first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -292,13 +336,11 @@ impl<W: Write> Writer<W> {
     /// Before the first change a bit is `x` and a real is zero.
     pub fn new(
         output: W,
-        scale: Scale,
+        header: &Header,
         variables: &[Variable],
         selections: &[Selection],
     ) -> Result<Self, Error> {
-        if !matches!(scale.magnitude, 1 | 10 | 100) {
-            return Err(Error::Scale(scale.magnitude));
-        }
+        header.check()?;
         let mut writer = Self {
             output,
             declarations: HashMap::new(),
@@ -309,18 +351,13 @@ impl<W: Write> Writer<W> {
             checkpoint: Some("$dumpvars"),
             failure: None,
         };
-        writeln!(
-            writer.output,
-            "$timescale {}{} $end",
-            scale.magnitude,
-            scale.unit.name()
-        )?;
-        writer.header(variables, selections)?;
+        header.write(&mut writer.output)?;
+        writer.declare(variables, selections)?;
         writeln!(writer.output, "$enddefinitions $end")?;
         Ok(writer)
     }
 
-    fn header(&mut self, variables: &[Variable], selections: &[Selection]) -> Result<(), Error> {
+    fn declare(&mut self, variables: &[Variable], selections: &[Selection]) -> Result<(), Error> {
         let mut ordered: Vec<_> = variables.iter().collect();
         ordered.sort_by(|a, b| a.scope.cmp(&b.scope));
         let mut current: &[Scope] = &[];
