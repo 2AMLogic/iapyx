@@ -367,6 +367,23 @@ fn constant_cast_operand(cast: &SyntaxNode) -> Option<SyntaxNode> {
         .map(enclosed)
 }
 
+/// The operand of `$signed(v)` or `$unsigned(v)` (IEEE 1800 §11.7): each
+/// returns a one-dimensional packed array of the bits of its one argument, so
+/// no member is read in the result. `None` for any other call.
+fn signing_function_operand(call: &SyntaxNode) -> Option<SyntaxNode> {
+    let name = call
+        .child_node(PATH_EXPR)
+        .as_ref()
+        .and_then(only_child)?
+        .first_token()?;
+    if name.kind() != SYSTEM_IDENT || !matches!(name.text(), "$signed" | "$unsigned") {
+        return None;
+    }
+    let mut arguments = call.child_node(ARG_LIST)?.child_nodes(ARG);
+    let operand = arguments.next()?;
+    arguments.next().is_none().then_some(operand)
+}
+
 /// The chain of members, or the select, that `node` encloses when nothing
 /// but parentheses and constant casts is written around it (IEEE 1800
 /// §6.24.2): `(const'(v.a)).x` starts from `v.a`, as `const'(v.a).x`,
@@ -9213,6 +9230,24 @@ impl Builder {
         written: &str,
     ) -> Receiver {
         let callees = self.read_call(scope, file, call);
+        if let Some(operand) = signing_function_operand(call) {
+            let cast = CastValue {
+                text: compact(call),
+                written: format!("a vector of `$bits({})` bits", compact(&operand)),
+                ty: None,
+            };
+            let receivers = vec![ResultReceiver {
+                value: Some(Cursor::Builtin),
+                cast: Some(cast),
+                ..ResultReceiver::default()
+            }];
+            return (
+                written.to_owned(),
+                self.module_result_receivers(receivers, scope),
+                None,
+                ReceiverSelects::default(),
+            );
+        }
         let path = call.child_node(PATH_EXPR);
         if let Some(path) = &path {
             let parsed = path::parse(path);
