@@ -1,0 +1,129 @@
+? mem[3]
+mem[3]: vpiReg size=8 vector=1 signed=0 name=mem full=top.mem[3] parent=top.mem left=7 right=0 ranges=( l=7 r=0)
+? mem[0]
+mem[0]: vpiReg size=8 vector=1 signed=0 name=mem full=top.mem[0] parent=top.mem left=7 right=0 ranges=( l=7 r=0)
+? mem[4]
+mem[4]: null
+? mem[-1]
+mem[-1]: null
+? mem[3][7]
+mem[3][7]: vpiReg size=1 vector=0 signed=0 name=mem full=top.mem[3][7] parent=top.mem left=- right=- ranges=( l=0 r=0)
+? mem[3][8]
+mem[3][8]: null
+? mem[3][7][0]
+mem[3][7][0]: null
+? grid[1]
+grid[1]: vpiRegArray size=4 vector=1 signed=0 name=grid full=top.grid[1] parent=top.grid left=0 right=3 ranges=( l=0 r=3)
+? grid[1][2]
+grid[1][2]: vpiReg size=2 vector=1 signed=0 name=grid full=top.grid[1][2] parent=top.grid left=1 right=0 ranges=( l=1 r=0)
+? grid[2][3][1]
+grid[2][3][1]: vpiReg size=1 vector=0 signed=0 name=grid full=top.grid[2][3][1] parent=top.grid left=- right=- ranges=( l=0 r=0)
+? grid[0][0]
+grid[0][0]: null
+? grid[1][4]
+grid[1][4]: null
+? flags[3]
+flags[3]: vpiReg size=1 vector=0 signed=0 name=flags full=top.flags[3] parent=top.flags left=- right=- ranges=( l=0 r=0)
+? flags[4]
+flags[4]: null
+? cells[1]
+cells[1]: vpiRegArray size=2 vector=0 signed=0 name=cells full=top.cells[1] parent=top.cells left=1 right=0 ranges=( l=1 r=0)
+? cells[1][0]
+cells[1][0]: vpiReg size=1 vector=0 signed=0 name=cells full=top.cells[1][0] parent=top.cells left=- right=- ranges=( l=0 r=0)
+? mixed[-2]
+mixed[-2]: vpiReg size=8 vector=1 signed=0 name=mixed full=top.mixed[-2] parent=top.mixed left=7 right=0 ranges=( l=7 r=0)
+? mixed[2][7]
+mixed[2][7]: vpiReg size=1 vector=0 signed=0 name=mixed full=top.mixed[2][7] parent=top.mixed left=- right=- ranges=( l=0 r=0)
+? mixed[3]
+mixed[3]: null
+? mixed[-3]
+mixed[-3]: null
+? bus[7]
+bus[7]: vpiReg size=1 vector=0 signed=0 name=bus full=top.bus[7] parent=top.bus left=- right=- ranges=( l=0 r=0)
+? bus[0]
+bus[0]: vpiReg size=1 vector=0 signed=0 name=bus full=top.bus[0] parent=top.bus left=- right=- ranges=( l=0 r=0)
+? bus[8]
+bus[8]: null
+? bus[-1]
+bus[-1]: null
+? asc[0]
+asc[0]: vpiReg size=1 vector=0 signed=0 name=asc full=top.asc[0] parent=top.asc left=- right=- ranges=( l=0 r=0)
+? asc[7]
+asc[7]: vpiReg size=1 vector=0 signed=0 name=asc full=top.asc[7] parent=top.asc left=- right=- ranges=( l=0 r=0)
+? asc[8]
+asc[8]: null
+? asc[-1]
+asc[-1]: null
+? neg[-2]
+neg[-2]: vpiReg size=1 vector=0 signed=1 name=neg full=top.neg[-2] parent=top.neg left=- right=- ranges=( l=0 r=0)
+? neg[2]
+neg[2]: vpiReg size=1 vector=0 signed=1 name=neg full=top.neg[2] parent=top.neg left=- right=- ranges=( l=0 r=0)
+? neg[-3]
+neg[-3]: null
+? neg[3]
+neg[3]: null
+? packed2[1]
+packed2[1]: vpiReg size=8 vector=1 signed=0 name=packed2 full=top.packed2[1] parent=top.packed2 left=7 right=0 ranges=( l=7 r=0)
+? packed2[1][3]
+packed2[1][3]: vpiReg size=1 vector=0 signed=0 name=packed2 full=top.packed2[1][3] parent=top.packed2 left=- right=- ranges=( l=0 r=0)
+? packed2[4]
+packed2[4]: null
+? scalar[0]
+scalar[0]: null
+? words[1]
+words[1]: vpiReg size=32 vector=1 signed=1 name=words full=top.words[1] parent=top.words left=31 right=0 ranges=( l=31 r=0)
+? words[1][31]
+words[1][31]: vpiReg size=1 vector=0 signed=1 name=words full=top.words[1][31] parent=top.words left=- right=- ranges=( l=0 r=0)
+? wbus[7]
+wbus[7]: vpiReg size=1 vector=0 signed=0 name=wbus full=top.wbus[7] parent=top.wbus left=- right=- ranges=( l=0 r=0)
+? wmem[1]
+wmem[1]: vpiReg size=4 vector=1 signed=0 name=wmem full=top.wmem[1] parent=top.wmem left=7 right=4 ranges=( l=7 r=4)
+? wmem[1][4]
+wmem[1][4]: vpiReg size=1 vector=0 signed=0 name=wmem full=top.wmem[1][4] parent=top.wmem left=- right=- ranges=( l=0 r=0)
+? bus[5:2]
+bus[5:2]: vpiReg size=4 vector=1 signed=0 name=bus full=top.bus parent=top.bus left=7 right=0 ranges=( l=7 r=0)
+? bus[2:5]
+bus[2:5]: vpiReg size=4 vector=1 signed=0 name=bus full=top.bus parent=top.bus left=7 right=0 ranges=( l=7 r=0)
+? bus[9:6]
+bus[9:6]: null
+? bus[1:-1]
+bus[1:-1]: null
+? asc[2:5]
+asc[2:5]: vpiReg size=4 vector=1 signed=0 name=asc full=top.asc parent=top.asc left=0 right=7 ranges=( l=0 r=7)
+? asc[5:2]
+asc[5:2]: vpiReg size=4 vector=1 signed=0 name=asc full=top.asc parent=top.asc left=0 right=7 ranges=( l=0 r=7)
+? asc[6:9]
+asc[6:9]: null
+? wbus[5:2]
+wbus[5:2]: vpiReg size=4 vector=1 signed=0 name=wbus full=top.wbus parent=top.wbus left=7 right=0 ranges=( l=7 r=0)
+? mem[3][5:2]
+mem[3][5:2]: vpiReg size=4 vector=1 signed=0 name=mem full=top.mem[3] parent=top.mem left=7 right=0 ranges=( l=7 r=0)
+? packed2[2:1]
+packed2[2:1]: vpiReg size=2 vector=1 signed=0 name=packed2 full=top.packed2 parent=top.packed2 left=3 right=0 ranges=( l=3 r=0)( l=7 r=0)
+by_index mem 3: vpiReg size=8 vector=1 signed=0 name=mem full=top.mem[3] parent=top.mem left=7 right=0 ranges=( l=7 r=0)
+by_index mem 4: null
+by_index grid 1: vpiRegArray size=4 vector=1 signed=0 name=grid full=top.grid[1] parent=top.grid left=0 right=3 ranges=( l=0 r=3)
+by_index grid 1 2: vpiReg size=2 vector=1 signed=0 name=grid full=top.grid[1][2] parent=top.grid left=1 right=0 ranges=( l=1 r=0)
+by_index grid 1 2 0: vpiReg size=1 vector=0 signed=0 name=grid full=top.grid[1][2][0] parent=top.grid left=- right=- ranges=( l=0 r=0)
+by_index bus 7: vpiReg size=1 vector=0 signed=0 name=bus full=top.bus[7] parent=top.bus left=- right=- ranges=( l=0 r=0)
+by_index bus 8: null
+by_index scalar 0: null
+by_index wbus 7: vpiReg size=1 vector=0 signed=0 name=wbus full=top.wbus[7] parent=top.wbus left=- right=- ranges=( l=0 r=0)
+by_index wmem 1 4: vpiReg size=1 vector=0 signed=0 name=wmem full=top.wmem[1][4] parent=top.wmem left=- right=- ranges=( l=0 r=0)
+by_multi_index grid 1 2: vpiReg size=2 vector=1 signed=0 name=grid full=top.grid[1][2] parent=top.grid left=1 right=0 ranges=( l=1 r=0)
+by_multi_index grid 1 2 0: vpiReg size=1 vector=0 signed=0 name=grid full=top.grid[1][2][0] parent=top.grid left=- right=- ranges=( l=0 r=0)
+watch mem[3]: registered
+watch bus[7]: registered
+watch bus[2]: registered
+watch bus[5:2]: registered
+watch wbus[5]: registered
+watch bus 7 by index: registered
+watch wbus 5 by index: registered
+changed mem[3]
+changed bus[7]
+changed bus[2]
+changed bus[5:2]
+changed wbus[5]
+changed bus 7 by index
+changed wbus 5 by index
+exit 0
