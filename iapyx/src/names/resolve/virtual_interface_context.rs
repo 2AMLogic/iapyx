@@ -9,7 +9,7 @@ use iapyx_syntax::syntax::SyntaxNode;
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::SyntaxKind::{
     ALWAYS, CONT_ASSIGN, DECL_ITEM, EQ, EVENT_CONTROL, INSTANTIATION, NET_DECL, PATH_EXPR,
-    PORT_CONNECTION,
+    PORT_CONNECTION, VAR_DECL,
 };
 
 impl Builder {
@@ -106,7 +106,12 @@ impl Builder {
                 (_, CONT_ASSIGN) => return Some("a continuous assignment"),
                 (ALWAYS, EVENT_CONTROL) => return Some("a sensitivity list"),
                 // The value of a net, not its dimensions before the `=`.
-                (NET_DECL, DECL_ITEM) => {
+                (NET_DECL, DECL_ITEM) | (VAR_DECL, DECL_ITEM)
+                    if node.kind() == NET_DECL
+                        || self
+                            .nettype_declarations
+                            .contains(&(file, child.text_range().start)) =>
+                {
                     let assigned = child.children_with_tokens().any(|element| {
                         element.kind() == EQ && element.text_range().end <= range.start
                     });

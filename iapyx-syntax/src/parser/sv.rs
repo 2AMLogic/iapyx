@@ -204,6 +204,7 @@ impl<'s> Parser<'s> {
             | KW_bind | KW_struct | KW_union | KW_enum | KW_event | KW_nettype => Item,
             kind if kind.is_net_type() || kind.is_data_type_keyword() || kind.is_lifetime() => Item,
             IDENT | ESCAPED_IDENT | SYSTEM_IDENT if self.sv_at_declaration() => Item,
+            IDENT | ESCAPED_IDENT if self.sv_at_delayed_declaration() => Item,
             _ => return None,
         })
     }
@@ -779,9 +780,36 @@ impl<'s> Parser<'s> {
     pub(super) fn sv_typed_decl(&mut self) {
         let mark = self.start(VAR_DECL);
         self.sv_data_type();
+        // The delay of a net of a user-defined nettype (§A.2.1.3).
+        if self.at(HASH) {
+            self.delay();
+        }
         self.decl_items();
         self.expect(SEMI);
         self.complete(mark);
+    }
+
+    /// Whether a declaration with a delay after its type starts here, `nt
+    /// #5 d ;` (§A.2.1.3 `net_declaration` of a `nettype_identifier`). No
+    /// instantiation is read so: its instance name is followed by `(`. A
+    /// delay written `#( ... )` is read as the parameter values of a type.
+    fn sv_at_delayed_declaration(&self) -> bool {
+        let Some((n, _)) = self.after_named_type() else {
+            return false;
+        };
+        if self.nth(n) != HASH || self.nth(n + 1) == LPAREN {
+            return false;
+        }
+        // The delay: one token, or a name in a package.
+        let mut n = n + 2;
+        while self.nth(n) == COLON2 {
+            n += 2;
+        }
+        matches!(self.nth(n), IDENT | ESCAPED_IDENT)
+            && matches!(
+                self.nth(self.after_balanced_brackets(n + 1)),
+                SEMI | COMMA | EQ
+            )
     }
 
     /// A net declaration's data type (§A.2.1.1): `wire logic [7:0] w`,
@@ -841,6 +869,12 @@ impl<'s> Parser<'s> {
             }
             if self.at_paren_expr() {
                 self.tf_header_ports();
+            } else if self
+                .after_type_path()
+                .is_some_and(|(n, _)| self.nth(n) == SEMI)
+            {
+                // `[package_scope | class_scope] tf_identifier`.
+                self.named_type();
             } else {
                 if !self.at_any(&[IDENT, ESCAPED_IDENT]) || self.nth(1) != SEMI {
                     self.sv_data_type_or_implicit();
@@ -1318,6 +1352,7 @@ impl<'s> Parser<'s> {
             IDENT | ESCAPED_IDENT | SYSTEM_IDENT if self.sv_at_declaration() => {
                 self.sv_typed_decl()
             }
+            IDENT | ESCAPED_IDENT if self.sv_at_delayed_declaration() => self.sv_typed_decl(),
             _ => return false,
         }
         true
