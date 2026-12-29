@@ -192,6 +192,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Each declaration is held to the definition once it is written and, until then, to the first forward declaration that names a basic data type;
 - a forward declaration by name alone conforms to any.
 - A name a variable declares is no type, so a forward typedef of it is a second declaration.
+- A forward type is incomplete before its definition: only a typedef declaration may select a type with `::` through it, so `C::T x;` is reported and `typedef C::T c_t;` is not (§6.18). Selecting a value or calling a method, `C::P` and `C::f()`, is not a selection of a type.
+- The same sentence of §6.18 restricts `::` through a type parameter and through an interface based typedef, which is not read: `P::T x;` is accepted.
 - See the forward typedef probes below.
 
 **Read by**
@@ -202,11 +204,13 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `declared_before`
 - `defined_as`
 - `check_forward_typedefs`
+- `incomplete_type_prefix`
 
 **Tests**
 
 - `tests/name_resolution.rs::a_forward_typedef_is_completed_by_the_definition_of_its_type`
 - `tests/name_resolution.rs::a_completed_forward_typedef_is_the_definition_of_its_type`
+- `tests/name_resolution.rs::an_incomplete_forward_type_is_a_scope_in_a_typedef_declaration_alone`
 - `tests/name_resolution.rs::a_forward_typedef_is_completed_by_a_definition_in_a_later_file`
 - `tests/name_resolution.rs::a_forward_typedef_of_an_escaped_identifier_is_the_identifier`
 - `tests/name_resolution.rs::a_forward_typedef_no_definition_completes_is_reported_at_its_declaration`
@@ -4422,6 +4426,9 @@ declaration names (§6.18, §8.27).
 | `typedef struct S; typedef T S;` for `typedef struct packed { int a; } T;`, and `typedef class S; typedef C S;` for a class `C` | The same: the named type is the basic data type the forward declaration names, so the definition conforms. | Accept | Accept |
 | `typedef struct S; typedef T S;` for `typedef enum { A, B } T;`, and for a class `T` | The same: the named type is another basic data type, reported at the definition. | Accept | Refuse, `It was forward declared as \`struct\`` |
 | `typedef enum S; typedef enum { A, B } S[2];` and `typedef struct S; typedef struct packed { int a; } [1:0] S;` | A definition with a dimension defines an array, which is not the basic data type of its element (§6.18). | Accept | Refuse, `It was forward declared as \`enum\`` and `\`struct\`` |
+| `typedef class C; C::T x;` in a module, with `class C;` declared after it | Only a typedef declaration may select a type through an incomplete forward type (§6.18). | Accept | Refuse, `syntax error` (no class is read) |
+| `typedef class A; module top; A::T x; endmodule typedef C A;` for a class `C` declared before | The typedef the path selects through is incomplete before its own definition, whatever it stands for (§6.18). | Accept | Refuse, `syntax error` |
+| `typedef class C; typedef C::T c_t; c_t y;` with the same class | A typedef declaration may (§6.18). | Accept | Refuse, `syntax error` |
 | `typedef S; typedef struct S; typedef enum { A } S;`, and the last two in the other order | The later of the two declarations that disagree is reported, naming the earlier where it is written: the second line. | Accept | Refuse, `It was forward declared as \`struct\``, naming line 1 |
 
 `forward_typedefs_match_the_references` runs each through name resolution,
