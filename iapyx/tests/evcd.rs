@@ -1,9 +1,7 @@
-//! The extended VCD writer, checked by the tables of "Capturing Port Driver
-//! Data" in the ModelSim User's Manual 10.1c (Tables 15-5 to 15-8 and 15-10,
-//! Example 15-5), which documents the IEEE 1364-2005 format. The text of
-//! IEEE 1800-2017 §21.7 was not opened, so its own tables are not cited.
-//! The pinned references do not write the format, so nothing here is
-//! differential.
+//! The extended VCD writer, checked against IEEE 1800-2017 §21.7. The
+//! subclauses on extended VCD print their examples and state lists without
+//! numbers, so each test cites the subclause. The pinned references do not
+//! write the format, so nothing here is differential.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -11,7 +9,7 @@ use std::io::{self, Write};
 use std::rc::Rc;
 
 use iapyx::design::{Dim, Scale};
-use iapyx::evcd::{Direction, Port, PortBit, Side, Writer};
+use iapyx::evcd::{Direction, Header, Port, PortBit, Side, Writer};
 use iapyx::vcd::Error;
 use iapyx_value::{Bit, Drive, Strength};
 
@@ -24,8 +22,16 @@ fn port(name: &str, direction: Direction) -> Port<'_> {
     }
 }
 
+fn header<'a>() -> Header<'a> {
+    Header {
+        date: "today",
+        version: "iapyx",
+        scale: Scale::parse("1ns").unwrap(),
+    }
+}
+
 fn writer(ports: &[Port]) -> Writer<Vec<u8>> {
-    Writer::new(Vec::new(), Scale::parse("1ns").unwrap(), ports).unwrap()
+    Writer::new(Vec::new(), &header(), ports).unwrap()
 }
 
 fn finish(writer: Writer<Vec<u8>>) -> String {
@@ -71,7 +77,7 @@ fn record(direction: Direction, value: PortBit) -> String {
 const DIRECTIONS: [Direction; 3] = [Direction::Input, Direction::Output, Direction::Inout];
 
 #[test]
-fn table_15_5_states_of_one_driven_side() {
+fn input_and_output_states_of_21_7_4_3_1() {
     let cases = [
         // Input (testfixture)
         (bit(strong('0'), None), "pD 6 0"),
@@ -99,7 +105,7 @@ fn table_15_5_states_of_one_driven_side() {
 }
 
 #[test]
-fn table_15_6_states_of_two_sides() {
+fn unknown_direction_states_of_21_7_4_3_1() {
     let cases = [
         ('0', '0', "p0 6 0"),
         ('1', '1', "p1 0 6"),
@@ -120,10 +126,10 @@ fn table_15_6_states_of_two_sides() {
     }
 }
 
-// Table 15-8 gives the tri-state of a port nothing drives by its direction;
-// F is the unconnected input and output of Table 15-6.
+// F is "input and output unconnected" (§21.7.4.3.1). Z and T for an input
+// and an output that nothing drives are the writer's choice.
 #[test]
-fn table_15_8_undriven_ports() {
+fn undriven_ports() {
     let states = ["pZ 0 0", "pT 0 0", "pF 0 0"];
     for (direction, expected) in DIRECTIONS.into_iter().zip(states) {
         assert_eq!(record(direction, PortBit::default()), expected);
@@ -131,7 +137,7 @@ fn table_15_8_undriven_ports() {
 }
 
 #[test]
-fn table_15_7_every_strength_in_both_fields() {
+fn every_strength_of_21_7_4_3_in_both_fields() {
     for level in 0..=7 {
         let low = record(Direction::Input, bit(side('0', level, 0), None));
         let high = record(Direction::Input, bit(side('1', 0, level), None));
@@ -148,55 +154,202 @@ fn table_15_7_every_strength_in_both_fields() {
     assert_eq!(record(Direction::Output, value), "pX 3 5");
 }
 
-// "Resolving Values": strengths 5 to 7 are strong and 1 to 4 weak, and a
-// strong side hides a weak one, whatever the values.
+// §21.7.4.3.2: strengths 7 to 5 are strong and 4 to 1 weak. In one range,
+// equal values give 0 or 1 with the stronger strength. Across ranges the
+// strong side gives d, u, l or h with its own strength.
 #[test]
-fn strength_ranges_resolve_two_sides() {
+fn conflicts_of_21_7_4_3_2() {
     for a in 1..=7u8 {
         for b in 1..=7u8 {
-            let got = record(Direction::Inout, bit(side('1', 0, a), side('0', b, 0)));
-            let expected = match (a >= 5, b >= 5) {
-                (true, false) => format!("pU 0 {a}"),
-                (false, true) => format!("pL {b} 0"),
-                _ => format!("pB {b} {a}"),
-            };
-            assert_eq!(got, expected, "{a} {b}");
+            let max = a.max(b);
+            for (input, output) in [('0', '0'), ('1', '1'), ('1', '0'), ('0', '1')] {
+                let drive = |value, level| match value {
+                    '0' => side(value, level, 0),
+                    _ => side(value, 0, level),
+                };
+                let value = bit(drive(input, a), drive(output, b));
+                let got = record(Direction::Inout, value);
+                let expected = match ((a >= 5, b >= 5), input, output) {
+                    ((true, false), '0', _) => format!("pd {a} 0"),
+                    ((true, false), _, _) => format!("pu 0 {a}"),
+                    ((false, true), _, '0') => format!("pl {b} 0"),
+                    ((false, true), _, _) => format!("ph 0 {b}"),
+                    (_, '0', '0') => format!("p0 {max} 0"),
+                    (_, '1', '1') => format!("p1 0 {max}"),
+                    (_, '1', _) => format!("pB {b} {a}"),
+                    _ => format!("pA {a} {b}"),
+                };
+                assert_eq!(got, expected, "{a} {b} {input} {output}");
+            }
         }
     }
+    // An unknown strong side has no d, u, l or h.
+    let value = bit(strong('x'), side('0', 3, 3));
+    assert_eq!(record(Direction::Inout, value), "pN 6 6");
+    let value = bit(side('0', 3, 3), strong('x'));
+    assert_eq!(record(Direction::Inout, value), "pX 6 6");
 }
 
+// The example of §21.7.4.2: the node information of test_device.
 #[test]
-fn example_15_5_with_the_driver_data_of_table_15_10() {
-    let data = [
-        (0, '0', '0', 7, 7),
-        (100, '0', '0', 6, 7),
-        (200, '0', '0', 5, 7),
-        (300, '0', '0', 4, 7),
-        (900, '1', '0', 6, 7),
-        (27400, '1', '1', 5, 4),
-        (27500, '1', '1', 4, 4),
-        (27600, '1', '1', 3, 4),
+fn node_information_example_of_21_7_4_2() {
+    let ports = [
+        ("count_out", Direction::Output, None),
+        ("carry", Direction::Output, None),
+        ("data", Direction::Input, Some(Dim::new(0, 3))),
+        ("reset", Direction::Input, None),
+    ]
+    .map(|(name, direction, range)| Port {
+        scope: vec!["testbench", "DUT"],
+        name,
+        direction,
+        range,
+    });
+    assert!(finish(writer(&ports)).contains(
+        "$scope module testbench.DUT $end\n\
+         $var port 1 <0 count_out $end\n\
+         $var port 1 <1 carry $end\n\
+         $var port [0:3] <2 data $end\n\
+         $var port 1 <3 reset $end\n\
+         $upscope $end\n\
+         $enddefinitions $end\n"
+    ));
+}
+
+// The example of §21.7.4.2 with a concatenated port, `{A, b}`.
+#[test]
+fn concatenated_port_example_of_21_7_4_2() {
+    let ports = ["A", "b", "ci"].map(|name| Port {
+        scope: vec!["addbit"],
+        name,
+        direction: Direction::Input,
+        range: None,
+    });
+    assert!(finish(writer(&ports)).contains(
+        "$scope module addbit $end\n\
+         $var port 1 <0 A $end\n\
+         $var port 1 <1 b $end\n\
+         $var port 1 <2 ci $end\n"
+    ));
+}
+
+// The file format example of §21.7.4.4, with the white space the free
+// format allows reduced to single spaces.
+#[test]
+fn file_format_example_of_21_7_4_4() {
+    let names = [
+        "data0", "data1", "data2", "data3", "carry", "as", "rdn", "reset", "test", "write",
     ];
-    let mut dump = writer(&[port("p", Direction::Inout)]);
-    for (time, outside, inside, a, b) in data {
-        dump.time(time).unwrap();
-        let value = bit(side(outside, a, a), side(inside, b, b));
-        dump.change(0, &[value]).unwrap();
+    let ports: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(id, &name)| Port {
+            scope: vec!["testbench", "adder_instance"],
+            name,
+            direction: match id {
+                0..=3 => Direction::Inout,
+                4 => Direction::Output,
+                _ => Direction::Input,
+            },
+            range: None,
+        })
+        .collect();
+    let inside = |v| bit(None, strong(v));
+    let outside = |v| bit(strong(v), None);
+    let mut dump = writer(&ports);
+    for port in 0..=4 {
+        dump.change(port, &[inside('x')]).unwrap();
+    }
+    for (port, value) in [(5, 'x'), (6, 'x'), (7, '1'), (8, '0'), (9, 'x')] {
+        dump.change(port, &[outside(value)]).unwrap();
+    }
+    dump.time(180).unwrap();
+    dump.change(4, &[inside('1')]).unwrap();
+    dump.time(200_000).unwrap();
+    for (port, value) in [(5, '0'), (6, '1'), (9, '0')] {
+        dump.change(port, &[outside(value)]).unwrap();
+    }
+    dump.time(200_500).unwrap();
+    for port in 0..=3 {
+        dump.change(port, &[bit(strong('z'), strong('z'))]).unwrap();
     }
     let text = finish(dump);
-    let records: Vec<_> = text.lines().filter(|l| l.starts_with('p')).collect();
+    let mut expected = String::from("$scope module testbench.adder_instance $end\n");
+    for (id, name) in names.iter().enumerate() {
+        expected += &format!("$var port 1 <{id} {name} $end\n");
+    }
+    expected += "$upscope $end\n$enddefinitions $end\n\
+        #0\n$dumpports\n\
+        pX 6 6 <0\npX 6 6 <1\npX 6 6 <2\npX 6 6 <3\npX 6 6 <4\n\
+        pN 6 6 <5\npN 6 6 <6\npU 0 6 <7\npD 6 0 <8\npN 6 6 <9\n$end\n\
+        #180\npH 0 6 <4\n\
+        #200000\npD 6 0 <5\npU 0 6 <6\npD 6 0 <9\n\
+        #200500\npf 0 0 <0\npf 0 0 <1\npf 0 0 <2\npf 0 0 <3\n\
+        $vcdclose #200500 $end\n";
+    assert_eq!(&text[text.find("$scope").unwrap()..], expected);
+}
+
+// The header sections of §21.7.4.1, and the example of §21.7.3.6.1.
+#[test]
+fn header_sections_and_vcdclose_of_21_7() {
+    let header = Header {
+        date: "June 25, 1989 09:24:35",
+        version: "SIMULATOR 1.0 $dumpports(testbench.DUT, \"testoutput.vcd\")",
+        ..header()
+    };
+    let ports = [port("a", Direction::Input)];
+    let mut dump = Writer::new(Vec::new(), &header, &ports).unwrap();
+    dump.time(13000).unwrap();
+    let text = finish(dump);
+    assert!(text.starts_with(
+        "$date\nJune 25, 1989 09:24:35\n$end\n\
+         $version\nSIMULATOR 1.0 $dumpports(testbench.DUT, \"testoutput.vcd\")\n$end\n\
+         $timescale 1ns $end\n"
+    ));
+    assert!(text.ends_with("$vcdclose #13000 $end\n"));
+}
+
+// §21.7.4.1: only the ports that change value in a time step are listed.
+#[test]
+fn unchanged_values_are_not_listed() {
+    let ports = [port("a", Direction::Input)];
+    let mut dump = writer(&ports);
+    let (zero, one) = (bit(strong('0'), None), bit(strong('1'), None));
+    dump.change(0, &[zero]).unwrap();
+    dump.time(1).unwrap();
+    dump.change(0, &[zero]).unwrap();
+    dump.time(2).unwrap();
+    dump.change(0, &[one]).unwrap();
+    dump.change(0, &[zero]).unwrap();
+    dump.time(3).unwrap();
+    dump.change(0, &[one]).unwrap();
+    let got = read(&finish(dump));
+    let listed: Vec<_> = got.steps.iter().map(|s| s.2.len()).collect();
+    assert_eq!(listed, [1, 0, 0, 1]);
+}
+
+// §21.7.3.2: each executed $dumpportsoff and $dumpportson makes its
+// checkpoint, also within one time step.
+#[test]
+fn calls_in_one_time_step_keep_their_sections() {
+    let mut dump = writer(&[port("a", Direction::Input)]);
+    dump.change(0, &[bit(strong('1'), None)]).unwrap();
+    dump.dump_ports_off();
+    dump.dump_ports_on();
+    dump.dump_ports_all(); // every port is already recorded
+    dump.time(1).unwrap();
+    dump.dump_ports_all();
+    dump.dump_ports_all();
+    dump.dump_ports_off();
+    let text = finish(dump);
     assert_eq!(
-        records,
-        [
-            "p0 7 0 <0",
-            "p0 7 0 <0",
-            "p0 7 0 <0",
-            "pL 7 0 <0",
-            "pB 7 6 <0",
-            "pU 0 5 <0",
-            "p1 0 4 <0",
-            "p1 0 4 <0",
-        ]
+        &text[text.find("#0").unwrap()..],
+        "#0\n$dumpports\npU 0 6 <0\n$end\n\
+         $dumpportsoff\npX 6 6 <0\n$end\n\
+         $dumpportson\npU 0 6 <0\n$end\n\
+         #1\n$dumpportsall\npU 0 6 <0\n$end\n\
+         $dumpportsoff\npX 6 6 <0\n$end\n\
+         $vcdclose #1 $end\n"
     );
 }
 
@@ -219,7 +372,8 @@ fn read(text: &str) -> Dump {
         close: u64::MAX,
     };
     let mut scope = Vec::new();
-    for line in text.lines() {
+    // The header text precedes the timescale.
+    for line in text.lines().skip_while(|l| !l.starts_with("$timescale")) {
         let words: Vec<_> = line.split(' ').collect();
         match words.as_slice() {
             ["$scope", "module", name, "$end"] => scope.push(name.to_string()),
@@ -406,7 +560,7 @@ fn flush_reaches_the_sink_and_errors_are_kept() {
         fail: fail.clone(),
     };
     let ports = [port("a", Direction::Input)];
-    let mut dump = Writer::new(sink, Scale::parse("1ns").unwrap(), &ports).unwrap();
+    let mut dump = Writer::new(sink, &header(), &ports).unwrap();
     dump.dump_ports_flush().unwrap();
     let header = flushed.get();
     assert!(header > 0);
@@ -425,11 +579,19 @@ fn flush_reaches_the_sink_and_errors_are_kept() {
 
 #[test]
 fn bad_declarations_and_changes_are_refused() {
-    let new = |ports: &[Port]| Writer::new(Vec::new(), Scale::parse("1ns").unwrap(), ports);
+    let new = |ports: &[Port]| Writer::new(Vec::new(), &header(), ports);
     let twice = [port("a", Direction::Input), port("a", Direction::Input)];
     assert!(matches!(new(&twice), Err(Error::Declaration(1))));
     let spaced = [port("a b", Direction::Input)];
     assert!(matches!(new(&spaced), Err(Error::Declaration(0))));
+    let ending = Header {
+        date: "$end",
+        ..header()
+    };
+    assert!(matches!(
+        Writer::new(Vec::new(), &ending, &[]),
+        Err(Error::Text("$date"))
+    ));
     let mut dump = writer(&vector());
     let one = [PortBit::default()];
     assert!(matches!(dump.change(3, &one), Err(Error::Undeclared(3))));
