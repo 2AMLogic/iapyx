@@ -5,15 +5,16 @@
 //! [`elab`] reads parsed compilation units directly and builds the [`design`]
 //! tables for the planned simulation kernel. [`udp`] evaluates the tables of
 //! the user-defined primitives of a design. [`sdf`] reads delay files and
-//! [`sdf::annotate`] matches them against an elaborated design. [`memfile`]
+//! [`sdf::annotate()`] matches them against an [`elab::SdfElaboration`]. [`memfile`]
 //! reads and writes the memory files of `$readmemb`, `$readmemh`, `$writememb`
 //! and `$writememh`, and [`scan`] reads the formatted input of `$sscanf` and
 //! `$fscanf` into the values they assign. [`files`] is the file table of one
 //! simulation instance, behind `$fopen`, `$fread` and the other file calls.
 //! [`path_delay`] chooses the delay of
 //! a module path and filters pulses. [`plusargs`] evaluates `$test$plusargs`
-//! and `$value$plusargs` over a list of arguments. These tasks and functions
-//! await execution support. [`vcd`] writes a waveform from a stream of
+//! and `$value$plusargs` over a list of arguments, and [`random`] computes
+//! explicitly seeded legacy random draws. These tasks and functions await
+//! execution support. [`vcd`] writes a waveform from a stream of
 //! changes. [`vpi`] is the read-only object lookup over a design, the handle
 //! table and the callback registry that the VPI routines will use. Coverage by language section is in
 //! `docs/name-resolution-coverage.md`, `docs/typing-coverage.md` and
@@ -37,6 +38,7 @@ pub mod memfile;
 pub mod names;
 pub mod path_delay;
 pub mod plusargs;
+pub mod random;
 pub mod scan;
 pub mod sdf;
 mod time_rules;

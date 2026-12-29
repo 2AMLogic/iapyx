@@ -93,6 +93,8 @@ with the change since the previous report.
 
 ## Documentation
 
+- [`docs/random-functions.md`](docs/random-functions.md) covers the eight
+  explicitly seeded legacy random functions and their seed updates.
 - [`docs/display-formatting.md`](docs/display-formatting.md): what the display
   tasks write, and where the two references part.
 - [`docs/formatted-input.md`](docs/formatted-input.md): what `$sscanf` and
