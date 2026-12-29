@@ -8,6 +8,9 @@
 //! differences from the reference simulators are in `docs/vpi.md`, under
 //! "Object lookup".
 //!
+//! Elements, slices, bits and part selects of nets and variables are found by
+//! name ([`Lookup::find`]) or by index ([`Lookup::index`]).
+//!
 //! ```
 //! use iapyx::design::SourceUnit;
 //! use iapyx::elab::{elaborate, SourceFile};
@@ -28,6 +31,7 @@
 
 pub mod callbacks;
 pub mod handles;
+mod select;
 
 use std::collections::HashMap;
 use std::iter::FusedIterator;
@@ -46,9 +50,29 @@ pub enum Handle {
     Scope(ScopeId),
     /// A net, a variable, a parameter, a specparam or an event.
     Object(ObjectId),
-    /// One declared dimension of an object, counted from the leftmost of the
-    /// dimensions [`Relation::Range`] yields.
+    /// One declared dimension of an object, counted from the leftmost over
+    /// the unpacked dimensions and then the packed ones.
     Range { object: ObjectId, dimension: usize },
+    /// An element, a slice or a bit of a net or a variable: what the first
+    /// `depth` indices select. [`Lookup::index`] makes one.
+    Select {
+        object: ObjectId,
+        /// The indices consumed, unpacked dimensions first.
+        depth: u32,
+        /// Where the selection is among all of this depth, row by row.
+        offset: u64,
+        /// Whether unpacked dimensions remain, so that it holds no value.
+        array: bool,
+    },
+    /// A part select `[left:right]` of the dimension that follows the `depth`
+    /// consumed indices. [`Lookup::find`] makes one.
+    Part {
+        object: ObjectId,
+        depth: u32,
+        offset: u64,
+        left: i64,
+        right: i64,
+    },
 }
 
 /// The object types the lookup reports, a subset of the table in
@@ -80,11 +104,14 @@ pub enum ObjectType {
     StringVar,
     Parameter,
     Range,
+    NetBit,
+    RegBit,
+    PartSelect,
 }
 
 impl ObjectType {
     /// Every type, in the order of the declaration.
-    pub const ALL: [ObjectType; 25] = [
+    pub const ALL: [ObjectType; 28] = [
         ObjectType::Module,
         ObjectType::Interface,
         ObjectType::Gate,
@@ -110,6 +137,9 @@ impl ObjectType {
         ObjectType::StringVar,
         ObjectType::Parameter,
         ObjectType::Range,
+        ObjectType::NetBit,
+        ObjectType::RegBit,
+        ObjectType::PartSelect,
     ];
 
     /// The number `vpi_get(vpiType)` returns (IEEE 1800-2017 annexes K and M).
@@ -150,6 +180,10 @@ impl ObjectType {
             ObjectType::StringVar => (616, "vpiStringVar"),
             ObjectType::Parameter => (41, "vpiParameter"),
             ObjectType::Range => (115, "vpiRange"),
+            ObjectType::NetBit => (37, "vpiNetBit"),
+            // `vpiVarBit` is the same number.
+            ObjectType::RegBit => (49, "vpiRegBit"),
+            ObjectType::PartSelect => (42, "vpiPartSelect"),
         }
     }
 }
@@ -236,8 +270,15 @@ impl<'d> Lookup<'d> {
 
     /// Finds an object by name: a full hierarchical name from a root without
     /// a `reference`, else a name relative to the scope `reference` is. It
-    /// does not search upward.
+    /// does not search upward. The name of a net or a variable may be
+    /// followed by indices, `grid[1][2]`, and a part select, `bus[5:2]`.
     pub fn find(&self, reference: Option<Handle>, name: &str) -> Option<Handle> {
+        self.find_declared(reference, name)
+            .or_else(|| self.find_selected(reference, name))
+    }
+
+    /// Finds what the design itself has a name for.
+    fn find_declared(&self, reference: Option<Handle>, name: &str) -> Option<Handle> {
         let found = match reference {
             None => self.design.find(name),
             Some(reference) => self.design.find_in(self.scope_of(reference)?, name),
@@ -269,6 +310,10 @@ impl<'d> Lookup<'d> {
                 .collect(),
             (None, _) => Vec::new(),
             (Some(Handle::Object(object)), Relation::Range) => (0..self.dimensions(object).len())
+                .map(|dimension| Handle::Range { object, dimension })
+                .collect(),
+            (Some(selected @ Handle::Select { object, .. }), Relation::Range) => self
+                .remaining_dimensions(selected)
                 .map(|dimension| Handle::Range { object, dimension })
                 .collect(),
             (Some(reference), _) => self
@@ -313,6 +358,7 @@ impl<'d> Lookup<'d> {
                 }
             }
             Handle::Range { .. } => Ok(ObjectType::Range),
+            Handle::Select { .. } | Handle::Part { .. } => self.selection_type(handle),
         }
     }
 
@@ -335,6 +381,7 @@ impl<'d> Lookup<'d> {
                 let size = self.bounds(handle)?.size();
                 u64::try_from(size).map_err(|_| Unavailable::Unsupported)
             }
+            Handle::Select { .. } | Handle::Part { .. } => self.selection_size(handle),
             // A primitive's size is the number of its inputs.
             Handle::Instance(id) if matches!(self.def_kind(id), DefKind::Gate(_)) => {
                 Err(Unavailable::Unsupported)
@@ -348,6 +395,7 @@ impl<'d> Lookup<'d> {
     pub fn is_vector(&self, handle: Handle) -> Result<bool, Unavailable> {
         match handle {
             Handle::Object(id) => Ok(self.data_type(id)?.select_range().is_some()),
+            Handle::Select { .. } | Handle::Part { .. } => self.selection_is_vector(handle),
             _ => Err(Unavailable::Inapplicable),
         }
     }
@@ -356,25 +404,39 @@ impl<'d> Lookup<'d> {
     pub fn is_signed(&self, handle: Handle) -> Result<bool, Unavailable> {
         match handle {
             Handle::Object(id) => Ok(self.data_type(id)?.signed),
+            Handle::Select { .. } | Handle::Part { .. } => self.selection_is_signed(handle),
             _ => Err(Unavailable::Inapplicable),
         }
     }
 
     /// `vpiName`: the local name, without the backslash and the white space
-    /// of an escaped identifier (IEEE 1800-2017 §5.6.1).
+    /// of an escaped identifier (IEEE 1800-2017 §5.6.1), with the indices of
+    /// a selection.
     pub fn name(&self, handle: Handle) -> Result<String, Unavailable> {
-        self.declared_name(handle).map(identifier)
+        match handle {
+            Handle::Select { object, .. } | Handle::Part { object, .. } => {
+                let name = self.name(Handle::Object(object))?;
+                Ok(name + &self.selection_suffix(handle)?)
+            }
+            _ => self.declared_name(handle).map(identifier),
+        }
     }
 
     /// `vpiFullName`: the hierarchical name from the root. An escaped
     /// identifier keeps its spelling, so [`Self::find`] reads the name back.
     pub fn full_name(&self, handle: Handle) -> Result<String, Unavailable> {
+        if let Handle::Select { object, .. } | Handle::Part { object, .. } = handle {
+            let name = self.full_name(Handle::Object(object))?;
+            return Ok(name + &self.selection_suffix(handle)?);
+        }
         self.declared_name(handle)?;
         match handle {
             Handle::Instance(id) => Ok(self.design.instance_path(id)),
             Handle::Scope(id) => Ok(self.design.scope_path(id)),
             Handle::Object(id) => Ok(self.design.object_path(id)),
-            Handle::Range { .. } => Err(Unavailable::Inapplicable),
+            Handle::Range { .. } | Handle::Select { .. } | Handle::Part { .. } => {
+                Err(Unavailable::Inapplicable)
+            }
         }
     }
 
@@ -409,7 +471,8 @@ impl<'d> Lookup<'d> {
 
     /// `vpiLeftRange` and `vpiRightRange`, as declared: of a dimension, or of
     /// an object the leftmost unpacked one of an array and else the leftmost
-    /// packed one, `[31:0]` for an `integer`.
+    /// packed one, `[31:0]` for an `integer`. A selection has those of what
+    /// remains of it, and a part select its own.
     pub fn bounds(&self, handle: Handle) -> Result<Dim, Unavailable> {
         match handle {
             Handle::Object(id) => {
@@ -420,11 +483,18 @@ impl<'d> Lookup<'d> {
                     .or_else(|| ty.select_range())
                     .ok_or(Unavailable::Inapplicable)
             }
-            Handle::Range { object, dimension } => self
-                .dimensions(object)
-                .get(dimension)
-                .copied()
-                .ok_or(Unavailable::Inapplicable),
+            // The unpacked dimensions and then the packed ones, so that the
+            // ranges of an object and of its selections share one numbering.
+            Handle::Range { object, dimension } => {
+                let ty = self.data_type(object)?;
+                ty.unpacked
+                    .iter()
+                    .chain(&ty.packed)
+                    .nth(dimension)
+                    .copied()
+                    .ok_or(Unavailable::Inapplicable)
+            }
+            Handle::Select { .. } | Handle::Part { .. } => self.selection_bounds(handle),
             _ => Err(Unavailable::Inapplicable),
         }
     }
@@ -466,7 +536,10 @@ impl<'d> Lookup<'d> {
         match handle {
             Handle::Instance(id) => self.design.instance(id).scope,
             Handle::Scope(id) => Some(id),
-            Handle::Object(_) | Handle::Range { .. } => None,
+            Handle::Object(_)
+            | Handle::Range { .. }
+            | Handle::Select { .. }
+            | Handle::Part { .. } => None,
         }
     }
 
@@ -508,7 +581,9 @@ impl<'d> Lookup<'d> {
             Handle::Instance(id) => &self.design.instance(id).name,
             Handle::Scope(id) => &self.design.scope(id).name,
             Handle::Object(id) => &self.design.object(id).name,
-            Handle::Range { .. } => return Err(Unavailable::Inapplicable),
+            Handle::Range { .. } | Handle::Select { .. } | Handle::Part { .. } => {
+                return Err(Unavailable::Inapplicable)
+            }
         };
         if name.is_empty() {
             Err(Unavailable::Inapplicable)

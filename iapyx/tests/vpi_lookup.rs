@@ -452,3 +452,336 @@ fn lookup_starts_in_a_block_without_a_name() {
         assert_eq!(lookup.find(from, "missing"), None);
     }
 }
+
+const SELECTS: &str = r"
+module leaf; wire [1:0] w; reg [7:0] m [0:1]; endmodule
+module top;
+    reg [7:0] mem [0:3];
+    reg signed [1:0] grid [1:2][0:3];
+    reg flags [3:0];
+    reg cells [0:1][1:0];
+    reg [7:0] mixed [-2:2];
+    reg [7:0] bus;
+    reg [0:7] asc;
+    reg signed [-2:2] neg;
+    logic signed [3:0][0:7] pk;
+    reg one [3:3];
+    reg [0:0] narrow;
+    reg scalar;
+    reg \esc.mem [0:1];
+    bit [3:0] two [2];
+    int words [0:1];
+    real reals [0:1];
+    time times [0:1];
+    wire [7:0] wbus;
+    wire [0:7] wasc;
+    wire signed [7:4] wmem [1:0][0:1];
+    wire int count [0:1];
+    parameter [7:0] P = 1;
+    event events [0:1];
+    leaf u[1:0] ();
+    genvar j;
+    for (j = 0; j < 2; j = j + 1) begin : g
+        leaf inner ();
+    end
+endmodule
+";
+
+/// Every selection of the unpacked and packed dimensions below `handle`.
+fn selections(lookup: &Lookup, handle: Handle, found: &mut Vec<Handle>) {
+    for index in -10..=70 {
+        if let Some(selected) = lookup.index(handle, index) {
+            found.push(selected);
+            selections(lookup, selected, found);
+        }
+    }
+}
+
+#[test]
+fn indices_consume_one_dimension_and_their_names_read_back() {
+    let design = design(SELECTS);
+    let lookup = Lookup::new(&design);
+    let top = get(&lookup, "top");
+    // (object, how many selections lie below it)
+    for (name, count) in [
+        ("mem", 4 + 4 * 8),
+        ("grid", 2 + 8 + 16),
+        ("flags", 4),
+        ("cells", 2 + 4),
+        ("mixed", 5 + 40),
+        ("bus", 8),
+        ("asc", 8),
+        ("neg", 5),
+        ("pk", 4 + 32),
+        ("one", 1),
+        ("narrow", 1),
+        ("scalar", 0),
+        ("P", 0),
+        ("events", 0),
+        ("two", 2 + 8),
+        ("words", 2 + 64),
+        ("reals", 2),
+        ("wbus", 8),
+        ("wmem", 2 + 4 + 16),
+    ] {
+        let object = get(&lookup, &format!("top.{name}"));
+        let mut found = Vec::new();
+        selections(&lookup, object, &mut found);
+        assert_eq!(found.len(), count, "{name}");
+        for selected in found {
+            let full = lookup.full_name(selected).unwrap();
+            assert_eq!(lookup.find(None, &full), Some(selected), "{full}");
+            let relative = &full["top.".len()..];
+            assert_eq!(lookup.find(Some(top), relative), Some(selected), "{full}");
+            assert_eq!(lookup.name(selected).as_deref(), Ok(relative));
+        }
+    }
+    for (path, indices) in [
+        ("mem", &[3][..]),
+        ("grid", &[1, 2]),
+        ("grid", &[2, 3, 0]),
+        ("bus", &[7]),
+        ("mixed", &[-2, 5]),
+        ("pk", &[3, 0]),
+    ] {
+        let object = get(&lookup, &format!("top.{path}"));
+        let mut step = object;
+        let mut name = format!("top.{path}");
+        for &index in indices {
+            step = lookup.index(step, index).unwrap();
+            name.push_str(&format!("[{index}]"));
+        }
+        assert_eq!(lookup.multi_index(object, indices), Some(step), "{name}");
+        assert_eq!(get(&lookup, &name), step, "{name}");
+    }
+    let mem = get(&lookup, "top.mem");
+    assert_eq!(lookup.multi_index(mem, &[]), None);
+    assert_eq!(lookup.multi_index(mem, &[3, 0, 0]), None);
+    assert_eq!(lookup.multi_index(mem, &[4, 0]), None);
+    assert_eq!(lookup.index(top, 0), None);
+    let range = lookup.iterate(Some(mem), Relation::Range).next().unwrap();
+    assert_eq!(lookup.index(range, 0), None);
+    assert_eq!(
+        get(&lookup, "top.mem [ 3 ] [ 7 ]"),
+        get(&lookup, "top.mem[3][7]")
+    );
+
+    // The indices of instances and generate blocks stay part of the path.
+    for path in [
+        "top.u[1].w[0]",
+        "top.u[0].m[1][7]",
+        "top.g[1].inner.w[1]",
+        "top.g[0].inner.m[0]",
+        r"top.\esc.mem [1]",
+    ] {
+        let found = get(&lookup, path);
+        assert_eq!(lookup.full_name(found).as_deref(), Ok(path));
+        assert_eq!(lookup.find(Some(top), &path["top.".len()..]), Some(found));
+    }
+    let block = get(&lookup, "top.g[1]");
+    assert_eq!(
+        lookup.find(Some(block), "inner.w[1]"),
+        lookup.find(None, "top.g[1].inner.w[1]")
+    );
+    let escaped = get(&lookup, r"top.\esc.mem [1]");
+    assert_eq!(lookup.name(escaped).as_deref(), Ok("esc.mem[1]"));
+}
+
+#[test]
+fn indices_out_of_bounds_and_malformed_names_find_nothing() {
+    let design = design(SELECTS);
+    let lookup = Lookup::new(&design);
+    // (object, smallest index, largest) of the leftmost dimension.
+    for (name, low, high) in [
+        ("mem", 0, 3),
+        ("grid", 1, 2),
+        ("flags", 0, 3),
+        ("mixed", -2, 2),
+        ("bus", 0, 7),
+        ("asc", 0, 7),
+        ("neg", -2, 2),
+        ("one", 3, 3),
+    ] {
+        let object = get(&lookup, &format!("top.{name}"));
+        for (index, inside) in [
+            (low, true),
+            (high, true),
+            (low - 1, false),
+            (high + 1, false),
+        ] {
+            assert_eq!(
+                lookup.index(object, index).is_some(),
+                inside,
+                "{name} {index}"
+            );
+            let path = format!("top.{name}[{index}]");
+            assert_eq!(lookup.find(None, &path).is_some(), inside, "{path}");
+        }
+        assert_eq!(lookup.index(object, i64::MIN), None);
+        assert_eq!(lookup.index(object, i64::MAX), None);
+    }
+    for path in [
+        "top.scalar[0]",
+        "top.P[0]",
+        "top.events[0]",
+        "top.reals[0][0]",
+        "top.nothing[0]",
+        "top.u[2].w[0]",
+        "top.g[2].inner.w[0]",
+        "top.mem[3][8]",
+        "top.mem[3][7][0]",
+        "top.mem[]",
+        "top.mem[3",
+        "top.mem3]",
+        "top.mem[3]]",
+        "top.mem[[3]",
+        "top.mem[+3]",
+        "top.mem[3.0]",
+        "top.mem[a]",
+        "top.mem[1+2]",
+        "top.mem[3]x",
+        "top.mem[3].x",
+        "top.mem[3].",
+        "top.mem[99999999999999999999]",
+        "top.bus[5:2][3]",
+        "top.bus[5:2:1]",
+        "top.bus[5:]",
+        "top.bus[7-:4]",
+        "[0]",
+        r"top.\esc.mem[1]",
+    ] {
+        assert_eq!(lookup.find(None, path), None, "{path}");
+    }
+}
+
+#[test]
+fn part_selects_run_in_the_direction_of_their_dimension() {
+    let design = design(SELECTS);
+    let lookup = Lookup::new(&design);
+    let top = get(&lookup, "top");
+    // (name, width)
+    for (name, width) in [
+        ("bus[5:2]", 4),
+        ("bus[7:0]", 8),
+        ("bus[3:3]", 1),
+        ("wbus[5:2]", 4),
+        ("asc[2:5]", 4),
+        ("wasc[0:7]", 8),
+        ("neg[-1:1]", 3),
+        ("mem[1][5:2]", 4),
+        ("words[1][15:0]", 16),
+        ("pk[2:1]", 16),
+        ("pk[2][1:3]", 3),
+    ] {
+        let path = format!("top.{name}");
+        let part = get(&lookup, &path);
+        assert_eq!(lookup.find(Some(top), name), Some(part), "{name}");
+        assert_eq!(lookup.object_type(part), Ok(ObjectType::PartSelect));
+        assert_eq!(lookup.size(part), Ok(width), "{name}");
+        assert_eq!(lookup.is_vector(part), Ok(true), "{name}");
+        assert_eq!(lookup.is_signed(part), Ok(false), "{name}");
+        assert_eq!(lookup.name(part).as_deref(), Ok(name));
+        assert_eq!(lookup.full_name(part), Ok(path));
+        assert!(ranges(&lookup, part).is_empty(), "{name}");
+        assert_eq!(lookup.index(part, 2), None, "{name}");
+        // What the part is selected from is its parent (§37.59 detail 10).
+        let parent = lookup.parent(part).unwrap();
+        let from = &name[..name.rfind('[').unwrap()];
+        assert_eq!(lookup.name(parent).as_deref(), Ok(from), "{name}");
+    }
+    let bounds = |name: &str| lookup.bounds(get(&lookup, &format!("top.{name}")));
+    assert_eq!(bounds("bus[5:2]"), Ok(Dim::new(5, 2)));
+    assert_eq!(bounds("asc[2:5]"), Ok(Dim::new(2, 5)));
+    for name in [
+        "bus[2:5]",
+        "asc[5:2]",
+        "bus[8:2]",
+        "bus[5:-1]",
+        "asc[-1:3]",
+        "asc[5:8]",
+        "neg[1:-1]",
+        "neg[-3:0]",
+        "neg[0:3]",
+        "mem[1:0]",
+        "grid[1][0:1]",
+        "scalar[0:0]",
+        "P[3:0]",
+        "reals[0][1:0]",
+        "mem[1][2][0:0]",
+    ] {
+        assert_eq!(lookup.find(None, &format!("top.{name}")), None, "{name}");
+    }
+}
+
+/// Name, type, size, vector, signed, parent and ranges.
+type Row<'a> = (&'a str, ObjectType, u64, bool, bool, &'a str, &'a [Dim]);
+
+#[test]
+fn selections_report_types_properties_parents_and_ranges() {
+    use ObjectType::*;
+    use Unavailable::{Inapplicable, Unsupported};
+    let design = design(SELECTS);
+    let lookup = Lookup::new(&design);
+    let d = Dim::new;
+    // (name, type, size, vector, signed, parent, ranges)
+    let rows: &[Row] = &[
+        ("mem[3]", Reg, 8, true, false, "mem", &[d(7, 0)]),
+        ("mem[3][7]", RegBit, 1, false, false, "mem[3]", &[]),
+        ("grid[1]", RegArray, 4, true, true, "grid", &[d(0, 3)]),
+        ("grid[1][2]", Reg, 2, true, true, "grid", &[d(1, 0)]),
+        ("grid[1][2][0]", RegBit, 1, false, false, "grid[1][2]", &[]),
+        ("flags[3]", Reg, 1, false, false, "flags", &[]),
+        ("cells[1]", RegArray, 2, false, false, "cells", &[d(1, 0)]),
+        ("cells[1][0]", Reg, 1, false, false, "cells", &[]),
+        ("bus[7]", RegBit, 1, false, false, "bus", &[]),
+        ("neg[-2]", RegBit, 1, false, false, "neg", &[]),
+        ("pk[3]", Reg, 8, true, false, "pk", &[d(0, 7)]),
+        ("pk[3][0]", RegBit, 1, false, false, "pk", &[]),
+        ("two[1]", BitVar, 4, true, false, "two", &[d(3, 0)]),
+        ("two[1][0]", RegBit, 1, false, false, "two[1]", &[]),
+        // The bits of an integer type are no declared range.
+        ("words[1]", IntVar, 32, true, true, "words", &[]),
+        ("words[1][31]", RegBit, 1, false, false, "words[1]", &[]),
+        ("wbus[7]", NetBit, 1, false, false, "wbus", &[]),
+        ("wmem[1]", NetArray, 2, true, true, "wmem", &[d(0, 1)]),
+        ("wmem[1][0]", Net, 4, true, true, "wmem", &[d(7, 4)]),
+        ("wmem[1][0][4]", NetBit, 1, false, false, "wmem[1][0]", &[]),
+        ("count[1]", IntNet, 32, true, true, "count", &[]),
+    ];
+    for &(name, kind, size, vector, signed, parent, dims) in rows {
+        let path = format!("top.{name}");
+        let found = get(&lookup, &path);
+        assert_eq!(lookup.object_type(found), Ok(kind), "{name}");
+        assert_eq!(lookup.size(found), Ok(size), "{name}");
+        assert_eq!(lookup.is_vector(found), Ok(vector), "{name}");
+        assert_eq!(lookup.is_signed(found), Ok(signed), "{name}");
+        assert_eq!(lookup.name(found).as_deref(), Ok(name));
+        assert_eq!(lookup.full_name(found), Ok(path));
+        assert_eq!(
+            lookup.parent(found),
+            Some(get(&lookup, &format!("top.{parent}"))),
+            "{name}"
+        );
+        assert_eq!(ranges(&lookup, found), dims, "{name}");
+        assert_eq!(lookup.port_direction(found), None);
+    }
+
+    let bounds = |name: &str| lookup.bounds(get(&lookup, &format!("top.{name}")));
+    assert_eq!(bounds("grid[1]"), Ok(d(0, 3)));
+    assert_eq!(bounds("mem[3]"), Ok(d(7, 0)));
+    assert_eq!(bounds("words[1]"), Ok(d(31, 0)));
+    assert_eq!(bounds("mem[3][0]"), Err(Inapplicable));
+    assert_eq!(bounds("flags[0]"), Err(Inapplicable));
+
+    let real = get(&lookup, "top.reals[1]");
+    assert_eq!(lookup.object_type(real), Ok(RealVar));
+    assert_eq!(lookup.size(real), Err(Inapplicable));
+    assert_eq!(lookup.is_vector(real), Ok(false));
+    let time = get(&lookup, "top.times[1]");
+    assert_eq!(lookup.object_type(time), Err(Unsupported));
+    assert_eq!(lookup.size(time), Ok(64));
+
+    let mem = get(&lookup, "top.mem");
+    assert_eq!(lookup.parent(mem), None);
+    assert_eq!(lookup.parent(get(&lookup, "top")), None);
+}

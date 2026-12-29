@@ -476,3 +476,52 @@ fn the_probe_replays_as_icarus_records_it_but_for_the_ties() {
     }
     assert_eq!(replay(), expected);
 }
+
+#[test]
+fn words_parts_and_bits_have_handles_and_value_changes() {
+    let text = "module top; reg [7:0] mem [0:1][0:1]; wire [7:0] w; endmodule\n";
+    let unit = SourceUnit::file("top.v", Arc::from(text));
+    let source = SourceFile::with_source(iapyx_syntax::parse(text), unit);
+    let elaborated = elaborate(vec![source], None);
+    let lookup = Lookup::new(&elaborated.design);
+    let mut registry = Reg::new();
+    let names = [
+        "top.mem[1][0]",
+        "top.mem[1][0][5:2]",
+        "top.mem[1][0][7]",
+        "top.w[5:2]",
+        "top.w[0]",
+    ];
+    let held = names.map(|name| {
+        let (handle, token) = object(&mut registry, &lookup, name);
+        // The same selection by another route is the same handle.
+        assert_eq!(registry.handles().resolve(token), Ok(handle));
+        assert_eq!(registry.handles_mut().object(handle), token);
+        let callback = add(&mut registry, Trigger::ValueChange(token), name);
+        (handle, callback)
+    });
+    let mem = lookup.find(None, "top.mem").unwrap();
+    assert_eq!(
+        lookup.multi_index(mem, &[1, 0]),
+        Some(held[0].0),
+        "by index and by name"
+    );
+    for (name, (handle, callback)) in names.iter().zip(held) {
+        registry.value_changed(handle);
+        assert_eq!(drain(&mut registry), [*name]);
+        assert_eq!(registry.remove(callback), Ok(Removal::Removed));
+        registry.value_changed(handle);
+        assert!(drain(&mut registry).is_empty());
+    }
+
+    // A slice of an array and a range hold no value.
+    let range = lookup.iterate(Some(held[0].0), Relation::Range).next();
+    for handle in [lookup.find(None, "top.mem[1]"), range] {
+        let token = registry.handles_mut().object(handle.unwrap());
+        assert_eq!(registry.handles().resolve(token), Ok(handle.unwrap()));
+        assert_eq!(
+            registry.register(Trigger::ValueChange(token), "v"),
+            Err(RegisterError::NoValue)
+        );
+    }
+}

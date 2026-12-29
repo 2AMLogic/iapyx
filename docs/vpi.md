@@ -507,7 +507,9 @@ time or values, so no checklist row above is ticked by it.
 **Names.** A name without a reference starts at a root; with one, it starts
 in that scope and does not search upward. An index selects an element of an
 instance array or an iteration of a generate loop, and an unnamed generate
-block is `genblk<n>`. A missing name is `None`.
+block is `genblk<n>`. The last name, of a net or a variable, may be followed
+by indices and a part select, described under *Selections* below. A missing
+name is `None`.
 
 **Order.** An iteration yields instances, then generate blocks, then
 objects. Objects are in declaration order; instances and generate blocks are
@@ -561,6 +563,95 @@ none does.
 | `vpiSize` of a `real` variable | inapplicable | 1 | §37.17 detail 9 leaves it undefined |
 | bounds of a scalar | inapplicable | `[0:0]` | §37.16 detail 23 gives bounds of a packed dimension, which it has not |
 | full name through an escaped identifier | spelled as written, `top.\esc.net ` | backslash dropped, `top.esc.net` | §5.6.1 covers the identifier, not the joined path |
+
+### Selections
+
+`Lookup::index` takes one index of the leftmost dimension that is left, the
+unpacked dimensions before the packed ones, and `Lookup::multi_index` a list
+of them (IEEE 1800-2017 §38.19 and §38.20). An element of an integer type
+has one more dimension, its bits `[n-1:0]` (§7.4.1). `Lookup::find` reads
+the same indices from a name, `top.grid[1][2]`, and at its end one part
+select `[left:right]` with decimal bounds, whose direction must be that of
+the dimension (§11.5.1), `bus[5:2]` of `reg [7:0] bus` and `asc[2:5]` of
+`reg [0:7] asc`. Indexed part selects (`+:`, `-:`) are not read.
+
+`None` is the answer for an index or a bound out of the dimension, one index
+too many, a reversed part select, a part select while unpacked dimensions
+are left, anything after a part select, and an index of a scalar, a `real`
+word, a `string`, a parameter, a specparam, an event, a range or a scope.
+Selections of a `string` are not there because its characters exist only in a
+run.
+
+| Selection | Type | `vpiSize` | `vpiParent` | IEEE 1800-2017 |
+|---|---|---|---|---|
+| unpacked dimensions left | `vpiNetArray`, `vpiRegArray` | elements left | the array | §37.16 detail 21, §37.17 details 9 and 26 |
+| a word or a packed slice | that of a scalar or a vector of the element | bits left | the array for a word, the word for a slice | §37.17 detail 26 |
+| a bit of a net | `vpiNetBit` | 1 | the word or the net | §37.16 details 10 and 21 |
+| a bit of a variable | `vpiRegBit` | 1 | the word or the variable | §37.17 details 9, 19 and 26 |
+| a part select | `vpiPartSelect` | its width, times any packed dimensions inside | what it selects from | §37.59 detail 10 |
+
+- `vpiParent` is not always the selection one index shorter. §37.17 detail 26
+  gives the largest containing packed array, else the largest containing
+  unpacked array, so the parent of `grid[1][2]` is `grid`, that of
+  `grid[1][2][0]` is `grid[1][2]` and that of `pk[3][0]` is `pk`. A whole
+  object has none here.
+- `vpiName` and `vpiFullName` are the object's followed by the indices,
+  `mem[3]` and `top.mem[3]`, and `find` reads both back.
+- `vpiVector` of an array slice or a word is that of the element, of a packed
+  slice and a part select true, and of a bit false (§37.17 detail 20).
+  `vpiSigned` of an array slice or a word is that of the declaration; a
+  packed slice, a bit and a part select are unsigned (§7.4.1 and §11.8.1).
+- The bounds and `vpiRange` are what is left: the unpacked dimensions, else
+  the declared packed ones. A part select has its own bounds and no
+  `vpiRange`, and a bit has neither.
+- A word, a packed slice, a part select and a bit take a `cbValueChange`; a
+  slice with unpacked dimensions left does not. The registry delivers for the
+  handle its caller names as changed; which selections a write changes is for
+  the simulation to say.
+
+**What the references answer**, recorded on 2026-12-29 by
+[`tools/vpi-index`](../tools/vpi-index/README.md) in its `data/` directory.
+Verilator 5.054 was built with `--public-flat-rw`, which reports every net as
+a `reg`.
+
+Where both references and iapyx agree: a word of a one-dimensional memory is
+found by name and by `vpi_handle_by_index`, with the object as its parent; an
+index out of bounds is NULL; a bit of a vector is found by
+`vpi_handle_by_index`, with size 1; a scalar has no index; a word takes a
+`cbValueChange`.
+
+Unsupported by Icarus Verilog 13.0:
+
+| Query | Answer |
+|---|---|
+| `vpi_handle_by_multi_index` | the routine is not there |
+| a bit, or a part select, by name | NULL |
+| any selection of an array of two dimensions, `grid[1]` or `grid[1][2]` | NULL |
+| a word, by name, of `flags`, `words` or `mixed[-2]` | NULL |
+| `cbValueChange` on a bit found by index | refused |
+
+Where Icarus Verilog 13.0 differs:
+
+| Query | iapyx | Icarus Verilog |
+|---|---|---|
+| type of a word of a variable array | `vpiReg` | `vpiMemoryWord`, which §37.20 replaces by `vpiReg` |
+| `vpiVector` of that word | true | false |
+| `vpiRange` of that word | its packed range | nothing |
+
+Unsupported by Verilator 5.054: it has no type for a bit or a part select of
+its own, and reports both as `vpiReg`.
+
+Where Verilator 5.054 differs:
+
+| Query | iapyx | Verilator |
+|---|---|---|
+| `vpiName` of a selection | `mem[3]` | `mem` |
+| type of a bit | `vpiRegBit`, `vpiNetBit` | `vpiReg` |
+| `vpiRange` of a bit | nothing | `[0:0]` |
+| `vpiParent` of `mem[3][7]` and `grid[1][2][0]` | the word | the array (§37.17 detail 26 gives the word) |
+| `vpiSigned` of a bit of `reg signed` | false | true |
+| `bus[5:2]` | a `vpiPartSelect` of bounds 5 and 2 | size 4, but the full name, bounds and range of `bus` |
+| `bus[2:5]` of `reg [7:0] bus` | NULL (§11.5.1) | the same as `bus[5:2]` |
 
 ## Handles and callbacks
 
