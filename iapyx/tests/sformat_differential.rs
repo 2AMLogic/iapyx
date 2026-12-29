@@ -396,6 +396,19 @@ const RECORDS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// The references run in the build directory, so what `run` hands them must
+/// not depend on the directory it is read from.
+#[test]
+fn the_search_path_of_a_reference_does_not_depend_on_its_directory() {
+    let relative = std::env::join_paths(["bin", "", ".", "/usr/bin"]).expect("a `PATH`");
+    let here = std::env::current_dir().expect("the working directory");
+    let found: Vec<_> = std::env::split_paths(&run::absolute_search_path(&relative)).collect();
+    assert_eq!(
+        found,
+        [here.join("bin"), here.clone(), here, "/usr/bin".into()]
+    );
+}
+
 #[test]
 fn destinations_and_constants_hold_what_the_references_hold() {
     let calls = calls();
