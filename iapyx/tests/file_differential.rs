@@ -12,13 +12,14 @@
 #[path = "file_differential/cases.rs"]
 mod cases;
 mod differential_common;
+#[path = "differential_common/run.rs"]
+mod run;
 #[path = "../../tools/oracle/scratch.rs"]
 mod scratch;
 
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::process::{Command, Output};
 
 use cases::{cases, Case, Verilator};
 use iapyx::files::{FileTable, Streams};
@@ -53,40 +54,6 @@ fn inputs(table: &[Case], dir: &Path) {
     for (index, case) in table.iter().enumerate() {
         fs::write(dir.join(file_name(index)), case.input).expect("an input file");
     }
-}
-
-fn check(command: &mut Command) -> Output {
-    let out = command.output().expect("run a reference");
-    assert!(
-        out.status.success(),
-        "{command:?} failed ({}):\n{}{}",
-        out.status,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    out
-}
-
-/// What the module prints in `simulator`, run in `dir`.
-fn simulate(simulator: &str, dir: &Path, source: &str) -> String {
-    fs::write(dir.join("top.sv"), source).expect("the source");
-    let out = if simulator == "iverilog" {
-        check(
-            Command::new("iverilog")
-                .args(["-g2012", "-o", "top.vvp", "top.sv"])
-                .current_dir(dir),
-        );
-        check(Command::new("vvp").args(["-n", "top.vvp"]).current_dir(dir))
-    } else {
-        check(
-            Command::new("verilator")
-                .args(["--binary", "-j", "2", "-Wno-fatal", "-Wno-lint"])
-                .args(["-Wno-style", "--Mdir", "obj", "-o", "model", "top.sv"])
-                .current_dir(dir),
-        );
-        check(Command::new(dir.join("obj/model")).current_dir(dir))
-    };
-    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 /// The result lines of each case.
@@ -145,7 +112,9 @@ fn the_calls_return_what_the_references_return() {
             .collect();
         let dir = work.path().join(simulator);
         inputs(&table, &dir);
-        let stdout = simulate(simulator, &dir, &module(&table, &runs));
+        let program = run::build(simulator, &dir, "top", &module(&table, &runs));
+        let stdout = run::stdout(&mut program.command());
+        let stdout = String::from_utf8_lossy(&stdout);
         let found = printed(&stdout, table.len());
         for &index in &runs {
             let case = &table[index];

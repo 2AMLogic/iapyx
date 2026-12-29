@@ -19,13 +19,13 @@
 #[path = "scan_differential/cases.rs"]
 mod cases;
 mod differential_common;
+#[path = "differential_common/run.rs"]
+mod run;
 #[path = "../../tools/oracle/scratch.rs"]
 mod scratch;
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
-use std::process::Command;
 
 use cases::{cases, Case, Dest, Expected, Init, Kind};
 use iapyx::format::{Context, TimeFormat};
@@ -332,52 +332,6 @@ fn module(table: &[Case], built: &BTreeSet<usize>, simulator: &str) -> String {
     source
 }
 
-fn output(command: &mut Command) -> Vec<u8> {
-    let out = command.output().expect("run a reference");
-    assert!(
-        out.status.success(),
-        "{command:?} failed:\n{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    out.stdout
-}
-
-fn run(simulator: &str, dir: &Path, source: &str) -> Vec<u8> {
-    let file = dir.join(format!("{simulator}.sv"));
-    fs::write(&file, source).expect("the source");
-    if simulator == "iverilog" {
-        let program = dir.join("cases.vvp");
-        output(
-            Command::new("iverilog")
-                .arg("-g2012")
-                .arg("-o")
-                .arg(&program)
-                .arg(&file),
-        );
-        output(Command::new("vvp").arg("-n").arg(&program).current_dir(dir))
-    } else {
-        let objects = dir.join("obj");
-        output(
-            Command::new("verilator")
-                .args([
-                    "--binary",
-                    "-j",
-                    "2",
-                    "-Wno-fatal",
-                    "-Wno-lint",
-                    "-Wno-style",
-                ])
-                .arg("--Mdir")
-                .arg(&objects)
-                .args(["-o", "model"])
-                .arg(&file)
-                .current_dir(dir),
-        );
-        output(Command::new(objects.join("model")).current_dir(dir))
-    }
-}
-
 /// What a reference printed: for each case, a line a read, in order.
 fn printed(stdout: &[u8]) -> Vec<Vec<Vec<String>>> {
     let mut lines: Vec<Vec<Vec<String>>> = Vec::new();
@@ -486,7 +440,9 @@ fn the_scanner_reads_what_the_references_read() {
             .collect();
         let dir = work.path().join(simulator);
         fs::create_dir(&dir).expect("a directory for the reference");
-        let stdout = run(simulator, &dir, &module(&table, &built, simulator));
+        let source = module(&table, &built, simulator);
+        let program = run::build(simulator, &dir, simulator, &source);
+        let stdout = run::stdout(&mut program.command());
         failures.extend(check(simulator, &table, &built, &stdout));
     }
     // Every record excuses a case that does differ, for its reference alone.

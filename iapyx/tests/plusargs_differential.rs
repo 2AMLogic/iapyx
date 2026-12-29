@@ -13,13 +13,12 @@
 //! `IAPYX_REQUIRE_ORACLES` is set, as the `pinned-oracles` CI job sets it.
 
 mod differential_common;
+#[path = "differential_common/run.rs"]
+mod run;
 #[path = "../../tools/oracle/scratch.rs"]
 mod scratch;
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
-use std::process::Command;
 
 use iapyx::plusargs::{self, Problem};
 use iapyx::scan::{Destination, Value};
@@ -464,43 +463,6 @@ fn module(table: &[Case], indices: &[usize]) -> String {
     )
 }
 
-/// Builds `source` with `simulator` and runs it with [`ARGUMENTS`].
-fn run(simulator: &str, dir: &Path, source: &str) -> String {
-    let file = dir.join(format!("{simulator}.sv"));
-    fs::write(&file, source).expect("the source");
-    let succeed = |command: &mut Command| {
-        let out = command.current_dir(dir).output().expect("run a reference");
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(out.status.success(), "{simulator} failed:\n{text}");
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    };
-    if simulator == "iverilog" {
-        let program = dir.join("icarus.vvp");
-        succeed(
-            Command::new("iverilog")
-                .args(["-g2012", "-o"])
-                .arg(&program)
-                .arg(&file),
-        );
-        succeed(Command::new("vvp").arg("-n").arg(&program).args(ARGUMENTS))
-    } else {
-        let objects = dir.join("obj");
-        succeed(
-            Command::new("verilator")
-                .args(["--binary", "-j", "2", "-Wno-fatal", "-Wno-lint"])
-                .args(["-Wno-style", "--Mdir"])
-                .arg(&objects)
-                .args(["-o", "model"])
-                .arg(&file),
-        );
-        succeed(Command::new(objects.join("model")).args(ARGUMENTS))
-    }
-}
-
 #[test]
 fn the_references_agree_except_where_recorded() {
     let table = cases();
@@ -519,7 +481,10 @@ fn the_references_agree_except_where_recorded() {
                 _ => true,
             })
             .collect();
-        let stdout = run(simulator, work.path(), &module(&table, &runs));
+        let source = module(&table, &runs);
+        let program = run::build(simulator, work.path(), simulator, &source);
+        let stdout = run::stdout(program.command().args(ARGUMENTS));
+        let stdout = String::from_utf8_lossy(&stdout);
         let lines: BTreeMap<(&str, usize), &str> = stdout
             .lines()
             .filter_map(|line| {
