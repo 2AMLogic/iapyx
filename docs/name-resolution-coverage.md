@@ -1021,6 +1021,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Struct and union members follow declared types through nested aggregates, including inline types, package-qualified types and typedef aliases.
 - Type parameters bind in type positions.
 - Nets, subprogram arguments and explicitly typed parameters retain their declared aggregate members.
+- A ranged enum name declares one literal for each numeric suffix (§6.19.2). `A[2]` declares `A0` and `A1`. An inclusive range such as `B[4:2]` declares `B4`, `B3` and `B2` in that order. A package that declares the enum exposes each literal for import.
+- The bounds must be known, nonnegative integral numbers (A.2.2.1). A zero count is reported at the range. A duplicate name is reported at the conflicting declaration.
 - Enum literals are declared in the scope of the enum type declaration, so selecting a literal through a value of an enum type declared outside a class produces a diagnostic at the literal.
 - The diagnostic suggests a visible bare literal, identifies its declaring scope when qualification is needed, or reports that the enum lacks the literal (§6.19).
 - A class lets an instance of it qualify the names of an enum the class declares (§8.5).
@@ -1093,10 +1095,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 **What is not resolved**
 
+- An enum range that declares more than 65,536 names is reported at the range, the same limit that typing enforces.
 - Expression-derived types other than the type a function's header declares for the result of a call, the type of a name and the type a cast names are not computed: a member of a parenthesized operator expression, `(v + w).a`, of a modport alias expression, of the result of a call that names no function of the design, and of a result of an interface type.
 - For a receiver with no known member scope, type analysis must decide which built-ins apply. This includes values of built-in types, values whose type comes from a type parameter and has no known members, and results of calls that name no function of the design. For example, `s.first()` and `s.srandom(1)` on a string and `x.len()` on an `int` resolve by name. So do `x.strlen()` and `x.puts("x")` on a value whose type is not known: one written `type(v)` (§6.23), a type parameter that can be given another type, an unresolved name, an untyped formal argument of a `let`, a property, a sequence or a checker, an index variable of a `foreach`, and a net, an event, a genvar or a parameter written with no type keyword.
 - Lookup does not follow a class base that is a type parameter (§8.25), and an `extends` clause that names a type parameter of a scope around the class, or no class, is reported there. A call of a built-in method name on a class with a base bound to no class, itself or through an ancestor, adds no diagnostic. On `class D #(type T = A) extends T`, the resolver accepts calls such as `d.len()` even when `A` lacks the method. The call fallback also preserves `d.strlen()` and `d.puts("x")`, which can name user-defined methods of the base. Bare reads such as `d.len` and `d.size` still require a declared member.
-- Enum literal ranges report that expansion requires constant evaluation.
 
 **Read by**
 
@@ -1134,7 +1136,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::nested_aggregate_members_keep_their_declared_types`
 - `tests/name_resolution.rs::package_enum_literals_are_importable_with_their_declaration_identity`
 - `tests/name_resolution.rs::an_unknown_array_method_is_diagnosed_at_the_member`
-- `tests/name_resolution.rs::an_enum_range_reports_that_it_requires_constant_evaluation`
+- `tests/name_resolution.rs::enum_ranges_declare_each_literal_in_the_enclosing_scope`
+- `tests/name_resolution.rs::enum_range_errors_point_to_the_bound_or_conflicting_declaration`
 - `tests/name_resolution.rs::nets_arguments_and_parameters_keep_their_declared_aggregate_type`
 - `tests/name_resolution.rs::type_parameters_are_types_and_can_be_overridden_by_name`
 - `tests/name_resolution.rs::a_member_of_the_result_of_a_call_is_read_in_the_type_it_returns`
@@ -3478,13 +3481,10 @@ in the three. Icarus Verilog 13.0 reads no class.
 | `struct packed {int z; int z;}` | Reject at 2:38, `Duplicate declaration of MEMBERDTYPE 'z'`, the original at 2:31 | One diagnostic at 2:38, the first declaration at 2:31 |
 | `union packed {int z; int z;}` | Reject at 2:37, `Duplicate declaration of MEMBERDTYPE 'z'`, the original at 2:30 | One diagnostic at 2:37, the first declaration at 2:30 |
 | `enum {Z, Z}` | Reject at 2:21, `Duplicate declaration of enum value: Z`, the original at 2:18 | One diagnostic at 2:21, the first declaration at 2:18 |
-| `enum {Z[2]}` | Accept | One diagnostic at 2:19, that expanding the range requires constant evaluation |
+| `enum {Z[2]}` | Accept | Accept |
 | `struct packed {int z; int w;}`, read as `d.f.z` | Accept | Accept |
 
-They disagree on `enum {Z[2]}`, which declares `Z0` and `Z1` (§6.19.2):
-Verilator 5.054 expands the range, and the resolver reports that it does
-not, the gap the row of §6.19, §6.20 and §7 records. A base named through
-the specialization itself,
+A base named through the specialization itself,
 `class D extends Outer#(struct packed {int z; int z;})::Base;`, has a
 resolver test alone, in
 `an_aggregate_a_base_typedef_gives_a_type_parameter_reports_its_declarations_once`:

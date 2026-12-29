@@ -30,7 +30,7 @@ use super::{
 use crate::connections::Matches;
 use crate::elab::plan;
 use crate::typing::scope::identifier_key;
-use crate::typing::{ArrayDimension, Range};
+use crate::typing::{enum_member_names, ArrayDimension, Range};
 
 /// A file with its tree.
 #[derive(Debug)]
@@ -1529,19 +1529,24 @@ impl Builder {
             let members = self.new_scope(ScopeKind::Enum, None, Some(scope), None, file);
             self.scopes[members].owner = owner;
             for literal in enumeration.names() {
-                if let Some(name) = literal.name() {
-                    if let Some(range) = literal.range() {
-                        self.error(
-                            file,
-                            range.text_range(),
-                            format!("expanding the range of enum literal `{name}` requires constant evaluation"),
-                        );
+                let Some(identifier) = literal.name() else {
+                    continue;
+                };
+                let names = match enum_member_names(identifier, literal.range()) {
+                    Ok(names) => names,
+                    Err((range, message)) => {
+                        self.error(file, range, message);
                         continue;
                     }
-                    let node = literal.syntax().clone();
-                    if let Some(symbol) =
-                        self.declare(scope, name, SymbolKind::EnumLiteral, node, file)
-                    {
+                };
+                for name in names {
+                    if let Some(symbol) = self.declare(
+                        scope,
+                        &name,
+                        SymbolKind::EnumLiteral,
+                        literal.syntax().clone(),
+                        file,
+                    ) {
                         self.scopes[members]
                             .symbols
                             .insert(self.symbols[symbol].name.clone(), symbol);
