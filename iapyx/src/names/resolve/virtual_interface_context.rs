@@ -15,7 +15,8 @@ use iapyx_syntax::SyntaxKind;
 use iapyx_syntax::SyntaxKind::{
     KW_always_comb, KW_always_latch, KW_assign, KW_force, ALWAYS, BLOCKING_ASSIGN, CONT_ASSIGN,
     DECL_ITEM, EQ, EVENT_CONTROL, EVENT_EXPR, EXPR, INSTANTIATION, LVALUE, NET_DECL,
-    NONBLOCKING_ASSIGN, PATH_EXPR, PORT_CONNECTION, PROCD_ASSIGN, SELECT, STAR, WAIT_STMT,
+    NONBLOCKING_ASSIGN, PATH_EXPR, PORT_CONNECTION, PROCD_ASSIGN, SELECT, STAR, VAR_DECL,
+    WAIT_STMT,
 };
 
 impl Builder {
@@ -167,7 +168,12 @@ impl Builder {
                 (NONBLOCKING_ASSIGN, LVALUE) => target = true,
                 (_, SELECT) => target = false,
                 // The value of a net, not its dimensions before the `=`.
-                (NET_DECL, DECL_ITEM) => {
+                (NET_DECL, DECL_ITEM) | (VAR_DECL, DECL_ITEM)
+                    if node.kind() == NET_DECL
+                        || self
+                            .nettype_declarations
+                            .contains(&(file, child.text_range().start)) =>
+                {
                     let assigned = child.children_with_tokens().any(|element| {
                         element.kind() == EQ && element.text_range().end <= range.start
                     });
