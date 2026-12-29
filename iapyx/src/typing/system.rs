@@ -13,6 +13,8 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{Diagnostic, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
+use crate::design::Scale;
+use crate::format::{self, Argument};
 use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType};
 use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
 use crate::typing::expr::{integral_bits, real_of};
@@ -298,7 +300,7 @@ pub(crate) fn takes_value(name: &str, index: usize) -> bool {
 }
 
 /// The functions a constant expression may call.
-const FUNCTIONS: [&str; 44] = [
+const FUNCTIONS: [&str; 45] = [
     "signed",
     "unsigned",
     "bits",
@@ -343,6 +345,7 @@ const FUNCTIONS: [&str; 44] = [
     "onehot0",
     "isunknown",
     "countbits",
+    "sformatf",
 ];
 
 /// Resolves a constant system function by its exact spelling (IEEE 1800-2017
@@ -807,6 +810,25 @@ fn query_dimensions(mut ty: &DataType, is_expression: bool) -> (Vec<Dimension>, 
     (dimensions, unpacked)
 }
 
+/// The bytes of an argument that is a string literal.
+fn literal_bytes(arg: &ast::Arg) -> Vec<u8> {
+    match arg.expr() {
+        Some(ast::Expr::Str(token)) => iapyx_syntax::string::unescape(token.text()).bytes,
+        _ => Vec::new(),
+    }
+}
+
+/// The power of ten of a time unit or precision in seconds: `-8` for 10ns.
+fn power_of_ten(scale: Scale) -> i8 {
+    let magnitude = match scale.magnitude {
+        100.. => 2,
+        10.. => 1,
+        _ => 0,
+    };
+    // The units run from seconds to femtoseconds, so this fits.
+    (scale.unit.exponent() + magnitude) as i8
+}
+
 impl Evaluator<'_> {
     pub(crate) fn system_function(
         &mut self,
@@ -940,9 +962,124 @@ impl Evaluator<'_> {
         match name {
             "bits" => self.bits_function(args, range, want),
             "clog2" => self.clog2(args, range, want),
+            "sformatf" => self.sformatf(callee, call, args, range, want),
             name if is_array_query(name) => self.array_query(name, args, range, want),
             _ => self.unsupported(range, format!("the system function `${name}`")),
         }
+    }
+
+    /// `$sformatf(format, ...)`: a `string` holding the text
+    /// [`format::sformat`] gives of its arguments (IEEE 1800-2017 §21.3.3),
+    /// with the scope and the time scale of the caller. It has a value where
+    /// every argument is constant. A conversion that cannot be rendered is an
+    /// error: a constant has nowhere to leave a warning.
+    fn sformatf(
+        &mut self,
+        callee: &ast::PathExpr,
+        call: Option<&ast::Call>,
+        args: &[ast::Arg],
+        range: TextRange,
+        want: bool,
+    ) -> Evaluated {
+        let written_name = callee.name().unwrap_or_default();
+        if let Err(diagnostic) = BitQuery::validate_call(callee, call, written_name) {
+            return self.error(diagnostic.range, diagnostic.message);
+        }
+        if args.is_empty() {
+            return self.error(range, "`$sformatf` takes a format argument");
+        }
+        let mut arguments = Vec::with_capacity(args.len());
+        // Every argument is read, so that each one that is wrong is reported.
+        let mut complete = true;
+        for (index, arg) in args.iter().enumerate() {
+            if arg.name().is_some() {
+                return self.error(
+                    arg.syntax().text_range(),
+                    "`$sformatf` takes no named argument",
+                );
+            }
+            if arg.is_empty() {
+                arguments.push(Argument::Empty);
+                continue;
+            }
+            let literal = matches!(arg.expr(), Some(ast::Expr::Str(_)));
+            let evaluated = self.argument(arg, SELF, want);
+            let evaluated = self.only_value(evaluated, arg.syntax().text_range());
+            if evaluated.ty == DataType::Error {
+                complete = false;
+                continue;
+            }
+            // The format is read as the bytes of a string, which a real
+            // does not have.
+            if index == 0 && evaluated.ty.is_real() {
+                self.diags.error(
+                    arg.syntax().text_range(),
+                    "the format of `$sformatf` is a string or an integral value",
+                );
+                complete = false;
+                continue;
+            }
+            if !want {
+                continue;
+            }
+            match evaluated.value {
+                Some(Value::Int(bits, sign)) => arguments.push(if literal {
+                    Argument::Literal(literal_bytes(arg))
+                } else {
+                    Argument::Vector(bits, sign)
+                }),
+                Some(Value::Real(value)) => arguments.push(Argument::Real(value)),
+                Some(Value::Str(bytes)) => arguments.push(Argument::Str(bytes)),
+                Some(_) => {
+                    self.diags.error(
+                        arg.syntax().text_range(),
+                        format!(
+                            "`$sformatf` does not write a value of type {}",
+                            evaluated.ty
+                        ),
+                    );
+                    complete = false;
+                }
+                // The evaluation that found no value has said why.
+                None => complete = false,
+            }
+        }
+        if !complete {
+            return Evaluated::error();
+        }
+        if !want {
+            return Evaluated::new(DataType::String, None);
+        }
+        let time_scale = self.time_scale();
+        let scope = self.scope.scope_name();
+        let formatted = format::sformat(
+            &arguments,
+            &format::Context {
+                base: format::Base::Decimal,
+                scope: scope.as_deref(),
+                library: None,
+                time_unit: power_of_ten(time_scale.unit),
+                time_precision: power_of_ten(time_scale.precision),
+                time_format: None,
+            },
+        );
+        if !formatted.diagnostics.is_empty() {
+            for diagnostic in formatted.diagnostics {
+                if diagnostic.problem == format::Problem::Unsupported {
+                    let conversion = String::from_utf8_lossy(&diagnostic.conversion);
+                    self.diags
+                        .unsupported(range, format!("`{conversion}` in a constant `$sformatf`"));
+                } else {
+                    self.diags
+                        .error(range, format!("`$sformatf`: {diagnostic}"));
+                }
+            }
+            return Evaluated::error();
+        }
+        Evaluated::new(
+            DataType::String,
+            Some(Value::Str(format::string_value(&formatted.text))),
+        )
     }
 
     /// The arguments of a function of one argument, read each on its own.

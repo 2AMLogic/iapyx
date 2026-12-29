@@ -3,8 +3,9 @@
 `iapyx::format` turns the argument list of a `$display`-family task into the
 bytes it writes (IEEE 1364-2005 §17.1.1; IEEE 1800-2017 §21.2.1). It is a
 pure function. Nothing executes a task yet: there is no kernel, no `$monitor`
-or `$strobe` scheduling, no file descriptor, and `$sformatf` is not evaluated
-as a constant.
+or `$strobe` scheduling and no file descriptor. `$sformatf` with constant
+arguments is evaluated, and [String destinations](#string-destinations) gives
+the value `$swrite`, `$sformat` and `$sformatf` leave behind.
 
 `iapyx/tests/display_differential.rs` writes its case table as one module,
 runs it through both pinned references and compares each case byte for byte.
@@ -125,3 +126,60 @@ width before `%m`; those cases run in Icarus Verilog alone.
   holds their behaviour.
 - A net with an ambiguous strength is compared with Icarus Verilog alone, under
   the `%v` row.
+
+## String destinations
+
+`$swrite{,b,o,h}` takes a `$display` list in the base of the task, so
+`display` gives its text. `$sformat` and `$sformatf` take a format argument
+first, read as a format string whether it is a literal or not, and no other
+argument is one (IEEE 1800-2017 §21.3.3): `sformat` gives their text. A
+string variable in a `$swrite` list is therefore written as text, and the same
+variable as the format of `$sformat` is read.
+
+| Destination | Value | Function |
+|---|---|---|
+| `string` | The text without its zero bytes (IEEE 1800-2017 §6.16) | `string_value` |
+| Packed, any width | As from a string literal: the last byte least significant, zero filled or cut on the left, zero bytes kept (IEEE 1364-2005 §3.6, §5.2.3; IEEE 1800-2017 §5.9) | `packed_value` |
+
+`$sformatf` returns a `string`, so its result has lost its zero bytes before a
+packed destination takes it, where `$sformat` and `$swrite` keep them.
+
+### `$sformatf` as a constant
+
+It has a value in a parameter, a localparam and a generate condition when
+every argument is constant. `%m` writes the generate block or instance it
+stands in, followed by the function's name inside a constant function. A time
+literal and `%t` are read in the time scale of that scope. `%t` has no
+`$timeformat` to read, and takes the precision of the scope, not the finest
+precision of the design. A conversion that cannot be rendered is an error. An
+argument left over is written as it is, without the warning §21.3.3 asks for:
+constant evaluation has no warnings yet.
+
+IEEE 1800-2017 §11.2.1 allows calls of constant system functions, and no
+clause consulted for this change says whether `$sformatf` is one. iapyx
+evaluates it, as Verilator 5.054 does for the forms in the differential test.
+Icarus Verilog 13.0 refuses it or aborts.
+
+### Where the references part
+
+`iapyx/tests/sformat_differential.rs` writes each destination, compares what
+it holds, and compares the constants. It records each difference and fails
+when a record excuses no case.
+
+| Case | Reference | Behind iapyx |
+|---|---|---|
+| A zero byte from `%c` or `%u` | Icarus Verilog ends the value there, in a `string` and a packed destination | §6.16 removes zero bytes from a string and keeps the rest; a packed value holds them (§5.9) |
+| A zero byte from `%c` or `%u` | Verilator keeps it in a `string` | §6.16 |
+| A text longer than a packed destination | Verilator keeps the first bytes | §5.9: cut on the left |
+| A string variable in a `$swrite` list | Icarus Verilog reads it as a format | Only a literal is a format string there (IEEE 1364-2005 §17.1.1) |
+| A literal after the format of `$sformatf`, or of `$sformat` | Verilator reads it as a format, and so does Icarus Verilog in `$sformatf` | §21.3.3: only the format argument is one |
+| Arguments left over in `$sformat` | Icarus Verilog drops them | §21.3.3 asks for a warning and leaves the text open |
+| A constant shorter than its packed type | Verilator gives 0 | §5.9: zero filled on the left |
+
+What a reference does not build, and so is not compared there:
+
+- Icarus Verilog: any constant `$sformatf`, and the string of `$sformatf`
+  assigned to a packed variable without a cast.
+- Verilator: a constant `$sformatf` with a format that is not a literal, with
+  `%m`, or longer than its packed type, and the string of `$sformatf` assigned
+  to a packed variable.

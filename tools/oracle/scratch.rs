@@ -6,7 +6,7 @@
 //! `tools/result-compare/tests/common/mod.rs` and, under `iapyx/tests/`,
 //! `typing_differential.rs`, `elaboration_differential.rs`, `files.rs`,
 //! `file_differential.rs`,
-//! `name_resolution_differential.rs`, `display_differential.rs`,
+//! `name_resolution_differential.rs`, `display_differential.rs`, `sformat_differential.rs`,
 //! `memfile_differential.rs`, `plusargs_differential.rs`,
 //! `scan_differential.rs`, `gate_differential.rs`, `udp_differential.rs`,
 //! `elaboration_conformance.rs`
