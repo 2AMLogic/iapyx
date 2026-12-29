@@ -4,10 +4,9 @@
 //! timecheck event. A timer-based one reports at `t + limit`, once every
 //! event of that time has been seen without one that stops it.
 //!
-//! The events of one time are taken as one: the enabled reference events,
-//! then the enabled data events, then those whose condition is false, so
-//! that simultaneous transitions of the two signals are no violation,
-//! whatever their order.
+//! Edges of each port keep their order within a tick. Coincident enabled
+//! edges on opposite ports can satisfy each other, regardless of which
+//! port is listed first.
 
 use super::{Port, Violation};
 use crate::design::TimingCheckKind;
@@ -87,10 +86,15 @@ impl Skew {
     fn reference_first(&self, window: &mut Window, now: &[Edge], found: &mut Vec<Violation>) {
         let time = now[0].time;
         let skew = self.kind == TimingCheckKind::Skew;
-        for edge in now {
-            if edge.port == Port::Reference && edge.enabled {
-                *window = Some((Port::Reference, time));
-            }
+        let last_enabled = now
+            .iter()
+            .rposition(|edge| edge.port == Port::Reference && edge.enabled)
+            .map_or(0, |index| index + 1);
+        let cancels = !skew && !self.remain_active;
+        // The last enabled edge supersedes the effects of earlier reference
+        // edges at this tick.
+        if last_enabled != 0 {
+            *window = Some((Port::Reference, time));
         }
         for edge in now {
             let Some((_, timestamp)) = *window else { break };
@@ -109,10 +113,13 @@ impl Skew {
                 *window = None;
             }
         }
-        let disabled = now
-            .iter()
-            .any(|edge| edge.port == Port::Reference && !edge.enabled);
-        if disabled && !skew && !self.remain_active {
+        // Give coincident data edges a chance to check the latest timestamp
+        // before a trailing disabled reference edge makes the check dormant.
+        if cancels
+            && now[last_enabled..]
+                .iter()
+                .any(|edge| edge.port == Port::Reference)
+        {
             *window = None;
         }
     }
@@ -120,12 +127,34 @@ impl Skew {
     /// `$fullskew` over the events of one time.
     fn either_order(&self, window: &mut Window, now: &[Edge], found: &mut Vec<Violation>) {
         let time = now[0].time;
-        let enabled = |port| now.iter().any(|edge| edge.port == port && edge.enabled);
-        if enabled(Port::Reference) && enabled(Port::Data) {
+        let edges = |port| now.iter().filter(move |edge| edge.port == port);
+        let mut references = edges(Port::Reference);
+        let mut data = edges(Port::Data);
+        let enabled = |edge: &&Edge| edge.enabled;
+        let reference_count = references.clone().filter(enabled).count();
+        let data_count = data.clone().filter(enabled).count();
+        let paired = reference_count.min(data_count);
+        if paired > 0 {
+            // Pair coincident enabled edges in each port's order. The last
+            // pair leaves the check dormant. Edges after it still count.
+            references.by_ref().filter(enabled).nth(paired - 1);
+            data.by_ref().filter(enabled).nth(paired - 1);
             *window = None;
-            return;
         }
-        for edge in now.iter().filter(|edge| edge.enabled) {
+        // At most one port has enabled edges left. A disabled edge of the
+        // other port takes effect after the enabled port has been processed.
+        let remaining = if reference_count >= data_count {
+            references.chain(data)
+        } else {
+            data.chain(references)
+        };
+        for edge in remaining {
+            if !edge.enabled {
+                if !self.remain_active && window.is_some_and(|(port, _)| port == edge.port) {
+                    *window = None;
+                }
+                continue;
+            }
             match *window {
                 Some((port, timestamp)) if port != edge.port => {
                     if time - timestamp <= self.limit(port) {
@@ -137,11 +166,6 @@ impl Skew {
                     }
                 }
                 _ => *window = Some((edge.port, time)),
-            }
-        }
-        for edge in now.iter().filter(|edge| !edge.enabled) {
-            if !self.remain_active && window.is_some_and(|(port, _)| port == edge.port) {
-                *window = None;
             }
         }
     }

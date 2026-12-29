@@ -1093,6 +1093,17 @@ impl Design {
         &self.exprs[id.index()]
     }
 
+    /// The object a path terminal or a check event names, below its selects.
+    pub(crate) fn root_object(&self, mut expr: ExprId) -> Option<ObjectId> {
+        loop {
+            match self.expr(expr).kind {
+                ExprKind::Ref(object) => return Some(object),
+                ExprKind::Select { base, .. } => expr = base,
+                _ => return None,
+            }
+        }
+    }
+
     /// Visit an expression and then each operand's subtree in written order.
     pub(crate) fn walk_expr(&self, root: ExprId) -> impl Iterator<Item = &Expr> {
         let mut pending = vec![root];

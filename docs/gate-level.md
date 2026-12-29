@@ -733,20 +733,27 @@ The `$width` and `$period` tests use `threshold < c - t < limit` and
 `c - t < limit`, respectively (§31.4.4–5).
 
 **Negative limits.** The unit of the limits is taken as the simulation
-precision. `solve_delays` takes every check of an instance, because one
-delayed signal serves all of them (§31.9.1), and gives each signal the least
-delay with which every negative `$setuphold` and `$recrem` has both adjusted
-limits at least one. That gives the delays of the example in §31.9.2. When no
-delays fit, the negative limit nearest zero becomes zero and the delays are
-computed again, with a warning; a window of less than two units is such a
-case. Other checks of a delayed signal get adjusted limits, clamped to zero
-with a warning, and the skew checks use the undelayed signals.
+precision. `solve_delays` takes every check of an instance. Checks with the
+same resolved object and bit range share a delay (§31.9.1). The solver gives
+each signal the least delay for which every negative `$setuphold` and
+`$recrem` has both adjusted limits at least one, as in the example in
+§31.9.2. If the constraints conflict, the solver sets the smallest signed
+limit to zero, issues a warning and recalculates the delays. A window of
+less than two units is one such conflict. A required delay beyond the
+simulation time range is an error. Other checks of a delayed signal get
+adjusted limits, clamped to zero with a warning where applicable. The skew
+checks use the undelayed signals.
+
+The timestamp and timecheck conditions sample the earlier and later delayed
+events, respectively (§31.9.2). Each condition enables when its sample is
+`1`.
 
 **Skew checks and `$nochange`.** All three skew checks report
 `c - t > limit`. A timer-based one reports at `t + limit`. `$nochange`
 reports a data event at `d` with
 `leading - start < d < trailing + end`, at the first time at which that is
-certain.
+certain. A reference condition gates the leading edge. The opposite edge
+ends the level regardless of the condition at that edge.
 
 Section 31.7 sorts the comparisons in a condition into two kinds. The
 deterministic ones are `===`, `!==`, `~` and no operation at all. The
@@ -761,18 +768,14 @@ enabled by one. The sampled bit there is the low bit of `en`. The
 quotation speaks of `x` only; treating a sampled `z` like `x` is the
 evaluator's own choice.
 
-Further points are this implementation's reading. Simultaneous enabled
-transitions of the two signals of a skew check are no violation in any order,
-and those of `$fullskew` leave it dormant. A reference event of a skew check
-with a false condition takes effect after the data events of its time. With
-a negative limit, the timestamp and timecheck conditions belong to the signals
-that Tables 31-3 and 31-6 name, as the examples of §31.9.2 have it, and a
-condition of either kind enables only when it is `1`. "Smallest negative
-limit" of §31.9.1 is the one nearest zero. Delayed signals are shared by
-checks whose terminals read the same in the elaborated design.
+Simultaneous enabled transitions on opposite ports of a skew check do not
+violate the limit. In `$fullskew` they are paired in each port's order, and
+the last pair leaves the check dormant. Later edges of the same port in
+that tick still take effect. In `$timeskew`, a disabled reference edge
+following the last enabled reference edge of the tick takes effect after
+coincident data edges.
 
-So are these three: an event at the time of the
-checking one does not hide an earlier event from a window that leaves out its
-end, whatever order the two are listed in; the opposite edge of an
-`edge [...]` list on `$width` is each pair reversed; and on a vector an edge
-is matched against the bits the caller gives, the least significant one.
+For a window that excludes its end, a coincident event leaves earlier
+timestamps eligible. For an `edge [...]` list on `$width`, the opposite edge
+reverses each pair. Vector edge checks use the least significant bit
+supplied by the caller.

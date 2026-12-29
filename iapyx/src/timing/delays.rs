@@ -20,7 +20,10 @@
 //! signal the least delay, not negative, that does this for all the checks of
 //! its instance. The unit of the limits is therefore the simulation precision.
 
-use crate::design::{Design, InstanceId, TimingCheck, TimingCheckKind};
+use std::collections::HashMap;
+
+use super::{Error, Port};
+use crate::design::{Design, ExprId, InstanceId, TimingCheck, TimingCheckKind};
 
 /// The delays of the signals of one check. A check of one signal has
 /// `data` equal to `reference`.
@@ -115,33 +118,47 @@ fn longest_paths(signals: usize, edges: &[(usize, usize, i128)]) -> Option<Vec<i
 
 /// The delays and limits of `checks`, checks of `design`, in their order.
 ///
-/// The checks of one instance share one delayed signal for each signal they
-/// name (§31.9.1), told apart by its text in the elaborated design, so all of
-/// them belong in one call. While no delays satisfy the negative limits of an
-/// instance, its negative limit nearest zero, the first of equals, is changed
-/// to zero; "smallest negative limit value" is read that way.
-pub fn solve_delays(design: &Design, checks: &[Annotated<'_>]) -> (Vec<Solved>, Vec<Warning>) {
-    let mut signals: Vec<(InstanceId, String)> = Vec::new();
-    let mut signal = |instance, text: String| {
-        let key = (instance, text);
-        signals
-            .iter()
-            .position(|known| *known == key)
-            .unwrap_or_else(|| {
-                signals.push(key);
-                signals.len() - 1
-            })
+/// Pass all checks of an instance together. They share delays by resolved
+/// object and bit range (§31.9.1). The skew checks use the original signals.
+/// While no delays satisfy an instance's negative limits, its smallest
+/// negative limit in signed order is set to zero, with ties resolved in
+/// input order.
+///
+/// # Errors
+///
+/// Returns an error if a terminal is unresolved or a required delay exceeds
+/// the representable range of simulation times.
+pub fn solve_delays(
+    design: &Design,
+    checks: &[Annotated<'_>],
+) -> Result<(Vec<Solved>, Vec<Warning>), Error> {
+    use TimingCheckKind as Kind;
+
+    let mut signals = HashMap::new();
+    let mut signal = |expr: ExprId, check, port| {
+        let bits = design
+            .specify_facts()
+            .terminals
+            .get(&expr)
+            .ok_or(Error::UnresolvedTerminal { check, port })?;
+        let object = design
+            .root_object(expr)
+            .ok_or(Error::UnresolvedTerminal { check, port })?;
+        let next = signals.len();
+        Ok(*signals.entry((object, *bits)).or_insert(next))
     };
-    let ports: Vec<(usize, usize)> = checks
+    let ports = checks
         .iter()
-        .map(|Annotated { check, .. }| {
-            let reference = signal(check.instance, design.expr_text(check.reference.signal));
-            let data = check.data.as_ref().map_or(reference, |data| {
-                signal(check.instance, design.expr_text(data.signal))
-            });
-            (reference, data)
+        .enumerate()
+        .map(|(index, Annotated { check, .. })| {
+            let reference = signal(check.reference.signal, index, Port::Reference)?;
+            let data = check
+                .data
+                .as_ref()
+                .map_or(Ok(reference), |data| signal(data.signal, index, Port::Data))?;
+            Ok((reference, data))
         })
-        .collect();
+        .collect::<Result<Vec<_>, Error>>()?;
 
     let mut limits: Vec<Vec<i64>> = checks.iter().map(|c| c.limits.to_vec()).collect();
     let mut warnings = Vec::new();
@@ -166,7 +183,7 @@ pub fn solve_delays(design: &Design, checks: &[Annotated<'_>]) -> (Vec<Solved>, 
                 // `x >= 1 - before` and `x <= after - 1`, where `before` is
                 // the setup or the removal limit.
                 let (mut before, mut after) = (limits[index][0], limits[index][1]);
-                if kind == TimingCheckKind::RecRem {
+                if kind == Kind::RecRem {
                     std::mem::swap(&mut before, &mut after);
                 }
                 let (reference, data) = ports[index];
@@ -187,9 +204,7 @@ pub fn solve_delays(design: &Design, checks: &[Annotated<'_>]) -> (Vec<Solved>, 
                 .filter(|&&index| is_negative(checks[index].check.kind, &limits[index]))
                 .flat_map(|&index| [(index, 0), (index, 1)])
                 .filter(|&(index, limit)| limits[index][limit] < 0)
-                .max_by_key(|&(index, limit)| {
-                    (limits[index][limit], std::cmp::Reverse((index, limit)))
-                })
+                .min_by_key(|&(index, limit)| (limits[index][limit], index, limit))
                 .expect("inconsistent delays come from a negative limit");
             warnings.push(Warning::Zeroed {
                 check,
@@ -204,17 +219,27 @@ pub fn solve_delays(design: &Design, checks: &[Annotated<'_>]) -> (Vec<Solved>, 
         .into_iter()
         .enumerate()
         .map(|(index, limits)| {
-            let natural = |signal: usize| u64::try_from(delays[signal]).unwrap_or(u64::MAX);
+            let kind = checks[index].check.kind;
+            if matches!(kind, Kind::Skew | Kind::TimeSkew | Kind::FullSkew) {
+                return Ok(Solved {
+                    delays: Delays::default(),
+                    limits,
+                });
+            }
+            let natural = |signal: usize, port| {
+                let delay = delays[signal];
+                u64::try_from(delay).map_err(|_| Error::DelayOverflow {
+                    check: index,
+                    port,
+                    delay,
+                })
+            };
             let (reference, data) = ports[index];
             let delays = Delays {
-                reference: natural(reference),
-                data: natural(data),
+                reference: natural(reference, Port::Reference)?,
+                data: natural(data, Port::Data)?,
             };
-            let kind = checks[index].check.kind;
-            if delays.shift() != 0
-                && kind != TimingCheckKind::NoChange
-                && !is_negative(kind, &limits)
-            {
+            if delays.shift() != 0 && kind != Kind::NoChange && !is_negative(kind, &limits) {
                 for (limit, value) in adjust(kind, &limits, delays.shift()).iter().enumerate() {
                     if *value <= 0 {
                         warnings.push(Warning::Clamped {
@@ -224,8 +249,8 @@ pub fn solve_delays(design: &Design, checks: &[Annotated<'_>]) -> (Vec<Solved>, 
                     }
                 }
             }
-            Solved { delays, limits }
+            Ok(Solved { delays, limits })
         })
-        .collect();
-    (solved, warnings)
+        .collect::<Result<_, Error>>()?;
+    Ok((solved, warnings))
 }

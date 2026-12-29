@@ -56,15 +56,10 @@
 //!
 //! # Timestamp and timecheck conditions
 //!
-//! With neither limit of `$setuphold` or `$recrem` negative, the timestamp
-//! condition gates an event as the one that records and the timecheck
-//! condition as the one that checks. A negative limit fixes which signal is
-//! which (Tables 31-3 and 31-6): the reference signal is the timestamp one
-//! for a negative setup or removal limit, the data signal for a negative hold
-//! or recovery limit, and each signal's events are gated by its condition
-//! alone. §31.9.2 speaks of the delayed signal that transitions first; its
-//! examples associate the conditions this way. Either condition enables only
-//! when its sample is `1`, which is this module's choice for `x` and `z`.
+//! The timestamp condition of `$setuphold` and `$recrem` gates the event
+//! that records. The timecheck condition gates the later event that checks.
+//! These roles follow the arrival order of the delayed signals (§31.9.2).
+//! Either condition enables only when its sample is `1`.
 //!
 //! # Events and conditions
 //!
@@ -159,7 +154,7 @@ pub struct Violation {
     pub window: TimingCheckKind,
 }
 
-/// Why a check was not evaluated.
+/// Why delays could not be solved or a check could not be evaluated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// A negative limit or threshold where the standard admits none, the
@@ -168,6 +163,14 @@ pub enum Error {
     /// The delays do not realise this negative limit of `$setuphold` or
     /// `$recrem`: see [`solve_delays`].
     Delays(i64),
+    /// The solver needs a delay outside the range of simulation times.
+    DelayOverflow {
+        check: usize,
+        port: Port,
+        delay: i128,
+    },
+    /// The terminal of the given check was not resolved by elaboration.
+    UnresolvedTerminal { check: usize, port: Port },
     /// Not as many limits as the check has, a threshold for a check other
     /// than `$width` or a flag the check does not have.
     Limits(TimingCheckKind),
@@ -193,6 +196,16 @@ impl fmt::Display for Error {
                 "the delays of the timing check signals do not realise the negative limit \
                  {value} (IEEE 1800 §31.9)"
             ),
+            Error::DelayOverflow { check, port, delay } => write!(
+                f,
+                "check {check} needs a delay of {delay} on its {port:?} port, beyond the time range"
+            ),
+            Error::UnresolvedTerminal { check, port } => {
+                write!(
+                    f,
+                    "the {port:?} port of check {check} has no resolved terminal"
+                )
+            }
             Error::Limits(kind) => {
                 write!(f, "wrong limits or threshold for `{}`", kind.name())
             }
@@ -311,9 +324,8 @@ pub fn evaluate(
             return Err(Error::Delays(value));
         }
     }
-    let natural = |value: &i128| u64::try_from((*value).max(0)).unwrap_or(u64::MAX);
-    let limit = natural(&adjusted[0]);
-    let second = adjusted.get(1).map_or(0, natural);
+    let limit = adjusted[0].max(0);
+    let second = adjusted.get(1).copied().unwrap_or(0).max(0);
 
     let reference = Matcher::new(design, &check.reference);
     let data = check.data.as_ref().map(|data| Matcher::new(design, data));
@@ -347,32 +359,16 @@ pub fn evaluate(
     let counts = |event: &Event| {
         edge(event) && matcher(event.port).is_some_and(|matcher| matcher.enabled(event.condition))
     };
-    // The signal a negative limit makes the timestamp one.
-    let stamping = match (kind, limits.limits) {
-        (Kind::SetupHold, &[setup, hold]) => port_of_negative(setup, hold),
-        (Kind::RecRem, &[recovery, removal]) => port_of_negative(removal, recovery),
-        _ => None,
-    };
-    // Whether the event may record, and whether it may check.
-    let roles = |event: &Event| {
-        let stamp = event.timestamp_condition.is_none_or(|bit| bit == Bit::One);
-        let check = event.timecheck_condition.is_none_or(|bit| bit == Bit::One);
-        match stamping {
-            None => (stamp, check),
-            Some(port) if port == event.port => (stamp, stamp),
-            Some(_) => (check, check),
-        }
-    };
+    let records = |event: &Event| event.timestamp_condition.is_none_or(|bit| bit == Bit::One);
+    let checks = |event: &Event| event.timecheck_condition.is_none_or(|bit| bit == Bit::One);
     // The times of the events of one port that count and pass `role`.
-    let times = |port: Port, role: fn((bool, bool)) -> bool| -> Vec<u64> {
+    let times = |port: Port, role: fn(&Event) -> bool| -> Vec<u64> {
         events
             .iter()
-            .filter(|event| event.port == port && counts(event) && role(roles(event)))
+            .filter(|event| event.port == port && counts(event) && role(event))
             .map(|event| event.time)
             .collect()
     };
-    let record: fn((bool, bool)) -> bool = |(record, _)| record;
-    let checking: fn((bool, bool)) -> bool = |(_, check)| check;
 
     let mut found = Vec::new();
     match kind {
@@ -386,7 +382,7 @@ pub fn evaluate(
                 if reference.matches(event.to, event.from) {
                     if let Some(timestamp) = start.take() {
                         let width = event.time - timestamp;
-                        if threshold < width && width < limit {
+                        if threshold < width && i128::from(width) < limit {
                             found.push(Violation {
                                 time: event.time,
                                 timestamp,
@@ -401,8 +397,8 @@ pub fn evaluate(
             }
         }
         Kind::Period => {
-            for pair in times(Port::Reference, record).windows(2) {
-                if pair[1] - pair[0] < limit {
+            for pair in times(Port::Reference, records).windows(2) {
+                if i128::from(pair[1] - pair[0]) < limit {
                     found.push(Violation {
                         time: pair[1],
                         timestamp: pair[0],
@@ -414,7 +410,7 @@ pub fn evaluate(
         Kind::NoChange => {
             let mut levels: Vec<nochange::Level> = Vec::new();
             for event in events {
-                if event.port != Port::Reference || !reference.enabled(event.condition) {
+                if event.port != Port::Reference {
                     continue;
                 }
                 let open = levels.last_mut().filter(|(_, trailing)| trailing.is_none());
@@ -422,13 +418,13 @@ pub fn evaluate(
                     Some(level) if reference.matches(event.to, event.from) => {
                         level.1 = Some(event.time);
                     }
-                    None if reference.matches(event.from, event.to) => {
+                    None if counts(event) => {
                         levels.push((event.time, None));
                     }
                     _ => {}
                 }
             }
-            let changes = times(Port::Data, checking);
+            let changes = times(Port::Data, checks);
             let offsets = [adjusted[0], adjusted[1]];
             nochange::run(&levels, &changes, offsets, horizon, &mut found);
         }
@@ -444,7 +440,11 @@ pub fn evaluate(
                 .collect();
             skew::Skew {
                 kind,
-                limits: [limit, second],
+                // Skew limits are non-negative and use the original signals.
+                limits: [
+                    limits.limits[0].unsigned_abs(),
+                    limits.limits.get(1).map_or(0, |limit| limit.unsigned_abs()),
+                ],
                 event_based: limits.event_based,
                 remain_active: limits.remain_active,
                 horizon,
@@ -466,9 +466,8 @@ pub fn evaluate(
                     Port::Reference => (&mut referenced, changed, before),
                     Port::Data => (&mut changed, referenced, after),
                 };
-                let (records, checks) = roles(event);
-                if let Some(timestamp) = other.filter(|_| checks) {
-                    if event.time - timestamp < limit {
+                if let Some(timestamp) = other.filter(|_| checks(event)) {
+                    if i128::from(event.time - timestamp) < limit {
                         found.push(Violation {
                             time: event.time,
                             timestamp,
@@ -476,7 +475,7 @@ pub fn evaluate(
                         });
                     }
                 }
-                if records {
+                if records(event) {
                     *own = Some(event.time);
                 }
             }
@@ -490,15 +489,15 @@ pub fn evaluate(
             // A window that the data event opens and the reference event
             // checks, which leaves out both ends.
             let before = |window, limit, found: &mut Vec<Violation>| {
-                let stamps = times(Port::Data, record);
-                let checks = times(Port::Reference, checking);
+                let stamps = times(Port::Data, records);
+                let checks = times(Port::Reference, checks);
                 scan(&stamps, &checks, false, window, limit, found);
             };
             // A window that the reference event opens and the data event
             // checks, which holds its beginning.
             let after = |window, limit, found: &mut Vec<Violation>| {
-                let stamps = times(Port::Reference, record);
-                let checks = times(Port::Data, checking);
+                let stamps = times(Port::Reference, records);
+                let checks = times(Port::Data, checks);
                 scan(&stamps, &checks, true, window, limit, found);
             };
             match kind {
@@ -519,18 +518,6 @@ pub fn evaluate(
     Ok(found)
 }
 
-/// The timestamp signal of `$setuphold` or `$recrem`, when a limit is
-/// negative: `before` is the setup or removal limit.
-fn port_of_negative(before: i64, after: i64) -> Option<Port> {
-    if before < 0 {
-        Some(Port::Reference)
-    } else if after < 0 {
-        Some(Port::Data)
-    } else {
-        None
-    }
-}
-
 /// For each time of `checks`, the latest of `stamps` before it, or at it
 /// when `inclusive`, and a violation when the two are less than `limit`
 /// apart. Both lists are in time order.
@@ -539,13 +526,13 @@ fn scan(
     checks: &[u64],
     inclusive: bool,
     window: TimingCheckKind,
-    limit: u64,
+    limit: i128,
     found: &mut Vec<Violation>,
 ) {
     for &time in checks {
         let end = stamps.partition_point(|&stamp| stamp < time || (inclusive && stamp == time));
         if let Some(&timestamp) = stamps[..end].last() {
-            if time - timestamp < limit {
+            if i128::from(time - timestamp) < limit {
                 found.push(Violation {
                     time,
                     timestamp,

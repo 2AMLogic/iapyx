@@ -449,9 +449,10 @@ fn rf(time: u64) -> Event {
     event(time, Port::Reference, I, O)
 }
 
-/// The delays and limits of the checks written in `checks`.
-fn solve(checks: &str, limits: &[&[i64]]) -> (Vec<Solved>, Vec<Warning>) {
-    let found = elaborated(checks);
+fn solve_checks(
+    found: &Elaborated,
+    limits: &[&[i64]],
+) -> Result<(Vec<Solved>, Vec<Warning>), Error> {
     let written = found.design.timing_checks();
     assert_eq!(written.len(), limits.len());
     let annotated: Vec<_> = written
@@ -460,6 +461,11 @@ fn solve(checks: &str, limits: &[&[i64]]) -> (Vec<Solved>, Vec<Warning>) {
         .map(|(check, &limits)| Annotated { check, limits })
         .collect();
     solve_delays(&found.design, &annotated)
+}
+
+/// The delays and limits of the checks written in `checks`.
+fn solve(checks: &str, limits: &[&[i64]]) -> (Vec<Solved>, Vec<Warning>) {
+    solve_checks(&elaborated(checks), limits).expect("representable delays")
 }
 
 /// The violations of one check over transitions of the undelayed signals,
@@ -602,18 +608,61 @@ fn inconsistent_negative_limits() {
     let checks = "$setuphold(posedge clk, posedge d, 1, 1); \
                   $setuphold(posedge clk, negedge d, 1, 1)";
     let (solved, warnings) = solve(checks, &[&[-10, 20], &[20, -5]]);
-    assert_eq!(solved[0].limits, [-10, 20]);
-    assert_eq!(solved[1].limits, [20, 0]);
-    assert_eq!(solved[1].delays.reference, 11);
+    assert_eq!(solved[0].limits, [0, 20]);
+    assert_eq!(solved[1].limits, [20, -5]);
+    assert_eq!(
+        solved[1].delays,
+        Delays {
+            reference: 0,
+            data: 6
+        }
+    );
     assert_eq!(
         warnings,
-        [zeroed(1, 1, -5), Warning::Clamped { check: 1, limit: 1 }]
+        [zeroed(0, 0, -10), Warning::Clamped { check: 0, limit: 0 }]
     );
     // In the worst case every negative limit goes, and no signal is delayed.
     let (solved, warnings) = solve(RECREM, &[&[-5, -3]]);
     assert_eq!(solved[0].limits, [0, 0]);
     assert_eq!(solved[0].delays, Delays::default());
-    assert_eq!(warnings, [zeroed(0, 1, -3), zeroed(0, 0, -5)]);
+    assert_eq!(warnings, [zeroed(0, 0, -5), zeroed(0, 1, -3)]);
+}
+
+/// §31.9.1 shares delays by signal, including equivalent selections.
+#[test]
+fn shared_delay_terminal_identity() {
+    let with = |first, second| {
+        solve(
+            &format!(
+                "$setuphold(posedge clk, {first}, 1, 1); \
+                      $setuphold(posedge clk, {second}, 1, 1)"
+            ),
+            &[&[-10, 20], &[20, -5]],
+        )
+    };
+    let same_bit = with("bus[1]", "bus[1]");
+    assert_eq!(with("bus[1]", "bus[1:1]"), same_bit);
+    assert_eq!(with("bus[2-1]", "bus[1]"), same_bit);
+    assert_eq!(with("bus", "bus[3:0]"), with("bus", "bus"));
+
+    for (first, second) in [("bus[1]", "bus[0]"), ("bus", "bus[1:0]")] {
+        let (solved, warnings) = with(first, second);
+        assert_eq!(warnings, []);
+        assert_eq!(
+            solved[0].delays,
+            Delays {
+                reference: 11,
+                data: 0
+            }
+        );
+        assert_eq!(
+            solved[1].delays,
+            Delays {
+                reference: 11,
+                data: 17
+            }
+        );
+    }
 }
 
 fn gated(stamp: Option<Bit>, check: Option<Bit>, event: Event) -> Event {
@@ -651,36 +700,114 @@ fn timestamp_and_timecheck_conditions() {
     }
 }
 
-/// Tables 31-3 and 31-6: a negative limit fixes which signal the timestamp
-/// condition belongs to.
+/// §31.9.2 applies the conditions in delayed arrival order even when
+/// another check adds more delay to one of the signals.
 #[test]
-fn conditions_of_a_negative_limit() {
-    // (check name, limits, whether the reference signal is the timestamp one,
-    // an offset of the data change inside the window)
-    for (name, limits, reference_stamps, offset) in [
-        ("$setuphold", [-10, 20], true, 15),
-        ("$setuphold", [20, -10], false, -15),
-        ("$recrem", [20, -10], true, 15),
-        ("$recrem", [-10, 20], false, -15),
+fn conditions_follow_delayed_arrival_order() {
+    for (name, before, after) in [
+        ("$setuphold", Kind::Setup, Kind::Hold),
+        ("$recrem", Kind::Removal, Kind::Recovery),
     ] {
-        let check = format!("{name}(posedge clk, d, 1, 1, n, en, en)");
-        let data = 1000u64.checked_add_signed(offset).unwrap();
-        for (reference, changed, violated) in [
-            // Each signal's event with only its own condition true.
-            ((I, O), (O, I), reference_stamps),
-            ((O, I), (I, O), !reference_stamps),
+        for (extra_ports, extra_limits, mut limits, delays) in [
+            (
+                "posedge clk, bus[0]",
+                [-7, 13],
+                [-3, 12],
+                Delays {
+                    reference: 8,
+                    data: 0,
+                },
+            ),
+            (
+                "posedge bus[0], d",
+                [13, -7],
+                [12, -3],
+                Delays {
+                    reference: 0,
+                    data: 8,
+                },
+            ),
         ] {
-            let mut events = [
-                gated(Some(reference.0), Some(reference.1), r(1000)),
-                gated(Some(changed.0), Some(changed.1), d(data)),
-            ];
-            events.sort_by_key(|event| event.time);
-            assert_eq!(
-                !delayed(&check, &limits, &events).is_empty(),
-                violated,
-                "{name} {limits:?} {reference:?}"
-            );
+            if before == Kind::Removal {
+                limits.swap(0, 1);
+            }
+            let found = elaborated(&format!(
+                "{name}(posedge clk, d, 1, 1, n, en, en); \
+                 $setuphold({extra_ports}, 1, 1)"
+            ));
+            let (solved, warnings) = solve_checks(&found, &[&limits, &extra_limits]).unwrap();
+            assert_eq!(warnings, []);
+            let values = Limits {
+                limits: &solved[0].limits,
+                delays: solved[0].delays,
+                ..Limits::default()
+            };
+            assert_eq!(values.delays, delays);
+            let check = &found.design.timing_checks()[0];
+            for (first, second, window) in [(d(105), r(108), before), (r(108), d(110), after)] {
+                let check_with = |stamp, timecheck| {
+                    let events = [
+                        gated(Some(stamp), Some(O), first),
+                        gated(Some(O), Some(timecheck), second),
+                    ];
+                    triples(evaluate(&found.design, check, values, &events, 0))
+                };
+                assert_eq!(check_with(I, I), [(second.time, first.time, window)]);
+                assert_eq!(check_with(O, I), []);
+                assert_eq!(check_with(I, O), []);
+            }
         }
+    }
+}
+
+/// §31.9.1 can require a delay outside the representable time range even
+/// when each individual limit fits.
+#[test]
+fn solver_rejects_unrepresentable_delays() {
+    let found = elaborated(
+        "$setuphold(posedge clk, d, 1, 1); $setuphold(posedge en, clk, 1, 1); \
+         $setuphold(posedge bus[0], en, 1, 1)",
+    );
+    let limits = [-(i64::MAX - 2), i64::MAX];
+    let (solved, warnings) = solve(
+        "$setuphold(posedge clk, d, 1, 1); $setuphold(posedge en, clk, 1, 1)",
+        &[limits.as_slice(); 2],
+    );
+    assert_eq!(solved[1].delays.reference, u64::MAX - 3);
+    assert_eq!(warnings, []);
+
+    assert_eq!(
+        solve_checks(&found, &[limits.as_slice(); 3]),
+        Err(Error::DelayOverflow {
+            check: 2,
+            port: Port::Reference,
+            delay: 3 * (i128::from(i64::MAX) - 1),
+        })
+    );
+}
+
+/// §31.3.1 and §31.9.1 keep the strict upper bound after adjustment, even
+/// when it exceeds the full range of representable event gaps.
+#[test]
+fn adjusted_window_exceeds_event_time_range() {
+    for (check, limits) in [(SETUP, &[10][..]), (SETUPHOLD, &[10, 0][..])] {
+        let found = elaborated(check);
+        let evaluate_with = |reference| {
+            let values = Limits {
+                limits,
+                delays: Delays { reference, data: 0 },
+                ..Limits::default()
+            };
+            triples(evaluate(
+                &found.design,
+                only(&found),
+                values,
+                &[d(0), r(u64::MAX)],
+                0,
+            ))
+        };
+        assert_eq!(evaluate_with(u64::MAX - 10), []);
+        assert_eq!(evaluate_with(u64::MAX - 9), [(u64::MAX, 0, Kind::Setup)]);
     }
 }
 
@@ -710,6 +837,80 @@ const TIMER: (bool, bool) = (false, false);
 const EVENT: (bool, bool) = (true, false);
 const BOTH: (bool, bool) = (true, true);
 const REMAIN: (bool, bool) = (false, true);
+
+/// §31.9.1 keeps the skew checks on the original signals even when a
+/// negative check uses delayed versions of both terminals.
+#[test]
+fn skew_checks_use_undelayed_signals() {
+    let found = elaborated(
+        "$setuphold(posedge clk, d, 1, 1); $skew(posedge clk, d, 1); \
+         $timeskew(posedge clk, d, 1); $fullskew(posedge clk, d, 1, 1)",
+    );
+    let (solved, warnings) = solve_checks(&found, &[&[-10, 20], &[10], &[10], &[10, 10]]).unwrap();
+    assert_eq!(warnings, []);
+    assert_eq!(solved[0].delays.reference, 11);
+    for (check, solved) in found.design.timing_checks()[1..].iter().zip(&solved[1..]) {
+        let values = Limits {
+            limits: &solved.limits,
+            delays: solved.delays,
+            ..Limits::default()
+        };
+        let events = [
+            r(100 + values.delays.reference),
+            d(115 + values.delays.data),
+        ];
+        let mut expected = vec![(110, 100, check.kind)];
+        match check.kind {
+            Kind::Skew => expected[0].0 = 115,
+            Kind::FullSkew => expected.push((125, 115, Kind::FullSkew)),
+            _ => {}
+        }
+        assert_eq!(
+            triples(evaluate(&found.design, check, values, &events, 125)),
+            expected
+        );
+        assert_eq!(values.delays, Delays::default());
+    }
+}
+
+/// §31.4.2–3: each conditioned edge can arm or cancel a timer in the
+/// order it occurs, including successive edges of one signal in a tick.
+#[test]
+fn skew_preserves_same_port_order_within_a_tick() {
+    for (check, limits) in [
+        ("$timeskew(posedge clk &&& en, d, 1)", &[10][..]),
+        ("$fullskew(posedge clk &&& en, d, 1, 1)", &[10, 10][..]),
+    ] {
+        let active = |events: &[Event]| skewed(check, limits, TIMER, events, 110);
+        let disabled = when(O, r(100));
+        let enabled = when(I, r(100));
+        let fall = when(O, rf(100));
+        assert_eq!(active(&[disabled, fall, enabled]), [(110, 100)]);
+        assert_eq!(active(&[enabled, fall, disabled]), []);
+        assert_eq!(active(&[disabled, fall, enabled, d(100)]), []);
+        assert_eq!(active(&[d(100), disabled, fall, enabled]), []);
+    }
+}
+
+/// A coincident pair in `$fullskew` leaves later edges of either port in
+/// the same tick available to start a new timer.
+#[test]
+fn fullskew_keeps_edges_after_a_coincident_pair() {
+    let hit = |events: &[Event]| {
+        skewed(
+            "$fullskew(posedge clk, d, 1, 1)",
+            &[10, 20],
+            TIMER,
+            events,
+            120,
+        )
+    };
+    let fall = event(100, Port::Data, I, O);
+    assert_eq!(hit(&[r(100), d(100), rf(100), r(100)]), [(110, 100)]);
+    assert_eq!(hit(&[r(100), rf(100), r(100), d(100)]), [(110, 100)]);
+    assert_eq!(hit(&[d(100), r(100), fall]), [(120, 100)]);
+    assert_eq!(hit(&[d(100), fall, r(100)]), [(120, 100)]);
+}
 
 /// §31.4.1: `c - t > limit`, at each data event, and never without one.
 #[test]
@@ -838,6 +1039,24 @@ fn nochange() {
             &[rf(10), d(15), r(20), d(25)]
         ),
         [(15, 10, Kind::NoChange)]
+    );
+}
+
+/// §31.4.6 defines the window by the duration of the reference level.
+#[test]
+fn nochange_ends_a_conditioned_pulse_when_the_level_ends() {
+    let events = [
+        when(I, r(100)),
+        d(105),
+        when(O, rf(110)),
+        d(120),
+        when(O, r(130)),
+        d(135),
+        when(I, rf(140)),
+    ];
+    assert_eq!(
+        run("$nochange(posedge clk &&& en, d, 0, 0)", &[0, 0], &events),
+        [(105, 100, Kind::NoChange)]
     );
 }
 
