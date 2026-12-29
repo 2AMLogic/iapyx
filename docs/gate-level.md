@@ -687,8 +687,9 @@ percentages (§30.7.2); and the larger of path and distributed delays (§30.6).
 ## Timing check coverage
 
 `iapyx::timing::evaluate` takes one elaborated check, its limits and `$width`
-threshold, and the timed transitions with the sampled bit of each `&&&`
-conditioning signal, and returns the violations. `toggle_notifier` gives the
+threshold, the timed transitions with the sampled bit of each condition and
+the time up to which the run has got, and returns the violations.
+`solve_delays` gives the delays that negative limits require. `toggle_notifier` gives the
 notifier's next value. Nothing schedules either one: the simulation kernel
 will call them. This section cites IEEE 1800-2017.
 
@@ -704,15 +705,18 @@ The evaluator therefore uses hand-written clause tests in
 | Construct | Evaluation |
 |---|---|
 | `$setup`, `$hold`, `$setuphold`, `$recovery`, `$removal`, `$recrem`, `$width`, `$period` | evaluated (§31.3, §31.4.4, §31.4.5) |
+| `$skew`, `$timeskew`, `$fullskew` | evaluated, timer-based or event-based, with the remain-active flag (§31.4.1 to §31.4.3) |
+| `$nochange` | evaluated, with offsets of either sign (§31.4.6) |
 | `posedge`, `negedge`, `edge`, `edge [...]`, `z` read as `x` | evaluated (§31.5) |
 | `&&&` conditions | evaluated from the low bit of the conditioning signal (§31.7) |
 | Notifier | `0` and `1` toggle and `z` stays. For `x`, iapyx chooses `0` from the two values allowed by §31.6, Table 31-13 |
-| Delayed reference and data arguments | accepted and not read: with limits that are not negative the delayed signals are copies (§31.9). Driving them is left to the kernel |
-| Negative limits and thresholds | refused |
-| Timestamp and timecheck condition arguments | refused |
-| `$skew`, `$timeskew`, `$fullskew`, `$nochange` | refused |
+| Negative limits of `$setuphold` and `$recrem` | evaluated on delayed signals, with the delays from `solve_delays` (§31.9) |
+| Delayed reference and data signals | their delays are computed, and the caller of `evaluate` gives their transitions. Driving them in a simulation is left to the kernel |
+| Timestamp and timecheck conditions | evaluated (§31.3.3, §31.9.2) |
+| Negative limits of other checks, negative thresholds | refused: the standard admits none |
 
-The refused rows are tracked in issue #1211.
+The negative limits are evaluated as if the option of §31.9 that enables them
+is on; `iapyx` has no option that turns it off.
 
 With `t` the timestamp and `c` the time of the checking event, §31.3.1
 and §31.3.4 put both endpoints outside the `$setup` and `$removal`
@@ -728,6 +732,22 @@ violation, and reference then data is a `$hold` or `$recovery` violation.
 The `$width` and `$period` tests use `threshold < c - t < limit` and
 `c - t < limit`, respectively (§31.4.4–5).
 
+**Negative limits.** The unit of the limits is taken as the simulation
+precision. `solve_delays` takes every check of an instance, because one
+delayed signal serves all of them (§31.9.1), and gives each signal the least
+delay with which every negative `$setuphold` and `$recrem` has both adjusted
+limits at least one. That gives the delays of the example in §31.9.2. When no
+delays fit, the negative limit nearest zero becomes zero and the delays are
+computed again, with a warning; a window of less than two units is such a
+case. Other checks of a delayed signal get adjusted limits, clamped to zero
+with a warning, and the skew checks use the undelayed signals.
+
+**Skew checks and `$nochange`.** All three skew checks report
+`c - t > limit`. A timer-based one reports at `t + limit`. `$nochange`
+reports a data event at `d` with
+`leading - start < d < trailing + end`, at the first time at which that is
+certain.
+
 Section 31.7 sorts the comparisons in a condition into two kinds. The
 deterministic ones are `===`, `!==`, `~` and no operation at all. The
 nondeterministic ones are `==` and `!=`. IEEE 1800-2017 §31.7 gives the rule
@@ -741,7 +761,17 @@ enabled by one. The sampled bit there is the low bit of `en`. The
 quotation speaks of `x` only; treating a sampled `z` like `x` is the
 evaluator's own choice.
 
-Three points are this implementation's reading: an event at the time of the
+Further points are this implementation's reading. Simultaneous enabled
+transitions of the two signals of a skew check are no violation in any order,
+and those of `$fullskew` leave it dormant. A reference event of a skew check
+with a false condition takes effect after the data events of its time. With
+a negative limit, the timestamp and timecheck conditions belong to the signals
+that Tables 31-3 and 31-6 name, as the examples of §31.9.2 have it, and a
+condition of either kind enables only when it is `1`. "Smallest negative
+limit" of §31.9.1 is the one nearest zero. Delayed signals are shared by
+checks whose terminals read the same in the elaborated design.
+
+So are these three: an event at the time of the
 checking one does not hide an earlier event from a window that leaves out its
 end, whatever order the two are listed in; the opposite edge of an
 `edge [...]` list on `$width` is each pair reversed; and on a vector an edge
