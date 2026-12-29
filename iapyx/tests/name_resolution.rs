@@ -27450,6 +27450,151 @@ fn a_member_after_a_signing_cast_is_reported_as_a_member_of_a_vector() {
 }
 
 #[test]
+fn a_member_after_a_signing_function_is_reported_as_a_member_of_a_vector() {
+    // `$signed` and `$unsigned` return a one-dimensional packed array with
+    // the bits of their argument (IEEE 1800 §11.7), which has no member. A
+    // member after the call is reported at the member, whether the type of
+    // the argument declares it or not: by either function, in parentheses,
+    // within a constant cast, after a select of the result, as a call, and
+    // at the first member of a chain only.
+    let head = "typedef struct packed {int a; int b;} s_t;\n";
+    for (body, member, expected) in [
+        (
+            "s_t v; int a; initial $display($signed(v).a);",
+            "a)",
+            "`$signed(v)` casts to a vector of `$bits(v)` bits, which has no member `a` ($signed(v).a)",
+        ),
+        (
+            "s_t v; initial $display(($unsigned(v)).b);",
+            "b)",
+            "`$unsigned(v)` casts to a vector of `$bits(v)` bits, which has no member `b` (($unsigned(v)).b)",
+        ),
+        (
+            "s_t v; initial $display(const'($signed(v)).a);",
+            "a)",
+            "`$signed(v)` casts to a vector of `$bits(v)` bits, which has no member `a` (const'($signed(v)).a)",
+        ),
+        (
+            "s_t v; initial $display($signed(v)[0].a);",
+            "a)",
+            "`$signed(v)` casts to a vector of `$bits(v)` bits, which has no member `a` ($signed(v)[0].a)",
+        ),
+        (
+            "s_t v; initial $display($signed(v).a());",
+            "a()",
+            "`$signed(v)` casts to a vector of `$bits(v)` bits, which has no member `a` ($signed(v).a())",
+        ),
+        (
+            r#"initial $display($signed("a b").a);"#,
+            "a)",
+            r#"`$signed("a b")` casts to a vector of `$bits("a b")` bits, which has no member `a` ($signed("a b").a)"#,
+        ),
+        (
+            "int v; initial $display($unsigned(v + +v)[0].a);",
+            "a)",
+            "`$unsigned(v + +v)` casts to a vector of `$bits(v + +v)` bits, which has no member `a` ($unsigned(v + +v)[0].a)",
+        ),
+        (
+            r#"int v; initial $display(($signed(\v )).missing("x y"));"#,
+            "missing",
+            r#"`$signed(\v )` casts to a vector of `$bits(\v )` bits, which has no member `missing` (($signed(\v )).missing("x y"))"#,
+        ),
+        (
+            "int v; initial $display($signed(type(v)'(0)).a);",
+            "a)",
+            "`$signed(type(v)'(0))` casts to a vector of `$bits(type(v)'(0))` bits, which has no member `a` ($signed(type(v)'(0)).a)",
+        ),
+        (
+            "int v; initial $display($signed((* mark *) v).a);",
+            "a)",
+            "`$signed((* mark *) v)` casts to a vector of `$bits((* mark *) v)` bits, which has no member `a` ($signed((* mark *) v).a)",
+        ),
+        (
+            "int v; initial $display($signed(v).len);",
+            "len",
+            "`$signed(v)` casts to a vector of `$bits(v)` bits, which has no member `len` ($signed(v).len)",
+        ),
+        (
+            "int v; initial $display($unsigned(v).sum());",
+            "sum()",
+            "`$unsigned(v)` casts to a vector of `$bits(v)` bits, which has no member `sum` ($unsigned(v).sum())",
+        ),
+        (
+            "int v; initial $display($signed(v)[0].len());",
+            "len()",
+            "`$signed(v)` casts to a vector of `$bits(v)` bits, which has no member `len` ($signed(v)[0].len())",
+        ),
+        (
+            "s_t v; initial $display($unsigned(v).a.b);",
+            "a.",
+            "`$unsigned(v)` casts to a vector of `$bits(v)` bits, which has no member `a` ($unsigned(v).a)",
+        ),
+    ] {
+        one_error_at(
+            &format!("{head}module top; {body} endmodule\n"),
+            2,
+            member,
+            &[expected.to_owned()],
+        );
+    }
+    // The argument is read where it is written, and a call no member follows
+    // is read as before.
+    clean(&resolve(&format!(
+        "{head}module top; s_t v; int r; initial r = $signed(v) + $unsigned(v); endmodule\n"
+    )));
+}
+
+#[test]
+fn a_malformed_signing_function_call_supplies_no_vector_for_member_lookup() {
+    for call in [
+        "$signed(,)",
+        "$signed(v,)",
+        "$unsigned(.x(v))",
+        "$signed((* mark *) .x(3))",
+        "$unsigned(int)",
+        "$signed(type(v))",
+        "$unsigned((type(v)))",
+    ] {
+        clean(&resolve(&format!(
+            "module top; int v; initial $display({call}.a); endmodule\n"
+        )));
+    }
+}
+
+#[test]
+fn a_signing_function_operand_is_told_from_a_type_by_what_its_name_declares() {
+    // A type is no value of a signing function, so no member is read of the
+    // result; the same name declared as a value parameter is one (IEEE 1800
+    // §11.7). The type is named by a type parameter, a typedef or a class.
+    for (head, operand) in [
+        ("module top #(parameter type T = int);", "T"),
+        ("module top #(parameter type T = int);", "(T)"),
+        ("typedef logic [3:0] T; module top;", "T"),
+        ("typedef logic [3:0] T; module top;", "T[1:0]"),
+        ("package p; typedef int T; endpackage module top;", "p::T"),
+        ("class T; endclass module top;", "T"),
+    ] {
+        for function in ["$signed", "$unsigned"] {
+            clean(&resolve(&format!(
+                "{head} localparam X = {function}({operand}).missing; endmodule\n"
+            )));
+        }
+    }
+    for function in ["$signed", "$unsigned"] {
+        one_error_at(
+            &format!(
+                "module top #(parameter int T = 0); localparam X = {function}(T).missing; endmodule\n"
+            ),
+            1,
+            "missing",
+            &[format!(
+                "`{function}(T)` casts to a vector of `$bits(T)` bits, which has no member `missing` ({function}(T).missing)"
+            )],
+        );
+    }
+}
+
+#[test]
 fn a_member_after_an_expression_whose_type_is_not_computed_is_not_read() {
     // The type of a parenthesized expression that is neither a name nor a
     // call, and of a constant cast of an operand that is neither a name nor

@@ -1728,6 +1728,45 @@ fn size_cast_function_cases() -> Vec<Case> {
     .collect()
 }
 
+/// A signing function returns a one-dimensional packed array (IEEE 1800-2017
+/// §11.7), so this crate reads one dimension of it whatever the operand
+/// declares, `[0:0]` for one bit. The references disagree, and each outcome is
+/// pinned here as `$dimensions` and `$size` of `$signed(V)`: Icarus Verilog
+/// 13.0 gives no dimension, and Verilator 5.054 one for a vector and neither a
+/// dimension nor a size for a `bit`.
+#[test]
+fn signing_function_result_shapes_are_pinned_against_both_references() {
+    let needs_both = "the run reads the shape of a signing function's result in both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    let declarations = [
+        ("vector", "localparam logic [3:6] V = 4'hA;"),
+        ("scalar", "localparam bit V = 1'b1;"),
+    ];
+    let queries = ["$dimensions($signed(V))", "$size($signed(V))"];
+    for ((name, declaration), (ours, iverilog, verilator)) in declarations
+        .into_iter()
+        .zip([([1, 4], "0 4", "1 4"), ([1, 1], "0 1", "0 0")])
+    {
+        let scope = typing_common::scope_of_sv(declaration);
+        let read = queries.map(|query| typing_common::eval_sv(&scope, query).to_i128());
+        assert_eq!(read, ours.map(Some), "{declaration}");
+        let source = format!(
+            "module top; {declaration} initial begin $display(\"%0d %0d\", {}, {}); $finish; end endmodule\n",
+            queries[0], queries[1]
+        );
+        let dir = Scratch::new("iapyx-typing-differential", &format!("signing-{name}"));
+        if have_iverilog {
+            let output = run_iverilog(&dir, name, &source);
+            assert_eq!(output.lines().next(), Some(iverilog), "{declaration}");
+        }
+        if have_verilator {
+            let output = run_verilator(&dir, name, &source);
+            assert_eq!(output.lines().next(), Some(verilator), "{declaration}");
+        }
+    }
+}
+
 #[test]
 fn array_element_assignments_match_both_references() {
     let needs_both = "the run compares constant functions that assign an element of an array with both references";

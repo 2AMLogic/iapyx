@@ -14,7 +14,7 @@ use iapyx_syntax::{Diagnostic, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::format::{self, Argument};
-use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType};
+use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, VectorType};
 use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
 use crate::typing::expr::{integral_bits, real_of};
 use crate::typing::value::{convert_bits, Value};
@@ -1103,9 +1103,10 @@ impl Evaluator<'_> {
         }
     }
 
-    /// `$signed(x)` and `$unsigned(x)`: the bits of `x` read with that
-    /// signedness, at the width of `x` (IEEE 1364-2005 §5.5.2). The one
-    /// argument is given by position (IEEE 1800-2017 Annex A.8.2).
+    /// `$signed(x)` and `$unsigned(x)` return the bits of `x` as a
+    /// one-dimensional packed vector of the requested signedness
+    /// (IEEE 1364-2005 §5.5.2; IEEE 1800-2017 §11.7). The one argument
+    /// is given by position (Annex A.8.2).
     fn sign_function(
         &mut self,
         name: &str,
@@ -1132,17 +1133,25 @@ impl Evaluator<'_> {
         } else {
             Sign::Unsigned
         };
-        let ty = match &evaluated.ty {
-            DataType::Vector(_)
-            | DataType::PackedArray(_)
-            | DataType::Struct(StructType { packed: true, .. }) => evaluated.ty.with_sign(sign),
-            other => {
-                return self.error(
-                    range,
-                    format!("`${name}` needs an integral argument, and this is a {other}"),
-                );
-            }
+        let Some(width) = evaluated.ty.bit_width() else {
+            return self.error(
+                range,
+                format!(
+                    "`${name}` needs an integral argument, and this is a {}",
+                    evaluated.ty
+                ),
+            );
         };
+        let ty = DataType::Vector(VectorType {
+            element: if evaluated.ty.is_two_state() {
+                ElementType::Bit
+            } else {
+                ElementType::Logic
+            },
+            sign,
+            // A one-bit result still has the packed range [0:0].
+            dims: vec![Range::new(i128::from(width) - 1, 0)],
+        });
         let bits = evaluated.value.as_ref().and_then(integral_bits);
         Evaluated::new(ty, bits.map(|bits| Value::Int(bits, sign)))
     }

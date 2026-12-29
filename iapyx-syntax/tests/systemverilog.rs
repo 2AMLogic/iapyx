@@ -3535,7 +3535,7 @@ fn expressions_of_ieee_1800() {
         "    if (type(a) == type(int)) a = $bits(logic [7:0]);\n",
         "    pkt = new[5](0);\n",
         "    r = q.sum with (item > 2);\n",
-        "    r = f(.x(a), .y(b));\n",
+        "    r = f((* port *) s.x, (* mark *) .x(a), .y(b));\n",
         "    a = #1ns b;\n",
         "    a = (b = c) + 1;\n",
         "    a = {b, c}[1];\n",
@@ -3638,13 +3638,13 @@ fn expressions_of_ieee_1800() {
     assert_eq!(call.callee().unwrap().text(), "q.sum");
     assert_eq!(call.syntax().text(), "q.sum with (item > 2)");
     assert_eq!(node(&parsed, WITH_CLAUSE).text(), "with (item > 2)");
-    let named = ast::Call::cast(expr("f(.x(a), .y(b))")).unwrap();
+    let named = ast::Call::cast(expr("f((* port *) s.x, (* mark *) .x(a), .y(b))")).unwrap();
     let arguments: Vec<_> = named.args().unwrap().args().collect();
     assert_eq!(
         arguments.iter().map(|arg| arg.name()).collect::<Vec<_>>(),
-        [Some("x"), Some("y")]
+        [None, Some("x"), Some("y")]
     );
-    assert_eq!(arguments[0].expr().unwrap().text(), "(a)");
+    assert_eq!(arguments[1].expr().unwrap().text(), "(a)");
     let literal = ast::Number::cast(expr("1ns")).unwrap();
     assert!(literal.is_time_literal());
     assert_eq!(literal.time_unit(), Some("ns"));
