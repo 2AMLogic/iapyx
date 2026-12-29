@@ -105,7 +105,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 21] = [
+const PROBES: [Probe; 19] = [
     Probe {
         section: "§21.3.3",
         construct: "%p",
@@ -120,11 +120,6 @@ const PROBES: [Probe; 21] = [
         section: "§7.3",
         construct: "tagged",
         source: "typedef union tagged { int a; bit b; } u_t;",
-    },
-    Probe {
-        section: "§10.9",
-        construct: "mixed",
-        source: "localparam int A[2] = '{1, default: 0};",
     },
     Probe {
         section: "§10.9",
@@ -165,12 +160,6 @@ const PROBES: [Probe; 21] = [
         section: "§10.9",
         construct: "no type from its context",
         source: "localparam P = '{1, 2};",
-    },
-    Probe {
-        section: "§7.5, §7.8, §7.10",
-        construct: "new",
-        source: "function automatic int f(); int x = 1; int d[]; x = 1 + new[3]; return x; endfunction \
-                 localparam P = f();",
     },
     Probe {
         section: "§7.5, §7.8, §7.10",

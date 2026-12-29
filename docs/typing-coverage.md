@@ -612,8 +612,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 - A string parameter keeps its string.
 - Two strings, or a string and an integral value, compare by their characters with `==` and `!=`.
-- The operators `<`, `<=`, `>` and `>=` take two strings or a string and a string literal (Table 6-9) and give a two-state `bit` in lexicographic order, where at the first byte that differs the smaller byte is less and a string that is a prefix of the other is less;
-- the case and the wildcard equalities take no string.
+- The operators `<`, `<=`, `>` and `>=` take two strings or a string and a string literal (Table 6-9) and give a two-state `bit` in lexicographic order, where at the first byte that differs the smaller byte is less and a string that is a prefix of the other is less.
+- The case equalities return `bit` and use plain `case` matching. An integral operand with an `x` or `z` never matches a string. The wildcard equalities take no string.
 - Assigning a declared `string` to an integral or real target requires an explicit conversion.
 - A real cannot initialize a string implicitly.
 - A string literal can initialize an integral target.
@@ -679,7 +679,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::strings_compare_in_lexicographic_order`
 - `tests/typing_sv.rs::string_ordering_requires_strings_or_string_literals`
 - `tests/typing_sv.rs::strings_compare_in_a_constant_function`
-- `tests/typing_sv.rs::the_case_and_wildcard_equalities_take_no_strings`
+- `tests/typing_sv.rs::case_equality_of_strings_compares_their_characters`
+- `tests/typing_sv.rs::the_wildcard_equalities_take_no_strings`
 - `tests/typing_differential.rs::string_relations_match_both_references`
 - `tests/typing_differential.rs::string_orders_match_verilator`
 - `tests/typing_differential.rs::string_orders_in_constant_functions_match_verilator`
@@ -1090,7 +1091,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **What is not done**
 
-- a method that writes an array through `a select that appends` an element to a queue, `new` as an operand of an expression or as an argument of a call, and `a slice on the left-hand side` of an assignment that reaches past the elements the queue holds, whose bounds are reversed or that takes a right-hand side of another number of elements than it names
+- a method that writes an array through `a select that appends` an element to a queue and `a slice on the left-hand side` of an assignment that reaches past the elements the queue holds, whose bounds are reversed or that takes a right-hand side of another number of elements than it names
 
 **Implemented by**
 
@@ -1142,7 +1143,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::the_value_in_parentheses_of_new_gives_the_elements_their_values`
 - `tests/typing_sv.rs::new_reports_what_breaks_a_rule_where_it_is_written`
 - `tests/typing_sv.rs::new_is_typed_where_a_runtime_variable_is_initialized`
-- `tests/typing_sv.rs::a_grouped_pattern_and_a_grouped_new_are_bounded_in_depth_alike`
+- `tests/typing_sv.rs::a_dynamic_array_initializer_is_bounded_in_depth`
 - `tests/typing_differential.rs::new_gives_a_dynamic_array_its_elements_as_both_references_do_at_runtime`
 - `tests/typing_differential.rs::the_last_element_of_a_queue_and_the_other_forms_of_new_match_verilator_at_runtime`
 - `tests/typing_sv.rs::the_last_element_of_a_queue_is_read_through_a_dollar`
@@ -1276,7 +1277,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **What is not done**
 
-- a pattern that is `mixed`, one that is `keyed` for a dynamic array or a queue, one for an associative array with `a data type as its key`, one whose `default` reaches into the elements of an associative array it does not take as a whole, a pattern for a `real`, an `enum`, a `scalar of one bit` or a `union`, and a pattern with `no type from its context`
+- a pattern that is `keyed` for a dynamic array or a queue, one for an associative array with `a data type as its key`, one whose `default` reaches into the elements of an associative array it does not take as a whole, a pattern for a `real`, an `enum`, a `scalar of one bit` or a `union`, and a pattern with `no type from its context`
 
 **Implemented by**
 
@@ -1356,7 +1357,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::nested_assignment_patterns_of_struct_constants`
 - `tests/typing_sv.rs::nested_assignment_pattern_errors_point_at_the_nested_pattern_or_its_value`
 - `tests/typing_sv.rs::nested_assignment_patterns_are_bounded_in_depth`
-- `tests/typing_sv.rs::a_grouped_pattern_and_a_grouped_new_are_bounded_in_depth_alike`
+- `tests/typing_sv.rs::a_grouped_assignment_pattern_is_bounded_in_depth`
 - `tests/typing_sv.rs::dynamic_arrays_and_queues_have_values`
 - `tests/typing_differential.rs::known_expressions_match_both_references`
 - `tests/typing_sv.rs::positional_assignment_patterns_of_packed_struct_constants`
@@ -2610,9 +2611,8 @@ and wildcard operators take no unpacked operand.
 Verilator 5.054 reads the form with the rules of a two-state simulator, and
 this crate follows it on the values and on the types it requires; where it
 holds `x`, the standard's rule decides here. The case equality is read on
-unpacked values, their string and real parts comparing as under `==`; on two
-operands that are a string or a real themselves it is not read. The rows of
-`===` and `!==` were measured on 2026-12-28.
+unpacked values, their string and real parts comparing as under `==`. The rows
+of `===` and `!==` were measured on 2026-12-28.
 
 The regressions are
 `tests/typing_sv.rs::equality_of_unpacked_values_compares_each_part`,
@@ -2625,6 +2625,17 @@ and `tests/typing_differential.rs::equality_of_unpacked_values_match_verilator`
 compares 30 cases with Verilator 5.054 alone. Measured on 2026-12-21 with
 `iverilog -g2012` and `vvp -n`, and with `verilator --binary -Wno-fatal
 -Wno-lint -Wno-style --Mdir obj_dir`.
+
+`===` and `!==` between two strings, or a string and an integral value, use
+plain `case` matching and give a `bit` (Table 11-1). Known characters
+compare as for `==` and `!=`. Any `x` or `z` in the integral operand
+makes the operands unequal. Verilator 5.054 reads string case equality; Icarus Verilog 13.0 refuses them, `=== operator may not
+have REAL or STRING operands`, against the table. A real operand is an error,
+as the table has it, where Verilator 5.054 reads `1.5 === 1.5`. The
+regressions are
+`tests/typing_sv.rs::case_equality_of_strings_compares_their_characters` and
+`tests/typing_differential.rs::case_equality_of_strings_matches_verilator`,
+which compares 10 cases with Verilator 5.054. Measured on 2026-12-28.
 
 ### An index outside the range of a constant array
 
@@ -2940,6 +2951,8 @@ pattern key is not a constant expression` at the key. This includes a function
 input used as a key, even when the caller supplies a literal. A function input
 can supply the entry value for a constant key. A pattern that mixes
 values with no key and keyed entries, `'{1, default: 0}`, is a syntax error.
+No form of Annex A.6.7.1 mixes the two, so this crate reports it as an error
+at the first entry of the other form.
 
 This crate reports each as one error: an entry whose index is repeated,
 outside the declared range or not a known constant is an error at its index,
@@ -3751,9 +3764,10 @@ gives (§6.16.6). The result is a two-state `bit`, verified by type
 identity in addition to its width. Ordering a string with an integral
 or real operand is an error at the comparison. An integral value can
 be explicitly converted to a string before ordering. String equality
-with `==` and `!=` retains its integral-operand conversion; the case
-and wildcard equalities take no string. The comparison is read in a
-local parameter, in a parameter with no written type, typed on a
+with `==` and `!=` converts an integral operand to a string and returns
+`logic`. The case equalities return `bit` and preserve unknown integral
+bits for matching (Table 11-1). The wildcard equalities take no string.
+The comparison is read in a local parameter, in a parameter with no written type, typed on a
 variable that has no value, and in a constant function: of two
 arguments, of a local and an argument, of an element of an array of
 strings and of a member of a struct, in a loop and in a branch.
@@ -4386,8 +4400,13 @@ take 64 bits before any arithmetic. A declaration initialized at run time is
 typed alone: its elements are not made and no budget is charged. `new` is read in a constant function, by an assignment
 and in the initializer of a local, and typed where a variable is
 initialized at run time; outside a constant function it is no constant
-expression. `new` as an operand of an expression or as an argument of a
-call is reported as unsupported where it is written.
+expression. The grammar admits `new[...]` directly after the `=` of a
+variable initializer or a blocking assignment (§7.5.1, Annex A.2.4,
+A.6.2). The parser rejects grouping around the allocation and its use in
+expressions, including in statements a constant function skips. Both pinned
+reference parsers make the same distinction in
+`tests/conformance.rs::pattern_entries_and_dynamic_array_allocations_match_the_reference_parsers`
+in `iapyx-syntax`.
 
 The array query functions read the outermost dimension of a dynamic array
 and of a queue by the elements it holds (§20.7, §7.5.1, §7.10.1): the
@@ -4447,9 +4466,9 @@ before. Neither reference reads a constant of either type:
 | `d = new[2](7)`, a value that is not an array in parentheses | compiles, and aborts in `vthread.cc` where the function runs | emits a call of `renew_copy` that matches no declaration of its model, which does not compile (5.054) | an error, as §7.5.1 requires an array there; checked against the standard in `tests/typing_sv.rs` alone |
 | `logic d[]; d = new[2];` and `logic q[$];` read through `q[$]` while it holds no element | not measured | reads `0`, its model being zero-initialized | the default value of the element type, `x` |
 | `q = new[3]` for a queue | not measured | `dynamic new() not expected in this context (data type must be dynamic array)` | an error at the `new` |
-| `localparam int D[] = new[3];` | not measured | `syntax error, unexpected =-then-new, expecting ';'` | an error at the `new`: no constant expression outside a constant function |
+| `localparam int D[] = new[3];` | not measured | `syntax error, unexpected =-then-new, expecting ';'` | a syntax error at the allocation in the parameter initializer |
 | `localparam int N = f();` for a function that gives a dynamic array its elements with `new` | aborts on an assertion in `vthread.cc` where it evaluates the call | `Expecting expression to be constant, but can't determine constant for FUNCREF 'f'` | reads the call |
-| `f(new[4])`, `new` as an argument of a call | not measured | `syntax error, unexpected new, expecting ')'` | unsupported at the `new` |
+| `f(new[4])`, `new` as an argument of a call | not measured | `syntax error, unexpected new, expecting ')'` | an error at the `new` |
 | `d = new[-2]` | aborts with `std::length_error` where the function runs | `d.size()` then reads `-2` | an error at the size |
 | `b = q[1:2]`, a slice of a queue, and `b = d[1:2]` of a dynamic array | compiles, and aborts in `vthread.cc` where the function runs | the slice of `int q[$] = '{1, 2, 3, 4}` reads `{2, 3}`; of a dynamic array `Illegal range select; type already selected, or bad dimension: data type is 'int$[]'` | the same slice, as `queue_slices_match_verilator_at_runtime` compares; of a dynamic array an error |
 | `q[5:9]`, a range whose low bound is past the last element, and `q[-9:-1]`, one whose high bound is negative, of `int q[$] = '{3, 7, 9}` | compiles, and aborts in `vthread.cc` where the function runs | `{9}` for the first and the whole queue for the second (measured on 5.050, which is not the pinned build) | a queue that holds none for both, the range naming no element the queue holds; checked against the standard in `tests/typing_sv.rs` alone |

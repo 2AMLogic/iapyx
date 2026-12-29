@@ -63,6 +63,7 @@ impl GreenElement {
 /// starts, relative to the node.
 pub struct GreenNode {
     kind: SyntaxKind,
+    contains_error_node: bool,
     text_len: TextSize,
     children: Vec<GreenElement>,
     offsets: Vec<TextSize>,
@@ -76,7 +77,10 @@ impl GreenNode {
         let mut offsets = Vec::with_capacity(children.len() + 1);
         let mut text_len = TextSize::new(0);
         offsets.push(text_len);
+        let mut contains_error_node = kind == SyntaxKind::ERROR;
         for child in &children {
+            contains_error_node |=
+                matches!(child, GreenElement::Node(node) if node.contains_error_node);
             text_len = TextSize::new(text_len.as_u32() + child.text_len().as_u32());
             offsets.push(text_len);
         }
@@ -85,7 +89,12 @@ impl GreenNode {
             text_len,
             children,
             offsets,
+            contains_error_node,
         }
+    }
+
+    pub(crate) fn contains_error_node(&self) -> bool {
+        self.contains_error_node
     }
 
     pub fn kind(&self) -> SyntaxKind {

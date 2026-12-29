@@ -647,9 +647,7 @@ impl PatternOrigin {
     }
 }
 
-/// What the grouping parentheses of an expression enclose, of the constructs
-/// that take the type of what they are assigned to: an assignment pattern,
-/// or a `new` with the brackets of its size.
+/// An assignment pattern or allocation that takes its type from the target.
 enum Top {
     Pattern(ast::AssignPattern),
     New(ast::NewExpr, SyntaxNode),
@@ -842,7 +840,7 @@ impl<'a> Evaluator<'a> {
     }
 
     /// An assignment pattern or a `new` with a size at the top of `expr`,
-    /// through any grouping parentheses, which takes `target` for its type
+    /// which takes `target` for its type (only patterns may be grouped)
     /// (IEEE 1800-2017 §10.9, §7.5.1): typed, and evaluated when `want` is
     /// set. `None` for any other expression.
     pub(crate) fn pattern_or_new(
@@ -916,16 +914,19 @@ impl<'a> Evaluator<'a> {
         self.recognized(expr, target, want, origin, false)
     }
 
-    /// The one walk that opens the grouping parentheses of `expr` for the
-    /// readers of an assignment pattern and of a sized `new`. What they
-    /// enclose is read in the type `target` gives and under the conversion
-    /// rules of `origin`: an assignment pattern always, and a `new` with a
-    /// size when `with_new` is set. Each pair of parentheses and the
-    /// construct charge one level of the depth budget, which is given back
-    /// once the construct is read. `None`, and the depth as it was, for a
-    /// lone token, an empty expression, a missing operand, an unsized
-    /// `new`, any other construct and more parentheses than the budget
-    /// holds: the ordinary evaluation of `expr` reports the last.
+    /// The parser has already diagnosed this expression. Its target and
+    /// value cannot supply further information about the invalid syntax.
+    pub(super) fn recovered_expression(&mut self, node: &SyntaxNode) -> Option<Evaluated> {
+        node.contains_error_node().then(|| {
+            self.diags.encountered_syntax_error = true;
+            Self::poison()
+        })
+    }
+
+    /// Read a target-typed pattern or allocation. Only a pattern can be
+    /// enclosed in parentheses. Each pair of parentheses and the construct
+    /// itself consume one level of the depth budget. Ordinary evaluation
+    /// reports any depth error if this walk reaches the limit.
     fn recognized(
         &mut self,
         expr: &SyntaxNode,
@@ -934,6 +935,9 @@ impl<'a> Evaluator<'a> {
         origin: PatternOrigin,
         with_new: bool,
     ) -> Option<Evaluated> {
+        if let Some(error) = self.recovered_expression(expr) {
+            return Some(error);
+        }
         let mut expr = expr.clone();
         let start_depth = self.spendings.depth.get();
         for depth in start_depth..self.options.max_depth {
@@ -946,8 +950,10 @@ impl<'a> Evaluator<'a> {
             }
             let top = match node.kind() {
                 SyntaxKind::ASSIGN_PATTERN => ast::AssignPattern::cast(node).map(Top::Pattern),
-                SyntaxKind::NEW_EXPR if with_new => ast::NewExpr::cast(node)
-                    .and_then(|new| new.size().map(|size| Top::New(new, size))),
+                SyntaxKind::NEW_EXPR if with_new && depth == start_depth => {
+                    ast::NewExpr::cast(node)
+                        .and_then(|new| new.size().map(|size| Top::New(new, size)))
+                }
                 _ => None,
             }?;
             self.spendings.depth.set(depth + 1);

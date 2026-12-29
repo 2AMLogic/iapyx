@@ -1342,7 +1342,11 @@ pub(super) fn case_of_types(
     let mut reported = reports(file, &evaluation, &diagnostics);
     // A read that gives no type and reports nothing reports it, unless the
     // value it could not read is a parameter's own, whose report stands.
-    if selected.is_err() && reported.is_empty() && !evaluation.unnamed_value.get() {
+    if selected.is_err()
+        && reported.is_empty()
+        && !evaluation.unnamed_value.get()
+        && !diagnostics.encountered_syntax_error
+    {
         reported.push(Diagnostic::error(
             Code::Parameter,
             loc(file, selector.text_range()),
@@ -1994,6 +1998,7 @@ fn read_typed(
     if matches!(read.value, Value::Error)
         && read.diagnostics.is_empty()
         && !evaluation.unnamed_value.get()
+        && !diagnostics.encountered_syntax_error
     {
         read.diagnostics.push(Diagnostic::error(
             Code::Parameter,

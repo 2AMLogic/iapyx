@@ -3421,6 +3421,55 @@ fn a_scoped_type_key_and_a_unit_scoped_index_keep_their_node_kinds() {
 }
 
 #[test]
+fn assignment_patterns_use_one_key_form_in_every_context() {
+    for (declaration, entry) in [
+        ("localparam P = '{1, default: 0};", "default: 0"),
+        ("localparam real P = '{default: 0, 1};", "1"),
+        ("localparam int A[2] = '{0: '{1}, 2};", "2"),
+        ("localparam int A[2] = '{int: '{1}, 2};", "2"),
+        ("localparam int A[2] = '{0: 1, 2{3}};", "2{3}"),
+        ("localparam int A[4] = '{2{1, 2}, default: 0};", "default: 0"),
+        ("localparam int A[2][2] = '{'{1, 2}, '{default: 3, 4}};", "4"),
+        ("typedef struct { int a; byte b; } s_t; localparam s_t S = '{1, byte: '{2}};", "byte: '{2}"),
+        ("typedef struct { int a; byte b; } s_t; localparam s_t S = '{a: 1, default: 2, 3};", "3"),
+        ("function automatic int f(); int a[string]; a = '{\"x\": 1, 2}; return 1; endfunction localparam P = f();", "2"),
+        ("function automatic int f(); int a[2]; if (0) a = '{1, default: 0}; return 1; endfunction localparam P = f();", "default: 0"),
+    ] {
+        let source = format!("module m;\n{declaration}\nendmodule");
+        let parsed = round_trip(&source);
+        let [error] = parsed.diagnostics() else { panic!("{}", parsed.render("m.sv")) };
+        assert_eq!(error.severity, iapyx_syntax::Severity::Error);
+        assert_eq!(error.message, "an assignment pattern gives a key to every value or to none");
+        assert_eq!(parsed.syntax().text_at(error.range), entry, "{source}");
+    }
+}
+
+#[test]
+fn a_dynamic_array_allocation_requires_a_variable_initializer_or_blocking_assignment() {
+    for body in [
+        "int d[] = (new[3]);",
+        "localparam int D[] = new[3];",
+        "initial d <= new[3];",
+        "initial d += new[3];",
+        "initial {d} = new[3];",
+        "initial d = #1 new[3];",
+        "typedef int dyn_t[]; initial for (dyn_t d = new[3]; 0;) ;",
+        "initial d = (new[3]);",
+        "initial d = new[new[3]];",
+        "initial d = new[1](new[3]);",
+        "initial take(new[3]);",
+        "function automatic int f(); int x; if (0) x = 1 + new[3]; return 1; endfunction localparam P = f();",
+    ] {
+        let source = format!("module m;\n{body}\nendmodule");
+        let parsed = round_trip(&source);
+        let [error] = parsed.diagnostics() else { panic!("{}", parsed.render("m.sv")) };
+        assert_eq!(error.severity, iapyx_syntax::Severity::Error);
+        assert!(error.message.contains("whole right-hand side"), "{body}");
+        assert_eq!(parsed.syntax().text_at(error.range), "new[3]", "{body}");
+    }
+}
+
+#[test]
 fn a_class_new_in_a_return_value_or_call_argument_is_a_syntax_error() {
     let invalid = concat!(
         "    if (1) return new;\n",

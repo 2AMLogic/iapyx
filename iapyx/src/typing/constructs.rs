@@ -666,13 +666,7 @@ impl Evaluator<'_> {
                 ),
                 )
             }
-            None => {
-                return self.unsupported(
-                    range,
-                    "a `new` expression that is not the whole of an initializer or of the \
-                     right-hand side of an assignment",
-                )
-            }
+            None => return self.error(range, MISPLACED_NEW),
         };
         if want && !self.scope.is_constant_function() {
             return self.error(
@@ -823,9 +817,11 @@ impl Evaluator<'_> {
         let Some(target) = target.filter(|target| **target != DataType::Error) else {
             return self.unsupported(node.text_range(), "an assignment pattern");
         };
-        // The checks of the form and the path that reads the entries share
-        // one list of them.
-        let items: Vec<ast::PatternItem> = pattern.items().collect();
+        let items: Vec<_> = pattern.items().collect();
+        // The grammar requires all entries to use the same form.
+        let keyed = items
+            .first()
+            .is_some_and(|item| !matches!(key_of(item), Key::Positional));
         match target {
             DataType::Array(array) => match array.dims.first() {
                 Some(ArrayDimension::Fixed(range)) => {
@@ -833,19 +829,17 @@ impl Evaluator<'_> {
                         return self.error(node.text_range(), "the array has too many elements");
                     };
                     let element = array.element_type();
-                    match self.keyed_form(&items) {
-                        Err(reported) => reported,
-                        Ok(true) => {
-                            self.keyed_pattern(pattern, target, *range, &element, &items, want)
-                        }
-                        Ok(false) => self.positional_pattern(
+                    if keyed {
+                        self.keyed_pattern(pattern, target, *range, &element, &items, want)
+                    } else {
+                        self.positional_pattern(
                             pattern,
                             target,
                             Some(count),
                             std::iter::repeat(&element),
                             &items,
                             want,
-                        ),
+                        )
                     }
                 }
                 // A dynamic array or a queue takes as many elements as a
@@ -854,20 +848,20 @@ impl Evaluator<'_> {
                 // index, and the array has no range to place them in.
                 Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
                     let element = array.element_type();
-                    match self.keyed_form(&items) {
-                        Err(reported) => reported,
-                        Ok(true) => self.unsupported(
+                    if keyed {
+                        self.unsupported(
                             node.text_range(),
                             "a keyed assignment pattern for a dynamic array or a queue",
-                        ),
-                        Ok(false) => self.positional_pattern(
+                        )
+                    } else {
+                        self.positional_pattern(
                             pattern,
                             target,
                             None,
                             std::iter::repeat(&element),
                             &items,
                             want,
-                        ),
+                        )
                     }
                 }
                 // An associative array takes a keyed pattern alone: an entry
@@ -875,20 +869,16 @@ impl Evaluator<'_> {
                 // §10.9, §7.8), and an empty pattern gives none.
                 Some(ArrayDimension::Any | ArrayDimension::Associative(_)) => {
                     let element = array.element_type();
-                    match self.keyed_form(&items) {
-                        Err(reported) => reported,
-                        Ok(true) => {
-                            self.assoc_pattern(pattern, target, array, &element, &items, want)
-                        }
-                        Ok(false) if items.is_empty() => Evaluated::new(
-                            target.clone(),
-                            want.then(|| Value::Assoc(Vec::new(), None)),
-                        ),
-                        Ok(false) => self.error(
+                    if keyed {
+                        self.assoc_pattern(pattern, target, array, &element, &items, want)
+                    } else if items.is_empty() {
+                        Evaluated::new(target.clone(), want.then(|| Value::Assoc(Vec::new(), None)))
+                    } else {
+                        self.error(
                             node.text_range(),
                             "an assignment pattern for an associative array gives each entry its \
                              key, as `key: value`",
-                        ),
+                        )
                     }
                 }
                 None => self.unsupported(
@@ -899,40 +889,35 @@ impl Evaluator<'_> {
             DataType::Struct(record) if record.union => {
                 self.unsupported(node.text_range(), "an assignment pattern for a union")
             }
-            DataType::Struct(record) => match self.keyed_form(&items) {
-                Err(reported) => reported,
-                Ok(true) => self.member_pattern(pattern, target, record, &items, want),
-                Ok(false) => self.positional_pattern(
-                    pattern,
-                    target,
-                    Some(record.members.len() as u128),
-                    record.members.iter().map(|member| &member.ty),
-                    &items,
-                    want,
-                ),
-            },
+            DataType::Struct(record) if keyed => {
+                self.member_pattern(pattern, target, record, &items, want)
+            }
+            DataType::Struct(record) => self.positional_pattern(
+                pattern,
+                target,
+                Some(record.members.len() as u128),
+                record.members.iter().map(|member| &member.ty),
+                &items,
+                want,
+            ),
             integral @ (DataType::Vector(_) | DataType::PackedArray(_)) => {
                 match packed_dimension(integral) {
-                    Some((range, element)) => match self.keyed_form(&items) {
-                        Err(reported) => reported,
-                        Ok(true) => {
-                            self.keyed_pattern(pattern, target, range, &element, &items, want)
-                        }
-                        Ok(false) => {
-                            let Some(count) = range.checked_len() else {
-                                return self
-                                    .error(node.text_range(), "the type has too many elements");
-                            };
-                            self.positional_pattern(
-                                pattern,
-                                target,
-                                Some(count),
-                                std::iter::repeat(&element),
-                                &items,
-                                want,
-                            )
-                        }
-                    },
+                    Some((range, element)) if keyed => {
+                        self.keyed_pattern(pattern, target, range, &element, &items, want)
+                    }
+                    Some((range, element)) => {
+                        let Some(count) = range.checked_len() else {
+                            return self.error(node.text_range(), "the type has too many elements");
+                        };
+                        self.positional_pattern(
+                            pattern,
+                            target,
+                            Some(count),
+                            std::iter::repeat(&element),
+                            &items,
+                            want,
+                        )
+                    }
                     None => self.unsupported(
                         node.text_range(),
                         format!("an assignment pattern for a value of type `{integral}`"),
@@ -944,27 +929,6 @@ impl Evaluator<'_> {
                 format!("an assignment pattern for a value of type `{other}`"),
             ),
         }
-    }
-
-    /// Whether the pattern of `items` is keyed throughout (`Ok(true)`),
-    /// positional throughout (`Ok(false)`), or of a form that is not read
-    /// (IEEE 1800-2017 §10.9): a pattern takes one form or the other. A
-    /// data type as a key is a keyed entry, for a fixed-size array as for
-    /// an unpacked struct. `Err` is what was reported.
-    fn keyed_form(&mut self, items: &[ast::PatternItem]) -> Result<bool, Evaluated> {
-        let keyed = items
-            .first()
-            .is_some_and(|item| !matches!(key_of(item), Key::Positional));
-        for item in items {
-            let mixed = match key_of(item) {
-                Key::Positional => keyed,
-                Key::Default | Key::Expression(_) | Key::Type => !keyed,
-            };
-            if mixed {
-                return Err(self.unsupported(item.syntax().text_range(), MIXED));
-            }
-        }
-        Ok(keyed)
     }
 
     /// A keyed assignment pattern for a fixed-size unpacked array, a
@@ -2096,9 +2060,9 @@ impl Evaluator<'_> {
     }
 }
 
-/// A pattern that gives some elements by position and others by key, which
-/// is not read.
-const MIXED: &str = "an assignment pattern that mixes values with no key and entries with a key";
+/// The one place the grammar gives `new[...]` (IEEE 1800-2017 §7.5.1).
+pub(super) const MISPLACED_NEW: &str = "`new[...]` stands only as the whole right-hand side of a \
+     declaration assignment or of a blocking assignment to a dynamic array";
 
 /// The key of an element of an assignment pattern: what stands before its
 /// value (IEEE 1800-2017 §10.9.1).

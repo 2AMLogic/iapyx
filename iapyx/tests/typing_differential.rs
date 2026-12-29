@@ -2069,6 +2069,48 @@ const UNPACKED_EQUALITY: Fixture = Fixture {
     functions: "",
 };
 
+const STRING_CASE_EQUALITY: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string A = \"ab\"; localparam string B = \"ab\"; \
+        localparam string C = \"abc\";",
+    functions: "",
+};
+
+#[test]
+fn case_equality_of_strings_matches_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 refuses `===` on a string operand",
+    ) {
+        return;
+    }
+    let cases = cases_of(&[
+        "A === B",
+        "A !== B",
+        "A === C",
+        "A !== C",
+        "A === \"ab\"",
+        "\"ac\" !== A",
+        "A === 16'h6162",
+        "type(A === B) == type(bit)",
+        "(A === C) ? 5 : 6",
+        "(A !== C) + 3",
+    ]);
+    let dir = Scratch::new("iapyx-typing-differential", "string-case-equality");
+    let source = module(&STRING_CASE_EQUALITY, &cases);
+    let output = run_verilator(&dir, "string_case_equality", &source);
+    let (mismatches, count) = compare(
+        "verilator",
+        &STRING_CASE_EQUALITY,
+        &cases,
+        &source,
+        &output,
+        true,
+    );
+    eprintln!("string case equality: {count} comparisons with Verilator");
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
 #[test]
 fn equality_of_unpacked_values_match_verilator() {
     if !have_reference(
