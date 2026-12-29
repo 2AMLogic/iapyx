@@ -14815,16 +14815,42 @@ fn an_implicit_net_in_a_continuous_assignment_reports_the_limitation_at_the_lval
 }
 
 #[test]
-fn an_enum_range_reports_that_it_requires_constant_evaluation() {
-    let design = resolve("module top; typedef enum { BUSY[3] } state_t; endmodule");
-    one_error(
-        &design,
-        &[
-            "t.sv:1:",
-            "range of enum literal `BUSY` requires constant evaluation",
-        ],
-    );
-    assert!(design.lookup(body(&design, "top"), "BUSY").is_none());
+fn enum_ranges_declare_each_literal_in_the_enclosing_scope() {
+    let design = resolve(concat!(
+        "package p; typedef enum {A[2], B[2:4], C[4:3], D[2:2], Last=C3+5} E; endpackage\n",
+        "module top; import p::*; initial $display(A0, A1, B2, B3, B4, C4, p::C3, D2, Last); endmodule",
+    ));
+    clean(&design);
+    let package = design.symbols_of(body(&design, "p"));
+    let literals = design.symbols_of(design.symbol(package["E"]).members.unwrap());
+    for name in ["A0", "A1", "B2", "B3", "B4", "C4", "C3", "D2", "Last"] {
+        let id = package[name];
+        assert_eq!(literals[name], id);
+        assert_eq!(design.symbol(id).kind, SymbolKind::EnumLiteral);
+        assert_eq!(design.symbol(id).name, name);
+        assert_eq!(target(&design, name), Target::Symbol(id));
+    }
+    assert_eq!(target(&design, "p::C3"), Target::Symbol(package["C3"]));
+    for absent in ["A", "A2", "B1", "C2", "D0"] {
+        assert!(!package.contains_key(absent));
+        assert!(!literals.contains_key(absent));
+    }
+}
+
+#[test]
+fn enum_range_errors_point_to_the_bound_or_conflicting_declaration() {
+    for (members, at, message) in [
+        ("A[0]", "[0]", "names no name"),
+        ("A[1+1]", "1+1", "shall be written with integral numbers"),
+        ("A[1:1'bx]", "1'bx", "shall be known"),
+        ("A[65537]", "[65537]", "declares at most 65536 names"),
+        ("A[2], A1", "A1", "`A1` is already declared"),
+        ("A1, A[2]", "A[2]", "`A1` is already declared"),
+        ("A[2:1], A[2:3]", "A[2:3]", "`A2` is already declared"),
+    ] {
+        let program = format!("module top; typedef enum {{{members}, Last}} E; endmodule");
+        error_at(&program, 1, at, &[message]);
+    }
 }
 
 #[test]
@@ -22598,11 +22624,11 @@ fn an_aggregate_a_base_typedef_gives_a_type_parameter_reports_its_declarations_o
             "d.f",
             "t.sv:2:21: error: `Z` is already declared in this scope as an enum literal; the first declaration is at 2:18",
         ),
-        // The range of an enum name is not expanded, which is reported once.
+        // A ranged declaration that generates no names is reported once.
         (
-            "enum {Z[2]}",
+            "enum {Z[0]}",
             "d.f",
-            "t.sv:2:19: error: expanding the range of enum literal `Z` requires constant evaluation",
+            "t.sv:2:19: error: the range of an enum name names no name",
         ),
         // A struct written as the type of a field declares its own members.
         (
@@ -33585,7 +33611,7 @@ fn a_dependent_class_override_reports_what_an_inline_argument_declares_once() {
     // class is named without the type parameter.
     let variable = "`z` is already declared in this scope as a variable";
     let literal = "`Z` is already declared in this scope as an enum literal";
-    let range = "expanding the range of enum literal `Z` requires constant evaluation";
+    let range = "the range of an enum name names no name";
     let program = |qualifier: &str, actual: &str, read: &str| {
         nested_type_actual::class_override(
             "type X",
@@ -33603,7 +33629,7 @@ fn a_dependent_class_override_reports_what_an_inline_argument_declares_once() {
         ),
         ("union packed {int z; int z;}", "a.u.h.f.z", "z;}", variable),
         ("enum {Z, Z}", "a.u.h.f", "Z}", literal),
-        ("enum {Z[2]}", "a.u.h.f", "[2]", range),
+        ("enum {Z[0]}", "a.u.h.f", "[0]", range),
         (
             ".X(struct packed {int z; int z;})",
             "a.u.h.f.z",
@@ -33629,6 +33655,7 @@ fn a_dependent_class_override_reports_what_an_inline_argument_declares_once() {
     }
     // A member declared once is the one a name read through the child names.
     for qualifier in ["T", "Outer"] {
+        clean(&resolve(&program(qualifier, "enum {Z[2]}", "a.Z0 + b.Z1")));
         let design = resolve(&program(
             qualifier,
             "struct packed {int z; int w;}",

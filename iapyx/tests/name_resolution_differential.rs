@@ -175,8 +175,7 @@
 //! Verilator 5.054 refuses a field or an enum name declared twice at its
 //! second declaration in each, where the resolver reports it once, which
 //! `aggregates_a_base_typedef_gives_a_type_parameter_agree_with_verilator`
-//! holds both to. It expands the range of an enum name (§6.19.2), which the
-//! resolver reports it does not; the same test holds each to its verdict.
+//! holds both to. Both expand a ranged enum name (§6.19.2).
 //!
 //! The programs with `::` after the name of a class (IEEE 1800 §8.7,
 //! §8.10, §8.25.1) have Verilator 5.054 as their one reference as well. It
@@ -630,6 +629,13 @@ use oracle_scratch::Scratch;
 
 /// Programs both references elaborate, so name resolution reports nothing.
 const ACCEPTED: &[(&str, &str)] = &[
+    (
+        "ranged_enum_literals_in_a_package",
+        concat!(
+            "package p; typedef enum {A[2], B[2:4], C[4:3]} E; endpackage\n",
+            "module top; import p::*; initial $display(A0, A1, B2, B3, B4, C4, p::C3); endmodule\n",
+        ),
+    ),
     (
         "inline_enum_return_declares_literals_in_the_module",
         concat!(
@@ -1324,6 +1330,16 @@ const ACCEPTED: &[(&str, &str)] = &[
 
 /// Programs both references refuse, and what name resolution says of each.
 const REJECTED: &[(&str, &str, &[&str])] = &[
+    (
+        "ranged_enum_literal_conflicts_with_a_written_name",
+        "module top; typedef enum {A[3], A2} E; endmodule\n",
+        &["`A2` is already declared in this scope as an enum literal"],
+    ),
+    (
+        "ranged_enum_literal_has_no_unsuffixed_name",
+        "module top; typedef enum {A[3]} E; initial $display(A); endmodule\n",
+        &["`A` is not declared"],
+    ),
     (
         "inline_enum_return_literal_is_not_a_function_local",
         concat!(
@@ -7207,9 +7223,7 @@ fn aggregates_given_to_type_parameters_agree_with_verilator() {
 /// Verilog 13.0 reading no class. In each of the three it refuses a field
 /// or an enum name declared twice at the second declaration, where the
 /// resolver reports it once, and both read a field of a struct whose fields
-/// differ. They disagree on `enum {Z[2]}`, where each is held to its own
-/// verdict: Verilator expands the range (§6.19.2), which the resolver
-/// reports it does not, once in each of the three.
+/// differ. Both accept the ranged literals in `enum {Z[2]}` (§6.19.2).
 #[test]
 fn aggregates_a_base_typedef_gives_a_type_parameter_agree_with_verilator() {
     type Verdicts = (&'static [&'static str], &'static [&'static str]);
@@ -7263,16 +7277,7 @@ fn aggregates_a_base_typedef_gives_a_type_parameter_agree_with_verilator() {
                 &["top.sv:2:21: error: `Z` is already declared in this scope as an enum literal; the first declaration is at 2:18"],
             ),
         ),
-        // Verilator expands the range (§6.19.2); the resolver does not yet.
-        (
-            "an_enum_name_with_a_range",
-            "enum {Z[2]}",
-            "d.f",
-            (
-                &[],
-                &["top.sv:2:19: error: expanding the range of enum literal `Z` requires constant evaluation"],
-            ),
-        ),
+        ("an_enum_name_with_a_range", "enum {Z[2]}", "d.f", (&[], &[])),
         (
             "a_struct_whose_fields_differ",
             "struct packed {int z; int w;}",
