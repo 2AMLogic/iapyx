@@ -22,16 +22,19 @@
 #[path = "memfile_differential/cases.rs"]
 mod cases;
 mod differential_common;
+#[path = "differential_common/run.rs"]
+mod run;
 #[path = "../../tools/oracle/scratch.rs"]
 mod scratch;
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use cases::{cases, Case};
 use iapyx_value::Vec4;
+use run::Program;
 use scratch::Scratch;
 
 /// The testbench that runs `indices` of `table`: one memory a case, each
@@ -68,79 +71,14 @@ fn module(table: &[Case], indices: &[usize], inputs: &Path, one: bool) -> String
     source
 }
 
-fn output(command: &mut Command) -> Output {
-    command.output().expect("run a reference")
-}
-
-fn text(out: &Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    )
-}
-
-/// A reference built to run `source`: the program to run.
-fn build(simulator: &str, dir: &Path, stem: &str, source: &str) -> PathBuf {
-    let file = dir.join(format!("{stem}.sv"));
-    fs::write(&file, source).expect("the source");
-    if simulator == "iverilog" {
-        let program = dir.join(format!("{stem}.vvp"));
-        let compiled = output(
-            Command::new("iverilog")
-                .arg("-g2012")
-                .arg("-o")
-                .arg(&program)
-                .arg(&file),
-        );
-        assert!(
-            compiled.status.success(),
-            "iverilog failed:\n{}",
-            String::from_utf8_lossy(&compiled.stderr)
-        );
-        program
-    } else {
-        let objects = dir.join(format!("obj_{stem}"));
-        let built = output(
-            Command::new("verilator")
-                .args([
-                    "--binary",
-                    "-j",
-                    "2",
-                    "-Wno-fatal",
-                    "-Wno-lint",
-                    "-Wno-style",
-                ])
-                .arg("--Mdir")
-                .arg(&objects)
-                .args(["-o", "model"])
-                .arg(&file)
-                .current_dir(dir),
-        );
-        assert!(
-            built.status.success(),
-            "verilator failed:\n{}",
-            text(&built)
-        );
-        objects.join("model")
-    }
-}
-
 /// Runs `program`, with a `+case=N` argument for one case of a testbench
 /// built to run one case at a time.
-fn run(simulator: &str, program: &Path, dir: &Path, case: Option<usize>) -> Output {
-    let mut command = if simulator == "iverilog" {
-        let mut command = Command::new("vvp");
-        command.arg("-n").arg(program);
-        command
-    } else {
-        Command::new(program)
-    };
-    command.current_dir(dir);
+fn run_case(program: &Program, case: Option<usize>) -> Output {
+    let mut command = program.command();
     if let Some(case) = case {
         command.arg(format!("+case={case}"));
     }
-    output(&mut command)
+    command.output().expect("run a reference")
 }
 
 /// What a reference printed: the word at each address of each case.
@@ -231,17 +169,17 @@ fn the_reader_loads_what_the_references_load() {
         let stops = |index: usize| table[index].stops.is_some_and(|(s, _)| s == simulator);
         let runs: Vec<usize> = (0..table.len()).filter(|&index| !stops(index)).collect();
         let halted: Vec<usize> = (0..table.len()).filter(|&index| stops(index)).collect();
-        let program = build(
+        let program = run::build(
             simulator,
             &dir,
             "runs",
             &module(&table, &runs, inputs, false),
         );
-        let out = run(simulator, &program, &dir, None);
+        let out = run_case(&program, None);
         assert!(
             out.status.success(),
             "{simulator} stopped in the testbench, on a case the table says it runs:\n{}",
-            text(&out)
+            run::text(&out)
         );
         let found = printed(&out.stdout);
         for &index in &runs {
@@ -251,14 +189,14 @@ fn the_reader_loads_what_the_references_load() {
             }
         }
         if !halted.is_empty() {
-            let bench = build(
+            let bench = run::build(
                 simulator,
                 &dir,
                 "halts",
                 &module(&table, &halted, inputs, true),
             );
             for &index in &halted {
-                let out = run(simulator, &bench, &dir, Some(index));
+                let out = run_case(&bench, Some(index));
                 let why = table[index].stops.expect("a stopping case").1;
                 if out.status.success() {
                     failures.push(format!(

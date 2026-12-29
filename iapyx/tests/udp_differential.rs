@@ -31,13 +31,14 @@
 #[path = "udp_common/mod.rs"]
 mod common;
 mod differential_common;
+#[path = "differential_common/run.rs"]
+mod run;
 #[path = "../../tools/oracle/scratch.rs"]
 mod scratch;
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
 
 use common::{priority, DFF, LATCH, MUX, NOTIFIER};
 use iapyx::design::Udp;
@@ -358,48 +359,10 @@ fn printed(stdout: &str) -> Printed {
 /// Builds `source` with `simulator` and runs it: the standard output, or
 /// the diagnostics of a build that fails.
 fn run(simulator: &str, dir: &Path, source: &str) -> Result<String, String> {
-    let file = dir.join("top.v");
-    fs::write(&file, source).expect("the source");
-    let text = |out: Output| {
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )
-    };
-    let mut build = Command::new("iverilog");
-    let mut program = Command::new("vvp");
-    if simulator == "iverilog" {
-        let compiled = dir.join("top.vvp");
-        build.args(["-g2012", "-o"]).arg(&compiled).arg(&file);
-        program.arg("-n").arg(&compiled);
-    } else {
-        let objects = dir.join("obj");
-        build = Command::new("verilator");
-        build
-            .args([
-                "--binary",
-                "--timing",
-                "-j",
-                "2",
-                "-Wno-fatal",
-                "-Wno-lint",
-                "-Wno-style",
-                "--Mdir",
-            ])
-            .arg(&objects)
-            .args(["-o", "model"])
-            .arg(&file)
-            .current_dir(dir);
-        program = Command::new(dir.join("obj").join("model"));
-    }
-    let built = build.output().expect("run the reference");
-    if !built.status.success() {
-        return Err(text(built));
-    }
-    let ran = program.output().expect("run the model");
+    let program = run::try_build(simulator, dir, "top", source).map_err(|out| run::text(&out))?;
+    let ran = program.command().output().expect("run the model");
     if !ran.status.success() {
-        return Err(text(ran));
+        return Err(run::text(&ran));
     }
     Ok(String::from_utf8_lossy(&ran.stdout).into_owned())
 }

@@ -15,13 +15,12 @@
 #[path = "display_differential/cases.rs"]
 mod cases;
 mod differential_common;
+#[path = "differential_common/run.rs"]
+mod run;
 #[path = "../../tools/oracle/scratch.rs"]
 mod scratch;
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::Path;
-use std::process::Command;
 
 use cases::{calls, Call};
 use iapyx::format::{display, Argument, Context, Formatted};
@@ -85,45 +84,6 @@ fn module(calls: &[Call], built: &BTreeSet<usize>) -> String {
     }
     source.push_str("    $write(\"@@end@@\");\n  end\nendmodule\n");
     source
-}
-
-fn output(command: &mut Command) -> Vec<u8> {
-    let out = command.output().expect("run a reference");
-    assert!(
-        out.status.success(),
-        "{command:?} failed:\n{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    out.stdout
-}
-
-fn run(simulator: &str, dir: &Path, source: &str) -> Vec<u8> {
-    let file = dir.join(format!("{simulator}.sv"));
-    fs::write(&file, source).expect("the source");
-    if simulator == "iverilog" {
-        let program = dir.join("cases.vvp");
-        output(
-            Command::new("iverilog")
-                .arg("-g2012")
-                .arg("-o")
-                .arg(&program)
-                .arg(&file),
-        );
-        output(Command::new("vvp").arg("-n").arg(&program))
-    } else {
-        let objects = dir.join("obj");
-        output(
-            Command::new("verilator")
-                .args(["--binary", "--timing", "-j", "2"])
-                .args(["-Wno-fatal", "-Wno-lint", "-Wno-style", "--Mdir"])
-                .arg(&objects)
-                .args(["-o", "model"])
-                .arg(&file)
-                .current_dir(dir),
-        );
-        output(&mut Command::new(objects.join("model")))
-    }
 }
 
 /// What a reference printed for each case: the bytes after its marker up to
@@ -318,7 +278,8 @@ fn the_formatter_writes_what_the_references_write() {
         let built: BTreeSet<usize> = (0..calls.len())
             .filter(|&index| not_built(simulator, &calls[index]).is_none())
             .collect();
-        let printed = run(simulator, work.path(), &module(&calls, &built));
+        let program = run::build(simulator, work.path(), simulator, &module(&calls, &built));
+        let printed = run::stdout(&mut program.command());
         let mut used = BTreeSet::new();
         let mut compared = 0;
         for (index, reference) in split(&printed, &built) {
