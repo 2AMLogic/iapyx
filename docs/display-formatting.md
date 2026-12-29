@@ -151,9 +151,12 @@ every argument is constant. `%m` writes the generate block or instance it
 stands in, followed by the function's name inside a constant function. A time
 literal and `%t` are read in the time scale of that scope. `%t` has no
 `$timeformat` to read, and takes the precision of the scope, not the finest
-precision of the design. A conversion that cannot be rendered is an error. An
-argument left over is written as it is, without the warning §21.3.3 asks for:
-constant evaluation has no warnings yet.
+precision of the design. A conversion that cannot be rendered is an error: one
+with no argument, with an argument or flags it does not take, with an unknown
+letter, or one not supported there. A `%` that ends the format is written as
+`%`, and a width or precision past the limit is held to it; both give a value.
+An argument left over is written as it is, without the warning §21.3.3 asks
+for. None of these has a warning: constant evaluation has none yet.
 
 IEEE 1800-2017 §11.2.1 allows calls of constant system functions, and no
 clause consulted for this change says whether `$sformatf` is one. iapyx
@@ -175,11 +178,14 @@ when a record excuses no case.
 | A literal after the format of `$sformatf`, or of `$sformat` | Verilator reads it as a format, and so does Icarus Verilog in `$sformatf` | §21.3.3: only the format argument is one |
 | Arguments left over in `$sformat` | Icarus Verilog drops them | §21.3.3 asks for a warning and leaves the text open |
 | A constant shorter than its packed type | Verilator gives 0 | §5.9: zero filled on the left |
+| A `%` that ends the format | Verilator drops it from a constant | It is written, as Icarus Verilog writes it in `$sformat` |
+| A width past 65536 | Verilator applies all of it | The limit on a field, above |
+| `%h` of a 64-bit variable given `$sformatf("a")` | Verilator writes `61`, without the leading zeros | All 16 digits (IEEE 1364-2005 §17.1.1.3) |
 
 What a reference does not build, and so is not compared there:
 
-- Icarus Verilog: any constant `$sformatf`, and the string of `$sformatf`
+- Icarus Verilog 13.0: any constant `$sformatf`, and the string of `$sformatf`
   assigned to a packed variable without a cast.
 - Verilator: a constant `$sformatf` with a format that is not a literal, with
   `%m`, or longer than its packed type, and the string of `$sformatf` assigned
-  to a packed variable.
+  to a packed variable of 20 or 16 bits (it does at 64).

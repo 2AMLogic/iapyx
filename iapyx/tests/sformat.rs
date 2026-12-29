@@ -205,6 +205,23 @@ endmodule
 }
 
 #[test]
+fn a_constant_sformatf_takes_text_that_is_complete_despite_a_problem() {
+    let found = systemverilog(
+        r#"module top;
+  localparam string P = $sformatf("ab%");
+  localparam string W = $sformatf("%70000d", 1);
+  localparam string R = $sformatf("%.2000f", 1.0);
+endmodule
+"#,
+    );
+    assert!(!found.has_errors(), "{}", found.render());
+    assert_string(&found, "top.P", "ab%");
+    // The width and the precision are held to their limits.
+    assert_string(&found, "top.W", &format!("{}1", " ".repeat(65535)));
+    assert_string(&found, "top.R", &format!("{:.1024}", 1.0));
+}
+
+#[test]
 fn a_constant_sformatf_that_cannot_be_evaluated_says_why() {
     let cases = [
         ("$sformatf(\"%0d\", v)", "`v` is a variable"),

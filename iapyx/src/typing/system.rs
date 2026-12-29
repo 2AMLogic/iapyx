@@ -13,7 +13,6 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{Diagnostic, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
-use crate::design::Scale;
 use crate::format::{self, Argument};
 use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType};
 use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
@@ -538,7 +537,8 @@ impl BitQuery {
     }
 
     /// `$countbits` and each of these system functions has a bare identifier
-    /// and no `with` clause (IEEE 1800-2017 syntax 20-9).
+    /// and no `with` clause (IEEE 1800-2017 syntax 20-9). The array queries
+    /// and `$sformatf` are held to the same form and language through this.
     pub(crate) fn validate_call(
         callee: &ast::PathExpr,
         call: Option<&ast::Call>,
@@ -818,17 +818,6 @@ fn literal_bytes(arg: &ast::Arg) -> Vec<u8> {
     }
 }
 
-/// The power of ten of a time unit or precision in seconds: `-8` for 10ns.
-fn power_of_ten(scale: Scale) -> i8 {
-    let magnitude = match scale.magnitude {
-        100.. => 2,
-        10.. => 1,
-        _ => 0,
-    };
-    // The units run from seconds to femtoseconds, so this fits.
-    (scale.unit.exponent() + magnitude) as i8
-}
-
 impl Evaluator<'_> {
     pub(crate) fn system_function(
         &mut self,
@@ -972,7 +961,8 @@ impl Evaluator<'_> {
     /// [`format::sformat`] gives of its arguments (IEEE 1800-2017 §21.3.3),
     /// with the scope and the time scale of the caller. It has a value where
     /// every argument is constant. A conversion that cannot be rendered is an
-    /// error: a constant has nowhere to leave a warning.
+    /// error. A trailing `%` and a field held to the limit are rendered, and
+    /// have no warning: a constant has nowhere to leave one.
     fn sformatf(
         &mut self,
         callee: &ast::PathExpr,
@@ -1058,22 +1048,35 @@ impl Evaluator<'_> {
                 base: format::Base::Decimal,
                 scope: scope.as_deref(),
                 library: None,
-                time_unit: power_of_ten(time_scale.unit),
-                time_precision: power_of_ten(time_scale.precision),
+                time_unit: time_scale.unit.exponent() as i8,
+                time_precision: time_scale.precision.exponent() as i8,
                 time_format: None,
             },
         );
-        if !formatted.diagnostics.is_empty() {
-            for diagnostic in formatted.diagnostics {
-                if diagnostic.problem == format::Problem::Unsupported {
+        let mut rendered = true;
+        for diagnostic in &formatted.diagnostics {
+            // Every problem is named, so that a new one has to be placed.
+            match diagnostic.problem {
+                // The text is complete: the `%` is in it, and the field has
+                // the width or precision of the limit.
+                format::Problem::TrailingPercent | format::Problem::TooLarge => continue,
+                format::Problem::Unsupported => {
                     let conversion = String::from_utf8_lossy(&diagnostic.conversion);
                     self.diags
                         .unsupported(range, format!("`{conversion}` in a constant `$sformatf`"));
-                } else {
+                }
+                // A stand-in such as `<%d>` is in the text.
+                format::Problem::MissingArgument
+                | format::Problem::UnknownConversion
+                | format::Problem::Malformed
+                | format::Problem::Incompatible => {
                     self.diags
                         .error(range, format!("`$sformatf`: {diagnostic}"));
                 }
             }
+            rendered = false;
+        }
+        if !rendered {
             return Evaluated::error();
         }
         Evaluated::new(

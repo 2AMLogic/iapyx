@@ -103,9 +103,8 @@ struct Call {
     /// Writes what the destination holds.
     print: String,
     ours: Vec<u8>,
-    /// Icarus Verilog does not assign the string of `$sformatf` to a packed
-    /// destination without a cast.
-    icarus_builds: bool,
+    task: &'static str,
+    destination: Destination,
 }
 
 /// The value of a packed destination as `%h` writes it.
@@ -175,7 +174,8 @@ fn calls() -> Vec<Call> {
                     statement,
                     print,
                     ours,
-                    icarus_builds: task != "sformatf" || matches!(destination, Destination::String),
+                    task,
+                    destination,
                 });
             }
         }
@@ -206,7 +206,7 @@ const fn constant(
     }
 }
 
-const CONSTANTS: [Constant; 10] = [
+const CONSTANTS: [Constant; 12] = [
     constant("number", "string", "$sformatf(\"%0d\", 42)", true),
     constant(
         "mixed",
@@ -223,6 +223,8 @@ const CONSTANTS: [Constant; 10] = [
         true,
     ),
     constant("timed", "string", "$sformatf(\"%0.1f\", 1.5us)", true),
+    constant("trailing", "string", "$sformatf(\"ab%\")", true),
+    constant("wide", "string", "$sformatf(\"%70000d\", 1)", true),
     constant("variable", "string", "$sformatf(F, 7)", false),
     constant("cut", "logic [19:0]", "$sformatf(\"abcd\")", false),
     constant("filled", "logic [63:0]", "$sformatf(\"ab\")", true),
@@ -408,6 +410,11 @@ const RECORDS: &[(&str, &str, &str)] = &[
     ),
     (
         "verilator",
+        "sformatf short w",
+        "writes `%h` of the packed variable without its leading zeros",
+    ),
+    (
+        "verilator",
         "* extra *",
         "reads a literal left over as a format",
     ),
@@ -416,6 +423,8 @@ const RECORDS: &[(&str, &str, &str)] = &[
         "filled",
         "gives zero for a text shorter than the packed type",
     ),
+    ("verilator", "trailing", "drops a `%` that ends the format"),
+    ("verilator", "wide", "applies a width past the limit"),
     ("verilator", "nul_c", "keeps a zero byte in a string"),
     ("verilator", "nul_u", "keeps a zero byte in a string"),
     (
@@ -431,7 +440,10 @@ fn destinations_and_constants_hold_what_the_references_hold() {
     let module = |simulator: &str| {
         let mut module =
             format!("module top;\n{DECLARATIONS}  initial begin\n    f = \"{VARIABLE}\";\n");
-        for call in calls.iter().filter(|call| built(simulator, call)) {
+        for call in calls
+            .iter()
+            .filter(|call| built(simulator, call.task, call.destination))
+        {
             module.push_str(&format!(
                 "    {} $write(\"{}=\"); {} $fflush; $write(\"\\n\"); $fflush;\n",
                 call.statement, call.label, call.print
@@ -449,9 +461,21 @@ fn destinations_and_constants_hold_what_the_references_hold() {
         let mut references = printed(simulator, work.path(), "destinations", &module(simulator));
         let mut expected: Vec<(&String, &Vec<u8>)> = calls
             .iter()
-            .filter(|call| built(simulator, call))
+            .filter(|call| built(simulator, call.task, call.destination))
             .map(|call| (&call.label, &call.ours))
             .collect();
+        // What it does not build, so that a release that does is seen.
+        for (name, destination) in DESTINATIONS {
+            if built(simulator, "sformatf", destination) {
+                continue;
+            }
+            let source = format!(
+                "module top;\n{DECLARATIONS}  initial {name} = $sformatf(\"%0d\", 42);\nendmodule\n"
+            );
+            if build(simulator, work.path(), "refused", &source).is_ok() {
+                failures.push(format!("{simulator} builds now; compare it:\n{source}"));
+            }
+        }
         if simulator == "iverilog" {
             // Icarus Verilog does not take `$sformatf` as a constant.
             let source =
@@ -514,9 +538,14 @@ fn destinations_and_constants_hold_what_the_references_hold() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-fn built(simulator: &str, call: &Call) -> bool {
-    let _ = simulator;
-    call.icarus_builds
+/// Whether a reference takes the call of a task into a destination. Without
+/// a cast, Icarus Verilog assigns the string of `$sformatf` to no packed
+/// destination, and Verilator only to one wider than 32 bits.
+fn built(simulator: &str, task: &str, destination: Destination) -> bool {
+    match destination {
+        Destination::Packed(width) if task == "sformatf" => simulator == "verilator" && width > 32,
+        _ => true,
+    }
 }
 
 /// Whether a label matches a pattern of as many words, a `*` ending a word
