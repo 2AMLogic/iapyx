@@ -154,6 +154,7 @@ dependencies = [
  "iapyx-preproc",
  "iapyx-syntax",
  "iapyx-value",
+ "proptest",
  "rustix",
  "serde",
  "serde_json",
