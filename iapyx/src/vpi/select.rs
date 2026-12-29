@@ -14,7 +14,7 @@ struct Shape<'d> {
     dims: Vec<Dim>,
 }
 
-/// A [`Handle::Select`] or a [`Handle::Part`] read against its design.
+/// A net or variable, or a selection of it, read against its design.
 struct Selection<'d> {
     shape: Shape<'d>,
     object: ObjectId,
@@ -26,6 +26,14 @@ struct Selection<'d> {
 impl Selection<'_> {
     fn unpacked(&self) -> usize {
         self.shape.ty.unpacked.len()
+    }
+
+    fn indexed(&self, depth: usize, offset: u64) -> Option<Handle> {
+        Some(Handle::Select {
+            object: self.object,
+            packed_depth: depth.checked_signed_diff(self.unpacked())?,
+            offset,
+        })
     }
 
     fn is_array(&self) -> bool {
@@ -50,21 +58,16 @@ impl<'d> Lookup<'d> {
     /// an index out of bounds, and for what has no dimension left or is no
     /// net or variable.
     pub fn index(&self, handle: Handle, index: i64) -> Option<Handle> {
-        let (object, depth, offset) = position(handle)?;
-        let shape = self.shape(object)?;
-        let dim = *shape.dims.get(depth)?;
+        let selection = self.indexable(handle)?;
+        let dim = *selection.shape.dims.get(selection.depth)?;
         if !dim.range().contains(&index) {
             return None;
         }
-        let offset = offset
+        let offset = selection
+            .offset
             .checked_mul(u64::try_from(dim.size()).ok()?)?
             .checked_add(index.abs_diff(*dim.range().start()))?;
-        Some(Handle::Select {
-            object,
-            depth: u32::try_from(depth + 1).ok()?,
-            offset,
-            array: depth + 1 < shape.ty.unpacked.len(),
-        })
+        selection.indexed(selection.depth + 1, offset)
     }
 
     /// `vpi_handle_by_multi_index`: the indices one after another, leftmost
@@ -95,30 +98,24 @@ impl<'d> Lookup<'d> {
         let below = consumed.iter().try_fold(1u64, |count, dim| {
             count.checked_mul(u64::try_from(dim.size()).ok()?)
         })?;
-        Some(Handle::Select {
-            object: selection.object,
-            depth: u32::try_from(depth).ok()?,
-            offset: selection.offset / below,
-            array: depth < selection.unpacked(),
-        })
+        selection.indexed(depth, selection.offset / below)
     }
 
     /// The part select `[left:right]` of what `handle` is. The unpacked
     /// dimensions must be consumed, both bounds be in the dimension and they
     /// run in its direction (IEEE 1800-2017 §11.5.1).
     fn part(&self, handle: Handle, left: i64, right: i64) -> Option<Handle> {
-        let (object, depth, offset) = position(handle)?;
-        let shape = self.shape(object)?;
-        let dim = *shape.dims.get(depth)?;
+        let selection = self.indexable(handle)?;
+        let dim = *selection.shape.dims.get(selection.depth)?;
         let inside = dim.range().contains(&left) && dim.range().contains(&right);
         let directed = left == right || (left < right) == dim.is_ascending();
-        if depth < shape.ty.unpacked.len() || !inside || !directed {
+        if !inside || !directed {
             return None;
         }
         Some(Handle::Part {
-            object,
-            depth: u32::try_from(depth).ok()?,
-            offset,
+            object: selection.object,
+            packed_depth: selection.depth.checked_sub(selection.unpacked())?,
+            offset: selection.offset,
             left,
             right,
         })
@@ -156,27 +153,45 @@ impl<'d> Lookup<'d> {
         Some(Shape { ty, is_net, dims })
     }
 
-    /// Reads a selection, `None` for another handle and for one that is not
-    /// of this design.
+    /// A whole object or indexed selection can take a further index or part.
+    fn indexable(&self, handle: Handle) -> Option<Selection<'d>> {
+        match handle {
+            Handle::Object(object) => Some(Selection {
+                shape: self.shape(object)?,
+                object,
+                depth: 0,
+                offset: 0,
+                part: None,
+            }),
+            Handle::Select { .. } => self.selection(handle),
+            _ => None,
+        }
+    }
+
+    /// Reads a selection, `None` for another handle or an invalid depth.
     fn selection(&self, handle: Handle) -> Option<Selection<'d>> {
-        let (object, depth, offset, part) = match handle {
+        let (object, packed_depth, offset, part) = match handle {
             Handle::Select {
                 object,
-                depth,
+                packed_depth,
                 offset,
-                ..
-            } => (object, depth, offset, None),
+            } => (object, packed_depth, offset, None),
             Handle::Part {
                 object,
-                depth,
+                packed_depth,
                 offset,
                 left,
                 right,
-            } => (object, depth, offset, Some(Dim::new(left, right))),
+            } => (
+                object,
+                isize::try_from(packed_depth).ok()?,
+                offset,
+                Some(Dim::new(left, right)),
+            ),
             _ => return None,
         };
         let shape = self.shape(object)?;
-        let depth = usize::try_from(depth).ok()?;
+        let depth = shape.ty.unpacked.len().checked_add_signed(packed_depth)?;
         (depth <= shape.dims.len()).then_some(Selection {
             shape,
             object,
@@ -305,20 +320,6 @@ impl<'d> Lookup<'d> {
             indices.push(part.to_string());
         }
         Ok(indices.concat())
-    }
-}
-
-/// The object a selection starts from, with the indices consumed.
-fn position(handle: Handle) -> Option<(ObjectId, usize, u64)> {
-    match handle {
-        Handle::Object(object) => Some((object, 0, 0)),
-        Handle::Select {
-            object,
-            depth,
-            offset,
-            ..
-        } => Some((object, usize::try_from(depth).ok()?, offset)),
-        _ => None,
     }
 }
 

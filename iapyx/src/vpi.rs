@@ -53,22 +53,21 @@ pub enum Handle {
     /// One declared dimension of an object, counted from the leftmost over
     /// the unpacked dimensions and then the packed ones.
     Range { object: ObjectId, dimension: usize },
-    /// An element, a slice or a bit of a net or a variable: what the first
-    /// `depth` indices select. [`Lookup::index`] makes one.
+    /// An element, a slice or a bit of a net or a variable. [`Lookup::index`]
+    /// makes one.
     Select {
         object: ObjectId,
-        /// The indices consumed, unpacked dimensions first.
-        depth: u32,
-        /// Where the selection is among all of this depth, row by row.
+        /// The number of packed indices consumed. A negative depth counts
+        /// how many unpacked dimensions still remain (`-1` for the last).
+        packed_depth: isize,
+        /// Row-major offset among the selections at this depth.
         offset: u64,
-        /// Whether unpacked dimensions remain, so that it holds no value.
-        array: bool,
     },
-    /// A part select `[left:right]` of the dimension that follows the `depth`
-    /// consumed indices. [`Lookup::find`] makes one.
+    /// A part select `[left:right]` of the dimension that follows the
+    /// consumed packed indices. [`Lookup::find`] makes one.
     Part {
         object: ObjectId,
-        depth: u32,
+        packed_depth: usize,
         offset: u64,
         left: i64,
         right: i64,

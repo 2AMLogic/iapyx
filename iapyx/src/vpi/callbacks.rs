@@ -217,7 +217,9 @@ impl<T: Clone> Registry<T> {
                     .map_err(RegisterError::Handle)?
                 {
                     object @ (Handle::Object(_)
-                    | Handle::Select { array: false, .. }
+                    | Handle::Select {
+                        packed_depth: 0.., ..
+                    }
                     | Handle::Part { .. }) => Wait::Value(object),
                     _ => return Err(RegisterError::NoValue),
                 }

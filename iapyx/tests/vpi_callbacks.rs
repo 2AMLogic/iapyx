@@ -479,46 +479,52 @@ fn the_probe_replays_as_icarus_records_it_but_for_the_ties() {
 
 #[test]
 fn words_parts_and_bits_have_handles_and_value_changes() {
-    let text = "module top; reg [7:0] mem [0:1][0:1]; wire [7:0] w; endmodule\n";
-    let unit = SourceUnit::file("top.v", Arc::from(text));
-    let source = SourceFile::with_source(iapyx_syntax::parse(text), unit);
+    let text = read("tools/vpi-index/top.v");
+    let tree = iapyx_syntax::Language::SystemVerilog.parse(&text);
+    let source = SourceFile::with_source(tree, SourceUnit::file("top.v", Arc::from(text)));
     let elaborated = elaborate(vec![source], None);
     let lookup = Lookup::new(&elaborated.design);
-    let mut registry = Reg::new();
-    let names = [
-        "top.mem[1][0]",
-        "top.mem[1][0][5:2]",
-        "top.mem[1][0][7]",
-        "top.w[5:2]",
-        "top.w[0]",
+    let top = lookup.find(None, "top");
+    let relative = |name| lookup.find(top, name).unwrap();
+    let grid = relative("grid");
+    let word = lookup.multi_index(grid, &[1, 0]).unwrap();
+    let bit = lookup.index(word, 0).unwrap();
+
+    // Register by full name and deliver through another lookup route. The
+    // grid slice, word and bit have the same flat offset at different depths.
+    let selections = [
+        ("top.grid[1][0]", lookup.parent(bit).unwrap()),
+        ("top.grid[1][0][1:0]", relative("grid[1][0][1:0]")),
+        ("top.grid[1][0][0]", bit),
+        (
+            "top.packed2[0]",
+            lookup.index(relative("packed2"), 0).unwrap(),
+        ),
+        ("top.wbus[5:2]", relative("wbus[5:2]")),
+        ("top.wbus[0]", lookup.index(relative("wbus"), 0).unwrap()),
     ];
-    let held = names.map(|name| {
-        let (handle, token) = object(&mut registry, &lookup, name);
-        // The same selection by another route is the same handle.
-        assert_eq!(registry.handles().resolve(token), Ok(handle));
-        assert_eq!(registry.handles_mut().object(handle), token);
+    let mut registry = Reg::new();
+    let held = selections.map(|(name, changed)| {
+        let (_, token) = object(&mut registry, &lookup, name);
+        assert_eq!(registry.handles().resolve(token), Ok(changed), "{name}");
+        assert_eq!(registry.handles_mut().object(changed), token, "{name}");
         let callback = add(&mut registry, Trigger::ValueChange(token), name);
-        (handle, callback)
+        (name, changed, callback)
     });
-    let mem = lookup.find(None, "top.mem").unwrap();
-    assert_eq!(
-        lookup.multi_index(mem, &[1, 0]),
-        Some(held[0].0),
-        "by index and by name"
-    );
-    for (name, (handle, callback)) in names.iter().zip(held) {
-        registry.value_changed(handle);
-        assert_eq!(drain(&mut registry), [*name]);
+    for (name, changed, callback) in held {
+        registry.value_changed(changed);
+        assert_eq!(drain(&mut registry), [name]);
         assert_eq!(registry.remove(callback), Ok(Removal::Removed));
-        registry.value_changed(handle);
+        registry.value_changed(changed);
         assert!(drain(&mut registry).is_empty());
     }
 
     // A slice of an array and a range hold no value.
-    let range = lookup.iterate(Some(held[0].0), Relation::Range).next();
-    for handle in [lookup.find(None, "top.mem[1]"), range] {
-        let token = registry.handles_mut().object(handle.unwrap());
-        assert_eq!(registry.handles().resolve(token), Ok(handle.unwrap()));
+    let slice = lookup.index(grid, 1).unwrap();
+    let range = lookup.iterate(Some(word), Relation::Range).next().unwrap();
+    for handle in [slice, range] {
+        let token = registry.handles_mut().object(handle);
+        assert_eq!(registry.handles().resolve(token), Ok(handle));
         assert_eq!(
             registry.register(Trigger::ValueChange(token), "v"),
             Err(RegisterError::NoValue)

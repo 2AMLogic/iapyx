@@ -12,10 +12,10 @@ cd "$work"
 # model would take for its own.
 mkdir icarus
 (cd icarus && iverilog-vpi -DNO_MULTI_INDEX "$here/probe.c") >build.log
-iverilog -g2012 -o probe.vvp "$here/top.sv"
+iverilog -g2012 -o probe.vvp "$here/top.v"
 verilator --cc --exe --build -j 2 --vpi --public-flat-rw --timing -Wno-fatal \
     --top-module top --Mdir obj -o model \
-    "$here/top.sv" "$here/main.cpp" "$here/probe.c" >>build.log
+    "$here/top.v" "$here/main.cpp" "$here/probe.c" >>build.log
 
 record() {
     out=$1

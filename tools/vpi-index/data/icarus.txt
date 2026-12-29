@@ -123,5 +123,5 @@ watch bus 7 by index: refused
 watch wbus 5 by index: refused
 changed mem[3]
 changed mem[3]
-./top.sv:27: $finish called at 2 (1s)
+./top.v:27: $finish called at 2 (1s)
 exit 0

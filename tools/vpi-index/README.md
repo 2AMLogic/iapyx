@@ -8,7 +8,7 @@ for the rules of `iapyx::vpi::Lookup`. The results are discussed in
 | File | Purpose |
 |---|---|
 | `probe.c` | the VPI application: asks and prints each answer |
-| `top.sv` | the design it runs on |
+| `top.v` | the design it runs on |
 | `main.cpp` | the Verilator main loop |
 | `run.sh` | builds the probe for both references and records the runs |
 | `data/` | the recorded output, one file for each simulator |
