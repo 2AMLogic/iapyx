@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-28T20:49:31Z (snapshot; compare against live labels)_
+_Generated: 2026-12-29T14:32:07Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -27,20 +27,19 @@ _None._
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
-- **#1203**: Evaluate timing checks from event times, with the notifier toggle
-- **#1205**: Evaluate the built-in gate and switch primitives on four-state inputs and strengths
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
+- **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 
 ## Issues with Open PRs (Not Dispatchable)
 
 `loom:issue` issues an open linked PR already holds — native admission would refuse them (`OPEN_PR`); listed with the PR and its stage, not counted above.
 
-- **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces — open PR #1210 (in review)
+_None._
 
 ## In Progress
 
@@ -48,29 +47,23 @@ Issues currently being built (`loom:building`).
 
 - **#18**: [Epic #17] Architecture note: the kernel
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
-- **#1190**: Evaluate user-defined primitive tables on four-state inputs
-- **#1198**: Re-evaluate expressions that depend on a specparam an SDF LABEL annotates
-- **#1203**: Evaluate timing checks from event times, with the notifier toggle
-- **#1205**: Evaluate the built-in gate and switch primitives on four-state inputs and strengths
-- **#1206**: Implement $random and the $dist_ functions with the algorithm of the standard
-- **#1209**: SDF SETUPHOLD and RECREM do not annotate separately declared setup/hold and recovery/removal checks
+- **#1261**: A nettype name used as a value or a type-query operand is not reported (§6.6.7)
+- **#1268**: Write the $date and $version header sections in the four-state VCD writer
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#1194**: Evaluate the tables of user-defined primitives on four-state inputs
 - **#1200**: feat(elab): hold a cycle delay on the drive of a clocking block signal
-- **#1210**: names: the label after endgroup, endsequence, endproperty and endclocking names what it closes
-- **#1213**: Evaluate timing checks from event times, with the notifier toggle
-- **#1214**: Evaluate the built-in gate and switch primitives on four-state inputs and strengths
-- **#1216**: fix(sdf): annotate the separate checks from SETUPHOLD and RECREM
+- **#1270**: names: report a member after $signed and $unsigned
+- **#1271**: vcd: write the $date and $version header sections
+- **#1272**: names: report a nettype name used as a value or a type-query operand (§6.6.7)
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides), and PRs marked `*(draft: not queued)*` are drafts the Champion queue skips.
 
-- **#1217**: Implement explicitly seeded Verilog random distributions — closes #1206
+_None._
 
 ## Proposed
 
@@ -79,14 +72,8 @@ Issues carrying `loom:curated`.
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
-- **#1190**: Evaluate user-defined primitive tables on four-state inputs *(curated)*
-- **#1197**: Diagnose illegal tables of user-defined primitives (conflicting rows, all-x row with a known output) *(curated)* *(held)*
-- **#1198**: Re-evaluate expressions that depend on a specparam an SDF LABEL annotates *(curated)*
-- **#1203**: Evaluate timing checks from event times, with the notifier toggle *(curated)*
-- **#1205**: Evaluate the built-in gate and switch primitives on four-state inputs and strengths *(curated)*
-- **#1206**: Implement $random and the $dist_ functions with the algorithm of the standard *(curated)*
-- **#1209**: SDF SETUPHOLD and RECREM do not annotate separately declared setup/hold and recovery/removal checks *(curated)*
-- **#1211**: Evaluate negative timing check limits, timecheck conditions, the skew checks and $nochange *(curated)* *(held)*
+- **#1261**: A nettype name used as a value or a type-query operand is not reported (§6.6.7) *(curated)*
+- **#1268**: Write the $date and $version header sections in the four-state VCD writer *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -105,13 +92,13 @@ _None._
 |------|-------|
 | Operator merge-risk holds | 0 |
 | Very important | 0 |
-| Important | 5 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
-| In Progress (`loom:building`) | 8 |
+| Important | 3 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 2 |
+| In Progress (`loom:building`) | 4 |
 | Held, no other bucket | 3 |
-| PRs awaiting review | 6 |
-| Approved PRs awaiting merge | 1 |
-| Curated | 11 |
+| PRs awaiting review | 4 |
+| Approved PRs awaiting merge | 0 |
+| Curated | 5 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 4 |
 <!-- guide:plan-body:end -->

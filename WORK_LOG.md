@@ -10,7 +10,74 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-29
+
+- **Issue #1262** (closed): Check the extended VCD writer against the text of IEEE 1800-2017 §21.7
+- **PR #1269**: evcd: check the extended VCD writer against IEEE 1800-2017 §21.7
+- **PR #1267**: typing: a method call on a type that has no methods is an error (#179)
+- **PR #1266**: names: leave what a called function writes out of the inferred sensitivity list (#180)
+- **Issue #1251** (closed): Name resolution refuses a net declared with a user-defined nettype (§6.6.7)
+- **PR #1260**: Resolve nets declared with a user-defined nettype (§6.6.7)
+- **PR #1265**: Resolve ranged enum literals in their declaring scope
+- **Issue #1257** (closed): Implement $urandom, $urandom_range and the seeding of process and object generators
+- **PR #1264**: random: add $urandom, $urandom_range and process/object generator seeding
+- **Issue #1259** (closed): Write extended VCD files for $dumpports
+- **PR #1263**: Write extended VCD files for $dumpports
+- **PR #1256**: names: report a type selected through an incomplete forward type
+- **Issue #1254** (closed): names: report virtual interface components in the implicit sensitivity list of always_comb and always_latch (§25.9)
+- **PR #1258**: feat(names): report virtual interface components in the inferred sensitivity lists of always_comb and always_latch (§25.9)
+- **Issue #1253** (closed): Use the shared reference build helper in the sformat differential test
+- **PR #1255**: Use the shared reference build helper in the sformat differential test
+- **Issue #1211** (closed): Evaluate negative timing check limits, timecheck conditions, the skew checks and $nochange
+- **PR #1250**: feat(timing): evaluate negative limits, timecheck conditions, skew checks and $nochange
+- **PR #1252**: names: report virtual interface components in procedural assign, force and always @* (#180)
+- **PR #1219**: typing: read string case equality; make mixed patterns and misplaced new errors (#179)
+- **Issue #1237** (closed): Implement $swrite, $sformat and $sformatf (including constant-expression $sformatf) with differential tests
+- **PR #1247**: format, typing: $swrite and $sformat destinations, and constant $sformatf
+- **Issue #1234** (closed): Share the saturating format number parser between scan and display
+- **PR #1246**: refactor(format): share decimal field parsing with scan
+- **PR #1244**: names: report virtual interface components in port and terminal connections (#180)
+- **Issue #1243** (closed): Confirm the §31.7 x-input rule for `!==` timing-check conditions against the standard
+- **PR #1249**: docs: quote the §31.7 x-input rule for timing-check conditions
+- **Issue #1224** (closed): Share one reference build-and-run helper among the display, scan, plusargs and memfile differential tests
+- **PR #1248**: test: share one reference build-and-run helper among six differential suites
+- **Issue #1240** (closed): Reuse the typing layer's value conversions in vpi_value
+- **PR #1245**: Reuse the typing layer's value conversions in vpi_value
+- **Issue #1203** (closed): Evaluate timing checks from event times, with the notifier toggle
+- **PR #1213**: Evaluate timing checks from event times, with the notifier toggle
+- **PR #1242**: chore(loom): resync installed Loom to v0.20.200
+- **PR #1241**: names: report virtual interface components outside procedural statements (#180)
+- **Issue #1197** (closed): Diagnose illegal tables of user-defined primitives (conflicting rows, all-x row with a known output)
+- **PR #1239**: Diagnose illegal tables of user-defined primitives (#1197)
+- **Issue #1232** (closed): Add a VPI handle table and a deterministic registry for cocotb's seven callback reasons
+- **PR #1238**: vpi: add a handle table and a deterministic callback registry
+- **Issue #1228** (closed): Convert simulation values to and from the VPI value formats
+- **PR #1233**: Convert simulation values to and from the VPI value formats
+- **PR #1236**: names: report non-static members in a static property initializer (#180)
+- **Issue #1206** (closed): Implement $random and the $dist_ functions with the algorithm of the standard
+- **PR #1217**: Implement explicitly seeded Verilog random distributions
+- **Issue #1198** (closed): Re-evaluate expressions that depend on a specparam an SDF LABEL annotates
+- **PR #1221**: Re-evaluate expressions that read a specparam an SDF LABEL annotates
+- **PR #1235**: chore(loom): resync installed Loom to v0.20.199
+- **Issue #1227** (closed): Add read-only object lookup over an elaborated design for the VPI layer
+- **PR #1230**: Add read-only VPI object lookup over an elaborated design
+- **Issue #1225** (closed): Resolve wand, wor, tri0, tri1, supply and trireg nets, not only plain wires
+- **PR #1229**: Resolve wand, wor, tri0, tri1, supply and trireg nets
+
 ### 2026-12-28
+
+- **PR #1223**: syntax: report a closing label after an unnamed generate or clocking block
+- **Issue #1205** (closed): Evaluate the built-in gate and switch primitives on four-state inputs and strengths
+- **PR #1214**: Evaluate the built-in gate and switch primitives on four-state inputs and strengths
+- **Issue #1226** (closed): Add the file table behind $fopen, $fgets, $fread, $fseek and $fclose
+- **PR #1231**: Add the file table behind $fopen, $fgets, $fread, $fseek and $fclose
+- **Issue #1220** (closed): One delay-list expansion for module paths: the SDF annotator's copy misses the negative-delay clamp
+- **PR #1222**: sdf: share the module path delay expansion and clamp negative delays
+- **Issue #1190** (closed): Evaluate user-defined primitive tables on four-state inputs
+- **PR #1194**: Evaluate the tables of user-defined primitives on four-state inputs
+- **Issue #1209** (closed): SDF SETUPHOLD and RECREM do not annotate separately declared setup/hold and recovery/removal checks
+- **PR #1216**: fix(sdf): annotate the separate checks from SETUPHOLD and RECREM
+- **PR #1210**: names: the label after endgroup, endsequence, endproperty and endclocking names what it closes
 
 - **PR #1212**: Match $test$plusargs and $value$plusargs against a list of arguments
 - **PR #1215**: Read === and !== between two unpacked values (#179)
