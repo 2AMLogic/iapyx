@@ -9267,7 +9267,9 @@ impl Builder {
         written: &str,
     ) -> Receiver {
         let callees = self.read_call(scope, file, call);
-        if let Some(arguments) = signing_function_arguments(call) {
+        let signing =
+            signing_function_arguments(call).filter(|list| !self.operand_names_a_type(file, list));
+        if let Some(arguments) = signing {
             let cast = CastValue {
                 text: call.text().to_owned(),
                 written: format!("a vector of `$bits{}` bits", arguments.text()),
@@ -9304,6 +9306,35 @@ impl Builder {
             callee,
             ReceiverSelects::default(),
         )
+    }
+
+    /// Whether the operand in `list`, already read, is a name that denotes
+    /// a type, which is no value of a signing function (IEEE 1800 §11.7):
+    /// the call then has no result to read a member of.
+    fn operand_names_a_type(&self, file: FileId, list: &SyntaxNode) -> bool {
+        let Some(path) = only_argument(list)
+            .and_then(ast::Arg::cast)
+            .and_then(|argument| argument.expr())
+            .and_then(|operand| operand.node().cloned())
+            .map(enclosed)
+            .filter(|node| node.kind() == PATH_EXPR)
+        else {
+            return false;
+        };
+        let target = self
+            .references
+            .iter()
+            .rev()
+            .find(|reference| reference.file == file && reference.node == path)
+            .and_then(|reference| reference.target);
+        matches!(target, Some(Target::Symbol(symbol)) if matches!(
+            self.symbols[symbol].kind,
+            SymbolKind::TypeParam { .. }
+                | SymbolKind::Typedef { .. }
+                | SymbolKind::Element(_)
+                | SymbolKind::Covergroup
+                | SymbolKind::Nettype
+        ))
     }
 
     /// A member after a parenthesized expression (IEEE 1800 A.8.1): the

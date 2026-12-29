@@ -27562,6 +27562,39 @@ fn a_malformed_signing_function_call_supplies_no_vector_for_member_lookup() {
 }
 
 #[test]
+fn a_signing_function_operand_is_told_from_a_type_by_what_its_name_declares() {
+    // A type is no value of a signing function, so no member is read of the
+    // result; the same name declared as a value parameter is one (IEEE 1800
+    // §11.7). The type is named by a type parameter, a typedef or a class.
+    for (head, operand) in [
+        ("module top #(parameter type T = int);", "T"),
+        ("module top #(parameter type T = int);", "(T)"),
+        ("typedef logic [3:0] T; module top;", "T"),
+        ("typedef logic [3:0] T; module top;", "T[1:0]"),
+        ("package p; typedef int T; endpackage module top;", "p::T"),
+        ("class T; endclass module top;", "T"),
+    ] {
+        for function in ["$signed", "$unsigned"] {
+            clean(&resolve(&format!(
+                "{head} localparam X = {function}({operand}).missing; endmodule\n"
+            )));
+        }
+    }
+    for function in ["$signed", "$unsigned"] {
+        one_error_at(
+            &format!(
+                "module top #(parameter int T = 0); localparam X = {function}(T).missing; endmodule\n"
+            ),
+            1,
+            "missing",
+            &[format!(
+                "`{function}(T)` casts to a vector of `$bits(T)` bits, which has no member `missing` ({function}(T).missing)"
+            )],
+        );
+    }
+}
+
+#[test]
 fn a_member_after_an_expression_whose_type_is_not_computed_is_not_read() {
     // The type of a parenthesized expression that is neither a name nor a
     // call, and of a constant cast of an operand that is neither a name nor
