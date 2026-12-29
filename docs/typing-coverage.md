@@ -1721,7 +1721,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - a `case ... inside` compares the selector with each arm as `inside` compares a member of its list, a value by the wildcard equality and a range `[low:high]` by its two bounds, the integral operands at the width and signedness they share, and runs the first arm the selector is inside;
 - an arm whose comparison is unknown is not one it is inside, the arms after the one that runs are typed and not read, and the selector shall be integral or a string (§12.5.2, §11.4.13);
 - a call of a function as a statement, `f(x);`, `void'(f(x));` or `f;`, runs the function as a call read for a value does, with each argument read in the type of its port, and does without the value it gives;
-- a function declared `void` is called this way alone, its name having the type `void` and no value, a task and a system task are not called, and a statement that is a cast to `void` of anything but a call is not read (§13.4.1, A.6.10, §6.24);
+- a function declared `void` is called this way alone, its name having the type `void` and no value, a task and a system task are not called, and a cast to `void` as a statement of what is no call, `void'(x + 1);`, is an error at its operand, where the statement runs and where it does not (§13.4.1, A.6.10, §6.24);
+- a constant system function is called as a statement, `$clog2(x);` or `void'($clog2(x));`, its arguments evaluated and its value done without, and `void'(f);` calls a function by its name alone as `f;` does (§13.4.1, Annex A.8.2);
 - a method that gives a value and needs no argument, written as a statement without its parentheses (Annex A.8.2), `s.len;`, `e.next;`, `q.size;` and `P.len;`, as a statement of its own and under `void'`, is read as the expression it stands in is and its value is done without, on a variable of the function, an argument, a member or an element of one, a `const` variable and a constant of the scope, where the statement runs and where it does not, and a mistake in it is reported once as the call with the parentheses is;
 - a path that is a statement of its own and is one name alone, `s;`, is a call by its name of what is no task or function (A.6.10, A.8.2): an error at the name where the name is a variable of the function, an argument, a `const` variable, a constant of the function or of the scope, or a name of an enum, where the statement runs and where it does not, as Verilator 5.054 refuses it at compile time; a function is called by its name alone as before.
 - a function whose return type is a string, an unpacked struct, a fixed-size unpacked array, a dynamic array, a queue or an associative array, written through a typedef or inline (§13.4.1; §6.16, §6.8, §7.4 to §7.10): `return expression;` converts the expression to the return type as an assignment does and a value of another type is an error at the expression, the variable of the function's name has the return type in the body and is assigned and read as a local of that type, and a function that ends without a `return` or an assignment to its name gives the default value of the return type;
@@ -4922,8 +4923,22 @@ default values of omitted arguments, a pattern passed on by the callee, a
 call in a loop and in a branch, and a named argument. Neither reference
 reads such a call as a constant. A statement of a constant function that is
 a cast to `void` of anything but a call, `void'(x);`, which the grammar of
-A.6.10 does not admit, and a system function called as a statement,
-`void'($clog2(3));`, are still reported as unsupported at the statement.
+A.6.10 does not admit, is an error at the operand.
+
+A constant system function is called as a statement, alone or under `void'`,
+and a function by its name alone under `void'` as without it. Measured on
+2026-12-29 with the pinned builds:
+
+| Construct, in a function a constant expression calls | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `$clog2(x);`, a system function as a statement | reads it, with the warning `Calling system function $clog2() as a task` | reads it | reads it, the value done without |
+| `void'($clog2(x));`, and alike `$bits`, `$signed` and `$rtoi` | reads them | reads them | reads them |
+| `void'(x + 1);`, `void'(x);` and `void'(1);`, no call | refuses them | refuses them | an error at the operand, or at the name of `x` |
+
+`tests/typing_differential.rs::system_functions_as_statements_match_both_references_at_runtime`
+compares 3 calls with both references, the functions run from an `initial`
+block there and evaluated as constants here. A system function that is not
+constant and a system task keep the reports they had.
 
 ### The name of a block in a constant function
 

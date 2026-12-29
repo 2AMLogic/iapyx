@@ -7699,6 +7699,50 @@ fn verilator_refuses_a_name_that_is_no_method_in_a_statement_that_does_not_run()
     assert_eq!(refused, 27);
 }
 
+/// A constant system function called as a statement of a constant
+/// function, alone and under `void'` (IEEE 1800-2017 §13.4.1, Annex A.6.10,
+/// A.8.2): the call is read and its value done without. Both references read
+/// the same function bodies at run time.
+#[test]
+fn system_functions_as_statements_match_both_references_at_runtime() {
+    let task = "compare the system functions called as statements";
+    if !have_reference("iverilog", task) || !have_reference("verilator", task) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: SYSTEM_STATEMENTS,
+    };
+    let cases = cases_of(&["system_alone(5)", "system_void(5)", "system_branch(0)"]);
+    compare_at_runtime(
+        &["iverilog", "verilator"],
+        "system-statements",
+        task,
+        &fixture,
+        &cases,
+    );
+}
+
+/// The functions of
+/// [`system_functions_as_statements_match_both_references_at_runtime`].
+const SYSTEM_STATEMENTS: &str = r#"function automatic int system_alone(int x);
+                         $clog2(x);
+                         return x + 1;
+                       endfunction
+                       function automatic int system_void(int x);
+                         void'($clog2(x));
+                         void'($bits(x));
+                         void'($signed(x));
+                         void'($rtoi(1.5));
+                         return x + 2;
+                       endfunction
+                       function automatic int system_branch(int x);
+                         for (int i = 0; i < 3; i++)
+                           if (i == x) void'($clog2(i)); else x = x + 1;
+                         return x;
+                       endfunction"#;
+
 /// A method that gives a value, written as a statement without its
 /// parentheses in a constant function (IEEE 1800-2017 Annex A.8.2; §6.16,
 /// §6.19.5, §7.5, §7.8): the method is read and its value done without, on a
