@@ -187,12 +187,12 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A virtual interface type that names a net type is reported (§25.9).
 - A non-ANSI port and its net declaration stand in either order.
 - A nettype name written where a data type stands (a variable, `var` included, a `typedef`, a net of a built-in net type, a member, a subprogram argument or result, a type given to a type parameter) is reported.
+- A nettype name written as a value, or as the operand of an array or bit query (`$bits`), of `type()` or of a cast, is reported, however the nettype is reached.
 - The name after `with` is a declared function, through a package or a class scope, a specialized one included; a method of a class is static. Another name for a nettype takes no `with`.
 - A component of a virtual interface is not read in the declaration assignment of such a net, or in a continuous assignment to it (§25.9).
 
 **What is not resolved**
 
-- A nettype name written as a value, or as the operand of `$bits`, `type()` or a cast, is not reported.
 - Which data types a nettype may have, and the arguments and result of a resolution function, need the type system (§6.6.7).
 - Icarus Verilog 13.0 (`-g2012 -s top`, `syntax error`) and Verilator 5.054 (`--lint-only --timing -Wno-fatal --top-module top`, `Unsupported: nettype`) both reject `module top; nettype logic nt; nt n; endmodule`, so these rules rest on the standard alone, with no differential test.
 
@@ -200,6 +200,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - `declare_nettype`
 - `declare_of_nettype`
+- `check_nettype_name`
 - `resolution_function`
 
 **Tests**
@@ -207,6 +208,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_net_of_a_user_defined_nettype_is_declared_with_its_name`
 - `tests/name_resolution.rs::a_member_of_a_net_is_read_from_the_data_type_of_its_nettype`
 - `tests/name_resolution.rs::a_nettype_name_is_not_a_data_type`
+- `tests/name_resolution.rs::a_nettype_name_is_not_a_value`
 - `tests/name_resolution.rs::a_net_of_a_nettype_takes_one_delay_and_no_packed_dimension`
 - `tests/name_resolution.rs::the_resolution_function_of_a_nettype_is_a_declared_function`
 - `tests/name_resolution.rs::a_component_of_a_virtual_interface_does_not_drive_a_nettype_net`

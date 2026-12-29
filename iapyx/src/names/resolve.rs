@@ -12709,13 +12709,40 @@ impl Builder {
         for select in node.child_nodes(SELECT) {
             self.walk(scope, file, &select);
         }
-        let (_, calls) = self.reference_path(scope, file, node.clone(), usage, predicate);
+        let reported = self.diagnostics.len();
+        let (target, calls) = self.reference_path(scope, file, node.clone(), usage, predicate);
+        if self.diagnostics.len() == reported {
+            self.check_nettype_name(file, &node, target);
+        }
         // The specialization check reads type actuals. The ordinary walk
         // reads value actuals and any nested expressions in the caller.
         for assignment in node.child_nodes(PARAM_VALUE_ASSIGNMENT) {
             self.walk(scope, file, &assignment);
         }
         calls
+    }
+
+    /// A nettype name is neither a value nor a data type (IEEE 1800
+    /// §6.6.7), so an expression that names one is reported, the operand of
+    /// a type query or a cast included. A declaration's type is read
+    /// elsewhere.
+    fn check_nettype_name(&mut self, file: FileId, node: &SyntaxNode, target: Option<Target>) {
+        let Some(Target::Symbol(symbol) | Target::Member(symbol)) = target else {
+            return;
+        };
+        if self.symbols[symbol].kind != SymbolKind::Nettype {
+            return;
+        }
+        let parsed = path::parse(node);
+        let range = parsed
+            .segments
+            .last()
+            .map_or(node.text_range(), |segment| segment.node.text_range());
+        let message = format!(
+            "`{}` is a net type, not a value or a data type (§6.6.7)",
+            self.symbols[symbol].name
+        );
+        self.error(file, range, message);
     }
 
     /// Resolve the path itself after its select expressions have been read.

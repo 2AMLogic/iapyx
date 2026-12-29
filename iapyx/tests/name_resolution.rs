@@ -36825,6 +36825,68 @@ fn a_nettype_name_is_not_a_data_type() {
 }
 
 #[test]
+fn a_nettype_name_is_not_a_value() {
+    let program = |item: &str| {
+        format!(
+            "package p; nettype logic nt; nettype logic pt; endpackage\n\
+             module top;\n\
+             \x20 nettype logic nt;\n\
+             \x20 logic x;\n\
+             \x20 {item}\n\
+             endmodule\n\
+             module sub (input a); endmodule\n"
+        )
+    };
+    for written in [
+        "assign x = nt;",
+        "assign nt = x;",
+        "initial nt = 1;",
+        "initial force nt = 1;",
+        "initial nt++;",
+        "initial x = nt[0];",
+        "initial $display(nt);",
+        "initial @(nt);",
+        "initial -> nt;",
+        "initial nt();",
+        "sub u(.a(nt));",
+        "initial $display($bits(nt));",
+        "localparam int P = $bits(nt);",
+        "logic [$bits(nt)-1:0] v;",
+        "initial $display($dimensions(nt));",
+        "initial $display($left(nt));",
+        "initial x = nt'(x);",
+        "initial $display($bits(type(nt)));",
+        "var type(nt) v;",
+    ] {
+        let design = resolve(&program(written));
+        one_error(&design, &["t.sv:5:", "`nt` is a net type, not a value"]);
+    }
+    for (written, name) in [
+        ("nettype nt al; assign x = al;", "al"),
+        ("assign x = p::nt;", "nt"),
+        ("import p::*; assign x = pt;", "pt"),
+        ("import p::pt; assign x = pt;", "pt"),
+        ("assign x = top.nt;", "nt"),
+    ] {
+        let expected = format!("`{name}` is a net type, not a value");
+        one_error(&resolve(&program(written)), &[&expected]);
+    }
+    for written in [
+        "nettype nt other; other n;",
+        "import p::pt; export p::pt; pt n;",
+        "initial begin logic nt; nt = 1; x = nt; end",
+        "typedef logic t; var type(t) v; initial x = $bits(t) + t'(x) + $bits(type(x));",
+    ] {
+        let design = resolve(&program(written));
+        assert!(
+            design.diagnostics().is_empty(),
+            "{written}: {:?}",
+            design.diagnostics()
+        );
+    }
+}
+
+#[test]
 fn a_net_of_a_nettype_takes_one_delay_and_no_packed_dimension() {
     let program = |item: &str| {
         format!(
