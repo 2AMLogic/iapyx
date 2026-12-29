@@ -317,6 +317,8 @@ also passes to `vpi_iterate` to enumerate them under a scope.
 
 ### Values, time, flags and control
 
+How each value format converts is in [`vpi-values.md`](vpi-values.md).
+
 | Status | Symbol | Where cocotb uses it | Tier |
 |---|---|---|---|
 | [ ] | `vpiBinStrVal` | `vpi_get_value` and `vpi_put_value`: a string of `0`, `1`, `x`, `z`, MSB first, one character per bit; the form every logic value crosses in. cocotb upper-cases what it reads and passes Python's spelling when it writes, so puts can carry upper-case `X` and `Z` | 0 |

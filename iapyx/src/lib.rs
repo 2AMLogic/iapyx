@@ -46,3 +46,4 @@ pub mod typing;
 pub mod udp;
 pub mod vcd;
 pub mod vpi;
+pub mod vpi_value;

@@ -20,6 +20,21 @@ mod time;
 
 pub(crate) use integer::decimal;
 
+/// The bytes of `bits` as a string: unknown bits read as 0, leading zero
+/// bytes dropped and every other zero byte a space, as `%0s` writes it.
+pub(crate) fn text(bits: &Vec4) -> Vec<u8> {
+    let spec = Spec {
+        width: Some(0),
+        ..Spec::default()
+    };
+    integer::string(spec, bits)
+}
+
+/// A real in decimal with at most 16 significant digits, as `%.16g`.
+pub(crate) fn real_string(value: f64) -> String {
+    real::general(value, 16, false)
+}
+
 use iapyx_value::{Bit, Sign, Strength, Vec4};
 
 /// The widest field a conversion pads to. A wider one is reported and held
