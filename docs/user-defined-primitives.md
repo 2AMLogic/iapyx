@@ -62,10 +62,13 @@ Verilog 13.0, which agrees on every case it can reach.
 
 A table that gives the same combination of inputs and edges two outputs is
 illegal (IEEE 1800 §29.3.4), as is one that gives a known output for inputs
-that are all `x`. Neither is diagnosed yet: among rows of one kind that
-both match, the evaluator takes the first, and the references need not.
-The fixtures hold no such pair, which the differential test checks by
-reversing their rows. A first value that is not one bit reads as `x`.
+that are all `x`. Elaboration reports both with the code `udp`
+([elaboration-coverage.md](elaboration-coverage.md#user-defined-primitives)
+gives the rule). The design still holds the rows: among rows of one kind
+that both match, the evaluator takes the first, and
+[the references need not](elaboration-coverage/disagreements/1197-rows-of-a-primitive-that-disagree.md).
+The fixtures hold no such pair. A first value that is not one bit reads as
+`x`.
 
 ### The event contract
 

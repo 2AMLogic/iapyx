@@ -1,0 +1,1 @@
+- Elaboration reports, with the code `udp`, a user-defined primitive whose table gives one combination of inputs, edges and current state two outputs, or gives inputs that are all `x` an output other than `x` (IEEE 1800-2017 §29.3.4). Neither Icarus Verilog 13.0 nor Verilator 5.054 reports either.
