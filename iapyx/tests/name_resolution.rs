@@ -27485,6 +27485,31 @@ fn a_member_after_a_signing_function_is_reported_as_a_member_of_a_vector() {
             "`$signed(v)` casts to a vector of `$bits(v)` bits, which has no member `a` ($signed(v).a())",
         ),
         (
+            r#"initial $display($signed("a b").a);"#,
+            "a)",
+            r#"`$signed("a b")` casts to a vector of `$bits("a b")` bits, which has no member `a` ($signed("a b").a)"#,
+        ),
+        (
+            "int v; initial $display($unsigned(v + +v)[0].a);",
+            "a)",
+            "`$unsigned(v + +v)` casts to a vector of `$bits(v + +v)` bits, which has no member `a` ($unsigned(v + +v)[0].a)",
+        ),
+        (
+            r#"int v; initial $display(($signed(\v )).missing("x y"));"#,
+            "missing",
+            r#"`$signed(\v )` casts to a vector of `$bits(\v )` bits, which has no member `missing` (($signed(\v )).missing("x y"))"#,
+        ),
+        (
+            "int v; initial $display($signed(type(v)'(0)).a);",
+            "a)",
+            "`$signed(type(v)'(0))` casts to a vector of `$bits(type(v)'(0))` bits, which has no member `a` ($signed(type(v)'(0)).a)",
+        ),
+        (
+            "int v; initial $display($signed((* mark *) v).a);",
+            "a)",
+            "`$signed((* mark *) v)` casts to a vector of `$bits((* mark *) v)` bits, which has no member `a` ($signed((* mark *) v).a)",
+        ),
+        (
             "int v; initial $display($signed(v).len);",
             "len",
             "`$signed(v)` casts to a vector of `$bits(v)` bits, which has no member `len` ($signed(v).len)",
@@ -27525,7 +27550,10 @@ fn a_malformed_signing_function_call_supplies_no_vector_for_member_lookup() {
         "$signed(,)",
         "$signed(v,)",
         "$unsigned(.x(v))",
+        "$signed((* mark *) .x(3))",
         "$unsigned(int)",
+        "$signed(type(v))",
+        "$unsigned((type(v)))",
     ] {
         clean(&resolve(&format!(
             "module top; int v; initial $display({call}.a); endmodule\n"

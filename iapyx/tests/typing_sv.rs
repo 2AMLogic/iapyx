@@ -559,6 +559,11 @@ fn a_type_reference_is_compared_with_another_by_equality_alone() {
             "not with `+`",
         ),
         (
+            "localparam P = $signed(type(i)).a;",
+            "type(i)",
+            "`type ( expression )` is a type, not a value",
+        ),
+        (
             "localparam P = !type(i);",
             "type(i)",
             "`type ( expression )` is a type, not a value",
@@ -1481,6 +1486,11 @@ fn the_signedness_functions_take_no_named_argument_no_scoped_name_and_no_with_cl
         (
             "$signed(.x(1))",
             ".x(1)",
+            "`$signed` takes no named argument",
+        ),
+        (
+            "$signed((* mark *) .x(3))",
+            "(* mark *) .x(3)",
             "`$signed` takes no named argument",
         ),
         (

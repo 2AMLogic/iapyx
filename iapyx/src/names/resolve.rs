@@ -367,9 +367,9 @@ fn constant_cast_operand(cast: &SyntaxNode) -> Option<SyntaxNode> {
         .map(enclosed)
 }
 
-/// The one positional expression of a signing function (IEEE 1800 §11.7,
-/// Annex A.8.2).
-fn signing_function_operand(call: &SyntaxNode) -> Option<ast::Expr> {
+/// The argument list of a signing function with one positional value
+/// expression (IEEE 1800 §11.7, Annex A.8.2).
+fn signing_function_arguments(call: &SyntaxNode) -> Option<SyntaxNode> {
     let name = call
         .child_node(PATH_EXPR)
         .as_ref()
@@ -381,11 +381,17 @@ fn signing_function_operand(call: &SyntaxNode) -> Option<ast::Expr> {
     {
         return None;
     }
-    let argument = ast::Arg::cast(only_argument(&call.child_node(ARG_LIST)?)?)?;
-    if argument.name().is_some() {
+    let list = call.child_node(ARG_LIST)?;
+    let argument = ast::Arg::cast(only_argument(&list)?)?;
+    let operand = argument.expr()?;
+    if argument.name().is_some()
+        || operand
+            .node()
+            .is_some_and(|node| enclosed(node.clone()).kind() == TYPE_EXPR)
+    {
         return None;
     }
-    argument.expr()
+    Some(list)
 }
 
 /// The chain of members, or the select, that `node` encloses when nothing
@@ -419,10 +425,19 @@ struct ReturnType {
 /// for the first member read after it.
 #[derive(Clone)]
 struct CastValue {
-    /// The expression as written, without white space.
+    /// The spelling of the expression for diagnostics.
     text: String,
     written: String,
     ty: CastType,
+}
+
+impl CastValue {
+    fn missing_member(&self, name: &str, expression: &str) -> String {
+        format!(
+            "`{}` casts to {}, which has no member `{name}` ({expression})",
+            self.text, self.written
+        )
+    }
 }
 
 #[derive(Clone)]
@@ -564,6 +579,8 @@ struct ResultTail {
 #[derive(Clone)]
 struct ResultStep {
     segment: Segment,
+    /// The full member expression when this step was parsed as a MEMBER_EXPR.
+    expression_range: Option<TextRange>,
     /// Restart the diagnostic spelling when parentheses enclose the preceding steps.
     parenthesized: Option<String>,
     /// The selects written on the receiver before this member.
@@ -9069,7 +9086,7 @@ impl Builder {
                 }
                 None => node,
             });
-            chain.push((rest, written, parenthesized));
+            chain.push((current.text_range(), rest, written, parenthesized));
             match inner {
                 Some(inner) if matches!(inner.kind(), MEMBER_EXPR | SELECT_EXPR) => current = inner,
                 other => break other,
@@ -9092,7 +9109,7 @@ impl Builder {
         let mut steps = Vec::new();
         let mut suffix = String::new();
         selects.written = text.clone();
-        for (rest, written, parenthesized) in chain.into_iter().rev() {
+        for (range, rest, written, parenthesized) in chain.into_iter().rev() {
             if let Some(paren) = &parenthesized {
                 selects.written.clone_from(paren);
                 suffix.clear();
@@ -9123,6 +9140,7 @@ impl Builder {
                 randomize = name_text == "randomize";
                 let index_dimension = selects.iterator_index(name_text);
                 steps.push(ResultStep {
+                    expression_range: Some(range),
                     parenthesized,
                     segment: Segment {
                         text: name_text.to_owned(),
@@ -9249,11 +9267,10 @@ impl Builder {
         written: &str,
     ) -> Receiver {
         let callees = self.read_call(scope, file, call);
-        if let Some(operand) = signing_function_operand(call) {
-            let operand = operand.text().replace(char::is_whitespace, "");
+        if let Some(arguments) = signing_function_arguments(call) {
             let cast = CastValue {
-                text: compact(call),
-                written: format!("a vector of `$bits({operand})` bits"),
+                text: call.text().to_owned(),
+                written: format!("a vector of `$bits{}` bits", arguments.text()),
                 ty: CastType::PackedVector,
             };
             let receivers = vec![ResultReceiver {
@@ -9947,20 +9964,22 @@ impl Builder {
                 }
             }
         } else if let Some(cast) = cast {
+            if matches!(cast.ty, CastType::PackedVector) {
+                let expression = step.expression_range.map_or(text, |range| {
+                    iapyx_syntax::text::slice(self.files[file].parse.source(), range)
+                });
+                self.error(
+                    file,
+                    segment.node.text_range(),
+                    cast.missing_member(&segment.text, expression),
+                );
+                return;
+            }
             let ty =
                 selected_type.insert(cast.ty.named().map_or_else(ValueMembers::default, |ty| {
                     self.cast_type_members(ty, bindings, None)
                 }));
-            self.cast_member(
-                &cast,
-                ty,
-                segment,
-                file,
-                text,
-                is_call,
-                step.selects.indices,
-                scope,
-            )
+            self.cast_member(&cast, ty, step, file, text, scope)
         } else if let Some(function) = symbol.filter(|&id| self.is_subprogram(id)) {
             // A method can omit its argument list (IEEE 1800 A.8.1).
             self.returned_member(
@@ -10270,25 +10289,19 @@ impl Builder {
     /// a value of the type the cast names, whose members are read as those
     /// of a value of the type are. A built-in type and a size have no
     /// member a name reads.
-    #[allow(clippy::too_many_arguments)]
     fn cast_member(
         &mut self,
         cast: &CastValue,
         ty: &ValueMembers,
-        segment: &Segment,
+        step: &ResultStep,
         file: FileId,
         text: &str,
-        is_call: bool,
-        receiver_indices: usize,
         written_in: ScopeId,
     ) -> Option<Cursor> {
+        let segment = &step.segment;
         let name = &segment.text;
-        let member = if matches!(cast.ty, CastType::PackedVector) {
-            Err(None)
-        } else {
-            self.value_member(ty, name, is_call, receiver_indices)
-        };
-        let members = match member {
+        let receiver_indices = step.selects.indices;
+        let members = match self.value_member(ty, name, step.call, receiver_indices) {
             Ok(cursor) => {
                 self.check_virtual_component(ty, name, receiver_indices, file, &segment.node, text);
                 return Some(cursor);
@@ -10306,10 +10319,7 @@ impl Builder {
                 self.enum_type_name(enumeration)
             )
         } else {
-            format!(
-                "`{}` casts to {}, which has no member `{name}` ({text})",
-                cast.text, cast.written
-            )
+            cast.missing_member(name, text)
         };
         self.error(file, segment.node.text_range(), message);
         None
@@ -12831,6 +12841,7 @@ impl Builder {
                     }
                     receiver.push_str(&written);
                     steps.push(ResultStep {
+                        expression_range: None,
                         parenthesized: None,
                         segment: segment.clone(),
                         selects,
@@ -13483,6 +13494,7 @@ impl Builder {
             .enumerate()
             .skip(first)
             .map(|(index, segment)| ResultStep {
+                expression_range: None,
                 segment: segment.clone(),
                 parenthesized: None,
                 selects: if index == first {
@@ -14538,6 +14550,7 @@ impl Builder {
             ..ResultReceiver::default()
         };
         let step = ResultStep {
+            expression_range: None,
             segment: segment.clone(),
             parenthesized: None,
             selects: ReceiverSelects::after(&previous.text, &previous.selects),
@@ -14571,6 +14584,7 @@ impl Builder {
             .map(|(index, segment)| {
                 let previous = &parsed.segments[index - 1];
                 ResultStep {
+                    expression_range: None,
                     segment: segment.clone(),
                     parenthesized: None,
                     selects: ReceiverSelects::after(&previous.text, &previous.selects),
