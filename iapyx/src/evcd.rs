@@ -52,8 +52,10 @@ use std::io::{self, Write};
 
 use iapyx_value::{Bit, Drive};
 
-use crate::design::{Dim, Scale};
+use crate::design::Dim;
 use crate::vcd::{valid_name, Error};
+
+pub use crate::vcd::Header;
 
 /// The declared direction of a port. The state of a driven port follows its
 /// drivers; the direction only chooses the tri-state character of a port
@@ -63,17 +65,6 @@ pub enum Direction {
     Input,
     Output,
     Inout,
-}
-
-/// The header sections of a file (§21.7.4.1).
-#[derive(Clone, Copy, Debug)]
-pub struct Header<'a> {
-    /// The text of `$date`.
-    pub date: &'a str,
-    /// The text of `$version`: the name and version of the simulator, then
-    /// the `$dumpports` commands that opened the file.
-    pub version: &'a str,
-    pub scale: Scale,
 }
 
 /// One port of a dumped module (§21.7.4.2). A concatenated port is one entry
@@ -279,15 +270,7 @@ impl<W: Write> Writer<W> {
     /// and is named `n` in [`Writer::change`]. Before its first change a
     /// port has no driver on either side.
     pub fn new(output: W, header: &Header, ports: &[Port]) -> Result<Self, Error> {
-        let scale = header.scale;
-        for (section, text) in [("$date", header.date), ("$version", header.version)] {
-            if text.contains("$end") {
-                return Err(Error::Text(section));
-            }
-        }
-        if !matches!(scale.magnitude, 1 | 10 | 100) {
-            return Err(Error::Scale(scale.magnitude));
-        }
+        header.check()?;
         let mut writer = Self {
             output: Counted {
                 sink: output,
@@ -302,14 +285,7 @@ impl<W: Write> Writer<W> {
             full: false,
             failure: None,
         };
-        writeln!(writer.output, "$date\n{}\n$end", header.date)?;
-        writeln!(writer.output, "$version\n{}\n$end", header.version)?;
-        writeln!(
-            writer.output,
-            "$timescale {}{} $end",
-            scale.magnitude,
-            scale.unit.name()
-        )?;
+        header.write(&mut writer.output)?;
         writer.declare(ports)?;
         writeln!(writer.output, "$enddefinitions $end")?;
         Ok(writer)

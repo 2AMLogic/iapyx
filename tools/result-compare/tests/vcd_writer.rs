@@ -1,7 +1,7 @@
 //! Exercise the writer through the independent reader and waveform rule.
 
 use iapyx::design::{Dim, NetType, Scale};
-use iapyx::vcd::{Error, Scope, ScopeKind, Selection, Value, VarKind, Variable, Writer};
+use iapyx::vcd::{Error, Header, Scope, ScopeKind, Selection, Value, VarKind, Variable, Writer};
 use iapyx_value::Vec4;
 use result_compare::{value, vcd, waveform};
 
@@ -16,12 +16,21 @@ fn wire<'a>(signal: usize, name: &'a str, width: u32) -> Variable<'a> {
     }
 }
 
+fn header<'a>(scale: Scale) -> Header<'a> {
+    Header {
+        date: "Tue Dec 29 2026",
+        version: "iapyx test",
+        scale,
+    }
+}
+
 fn bits(digits: &str) -> Value {
     Value::Bits(Vec4::parse(digits).unwrap())
 }
 
 fn writer(variables: &[Variable]) -> Writer<Vec<u8>> {
-    Writer::new(Vec::new(), Scale::parse("10ps").unwrap(), variables, &[]).unwrap()
+    let header = header(Scale::parse("10ps").unwrap());
+    Writer::new(Vec::new(), &header, variables, &[]).unwrap()
 }
 
 fn finish(writer: Writer<Vec<u8>>) -> String {
@@ -52,7 +61,7 @@ fn replay(dump: &vcd::Dump) -> String {
         })
         .collect();
     let scale = Scale::parse(&dump.timescale.display()).unwrap();
-    let mut writer = Writer::new(Vec::new(), scale, &variables, &[]).unwrap();
+    let mut writer = Writer::new(Vec::new(), &header(scale), &variables, &[]).unwrap();
     for step in &dump.steps {
         writer.time(step.time).unwrap();
         for (signal, value) in &step.changes {
@@ -87,8 +96,70 @@ fn pinned_icarus_counter() {
     let text = replay(&dump);
     assert_eq!(compare(&dump, &text).unwrap().signals, 7);
     assert_eq!(text, replay(&dump));
-    assert!(!text.contains("$date"));
     assert!(!text.contains(env!("CARGO_MANIFEST_DIR")));
+}
+
+// IEEE 1800-2017 §21.7.2.1 and §21.7.2.3: the header has `$date`,
+// `$version` and `$timescale` sections, each closed by `$end`, before
+// `$enddefinitions`.
+#[test]
+fn header_has_the_callers_date_and_version() {
+    let header = Header {
+        date: "a date\nof two lines",
+        version: "iapyx $dumpfile(name)",
+        scale: Scale::parse("1ns").unwrap(),
+    };
+    let write = || finish(Writer::new(Vec::new(), &header, &[wire(0, "flag", 1)], &[]).unwrap());
+    let text = write();
+    assert!(
+        text.starts_with(
+            "\
+$date
+a date
+of two lines
+$end
+$version
+iapyx $dumpfile(name)
+$end
+$timescale 1ns $end
+$scope module top $end
+"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("$enddefinitions $end\n"));
+    assert_eq!(text, write());
+    let dump = vcd::parse(&text).unwrap();
+    assert_eq!(dump.timescale.display(), "1ns");
+    assert_eq!(dump.variables[0].path, "top.flag");
+}
+
+#[test]
+fn refuse_header_text_that_would_end_its_section() {
+    let good = header(Scale::parse("1ns").unwrap());
+    for (bad, section) in [
+        (
+            Header {
+                date: "today $end",
+                ..good
+            },
+            "$date",
+        ),
+        (
+            Header {
+                version: "$end iapyx",
+                ..good
+            },
+            "$version",
+        ),
+    ] {
+        let mut output = Vec::new();
+        assert!(matches!(
+            Writer::new(&mut output, &bad, &[wire(0, "flag", 1)], &[]),
+            Err(Error::Text(named)) if named == section
+        ));
+        assert!(output.is_empty());
+    }
 }
 
 #[test]
@@ -223,6 +294,12 @@ fn aliases_share_a_code_and_one_final_change_even_across_equal_times() {
     assert_eq!(
         text,
         "\
+$date
+Tue Dec 29 2026
+$end
+$version
+iapyx test
+$end
 $timescale 10ps $end
 $scope module top $end
 $var wire 4 ! bus [3:0] $end
@@ -271,8 +348,13 @@ fn dumpvars_levels_count_from_the_selected_scope() {
             scope: &["top", "unit"],
             levels,
         };
-        let mut writer =
-            Writer::new(Vec::new(), Scale::parse("1ns").unwrap(), &vars, &[selected]).unwrap();
+        let mut writer = Writer::new(
+            Vec::new(),
+            &header(Scale::parse("1ns").unwrap()),
+            &vars,
+            &[selected],
+        )
+        .unwrap();
         writer.time(0).unwrap();
         writer.time(1).unwrap();
         for signal in 0..=4 {
@@ -395,8 +477,13 @@ fn pinned_icarus_dump_off_leaves_event_and_parameter_values_alone() {
             ..wire(2, "flag", 1)
         },
     ];
-    let mut writer =
-        Writer::new(Vec::new(), Scale::parse("1ns").unwrap(), &variables, &[]).unwrap();
+    let mut writer = Writer::new(
+        Vec::new(),
+        &header(Scale::parse("1ns").unwrap()),
+        &variables,
+        &[],
+    )
+    .unwrap();
     // Icarus includes a 1 for the named event in its initial snapshot.
     writer.change(0, bits("1")).unwrap();
     writer.change(1, bits("1010")).unwrap();
@@ -469,13 +556,13 @@ fn refuse_conflicting_declarations_and_invalid_scales() {
         },
     ] {
         assert!(matches!(
-            Writer::new(Vec::new(), scale, &[bus.clone(), other], &[]),
+            Writer::new(Vec::new(), &header(scale), &[bus.clone(), other], &[]),
             Err(Error::Declaration(_))
         ));
     }
     scale.magnitude = 2;
     assert!(matches!(
-        Writer::new(Vec::new(), scale, &[bus], &[]),
+        Writer::new(Vec::new(), &header(scale), &[bus], &[]),
         Err(Error::Scale(2))
     ));
 }
@@ -532,7 +619,7 @@ fn write_and_final_flush_failures_reach_the_caller() {
 
     let scale = Scale::parse("10ps").unwrap();
     let vars = [wire(0, "arg", 4)];
-    let open = |limit| Writer::new(Sink(limit), scale, &vars, &[]);
+    let open = |limit| Writer::new(Sink(limit), &header(scale), &vars, &[]);
     assert!(matches!(open(Some(5)), Err(Error::Io(e)) if e.kind() == ErrorKind::BrokenPipe));
     assert!(
         matches!(open(None).unwrap().finish(), Err(Error::Io(e)) if e.kind() == ErrorKind::StorageFull)
