@@ -15532,6 +15532,30 @@ fn virtual_interfaces_agree_with_verilator() {
             &[],
         ),
         (
+            "a_component_written_in_always_comb",
+            "interface bus; logic x; logic [3:0] d; endinterface\nmodule top; bus b(); virtual bus vif = b; logic c, y; always_comb vif.x = c; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_component_written_in_always_latch",
+            "interface bus; logic x; logic [3:0] d; endinterface\nmodule top; bus b(); virtual bus vif = b; logic c, y; always_latch if (c) vif.x <= c; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_component_written_and_then_read_in_always_comb",
+            "interface bus; logic x; logic [3:0] d; endinterface\nmodule top; bus b(); virtual bus vif = b; logic c, y; always_comb begin vif.x = c; y = vif.x; end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_component_read_and_then_written_in_always_latch",
+            "interface bus; logic x; logic [3:0] d; endinterface\nmodule top; bus b(); virtual bus vif = b; logic c, y; always_latch if (c) begin y = vif.x; vif.x = c; end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
             "a_member_the_interface_lacks",
             &format!("{VIRTUAL_BUS}module top; virtual bus vif; initial $display(vif.zz); endmodule\n"),
             &["Member 'zz' not found in interface 'bus'"],
@@ -15744,8 +15768,9 @@ fn virtual_interface_disagreements_with_verilator_follow_the_standard() {
     // The components reached through a virtual interface are used in
     // procedural statements alone (§25.9), and Verilator reads one in a
     // continuous assignment, a procedural one (§10.6) included, in a
-    // sensitivity list, the implicit one of `always @*` included, and in a
-    // port or gate terminal connection (§23.3.3).
+    // sensitivity list, the implicit one of `always @*` and the inferred one
+    // of `always_comb` and `always_latch` (§9.2.2.2.1, §9.2.2.3) included,
+    // and in a port or gate terminal connection (§23.3.3).
     let programs: &[(&str, &str, &[&str], &[&str])] = &[
         (
             "a_component_in_a_continuous_assignment",
@@ -15782,6 +15807,24 @@ fn virtual_interface_disagreements_with_verilator_follow_the_standard() {
             "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic y; always @* y = vif.x; endmodule\n",
             &[],
             &["`x` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.x)"],
+        ),
+        (
+            "a_component_read_in_always_comb",
+            "interface bus; logic x; logic [3:0] d; endinterface\nmodule top; bus b(); virtual bus vif = b; logic c, y; logic [3:0] z; always_comb y = vif.x; endmodule\n",
+            &[],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.x)"],
+        ),
+        (
+            "a_component_read_in_always_latch",
+            "interface bus; logic x; logic [3:0] d; endinterface\nmodule top; bus b(); virtual bus vif = b; logic c, y; logic [3:0] z; always_latch if (c) y = vif.x; endmodule\n",
+            &[],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.x)"],
+        ),
+        (
+            "a_component_in_a_target_index_in_always_comb",
+            "interface bus; logic x; logic [3:0] d; endinterface\nmodule top; bus b(); virtual bus vif = b; logic c, y; logic [3:0] z; always_comb z[vif.d] = c; endmodule\n",
+            &[],
+            &["`d` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.d)"],
         ),
         (
             "a_component_connected_to_a_port",
