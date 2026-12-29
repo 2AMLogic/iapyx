@@ -16,8 +16,9 @@
 //! and `$value$plusargs` over a list of arguments, and [`random`] computes
 //! explicitly seeded legacy random draws. These tasks and functions await
 //! execution support. [`vcd`] writes a waveform from a stream of
-//! changes. [`vpi`] is the read-only object lookup over a design, the handle
-//! table and the callback registry that the VPI routines will use. Coverage by language section is in
+//! changes, and [`evcd`] the extended port dumps of `$dumpports`. [`vpi`] is
+//! the read-only object lookup over a design, the handle table and the callback
+//! registry that the VPI routines will use. Coverage by language section is in
 //! `docs/name-resolution-coverage.md`, `docs/typing-coverage.md` and
 //! `docs/elaboration-coverage.md`. See `docs/elaborated-design.md` for the
 //! design representation. The connections of an instantiation are matched
@@ -33,6 +34,7 @@ mod connections;
 
 pub mod design;
 pub mod elab;
+pub mod evcd;
 pub mod files;
 pub mod format;
 pub mod memfile;

@@ -263,7 +263,7 @@ fn identifier(mut index: usize) -> String {
     }
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty() && name != "$end" && name.bytes().all(|b| b.is_ascii_graphic())
 }
 
