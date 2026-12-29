@@ -13410,6 +13410,7 @@ fn a_wildcard_or_implicit_connection_binds_a_checker_instance_in_the_instantiati
 #[test]
 fn a_checker_is_named_through_its_package() {
     let design = resolve(concat!(
+        "module p(input logic a); endmodule\n",
         "package p; checker c(logic a); endchecker endpackage\n",
         "module top(input logic x); p::c ck(x); import p::c; c ck2(x); ",
         "import p::*; c ck3(x); endmodule\n",
@@ -29944,6 +29945,70 @@ fn a_component_of_a_virtual_interface_is_used_in_a_procedural_statement_alone() 
     ] {
         clean(&resolve(&top(body)));
     }
+}
+
+#[test]
+fn a_component_of_a_virtual_interface_is_not_connected_to_a_port_or_a_terminal() {
+    // A port connection is an implicit continuous assignment (§23.3.3), and
+    // a gate drives and reads its terminals continuously (§28), where the
+    // components of a virtual interface shall not be used (§25.9).
+    let others = "interface bus; logic a, b; endinterface\n\
+                  module sub(input logic i, output logic o); endmodule\n\
+                  interface ifc(input logic i); endinterface\n\
+                  program prg(input logic i); endprogram\n\
+                  primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive\n";
+    let top = |body: &str| {
+        format!("{others}module top; virtual bus vif; logic x, c; wire w; {body} endmodule\n")
+    };
+    let port = "a port connection";
+    let terminal = "a gate terminal connection";
+    let refused = [
+        ("sub s(.i(vif.a), .o(w));", "a", port),
+        ("sub s(.i(c), .o(vif.b));", "b", port),
+        ("sub s(vif.a, w);", "a", port),
+        ("sub s[1:0](.i(c & vif.a), .o());", "a", port),
+        ("ifc u(.i(vif.a));", "a", port),
+        ("prg p(vif.a);", "a", port),
+        ("inv g(w, vif.a);", "a", port),
+        ("and g(w, vif.a, c);", "a", terminal),
+        ("not (vif.b, c);", "b", terminal),
+        ("if (1) begin : g buf (w, vif.a); end", "a", terminal),
+    ];
+    for (body, member, used_in) in refused {
+        let expected = format!(
+            "`{member}` is reached through a virtual interface, whose components shall not be used in {used_in} (§25.9) (vif.{member})"
+        );
+        one_error(&resolve(&top(body)), &[&expected]);
+    }
+    // The members of an instance are no components of a virtual interface,
+    // and the actual of a checker instance is no continuous assignment
+    // (§17.3).
+    clean(&resolve(&top(
+        "bus u(); sub s(.i(u.a), .o(u.b)); and g(w, u.a, c);",
+    )));
+    let program = format!(
+        "{others}checker chk(logic i); endchecker\nmodule top; virtual bus vif; chk k(vif.a); endmodule\n"
+    );
+    clean(&resolve(&program));
+}
+
+#[test]
+fn a_virtual_component_is_allowed_in_a_qualified_checker_actual_despite_a_module_name_collision() {
+    // Packages and definitions have separate namespaces (§3.13). Only the
+    // module connection is an implicit continuous assignment (§23.3.3).
+    let program = "interface bus; logic a; endinterface\n\
+                   module p(input logic i); endmodule\n\
+                   package p; checker chk(logic i); endchecker endpackage\n\
+                   module top; virtual bus vif;\n\
+                     p::chk k(vif.a);\n\
+                     p m(vif.a);\n\
+                   endmodule\n";
+    one_error_at(
+        program,
+        6,
+        "a",
+        &["`a` is reached through a virtual interface, whose components shall not be used in a port connection (§25.9) (vif.a)".into()],
+    );
 }
 
 #[test]

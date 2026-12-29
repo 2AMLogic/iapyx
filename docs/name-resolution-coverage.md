@@ -972,13 +972,13 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A virtual interface shall not be used as a port, as an interface item or as a member of a union, which is reported at the declaration;
 - a member of a struct is allowed.
 - A virtual interface is not connected to an interface port, being a variable (§25.3).
-- The components reached through a virtual interface are used in procedural statements alone (§25.9): one read or written in a continuous assignment, a net declaration assignment included, or in the sensitivity list of an `always` procedure, the event control written before its statement, is reported at the member. An event control within a statement is a procedural one.
+- The components reached through a virtual interface are used in procedural statements alone (§25.9): one read or written in a continuous assignment, a net declaration assignment and a port or gate terminal connection included (§23.3.3), or in the sensitivity list of an `always` procedure, the event control written before its statement, is reported at the member. An event control within a statement is a procedural one, and the actual of a checker instance is no continuous assignment (§17.3).
 - An instance the interface declares is reached through a virtual interface by its definition, as a virtual interface denotes no one instance of it.
 
 **What is not resolved**
 
 - Whether two virtual interface types are the same, the parameters of the interface included, and so whether one may be assigned to the other, needs the type system (§25.9, §6.22.3).
-- A component of a virtual interface is not reported in a port or gate terminal connection, which is an implicit continuous assignment (§23.3.3), in a procedural continuous assignment (§10.6), in the implicit sensitivity list of `always @*`, or in an assignment to a net of a user-defined nettype.
+- A component of a virtual interface is not reported in a procedural continuous assignment (§10.6), in the implicit sensitivity list of `always @*`, or in an assignment to a net of a user-defined nettype.
 - An instance array the interface declares is not indexed through a virtual interface: `vo.sub[0].x` is reported as an instance unavailable in the static instance tree.
 - A virtual interface of an interface that contains a hierarchical reference or a port that references another interface is not reported (§25.9), which needs elaboration.
 
@@ -4176,14 +4176,16 @@ virtual interface used as a port was an interface port.
 | `modport m(input .v(x));` and `vif.v` | An alias the modport declares is read through it (§25.5.4). | Reject, `Member 'v' not found in interface 'bus'` |
 | `virtual bus.m vif;` and `vif.cb.x` for a clocking block `cb` | A signal of a clocking block is a member of the block, through a virtual interface too (§14.3, §25.9). | Accept |
 | `assign w = vif.x;`, `wire w = vif.x;` and `always @(vif.x)` | A component of a virtual interface shall not be used in a continuous assignment or a sensitivity list, reported at the member. | Accept |
+| `sub s(.i(vif.a), .o(vif.b));`, `inv g(w, vif.a);` for a primitive `inv`, and `and g(w, vif.a, c);` | A port or gate terminal connection is a continuous assignment (§23.3.3), so the component is reported. | Accept |
 
 `virtual_interfaces_agree_with_verilator` holds Verilator 5.054 and the
 resolver to the verdicts of the first eight rows, and
 `virtual_interface_disagreements_with_verilator_follow_the_standard` holds
 each to its own verdict on the next four, where Verilator accepts what §25.9
 forbids and reads neither an alias nor the modport a typedef names, and on the
-last row, where Verilator accepts what §25.9 forbids. The clocking block row
-has rule tests only.
+last two rows, where Verilator accepts what §25.9 forbids. Icarus Verilog 13.0
+reports a syntax error for a `virtual` interface variable. The clocking block
+row has rule tests only.
 
 ## Interface class probes against the pinned simulators
 
