@@ -36,8 +36,9 @@ use crate::typing::expr::{
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{
     array_receiver, array_written, bare_write_name, deferred_array_method, dotted_method_name,
-    gives_no_value, iterated_key, method_of, no_such_method, putc, sorted_keys, string_byte,
-    string_written, wildcard_index, writing_method, ArrayMethod, EnumMethod, Method, MethodCall,
+    gives_no_value, has_no_methods, iterated_key, method_of, no_such_method, putc, sorted_keys,
+    string_byte, string_written, wildcard_index, writing_method, ArrayMethod, EnumMethod, Method,
+    MethodCall,
 };
 use crate::typing::operators::Operand;
 use crate::typing::scope::{identifier_key, Binding, ConstantName, FunctionScope, Resolver};
@@ -2817,8 +2818,11 @@ impl Frame<'_> {
             }
             match receiver.ty {
                 DataType::String | DataType::Enum(_) | DataType::Array(_) => {}
-                // A standalone path is a subroutine call (A.6.10).
-                DataType::Struct(_) if statement && call.is_none() && node == *expression => {}
+                // A call, and a standalone path, which is one (A.6.10),
+                // name a method of a type that has none.
+                ref ty
+                    if has_no_methods(ty)
+                        && (call.is_some() || (statement && node == *expression)) => {}
                 _ => continue,
             }
             let text = identifier_key(name.first_token_text().unwrap_or_default());

@@ -408,6 +408,22 @@ pub(crate) fn method_of(ty: &DataType, name: &str) -> Option<Method> {
     }
 }
 
+/// Whether a value of type `ty` has no method at all, so that a call of a
+/// name on one is an error: an integral type that is no enum, a real, a
+/// struct or union, and a chandle (IEEE 1800-2017 §6, §7.2, §7.3). An event
+/// has `triggered` (§15.5.3), which is not read, and a type the resolver did
+/// not resolve is not known.
+pub(crate) fn has_no_methods(ty: &DataType) -> bool {
+    matches!(
+        ty,
+        DataType::Vector(_)
+            | DataType::PackedArray(_)
+            | DataType::Real(_)
+            | DataType::Struct(_)
+            | DataType::Chandle
+    )
+}
+
 impl Method {
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -1435,10 +1451,12 @@ impl Evaluator<'_> {
         if receiver.ty == DataType::Error {
             return Some(Self::poison());
         }
-        if !matches!(
-            receiver.ty,
-            DataType::String | DataType::Enum(_) | DataType::Array(_)
-        ) {
+        if !has_no_methods(&receiver.ty)
+            && !matches!(
+                receiver.ty,
+                DataType::String | DataType::Enum(_) | DataType::Array(_)
+            )
+        {
             return None;
         }
         Some(match method_of(&receiver.ty, text) {

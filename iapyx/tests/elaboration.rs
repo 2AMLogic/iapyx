@@ -17343,8 +17343,7 @@ fn string_length_in_a_constant_expression_returns_a_signed_int() {
 /// A misused `len` is rejected where it stands: with an argument, with a
 /// `with` clause (IEEE 1800-2017 Annex A.8.2), and called on a value that is
 /// not a string (§6.16.1), in the words of the typing layer that reads the
-/// call: a method call on a value of another type is a construct elaboration
-/// does not read yet, so the design stays incomplete.
+/// call.
 #[test]
 fn string_length_rejects_arguments_and_nonstring_receivers() {
     for (declaration, expression, column, message) in [
@@ -17360,12 +17359,17 @@ fn string_length_rejects_arguments_and_nonstring_receivers() {
             26,
             "`len` does not accept a `with` clause",
         ),
-        ("int I = 4", "I.len()", 18, "a method call on `I`"),
+        (
+            "int I = 4",
+            "I.len()",
+            20,
+            "`len` is not a method of a value of type `int`",
+        ),
         (
             "PACKED = \"abc\"",
             "PACKED.len()",
-            18,
-            "a method call on `PACKED`",
+            25,
+            "`len` is not a method of a value of type `logic [23:0]`",
         ),
     ] {
         let found = systemverilog(&format!(
@@ -17385,11 +17389,11 @@ fn string_length_rejects_arguments_and_nonstring_receivers() {
 /// layer that reads it (IEEE 1800-2017 Annex A.8.2, §6.16): without the
 /// parentheses its argument needs, with a `with` clause, with another
 /// number of arguments, and with a name the string type has no method of.
-/// Each is an error of the design, which stays complete. A method called on
-/// a value of another type is a construct elaboration does not read yet,
-/// and no method call is taken for a hierarchical name.
+/// A value of an integral type has no method (§6.11). Each is an error of
+/// the design, which stays complete, and no method call is taken for a
+/// hierarchical name.
 #[test]
-fn string_methods_report_a_misused_call_and_keep_other_methods_unread() {
+fn string_methods_report_a_misused_call_and_other_types_have_none() {
     for (declaration, expression, column, message) in [
         (
             "string S = \"a\"",
@@ -17439,6 +17443,24 @@ fn string_methods_report_a_misused_call_and_keep_other_methods_unread() {
             20,
             "`bogus` is not a method of a value of type `string`",
         ),
+        (
+            "int I = 4",
+            "I.getc(0)",
+            20,
+            "`getc` is not a method of a value of type `int`",
+        ),
+        (
+            "PACKED = \"abc\"",
+            "PACKED.substr(0, 1)",
+            25,
+            "`substr` is not a method of a value of type `logic [23:0]`",
+        ),
+        (
+            "string S = \"abc\"",
+            "S[0].len()",
+            23,
+            "`len` is not a method of a value of type `byte`",
+        ),
     ] {
         let found = systemverilog(&format!(
             "module top;\n  localparam {declaration};\n  localparam N = {expression};\nendmodule"
@@ -17452,37 +17474,6 @@ fn string_methods_report_a_misused_call_and_keep_other_methods_unread() {
         );
         assert!(
             found.design.is_complete(),
-            "{expression}: {}",
-            found.render()
-        );
-        assert_eq!(top_parameter(&found, "N"), None, "{expression}");
-    }
-    for (declaration, expression, what) in [
-        ("int I = 4", "I.getc(0)", "a method call on `I`"),
-        (
-            "PACKED = \"abc\"",
-            "PACKED.substr(0, 1)",
-            "a method call on `PACKED`",
-        ),
-        ("string S = \"abc\"", "S[0].len()", "a method call on `S`"),
-    ] {
-        let found = systemverilog(&format!(
-            "module top;\n  localparam {declaration};\n  localparam N = {expression};\nendmodule"
-        ));
-        let [diagnostic] = found.diagnostics.as_slice() else {
-            panic!("{expression}: {}", found.render())
-        };
-        assert_eq!(diagnostic.code, Code::Unsupported, "{expression}");
-        assert_eq!(diagnostic.section, Some(Section::Typing), "{expression}");
-        assert!(
-            diagnostic.message.ends_with(&format!(
-                "{what} (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet"
-            )),
-            "{expression}: {}",
-            diagnostic.message
-        );
-        assert!(
-            !found.design.is_complete(),
             "{expression}: {}",
             found.render()
         );

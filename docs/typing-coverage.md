@@ -640,6 +640,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - the value is what no variable holds: a method that writes its string is not called on it, giving no value where one is read and reported as not read where none is, as a statement of its own or under `void'`, at the method;
 - a name that is no method, a wrong count of arguments and a method that needs its parentheses are errors once, at the name or at the call, in a statement that runs and in one that does not;
 - a name that is no method of its receiver is one error in one wording, `` `bogus` is not a method of a value of type `string` ``, wherever the name stands (Annex A.8.2, A.6.10): in a call, `s.bogus();` or `x = s.bogus();`, written where a member would be, `x = s.bogus;`, and in a path that is a statement of its own, `s.bogus;`, on a string, an enum, an array, a struct, whose methods are none, or a constant of the scope, where the statement runs and where it does not;
+- an integral value that is no enum, a real, a struct or union and a chandle have no method (§6, §7.2, §7.3), so `v.len()` on a vector, `y.size()` on an `int`, `r.size()` on a real, `t.bogus()` on a struct and `S[0].len()` on a byte of a string are that error, as is the path `v.len;` that is a statement of its own, where the statement runs and where it does not. A name without parentheses in an expression stays a member selection. Before, a statement that does not run was accepted, and one that runs was reported as a call of the variable or as not supported. Measured on 2026-12-29 with Icarus Verilog 13.0, the pinned reference, and the unpinned local 5.050 build of Verilator in place of the pinned 5.054, whose run is the `pinned-oracles` job's: that build's `--lint-only` refuses the calls as `Unsupported: Member call on object`, and Icarus refuses `x.len()` on an `int` as `has no method`;
 - a method that gives a value and needs no argument is read as a statement of a constant function without its parentheses, `s.len;`, `s.toupper;` and `s.atoi;`, as a statement of its own and under `void'`, the method read as the expression it stands in is and its value done without (Annex A.8.2, A.6.10; §13.4), on a local, an argument, a member or an element of one, a `const` variable and a constant of the scope, where the statement runs and where it does not. Before, each was refused as a call of the name the path starts with.
 
 **Implemented by**
@@ -697,7 +698,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::methods_are_read_in_constant_functions_and_typed_on_variables`
 - `tests/typing_sv.rs::method_errors_point_at_the_method_or_its_argument`
 - `tests/typing_sv.rs::method_arguments_must_be_values`
-- `tests/typing_sv.rs::methods_of_values_are_not_read_yet`
+- `tests/typing_sv.rs::a_call_on_a_real_constant_is_an_error_at_the_name`
+- `tests/typing_sv.rs::a_method_of_a_type_that_has_none_is_an_error_wherever_it_is_called`
 - `tests/typing_differential.rs::string_lengths_match_both_references`
 - `tests/typing_differential.rs::string_and_enum_methods_match_verilator`
 - `tests/typing_sv.rs::string_methods_that_write_their_string_write_a_variable_of_a_constant_function`
