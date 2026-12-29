@@ -5734,6 +5734,8 @@ fn a_static_initializer_and_a_constant_of_a_class_have_no_object() {
     };
     let property = "the initializer of the static property `y`";
     for (call, method) in BUILTIN_OBJECT_METHODS {
+        // `s` is a property that is not static, which is reported for itself.
+        let call = call.replace("(s)", "(\"\")");
         for (prefix, owner) in [("this.", "C"), ("super.", "B"), ("", "C")] {
             let written = format!("{prefix}{method}");
             for item in [
@@ -21837,7 +21839,7 @@ fn a_static_method_does_not_read_a_member_that_is_not_static_by_name() {
         "class B; int x = 1; static int w = 6; function int f(); return 2; endfunction endclass\n",
         "class C extends B;\n",
         "  int y = x + f();\n",
-        "  static int z = x + 1;\n",
+        "  static int z = w + 1;\n",
         "  static int s = 3;\n",
         "  static function int g();\n",
         "    int k = 4;\n",
@@ -22102,6 +22104,48 @@ fn a_static_method_does_not_read_a_member_that_is_not_static_by_name() {
             line,
             at,
             &[without(member, what, owner, method, verb, text).as_str()],
+        );
+    }
+}
+
+#[test]
+fn a_static_property_initializer_does_not_read_a_member_that_is_not_static() {
+    let design = resolve(concat!(
+        "class B; int bx = 1; static int bs = 2; endclass\n",
+        "class C extends B;\n",
+        "  static int s = 3;\n",
+        "  static function int g(); return 1; endfunction\n",
+        "  static int y = s + bs + g() + this.s + super.bs + C::g();\n",
+        "  int x = 1;\n",
+        "  int own = x + bx + this.x + s;\n",
+        "endclass\n",
+        "module top; C c = new; endmodule\n",
+    ));
+    clean(&design);
+    for (initializer, member, what, owner, verb, text) in [
+        ("x", "x", "property", "C", "read", "x"),
+        ("this.x", "x", "property", "C", "read", "this.x"),
+        ("bx + 1", "bx", "property", "B", "read", "bx"),
+        ("super.bx", "bx", "property", "B", "read", "super.bx"),
+        ("f()", "f", "method", "C", "call", "f"),
+        ("this.f()", "f", "method", "C", "call", "this.f"),
+    ] {
+        let program = format!(
+            "class B; int bx = 1; endclass\nclass C extends B;\n  int x; function int f(); return 1; endfunction\n  static int y = {initializer};\nendclass\nmodule top; endmodule\n"
+        );
+        let at = match initializer {
+            "bx + 1" => "bx +",
+            "super.bx" => "bx;",
+            "f()" | "this.f()" => "f();",
+            _ => "x;",
+        };
+        error_at(
+            &program,
+            4,
+            at,
+            &[&format!(
+                "`{member}` is a {what} of the class `{owner}` that is not static, so the initializer of the static property `y` does not {verb} it without an object ({text})"
+            )],
         );
     }
 }

@@ -253,6 +253,10 @@ const ARRAY_METHODS_WITH_ARGUMENTS: &[&str] = &[
     "prev",
 ];
 
+/// How [`Resolver::object_of_class`] names the initializer of a static
+/// property, before the name of the property.
+const STATIC_INITIALIZER: &str = "the initializer of the static property";
+
 /// Whether `name` is a method built into every object: `randomize()` and
 /// `get_randstate()` are read with or without parentheses, the others
 /// only as calls (IEEE 1800 §18.8, §18.9, §18.13.3). A declaration of the
@@ -16904,14 +16908,7 @@ impl Builder {
         if let Some(receiver) = self
             .receiver_class(written_in)
             .filter(|&class| self.derives_from(class, owner))
-            .filter(|_| {
-                let at = segment.node.text_range().start;
-                !self
-                    .static_property_ranges
-                    .range((file, 0.into())..=(file, at))
-                    .next_back()
-                    .is_some_and(|(_, &end)| at < end)
-            })
+            .filter(|_| !self.in_static_property(file, &segment.node))
         {
             if let Some((qualifier, arguments)) = qualifier {
                 if self.in_generic_class(self.elements[owner].scope) && self.wildcard_uses.is_none()
@@ -17100,7 +17097,7 @@ impl Builder {
                         return Ok(());
                     }
                     return Err(format!(
-                        "the initializer of the static property `{}`",
+                        "{STATIC_INITIALIZER} `{}`",
                         ast::DeclItem::from_syntax(property.clone())
                             .name()
                             .unwrap_or_default()
@@ -17153,9 +17150,38 @@ impl Builder {
             .find(|&id| self.scopes[id].kind == ScopeKind::Class)
     }
 
-    /// A static method has no object of its class, so a property or a
-    /// method of the class that is not static is read or called through an
-    /// object only (IEEE 1800 §8.10). By name, after `::`, after `this` and
+    /// The initializer of a static property a name is written in, as a
+    /// diagnostic names it (IEEE 1800 §8.9). `None` anywhere else, the
+    /// dimensions of the property included.
+    fn static_initializer(
+        &self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+    ) -> Option<String> {
+        // Few names are written in such a declaration: look no further
+        // for the rest.
+        if !self.in_static_property(file, node) {
+            return None;
+        }
+        self.object_of_class(scope, file, &self.nodes_around(scope, file, node))
+            .err()
+            .filter(|without| without.starts_with(STATIC_INITIALIZER))
+    }
+
+    /// Whether a name is written in the declaration of a static property.
+    fn in_static_property(&self, file: FileId, node: &SyntaxNode) -> bool {
+        let at = node.text_range().start;
+        self.static_property_ranges
+            .range((file, 0.into())..=(file, at))
+            .next_back()
+            .is_some_and(|(_, &end)| at < end)
+    }
+
+    /// A static method has no object of its class, and a static property is
+    /// part of none, so a property or a method of the class that is not
+    /// static is read or called there through an object only (IEEE 1800
+    /// §8.9, §8.10). By name, after `::`, after `this` and
     /// after `super`, such a member is reported at the name, `text` being
     /// what the name is written as. Returns whether it was reported.
     fn check_static_method_member(
@@ -17169,7 +17195,11 @@ impl Builder {
         let Some(owner) = self.object_member_class(symbol) else {
             return false;
         };
-        let Some((method, _)) = self.static_method(written_in) else {
+        let Some(without) = self
+            .static_method(written_in)
+            .map(|(method, _)| format!("the static method `{}`", self.symbols[method].name))
+            .or_else(|| self.static_initializer(written_in, file, node))
+        else {
             return false;
         };
         let declared = &self.symbols[symbol];
@@ -17180,12 +17210,11 @@ impl Builder {
         };
         let member = &declared.name;
         let owner = &self.elements[owner].name;
-        let method = &self.symbols[method].name;
         self.error(
             file,
             node.text_range(),
             format!(
-                "`{member}` is a {what} of the class `{owner}` that is not static, so the static method `{method}` does not {verb} it without an object ({text})"
+                "`{member}` is a {what} of the class `{owner}` that is not static, so {without} does not {verb} it without an object ({text})"
             ),
         );
         true
