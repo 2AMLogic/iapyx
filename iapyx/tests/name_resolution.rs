@@ -29860,6 +29860,69 @@ fn last_line_member(program: &str, path: &str, member: &str, expected: &str) {
 }
 
 #[test]
+fn a_component_of_a_virtual_interface_is_used_in_a_procedural_statement_alone() {
+    // The components of the interface a virtual interface is of "can only be
+    // used in procedural statements; they cannot be used in continuous
+    // assignments or sensitivity lists" (§25.9).
+    let bus = "interface bus; logic a, b; logic [3:0] d; parameter W = 4; \
+               function logic f(); return a; endfunction endinterface\n";
+    let top = |body: &str| format!("{bus}module top; virtual bus vif; logic x, c; {body} endmodule\n");
+    let assignment = "a continuous assignment";
+    let sensitivity = "a sensitivity list";
+    let refused = [
+        ("assign x = vif.a;", "vif.a", "a", assignment),
+        ("assign vif.a = c;", "vif.a", "a", assignment),
+        ("assign x = c ? vif.d[0] : c;", "vif.d[0]", "d", assignment),
+        ("assign x = vif.f();", "vif.f", "f", assignment),
+        ("assign x = c & vif.W;", "vif.W", "W", assignment),
+        ("wire w = vif.a;", "vif.a", "a", assignment),
+        ("wire u = c, w = vif.a;", "vif.a", "a", assignment),
+        ("if (1) begin : g assign x = vif.a; end", "vif.a", "a", assignment),
+        (
+            "function virtual bus g(); return vif; endfunction assign x = g().a;",
+            "g().a",
+            "a",
+            assignment,
+        ),
+        ("virtual bus arr[2]; assign x = arr[1].a;", "arr[1].a", "a", assignment),
+        ("always @(vif.a) x = c;", "vif.a", "a", sensitivity),
+        ("always @* x = c; always @(posedge vif.b) x = c;", "vif.b", "b", sensitivity),
+        ("always_ff @(posedge c or negedge vif.a) x <= c;", "vif.a", "a", sensitivity),
+    ];
+    for (body, path, member, used_in) in refused {
+        let program = top(body);
+        let design = resolve(&program);
+        let expected = format!(
+            "`{member}` is reached through a virtual interface, whose components shall not be used in {used_in} (§25.9) ({path})"
+        );
+        one_error(&design, &[&expected]);
+    }
+    // Two instances of the module report the name once.
+    let program = format!(
+        "{bus}module m; virtual bus vif; wire x; assign x = vif.a; endmodule\nmodule top; m u(); m v(); endmodule\n"
+    );
+    one_error(&resolve(&program), &["shall not be used in a continuous assignment"]);
+    // A handle of a class holds the virtual interface alike.
+    let program = format!(
+        "{bus}class C; virtual bus vif; endclass\nmodule top; C c; wire x; assign x = c.vif.a; endmodule\n"
+    );
+    one_error(&resolve(&program), &["(§25.9) (c.vif.a)"]);
+    // Procedural statements, the event controls within them included, and
+    // the members of an instance.
+    for body in [
+        "initial begin x = vif.a; vif.a = c; @(posedge vif.a); wait (vif.b) x = vif.f(); end",
+        "initial forever @(vif.a) x = vif.W;",
+        "always begin @(vif.a); x = c; end",
+        "always_comb x = vif.a;",
+        "always @(posedge c) x <= vif.a;",
+        "bus u(); wire w = u.a; assign x = u.b; always @(u.a) c = u.b;",
+        "virtual bus arr[2]; wire [31:0] n; assign n = arr.size();",
+    ] {
+        clean(&resolve(&top(body)));
+    }
+}
+
+#[test]
 fn a_virtual_interface_is_a_variable_with_the_components_of_its_interface() {
     // A virtual interface is a variable that represents an interface
     // instance (§25.9): its declaration declares no instance, and the

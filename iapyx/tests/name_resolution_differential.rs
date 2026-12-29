@@ -15741,10 +15741,31 @@ fn virtual_interface_disagreements_with_verilator_follow_the_standard() {
     // does not read through a virtual interface. A typedef names the type
     // a virtual interface declaration selects, the modport included
     // (§6.18, §25.9), which Verilator loses.
+    // The components reached through a virtual interface are used in
+    // procedural statements alone (§25.9), and Verilator reads one in a
+    // continuous assignment and in a sensitivity list.
     let programs: &[(&str, &str, &[&str], &[&str])] = &[
         (
+            "a_component_in_a_continuous_assignment",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; wire w; assign w = vif.x; endmodule\n",
+            &[],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a continuous assignment (§25.9) (vif.x)"],
+        ),
+        (
+            "a_component_in_a_net_declaration_assignment",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; wire w = vif.x; endmodule\n",
+            &[],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a continuous assignment (§25.9) (vif.x)"],
+        ),
+        (
+            "a_component_in_a_sensitivity_list",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic y; always @(vif.x) y = 1; endmodule\n",
+            &[],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.x)"],
+        ),
+        (
             "a_virtual_interface_as_an_interface_item",
-            "interface bus; logic x; endinterface\ninterface other; virtual bus vif; logic y; assign y = vif.x; endinterface\nmodule top; other o(); initial $display(o.y); endmodule\n",
+            "interface bus; logic x; endinterface\ninterface other; virtual bus vif; logic y; initial y = vif.x; endinterface\nmodule top; other o(); initial $display(o.y); endmodule\n",
             &[],
             &["`vif` is a virtual interface of `bus`; a virtual interface shall not be used as an item of an interface (§25.9)"],
         ),

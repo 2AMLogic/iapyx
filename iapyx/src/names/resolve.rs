@@ -22,6 +22,7 @@ use std::rc::Rc;
 
 mod interface_names;
 mod specialization;
+mod virtual_interface_context;
 use specialization::{ConstructorTarget, HandlePath, MemberPrefix};
 pub(super) use specialization::{
     DependentBase, DependentMember, DependentNew, DependentScope, ScopedMember,
@@ -9936,6 +9937,14 @@ impl Builder {
         }
         let members = match self.value_member(&ty, name, is_call, selects.indices) {
             Ok(cursor) => {
+                self.check_virtual_component(
+                    &ty,
+                    name,
+                    selects.indices,
+                    file,
+                    &segment.node,
+                    text,
+                );
                 self.note_randomized(&cursor, segment, file, ty.scope, false);
                 return Some(cursor);
             }
@@ -10015,7 +10024,17 @@ impl Builder {
     ) -> Option<Cursor> {
         let name = &segment.text;
         let members = match self.value_member(ty, name, is_call, receiver_indices) {
-            Ok(cursor) => return Some(cursor),
+            Ok(cursor) => {
+                self.check_virtual_component(
+                    ty,
+                    name,
+                    receiver_indices,
+                    file,
+                    &segment.node,
+                    text,
+                );
+                return Some(cursor);
+            }
             Err(members) => members,
         };
         let message = if let Some(enumeration) =
@@ -18588,6 +18607,14 @@ impl Builder {
                 return Some(Cursor::Builtin);
             }
             Ok(cursor) => {
+                self.check_virtual_component(
+                    &ty,
+                    &segment.text,
+                    selects.indices,
+                    file,
+                    &segment.node,
+                    text,
+                );
                 self.note_randomized(&cursor, segment, file, ty.scope, held);
                 return Some(cursor);
             }
