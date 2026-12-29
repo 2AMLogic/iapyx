@@ -1770,6 +1770,35 @@ fn signing_function_result_shapes_are_pinned_against_both_references() {
     }
 }
 
+/// A signing cast gives what `[$bits(x)-1:0]` would hold (IEEE 1800-2017
+/// §6.24.1), `[0:0]` for one bit, so this crate reads one dimension of it, as
+/// it does of a signing function's result. Both references give a one-bit
+/// cast no dimension.
+#[test]
+fn one_bit_signing_cast_shapes_are_pinned_against_both_references() {
+    let needs_both = "the run reads the shape of a one-bit signing cast in both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    let declaration = "localparam logic [0:0] V = 1'b1;";
+    let queries = ["$dimensions(signed'(V))", "$dimensions(unsigned'(V))"];
+    let scope = typing_common::scope_of_sv(declaration);
+    let read = queries.map(|query| typing_common::eval_sv(&scope, query).to_i128());
+    assert_eq!(read, [Some(1), Some(1)]);
+    let source = format!(
+        "module top; {declaration} initial begin $display(\"%0d %0d\", {}, {}); $finish; end endmodule\n",
+        queries[0], queries[1]
+    );
+    let dir = Scratch::new("iapyx-typing-differential", "signing-cast-one-bit");
+    if have_iverilog {
+        let output = run_iverilog(&dir, "cast", &source);
+        assert_eq!(output.lines().next(), Some("0 0"));
+    }
+    if have_verilator {
+        let output = run_verilator(&dir, "cast", &source);
+        assert_eq!(output.lines().next(), Some("0 0"));
+    }
+}
+
 #[test]
 fn array_element_assignments_match_both_references() {
     let needs_both = "the run compares constant functions that assign an element of an array with both references";

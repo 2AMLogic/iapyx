@@ -346,8 +346,8 @@ impl Evaluator<'_> {
     /// The type a cast casts to: what stands before its apostrophe (IEEE
     /// 1800-2017 §6.24). A size, a constant expression (Annex A.8.5), gives
     /// a vector of that many bits with the signedness of the operand, signed
-    /// for a real; a signing alone is the operand's type with that
-    /// signedness; `const'` is the operand's own type. `size` is the width
+    /// for a real; a signing alone, a vector `[$bits(x)-1:0]` of the
+    /// operand's bits with that signedness; `const'` is the operand's own type. `size` is the width
     /// of a size cast, which [`Self::cast_size_written`] and
     /// [`Self::cast_width`] read before the operand. The optional sign
     /// identifies a cast that changes only the signing. `operand` is the
@@ -409,7 +409,7 @@ impl Evaluator<'_> {
             // and enum names of the operand's type do not survive it.
             return match operand.bit_width() {
                 Some(width) if operand.is_integral() => Ok((
-                    DataType::vector_of(width, sign, operand.is_two_state()),
+                    DataType::packed_vector_of(width, sign, operand.is_two_state()),
                     Some(sign),
                 )),
                 _ => Err(self.error(

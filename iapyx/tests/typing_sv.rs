@@ -2155,7 +2155,6 @@ fn signing_casts_give_a_vector_of_the_operands_bits() {
             10,
         ),
         ("signed'(W)", DataType::vector(4, Sign::Signed), -7),
-        ("signed'(L)", DataType::vector(1, Sign::Signed), -1),
     ] {
         assert_eq!(typed_sv(&scope, cast), ty, "{cast}");
         assert_eq!(eval_sv(&scope, cast).to_i128(), Some(value), "{cast}");
@@ -2169,6 +2168,26 @@ fn signing_casts_give_a_vector_of_the_operands_bits() {
         assert_eq!(eval_sv(&scope, query).to_i128(), Some(value), "{query}");
     }
     assert_eq!(eval_sv(&scope, "signed'(V) < 0"), bit_value(true));
+    // One bit still has the range `[0:0]`, for a scalar operand as for a
+    // declared `[0:0]` one.
+    let scope_one = scope_of_sv(
+        "localparam logic L = 1'b1; localparam logic [0:0] R = 1'b1; \
+         localparam bit [5:5] B = 1'b1;",
+    );
+    for operand in ["L", "R", "B"] {
+        for (cast, value) in [("signed'", -1), ("unsigned'", 1)] {
+            let cast = format!("{cast}({operand})");
+            assert_eq!(eval_sv(&scope_one, &cast).to_i128(), Some(value), "{cast}");
+            for (query, expected) in [("dimensions", 1), ("left", 0), ("right", 0), ("size", 1)] {
+                let expression = format!("${query}({cast})");
+                assert_eq!(
+                    eval_sv(&scope_one, &expression).to_i128(),
+                    Some(expected),
+                    "{expression}"
+                );
+            }
+        }
+    }
     // The members of the operand's type do not survive the cast.
     let mut diagnostics = Diagnostics::default();
     assert_eq!(

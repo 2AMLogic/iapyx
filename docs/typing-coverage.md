@@ -3289,6 +3289,12 @@ cast, so for `V` an array of two 4-bit packed structs
 reads it (`tests/typing_differential.rs::known_expressions_match_both_references`,
 on the packed struct arrays with Verilator alone).
 
+The result of a one-bit cast is `[0:0]`, as that of a signing function is,
+and the references disagree: for `logic [0:0] V`, `$dimensions` of
+`signed'(V)` and of `unsigned'(V)` is 1 here and 0 in Icarus Verilog 13.0 and
+in Verilator 5.054. This crate follows §6.24.1
+(`tests/typing_differential.rs::one_bit_signing_cast_shapes_are_pinned_against_both_references`).
+
 ### A size cast of a signed operand in a constant function
 
 IEEE 1800-2017 §6.24.1 gives a size cast the signedness of the expression

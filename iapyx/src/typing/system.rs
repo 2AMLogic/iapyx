@@ -14,7 +14,7 @@ use iapyx_syntax::{Diagnostic, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::format::{self, Argument};
-use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, VectorType};
+use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
 use crate::typing::expr::{integral_bits, real_of};
 use crate::typing::value::{convert_bits, Value};
@@ -1142,16 +1142,7 @@ impl Evaluator<'_> {
                 ),
             );
         };
-        let ty = DataType::Vector(VectorType {
-            element: if evaluated.ty.is_two_state() {
-                ElementType::Bit
-            } else {
-                ElementType::Logic
-            },
-            sign,
-            // A one-bit result still has the packed range [0:0].
-            dims: vec![Range::new(i128::from(width) - 1, 0)],
-        });
+        let ty = DataType::packed_vector_of(width, sign, evaluated.ty.is_two_state());
         let bits = evaluated.value.as_ref().and_then(integral_bits);
         Evaluated::new(ty, bits.map(|bits| Value::Int(bits, sign)))
     }
