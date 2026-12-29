@@ -42,6 +42,7 @@ use crate::typing::methods::{
 };
 use crate::typing::operators::Operand;
 use crate::typing::scope::{identifier_key, Binding, ConstantName, FunctionScope, Resolver};
+use crate::typing::system::constant_function;
 use crate::typing::value::Value;
 
 /// A call of a method that writes a dynamic array or a queue in a constant
@@ -2580,6 +2581,14 @@ impl Frame<'_> {
                         .and_then(|call| call.callee())
                         .or_else(|| node.child_node(PATH_EXPR).and_then(ast::PathExpr::cast));
                     let args = call.as_ref().and_then(ast::Call::args);
+                    // A system function is checked whole, its count of
+                    // arguments too.
+                    if let Some(call) = call.as_ref().filter(|call| is_constant_system_call(call)) {
+                        if mode == FrameMode::CheckDeclarations {
+                            self.read_declarations(evaluator, |inner| inner.call(call, false));
+                            continue;
+                        }
+                    }
                     if self.check_call_statement(
                         evaluator,
                         mode,
@@ -2604,9 +2613,24 @@ impl Frame<'_> {
                 }
                 EXPR_STMT => {
                     let statement = ast::ExprStmt::from_syntax(node.clone());
+                    if void_of_no_call(evaluator, &statement) {
+                        continue;
+                    }
                     match void_operand(&statement).and_then(ast::expr_kind) {
                         Some(ast::ExprKind::Path(callee)) => {
                             self.check_bare_method_receiver(evaluator, &callee)?;
+                            // `void'(x);` names no function, and `void'(f);`
+                            // calls one, as `x;` and `f;` do.
+                            if self.check_call_statement(
+                                evaluator,
+                                mode,
+                                callee.syntax(),
+                                Some(callee.clone()),
+                                None,
+                            )? || self.name_alone(evaluator, &callee)
+                            {
+                                continue;
+                            }
                         }
                         Some(ast::ExprKind::Call(call)) if mode == FrameMode::CheckDeclarations => {
                             self.read_declarations(evaluator, |inner| inner.call(&call, false));
@@ -3256,6 +3280,9 @@ impl Frame<'_> {
                 // the function as a statement does (IEEE 1800-2017 §6.24,
                 // §13.4): the call runs and the value the cast does without
                 // is not read (A.6.10).
+                if void_of_no_call(evaluator, statement) {
+                    return Err(());
+                }
                 match void_operand(statement).and_then(ast::expr_kind) {
                     Some(ast::ExprKind::Call(call)) => {
                         if let Some(flow) = self.discarded_call(evaluator, &call)? {
@@ -3268,6 +3295,17 @@ impl Frame<'_> {
                         }
                         if let Some(flow) = self.bare_method_statement(evaluator, &callee)? {
                             return Ok(flow);
+                        }
+                        if self.call_statement(
+                            evaluator,
+                            callee.syntax(),
+                            Some(callee.clone()),
+                            None,
+                        )? {
+                            return Ok(Flow::Next);
+                        }
+                        if self.name_alone(evaluator, &callee) {
+                            return Err(());
                         }
                     }
                     Some(ast::ExprKind::Member(member)) => {
@@ -4264,6 +4302,12 @@ impl Frame<'_> {
             callee.clone(),
             call.args().as_ref(),
         )? {
+            return Ok(Some(Flow::Next));
+        }
+        // A constant system function is called as a statement too, and its
+        // value is done without (§13.4.1, A.8.2).
+        if is_constant_system_call(call) {
+            self.value_of(evaluator, call.syntax(), None)?;
             return Ok(Some(Flow::Next));
         }
         if let Some(callee) = callee {
@@ -6049,6 +6093,14 @@ fn invalid_target(name: &str) -> String {
 /// The operand of a cast to `void` used as a statement (IEEE 1800-2017
 /// §6.24, §13.4).
 fn void_operand(statement: &ast::ExprStmt) -> Option<SyntaxNode> {
+    match void_inner(statement)? {
+        Unwrapped::Node(inner) => Some(inner),
+        _ => None,
+    }
+}
+
+/// What the parentheses of such a cast hold, a literal token too.
+fn void_inner(statement: &ast::ExprStmt) -> Option<Unwrapped> {
     let cast = ast::CastExpr::cast(
         statement
             .syntax()
@@ -6059,10 +6111,63 @@ fn void_operand(statement: &ast::ExprStmt) -> Option<SyntaxNode> {
         return None;
     }
     let paren = cast.expression()?;
-    match Evaluator::unwrap(&ast::ParenExpr::cast(paren)?.inner()?) {
-        Unwrapped::Node(inner) => Some(inner),
-        _ => None,
-    }
+    Some(Evaluator::unwrap(&ast::ParenExpr::cast(paren)?.inner()?))
+}
+
+/// Whether `call` is of a constant system function, which a statement calls
+/// in IEEE 1800 as it calls a function (§13.4.1, Annex A.8.2). A misspelling
+/// of one is included, to be reported as it is where its value is read.
+fn is_constant_system_call(call: &ast::Call) -> bool {
+    call.syntax().language().is_systemverilog()
+        && call.callee().is_some_and(|callee| {
+            callee.name().is_some_and(|name| {
+                name.starts_with('$') && !matches!(constant_function(name), Ok(None))
+            })
+        })
+}
+
+/// Reports a statement that casts to `void` what is no subroutine call,
+/// `void'(x + 1);` (IEEE 1800-2017 Annex A.6.10), and says whether it did. A
+/// name alone, which can be a call, is left to the caller.
+fn void_of_no_call(evaluator: &mut Evaluator<'_>, statement: &ast::ExprStmt) -> bool {
+    use ast::ExprKind as Kind;
+    let range = match void_inner(statement) {
+        // A literal that is a token alone, `"a"`.
+        Some(Unwrapped::Token(token)) => token.text_range(),
+        Some(Unwrapped::Node(operand)) => {
+            // A select of a name, `a[0]`, is no call; `a[0].len` is one.
+            let selected = operand.kind() == SyntaxKind::PATH_EXPR && operand.text().ends_with(']');
+            let other = matches!(
+                ast::expr_kind(operand.clone()),
+                Some(
+                    Kind::Binary(_)
+                        | Kind::Unary(_)
+                        | Kind::Conditional(_)
+                        | Kind::Number(_)
+                        | Kind::Concat(_)
+                        | Kind::Replication(_)
+                        | Kind::Select(_)
+                        | Kind::Paren(_)
+                        | Kind::Inside(_)
+                        | Kind::Pattern(_)
+                        | Kind::Streaming(_)
+                        | Kind::Cast(_)
+                        | Kind::New(_)
+                        | Kind::Postfix(_)
+                )
+            );
+            if !selected && !other {
+                return false;
+            }
+            operand.text_range()
+        }
+        _ => return false,
+    };
+    evaluator.diags.error(
+        range,
+        "a cast to `void` as a statement takes a call of a function or of a method",
+    );
+    true
 }
 
 /// The path `node` is when it ends in the name of a method that writes an

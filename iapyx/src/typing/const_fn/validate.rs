@@ -308,7 +308,7 @@ pub(super) fn typed_call_tree(
                 };
                 (function, call.args(), call.syntax().clone())
             }
-            TASK_ENABLE => {
+            TASK_ENABLE | EXPR_STMT => {
                 let Some((function, path)) = function_called_by_name(&node, &[], site) else {
                     continue;
                 };
@@ -747,6 +747,14 @@ fn walk(
                         path.child_nodes(SELECT)
                             .map(|select| Visit::Node(select, site.select_access(access))),
                     );
+                    continue;
+                }
+            }
+            // `void'(f);` calls the function `f;` does (§6.24, A.6.10).
+            EXPR_STMT => {
+                if let Some((function, path)) = function_called_by_name(&node, &locals, scope) {
+                    let queried = in_operand(&operands, &path);
+                    record_call(function, None, &path, access, queried, calls.as_deref_mut())?;
                     continue;
                 }
             }
@@ -1316,8 +1324,8 @@ fn writes_array_by_name(path: &SyntaxNode) -> bool {
     })
 }
 
-/// The function a statement calls by its name alone, `f;`, with the path
-/// that names it: one name, with no select, that is no local of the body.
+/// The function a statement calls by its name alone, `f;` or `void'(f);`,
+/// with the path that names it: one name, with no select, that is no local of the body.
 fn function_called_by_name(
     node: &SyntaxNode,
     locals: &[(String, Local)],
@@ -1326,7 +1334,14 @@ fn function_called_by_name(
     if !node.language().is_systemverilog() {
         return None;
     }
-    let path = node.child_node(PATH_EXPR)?;
+    let path = if node.kind() == EXPR_STMT {
+        super::void_operand(&ast::ExprStmt::from_syntax(node.clone()))?
+    } else {
+        node.child_node(PATH_EXPR)?
+    };
+    if path.kind() != PATH_EXPR {
+        return None;
+    }
     let name = path.child_text(PATH_NAME)?;
     if path.child_nodes(PATH_NAME).nth(1).is_some() || path.child_node(SELECT).is_some() {
         return None;

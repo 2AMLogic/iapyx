@@ -13914,26 +13914,23 @@ fn string_methods_that_write_report_a_value_read_the_receiver_and_the_arguments(
         }
     }
 
-    // A statement that is an expression of any other kind is still not
-    // read: a cast to `void` of what is no call.
+    // A cast to `void` of what is no call is an error (§13.4.1, A.6.10).
     let source = "module m; function automatic int f(); string s = \"ab\"; void'(s); return s.len(); endfunction \
-                  function void nothing(); endfunction localparam int R = f(); endmodule";
+                  localparam int R = f(); endmodule";
     let parse = Language::SystemVerilog.parse(source);
     assert!(parse.is_ok(), "{}", parse.render("m.sv"));
     let (scope, diagnostics) = scope_reporting_of(&parse);
     assert!(scope.get("R").and_then(Binding::value).is_none());
-    let [unsupported] = diagnostics.unsupported_constructs() else {
+    let [error] = diagnostics.errors() else {
         panic!("{:?}", diagnostics.all());
     };
     assert_eq!(
-        unsupported.message,
-        "an expression as a statement of a constant function is not supported yet"
+        error.message,
+        "`s` is a variable of the function, not a task or a function, and no statement can call it"
     );
-    assert_eq!(
-        &parse.source()[unsupported.range.start.as_usize()..unsupported.range.end.as_usize()],
-        "void'(s);"
-    );
-    assert!(diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
+    let (start, end) = error.range.as_usize();
+    assert_eq!(&parse.source()[start..end], "s");
+    assert!(diagnostics.unsupported_constructs().is_empty());
 }
 
 /// A call of a function is a statement of a constant function (IEEE
@@ -14149,8 +14146,8 @@ fn unevaluated_call_arguments_report_pattern_errors_at_the_pattern() {
 /// What a call of a function as a statement of a constant function reports,
 /// and where (IEEE 1800-2017 §13.4, A.6.10): a task and a system task are
 /// not called from a constant function, the arguments are checked as those
-/// of any call, a function declared `void` gives no value, a statement that
-/// is not a call of a function is not read, and recursion has an end.
+/// of any call, a function declared `void` gives no value, a cast to `void`
+/// of what is no call is an error, and recursion has an end.
 #[test]
 fn call_statements_of_a_constant_function_report_what_breaks_a_rule() {
     let decls = "task automatic t(input int a); endtask";
@@ -14200,16 +14197,16 @@ fn call_statements_of_a_constant_function_report_what_breaks_a_rule() {
         (
             "int x = 0;",
             "void'(x);",
-            "void'(x);",
-            "unsupported",
-            "an expression as a statement of a constant function is not supported yet",
+            "x",
+            "error",
+            "`x` is a variable of the function, not a task or a function",
         ),
         (
             "int x = 0;",
-            "void'($clog2(3));",
-            "void'($clog2(3));",
-            "unsupported",
-            "an expression as a statement of a constant function is not supported yet",
+            "void'(x + 1);",
+            "x + 1",
+            "error",
+            "a cast to `void` as a statement takes a call of a function or of a method",
         ),
         (
             "int x = 0;",
@@ -14340,6 +14337,132 @@ fn a_constant_function_reports_a_jump_outside_a_loop_and_a_return_without_a_valu
         Some(-1)
     );
     assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+}
+
+/// A constant system function is called as a statement of a constant
+/// function, alone or under `void'`, and a function by its name alone under
+/// `void'` as without it (IEEE 1800-2017 §13.4.1, Annex A.6.10, A.8.2):
+/// the call runs and its value is done without.
+#[test]
+fn system_functions_and_names_alone_are_call_statements_of_a_constant_function() {
+    for statement in [
+        "$clog2(x);",
+        "void'($clog2(x));",
+        "void'($bits(x));",
+        "void'($signed(x));",
+        "void'($rtoi(1.5));",
+        "void'($sformatf(\"%0d\", x));",
+        "for (int i = 0; i < 2; i++) void'($clog2(i));",
+        "if (x == 0) void'($clog2(x));",
+        "void'(h);",
+        "if (x == 0) void'(h);",
+        "void'(v);",
+    ] {
+        let source = format!(
+            "module m; function automatic int h(input int y = 1); return y; endfunction \
+             function automatic void v(); endfunction \
+             function automatic int f(input int x); {statement} return x; endfunction \
+             localparam int R = f(3); endmodule"
+        );
+        let (scope, diagnostics) = common::module_reporting_sv(&source);
+        assert!(diagnostics.is_empty(), "{statement}: {diagnostics:?}");
+        assert_eq!(
+            scope
+                .get("R")
+                .and_then(Binding::value)
+                .and_then(Value::to_i128),
+            Some(3),
+            "{statement}"
+        );
+    }
+
+    // The argument of the call is evaluated, with what it does to a queue.
+    let source = "module m; function automatic int f(); int q[$] = '{4, 5, 6}; \
+                  void'($clog2(q.pop_front())); return q.size(); endfunction \
+                  localparam int R = f(); endmodule";
+    let (scope, diagnostics) = common::module_reporting_sv(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(
+        scope
+            .get("R")
+            .and_then(Binding::value)
+            .and_then(Value::to_i128),
+        Some(2)
+    );
+
+    // The function `void'(f);` names runs: here it has no end.
+    let source = "module m; function automatic int f(); void'(f); return 1; endfunction \
+                  localparam int R = f(); endmodule";
+    let (_, diagnostics) = common::module_reporting_sv(source);
+    assert!(
+        diagnostics
+            .messages()
+            .iter()
+            .any(|message| message.contains("call one another deeper than")),
+        "{diagnostics:?}"
+    );
+}
+
+/// A cast to `void` as a statement of a constant function takes a
+/// subroutine call (IEEE 1800-2017 Annex A.6.10): any other operand is one
+/// error at the operand, and a wrong system function call one error at the
+/// call, where the statement runs and where it does not.
+#[test]
+fn a_statement_that_casts_no_call_to_void_is_an_error_wherever_it_stands() {
+    let no_call = "a cast to `void` as a statement takes a call of a function or of a method";
+    for (operand, message) in [
+        ("x + 1", no_call),
+        ("-x", no_call),
+        ("1", no_call),
+        ("\"a\"", no_call),
+        ("a[0]", no_call),
+        ("(g(x))", no_call),
+        ("g(x) + 1", no_call),
+        ("int'(g(x))", no_call),
+        ("x ? g(x) : 0", no_call),
+        ("{x, x}", no_call),
+        ("x++", no_call),
+    ] {
+        for guard in ["", "if (0) "] {
+            let source = format!(
+                "module m; function automatic int g(input int y); return y; endfunction \
+                 function automatic int f(input int x); int a[2]; {guard}void'({operand}); \
+                 return x; endfunction localparam int R = f(3); endmodule"
+            );
+            let (scope, diagnostics) = common::module_reporting_sv(&source);
+            assert!(
+                scope.get("R").and_then(Binding::value).is_none(),
+                "{source}"
+            );
+            let [error] = diagnostics.errors() else {
+                panic!("{source}: {diagnostics:?}");
+            };
+            assert_eq!(error.message, message, "{source}");
+            let (start, end) = error.range.as_usize();
+            assert_eq!(&source[start..end], operand, "{source}");
+        }
+    }
+
+    for statement in ["$clog2();", "void'($clog2());"] {
+        for guard in ["", "if (0) "] {
+            let source = format!(
+                "module m; function automatic int f(); {guard}{statement} return 1; endfunction \
+                 localparam int R = f(); endmodule"
+            );
+            let (scope, diagnostics) = common::module_reporting_sv(&source);
+            assert!(
+                scope.get("R").and_then(Binding::value).is_none(),
+                "{source}"
+            );
+            let [error] = diagnostics.errors() else {
+                panic!("{source}: {diagnostics:?}");
+            };
+            assert!(
+                error.message.contains("`$clog2` takes one argument"),
+                "{error:?}"
+            );
+        }
+    }
 }
 
 /// A call of a function as a statement of a constant function is typed

@@ -657,6 +657,8 @@ In SystemVerilog a constant function can call a function as a statement, written
 `Frame::call_statement` runs it as a call read for a value runs and does
 without the value it gives. A function declared `void` is called this way
 alone; a task and a system task are not called from a constant function.
+A constant system function is a statement too, `$clog2(x);` or
+`void'($clog2(x));`, and a cast to `void` of what is no call is an error.
 A method that gives a value, written without its parentheses as a statement,
 `s.len;` or `void'(s.len);`, is read the same way, and a name alone that is
 no task or function, `s;`, is an error at the name.
@@ -680,9 +682,7 @@ compound assignment or increment, a select after the slice on the
 left-hand side or a slice on which a writing method is called, a
 `foreach` over a dynamic array, a queue or an associative array in a
 dimension that follows an empty loop variable,
-a `case ... matches` statement in a constant function, a statement of a
-constant function that is a cast to `void` of an expression other than a
-subroutine call, classes, interfaces, tagged unions, randomize,
+a `case ... matches` statement in a constant function, classes, interfaces, tagged unions, randomize,
 and any name or type in another scope. A packed struct can be returned and
 selected from directly, as in `mk(7).a`, and so can a string, an unpacked
 struct or an array.
