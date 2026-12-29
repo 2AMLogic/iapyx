@@ -74,6 +74,10 @@ level one and taking the whole subtree for zero. The writer accepts
 `iapyx_value::Vec4` and real values directly. Running the dump system tasks
 and connecting the writer to the kernel are still planned.
 
+[`iapyx::evcd`](../iapyx/src/evcd.rs) is the separate writer of the
+[extended dumps](extended-vcd.md) of `$dumpports`, which record the drivers
+and strengths of ports.
+
 Two things cross these stages rather than sit in one:
 
 - The VPI surface of the standard opens the kernel to a host program during

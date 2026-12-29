@@ -1,0 +1,455 @@
+//! Extended value change dumps, the port dumps of `$dumpports` (IEEE
+//! 1800-2017 §21.7).
+//!
+//! Give [`Writer::new`] the ports, in the order that numbers their identifier
+//! codes. Call [`Writer::time`] and [`Writer::change`] as drivers change. A
+//! change says, for every bit of a port, what drives it from outside the
+//! module and what drives it from inside, and the writer derives the state
+//! character and the two strength components from them. Advancing the time
+//! commits the previous step, with one final record per changed port.
+//! [`Writer::finish`] commits the last step, writes `$vcdclose` and flushes.
+//! This module neither schedules events nor executes system tasks.
+//!
+//! # Sources
+//!
+//! The state characters, the strength components, the identifier codes and
+//! the resolution of two driven sides follow "Capturing Port Driver Data" in
+//! the ModelSim User's Manual 10.1c, which documents its output as that of
+//! IEEE 1364-2005 (the text §21.7 of IEEE 1800 carries over). The header, the
+//! records of vectors, `$vcdclose` and the behaviour of the dump tasks were
+//! **not** checked against the text of either standard. `docs/extended-vcd.md`
+//! lists what rests on what.
+//!
+//! No differential test is possible with the pinned references: Icarus
+//! Verilog 13.0 stops at `$dumpports` as not implemented, and Verilator
+//! 5.054 writes a four-state VCD into the named file.
+//!
+//! ```
+//! use iapyx::design::Scale;
+//! use iapyx::evcd::{Direction, Port, PortBit, Side, Writer};
+//! use iapyx_value::{Bit, Drive};
+//!
+//! let a = Port {
+//!     scope: vec!["top"],
+//!     name: "a",
+//!     direction: Direction::Input,
+//!     range: None,
+//! };
+//! let mut dump = Writer::new(Vec::new(), Scale::parse("1ns").unwrap(), &[a])?;
+//! let high = PortBit {
+//!     outside: Some(Side::new(Bit::One, Drive::STRONG)),
+//!     inside: None,
+//! };
+//! dump.change(0, &[high])?;
+//! dump.time(5)?;
+//! let text = String::from_utf8(dump.finish()?).unwrap();
+//! assert!(text.ends_with("#0\n$dumpports\npU 0 6 <0\n$end\n#5\n$vcdclose #5 $end\n"));
+//! # Ok::<(), iapyx::vcd::Error>(())
+//! ```
+
+use std::collections::{BTreeSet, HashSet};
+use std::io::{self, Write};
+
+use iapyx_value::{Bit, Drive};
+
+use crate::design::{Dim, Scale};
+use crate::vcd::{valid_name, Error};
+
+/// The declared direction of a port. The state of a driven port follows its
+/// drivers; the direction only chooses the tri-state character of a port
+/// that nothing is connected to drive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Input,
+    Output,
+    Inout,
+}
+
+/// One port of a dumped module.
+#[derive(Clone, Debug)]
+pub struct Port<'a> {
+    /// The module instance that has the port, outermost scope first.
+    pub scope: Vec<&'a str>,
+    pub name: &'a str,
+    pub direction: Direction,
+    /// The range of a vector; `None` for a scalar.
+    pub range: Option<Dim>,
+}
+
+/// The drivers of one bit on one side of a port, already combined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Side {
+    /// `z` when the side is connected and tri-stated.
+    pub value: Bit,
+    pub drive: Drive,
+    /// Two or more drivers are active.
+    pub several: bool,
+}
+
+impl Side {
+    /// A side with at most one active driver.
+    #[must_use]
+    pub const fn new(value: Bit, drive: Drive) -> Self {
+        Self {
+            value,
+            drive,
+            several: false,
+        }
+    }
+
+    // The side as far as it drives: a value on a highz strength is a `z`.
+    fn active(self) -> Option<Active> {
+        let (zero, one) = self.drive.sides(self.value);
+        let (zero, one) = (zero.level(), one.level());
+        (zero.max(one) > 0).then_some(Active {
+            value: self.value,
+            zero,
+            one,
+            several: self.several,
+        })
+    }
+}
+
+/// What drives one bit of a port. `None` is a side with no driver at all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PortBit {
+    /// The drivers outside the dumped module, the test fixture.
+    pub outside: Option<Side>,
+    /// The drivers inside the dumped module, the device under test.
+    pub inside: Option<Side>,
+}
+
+#[derive(Clone, Copy)]
+struct Active {
+    value: Bit,
+    zero: u8,
+    one: u8,
+    several: bool,
+}
+
+impl Active {
+    // Strengths 5 to 7 are the strong range, 1 to 4 the weak one.
+    fn is_strong(self) -> bool {
+        self.zero.max(self.one) >= 5
+    }
+}
+
+// The record of one bit: state character, 0 strength, 1 strength.
+#[derive(Clone, Copy)]
+struct State {
+    character: char,
+    zero: u8,
+    one: u8,
+}
+
+// What `$dumpportsoff` records for every bit.
+const OFF: State = State {
+    character: 'X',
+    zero: 6,
+    one: 6,
+};
+
+impl PortBit {
+    fn state(self, direction: Direction) -> State {
+        let mut outside = self.outside.and_then(Side::active);
+        let mut inside = self.inside.and_then(Side::active);
+        // A side in the strong range hides one in the weak range.
+        if let (Some(a), Some(b)) = (outside, inside) {
+            if a.is_strong() && !b.is_strong() {
+                inside = None;
+            } else if b.is_strong() && !a.is_strong() {
+                outside = None;
+            }
+        }
+        let single = |side: Active, chars: [char; 5]| match (side.value, side.several) {
+            (Bit::Zero, false) => chars[0],
+            (Bit::Zero, true) => chars[1],
+            (Bit::One, false) => chars[2],
+            (Bit::One, true) => chars[3],
+            _ => chars[4],
+        };
+        let character = match (outside, inside) {
+            (Some(a), Some(b)) => match (a.value, b.value) {
+                (Bit::Zero, Bit::Zero) => '0',
+                (Bit::Zero, Bit::One) => 'A',
+                (Bit::Zero, _) => 'a',
+                (Bit::One, Bit::One) => '1',
+                (Bit::One, Bit::Zero) => 'B',
+                (Bit::One, _) => 'b',
+                (_, Bit::Zero) => 'C',
+                (_, Bit::One) => 'c',
+                _ => '?',
+            },
+            (Some(a), None) => single(a, ['D', 'd', 'U', 'u', 'N']),
+            (None, Some(b)) => single(b, ['L', 'l', 'H', 'h', 'X']),
+            (None, None) => match (self.outside, self.inside, direction) {
+                (Some(_), Some(_), _) => 'f',
+                (Some(_), None, _) | (None, None, Direction::Input) => 'Z',
+                (None, Some(_), _) | (None, None, Direction::Output) => 'T',
+                (None, None, Direction::Inout) => 'F',
+            },
+        };
+        let sides = [outside, inside];
+        let sides = sides.iter().flatten();
+        State {
+            character,
+            zero: sides.clone().map(|s| s.zero).max().unwrap_or(0),
+            one: sides.map(|s| s.one).max().unwrap_or(0),
+        }
+    }
+}
+
+struct Signal {
+    direction: Direction,
+    // Least significant bit first, as in a `Vec4`.
+    bits: Vec<PortBit>,
+}
+
+impl Signal {
+    fn write(&self, out: &mut impl Write, id: usize, off: bool) -> io::Result<()> {
+        let states: Vec<State> = self
+            .bits
+            .iter()
+            .rev()
+            .map(|bit| if off { OFF } else { bit.state(self.direction) })
+            .collect();
+        let characters: String = states.iter().map(|s| s.character).collect();
+        let zeros: String = states.iter().map(|s| char::from(b'0' + s.zero)).collect();
+        let ones: String = states.iter().map(|s| char::from(b'0' + s.one)).collect();
+        writeln!(out, "p{characters} {zeros} {ones} <{id}")
+    }
+}
+
+// Counts the bytes of the file for `$dumpportslimit`.
+struct Counted<W> {
+    sink: W,
+    bytes: u64,
+}
+
+impl<W: Write> Write for Counted<W> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let written = self.sink.write(buffer)?;
+        self.bytes += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.sink.flush()
+    }
+}
+
+/// A streaming writer of one extended dump file. Use a buffered sink for
+/// files. After an I/O error discard the output; `finish` will not succeed.
+#[must_use = "call finish to write the last step and close the dump"]
+pub struct Writer<W> {
+    output: Counted<W>,
+    signals: Vec<Signal>,
+    changed: BTreeSet<usize>,
+    time: Option<u64>,
+    enabled: bool,
+    checkpoint: Option<&'static str>,
+    limit: Option<u64>,
+    full: bool,
+    failure: Option<io::ErrorKind>,
+}
+
+impl<W: Write> Writer<W> {
+    /// Write the header. Port `n` of the slice has the identifier code `<n`
+    /// and is named `n` in [`Writer::change`]. Before its first change a
+    /// port has no driver on either side.
+    pub fn new(output: W, scale: Scale, ports: &[Port]) -> Result<Self, Error> {
+        if !matches!(scale.magnitude, 1 | 10 | 100) {
+            return Err(Error::Scale(scale.magnitude));
+        }
+        let mut writer = Self {
+            output: Counted {
+                sink: output,
+                bytes: 0,
+            },
+            signals: Vec::new(),
+            changed: BTreeSet::new(),
+            time: None,
+            enabled: true,
+            checkpoint: Some("$dumpports"),
+            limit: None,
+            full: false,
+            failure: None,
+        };
+        writeln!(
+            writer.output,
+            "$timescale {}{} $end",
+            scale.magnitude,
+            scale.unit.name()
+        )?;
+        writer.header(ports)?;
+        writeln!(writer.output, "$enddefinitions $end")?;
+        Ok(writer)
+    }
+
+    fn header(&mut self, ports: &[Port]) -> Result<(), Error> {
+        let mut current: &[&str] = &[];
+        let mut names = HashSet::new();
+        for (id, port) in ports.iter().enumerate() {
+            let width = port.range.map_or(1, |range| range.size());
+            let width = u32::try_from(width).map_err(|_| Error::Declaration(id))?;
+            if port.scope.is_empty()
+                || !port.scope.iter().copied().all(valid_name)
+                || !valid_name(port.name)
+                || !names.insert((&port.scope, port.name))
+            {
+                return Err(Error::Declaration(id));
+            }
+            let common = current
+                .iter()
+                .zip(&port.scope)
+                .take_while(|(a, b)| a == b)
+                .count();
+            for _ in &current[common..] {
+                writeln!(self.output, "$upscope $end")?;
+            }
+            for scope in &port.scope[common..] {
+                writeln!(self.output, "$scope module {scope} $end")?;
+            }
+            current = &port.scope;
+            match port.range {
+                Some(range) => write!(self.output, "$var port {range}")?,
+                None => write!(self.output, "$var port 1")?,
+            }
+            writeln!(self.output, " <{id} {} $end", port.name)?;
+            self.signals.push(Signal {
+                direction: port.direction,
+                bits: vec![PortBit::default(); width as usize],
+            });
+        }
+        for _ in current {
+            writeln!(self.output, "$upscope $end")?;
+        }
+        Ok(())
+    }
+
+    /// Start or continue a step, in ticks of the declared scale.
+    pub fn time(&mut self, next: u64) -> Result<(), Error> {
+        if let Some(current) = self.time {
+            if next < current {
+                return Err(Error::Backwards { current, next });
+            }
+            if next == current {
+                return Ok(());
+            }
+            self.write_step(current)?;
+        }
+        self.time = Some(next);
+        Ok(())
+    }
+
+    /// Set the drivers of every bit of a port, least significant bit first,
+    /// implicitly at time zero before the first `time` call.
+    pub fn change(&mut self, port: usize, bits: &[PortBit]) -> Result<(), Error> {
+        let signal = self.signals.get_mut(port).ok_or(Error::Undeclared(port))?;
+        if bits.len() != signal.bits.len() {
+            return Err(Error::Width {
+                signal: port,
+                expected: signal.bits.len() as u32,
+                actual: u32::try_from(bits.len()).unwrap_or(u32::MAX),
+            });
+        }
+        signal.bits.copy_from_slice(bits);
+        self.time.get_or_insert(0);
+        if self.enabled && self.checkpoint.is_none() {
+            self.changed.insert(port);
+        }
+        Ok(())
+    }
+
+    /// `$dumpportsoff`: record every port as `X` and suspend changes.
+    pub fn dump_ports_off(&mut self) {
+        if self.enabled {
+            self.time.get_or_insert(0);
+            self.enabled = false;
+            self.checkpoint = Some("$dumpportsoff");
+        }
+    }
+
+    /// `$dumpportson`: resume with the present state of every port.
+    pub fn dump_ports_on(&mut self) {
+        if !self.enabled {
+            self.enabled = true;
+            self.checkpoint = Some("$dumpportson");
+        }
+    }
+
+    /// `$dumpportsall`: record every port, changed or not. Ignored while
+    /// dumping is off.
+    pub fn dump_ports_all(&mut self) {
+        if self.enabled {
+            self.time.get_or_insert(0);
+            self.checkpoint.get_or_insert("$dumpportsall");
+        }
+    }
+
+    /// `$dumpportslimit`: once a step would take the file past `bytes`, stop
+    /// dumping for good and write a comment that says so. The comment and
+    /// `$vcdclose` may lie past the limit.
+    pub fn dump_ports_limit(&mut self, bytes: u64) {
+        self.limit = Some(bytes);
+    }
+
+    /// `$dumpportsflush`: flush the committed steps to the sink. The step
+    /// at the present time is still open and is not yet written.
+    pub fn dump_ports_flush(&mut self) -> Result<(), Error> {
+        self.check_failure()?;
+        self.output
+            .flush()
+            .inspect_err(|e| self.failure = Some(e.kind()))?;
+        Ok(())
+    }
+
+    fn check_failure(&self) -> io::Result<()> {
+        match self.failure {
+            Some(kind) => Err(io::Error::new(kind, "previous VCD write failed")),
+            None => Ok(()),
+        }
+    }
+
+    fn write_step(&mut self, time: u64) -> io::Result<()> {
+        self.check_failure()?;
+        if !self.full {
+            self.try_write_step(time)
+                .inspect_err(|e| self.failure = Some(e.kind()))?;
+        }
+        Ok(())
+    }
+
+    fn try_write_step(&mut self, time: u64) -> io::Result<()> {
+        let mut step = Vec::new();
+        writeln!(step, "#{time}")?;
+        if let Some(command) = self.checkpoint.take() {
+            writeln!(step, "{command}")?;
+            for (id, signal) in self.signals.iter().enumerate() {
+                signal.write(&mut step, id, !self.enabled)?;
+            }
+            writeln!(step, "$end")?;
+        } else {
+            for &id in &self.changed {
+                self.signals[id].write(&mut step, id, false)?;
+            }
+        }
+        self.changed.clear();
+        let size = self.output.bytes + step.len() as u64;
+        if self.limit.is_some_and(|limit| size > limit) {
+            self.full = true;
+            return writeln!(self.output, "$comment dump limit reached $end");
+        }
+        self.output.write_all(&step)
+    }
+
+    /// Commit the final time step, record the closing time in `$vcdclose`
+    /// and return the sink only after flushing it.
+    pub fn finish(mut self) -> Result<W, Error> {
+        let time = self.time.unwrap_or(0);
+        self.write_step(time)?;
+        writeln!(self.output, "$vcdclose #{time} $end")?;
+        self.output.flush()?;
+        Ok(self.output.sink)
+    }
+}
