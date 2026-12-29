@@ -192,8 +192,7 @@ const PROBES: [Probe; 19] = [
     Probe {
         section: "§18",
         construct: "randomize",
-        source: "function integer f; integer x; \
-                 begin if (x.randomize()) f = 1; else f = 0; end endfunction localparam P = f();",
+        source: "event x; localparam P = x.randomize();",
     },
     Probe {
         section: "§4.3, §26",

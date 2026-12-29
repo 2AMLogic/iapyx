@@ -364,7 +364,9 @@ and argument counts in `Frame::check_method_arguments`. It types the
 receiver without reading arguments and skips the operand of a type query.
 It checks a standalone path as a subroutine call, so both `s.bogus;` and
 `if (0) s.bogus;` report an error at `bogus`. This check applies to strings,
-enums, arrays, structs and constants in scope. In method calls, member
+enums, arrays, structs and constants in scope. A call of any name on a type
+`has_no_methods` names (an integral type that is no enum, a real, a struct or
+union, a chandle) is the same error. In method calls, member
 expressions and standalone paths the same diagnostic wording comes from
 `no_such_method` in [`methods.rs`](../iapyx/src/typing/methods.rs). For example,
 `` `bogus` is not a method of a value of type `string` ``. Name resolution

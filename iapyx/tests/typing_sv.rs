@@ -15414,46 +15414,32 @@ fn unsupported_types_report_a_diagnostic_with_their_location() {
     );
 }
 
-/// The methods of a value of another type than a string, an enum, a
-/// dynamic array or a queue are not read, and are reported as unsupported
-/// where they are called. The diagnostic names the call, not the whole
-/// expression. `size` of a fixed-size array is an error, as
-/// `dynamic_arrays_and_queues_have_values` shows.
+/// A real has no method, so a call on one is an error at the name (IEEE
+/// 1800-2017 §6.12). A name written after it without parentheses is read as
+/// a path, and reported as unsupported.
 #[test]
-fn methods_of_values_are_not_read_yet() {
-    let scope = scope_of_sv(
-        "typedef enum { e0, e1 } state_t; localparam string S = \"hi\"; localparam state_t E = e1; localparam real R = 1.5; localparam int A[2] = '{1, 2};",
-    );
-    for text in ["R.num", "R.size()"] {
-        let node = expr_sv(text);
-        let mut diagnostics = Diagnostics::new();
-        let _ = common::with_scope(&scope, &mut diagnostics, |evaluator| {
-            evaluator.type_of(&node)
-        });
-        let unsupported = diagnostics.unsupported_constructs();
-        assert_eq!(unsupported.len(), 1, "{text}: {:?}", diagnostics.messages());
-        assert!(
-            unsupported[0]
-                .message
-                .starts_with("a method of a value of type")
-                || unsupported[0].message.starts_with("a method call on"),
-            "{text}: {}",
-            unsupported[0].message
-        );
-        assert!(
-            diagnostics.errors().is_empty(),
-            "{text}: {:?}",
-            diagnostics.messages()
-        );
-    }
+fn a_call_on_a_real_constant_is_an_error_at_the_name() {
+    let scope = scope_of_sv("localparam real R = 1.5;");
+    let node = expr_sv("R.num");
+    let mut diagnostics = Diagnostics::new();
+    let _ = common::with_scope(&scope, &mut diagnostics, |evaluator| {
+        evaluator.type_of(&node)
+    });
+    assert_eq!(diagnostics.unsupported_constructs().len(), 1);
+    assert!(diagnostics.errors().is_empty());
+
     let node = expr_sv("1 + R.size()");
     let mut diagnostics = Diagnostics::new();
     let _ = common::with_scope(&scope, &mut diagnostics, |evaluator| {
         evaluator.type_of(&node)
     });
-    let range = diagnostics.unsupported_constructs()[0].range;
+    assert_eq!(
+        diagnostics.messages(),
+        ["`size` is not a method of a value of type `real`"]
+    );
+    let range = diagnostics.errors()[0].range;
     let offset = range.start.as_usize() - node.text_range().start.as_usize();
-    assert_eq!(&node.text()[offset..offset + range.len()], "R.size()");
+    assert_eq!(&node.text()[offset..offset + range.len()], "size");
 }
 
 // ---- regressions from review of the typing increment ------------------------------
@@ -23751,7 +23737,7 @@ fn a_method_of_a_constant_of_the_scope_is_checked_where_its_statement_does_not_r
     // What each method takes, and the operand of a type query, which is not
     // evaluated.
     for body in [
-        "if (0) x = P.len + P.toupper.len() + P.compare(\"b\") + P[0].len();",
+        "if (0) x = P.len + P.toupper.len() + P.compare(\"b\");",
         "if (0) x = E.next + E.prev + E.last + A.first + A.name;",
         "if (0) x = $bits(P.len(3)) + $bits(E.next(1, 2));",
     ] {
@@ -24131,18 +24117,16 @@ fn a_name_that_is_no_method_of_its_receiver_is_an_error_where_its_statement_does
     }
 
     // Members of a struct, a method this crate does not read yet, a type
-    // as the receiver, a value of another type, the operand of a type query
+    // as the receiver, a member of a value of another type, the operand of a type query
     // and a `with` clause are left to where the statement is typed; a name
     // alone is `a_name_alone_in_a_statement_of_a_constant_function`.
     for body in [
         "begin struct { int len; int bogus; string size; } t; if (0) x = t.len + t.bogus + t.size; end",
-        "begin struct { int len; int bogus; string name; } t; if (0) x = t.len + t.bogus + t.name(); end",
+        "begin struct { int len; int bogus; string name; } t; if (0) x = t.len + t.bogus + t.name; end",
         "if (0) begin x = q.sum(); x = d.reverse(); x = a.min(); x = q.sort(); end",
         "if (0) begin typedef int t2; x = t2.bogus(1); end",
         "if (0) x = e_t.first(1);",
-        "if (0) x = x.bogus();",
         "if (0) x = x.len;",
-        "if (0) x = q[0].bogus();",
         "if (0) x = $bits(q.bogus()) + $bits(q.bogus);",
         "if (0) x = q.bogus() with (x > 1);",
     ] {
@@ -31122,6 +31106,50 @@ fn bare_enum_method_statements_require_a_value_receiver() {
             let (scope, diagnostics) = module_reporting_sv(&source);
             assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
             assert_eq!(eval_sv(&scope, "R").to_i128(), Some(1), "{source}");
+        }
+    }
+}
+
+/// A value of an integral type that is no enum, a real and a struct have no
+/// method (IEEE 1800-2017 §6, §7.2), so a call of a name on one is an error
+/// at the name, in a statement of a constant function that runs and in one
+/// that does not, as Verilator 5.054 refuses each. A path that is a
+/// statement of its own is such a call (Annex A.6.10).
+#[test]
+fn a_method_of_a_type_that_has_none_is_an_error_wherever_it_is_called() {
+    let declarations = "int y; real r; logic [3:0] v; logic [3:0][7:0] pk; \
+         struct { int a; string name; } t; struct packed { logic [3:0] a; } p;";
+    for (statement, name) in [
+        ("y = v.len();", "len"),
+        ("y = x.name();", "name"),
+        ("v.len();", "len"),
+        ("v.len;", "len"),
+        ("x.size;", "size"),
+        ("void'(v.len());", "len"),
+        ("y.size();", "size"),
+        ("r.size();", "size"),
+        ("pk.size();", "size"),
+        ("t.bogus();", "bogus"),
+        ("t.a();", "a"),
+        ("p.bogus();", "bogus"),
+        ("p.a;", "a"),
+    ] {
+        for guard in ["", "if (0) "] {
+            let source = format!(
+                "module m; function automatic int f(input int x); {declarations} \
+                 {guard}{statement} return 1; endfunction \
+                 localparam int R = f(1); endmodule"
+            );
+            let (_, diagnostics) = module_reporting_sv(&source);
+            let messages = diagnostics.messages();
+            assert!(
+                diagnostics.unsupported_constructs().is_empty()
+                    && diagnostics.errors().len() == 1
+                    && diagnostics.errors()[0]
+                        .message
+                        .starts_with(&format!("`{name}` is not a method of a value of type `")),
+                "{guard}{statement}: {messages:?}"
+            );
         }
     }
 }
