@@ -402,12 +402,16 @@ impl Evaluator<'_> {
             .signing
             .filter(|_| parts.element.is_none() && parts.record.is_none() && parts.named.is_none());
         if let Some(sign) = signing {
-            return match operand {
-                DataType::Vector(_)
-                | DataType::PackedArray(_)
-                | DataType::Struct(StructType { packed: true, .. }) => {
-                    Ok((operand.with_sign(sign), Some(sign)))
-                }
+            // A signing cast gives what a packed array of one dimension,
+            // `[$bits(x)-1:0]`, would hold after being assigned the operand,
+            // of `bit` elements for a two-state operand and of `logic`
+            // otherwise (IEEE 1800-2017 §6.24.1): the dimensions, members
+            // and enum names of the operand's type do not survive it.
+            return match operand.bit_width() {
+                Some(width) if operand.is_integral() => Ok((
+                    DataType::vector_of(width, sign, operand.is_two_state()),
+                    Some(sign),
+                )),
                 _ => Err(self.error(
                     node.text_range(),
                     format!("`{operand}` has no bits to sign or to unsign"),

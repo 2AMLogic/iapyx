@@ -966,7 +966,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::a_cast_to_a_real_reads_the_known_bits_and_the_bytes_of_a_string`
 - `tests/typing_sv.rs::a_cast_to_a_string_takes_no_unknown_bit`
 - `tests/typing_sv.rs::a_real_cannot_be_cast_to_a_string`
-- `tests/typing_sv.rs::packed_struct_array_signing_casts_keep_the_array_type`
+- `tests/typing_sv.rs::signing_casts_give_a_vector_of_the_operands_bits`
 - `tests/typing_differential.rs::known_expressions_match_both_references`
 - `tests/typing_differential.rs::size_casts_in_constant_functions_match_verilator`
 - `tests/typing_sv.rs::a_size_cast_of_a_negative_real_is_extended_with_ones_beyond_128_bits`
@@ -3278,6 +3278,17 @@ parameter by the scope lookup rule in IEEE 1800-2017 §23.8 and reports
 an error at the call. Icarus Verilog 13.0 rejects the call too.
 Verilator 5.054 accepts the same program with `--lint-only`.
 
+### The type a signing cast gives
+
+`signed'(x)` and `unsigned'(x)` give what a packed array of one dimension,
+`[$bits(x)-1:0]`, would hold after being assigned `x`, of `bit` elements for
+a two-state `x` and of `logic` otherwise (IEEE 1800-2017 §6.24.1). The
+dimensions, members and enum names of the operand's type do not survive the
+cast, so for `V` an array of two 4-bit packed structs
+`$dimensions(signed'(V))` is 1 and `$size(signed'(V))` is 8, as Verilator
+reads it (`tests/typing_differential.rs::known_expressions_match_both_references`,
+on the packed struct arrays with Verilator alone).
+
 ### A size cast of a signed operand in a constant function
 
 IEEE 1800-2017 §6.24.1 gives a size cast the signedness of the expression
@@ -5088,8 +5099,8 @@ Verilog 13.0 reports a syntax error for `s.substr(0, 1).len()`.
   probe in the test: a module text where it is written, which must report
   it as unsupported, at the construct.
 - On 2026-12-18, Icarus Verilog 13.0 matched all 556 four-state expressions.
-  On 2026-12-22, across 975 distinct known-value expressions, Icarus Verilog
-  13.0 and Verilator 5.054 made 1,625 comparisons with zero mismatches.
+  On 2026-12-29, across 978 distinct known-value expressions, Icarus Verilog
+  13.0 and Verilator 5.054 made 1,628 comparisons with zero mismatches.
   On 2026-12-19, the 18 calls
   of `array_element_assignments_match_both_references` made 36 more, the 14
   calls of `struct_member_assignments_match_both_references` 28 more, and

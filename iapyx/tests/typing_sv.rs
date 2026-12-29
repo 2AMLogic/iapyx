@@ -2130,20 +2130,51 @@ fn selects_of_packed_struct_arrays_count_elements() {
 }
 
 #[test]
-fn packed_struct_array_signing_casts_keep_the_array_type() {
+fn signing_casts_give_a_vector_of_the_operands_bits() {
+    // IEEE 1800-2017 §6.24.1: a signing cast gives what a packed array of one
+    // dimension, `[$bits(x)-1:0]`, would hold.
     let scope = scope_of_sv(
         "typedef struct packed signed { logic [3:0] x; } S; typedef S [3:2] T; \
-         localparam T V = 8'hA5;",
+         localparam T V = 8'hA5; localparam bit [1:0][3:0] B = 8'hA5; \
+         typedef enum bit [3:0] { E = 4'ha } E_t; localparam E_t P = E; \
+         typedef union packed { logic [3:0] a; logic [3:0] b; } U; localparam U W = 4'h9; \
+         localparam logic L = 1'b1;",
     );
-    let array = scope.get("V").unwrap().ty().unwrap();
-    for (cast, sign, expected) in [
-        ("signed'(V)", Sign::Signed, -91),
-        ("unsigned'(V)", Sign::Unsigned, 165),
+    for (cast, ty, value) in [
+        ("signed'(V)", DataType::vector(8, Sign::Signed), -91),
+        ("unsigned'(V)", DataType::vector(8, Sign::Unsigned), 165),
+        (
+            "signed'(B)",
+            DataType::vector_of(8, Sign::Signed, true),
+            -91,
+        ),
+        ("signed'(P)", DataType::vector_of(4, Sign::Signed, true), -6),
+        (
+            "unsigned'(P)",
+            DataType::vector_of(4, Sign::Unsigned, true),
+            10,
+        ),
+        ("signed'(W)", DataType::vector(4, Sign::Signed), -7),
+        ("signed'(L)", DataType::vector(1, Sign::Signed), -1),
     ] {
-        assert_eq!(typed_sv(&scope, cast), array.with_sign(sign), "{cast}");
-        assert_eq!(eval_sv(&scope, cast).to_i128(), Some(expected), "{cast}");
+        assert_eq!(typed_sv(&scope, cast), ty, "{cast}");
+        assert_eq!(eval_sv(&scope, cast).to_i128(), Some(value), "{cast}");
+    }
+    for (query, value) in [
+        ("$dimensions(signed'(V))", 1),
+        ("$size(signed'(V))", 8),
+        ("$left(signed'(V))", 7),
+        ("$size(unsigned'(B))", 8),
+    ] {
+        assert_eq!(eval_sv(&scope, query).to_i128(), Some(value), "{query}");
     }
     assert_eq!(eval_sv(&scope, "signed'(V) < 0"), bit_value(true));
+    // The members of the operand's type do not survive the cast.
+    let mut diagnostics = Diagnostics::default();
+    assert_eq!(
+        typed_sv_diags(&scope, "signed'(W).a", &mut diagnostics),
+        DataType::Error
+    );
 }
 
 #[test]
@@ -2230,7 +2261,12 @@ fn packed_struct_arrays_keep_separately_signed_inner_dimensions() {
         "typedef struct packed { logic [3:0] x; } S; typedef S [3:2] row_t; \
          localparam row_t R = 8'hA5;",
     );
-    let row = typed_sv(&scope, "signed'(R)");
+    let row = scope
+        .get("R")
+        .unwrap()
+        .ty()
+        .unwrap()
+        .with_sign(Sign::Signed);
     scope.insert("signed_row_t", Binding::Type(row.clone()));
     let grid = declared_in(&scope, Language::SystemVerilog, "signed_row_t [5:4] grid");
     scope.insert(
