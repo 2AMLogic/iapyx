@@ -13410,6 +13410,7 @@ fn a_wildcard_or_implicit_connection_binds_a_checker_instance_in_the_instantiati
 #[test]
 fn a_checker_is_named_through_its_package() {
     let design = resolve(concat!(
+        "module p(input logic a); endmodule\n",
         "package p; checker c(logic a); endchecker endpackage\n",
         "module top(input logic x); p::c ck(x); import p::c; c ck2(x); ",
         "import p::*; c ck3(x); endmodule\n",
@@ -29989,6 +29990,25 @@ fn a_component_of_a_virtual_interface_is_not_connected_to_a_port_or_a_terminal()
         "{others}checker chk(logic i); endchecker\nmodule top; virtual bus vif; chk k(vif.a); endmodule\n"
     );
     clean(&resolve(&program));
+}
+
+#[test]
+fn a_virtual_component_is_allowed_in_a_qualified_checker_actual_despite_a_module_name_collision() {
+    // Packages and definitions have separate namespaces (§3.13). Only the
+    // module connection is an implicit continuous assignment (§23.3.3).
+    let program = "interface bus; logic a; endinterface\n\
+                   module p(input logic i); endmodule\n\
+                   package p; checker chk(logic i); endchecker endpackage\n\
+                   module top; virtual bus vif;\n\
+                     p::chk k(vif.a);\n\
+                     p m(vif.a);\n\
+                   endmodule\n";
+    one_error_at(
+        program,
+        6,
+        "a",
+        &["`a` is reached through a virtual interface, whose components shall not be used in a port connection (§25.9) (vif.a)".into()],
+    );
 }
 
 #[test]

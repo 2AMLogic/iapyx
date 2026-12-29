@@ -4286,14 +4286,24 @@ impl Builder {
         parameterized
     }
 
+    /// Only a simple name can name a definition. In `p::chk`, `p` can
+    /// name a package even when a module has the same name (§3.13, §17.3).
+    fn instance_definition(&self, path: &Path) -> Option<SymbolId> {
+        let [name] = path.segments.as_slice() else {
+            return None;
+        };
+        self.definitions.get(&name.text).copied()
+    }
+
     /// What one instantiation instantiates: the element, or the element of
     /// the checker; `None` when that is reported where the name is written.
     fn resolve_target(&mut self, pending: PendingTarget) -> Option<ElementId> {
         let file = self.symbols[pending.symbol].file;
-        let name = path::identifier(&pending.node)?;
+        let path = path::parse(&pending.node);
+        let name = path.text();
         let node = pending.node.clone();
         let mut element = None;
-        if let Some(&symbol) = self.definitions.get(&name) {
+        if let Some(symbol) = self.instance_definition(&path) {
             let SymbolKind::Element(named) = self.symbols[symbol].kind else {
                 unreachable!("a definition is a design element")
             };
@@ -11171,8 +11181,7 @@ impl Builder {
             SymbolKind::Element(element) => element,
             _ => unreachable!("a definition or a checker is a design element"),
         };
-        path::identifier(type_node)
-            .and_then(|name| self.definitions.get(&name).copied())
+        self.instance_definition(&path::parse(type_node))
             .map(element)
             .filter(|&element| self.elements[element].kind.is_instantiated())
             .or_else(|| {
