@@ -225,15 +225,24 @@ carries constraints for synthesis and is ignored.
 
 ### What is built
 
-[`iapyx::sdf::annotate`](../iapyx/src/sdf/annotate.rs) takes a design, the
-tables the reader gives, the instance the file is applied at and the member
-of `min:typ:max` a run uses, and returns an `Annotation`: the delay of each
-of the twelve transitions of every module path and interconnect of the
-design, the pulse limits of every path, the limit of every timing check and
-the value of every annotated specparam, all in femtoseconds at that corner,
-with a warning per entry that matched nothing. It changes neither the design
-nor the tables. The rules, each with the clause it follows and a test in
-`iapyx/tests/sdf_annotate.rs`:
+[`iapyx::sdf::annotate`](../iapyx/src/sdf/annotate.rs) takes the result of
+`iapyx::elab::elaborate_for_sdf`, the tables from the SDF reader, the
+instance to annotate and the `min:typ:max` corner. It returns an
+`Annotation` with the delays of all twelve transitions of every module
+path and interconnect, the pulse limits of each path, the limits of each
+timing check and the value of each annotated specparam. Times are in
+femtoseconds at the selected corner. Entries that match nothing produce a
+warning.
+
+`elaborate_for_sdf` takes the same parsed files and optional top as
+`elaborate`. Its result keeps the hierarchy and the specify expressions
+beside the design so several files or corners can use the same elaboration.
+Each `annotate` call starts with the declared values. After the last call,
+`into_elaborated()` releases those inputs and returns the design and its
+diagnostics. Ordinary `elaborate` releases the parse trees before it returns.
+
+The matching rules below give the clause each follows. The tests are in
+`iapyx/tests/sdf_annotate.rs`.
 
 - **Cells.** The cell without an `INSTANCE` path is the instance the file is
   applied at and the paths of the others start there; `INSTANCE *` is every
@@ -315,11 +324,18 @@ nor the tables. The rules, each with the clause it follows and a test in
   at the port it names.
 - **`LABEL`** annotates the specparam of its name (IEEE 1364-2001 §16.2.3);
   a value of one is required. `LABEL` entries are read before all others, so
-  an explicit delay or limit wins. A delay or limit that is the specparam
-  alone takes the new value; any other expression that reads it, directly or
-  through another specparam, is not re-evaluated: it is unknown, with a
-  warning. `TIMINGENV` and `RETAIN` are ignored without a
-  warning (IEEE 1364-2001 §16.2.1, Table 62).
+  an explicit delay or limit wins. A delay, limit, threshold or `PATHPULSE$`
+  limit that reads an annotated specparam, directly or through other
+  specparams, is evaluated again at the corner by elaboration's constant
+  reader, with the annotated values in place of the declared ones; so is the
+  value an `INCREMENT` adds to when the specparam depends on an annotated
+  one. An annotated value is a time in the unit of its module: a real where
+  the specparam was declared as one or the value has a fraction, else an
+  integer, converted to the range the specparam declares. An expression that
+  then has no value is unknown, with a warning. An increment with no known
+  sum leaves its specparam unknown until another label replaces it.
+  `TIMINGENV` and `RETAIN` are ignored without a warning (IEEE 1364-2001
+  §16.2.1, Table 62).
 
 Not annotated, and reported as a warning at the entry: a `DEVICE` on an
 instance without module paths, such as a gate primitive, and a `NETDELAY` on

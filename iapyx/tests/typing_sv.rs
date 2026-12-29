@@ -20733,6 +20733,41 @@ fn non_constant_system_functions_have_types() {
     assert!(scope.get("r").is_some() && scope.get("t").is_some());
 }
 
+/// An explicit seed makes the draw repeatable at run time (§20.15).
+#[test]
+fn seeded_random_functions_are_signed_and_nonconstant() {
+    let scope = scope_of_sv("integer seed;");
+    for call in [
+        "$random(seed)",
+        "$dist_uniform(seed, -8, 13)",
+        "$dist_normal(seed, -3, 7)",
+        "$dist_exponential(seed, 12)",
+        "$dist_poisson(seed, 8)",
+        "$dist_chi_square(seed, 7)",
+        "$dist_t(seed, 5)",
+        "$dist_erlang(seed, 3, 12)",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, call, &mut diagnostics),
+            DataType::int(),
+            "{call}"
+        );
+        assert!(diagnostics.messages().is_empty(), "{call}");
+        assert!(
+            eval_sv_diags(&scope, call, &mut diagnostics).is_none(),
+            "{call}"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|m| m.contains("not a constant system function")),
+            "{call}"
+        );
+    }
+}
+
 /// `$bits` and the array query functions take a built-in type keyword as
 /// well as an expression or a typedef name (IEEE 1800-2017 §20.6.2, §20.7).
 #[test]

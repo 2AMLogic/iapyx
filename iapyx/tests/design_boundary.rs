@@ -5,13 +5,14 @@
 //! name no type of the tree, of the lexer or of the parser. What it takes
 //! from `iapyx-syntax` is the text layer alone, an offset and a line
 //! index, and from `iapyx-preproc` the map from preprocessed text back to
-//! the files.
+//! the files. The elaborator owns the parse trees, including any it keeps
+//! for SDF annotation.
 
 use std::fs;
 use std::path::PathBuf;
 
 /// What the design must not name.
-const SYNTAX: [&str; 8] = [
+const SYNTAX: [&str; 9] = [
     "SyntaxNode",
     "SyntaxToken",
     "GreenNode",
@@ -20,6 +21,7 @@ const SYNTAX: [&str; 8] = [
     "ast::",
     "Language",
     "SyntaxKind",
+    "crate::elab::",
 ];
 
 /// What the design takes from the two crates before it, and nothing else.
@@ -130,4 +132,30 @@ fn a_path_the_design_does_not_take_is_reported() {
         paths_from("let a = iapyx_preproc::SourceMap::new();", "iapyx_preproc"),
         ["SourceMap"]
     );
+}
+
+#[test]
+fn a_specparam_does_not_keep_the_elaboration_inputs_alive() {
+    use iapyx::design::SourceUnit;
+    use iapyx::elab::{elaborate, elaborate_for_sdf, SourceFile};
+    use std::sync::Arc;
+
+    let text: Arc<str> =
+        "module m(input a, output y); specify specparam D = 1; (a => y) = D; endspecify endmodule"
+            .into();
+    let files = || {
+        let unit = SourceUnit::file("m.v", text.clone());
+        vec![SourceFile::with_source(iapyx_syntax::parse(&text), unit)]
+    };
+    let plain = elaborate(files(), None);
+    assert!(!plain.has_errors(), "{}", plain.render());
+    // One handle here and one in the design's diagnostic sources.
+    assert_eq!(Arc::strong_count(&text), 2);
+    drop(plain);
+
+    let prepared = elaborate_for_sdf(files(), None);
+    assert!(!prepared.has_errors(), "{}", prepared.render());
+    let plain = prepared.into_elaborated();
+    assert_eq!(Arc::strong_count(&text), 2);
+    assert_eq!(plain.design.paths().len(), 1);
 }
