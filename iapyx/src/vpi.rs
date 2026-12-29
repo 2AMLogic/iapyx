@@ -2,8 +2,9 @@
 //! of the VPI object model (IEEE 1800-2017 clauses 36 and 37): find an object
 //! by name, iterate a relationship and read a property.
 //!
-//! This is what the VPI routines will answer from. It holds no C interface,
-//! no simulated time and no values. The behaviour, the reported types and the
+//! This is what the VPI routines will answer from, with the handles of
+//! [`handles`] and the pending callbacks of [`callbacks`]. The lookup holds no
+//! C interface, no simulated time and no values. The behaviour, the reported types and the
 //! differences from the reference simulators are in `docs/vpi.md`, under
 //! "Object lookup".
 //!
@@ -24,6 +25,9 @@
 //! assert_eq!(lookup.object_type(a), Ok(ObjectType::Net));
 //! assert_eq!(lookup.size(a), Ok(4));
 //! ```
+
+pub mod callbacks;
+pub mod handles;
 
 use std::collections::HashMap;
 use std::iter::FusedIterator;
