@@ -14,7 +14,8 @@
 //! [`path_delay`] chooses the delay of
 //! a module path and filters pulses. [`plusargs`] evaluates `$test$plusargs`
 //! and `$value$plusargs` over a list of arguments, and [`random`] computes
-//! explicitly seeded legacy random draws. These tasks and functions await
+//! explicitly seeded legacy random draws and holds the SystemVerilog
+//! generators of processes and objects. These tasks and functions await
 //! execution support. [`vcd`] writes a waveform from a stream of
 //! changes. [`vpi`] is the read-only object lookup over a design, the handle
 //! table and the callback registry that the VPI routines will use. Coverage by language section is in
