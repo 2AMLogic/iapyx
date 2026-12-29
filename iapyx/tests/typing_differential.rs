@@ -2680,6 +2680,158 @@ fn parameter_ports_of_a_header_match_both_references() {
     );
 }
 
+/// A parameter port with neither a type nor a default value (IEEE 1800-2017
+/// §A.1.3.1, §6.20.1) has the type and the value of the override an instance
+/// gives it: both references print the same five values, and the elaborator
+/// reads the same. An instance that gives it none is refused by both
+/// references and by the elaborator, while the flat scope declares the name
+/// and reports each read of it.
+#[test]
+fn parameter_ports_without_a_type_or_a_default_match_both_references() {
+    use iapyx::design::{Const, Found, ObjKind};
+    use iapyx::elab::{elaborate, SourceFile};
+
+    let task = "compare a parameter port with neither a type nor a default value with a reference";
+    let have_iverilog = have_reference("iverilog", task);
+    let have_verilator = have_reference("verilator", task);
+    if !have_iverilog && !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "parameter-without-default");
+    let module = "module m #(parameter U, parameter W = U + 1, parameter int B = $bits(U), \
+                 parameter signed S, parameter int SW = $bits(S)) \
+                 (output int o, output int w, output int b, output int s, output int sw);\n  \
+                 assign o = U; assign w = W; assign b = B; assign s = S; assign sw = SW;\nendmodule\n";
+    let display = "  initial $display(\"%0d %0d %0d %0d %0d\", o, w, b, s, sw);\n";
+    // Instantiated without an override: each reference refuses the instance.
+    let refused = format!(
+        "{module}module top;\n  int o, w, b, s, sw;\n  \
+         m u (.o(o), .w(w), .b(b), .s(s), .sw(sw));\n{display}endmodule\n"
+    );
+    let file = dir.path().join("without_default.sv");
+    std::fs::write(&file, &refused).unwrap();
+    let mut refused_by = 0;
+    if have_iverilog {
+        let built = std::process::Command::new("iverilog")
+            .args(["-g2012", "-o", "without_default"])
+            .arg(&file)
+            .current_dir(dir.path())
+            .output()
+            .expect("run iverilog");
+        let said = String::from_utf8_lossy(&built.stderr);
+        assert!(
+            !built.status.success() && said.contains("Missing value for parameter `U`."),
+            "Icarus Verilog reads an instance that gives `U` no value:\n{said}"
+        );
+        refused_by += 1;
+    }
+    if have_verilator {
+        let built = std::process::Command::new("verilator")
+            .args([
+                "--lint-only",
+                "-Wno-fatal",
+                "-Wno-lint",
+                "-Wno-style",
+                "--Mdir",
+            ])
+            .arg(dir.path().join("without_default_obj"))
+            .arg(&file)
+            .current_dir(dir.path())
+            .output()
+            .expect("run verilator");
+        let said = String::from_utf8_lossy(&built.stderr);
+        assert!(
+            !built.status.success()
+                && said.contains("Parameter without default value is never given value")
+                && said.contains("variable isn't const: 'U'"),
+            "Verilator reads an instance that gives `U` no value:\n{said}"
+        );
+        refused_by += 1;
+    }
+    // The flat scope declares the name and reports each read of it; the
+    // elaborator reports the instance that gives the parameter no value.
+    let parse = Language::SystemVerilog.parse(&refused);
+    let (_, diagnostics) = typing_common::header_reporting_of(&parse);
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 3, "{diagnostics:?}");
+    for (at, read) in [("U + 1", "U"), ("$bits(U)", "U"), ("$bits(S)", "S")] {
+        assert!(
+            errors.iter().any(|error| error.range.start.as_usize()
+                == refused.rfind(at).unwrap() + at.find(read).unwrap()),
+            "{at}: {diagnostics:?}"
+        );
+    }
+    assert!(
+        diagnostics.unsupported_constructs().is_empty(),
+        "{diagnostics:?}"
+    );
+    let found = elaborate(
+        vec![SourceFile::new(
+            "top.sv",
+            Language::SystemVerilog.parse(&refused),
+        )],
+        None,
+    );
+    let missing = |name: &str| {
+        format!(
+            "top.sv:6:5: error: parameter `{name}` has no value: `u` gives no override and the \
+             declaration has no default"
+        )
+    };
+    assert_eq!(
+        found.render().trim(),
+        format!("{}\n{}", missing("U"), missing("S"))
+    );
+
+    // Instantiated with an override: the parameter takes its type and its
+    // value from it, in each reference and in the elaborator.
+    let overridden = format!(
+        "{module}module top;\n  int o, w, b, s, sw;\n  \
+         m #(.U(4), .S(8'sd5)) u (.o(o), .w(w), .b(b), .s(s), .sw(sw));\n{display}endmodule\n"
+    );
+    for (name, output) in [
+        (
+            "iverilog",
+            have_iverilog.then(|| run_iverilog(&dir, "with_default", &overridden)),
+        ),
+        (
+            "verilator",
+            have_verilator.then(|| run_verilator(&dir, "with_default", &overridden)),
+        ),
+    ] {
+        let Some(output) = output else { continue };
+        let printed: Vec<&str> = output
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect();
+        assert_eq!(printed, ["4", "5", "32", "5", "8"], "{name}: {output}");
+    }
+    let found = elaborate(
+        vec![SourceFile::new(
+            "top.sv",
+            Language::SystemVerilog.parse(&overridden),
+        )],
+        None,
+    );
+    assert!(!found.has_errors(), "{}", found.render());
+    for (name, expected) in [("U", 4), ("W", 5), ("B", 32), ("S", 5), ("SW", 8)] {
+        let Some(Found::Object(id)) = found.design.find(&format!("top.u.{name}")) else {
+            panic!("no parameter `top.u.{name}`")
+        };
+        let ObjKind::Param {
+            value: Some(Const::Int { value, .. }),
+            ..
+        } = &found.design.object(id).kind
+        else {
+            panic!("`top.u.{name}` has no value")
+        };
+        assert_eq!(value.to_u128(), Some(expected), "{name}");
+    }
+    eprintln!("{refused_by} references refuse the instance without an override");
+}
+
 /// An inline enum in a type parameter default introduces its names in
 /// the module scope (IEEE 1800-2017 §6.19).
 #[test]

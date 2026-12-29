@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use iapyx_syntax::ast::{AstNode, FunctionDecl};
 use iapyx_syntax::{SyntaxKind, SyntaxNode, TextRange};
 
+use super::expr::undetermined_parameter_read;
 use crate::design::TimeScale;
 use crate::typing::data_type::DataType;
 use crate::typing::diagnostics::Diagnostics;
@@ -382,6 +383,12 @@ impl Resolver for FunctionBindings<'_> {
             .or_else(|| self.module.function(path).map(Binding::Function))
     }
 
+    fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
+        self.names
+            .reference_error(name, at)
+            .or_else(|| self.module.reference_error(name, at))
+    }
+
     fn non_value_error(&self, name: &str) -> Option<String> {
         self.names
             .get(name)
@@ -429,6 +436,7 @@ pub struct MapScope {
     names: BTreeMap<String, Binding>,
     const_variables: BTreeSet<String>,
     nets: BTreeSet<String>,
+    undetermined: BTreeSet<String>,
     function_returns: FunctionReturnTypes,
     time_scale: Option<TimeScale>,
 }
@@ -438,6 +446,7 @@ impl PartialEq for MapScope {
         self.names == other.names
             && self.const_variables == other.const_variables
             && self.nets == other.nets
+            && self.undetermined == other.undetermined
             && self.time_scale == other.time_scale
     }
 }
@@ -452,6 +461,7 @@ impl MapScope {
         let key = identifier_key(name);
         self.const_variables.remove(key);
         self.nets.remove(key);
+        self.undetermined.remove(key);
         self.names.insert(key.to_owned(), binding)
     }
 
@@ -483,8 +493,26 @@ impl MapScope {
         at: TextRange,
         diags: &mut Diagnostics,
     ) {
-        if !self.declared_twice(name, at, diags) {
-            self.insert(name, binding);
+        self.declare_with(name, binding, at, diags, false);
+    }
+
+    /// [`Self::declare`] where `undetermined` says the name is a parameter
+    /// port with neither a type nor a default value: the scope then reports
+    /// each read of it, of its type as of its value, at the name.
+    pub(super) fn declare_with(
+        &mut self,
+        name: &str,
+        binding: Binding,
+        at: TextRange,
+        diags: &mut Diagnostics,
+        undetermined: bool,
+    ) {
+        if self.declared_twice(name, at, diags) {
+            return;
+        }
+        self.insert(name, binding);
+        if undetermined {
+            self.undetermined.insert(identifier_key(name).to_owned());
         }
     }
 
@@ -530,6 +558,16 @@ impl Resolver for MapScope {
 
     fn is_net(&self, name: &str) -> bool {
         self.nets.contains(identifier_key(name))
+    }
+
+    /// A parameter port with neither a type nor a default value has no type
+    /// and no value until an instance overrides it (IEEE 1800-2017 §A.1.3.1,
+    /// §6.20.1): the flat scope sees no instance, so a read of it is an
+    /// error at the name, a read of its type as of its value.
+    fn reference_error(&self, name: &str, _at: TextRange) -> Option<String> {
+        self.undetermined
+            .contains(identifier_key(name))
+            .then(|| undetermined_parameter_read(name))
     }
 
     /// A flat scope resolves one name; a path of several names names

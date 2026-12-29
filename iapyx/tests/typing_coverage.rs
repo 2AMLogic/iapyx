@@ -208,12 +208,9 @@ const PROBES: [Probe; 19] = [
 
 /// A construct a row lists as not done that stands in the header of a
 /// module (IEEE 1364-2005 §12.2.1; IEEE 1800-2017 §A.1.3.1): `source` is
-/// the `#( ... )` and the `( ... )` of a module whose body is empty.
-const HEADER_PROBES: [Probe; 1] = [Probe {
-    section: "§12.2.1, §3.11; §A.1.3.1, §6.20.2, §6.20.3",
-    construct: "a parameter port with neither a type nor a default value",
-    source: "#(parameter U)",
-}];
+/// the `#( ... )` and the `( ... )` of a module whose body is empty. No row
+/// lists one at present.
+const HEADER_PROBES: [Probe; 0] = [];
 
 #[test]
 fn every_row_of_the_coverage_table_names_what_reads_it_and_a_test_that_shows_it() {

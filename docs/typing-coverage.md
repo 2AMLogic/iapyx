@@ -67,7 +67,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 | 1800-2017 | §6.16 | done |
 | 1800-2017 | §6.18 | done |
 | 1800-2017 | §6.19 | done |
-| 1364-2005, 1800-2017 | §12.2.1, §3.11; §A.1.3.1, §6.20.2, §6.20.3 | partial |
+| 1364-2005, 1800-2017 | §12.2.1, §3.11; §A.1.3.1, §6.20.2, §6.20.3 | done |
 | 1364-2005, 1800-2017 | §12.3.3, §23.2.2.2–4 | done |
 | 1800-2017 | §6.20.2 | done |
 | 1800-2017 | §6.24 | done |
@@ -834,11 +834,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - A default that reads a parameter declared after it, a port or a variable is an error at that name.
 - A header with no port list and an empty parameter list declare what they write.
 - An attribute instance before an element is no assignment of it.
-- A parameter with a default and no written type has the type of its value
-
-**What is not done**
-
-- `a parameter port with neither a type nor a default value`
+- A parameter with a default and no written type has the type of its value;
+- a parameter port with neither a type nor a default value, `#(parameter U)`, a signing alone included, declares its name in the scope with no value and no type until an instance overrides it (§A.1.3.1, §6.20.1): the declaration reports nothing, and each read of the name, of its value as of its type, in a default of the list, in a function a default calls and in the body, is one error at the name; a name alone after it continues it, and a name twice is reported at the second with the first standing
 
 **Implemented by**
 
@@ -849,6 +846,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `parameter`
 - `parameter_type`
 - `in_header`
+- `declare_with`
 
 **Tests**
 
@@ -862,6 +860,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::a_header_without_a_port_list_declares_its_parameters_alone`
 - `tests/typing_differential.rs::parameter_ports_of_a_header_match_both_references`
 - `tests/typing_differential.rs::aggregate_parameter_ports_of_a_header_match_verilator`
+- `tests/typing_sv.rs::a_parameter_port_with_neither_a_type_nor_a_default_value`
+- `tests/typing_differential.rs::parameter_ports_without_a_type_or_a_default_match_both_references`
 - `tests/typing_sv.rs::enum_defaults_of_type_parameter_ports_bind_their_names`
 - `tests/typing_sv.rs::parameter_port_defaults_use_the_module_time_scale`
 - `tests/typing_sv.rs::localparam_ports_require_defaults`
@@ -1886,7 +1886,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 ## Totals
 
-58 rows: 48 done, 7 partial, 3 not started.
+58 rows: 49 done, 6 partial, 3 not started.
 
 ## Reference disagreements
 
@@ -3541,7 +3541,7 @@ was measured on 2026-12-22 with Icarus Verilog 13.0 (`iverilog -g2012` and
 | `module m #()(input logic [7:0] a)` | `syntax error` | reads `$bits(a)` as 8 | reads the header and declares no parameter |
 | `module m #(parameter W = 8, N = 2 * W);` instantiated `#(.W(3))`, and `module m #(parameter W = 8)(a, b);` with `output [W-1:0] y` | `9`; `W` 8 and `$bits(y)` 8 | the same | declares `W` and `N` with no port list, and `W` and no port of a header of names |
 | `#(parameter int N, parameter W = N * 2)` instantiated without and with `#(.N(3)` | `Missing value for parameter \`N\`.`; then `3 6 6` | `Parameter without default value is never given value (IEEE 1800-2023 6.20.1): 'N'` and `Expecting expression to be constant, but variable isn't const: 'N'`; then `3 6 6` | `N` has the type it writes and no value: a read reports `` `N` is a variable: a constant expression may only read `` where it is read, and `$bits(N)` is 32 |
-| `#(parameter U, parameter W = U + 1)`: neither a type nor a default | `Missing value for parameter \`U\`.` | `Parameter without default value is never given value`, `Expecting expression to be constant, but variable isn't const: 'U'`; `4 5 32` with `#(.U(4)` | `a parameter port with neither a type nor a default value is not supported yet` at `U`, whose name is still the scope's |
+| `#(parameter U, parameter W = U + 1)`: neither a type nor a default, instantiated without and with `#(.U(4))`, and `#(parameter signed S, parameter int SW = $bits(S))` with `#(.S(8'sd5))` | `Missing value for parameter \`U\`.`; then `4 5 32`, `5 8` | `Parameter without default value is never given value`, `Expecting expression to be constant, but variable isn't const: 'U'`; then `4 5 32`, `5 8` | `U` is the scope's with no value and no type: each read of it reports `` `U` is a parameter port with neither a type nor a default value: an instance gives it its type and its value, and neither is known here `` at the name, where `W` and `$bits(U)` read it, and nothing at the declaration; the elaborator gives `U` the type and the value of the override, `4 5 32` and `5 8`, and reports `` parameter `U` has no value: `u` gives no override and the declaration has no default `` at the instance that gives none (§6.20.1), in `parameter_ports_without_a_type_or_a_default_match_both_references` |
 | `#(parameter e_t G = 1)(input e_t p)` with `typedef enum { X, Y } e_t;` in the body | `syntax error` | `Reference to 'e_t' before declaration (IEEE 1800-2023 6.18)` | `` `e_t` is not a type this scope knows ``: a typedef the scope knows before the header gives its type |
 | `#(parameter int W = 1, (* keep *) parameter J = 6, I = 7)` | `syntax error` | `1 6 7` | `1 6 7`, and `keep` is no name of the scope: the attribute is no assignment |
 | `parameter logic [7:0] AV[2] = '{8'h01, 8'h23}`, `parameter struct { int a; byte b; } AS = '{1, 2}, AS2 = '{3, 4}`, `parameter byte AL[2] = '{5, 6}, AM[2] = AL` and `parameter enum { AA = 3, AB = 5, AC } AE = AB, AF = AC` | `sorry: Unpacked structs not supported.`, `sorry: unpacked array parameters are not supported yet.` | `AV[1]` 35, `$bits(AV)` 16, `AS.a` 1, `$bits(AS)` 40, `AL[0]` 5, `AM[1]` 6, `AE` 5, `AF` 6 | the same with Verilator alone: 15 expressions, 15 comparisons, no mismatch |

@@ -478,6 +478,13 @@ pub(super) fn variable_read(name: &str) -> String {
     format!("`{name}` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums")
 }
 
+/// The error of reading a parameter port that writes neither a type nor a
+/// default value (IEEE 1800-2017 §A.1.3.1, §6.20.1): an instance gives it
+/// its type and its value, and the flat scope sees no instance.
+pub(super) fn undetermined_parameter_read(name: &str) -> String {
+    format!("`{name}` is a parameter port with neither a type nor a default value: an instance gives it its type and its value, and neither is known here")
+}
+
 pub(crate) fn specparam_read(name: &str) -> String {
     format!("`{name}` is a specparam: its value is unavailable in this constant expression")
 }
