@@ -1,5 +1,5 @@
-//! The reference build-and-run sequence of the display, scan, plusargs,
-//! memory file, file and user-defined primitive differential tests:
+//! The reference build-and-run sequence of the display, string output, scan,
+//! plusargs, memory file, file and user-defined primitive differential tests:
 //! `iverilog -g2012` then `vvp -n`, or `verilator --binary` then the model.
 //! Every command runs in the build directory.
 //!
