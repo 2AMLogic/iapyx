@@ -15591,6 +15591,18 @@ fn virtual_interfaces_agree_with_verilator() {
             &[],
         ),
         (
+            "a_component_a_called_function_writes_and_always_comb_reads",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic y; function void s(); vif.x = 0; endfunction always_comb begin s(); y = vif.x; end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_component_an_output_argument_writes_and_always_comb_reads",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic y; function void s(output logic o); o = 0; endfunction always_comb begin s(vif.x); y = vif.x; end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
             "a_component_written_and_then_read_in_always_comb",
             "interface bus; logic x; logic [3:0] d; endinterface\nmodule top; bus b(); virtual bus vif = b; logic c, y; always_comb begin vif.x = c; y = vif.x; end endmodule\n",
             &[],
@@ -15858,6 +15870,12 @@ fn virtual_interface_disagreements_with_verilator_follow_the_standard() {
         (
             "a_component_read_in_always_comb",
             "interface bus; logic x; logic [3:0] d; endinterface\nmodule top; bus b(); virtual bus vif = b; logic c, y; logic [3:0] z; always_comb y = vif.x; endmodule\n",
+            &[],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.x)"],
+        ),
+        (
+            "a_component_a_called_task_writes_and_always_comb_reads",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic y; task s; vif.x = 0; endtask always_comb begin s(); y = vif.x; end endmodule\n",
             &[],
             &["`x` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.x)"],
         ),
