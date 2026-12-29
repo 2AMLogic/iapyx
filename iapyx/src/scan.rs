@@ -24,7 +24,7 @@ use std::cell::Cell;
 
 use iapyx_value::{Bit, Sign, Vec4};
 
-use crate::format::{Context, MAX_FIELD_WIDTH};
+use crate::format::{self, Context, MAX_FIELD_WIDTH};
 use crate::typing::literal::digits;
 use crate::typing::value::{collapse_unknown, convert_string_bits, unsigned_real};
 
@@ -177,7 +177,7 @@ pub fn read(
         let suppressed = format.get(f) == Some(&b'*');
         f += usize::from(suppressed);
         let mut too_large = false;
-        let width = field_width(format, &mut f).map(|width| {
+        let width = format::number(format, &mut f).map(|width| {
             too_large = width > MAX_FIELD_WIDTH;
             width.min(MAX_FIELD_WIDTH)
         });
@@ -359,17 +359,6 @@ impl Reader<'_> {
 
 fn is_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
-}
-
-/// The field width at `at`, saturating, when a digit stands there.
-fn field_width(format: &[u8], at: &mut usize) -> Option<usize> {
-    let mut value: Option<usize> = None;
-    while let Some(digit) = format.get(*at).filter(|byte| byte.is_ascii_digit()) {
-        let digit = usize::from(digit - b'0');
-        value = Some(value.unwrap_or(0).saturating_mul(10).saturating_add(digit));
-        *at += 1;
-    }
-    value
 }
 
 /// What came of reading one item.

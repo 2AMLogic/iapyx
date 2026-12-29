@@ -399,7 +399,7 @@ fn width_limit(length: usize) -> usize {
 }
 
 /// The decimal number at `at`, saturating, when a digit stands there.
-fn number(format: &[u8], at: &mut usize) -> Option<usize> {
+pub(crate) fn number(format: &[u8], at: &mut usize) -> Option<usize> {
     let mut value: Option<usize> = None;
     while let Some(digit) = format.get(*at).filter(|byte| byte.is_ascii_digit()) {
         let digit = usize::from(digit - b'0');
