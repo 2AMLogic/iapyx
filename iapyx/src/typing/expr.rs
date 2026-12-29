@@ -8,6 +8,7 @@ use iapyx_value::width::expression_sign;
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::design::TimeUnit;
+use crate::typing::constructs::MISPLACED_NEW;
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, PackedArrayType, Range, VectorType,
 };
@@ -486,6 +487,9 @@ impl Evaluator<'_> {
     /// context gives it. The depth is bounded: a deeper expression is
     /// reported, never allowed to overflow the stack.
     pub(crate) fn eval(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
+        if let Some(error) = self.recovered_expression(node) {
+            return error;
+        }
         let depth = self.spendings.depth.get();
         if depth >= self.options.max_depth {
             return self.depth_error(node.text_range());
@@ -599,15 +603,14 @@ impl Evaluator<'_> {
                 macro_item.syntax().text_range(),
                 "a text macro in an expression",
             ),
+            Some(ExprKind::New(new)) if new.size().is_some() => {
+                self.error(new.syntax().text_range(), MISPLACED_NEW)
+            }
             Some(other) => self.unsupported(
                 other.syntax().text_range(),
                 match other {
                     ExprKind::Pattern(_) => "an assignment pattern",
                     ExprKind::Matches(_) => "a `matches` expression",
-                    ExprKind::New(new) if new.size().is_some() => {
-                        "a `new` expression that is not the whole of an initializer or of the \
-                         right-hand side of an assignment"
-                    }
                     ExprKind::New(_) => "`new`",
                     ExprKind::Tagged(_) => "a tagged union expression",
                     ExprKind::Postfix(_) => "an increment or a decrement in an expression",

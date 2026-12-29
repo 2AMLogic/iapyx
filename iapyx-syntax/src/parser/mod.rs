@@ -1548,7 +1548,7 @@ impl<'s> Parser<'s> {
         self.complete(path);
         self.opt_signing();
         self.opt_dimension();
-        self.decl_items();
+        self.decl_items(Self::expr);
         self.expect(SEMI);
         self.complete(mark);
     }
@@ -1577,7 +1577,7 @@ impl<'s> Parser<'s> {
             }
             self.opt_signing();
             self.opt_dimension();
-            self.decl_items();
+            self.decl_items(Self::expr);
         }
         self.expect(SEMI);
         self.complete(mark);
@@ -1627,7 +1627,7 @@ impl<'s> Parser<'s> {
         if self.at(HASH) {
             self.delay();
         }
-        self.decl_items();
+        self.decl_items(Self::expr);
         self.expect(SEMI);
         self.complete(mark);
     }
@@ -1693,7 +1693,7 @@ impl<'s> Parser<'s> {
         }
         self.opt_signing();
         self.opt_dimension();
-        self.decl_items();
+        self.decl_items(Self::variable_initializer);
         self.expect(SEMI);
         self.complete(mark);
     }
@@ -1702,7 +1702,7 @@ impl<'s> Parser<'s> {
     fn simple_decl(&mut self, kind: SyntaxKind) {
         let mark = self.start(kind);
         self.bump();
-        self.decl_items();
+        self.decl_items(Self::expr);
         self.expect(SEMI);
         self.complete(mark);
     }
@@ -1824,7 +1824,7 @@ impl<'s> Parser<'s> {
 
     /// `name [range] [= expression] {, ...}`: a declaration's name list
     /// (§A.2.1.2 `list_of_variable_identifiers`).
-    fn decl_items(&mut self) {
+    fn decl_items(&mut self, initializer: fn(&mut Self)) {
         loop {
             let before = self.raw();
             let item = self.start(DECL_ITEM);
@@ -1839,7 +1839,7 @@ impl<'s> Parser<'s> {
                     }
                 }
                 if self.eat(EQ) {
-                    self.expr();
+                    initializer(self);
                 }
                 self.complete(item);
             } else {
@@ -4290,14 +4290,19 @@ impl<'s> Parser<'s> {
         let mark = self.start(TASK_ENABLE);
         self.flush_trivia();
         let start = self.events.len();
+        let concatenation = self.at(LBRACE);
         self.lvalue_expr(path_start);
         match self.kind() {
             EQ => {
                 self.retype(mark, BLOCKING_ASSIGN);
                 self.wrap_lvalue(start);
                 self.bump();
-                self.delay_or_event_control(DelayBefore::Value);
-                self.expr();
+                if concatenation || self.at_any(&[HASH, AT, KW_repeat]) {
+                    self.delay_or_event_control(DelayBefore::Value);
+                    self.expr();
+                } else {
+                    self.variable_initializer();
+                }
                 self.expect(SEMI);
             }
             kind if is_compound_assignment(kind) => {

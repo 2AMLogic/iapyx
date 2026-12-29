@@ -25,7 +25,7 @@ use iapyx::typing::{
     Evaluator, MapScope, Member, Options, PackedArrayType, Range, Resolver, Sign, StructType,
     Value, VectorType,
 };
-use iapyx_syntax::{Language, SyntaxNode};
+use iapyx_syntax::Language;
 use iapyx_value::Vec4;
 
 fn vector(element: ElementType, sign: Sign, dims: &[Range]) -> DataType {
@@ -9434,26 +9434,6 @@ fn an_unused_default_is_typed_for_an_array_and_not_read_for_a_struct() {
 fn the_forms_of_an_assignment_pattern_are_reported_before_its_entries() {
     for (declarations, construct, message) in [
         (
-            "localparam int A[2] = '{0: '{1}, 2};",
-            "2",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "localparam int A[2] = '{int: '{1}, 2};",
-            "2",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "localparam int A[2] = '{0: 1, 2{3}};",
-            "2{3}",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "typedef struct { int a; byte b; } s_t; localparam s_t S = '{1, byte: '{2}};",
-            "byte: '{2}",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
             "localparam int A[2] = '{2{1}, '{3, 4}};",
             "'{2{1}, '{3, 4}}",
             "the assignment pattern has 3 values, and `int $ [0:1]` has 2 elements",
@@ -9818,7 +9798,8 @@ fn nested_assignment_patterns_of_struct_constants() {
 /// an error at the value, as they are at the top of an initializer (IEEE
 /// 1800-2017 §10.9). A pattern written for an element of a type a pattern
 /// does not initialize, as a `real`, is unsupported where it is written,
-/// and so is a pattern that mixes values with keys and values without. A
+/// and a pattern that mixes values with keys and values without is an
+/// error. A
 /// pattern for a packed member or element has that packed type and gives it
 /// its parts. A `default` that is a pattern is read in the type of each
 /// member it fills.
@@ -9898,18 +9879,6 @@ fn nested_assignment_pattern_errors_point_at_the_nested_pattern_or_its_value() {
             "'{3}",
             "error",
             "the assignment pattern has 1 value, and `int` has 32 elements",
-        ),
-        (
-            "localparam int A[2][2] = '{'{0: 1, 2}, '{3, 4}};",
-            "2",
-            "unsupported",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "localparam int A[2][2] = '{'{1, 2}, '{default: 3, 4}};",
-            "4",
-            "unsupported",
-            "an assignment pattern that mixes values with no key and entries with a key",
         ),
         (
             "typedef struct { int a; int b[2]; } q_t; localparam q_t Q = '{default: '{1, 2}};",
@@ -10073,91 +10042,71 @@ fn nested_assignment_patterns_are_bounded_in_depth() {
     assert_eq!(eval_sv(&wide, &second).to_i128(), Some(2));
 }
 
-/// Each pair of grouping parentheses before an assignment pattern or a
-/// sized `new`, and the construct itself, is one level of nesting, and one
-/// walk reads either (IEEE 1800-2017 §10.9, §7.5.1): a limit that holds
-/// them reaches the construct, whose operands are one level deeper again,
-/// and one that does not leaves the expression to its ordinary evaluation,
-/// which reports the limit at the whole expression.
+/// Grouping parentheses, the assignment pattern and its operands each use
+/// one level of the evaluator's depth budget.
 #[test]
-fn a_grouped_pattern_and_a_grouped_new_are_bounded_in_depth_alike() {
-    let scope = scope_of_sv("int a[2]; int d[];");
-    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
-    let (array, dynamic) = (ty("a"), ty("d"));
-    let limit = |levels: u32| format!("the expression nests deeper than {levels} levels");
-    let runtime =
-        "`new` gives a dynamic array its elements at run time, and a constant expression \
-                   outside a constant function cannot hold it";
+fn a_grouped_assignment_pattern_is_bounded_in_depth() {
+    let scope = scope_of_sv("int a[2];");
+    let target = scope.get("a").unwrap().ty().unwrap().clone();
     for parens in 0..=3u32 {
-        let grouped = |text: &str| {
-            expr_sv(&format!(
-                "{}{text}{}",
-                "(".repeat(parens as usize),
-                ")".repeat(parens as usize)
-            ))
-        };
-        let read = |node: &SyntaxNode, target: &DataType, max_depth: u32, want: bool| {
+        let node = expr_sv(&format!(
+            "{}'{{1, 2}}{}",
+            "(".repeat(parens as usize),
+            ")".repeat(parens as usize)
+        ));
+        for max_depth in 0..=parens + 2 {
             let options = Options {
                 max_depth,
                 ..Options::default()
             };
             let mut diagnostics = Diagnostics::new();
             let mut evaluator = Evaluator::with_options(&scope, &mut diagnostics, options);
-            let value = if want {
-                evaluator.evaluate(node, Some(target))
-            } else {
-                evaluator.check_assignment(node, target);
-                None
-            };
-            (value.is_some(), diagnostics.messages())
-        };
-        let (pattern, new) = (grouped("'{1, 2}"), grouped("new[2]"));
-        // The construct is beyond the limit, whichever is written.
-        for max_depth in 0..=parens {
-            for (node, target, want) in [
-                (&pattern, &array, true),
-                (&new, &dynamic, true),
-                (&new, &dynamic, false),
-            ] {
+            let value = evaluator.evaluate(&node, Some(&target));
+            if max_depth < parens + 2 {
+                assert!(value.is_none());
                 assert_eq!(
-                    read(node, target, max_depth, want),
-                    (false, vec![limit(max_depth)]),
-                    "{parens} grouping levels, a limit of {max_depth}, a value: {want}"
+                    diagnostics.messages(),
+                    [format!(
+                        "the expression nests deeper than {max_depth} levels"
+                    )]
                 );
+            } else {
+                assert!(value.is_some());
+                assert!(diagnostics.is_empty());
             }
         }
-        // The construct is reached at the last level, and its operand is one deeper.
-        assert_eq!(
-            read(&pattern, &array, parens + 1, true),
-            (false, vec![limit(parens + 1)]),
-            "{parens} grouping levels, a limit of {}",
-            parens + 1
-        );
-        assert_eq!(
-            read(&pattern, &array, parens + 2, true),
-            (true, vec![]),
-            "{parens} grouping levels, a limit of {}",
-            parens + 2
-        );
-        // Outside a constant function a `new` that is read gives no value, and is typed alone.
-        assert_eq!(
-            read(&new, &dynamic, parens + 1, true),
-            (false, vec![runtime.to_owned()]),
-            "{parens} grouping levels, a limit of {}",
-            parens + 1
-        );
-        assert_eq!(
-            read(&new, &dynamic, parens + 1, false),
-            (false, vec![limit(parens + 1)]),
-            "{parens} grouping levels, a limit of {}",
-            parens + 1
-        );
-        assert_eq!(
-            read(&new, &dynamic, parens + 2, false),
-            (false, vec![]),
-            "{parens} grouping levels, a limit of {}",
-            parens + 2
-        );
+    }
+}
+
+/// A sized allocation and its size each use one level of the budget.
+#[test]
+fn a_dynamic_array_initializer_is_bounded_in_depth() {
+    let parse = Language::SystemVerilog.parse("module m; int d[] = new[2]; endmodule");
+    assert!(parse.is_ok());
+    let node = parse
+        .syntax()
+        .descendant(iapyx_syntax::SyntaxKind::EXPR)
+        .unwrap();
+    let scope = scope_of_sv("int d[];");
+    let target = scope.get("d").unwrap().ty().unwrap().clone();
+    for max_depth in 0..=2 {
+        let options = Options {
+            max_depth,
+            ..Options::default()
+        };
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::with_options(&scope, &mut diagnostics, options);
+        evaluator.check_assignment(&node, &target);
+        if max_depth < 2 {
+            assert_eq!(
+                diagnostics.messages(),
+                [format!(
+                    "the expression nests deeper than {max_depth} levels"
+                )]
+            );
+        } else {
+            assert!(diagnostics.is_empty());
+        }
     }
 }
 
@@ -11100,9 +11049,8 @@ fn packed_patterns_inside_aggregates_variables_and_constant_functions() {
     }
 }
 
-/// The other forms of assignment pattern are not read yet: one that mixes
-/// values with no key and keyed entries, a keyed pattern for a dynamic
-/// array or a queue, a data type as the key of a pattern for an
+/// The other forms of assignment pattern are not read yet: a keyed pattern
+/// for a dynamic array or a queue, a data type as the key of a pattern for an
 /// associative array, a pattern for a value of a type that
 /// has no parts, as a `real`, an enum or a scalar of one bit, a pattern for
 /// a union, and a pattern with no type from its context. Each is reported
@@ -11110,36 +11058,6 @@ fn packed_patterns_inside_aggregates_variables_and_constant_functions() {
 #[test]
 fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
     for (declarations, construct, message) in [
-        (
-            "localparam int A[4] = '{2{1, 2}, default: 0};",
-            "default: 0",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "localparam int A[2] = '{1, default: 0};",
-            "default: 0",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "localparam int A[2] = '{default: 0, 1};",
-            "1",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "localparam int A[2] = '{0: 1, 2};",
-            "2",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "typedef struct { int a; byte b; } s_t; localparam s_t S = '{1, b: 2};",
-            "b: 2",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "typedef struct { int a; byte b; } s_t; localparam s_t S = '{a: 1, default: 2, 3};",
-            "3",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
         (
             "localparam int A[string] = '{int: 1, \"x\": 2};",
             "int",
@@ -21194,14 +21112,13 @@ fn string_ordering_requires_strings_or_string_literals() {
     }
 }
 
-/// The case equalities `===` and `!==` and the wildcard equalities `==?`
-/// and `!=?` take integral operands (IEEE 1800-2017 §11.4.5, §11.4.6): two
-/// strings are an error at the comparison, as two reals are, and not a
-/// comparison of strings.
+/// The wildcard equalities `==?` and `!=?` take integral operands (IEEE
+/// 1800-2017 §11.3, Table 11-1): two strings are an error at the comparison,
+/// as two reals are, and not a comparison of strings.
 #[test]
-fn the_case_and_wildcard_equalities_take_no_strings() {
+fn the_wildcard_equalities_take_no_strings() {
     let scope = scope_of_sv("localparam string S = \"hi\"; localparam string U = \"ho\";");
-    for operator in ["===", "!==", "==?", "!=?"] {
+    for operator in ["==?", "!=?"] {
         let mut diagnostics = Diagnostics::new();
         let text = format!("S {operator} U");
         assert_eq!(
@@ -24873,12 +24790,14 @@ const SIZED: &str = r#"localparam N = 3;
              return d.size() * 100 + d[0] * 10 + d[1];
            endfunction
            function automatic int parenthesized();
-             int a[] = '{1}; int d[]; d = (new[3](a));
+             int a[] = '{1}; int d[]; d = new[3]((a));
              return 100 * d.size() + d[0];
            endfunction
            function automatic int in_loop();
              int total = 0;
-             for (int d[] = new[3], i = 0; i < 3; i++) begin d[i] = i + 5; total = total * 10 + d[i]; end
+             for (int i = 0; i < 3; i++) begin
+               int d[] = new[3]; d[i] = i + 5; total = total * 10 + d[i];
+             end
              return total;
            endfunction
            function automatic int in_block();
@@ -25085,12 +25004,8 @@ fn one_diagnostic(body: &str) -> (String, String) {
 /// A `new` that breaks a rule is an error where it is written (IEEE 1364-2005
 /// §4; IEEE 1800-2017 §7.5.1, §7.6): at a size that is negative, not known
 /// or not an integer; at the `new` whose target is not a dynamic array,
-/// whose elements would be too wide or too many, or which stands in a
-/// parameter initializer, `new` being no constant expression outside a
-/// constant function; at the parentheses that hold other than one value; and
-/// at a source that is not an assignment-compatible array. A `new` that is
-/// an operand or an argument is unsupported at the `new`, as Verilator
-/// 5.054 does not parse it as an argument.
+/// whose elements would be too wide or too many; at the parentheses that hold other than one value; and
+/// at a source that is not an assignment-compatible array.
 #[test]
 fn new_reports_what_breaks_a_rule_where_it_is_written() {
     for (statements, construct, message) in [
@@ -25187,33 +25102,87 @@ fn new_reports_what_breaks_a_rule_where_it_is_written() {
             "{statements}: the range is not `{construct}`"
         );
     }
-    // A parameter initializer is no constant function: `new` is an error there,
-    // and at the `new`.
-    assert_eq!(
-        one_diagnostic("localparam int D[] = new[3];"),
+}
+
+/// Each place the grammar gives `new[...]` reads it (IEEE 1800-2017 §7.5.1):
+/// the initializer of a local of either lifetime and of a block, and a
+/// blocking assignment to a variable, an element or a member.
+#[test]
+fn new_is_read_wherever_the_grammar_gives_it() {
+    let scope = scope_of_sv(
+        "typedef struct { int m[]; } s_t; \
+         function automatic int f(); \
+             int a[] = new[2]; int b[][]; s_t s; static int t[] = new[1]; int n; \
+             b = new[2]; b[0] = new[4]; s.m = new[5]; a = new[3](a); \
+             begin : blk int c[] = new[7]; c = new[c.size() + 1](c); n = c.size(); end \
+             return a.size() + 10 * b[0].size() + 100 * s.m.size() + 1000 * t.size() \
+                 + 10000 * n; \
+         endfunction localparam int R = f();",
+    );
+    assert_eq!(eval_sv(&scope, "R").to_i128(), Some(81_543));
+}
+
+/// `===` and `!==` take two strings, or a string and an integral value, as
+/// `==` and `!=` do (IEEE 1800-2017 §11.3, Table 11-1), and give a two-state
+/// bit, as a string holds no `x` or `z`. A real takes neither.
+#[test]
+fn case_equality_of_strings_compares_their_characters() {
+    let scope = scope_of_sv(
+        "localparam string A = \"ab\", B = \"ab\", C = \"abc\", S = \"@\"; \
+         function automatic int same(string x, string y); \
+             if (x === y) return 1; return 0; \
+         endfunction",
+    );
+    let bit = |value| Value::int(value, 1, Sign::Unsigned);
+    for (expression, value) in [
+        ("A === B", 1),
+        ("A !== B", 0),
+        ("A === C", 0),
+        ("A !== C", 1),
+        ("A === \"ab\"", 1),
+        ("\"ac\" !== A", 1),
+        ("A === 16'h6162", 1),
+        ("S === 8'h40", 1),
+        ("8'h40 !== S", 0),
+        ("S === 8'b0100000x", 0),
+        ("S !== 8'b0100000x", 1),
+        ("8'b0100000x === S", 0),
+        ("8'b0100000x !== S", 1),
+        ("S === 8'b0100000z", 0),
+        ("S !== 8'b0100000z", 1),
+        ("8'b0100000z === S", 0),
+        ("8'b0100000z !== S", 1),
+    ] {
+        assert_eq!(eval_sv(&scope, expression), bit(value), "{expression}");
+        assert_eq!(
+            typed_sv(&scope, expression),
+            DataType::bit(),
+            "{expression}"
+        );
+    }
+    for expression in ["type(A == B) == type(logic)", "type(A != B) == type(logic)"] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(1),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "same(A, B)").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "same(A, C)").to_i128(), Some(0));
+    for (expression, message) in [
         (
-            "`new` gives a dynamic array its elements at run time, and a constant expression \
-             outside a constant function cannot hold it"
-                .to_owned(),
-            "new[3]".to_owned()
-        )
-    );
-    // What is not read is unsupported at the `new` alone.
-    let unsupported = "a `new` expression that is not the whole of an initializer or of the \
-                       right-hand side of an assignment is not supported yet";
-    let (found, at) = one_diagnostic(
-        "function automatic int f(); int x; int d[]; x = 1 + new[3]; return x; endfunction \
-         localparam int R = f();",
-    );
-    assert_eq!(found, unsupported);
-    assert_eq!(at, "new[3]");
-    let (_, diagnostics, source) = scope_reporting(
-        "function automatic int g(input int d[]); return d.size(); endfunction \
-         function automatic int f(); return g(new[2]); endfunction localparam int R = f();",
-    );
-    assert_eq!(diagnostics.messages(), [unsupported], "{source}");
-    let (start, end) = diagnostics.unsupported_constructs()[0].range.as_usize();
-    assert_eq!(&source[start..end], "new[2]");
+            "A === 1.5",
+            "`===` needs integral or real operands, not `string` and `real`",
+        ),
+        (
+            "1.5 !== 1.5",
+            "`!==` needs integral operands, and one is real",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+        assert_eq!(diagnostics.messages(), [message], "{expression}");
+    }
 }
 
 /// Where a variable is initialized at run time, `new` is typed and gives no
@@ -29315,7 +29284,7 @@ fn a_default_of_an_associative_array_reads_what_verilator_does_not() {
 /// not integral for the wildcard `*`, a value that cannot take the element
 /// type, the value of a `default` that cannot, and a second `default`. A
 /// data type as a key is not read yet, and a pattern that mixes values
-/// without a key and entries with one is unsupported, as it is for any
+/// without a key and entries with one is an error, as it is for any
 /// array.
 #[test]
 fn assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_it_is_written() {
@@ -29335,13 +29304,6 @@ fn assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_
             "an assignment pattern for an associative array gives each entry its key, as \
              `key: value`",
             false,
-        ),
-        (
-            "int a[string];",
-            "a = '{\"x\": 1, 2};",
-            "2",
-            "an assignment pattern that mixes values with no key and entries with a key",
-            true,
         ),
         (
             "int a[integer];",

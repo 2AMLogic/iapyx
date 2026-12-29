@@ -68,6 +68,11 @@ impl SyntaxNode {
         self.green.kind()
     }
 
+    /// Whether the parser recovered text in an `ERROR` node here or below.
+    pub fn contains_error_node(&self) -> bool {
+        self.green.contains_error_node()
+    }
+
     /// The byte range of the node in the source.
     pub fn text_range(&self) -> TextRange {
         TextRange::new(self.offset, self.offset + self.green.text_len())

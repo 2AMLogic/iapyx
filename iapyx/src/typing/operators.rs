@@ -7,6 +7,7 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
+use crate::typing::case::{CaseComparison, DontCares};
 use crate::typing::constructs::flag;
 use crate::typing::data_type::{DataType, ElementType, RealType, VectorType};
 use crate::typing::diagnostics::Diagnostics;
@@ -689,8 +690,10 @@ impl Evaluator<'_> {
     /// accepts two strings or a string and an integral value. String
     /// ordering accepts two strings or a string and a string literal
     /// (§6.16, Table 6-9), and gives a two-state bit in the lexicographic
-    /// order whose sign `compare` gives (§6.16.6). `==`, `!=`, `===` and
-    /// `!==` compare two values of one unpacked type part by part.
+    /// order whose sign `compare` gives (§6.16.6). `===` and `!==` take two
+    /// strings or a string and an integral operand, using plain `case`
+    /// matching (§11.3, Table 11-1). `==`, `!=`, `===` and `!==` compare
+    /// two values of one unpacked type part by part.
     fn comparison(
         &mut self,
         kind: SyntaxKind,
@@ -711,26 +714,33 @@ impl Evaluator<'_> {
             kind,
             SyntaxKind::LT | SyntaxKind::LE | SyntaxKind::GT | SyntaxKind::GE
         ) && can_order_strings(lhs, first, rhs, second);
-        let string_equality = matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE)
+        let equality = matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE);
+        let case_equality = matches!(kind, SyntaxKind::EQ3 | SyntaxKind::NE3);
+        let string_equality = (equality || case_equality)
             && ((left_string && (right_string || second.is_integral()))
                 || (right_string && first.is_integral()));
         if string_order || string_equality {
+            // A case equality's bit is never `x`, and a string is two-state.
+            let two_state = string_order || case_equality;
             if !want {
-                return flag(None, string_order);
+                return flag(None, two_state);
             }
             let left = self.eval_element(lhs, SELF, want);
             let right = self.eval_element(rhs, SELF, want);
-            let value = match (
-                left.value.as_ref().and_then(string_of),
-                right.value.as_ref().and_then(string_of),
-            ) {
-                (Some(left), Some(right)) => Some(compare_strings(kind, &left, &right)),
-                _ => None,
-            };
-            return flag(value, string_order);
+            let value = left
+                .value
+                .as_ref()
+                .zip(right.value.as_ref())
+                .and_then(|(left, right)| {
+                    if case_equality {
+                        let equal = CaseComparison::String.matches(left, right, DontCares::None)?;
+                        Some(Bit::from_bool(equal == (kind == SyntaxKind::EQ3)))
+                    } else {
+                        Some(compare_strings(kind, &string_of(left)?, &string_of(right)?))
+                    }
+                });
+            return flag(value, two_state);
         }
-        let equality = matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE);
-        let case_equality = matches!(kind, SyntaxKind::EQ3 | SyntaxKind::NE3);
         if (equality || case_equality) && (first.is_aggregate() || second.is_aggregate()) {
             return self.unpacked_equality(kind, lhs, rhs, first, second, want);
         }

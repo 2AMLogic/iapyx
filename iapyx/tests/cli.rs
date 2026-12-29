@@ -200,6 +200,70 @@ fn a_construct_that_is_not_read_yet_is_unsupported_under_its_section() {
     assert!(lines[0].ends_with(" [coverage]"), "{}", lines[0]);
 }
 
+/// Grammar errors are diagnosed once at their source, even without a
+/// target type or when a called constant function skips the statement.
+#[test]
+fn invalid_patterns_and_allocations_are_rejected_before_evaluation() {
+    let sources = Sources::new("pattern-and-allocation-syntax");
+    let mixed = "an assignment pattern gives a key";
+    let misplaced = "`new[...]` stands only";
+    let function = |statement: &str| {
+        format!(
+            "function automatic int f(); int a[2]; int x; int d[];\n\
+                 {statement}\nreturn 1; endfunction\nlocalparam P = f();"
+        )
+    };
+    for (body, token, message) in [
+        (
+            "localparam P = '{1, default: 0};".to_owned(),
+            "default",
+            mixed,
+        ),
+        (
+            "localparam int A[2] = '{1, 1, default: 0};".to_owned(),
+            "default",
+            mixed,
+        ),
+        (
+            "integer x; initial x = '{1, default: 0};".to_owned(),
+            "default",
+            mixed,
+        ),
+        (
+            "integer x; initial x = 1 + new[3];".to_owned(),
+            "new",
+            misplaced,
+        ),
+        (
+            "localparam P = '{'{1, default: 0}};".to_owned(),
+            "default",
+            mixed,
+        ),
+        (function("if (0) a = '{1, default: 0};"), "default", mixed),
+        (function("if (0) x = 1 + new[3];"), "new", misplaced),
+        (function("d = (new[3]);"), "new", misplaced),
+    ] {
+        let source = format!("module top;\n{body}\nendmodule\n");
+        sources.write("top.sv", &source);
+        let run = sources.iapyx(&["top.sv"]);
+        assert_eq!(run.status, REJECTED, "{source}\n{}", run.stderr);
+        let (line_number, line) = source
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains(token))
+            .unwrap();
+        let line_number = line_number + 1;
+        let column = line.find(token).unwrap() + 1;
+        assert_eq!(run.lines().len(), 1, "{source}\n{}", run.stderr);
+        assert!(
+            run.stderr
+                .starts_with(&format!("top.sv:{line_number}:{column}: error: {message}")),
+            "{}",
+            run.stderr
+        );
+    }
+}
+
 /// The rule of the unsupported status: one unread construct is enough,
 /// whatever other errors come with it. A clocking block statement (IEEE
 /// 1800 clause 14) names a block the design holds, so the design is legal,

@@ -15743,8 +15743,9 @@ fn virtual_interface_disagreements_with_verilator_follow_the_standard() {
     // (§6.18, §25.9), which Verilator loses.
     // The components reached through a virtual interface are used in
     // procedural statements alone (§25.9), and Verilator reads one in a
-    // continuous assignment, in a sensitivity list and in a port or gate
-    // terminal connection (§23.3.3).
+    // continuous assignment, a procedural one (§10.6) included, in a
+    // sensitivity list, the implicit one of `always @*` included, and in a
+    // port or gate terminal connection (§23.3.3).
     let programs: &[(&str, &str, &[&str], &[&str])] = &[
         (
             "a_component_in_a_continuous_assignment",
@@ -15761,6 +15762,24 @@ fn virtual_interface_disagreements_with_verilator_follow_the_standard() {
         (
             "a_component_in_a_sensitivity_list",
             "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic y; always @(vif.x) y = 1; endmodule\n",
+            &[],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.x)"],
+        ),
+        (
+            "a_component_in_a_procedural_continuous_assignment",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic y; initial assign y = vif.x; endmodule\n",
+            &[],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a procedural continuous assignment (§25.9) (vif.x)"],
+        ),
+        (
+            "a_component_in_a_force",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic y; initial force y = vif.x; endmodule\n",
+            &[],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a procedural continuous assignment (§25.9) (vif.x)"],
+        ),
+        (
+            "a_component_in_an_implicit_sensitivity_list",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic y; always @* y = vif.x; endmodule\n",
             &[],
             &["`x` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.x)"],
         ),

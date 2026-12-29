@@ -17,6 +17,8 @@ pub struct Diagnostics {
     /// A budget stopped evaluation, even if its diagnostic was already emitted.
     /// An optional constant fold must propagate this failure to its caller.
     pub(crate) evaluation_limited: bool,
+    /// The parser already diagnosed an expression this evaluation needed.
+    pub(crate) encountered_syntax_error: bool,
     /// Errors caused solely by requesting the value of a runtime expression.
     runtime_value_errors: usize,
     errors: Vec<Diagnostic>,
@@ -61,6 +63,7 @@ impl Diagnostics {
     /// only errors came from reading runtime values.
     pub(super) fn failed_constant_probe(&self) -> bool {
         self.evaluation_limited
+            || self.encountered_syntax_error
             || !self.unsupported.is_empty()
             || self.errors.len() != self.runtime_value_errors
     }
@@ -128,6 +131,7 @@ impl Diagnostics {
     /// Adds every diagnostic of `other` to this list.
     pub fn extend(&mut self, mut other: Diagnostics) {
         self.evaluation_limited |= other.evaluation_limited;
+        self.encountered_syntax_error |= other.encountered_syntax_error;
         self.runtime_value_errors += other.runtime_value_errors;
         self.errors.append(&mut other.errors);
         self.declared_twice.append(&mut other.declared_twice);

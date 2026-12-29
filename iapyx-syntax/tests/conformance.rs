@@ -1197,6 +1197,46 @@ fn probe_verilator(binary: &Path, scratch: &Path, file: &Path) -> Verdict {
     }
 }
 
+/// Assignment alternatives are grammar productions, including in statements
+/// a constant function skips (IEEE 1800-2017 A.2.4, A.6.2, A.6.7.1).
+#[test]
+fn pattern_entries_and_dynamic_array_allocations_match_the_reference_parsers() {
+    let (Some(iverilog), Some(verilator)) = (iverilog(), verilator()) else {
+        assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
+        return;
+    };
+    let scratch = Scratch::new("iapyx-syntax-conformance", "assignment-alternatives");
+    let file = scratch.path().join("top.sv");
+    for (statement, valid) in [
+        ("a = '{1, 2};", true),
+        ("if (0) a = '{1, default: 0};", false),
+        ("d = new[2];", true),
+        ("d = new[3](d);", true),
+        ("d = (new[2]);", false),
+        ("if (0) n = 1 + new[2];", false),
+    ] {
+        let source = format!(
+            "module top; function automatic int f(); int a[2]; int d[]; int n; \
+             {statement} return 1; endfunction endmodule\n"
+        );
+        assert_eq!(
+            iapyx_syntax::parse_systemverilog(&source).is_ok(),
+            valid,
+            "{statement}"
+        );
+        fs::write(&file, &source).unwrap();
+        for (tool, result) in [
+            ("Icarus", probe_icarus(&iverilog, scratch.path(), &file)),
+            (
+                "Verilator",
+                probe_verilator(&verilator, scratch.path(), &file),
+            ),
+        ] {
+            assert_eq!(result.parsed(), valid, "{tool}: {statement}: {result:?}");
+        }
+    }
+}
+
 #[test]
 fn extern_headers_against_the_references() {
     let (Some(iverilog), Some(verilator)) = (iverilog(), verilator()) else {
