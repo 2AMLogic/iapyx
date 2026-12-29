@@ -59,7 +59,8 @@ use crate::design::{
     PathCondition as DesignCondition, PathConnection, PathId, ScopeId, Select, TimeUnit,
     TimingCheckEdge, TimingCheckEvent, TimingCheckId, TimingCheckKind,
 };
-use crate::elab::{reevaluate::Reevaluation, SdfElaboration};
+use crate::elab::reevaluate::{Amount, Reevaluation};
+use crate::elab::SdfElaboration;
 use crate::path_delay::expand_delays;
 use crate::typing::scope::identifier_key;
 use crate::typing::scope::DelayCorner;
@@ -476,22 +477,64 @@ impl Scale {
     /// A constant of the design; `None` for one with an unknown bit or that
     /// is no number.
     fn of_const(self, value: &Const) -> Option<Femtoseconds> {
-        let units = match value {
+        match self.amount_of(value)? {
+            // A whole number of units is a whole number of precision steps.
+            Amount::Whole(units) => self.exact(units),
+            Amount::Fraction(units) => self.femtoseconds(units),
+        }
+    }
+
+    /// The units a constant holds, before any rounding.
+    fn amount_of(self, value: &Const) -> Option<Amount> {
+        Some(match value {
             Const::Int { value, signed } => {
                 let bits = value.to_u128()?;
                 if *signed {
-                    sign_extended(bits, value.width()) as f64
+                    Amount::Whole(sign_extended(bits, value.width()))
                 } else {
-                    bits as f64
+                    Amount::Whole(i128::try_from(bits).ok()?)
                 }
             }
-            Const::Real(value) => *value,
+            Const::Real(value) => Amount::Fraction(*value),
             Const::Time { value, unit } => {
-                return self.femtoseconds(value * 10f64.powi(unit.exponent() + 15) / self.unit_fs)
+                Amount::Fraction(value * 10f64.powi(unit.exponent() + 15) / self.unit_fs)
             }
             Const::Fill(_) | Const::Str(_) | Const::Type(_) | Const::Array(_) => return None,
+        })
+    }
+
+    /// The femtoseconds of a whole number of units.
+    fn exact(self, units: i128) -> Option<Femtoseconds> {
+        let fs = units.checked_mul(self.unit_fs as i128)?;
+        Femtoseconds::try_from(fs).ok()
+    }
+
+    /// An annotated time in the unit.
+    fn units(self, fs: Femtoseconds) -> Amount {
+        let (fs, unit) = (i128::from(fs), self.unit_fs as i128);
+        if fs % unit == 0 {
+            Amount::Whole(fs / unit)
+        } else {
+            Amount::Fraction(fs as f64 / self.unit_fs)
+        }
+    }
+
+    /// The value of a specparam after an `INCREMENT`, in the unit and in
+    /// femtoseconds. Neither is rounded to the precision: the delay an
+    /// expression gives is.
+    fn increment(self, old: Amount, by: Femtoseconds) -> Option<(Amount, Femtoseconds)> {
+        let units = match (old, self.units(by)) {
+            (Amount::Whole(old), Amount::Whole(by)) => Amount::Whole(old.checked_add(by)?),
+            (old, by) => Amount::Fraction(old.real() + by.real()),
         };
-        self.femtoseconds(units)
+        let fs = match units {
+            Amount::Whole(units) => self.exact(units)?,
+            Amount::Fraction(units) => {
+                let fs = (units * self.unit_fs).round();
+                (fs.is_finite() && fs.abs() <= i64::MAX as f64).then_some(fs as i64)?
+            }
+        };
+        Some((units, fs))
     }
 }
 
@@ -668,19 +711,15 @@ impl Annotator<'_> {
         None
     }
 
-    /// The value of a specparam before a `LABEL` entry: what an earlier one
-    /// gave it, or what its declaration gives with the values of the
-    /// specparams annotated so far.
-    fn specparam_value(&self, object: ObjectId, scale: Scale) -> Option<Femtoseconds> {
-        if let Some(label) = self.labels.iter().find(|label| label.object == object) {
-            return label.value;
-        }
+    /// The value of a specparam before a `LABEL` entry, as an expression
+    /// reads it: converted to its type, with the values of the specparams
+    /// annotated so far.
+    fn specparam_value(&self, object: ObjectId, scale: Scale) -> Option<Amount> {
         if !self.labels.is_empty() && self.changed_read(vec![object]).is_some() {
-            let value = self.reevaluation.specparam(object)?;
-            return scale.of_const(&value);
+            return scale.amount_of(&self.reevaluation.specparam(object)?);
         }
         let values = self.design.specify_facts().specparam_values.get(&object)?;
-        scale.of_const(values[self.corner as usize].as_ref()?)
+        scale.amount_of(values[self.corner as usize].as_ref()?)
     }
 
     fn delay_entry(&mut self, instances: &[InstanceId], entry: &DelayEntry) {
@@ -1222,12 +1261,15 @@ impl Annotator<'_> {
                 continue;
             };
             let scale = Scale::of(self.design, *instance);
-            let value = match label.mode {
-                DelayMode::Absolute => Some(value),
-                DelayMode::Increment => add(self.specparam_value(object, scale), Some(value)),
+            let annotated = match label.mode {
+                DelayMode::Absolute => Some((scale.units(value), value)),
+                DelayMode::Increment => self
+                    .specparam_value(object, scale)
+                    .and_then(|old| scale.increment(old, value)),
             };
-            let units = value.map(|fs| fs as f64 / scale.unit_fs);
-            if self.reevaluation.annotate(object, units).is_none() {
+            let value = annotated.map(|(_, fs)| fs);
+            let amount = annotated.map(|(units, _)| units);
+            let Some(fits) = self.reevaluation.annotate(object, amount) else {
                 self.warn(
                     label.position,
                     format!(
@@ -1237,6 +1279,16 @@ impl Annotator<'_> {
                     ),
                 );
                 continue;
+            };
+            if !fits {
+                self.warn(
+                    label.position,
+                    format!(
+                        "LABEL: the value of {} in {} does not fit its width and is truncated",
+                        label.name,
+                        self.design.instance_path(*instance)
+                    ),
+                );
             }
             if value.is_none() {
                 self.warn(

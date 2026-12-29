@@ -5,10 +5,12 @@ use std::collections::HashMap;
 use std::ops::Deref;
 
 use iapyx_syntax::SyntaxNode;
+use iapyx_value::{Sign, Vec4};
 
 use super::{lower, plan, Elaborated, SourceFile};
 use crate::design::{Const, ExprId, ObjectId};
 use crate::typing::scope::DelayCorner;
+use crate::typing::value::{convert_bits, signed_i128};
 
 type SpecparamPlace = (plan::ScopeId, usize);
 
@@ -56,6 +58,22 @@ pub fn elaborate_for_sdf(files: Vec<SourceFile>, top: Option<&str>) -> SdfElabor
     }
 }
 
+/// A time in a module's unit: exact when it is a whole number of units.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Amount {
+    Whole(i128),
+    Fraction(f64),
+}
+
+impl Amount {
+    pub fn real(self) -> f64 {
+        match self {
+            Amount::Whole(units) => units as f64,
+            Amount::Fraction(units) => units,
+        }
+    }
+}
+
 /// One annotation's overrides. Several files or corners can use the same
 /// elaboration without sharing label values.
 pub(crate) struct Reevaluation<'a> {
@@ -73,31 +91,51 @@ impl<'a> Reevaluation<'a> {
         }
     }
 
-    /// Replaces a specparam with the annotated time in its module's unit.
-    /// A failed increment overrides the initializer with an unknown value.
-    pub fn annotate(&mut self, object: ObjectId, units: Option<f64>) -> Option<()> {
+    /// Replaces a specparam with the annotated time in its module's unit,
+    /// with the width and sign elaboration gave an integral specparam. A
+    /// failed increment overrides the initializer with an unknown value.
+    /// Returns whether a whole amount fits a width no range declares.
+    pub fn annotate(&mut self, object: ObjectId, amount: Option<Amount>) -> Option<bool> {
         let &place = self.input.sites.specparams.get(&object)?;
-        let real = self
+        let declared = self
             .input
             .design
             .specify_facts()
             .specparam_values
             .get(&object)
-            .is_some_and(|values| {
-                matches!(
-                    values[self.corner as usize],
-                    Some(Const::Real(_) | Const::Time { .. })
-                )
-            });
-        let value = match units {
-            Some(units) if !real && units.fract() == 0.0 && units.abs() <= i64::MAX as f64 => {
-                plan::Value::integer(units as i128)
+            .and_then(|values| values[self.corner as usize].as_ref());
+        let mut fits = true;
+        let value = match (amount, declared) {
+            (None, _) => plan::Value::Error,
+            (Some(Amount::Fraction(units)), _) => plan::Value::Real(units),
+            (Some(Amount::Whole(units)), Some(Const::Real(_) | Const::Time { .. })) => {
+                plan::Value::Real(units as f64)
             }
-            Some(units) => plan::Value::Real(units),
-            None => plan::Value::Error,
+            (Some(Amount::Whole(units)), Some(Const::Int { value, signed })) => {
+                let sign = if *signed {
+                    Sign::Signed
+                } else {
+                    Sign::Unsigned
+                };
+                let written = Vec4::from_u128(128, units as u128);
+                let bits = convert_bits(&written, value.width(), Sign::Signed, false);
+                fits = if *signed {
+                    signed_i128(&bits) == Some(units)
+                } else {
+                    bits.to_u128()
+                        .is_some_and(|held| u128::try_from(units) == Ok(held))
+                };
+                // A declared range truncates as an assignment to it does.
+                fits |= self.input.plan.scopes[place.0].specparams[place.1]
+                    .ty
+                    .width()
+                    .is_some();
+                plan::Value::Int(bits, sign)
+            }
+            (Some(Amount::Whole(units)), _) => plan::Value::integer(units),
         };
         self.annotated.insert(place, value);
-        Some(())
+        Some(fits)
     }
 
     pub fn constant(&self, expr: ExprId) -> Option<Const> {

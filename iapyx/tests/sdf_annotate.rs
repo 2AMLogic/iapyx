@@ -418,6 +418,72 @@ fn a_negative_reevaluated_delay_is_zero() {
     assert_eq!(delay[OneToZero as usize], Some(5_000));
 }
 
+/// One path `(a => y)` of a module at the given timescale, annotated with
+/// `labels` in picoseconds: its rise delay.
+fn labelled_delay(timescale: &str, declared: &str, delay: &str, labels: &str) -> Option<i64> {
+    let input = design(&format!(
+        "`timescale {timescale}\nmodule gate (output wire y, input wire a);\n\
+         {declared}\nbuf (y, a); specify (a => y) = {delay}; endspecify\nendmodule\n\
+         module top; wire y, a; gate u (.y(y), .a(a)); endmodule\n"
+    ));
+    let top = instance(&input, "top");
+    let id = path(&input, instance(&input, "top.u"), "(a => y)");
+    let found = delays(&input, top, labels, Corner::Typ);
+    assert_eq!(found.warnings, [], "{declared} {labels}");
+    found.path(id).delay[Transition::ZeroToOne as usize]
+}
+
+/// A label keeps the width and sign elaboration gave an integral specparam.
+#[test]
+fn a_label_keeps_the_width_and_sign_of_the_specparam() {
+    let declared = "specparam D = 4'b0001;";
+    let of = |delay, labels| labelled_delay("1ps/1ps", declared, delay, labels);
+    for labels in ["(LABEL (INCREMENT (D (0))))", "(LABEL (ABSOLUTE (D (1))))"] {
+        assert_eq!(of("~D", labels), Some(14_000), "{labels}");
+        assert_eq!(of("$bits(D)", labels), Some(4_000), "{labels}");
+    }
+}
+
+/// An `INCREMENT` adds to the value an expression reads, and only the delay
+/// is rounded to the precision.
+#[test]
+fn an_increment_starts_from_the_typed_value_of_the_specparam() {
+    let real = |labels| labelled_delay("1ps/1ps", "specparam D = 1, E = D / 4.0;", "E * 4", labels);
+    assert_eq!(real("(LABEL (ABSOLUTE (D (3))))"), Some(3_000));
+    assert_eq!(
+        real("(LABEL (ABSOLUTE (D (3))) (INCREMENT (E (0))))"),
+        Some(3_000)
+    );
+    // 600 ps is 0.6 of the unit, which the range rounds to 1; 1.6 is 2.
+    let ranged = |labels| labelled_delay("1ns/1ps", "specparam [3:0] N = 0;", "N", labels);
+    assert_eq!(ranged("(LABEL (ABSOLUTE (N (600))))"), Some(1_000_000));
+    assert_eq!(
+        ranged("(LABEL (ABSOLUTE (N (600))) (INCREMENT (N (600))))"),
+        Some(2_000_000)
+    );
+}
+
+/// A whole number of module units keeps every bit, beyond what `f64` holds.
+#[test]
+fn a_whole_label_keeps_every_bit() {
+    let of = |delay, labels| labelled_delay("1fs/1fs", "specparam [63:0] D = 0;", delay, labels);
+    // The SDF timescale is 1 ps.
+    let label = "(LABEL (ABSOLUTE (D (9007199254740.993))))";
+    assert_eq!(of("D & 1", label), Some(1));
+    assert_eq!(of("D", label), Some(9_007_199_254_740_993));
+    let added = "(LABEL (ABSOLUTE (D (9007199254740.993))) (INCREMENT (D (0.002))))";
+    assert_eq!(of("D", added), Some(9_007_199_254_740_995));
+}
+
+/// A value too large for an integral specparam is truncated and reported.
+#[test]
+fn a_label_that_does_not_fit_its_specparam_warns() {
+    let (input, top, u) = gate("specify specparam D = 4'b0001; (a[0] => y[0]) = D; endspecify");
+    let found = delays(&input, top, "(LABEL (ABSOLUTE (D (20))))", Corner::Typ);
+    assert_eq!(found.path(path(&input, u, "(a[0]")).delay[T], Some(4_000));
+    assert_eq!(found.warnings.len(), 1, "{:?}", found.warnings);
+}
+
 /// SDF 3.0 §3-27, §3-28, §3-33; IEEE 1364-2001 §16.2.2, Table 63: a timing
 /// check entry matches by type, terminals, edges and conditions.
 #[test]
