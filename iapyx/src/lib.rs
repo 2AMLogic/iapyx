@@ -5,7 +5,7 @@
 //! [`elab`] reads parsed compilation units directly and builds the [`design`]
 //! tables for the planned simulation kernel. [`udp`] evaluates the tables of
 //! the user-defined primitives of a design. [`sdf`] reads delay files and
-//! [`sdf::annotate`] matches them against an elaborated design. [`memfile`]
+//! [`sdf::annotate()`] matches them against an [`elab::SdfElaboration`]. [`memfile`]
 //! reads and writes the memory files of `$readmemb`, `$readmemh`, `$writememb`
 //! and `$writememh`, and [`scan`] reads the formatted input of `$sscanf` and
 //! `$fscanf` into the values they assign. [`files`] is the file table of one
