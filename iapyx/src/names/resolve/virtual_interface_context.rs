@@ -4,9 +4,9 @@
 
 use super::{Builder, ValueMembers, VirtualMember};
 use crate::names::FileId;
-use iapyx_syntax::SyntaxKind::{ALWAYS, CONT_ASSIGN, DECL_ITEM, EQ, EVENT_CONTROL, NET_DECL};
 use iapyx_syntax::syntax::SyntaxNode;
 use iapyx_syntax::text::TextRange;
+use iapyx_syntax::SyntaxKind::{ALWAYS, CONT_ASSIGN, DECL_ITEM, EQ, EVENT_CONTROL, NET_DECL};
 
 impl Builder {
     /// The report of the component `name` of the virtual interface `ty`,
@@ -55,9 +55,11 @@ impl Builder {
             return;
         };
         let range = node.text_range();
-        if !self.diagnostics.iter().any(|seen| {
-            seen.file == file && seen.range == range && seen.message == message
-        }) {
+        if !self
+            .diagnostics
+            .iter()
+            .any(|seen| seen.file == file && seen.range == range && seen.message == message)
+        {
             self.error(file, range, message);
         }
     }

@@ -9937,14 +9937,7 @@ impl Builder {
         }
         let members = match self.value_member(&ty, name, is_call, selects.indices) {
             Ok(cursor) => {
-                self.check_virtual_component(
-                    &ty,
-                    name,
-                    selects.indices,
-                    file,
-                    &segment.node,
-                    text,
-                );
+                self.check_virtual_component(&ty, name, selects.indices, file, &segment.node, text);
                 self.note_randomized(&cursor, segment, file, ty.scope, false);
                 return Some(cursor);
             }
@@ -10025,14 +10018,7 @@ impl Builder {
         let name = &segment.text;
         let members = match self.value_member(ty, name, is_call, receiver_indices) {
             Ok(cursor) => {
-                self.check_virtual_component(
-                    ty,
-                    name,
-                    receiver_indices,
-                    file,
-                    &segment.node,
-                    text,
-                );
+                self.check_virtual_component(ty, name, receiver_indices, file, &segment.node, text);
                 return Some(cursor);
             }
             Err(members) => members,
