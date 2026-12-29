@@ -25,6 +25,11 @@ pub struct Diagnostics {
     /// The errors that report a name declared twice in one scope, each one
     /// of `errors` as well.
     declared_twice: Vec<Diagnostic>,
+    /// The errors that report a read of a parameter port with neither a type
+    /// nor a default value, each one of `errors` as well.
+    undetermined: Vec<Diagnostic>,
+    /// How often such a read was met, a repeated one included.
+    undetermined_met: usize,
     unsupported: Vec<Diagnostic>,
 }
 
@@ -52,6 +57,27 @@ impl Diagnostics {
     /// ([`Self::declared_twice_error`]).
     pub fn is_declared_twice(&self, error: &Diagnostic) -> bool {
         self.declared_twice.contains(error)
+    }
+
+    /// Reports a read of a parameter port with neither a type nor a default
+    /// value. One read is one error however often it is evaluated.
+    pub(super) fn undetermined_read(&mut self, range: TextRange, message: String) {
+        self.undetermined_met += 1;
+        let diagnostic = Diagnostic::error(range, message);
+        if !self.undetermined.contains(&diagnostic) {
+            self.errors.push(diagnostic.clone());
+            self.undetermined.push(diagnostic);
+        }
+    }
+
+    /// Whether `error` was reported by [`Self::undetermined_read`].
+    pub(super) fn is_undetermined_read(&self, error: &Diagnostic) -> bool {
+        self.undetermined.contains(error)
+    }
+
+    /// How often such a read has been met so far.
+    pub(super) fn undetermined_met(&self) -> usize {
+        self.undetermined_met
     }
 
     pub(super) fn runtime_value_error(&mut self, range: TextRange, message: String) {
@@ -135,6 +161,8 @@ impl Diagnostics {
         self.runtime_value_errors += other.runtime_value_errors;
         self.errors.append(&mut other.errors);
         self.declared_twice.append(&mut other.declared_twice);
+        self.undetermined.append(&mut other.undetermined);
+        self.undetermined_met += other.undetermined_met;
         self.unsupported.append(&mut other.unsupported);
     }
 }

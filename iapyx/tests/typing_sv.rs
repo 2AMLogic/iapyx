@@ -31550,6 +31550,56 @@ fn each_read_of_an_undetermined_parameter_port_is_reported_at_its_name() {
         );
     }
 
+    // An operand that fails hides none of the others, an error that ends
+    // the walk of a body keeps the reads before it, and a type default that
+    // reads the port in a called function stays unbound.
+    let reads_u = "function automatic int f(); return U; endfunction";
+    for (header, declarations, expected) in [
+        (
+            "#(parameter U, parameter V, parameter W = {U, V})",
+            "",
+            &["U, V}", "V})"][..],
+        ),
+        (
+            "#(parameter U, parameter V, parameter W = f(U, V))",
+            "function automatic int f(int a, int b); return a + b; endfunction",
+            &["U, V))", "V))"][..],
+        ),
+        (
+            "#(parameter U, parameter V, localparam type T = logic [U:V])",
+            "",
+            &["U:V", "V]"][..],
+        ),
+        (
+            "#(parameter U, parameter int W = f())",
+            "int v;\nfunction automatic int f(); if (0) return U; return v; endfunction",
+            &["U; return", "v; endfunction"][..],
+        ),
+        (
+            "#(parameter U, localparam type T = logic [f():0])",
+            reads_u,
+            &["U; endfunction"][..],
+        ),
+        (
+            "#(parameter U, parameter W = f(), localparam type T = logic [f():0])",
+            reads_u,
+            &["U; endfunction"][..],
+        ),
+    ] {
+        let (scope, diagnostics, source) = header_reporting(header, declarations);
+        let starts: Vec<_> = diagnostics
+            .all()
+            .iter()
+            .map(|error| error.range.start.as_usize())
+            .collect();
+        let expected: Vec<_> = expected.iter().map(|at| source.find(at).unwrap()).collect();
+        assert_eq!(starts, expected, "{source}: {:?}", diagnostics.messages());
+        assert!(
+            scope.get("W").is_none() && scope.get("T").is_none(),
+            "{source}"
+        );
+    }
+
     let (scope, diagnostics, source) = header_reporting("#(parameter U, parameter U = U + 1)", "");
     let mut starts: Vec<_> = diagnostics
         .errors()

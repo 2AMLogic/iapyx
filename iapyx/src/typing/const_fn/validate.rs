@@ -21,8 +21,23 @@ pub(super) enum BodyError {
     /// the name as well.
     DeclaredTwice(TextRange, String),
     /// The reads of parameter ports with neither a type nor a default value,
-    /// each at its name, in source order. Never empty.
-    Undetermined(Vec<(TextRange, String)>),
+    /// each at its name, never empty, and the error that then ended the
+    /// walk, if one did.
+    Undetermined(Vec<(TextRange, String)>, Option<Box<BodyError>>),
+}
+
+impl BodyError {
+    /// Where the walk ended, or the first read it kept going past.
+    pub(super) fn range(&self) -> TextRange {
+        match self {
+            Self::Invalid(range, _)
+            | Self::DeclaredTwice(range, _)
+            | Self::VariableRead(range, _) => *range,
+            Self::Undetermined(reads, then) => {
+                then.as_ref().map_or(reads[0].0, |error| error.range())
+            }
+        }
+    }
 }
 
 impl From<(TextRange, String)> for BodyError {
@@ -228,9 +243,9 @@ fn defer(
     found: &mut Vec<(TextRange, String)>,
 ) -> Result<(), BodyError> {
     match checked {
-        Err(BodyError::Undetermined(reads)) => {
+        Err(BodyError::Undetermined(reads, then)) => {
             found.extend(reads);
-            Ok(())
+            then.map_or(Ok(()), |error| Err(*error))
         }
         other => other,
     }
@@ -628,13 +643,41 @@ fn function_body(
     walk(pending, locals, scope, site, calls, Some(&refusals))
 }
 
+/// [`walk_on`], with the reads of parameter ports with neither a type nor a
+/// default value that it kept going past. An error that ends the walk
+/// later is reported with them, not instead of them.
 fn walk(
+    pending: Vec<Visit>,
+    locals: Vec<(String, Local)>,
+    scope: &dyn Resolver,
+    site: WalkSite<'_>,
+    calls: Option<&mut Vec<ReferencedCall>>,
+    refusals: Option<&Refusals>,
+) -> Result<DisableTargets, BodyError> {
+    let mut found = Vec::new();
+    let walked = walk_on(pending, locals, scope, site, calls, refusals, &mut found);
+    if found.is_empty() {
+        return walked;
+    }
+    let then = match walked {
+        Ok(_) => None,
+        Err(BodyError::Undetermined(more, then)) => {
+            found.extend(more);
+            then
+        }
+        Err(error) => Some(Box::new(error)),
+    };
+    Err(BodyError::Undetermined(found, then))
+}
+
+fn walk_on(
     mut pending: Vec<Visit>,
     mut locals: Vec<(String, Local)>,
     scope: &dyn Resolver,
     site: WalkSite<'_>,
     mut calls: Option<&mut Vec<ReferencedCall>>,
     refusals: Option<&Refusals>,
+    undetermined: &mut Vec<(TextRange, String)>,
 ) -> Result<DisableTargets, BodyError> {
     let at_site = matches!(site, WalkSite::Expression(_));
     let mut disable_targets = DisableTargets::new();
@@ -645,7 +688,6 @@ fn walk(
     let mut enums: Vec<usize> = Vec::new();
     // The operands of the type queries met so far, each read for a type.
     let mut operands: Vec<TextRange> = Vec::new();
-    let mut undetermined = Vec::new();
     while let Some(visit) = pending.pop() {
         let (node, mut access) = match visit {
             Visit::Node(node, access) => (node, access),
@@ -763,7 +805,7 @@ fn walk(
                     };
                     defer(
                         check_path(&path, access, &locals, scope, at_site),
-                        &mut undetermined,
+                        undetermined,
                     )?;
                     pending.extend(
                         path.child_nodes(SELECT)
@@ -786,13 +828,13 @@ fn walk(
                 if !site.names_checked() {
                     let checked =
                         check_named(&path, access, &locals, scope, at_site, calls.is_some());
-                    defer(checked, &mut undetermined)?;
+                    defer(checked, undetermined)?;
                 }
             }
             LVALUE => {
                 if let Some(path) = node.child_node(PATH_EXPR) {
                     let checked = check_path(&path, Access::Write, &locals, scope, at_site);
-                    defer(checked, &mut undetermined)?;
+                    defer(checked, undetermined)?;
                 }
             }
             _ => {}
@@ -892,7 +934,7 @@ fn walk(
                     if child.kind() == PATH_EXPR {
                         if !site.names_checked() {
                             let checked = check_type_name(&child, access, &locals, scope, at_site);
-                            defer(checked, &mut undetermined)?;
+                            defer(checked, undetermined)?;
                         }
                     } else {
                         pending.push(Visit::Node(child, access));
@@ -966,9 +1008,6 @@ fn walk(
             _ => pending.extend(node.children().map(|child| Visit::Node(child, access))),
         }
         pending[start..].reverse();
-    }
-    if !undetermined.is_empty() {
-        return Err(BodyError::Undetermined(undetermined));
     }
     Ok(disable_targets)
 }
@@ -1546,7 +1585,7 @@ fn check_name(
                 .child_node(PATH_NAME)
                 .and_then(|name| name.first_token())
                 .map_or_else(|| node.text_range(), |token| token.text_range());
-            return Err(BodyError::Undetermined(vec![(at, message)]));
+            return Err(BodyError::Undetermined(vec![(at, message)], None));
         }
         message
     } else {

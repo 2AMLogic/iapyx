@@ -725,13 +725,7 @@ impl<'a> Evaluator<'a> {
                 }
                 Ok(false) => break Self::poison(),
                 Err(error) => {
-                    let range = match &error {
-                        validate::BodyError::Invalid(range, _)
-                        | validate::BodyError::DeclaredTwice(range, _)
-                        | validate::BodyError::VariableRead(range, _) => *range,
-                        validate::BodyError::Undetermined(found) => found[0].0,
-                    };
-                    if !reads.borrow_mut().retry(range) {
+                    if !reads.borrow_mut().retry(error.range()) {
                         break self.invalid_function_body(error);
                     }
                 }
@@ -848,16 +842,30 @@ impl<'a> Evaluator<'a> {
             }
         }
         active.pop();
-        if let Some(error) = diagnostics.all().first() {
-            return Err(if diagnostics.is_declared_twice(error) {
+        let (reads, others): (Vec<_>, Vec<_>) = diagnostics
+            .all()
+            .into_iter()
+            .partition(|error| diagnostics.is_undetermined_read(error));
+        let other = others.first().map(|error| {
+            if diagnostics.is_declared_twice(error) {
                 validate::BodyError::DeclaredTwice(error.range, error.message.clone())
             } else if diagnostics.failed_constant_probe() {
                 validate::BodyError::Invalid(error.range, error.message.clone())
             } else {
                 validate::BodyError::VariableRead(error.range, error.message.clone())
-            });
+            }
+        });
+        if !reads.is_empty() {
+            let reads = reads
+                .iter()
+                .map(|error| (error.range, error.message.clone()))
+                .collect();
+            return Err(validate::BodyError::Undetermined(
+                reads,
+                other.map(Box::new),
+            ));
         }
-        Ok(())
+        other.map_or(Ok(()), Err)
     }
 
     /// Fold a value needed to decide which reads a skipped call requires.
@@ -1078,9 +1086,12 @@ impl<'a> Evaluator<'a> {
                 self.diags.runtime_value_error(range, message);
                 Self::poison()
             }
-            validate::BodyError::Undetermined(reads) => {
+            validate::BodyError::Undetermined(reads, then) => {
                 for (range, message) in reads {
-                    self.diags.error(range, message);
+                    self.diags.undetermined_read(range, message);
+                }
+                if let Some(error) = then {
+                    self.invalid_function_body(*error);
                 }
                 Self::poison()
             }

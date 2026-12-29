@@ -502,6 +502,7 @@ impl Evaluator<'_> {
             return self.depth_error(node.text_range());
         }
         self.spendings.depth.set(depth + 1);
+        let met = self.diags.undetermined_met();
         let result = match Evaluator::unwrap(node) {
             Unwrapped::Node(inner) => {
                 if self.selector_reads.is_some() {
@@ -514,6 +515,9 @@ impl Evaluator<'_> {
             Unwrapped::Empty(range) => self.error(range, "the expression is empty"),
         };
         self.spendings.depth.set(depth);
+        if self.diags.undetermined_met() > met {
+            self.report_undetermined_reads(node);
+        }
         result
     }
 
@@ -1158,9 +1162,18 @@ impl Evaluator<'_> {
             .collect()
     }
 
+    /// Report every read in `node` of a parameter port with neither a type
+    /// nor a default value. A reader that stops at its first failed operand
+    /// has not met those of the others.
+    pub(super) fn report_undetermined_reads(&mut self, node: &SyntaxNode) {
+        for (at, message) in self.undetermined_reads(node) {
+            self.diags.undetermined_read(at, message);
+        }
+    }
+
     /// Each read in `node` of a parameter port with neither a type nor a
     /// default value: the range of the name, and the error of reading it.
-    pub(super) fn undetermined_reads(&self, node: &SyntaxNode) -> Vec<(TextRange, String)> {
+    fn undetermined_reads(&self, node: &SyntaxNode) -> Vec<(TextRange, String)> {
         std::iter::once(node.clone())
             .chain(node.descendants())
             .filter(|node| node.kind() == SyntaxKind::PATH_EXPR)
@@ -1213,9 +1226,7 @@ impl Evaluator<'_> {
             }
             // Such a read is reported at the name it reads, and so are those
             // in the selects after it, which are not typed any further.
-            for (at, message) in self.undetermined_reads(node) {
-                self.diags.error(at, message);
-            }
+            self.report_undetermined_reads(node);
             return Self::poison();
         }
         if let Some(error) = self.hierarchical_constant_reference(node) {

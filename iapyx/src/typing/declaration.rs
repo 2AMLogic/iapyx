@@ -1420,10 +1420,13 @@ impl Evaluator<'_> {
                 .error(value.text_range(), "a type parameter requires a data type");
             return None;
         }
+        let met = self.diags.undetermined_met();
         let ty = self.type_in(&value).unwrap_or(DataType::Error);
         // As a value default does, one that reads a parameter port with
-        // neither a type nor a default value leaves its name unbound.
-        if ty == DataType::Error && !self.undetermined_reads(&value).is_empty() {
+        // neither a type nor a default value, itself or in a function it
+        // calls, leaves its name unbound.
+        if self.diags.undetermined_met() > met {
+            self.report_undetermined_reads(&value);
             return None;
         }
         Some(Binding::Type(ty))
