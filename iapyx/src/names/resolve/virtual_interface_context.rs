@@ -2,7 +2,10 @@
 //! in a procedural statement alone, not in a continuous assignment, the
 //! implicit one of a port or gate terminal connection and the procedural one
 //! of §10.6 included, and not in a sensitivity list, the implicit one of
-//! `always @*` included.
+//! `always @*` and the inferred one of `always_comb` and `always_latch`
+//! included.
+
+mod written;
 
 use super::{Builder, Cursor, ValueMembers, VirtualMember};
 use crate::names::{path, ElementKind, FileId, SymbolKind};
@@ -10,9 +13,9 @@ use iapyx_syntax::syntax::SyntaxNode;
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::SyntaxKind;
 use iapyx_syntax::SyntaxKind::{
-    KW_assign, KW_force, ALWAYS, BLOCKING_ASSIGN, CONT_ASSIGN, DECL_ITEM, EQ, EVENT_CONTROL,
-    EVENT_EXPR, EXPR, INSTANTIATION, LVALUE, NET_DECL, NONBLOCKING_ASSIGN, PATH_EXPR,
-    PORT_CONNECTION, PROCD_ASSIGN, SELECT, STAR, WAIT_STMT,
+    KW_always_comb, KW_always_latch, KW_assign, KW_force, ALWAYS, BLOCKING_ASSIGN, CONT_ASSIGN,
+    DECL_ITEM, EQ, EVENT_CONTROL, EVENT_EXPR, EXPR, INSTANTIATION, LVALUE, NET_DECL,
+    NONBLOCKING_ASSIGN, PATH_EXPR, PORT_CONNECTION, PROCD_ASSIGN, SELECT, STAR, WAIT_STMT,
 };
 
 impl Builder {
@@ -119,6 +122,9 @@ impl Builder {
     /// text names a net or a variable: not what is read only in a `wait` or
     /// an event control, and not the target of an assignment, whose indices
     /// are read (§9.4.2.2).
+    ///
+    /// The list of `always_comb` and `always_latch` is moreover without what
+    /// the procedure writes, anywhere in it (§9.2.2.2.1, §9.2.2.3).
     fn non_procedural_context(
         &self,
         file: FileId,
@@ -136,11 +142,20 @@ impl Builder {
         // it is the target an assignment writes without reading it.
         let mut implicit = false;
         let mut target = false;
+        // The `always_comb` or `always_latch` around the text, and the name
+        // the text is part of.
+        let mut inferred = None;
+        let mut path_expr = None;
         while let Some(child) = node.children().find(|child| holds(child)) {
             match (node.kind(), child.kind()) {
                 (_, CONT_ASSIGN) => return Some("a continuous assignment"),
                 (ALWAYS, EVENT_CONTROL) => return Some("a sensitivity list"),
-                (ALWAYS, _) => implicit = signal && has_implicit_list(&node),
+                (ALWAYS, _) => {
+                    if has_token(&node, KW_always_comb) || has_token(&node, KW_always_latch) {
+                        inferred = Some(node.clone());
+                    }
+                    implicit = signal && (inferred.is_some() || has_implicit_list(&node));
+                }
                 (_, EVENT_CONTROL) => implicit = false,
                 (WAIT_STMT, EXPR) => implicit = false,
                 (_, PROCD_ASSIGN) if is_continuous(&child) => {
@@ -163,6 +178,9 @@ impl Builder {
                 (INSTANTIATION, _) => instantiation = Some(node.clone()),
                 _ => {}
             }
+            if node.kind() == PATH_EXPR {
+                path_expr = Some(node.clone());
+            }
             if child.kind() == PORT_CONNECTION {
                 if let Some(used_in) = instantiation.as_ref().and_then(|i| self.connected_in(i)) {
                     return Some(used_in);
@@ -170,7 +188,12 @@ impl Builder {
             }
             node = child;
         }
-        (implicit && !target).then_some("a sensitivity list")
+        let listed = implicit
+            && !target
+            && !inferred
+                .zip(path_expr)
+                .is_some_and(|(procedure, read)| written::writes(&procedure, &read, range));
+        listed.then_some("a sensitivity list")
     }
 }
 

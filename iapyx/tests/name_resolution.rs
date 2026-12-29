@@ -29938,8 +29938,6 @@ fn a_component_of_a_virtual_interface_is_used_in_a_procedural_statement_alone() 
         "initial begin x = vif.a; vif.a = c; @(posedge vif.a); wait (vif.b) x = vif.f(); end",
         "initial forever @(vif.a) x = vif.W;",
         "always begin @(vif.a); x = c; end",
-        // A known gap (#1254): its inferred sensitivity list is not checked.
-        "always_comb x = vif.a;",
         "always @(posedge c) x <= vif.a;",
         "bus u(); wire w = u.a; assign x = u.b; always @(u.a) c = u.b;",
         "virtual bus arr[2]; wire [31:0] n; assign n = arr.size();",
@@ -30013,16 +30011,121 @@ fn a_component_of_a_virtual_interface_is_not_in_an_implicit_sensitivity_list() {
         "always @* begin @(vif.a); x = c; end",
         "always @* y = vif.W;",
         "always @* x = vif.f();",
-        // Known gaps (#1254), not the standard's verdict: §9.4.2.2 gives
-        // this `@*` a list too, and §9.2.2.2.1 and §9.2.2.3 give
-        // `always_comb` and `always_latch` an inferred one.
+        // A known gap, not the standard's verdict: §9.4.2.2 gives this `@*`
+        // a list too.
         "initial @* x = vif.a;",
-        "always_comb x = vif.a;",
-        "always_latch if (c) x = vif.a;",
         "bus u(); always @* x = u.a;",
     ] {
         clean(&resolve(&top(body)));
     }
+}
+
+/// A module with a virtual interface `vif` and `body`, for the inferred
+/// sensitivity lists of `always_comb` and `always_latch`.
+fn with_virtual_bus(body: &str) -> String {
+    format!(
+        "interface bus; logic a, b; logic [3:0] d; struct packed {{ logic f, g; }} s; \
+         parameter W = 4; function logic f(); return a; endfunction endinterface\n\
+         module top; virtual bus vif; virtual bus arr[2]; logic x, c, i; logic [3:0] y; \
+         {body} endmodule\n"
+    )
+}
+
+fn in_a_sensitivity_list(member: &str, path: &str) -> String {
+    format!(
+        "`{member}` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) ({path})"
+    )
+}
+
+#[test]
+fn a_component_of_a_virtual_interface_is_not_in_an_inferred_sensitivity_list() {
+    // The inferred list of `always_comb`, and of `always_latch`, holds what
+    // the procedure reads (§9.2.2.2.1, §9.2.2.3).
+    for (body, path, member) in [
+        ("x = vif.a;", "vif.a", "a"),
+        ("if (vif.a) x = c;", "vif.a", "a"),
+        ("if (c) y = vif.a;", "vif.a", "a"),
+        ("y[vif.d] = c;", "vif.d", "d"),
+        ("vif.d[vif.a] = c;", "vif.a", "a"),
+        ("$display(vif.a);", "vif.a", "a"),
+        ("x = arr[1].a;", "arr[1].a", "a"),
+        // A write to another component, or to another virtual interface.
+        ("begin vif.b = c; x = vif.a; end", "vif.a", "a"),
+        ("begin arr[0].a = c; x = arr[1].a; end", "arr[1].a", "a"),
+        // A write of the virtual interface writes no component of it.
+        ("begin vif = arr[0]; x = vif.a; end", "vif.a", "a"),
+        // The longest static prefix (§11.5.3): another part is written.
+        ("begin vif.d[0] = c; x = vif.d[1]; end", "vif.d[1]", "d"),
+        ("begin vif.d[1:0] = y; x = vif.d[2]; end", "vif.d[2]", "d"),
+        ("begin vif.d[0] = c; x = ^vif.d; end", "vif.d", "d"),
+        (
+            "begin vif.d[0] = c; x = ^vif.d[1:0]; end",
+            "vif.d[1:0]",
+            "d",
+        ),
+        (
+            "begin vif.d[0+:2] = y; x = vif.d[3-:2]; end",
+            "vif.d[3-:2]",
+            "d",
+        ),
+        ("begin vif.s.f = c; x = vif.s.g; end", "vif.s.g", "s"),
+    ] {
+        for kind in ["always_comb", "always_latch"] {
+            one_error(
+                &resolve(&with_virtual_bus(&format!("{kind} {body}"))),
+                &[&in_a_sensitivity_list(member, path)],
+            );
+        }
+    }
+}
+
+#[test]
+fn what_an_always_comb_or_always_latch_writes_is_not_in_its_sensitivity_list() {
+    // An expression the procedure also writes is not in the inferred list
+    // (§9.2.2.2.1, §9.2.2.3), wherever in the procedure it is written.
+    for body in [
+        "vif.a = c;",
+        "vif.a <= c;",
+        "vif.d[0] = c;",
+        "{vif.a, x} = y;",
+        "begin vif.a = c; x = vif.a; end",
+        "begin x = vif.a; vif.a = c; end",
+        "begin x = vif.a; if (c) vif.a <= x; end",
+        "vif.d += y;",
+        "vif.d++;",
+        "begin arr[0].a = c; x = arr[0].a; end",
+        "begin arr[i].a = c; x = arr[i].a; end",
+        "begin vif.d = y; x = vif.d[1]; end",
+        "begin vif.d[1] = c; x = vif.d[1]; end",
+        "begin x = vif.d[1]; vif.d[1:0] = y; end",
+        "begin vif.d[0] = c; vif.d[1] = c; x = ^vif.d[1:0]; end",
+        "begin vif.d[0+:2] = y; x = vif.d[1-:2]; end",
+        "begin vif.s = y; x = vif.s.f; end",
+        "begin vif.s.f = c; x = vif.s.f; end",
+        // An index that is not static ends the prefix written.
+        "begin vif.d[i] = c; x = ^vif.d; end",
+        // Nor is another index known to select another part.
+        "begin vif.d[0] = c; x = vif.d[i]; end",
+        // A method and a parameter are no net and no variable.
+        "x = vif.f();",
+        "x = vif.W;",
+    ] {
+        for kind in ["always_comb", "always_latch"] {
+            clean(&resolve(&with_virtual_bus(&format!("{kind} {body}"))));
+        }
+    }
+    for body in [
+        "bus u(); always_comb x = u.a;",
+        "bus u(); always_latch if (c) y = u.a;",
+        "initial x = vif.a;",
+        "always_ff @(posedge c) x <= vif.a;",
+    ] {
+        clean(&resolve(&with_virtual_bus(body)));
+    }
+    one_error(
+        &resolve(&with_virtual_bus("always_ff @(vif.a) x <= c;")),
+        &[&in_a_sensitivity_list("a", "vif.a")],
+    );
 }
 
 #[test]
