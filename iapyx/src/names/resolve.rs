@@ -3759,7 +3759,9 @@ impl Builder {
             lexical
                 .as_ref()
                 .is_ok_and(|&(symbol, _)| match self.symbols[symbol].kind {
-                    SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => true,
+                    SymbolKind::Typedef { .. }
+                    | SymbolKind::TypeParam { .. }
+                    | SymbolKind::Nettype => true,
                     SymbolKind::Element(element) => {
                         self.elements[element].kind == ElementKind::Class
                     }
@@ -3866,7 +3868,65 @@ impl Builder {
         match binding {
             Ok(symbol) => {
                 target = Some(symbol);
+                for &declared in &pending.symbols {
+                    let Some(node) = self.typed_net_ports.remove(&declared) else {
+                        continue;
+                    };
+                    let port = &self.symbols[declared];
+                    if self.symbols[symbol].kind == SymbolKind::Nettype {
+                        self.nettype_declarations
+                            .insert((file, node.text_range().start));
+                    } else if matches!(
+                        port.kind,
+                        SymbolKind::Port {
+                            direction: Direction::Input | Direction::Inout
+                        }
+                    ) {
+                        // An `output` may be a variable of any type; an
+                        // `input` or `inout` is a net. Report the later of
+                        // the two declarations.
+                        let (mut first, mut second) = (port.node.text_range(), node.text_range());
+                        let mut kind = port.kind.as_str();
+                        if second.start < first.start {
+                            std::mem::swap(&mut first, &mut second);
+                            kind = SymbolKind::Var.as_str();
+                        }
+                        let message = format!(
+                            "`{}` is already declared in this scope as {kind}; the first declaration is at {}",
+                            port.name,
+                            self.position(port.file, first)
+                        );
+                        self.error(file, second, message);
+                    }
+                }
+                if pending.delayed && self.symbols[symbol].kind != SymbolKind::Nettype {
+                    self.error(
+                        file,
+                        pending.node.text_range(),
+                        format!(
+                            "`{}` is not a net type; only a net of a user-defined nettype takes a delay after its type name (§A.2.1.3)",
+                            parsed.text()
+                        ),
+                    );
+                }
                 match self.symbols[symbol].kind {
+                    SymbolKind::Nettype
+                        if Self::virtual_type(pending.data_type.as_ref()).is_some() =>
+                    {
+                        self.error(
+                            file,
+                            pending.node.text_range(),
+                            format!(
+                                "`{}` is a net type, not an interface; a virtual interface names an interface (§25.9)",
+                                parsed.text()
+                            ),
+                        );
+                    }
+                    SymbolKind::Nettype
+                        if pending.net || self.symbols[first].kind == SymbolKind::Nettype =>
+                    {
+                        self.declare_of_nettype(file, symbol, &pending);
+                    }
                     SymbolKind::Element(element)
                         if self.elements[element].kind == ElementKind::Interface =>
                     {
@@ -3990,6 +4050,11 @@ impl Builder {
                         }
                     }
                     _ => {
+                        // `p::nt` names `nt`, not the package before it.
+                        let name = parsed
+                            .segments
+                            .last()
+                            .map_or(name.as_str(), |segment| segment.text.as_str());
                         let message = match &self.symbols[symbol].kind {
                             SymbolKind::Element(element) => {
                                 let what = self.elements[*element].kind.with_article();
@@ -4037,6 +4102,12 @@ impl Builder {
                         pending.node.text_range(),
                         format!("`{name}` is not declared: no interface of that name is declared"),
                     );
+                } else if pending.delayed && self.definitions.contains_key(&name) {
+                    self.error(
+                        file,
+                        pending.node.text_range(),
+                        format!("`{name}` is instantiated without a list of port connections"),
+                    );
                 } else {
                     self.miss(file, &pending.node, &name, miss);
                 }
@@ -4051,6 +4122,101 @@ impl Builder {
             instance: None,
             sites: Vec::new(),
         });
+    }
+
+    /// A net of the user-defined nettype `nettype`, or another name for
+    /// it (IEEE 1800 §6.6.7): what is declared has the data type of the
+    /// nettype.
+    fn declare_of_nettype(&mut self, file: FileId, nettype: SymbolId, pending: &PendingType) {
+        let name = self.symbols[nettype].name.clone();
+        if let Some(data_type) = &pending.data_type {
+            if data_type.packed_dimensions().next().is_some() {
+                self.error(
+                    file,
+                    data_type.syntax().text_range(),
+                    format!("`{name}` is a net type, which takes no packed dimension (§A.2.1.3)"),
+                );
+            }
+            // `#( ... )` after the name is the delay, not parameter values.
+            if let Some(values) = data_type
+                .class_type()
+                .and_then(|class| class.syntax().child_node(PARAM_VALUE_ASSIGNMENT))
+            {
+                let values_written: Vec<_> = values
+                    .child_node(PARAM_VALUE_LIST)
+                    .into_iter()
+                    .flat_map(|list| list.child_nodes(PARAM_VALUE).collect::<Vec<_>>())
+                    .collect();
+                // A delay is one expression, neither named, a data type nor
+                // `$`, and nothing follows it.
+                let one_delay = !pending.delayed
+                    && matches!(
+                        &values_written[..],
+                        [value] if value.child_node(NAME).is_none()
+                            && value.child_node(DATA_TYPE).is_none()
+                            && value.text() != "$"
+                    );
+                if !one_delay {
+                    self.error(
+                        file,
+                        values.text_range(),
+                        format!("a net of the net type `{name}` takes one delay (§A.2.1.3)"),
+                    );
+                }
+            }
+        }
+        let ty = self.typedef_reference(nettype);
+        for &declared in &pending.symbols {
+            let at = (file, self.symbols[declared].node.text_range().start);
+            match self.symbols[declared].kind {
+                SymbolKind::Var => {
+                    self.symbols[declared].kind = SymbolKind::Net;
+                    self.nettype_declarations.insert(at);
+                }
+                SymbolKind::Nettype => {
+                    self.nettype_declarations.insert(at);
+                }
+                _ => {}
+            }
+            self.type_bindings.insert(declared, nettype);
+            if let Some(ty) = &ty {
+                self.named_types.insert(declared, ty.clone());
+            }
+        }
+    }
+
+    /// The resolution function a nettype declaration names after `with`
+    /// (IEEE 1800 §6.6.7): a function, and a static one when it is a method
+    /// of a class.
+    fn resolution_function(&mut self, scope: ScopeId, file: FileId, path: SyntaxNode) {
+        let parsed = path::parse(&path);
+        let name = parsed.text();
+        let range = path.text_range();
+        let reported = self.diagnostics.len();
+        let (target, _) = self.reference_path(scope, file, path, PathUse::Call, None);
+        let Some(Target::Symbol(symbol) | Target::Member(symbol)) = target else {
+            return;
+        };
+        if self.diagnostics.len() > reported {
+            return;
+        }
+        let what = match &self.symbols[symbol].kind {
+            SymbolKind::Function => {
+                let in_class = self.scopes[self.symbols[symbol].scope].kind == ScopeKind::Class;
+                if !in_class || self.is_static_member(symbol) {
+                    return;
+                }
+                "a method that is not static"
+            }
+            kind => kind.as_str(),
+        };
+        self.error(
+            file,
+            range,
+            format!(
+                "`{name}` is {what}; the resolution function of a nettype is a function, static when it is a class method (§6.6.7)"
+            ),
+        );
     }
 
     /// The type a declaration writes as a virtual interface (IEEE 1800
@@ -4261,6 +4427,7 @@ impl Builder {
                         *alias_members = members;
                         declaration.members = members;
                     }
+                    SymbolKind::Nettype => declaration.members = members,
                     kind if kind.is_value() => declaration.members = members,
                     _ => {}
                 }
@@ -8263,6 +8430,41 @@ impl Builder {
         match child.kind() {
             PATH_EXPR => {
                 self.reference(scope, file, child, PathUse::Value, None);
+            }
+            NETTYPE_DECL => {
+                // The name after `with` is the resolution function; the
+                // rest of the declaration is read as it is written.
+                let function = child
+                    .child_node(PATH_EXPR)
+                    .or_else(|| child.child_node(CLASS_TYPE));
+                if let Some(function) = function {
+                    let alias = child.child_node(NAME).is_some_and(|name| {
+                        self.nettype_declarations
+                            .contains(&(file, name.text_range().start))
+                    });
+                    if let Some(data_type) = child.child_node(DATA_TYPE) {
+                        if alias {
+                            self.error(
+                                file,
+                                function.text_range(),
+                                "another name for a net type takes no resolution function (§6.6.7)"
+                                    .to_owned(),
+                            );
+                        }
+                        self.walk(scope, file, &data_type);
+                    }
+                    // `C#(T)::f` is written as a class type holding the path.
+                    let path = if function.kind() == CLASS_TYPE {
+                        function.child_node(PATH_EXPR)
+                    } else {
+                        Some(function)
+                    };
+                    if let Some(path) = path {
+                        self.resolution_function(scope, file, path);
+                    }
+                } else {
+                    queue(pending, scope, child);
+                }
             }
             // A member following a call, parentheses or a cast (IEEE 1800 A.8.1).
             MEMBER_EXPR => self.result_member(scope, file, &child),
@@ -16943,6 +17145,7 @@ impl Builder {
                     (self.symbols[id].kind.as_str(), members)
                 }
                 SymbolKind::Covergroup => ("a covergroup type", self.symbols[id].members),
+                SymbolKind::Nettype => ("a net type", self.symbols[id].members),
                 SymbolKind::Element(id) if self.elements[id].kind == ElementKind::Class => {
                     ("a class", Some(self.elements[id].scope))
                 }

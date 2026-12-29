@@ -37,6 +37,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §3.12.1, §23.9 | done |
 | §6.5, §13.7, §23.8.1, §23.3.2 | done |
 | §3.12.1 | done |
+| §6.6.7 | partial |
 | §6.18, §8.27 | done |
 | §23.7, §6.20.5 | not started |
 | §26.3–§26.6 | done |
@@ -175,6 +176,40 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::unit_qualification_does_not_reach_a_name_defined_later`
 - `tests/name_resolution.rs::a_parameter_and_a_type_of_the_compilation_unit_are_used_only_after_their_definition`
 - `tests/name_resolution.rs::a_name_of_the_compilation_unit_is_used_only_after_the_file_that_defines_it`
+
+### §6.6.7
+
+**Rules**
+
+- The name of a user-defined nettype is the type of a net declaration and of a net port (§A.2.1.3, §A.2.2.1): through another name of the nettype (`nettype nt other;`), a package or an import, with a declaration assignment and an unpacked dimension.
+- Such a net has the data type of its nettype, so its members are those of that type.
+- One delay may follow the name, `nt #5ns n;` or `nt #(1:2:3) n;`; more than one, a named value, a data type or `$` in its place, a packed dimension, and a delay after a name that is no net type are reported.
+- A virtual interface type that names a net type is reported (§25.9).
+- A non-ANSI port and its net declaration stand in either order.
+- A nettype name written where a data type stands (a variable, `var` included, a `typedef`, a net of a built-in net type, a member, a subprogram argument or result, a type given to a type parameter) is reported.
+- The name after `with` is a declared function, through a package or a class scope, a specialized one included; a method of a class is static. Another name for a nettype takes no `with`.
+- A component of a virtual interface is not read in the declaration assignment of such a net, or in a continuous assignment to it (§25.9).
+
+**What is not resolved**
+
+- A nettype name written as a value, or as the operand of `$bits`, `type()` or a cast, is not reported.
+- Which data types a nettype may have, and the arguments and result of a resolution function, need the type system (§6.6.7).
+- Icarus Verilog 13.0 (`-g2012 -s top`, `syntax error`) and Verilator 5.054 (`--lint-only --timing -Wno-fatal --top-module top`, `Unsupported: nettype`) both reject `module top; nettype logic nt; nt n; endmodule`, so these rules rest on the standard alone, with no differential test.
+
+**Read by**
+
+- `declare_nettype`
+- `declare_of_nettype`
+- `resolution_function`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_net_of_a_user_defined_nettype_is_declared_with_its_name`
+- `tests/name_resolution.rs::a_member_of_a_net_is_read_from_the_data_type_of_its_nettype`
+- `tests/name_resolution.rs::a_nettype_name_is_not_a_data_type`
+- `tests/name_resolution.rs::a_net_of_a_nettype_takes_one_delay_and_no_packed_dimension`
+- `tests/name_resolution.rs::the_resolution_function_of_a_nettype_is_a_declared_function`
+- `tests/name_resolution.rs::a_component_of_a_virtual_interface_does_not_drive_a_nettype_net`
 
 ### §6.18, §8.27
 
@@ -986,7 +1021,6 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Whether two virtual interface types are the same, the parameters of the interface included, and so whether one may be assigned to the other, needs the type system (§25.9, §6.22.3).
 - A component of a virtual interface is not reported when only the body of a function called in `always_comb` or `always_latch` reads it (§9.2.2.2.1), nor is one read under `@*` outside an `always` procedure, as in `initial @* x = vif.a;` (§9.4.2.2).
 - In `always_comb` and `always_latch`, a write by a called function or through an `output` or `inout` argument is not seen, so a component written only that way and read in the procedure is reported. So is one read in whole whose every bit is written by selects, or read as a member of a union another member of which is written, both of which need the types.
-- A net of a user-defined nettype is not read: its declaration is reported as `is a net type, not a type` (§6.6.7), so a component of a virtual interface in its declaration assignment is not reported.
 - An instance array the interface declares is not indexed through a virtual interface: `vo.sub[0].x` is reported as an instance unavailable in the static instance tree.
 - A virtual interface of an interface that contains a hierarchical reference or a port that references another interface is not reported (§25.9), which needs elaboration.
 
@@ -1021,6 +1055,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Struct and union members follow declared types through nested aggregates, including inline types, package-qualified types and typedef aliases.
 - Type parameters bind in type positions.
 - Nets, subprogram arguments and explicitly typed parameters retain their declared aggregate members.
+- A ranged enum name declares one literal for each numeric suffix (§6.19.2). `A[2]` declares `A0` and `A1`. An inclusive range such as `B[4:2]` declares `B4`, `B3` and `B2` in that order. A package that declares the enum exposes each literal for import.
+- The bounds must be known, nonnegative integral numbers (A.2.2.1). A zero count is reported at the range. A duplicate name is reported at the conflicting declaration.
 - Enum literals are declared in the scope of the enum type declaration, so selecting a literal through a value of an enum type declared outside a class produces a diagnostic at the literal.
 - The diagnostic suggests a visible bare literal, identifies its declaring scope when qualification is needed, or reports that the enum lacks the literal (§6.19).
 - A class lets an instance of it qualify the names of an enum the class declares (§8.5).
@@ -1093,10 +1129,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 **What is not resolved**
 
+- An enum range that declares more than 65,536 names is reported at the range, the same limit that typing enforces.
 - Expression-derived types other than the type a function's header declares for the result of a call, the type of a name and the type a cast names are not computed: a member of a parenthesized operator expression, `(v + w).a`, of a modport alias expression, of the result of a call that names no function of the design, and of a result of an interface type.
 - For a receiver with no known member scope, type analysis must decide which built-ins apply. This includes values of built-in types, values whose type comes from a type parameter and has no known members, and results of calls that name no function of the design. For example, `s.first()` and `s.srandom(1)` on a string and `x.len()` on an `int` resolve by name. So do `x.strlen()` and `x.puts("x")` on a value whose type is not known: one written `type(v)` (§6.23), a type parameter that can be given another type, an unresolved name, an untyped formal argument of a `let`, a property, a sequence or a checker, an index variable of a `foreach`, and a net, an event, a genvar or a parameter written with no type keyword.
 - Lookup does not follow a class base that is a type parameter (§8.25), and an `extends` clause that names a type parameter of a scope around the class, or no class, is reported there. A call of a built-in method name on a class with a base bound to no class, itself or through an ancestor, adds no diagnostic. On `class D #(type T = A) extends T`, the resolver accepts calls such as `d.len()` even when `A` lacks the method. The call fallback also preserves `d.strlen()` and `d.puts("x")`, which can name user-defined methods of the base. Bare reads such as `d.len` and `d.size` still require a declared member.
-- Enum literal ranges report that expansion requires constant evaluation.
 
 **Read by**
 
@@ -1134,7 +1170,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::nested_aggregate_members_keep_their_declared_types`
 - `tests/name_resolution.rs::package_enum_literals_are_importable_with_their_declaration_identity`
 - `tests/name_resolution.rs::an_unknown_array_method_is_diagnosed_at_the_member`
-- `tests/name_resolution.rs::an_enum_range_reports_that_it_requires_constant_evaluation`
+- `tests/name_resolution.rs::enum_ranges_declare_each_literal_in_the_enclosing_scope`
+- `tests/name_resolution.rs::enum_range_errors_point_to_the_bound_or_conflicting_declaration`
 - `tests/name_resolution.rs::nets_arguments_and_parameters_keep_their_declared_aggregate_type`
 - `tests/name_resolution.rs::type_parameters_are_types_and_can_be_overridden_by_name`
 - `tests/name_resolution.rs::a_member_of_the_result_of_a_call_is_read_in_the_type_it_returns`
@@ -2162,7 +2199,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 ## Totals
 
-33 rows: 16 done, 16 partial, 1 not started.
+34 rows: 16 done, 17 partial, 1 not started.
 
 ## Package probes against the pinned simulators
 
@@ -3478,13 +3515,10 @@ in the three. Icarus Verilog 13.0 reads no class.
 | `struct packed {int z; int z;}` | Reject at 2:38, `Duplicate declaration of MEMBERDTYPE 'z'`, the original at 2:31 | One diagnostic at 2:38, the first declaration at 2:31 |
 | `union packed {int z; int z;}` | Reject at 2:37, `Duplicate declaration of MEMBERDTYPE 'z'`, the original at 2:30 | One diagnostic at 2:37, the first declaration at 2:30 |
 | `enum {Z, Z}` | Reject at 2:21, `Duplicate declaration of enum value: Z`, the original at 2:18 | One diagnostic at 2:21, the first declaration at 2:18 |
-| `enum {Z[2]}` | Accept | One diagnostic at 2:19, that expanding the range requires constant evaluation |
+| `enum {Z[2]}` | Accept | Accept |
 | `struct packed {int z; int w;}`, read as `d.f.z` | Accept | Accept |
 
-They disagree on `enum {Z[2]}`, which declares `Z0` and `Z1` (§6.19.2):
-Verilator 5.054 expands the range, and the resolver reports that it does
-not, the gap the row of §6.19, §6.20 and §7 records. A base named through
-the specialization itself,
+A base named through the specialization itself,
 `class D extends Outer#(struct packed {int z; int z;})::Base;`, has a
 resolver test alone, in
 `an_aggregate_a_base_typedef_gives_a_type_parameter_reports_its_declarations_once`:

@@ -2374,7 +2374,8 @@ impl<'s> Parser<'s> {
             self.sv_data_type();
             self.complete(ty);
         } else {
-            self.expr();
+            // `param_expression` is a `mintypmax_expression`.
+            self.mintypmax();
         }
     }
 

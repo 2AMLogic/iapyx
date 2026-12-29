@@ -1,6 +1,13 @@
-//! Caller-owned, explicitly seeded random functions (IEEE 1364-2005 §17.9
-//! and IEEE 1800-2017 §20.15). The draw order and conversions follow
-//! §17.9.3 and Annex N respectively. See `docs/random-functions.md`.
+//! Random draws over state the caller owns. See `docs/random-functions.md`.
+//!
+//! [`Distribution`] is the explicitly seeded legacy family (IEEE 1364-2005
+//! §17.9 and IEEE 1800-2017 §20.15). Its draw order and conversions follow
+//! §17.9.3 and Annex N respectively. [`Generator`] is the SystemVerilog
+//! generator of a process or an object (IEEE 1800-2017 §18.13 and §18.14).
+
+mod generator;
+
+pub use generator::{Generator, InvalidState};
 
 /// A legacy system function with its integer inputs, apart from the seed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

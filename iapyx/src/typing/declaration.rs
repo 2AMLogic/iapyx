@@ -90,7 +90,7 @@ fn is_declaration_keyword(kind: SyntaxKind) -> bool {
 const MAX_ENUM_RANGE: u128 = 1 << 16;
 
 /// Expand one member in declaration order (IEEE 1800-2017 §6.19).
-pub(super) fn enum_member_names(
+pub(crate) fn enum_member_names(
     identifier: &str,
     dimension: Option<SyntaxNode>,
 ) -> Result<impl ExactSizeIterator<Item = String> + '_, (TextRange, String)> {

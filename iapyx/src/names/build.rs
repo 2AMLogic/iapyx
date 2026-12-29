@@ -30,7 +30,7 @@ use super::{
 use crate::connections::Matches;
 use crate::elab::plan;
 use crate::typing::scope::identifier_key;
-use crate::typing::{ArrayDimension, Range};
+use crate::typing::{enum_member_names, ArrayDimension, Range};
 
 /// A file with its tree.
 #[derive(Debug)]
@@ -60,6 +60,12 @@ pub(super) struct PendingType {
     pub interface_candidate: bool,
     /// The written type, including its packed dimensions and class arguments.
     pub data_type: Option<DataType>,
+    /// Whether the declaration may be of a net of a user-defined nettype
+    /// (IEEE 1800 §6.6.7): a net declaration or a net port.
+    pub net: bool,
+    /// Whether a delay follows the type, which only such a net takes
+    /// (§A.2.1.3).
+    pub delayed: bool,
 }
 
 /// One declaration of a type that a forward typedef declares (IEEE 1800
@@ -481,6 +487,9 @@ pub(crate) struct Builder {
     pub(super) deferred_types: Vec<(ScopeId, PendingType)>,
     /// Class qualifiers and type-query operands, with the scope of each use.
     pub(super) class_type_uses: BTreeMap<crate::design::Loc, (ScopeId, TypeRef)>,
+    /// Where the nets of a user-defined nettype, and the other names of one,
+    /// are declared (IEEE 1800 §6.6.7).
+    pub(super) nettype_declarations: BTreeSet<(FileId, iapyx_syntax::text::TextSize)>,
     /// Type actuals of module parameters, kept in the scope where they are
     /// written because the constant elaborator cannot represent class types.
     /// The instantiation of a `bind` directive is read in the scope of each
@@ -532,6 +541,13 @@ pub(crate) struct Builder {
     pub(super) variable_lifetimes: BTreeMap<SymbolId, bool>,
     /// Non-ANSI ports whose net or variable declaration may appear separately.
     split_ports: BTreeSet<SymbolId>,
+    /// The `input` and `inout` ports whose body declaration writes a named
+    /// type, which only a net type may be (§23.2.2.1), with that
+    /// declaration.
+    pub(super) typed_net_ports: BTreeMap<SymbolId, SyntaxNode>,
+    /// The declarator of each variable that a net declaration of a named
+    /// type may declare, for a port declaration that follows it.
+    net_candidates: BTreeMap<SymbolId, SyntaxNode>,
     /// The input ports whose header declaration gives them a default value,
     /// `input logic a = 1'b0` (IEEE 1800 §23.2.2.4). A `.*` that finds no
     /// name of such a port in the instantiating scope reports nothing and
@@ -726,6 +742,7 @@ impl Builder {
             dependent_bases: Vec::new(),
             member_bindings: BTreeMap::new(),
             class_type_uses: BTreeMap::new(),
+            nettype_declarations: BTreeSet::new(),
             module_type_actuals: BTreeMap::new(),
             bound_arguments: HashMap::new(),
             bound_held_types: HashMap::new(),
@@ -734,6 +751,8 @@ impl Builder {
             static_property_ranges: BTreeMap::new(),
             variable_lifetimes: BTreeMap::new(),
             split_ports: BTreeSet::new(),
+            typed_net_ports: BTreeMap::new(),
+            net_candidates: BTreeMap::new(),
             defaulted_ports: BTreeSet::new(),
             typed: Vec::new(),
             binding_ports: false,
@@ -1451,6 +1470,8 @@ impl Builder {
             && !port.is_var()
             && named.is_none()
             && data_type.is_none();
+        // A net port writes no `var`, and a `ref` port is no net (A.2.2.1).
+        let net = !port.is_var() && port.net_type().is_none() && direction != Direction::Ref;
         let mut symbols = Vec::new();
         let mut members = None;
         for item in items {
@@ -1459,8 +1480,17 @@ impl Builder {
                 .symbols
                 .get(identifier_key(name))
                 .copied()
-                .filter(|&symbol| split && split_port_type(direction, &self.symbols[symbol].kind));
+                .filter(|&symbol| {
+                    split
+                        && (split_port_type(direction, &self.symbols[symbol].kind)
+                            || direction != Direction::Ref
+                                && self.net_candidates.contains_key(&symbol))
+                });
             let symbol = if let Some(symbol) = prior {
+                // `nt n; output n;`: keep where the net is declared.
+                if let Some(declarator) = self.net_candidates.remove(&symbol) {
+                    self.typed_net_ports.insert(symbol, declarator);
+                }
                 let declaration = &mut self.symbols[symbol];
                 declaration.kind = kind.clone();
                 declaration.node = item.syntax().clone();
@@ -1502,6 +1532,8 @@ impl Builder {
                 symbols,
                 interface_candidate,
                 data_type,
+                net,
+                delayed: false,
             });
         }
     }
@@ -1529,19 +1561,24 @@ impl Builder {
             let members = self.new_scope(ScopeKind::Enum, None, Some(scope), None, file);
             self.scopes[members].owner = owner;
             for literal in enumeration.names() {
-                if let Some(name) = literal.name() {
-                    if let Some(range) = literal.range() {
-                        self.error(
-                            file,
-                            range.text_range(),
-                            format!("expanding the range of enum literal `{name}` requires constant evaluation"),
-                        );
+                let Some(identifier) = literal.name() else {
+                    continue;
+                };
+                let names = match enum_member_names(identifier, literal.range()) {
+                    Ok(names) => names,
+                    Err((range, message)) => {
+                        self.error(file, range, message);
                         continue;
                     }
-                    let node = literal.syntax().clone();
-                    if let Some(symbol) =
-                        self.declare(scope, name, SymbolKind::EnumLiteral, node, file)
-                    {
+                };
+                for name in names {
+                    if let Some(symbol) = self.declare(
+                        scope,
+                        &name,
+                        SymbolKind::EnumLiteral,
+                        literal.syntax().clone(),
+                        file,
+                    ) {
                         self.scopes[members]
                             .symbols
                             .insert(self.symbols[symbol].name.clone(), symbol);
@@ -1717,13 +1754,7 @@ impl Builder {
                     }
                 }
             }
-            Item::Nettype(node) => {
-                if let Some(name) = node.child_node(NAME) {
-                    if let Some(text) = path::identifier(&name) {
-                        self.declare(scope, &text, SymbolKind::Nettype, name, file);
-                    }
-                }
-            }
+            Item::Nettype(node) => self.declare_nettype(scope, file, &node),
             Item::Let(node) => {
                 self.declare_subprogram(scope, file, &node, ScopeKind::Block, SymbolKind::Let);
             }
@@ -2011,6 +2042,8 @@ impl Builder {
                 symbols: vec![symbol],
                 interface_candidate: false,
                 data_type: node.child_node(DATA_TYPE).and_then(DataType::cast),
+                net: false,
+                delayed: false,
             });
         }
     }
@@ -2131,12 +2164,50 @@ impl Builder {
                 .insert((file, range.start), range.end);
         }
         let automatic = var.lifetime().map(|lifetime| lifetime == "automatic");
+        // A net declaration writes none of these (A.2.1.3), and stands
+        // where a net may: not in a procedure, a class or a checker.
+        let net = matches!(
+            self.scopes[scope].kind,
+            ScopeKind::Unit
+                | ScopeKind::Module
+                | ScopeKind::Interface
+                | ScopeKind::Program
+                | ScopeKind::Package
+                | ScopeKind::GenerateBlock
+                | ScopeKind::GenerateLoop
+        ) && !var.syntax().children_with_tokens().any(|child| {
+            matches!(
+                child.kind(),
+                KW_var | KW_const | KW_static | KW_automatic | KW_rand | KW_randc
+            )
+        });
+        let named = var.data_type().and_then(|ty| ty.type_name()).is_some();
         let mut symbols = Vec::new();
         for item in var.names() {
             let name = item.name().unwrap_or_default();
-            let Some(symbol) =
+            // `input a; nt a;`: the type, once bound, says whether this
+            // declares the net of the port.
+            let port = self.scopes[scope]
+                .symbols
+                .get(identifier_key(name))
+                .copied()
+                .filter(|&symbol| {
+                    net && named
+                        && matches!(
+                            self.symbols[symbol].kind,
+                            SymbolKind::Port {
+                                direction: Direction::Input | Direction::Inout | Direction::Output
+                            }
+                        )
+                        && self.split_ports.remove(&symbol)
+                });
+            let declared = if let Some(port) = port {
+                self.typed_net_ports.insert(port, item.syntax().clone());
+                Some(port)
+            } else {
                 self.declare(scope, name, SymbolKind::Var, item.syntax().clone(), file)
-            else {
+            };
+            let Some(symbol) = declared else {
                 continue;
             };
             if let Some(q) = qualifiers {
@@ -2146,9 +2217,59 @@ impl Builder {
             if let Some(automatic) = automatic {
                 self.variable_lifetimes.insert(symbol, automatic);
             }
+            if net && named && self.symbols[symbol].kind == SymbolKind::Var {
+                self.net_candidates.insert(symbol, item.syntax().clone());
+            }
             symbols.push(symbol);
         }
+        let delayed = var.syntax().child_node(DELAY).is_some();
+        let first = symbols.first().copied();
         self.bind_declared_type(scope, file, var.data_type(), symbols);
+        if let Some(pending) = self.types[scope]
+            .last_mut()
+            .filter(|pending| pending.symbols.first().copied() == first)
+        {
+            pending.net = net;
+            pending.delayed = delayed;
+        }
+    }
+
+    /// `nettype data_type name` (IEEE 1800 §6.6.7). Its data type is read
+    /// as that of a typedef: the nets declared with the name have it.
+    fn declare_nettype(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
+        let Some(name) = node.child_node(NAME) else {
+            return;
+        };
+        let Some(text) = path::identifier(&name) else {
+            return;
+        };
+        let Some(symbol) = self.declare(scope, &text, SymbolKind::Nettype, name, file) else {
+            return;
+        };
+        let data_type = node.child_node(DATA_TYPE).and_then(DataType::cast);
+        if data_type.as_ref().and_then(DataType::type_name).is_some() {
+            self.bind_declared_type(scope, file, data_type, vec![symbol]);
+            return;
+        }
+        let members = data_type
+            .as_ref()
+            .and_then(|ty| self.inline_members(scope, file, Some(symbol), ty));
+        self.symbols[symbol].members = members;
+        self.named_types.insert(
+            symbol,
+            TypeRef {
+                shape: data_type.as_ref().map_or_else(
+                    || ArrayShape::of_node(scope, node),
+                    |ty| ArrayShape::of_type(scope, ty),
+                ),
+                name: TypeName::Inline {
+                    scope,
+                    node: node.clone(),
+                    members,
+                },
+                arguments: Vec::new(),
+            },
+        );
     }
 
     fn bind_declared_type(
@@ -2167,6 +2288,8 @@ impl Builder {
                 symbols,
                 interface_candidate: false,
                 data_type: Some(ty),
+                net: false,
+                delayed: false,
             });
         } else if let Some(members) = self.inline_members(scope, file, Some(first), &ty) {
             for symbol in symbols {
@@ -2500,6 +2623,8 @@ impl Builder {
                 symbols: vec![symbol],
                 interface_candidate: false,
                 data_type,
+                net: false,
+                delayed: false,
             });
         } else if !typedef.is_forward() {
             let members = data_type
