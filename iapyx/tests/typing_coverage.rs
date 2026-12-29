@@ -335,10 +335,16 @@ fn every_construct_a_row_lists_as_not_done_is_reported_where_it_is_written() {
                 unsupported_of(probe.source)
             };
             let Some(place) = reported else {
+                // A header probe is read by `unsupported_of_header` alone:
+                // the reader of a body does not parse a `#( ... )` list.
+                let messages = if in_header {
+                    "the header reports no unsupported construct".to_owned()
+                } else {
+                    format!("{:?}", diagnostics_of(probe.source).messages())
+                };
                 problems.push(format!(
-                    "{section}: `{construct}` is not reported as unsupported: `{}{:?}`",
-                    probe.source,
-                    diagnostics_of(probe.source).messages()
+                    "{section}: `{construct}` is not reported as unsupported: `{}` {messages}",
+                    probe.source
                 ));
                 continue;
             };
