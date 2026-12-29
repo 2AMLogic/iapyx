@@ -1089,7 +1089,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A signing cast, `signed'(y)` and `unsigned'(y)`, gives the value of its operand the signedness written and keeps its size, and the clause says no more of the result than its size and its signedness (§6.24.1), so it is read as a cast to a vector of `$bits(y)` bits: a member after it, `signed'(y).a` and `(unsigned'(y)).a`, is reported as one after a size is, naming the cast and the bits of its operand.
 - Verilator 5.054 gives the result that shape: for `V` an array of two 4-bit packed structs it reports `$dimensions(signed'(V))` 1, `$size` 8 and `$left` 7, where it reports the array 2, 2 and 3.
 - Neither reference reads a member after the cast, Icarus Verilog 13.0 refusing the form at syntax and Verilator 5.054 at parsing, and Icarus Verilog 13.0 misreads the array itself, `$size` 8 and `$dimensions` 0, so it does not say.
-- `$signed(y)` and `$unsigned(y)` return a one-dimensional packed array with the bits of `y` (§11.7), so a member after either call, `$signed(y).a` and `($unsigned(y)).a`, is reported as one after a signing cast is.
+- `$signed(y)` and `$unsigned(y)` return a one-dimensional packed array with the bits of `y` (§11.7). The resolver rejects member names on that result, including string and array method names, when the call supplies one positional expression.
 - Verilator 5.054 refuses the form at parsing as it refuses the cast, and Icarus Verilog 13.0 at syntax.
 - Properties and methods of a returned module-local class keep those type arguments through a chain of selections, including when a class type parameter carries the returned type.
 - Each method call uses its receiver’s type arguments, and a parameterless method in a call-result chain reads the members of its return type with or without parentheses (A.8.1).
@@ -1232,6 +1232,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_member_the_type_of_a_cast_does_not_have_is_reported_at_the_name`
 - `tests/name_resolution.rs::a_member_after_a_signing_cast_is_reported_as_a_member_of_a_vector`
 - `tests/name_resolution.rs::a_member_after_a_signing_function_is_reported_as_a_member_of_a_vector`
+- `tests/name_resolution.rs::a_malformed_signing_function_call_supplies_no_vector_for_member_lookup`
 - `tests/name_resolution.rs::a_member_after_an_expression_whose_type_is_not_computed_is_not_read`
 - `tests/name_resolution.rs::a_member_after_a_constant_cast_is_read_in_the_type_of_its_operand`
 - `tests/name_resolution.rs::a_member_the_operand_of_a_constant_cast_does_not_have_is_reported_at_the_name`

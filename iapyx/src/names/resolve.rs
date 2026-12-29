@@ -367,21 +367,25 @@ fn constant_cast_operand(cast: &SyntaxNode) -> Option<SyntaxNode> {
         .map(enclosed)
 }
 
-/// The operand of `$signed(v)` or `$unsigned(v)` (IEEE 1800 §11.7): each
-/// returns a one-dimensional packed array of the bits of its one argument, so
-/// no member is read in the result. `None` for any other call.
-fn signing_function_operand(call: &SyntaxNode) -> Option<SyntaxNode> {
+/// The one positional expression of a signing function (IEEE 1800 §11.7,
+/// Annex A.8.2).
+fn signing_function_operand(call: &SyntaxNode) -> Option<ast::Expr> {
     let name = call
         .child_node(PATH_EXPR)
         .as_ref()
         .and_then(only_child)?
         .first_token()?;
-    if name.kind() != SYSTEM_IDENT || !matches!(name.text(), "$signed" | "$unsigned") {
+    if name.kind() != SYSTEM_IDENT
+        || !matches!(name.text(), "$signed" | "$unsigned")
+        || call.child_node(WITH_CLAUSE).is_some()
+    {
         return None;
     }
-    let mut arguments = call.child_node(ARG_LIST)?.child_nodes(ARG);
-    let operand = arguments.next()?;
-    arguments.next().is_none().then_some(operand)
+    let argument = ast::Arg::cast(only_argument(&call.child_node(ARG_LIST)?)?)?;
+    if argument.name().is_some() {
+        return None;
+    }
+    argument.expr()
 }
 
 /// The chain of members, or the select, that `node` encloses when nothing
@@ -411,17 +415,32 @@ struct ReturnType {
     written: String,
 }
 
-/// The value a cast produces (IEEE 1800 §6.24), for the first member read
-/// after it: how the type is written, and the declaration of that type
-/// when it is a named one.
+/// The value a cast or signing function produces (IEEE 1800 §6.24, §11.7),
+/// for the first member read after it.
 #[derive(Clone)]
 struct CastValue {
-    /// The cast as written, without white space.
+    /// The expression as written, without white space.
     text: String,
     written: String,
-    /// `None` for a built-in type, a size or a signing, whose values have
-    /// no member a name reads.
-    ty: Option<TypeRef>,
+    ty: CastType,
+}
+
+#[derive(Clone)]
+enum CastType {
+    Builtin,
+    Named(TypeRef),
+    /// A signing function returns a packed vector whose width depends on
+    /// its operand. No select of the vector can expose a member.
+    PackedVector,
+}
+
+impl CastType {
+    fn named(&self) -> Option<&TypeRef> {
+        match self {
+            Self::Named(ty) => Some(ty),
+            _ => None,
+        }
+    }
 }
 
 /// A receiver in a member chain, with its class arguments and instance.
@@ -9231,10 +9250,11 @@ impl Builder {
     ) -> Receiver {
         let callees = self.read_call(scope, file, call);
         if let Some(operand) = signing_function_operand(call) {
+            let operand = operand.text().replace(char::is_whitespace, "");
             let cast = CastValue {
                 text: compact(call),
-                written: format!("a vector of `$bits({})` bits", compact(&operand)),
-                ty: None,
+                written: format!("a vector of `$bits({operand})` bits"),
+                ty: CastType::PackedVector,
             };
             let receivers = vec![ResultReceiver {
                 value: Some(Cursor::Builtin),
@@ -9407,7 +9427,7 @@ impl Builder {
                 Some(CastValue {
                     text: written.clone(),
                     written: format!("`{spelling}`"),
-                    ty: Some(ty.clone()),
+                    ty: CastType::Named(ty.clone()),
                 })
             } else {
                 // A constant name before the apostrophe gives the vector width (§6.24.1).
@@ -9428,7 +9448,7 @@ impl Builder {
                         Some(CastValue {
                             text: written.clone(),
                             written: format!("a vector of `{spelling}` bits"),
-                            ty: None,
+                            ty: CastType::Builtin,
                         })
                     }
                     _ => None,
@@ -9449,7 +9469,7 @@ impl Builder {
                                 })
                                 .collect::<String>()
                         ),
-                        ty: None,
+                        ty: CastType::Builtin,
                     })
                 }
                 [SyntaxElement::Node(size)] if size.kind() == NUMBER => Some(CastValue {
@@ -9458,12 +9478,12 @@ impl Builder {
                         Some(token) => format!("a vector of `{}` bits", token.text()),
                         None => "a vector type".to_owned(),
                     },
-                    ty: None,
+                    ty: CastType::Builtin,
                 }),
                 [SyntaxElement::Node(size)] if size.kind() == PAREN_EXPR => Some(CastValue {
                     text: written.clone(),
                     written: "a vector type".to_owned(),
-                    ty: None,
+                    ty: CastType::Builtin,
                 }),
                 // A signing cast: the signedness written for the bits of
                 // the operand, as many as it holds (§6.24.1).
@@ -9475,7 +9495,7 @@ impl Builder {
                     Some(CastValue {
                         text: written.clone(),
                         written: vector,
-                        ty: None,
+                        ty: CastType::Builtin,
                     })
                 }
                 // `type ( ... )`: the type of the operand, which is not
@@ -9487,7 +9507,7 @@ impl Builder {
             .map(|cast| ResultReceiver {
                 value: Some(
                     cast.ty
-                        .as_ref()
+                        .named()
                         .and_then(TypeRef::symbol)
                         .map_or(Cursor::Builtin, Cursor::Symbol),
                 ),
@@ -9903,7 +9923,7 @@ impl Builder {
         let mut selected_type = None;
         let next = if let Some(dimension) = step.selects.index_dimension {
             let ty = selected_type.insert(if let Some(cast) = &cast {
-                cast.ty.as_ref().map_or_else(ValueMembers::default, |ty| {
+                cast.ty.named().map_or_else(ValueMembers::default, |ty| {
                     self.cast_type_members(ty, bindings, Some(dimension))
                 })
             } else if let Some(array) = symbol {
@@ -9928,7 +9948,7 @@ impl Builder {
             }
         } else if let Some(cast) = cast {
             let ty =
-                selected_type.insert(cast.ty.as_ref().map_or_else(ValueMembers::default, |ty| {
+                selected_type.insert(cast.ty.named().map_or_else(ValueMembers::default, |ty| {
                     self.cast_type_members(ty, bindings, None)
                 }));
             self.cast_member(
@@ -10026,7 +10046,7 @@ impl Builder {
         if receiver.enclosing.is_some() {
             return false;
         }
-        let cast_type = receiver.cast.as_ref().and_then(|cast| cast.ty.as_ref());
+        let cast_type = receiver.cast.as_ref().and_then(|cast| cast.ty.named());
         let array_type = cast_type.or_else(|| self.named_types.get(&symbol));
         let key_type = step
             .selects
@@ -10263,7 +10283,12 @@ impl Builder {
         written_in: ScopeId,
     ) -> Option<Cursor> {
         let name = &segment.text;
-        let members = match self.value_member(ty, name, is_call, receiver_indices) {
+        let member = if matches!(cast.ty, CastType::PackedVector) {
+            Err(None)
+        } else {
+            self.value_member(ty, name, is_call, receiver_indices)
+        };
+        let members = match member {
             Ok(cursor) => {
                 self.check_virtual_component(ty, name, receiver_indices, file, &segment.node, text);
                 return Some(cursor);

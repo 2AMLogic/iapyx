@@ -27485,6 +27485,21 @@ fn a_member_after_a_signing_function_is_reported_as_a_member_of_a_vector() {
             "`$signed(v)` casts to a vector of `$bits(v)` bits, which has no member `a` ($signed(v).a())",
         ),
         (
+            "int v; initial $display($signed(v).len);",
+            "len",
+            "`$signed(v)` casts to a vector of `$bits(v)` bits, which has no member `len` ($signed(v).len)",
+        ),
+        (
+            "int v; initial $display($unsigned(v).sum());",
+            "sum()",
+            "`$unsigned(v)` casts to a vector of `$bits(v)` bits, which has no member `sum` ($unsigned(v).sum())",
+        ),
+        (
+            "int v; initial $display($signed(v)[0].len());",
+            "len()",
+            "`$signed(v)` casts to a vector of `$bits(v)` bits, which has no member `len` ($signed(v)[0].len())",
+        ),
+        (
             "s_t v; initial $display($unsigned(v).a.b);",
             "a.",
             "`$unsigned(v)` casts to a vector of `$bits(v)` bits, which has no member `a` ($unsigned(v).a)",
@@ -27502,6 +27517,20 @@ fn a_member_after_a_signing_function_is_reported_as_a_member_of_a_vector() {
     clean(&resolve(&format!(
         "{head}module top; s_t v; int r; initial r = $signed(v) + $unsigned(v); endmodule\n"
     )));
+}
+
+#[test]
+fn a_malformed_signing_function_call_supplies_no_vector_for_member_lookup() {
+    for call in [
+        "$signed(,)",
+        "$signed(v,)",
+        "$unsigned(.x(v))",
+        "$unsigned(int)",
+    ] {
+        clean(&resolve(&format!(
+            "module top; int v; initial $display({call}.a); endmodule\n"
+        )));
+    }
 }
 
 #[test]

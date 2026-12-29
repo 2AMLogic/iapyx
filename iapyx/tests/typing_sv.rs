@@ -1477,6 +1477,7 @@ fn the_signedness_functions_take_no_named_argument_no_scoped_name_and_no_with_cl
             "$unsigned(V,)",
             "`$unsigned` takes one argument",
         ),
+        ("$signed(,).a", "$signed(,)", "`$signed` takes one argument"),
         (
             "$signed(.x(1))",
             ".x(1)",
@@ -2096,7 +2097,7 @@ fn selects_of_packed_struct_arrays_count_elements() {
     assert_eq!(eval_sv(&scope, "$signed(SV) < 0"), bit_value(true));
     assert_eq!(
         typed_sv(&scope, "$signed(SV)"),
-        ty("SV").with_sign(Sign::Signed)
+        DataType::vector(8, Sign::Signed)
     );
     assert_eq!(
         typed_sv(&scope, "SV[1:0] < 0"),
@@ -2127,14 +2128,90 @@ fn packed_struct_array_signing_casts_keep_the_array_type() {
     let array = scope.get("V").unwrap().ty().unwrap();
     for (cast, sign, expected) in [
         ("signed'(V)", Sign::Signed, -91),
-        ("$signed(V)", Sign::Signed, -91),
         ("unsigned'(V)", Sign::Unsigned, 165),
-        ("$unsigned(V)", Sign::Unsigned, 165),
     ] {
         assert_eq!(typed_sv(&scope, cast), array.with_sign(sign), "{cast}");
         assert_eq!(eval_sv(&scope, cast).to_i128(), Some(expected), "{cast}");
     }
     assert_eq!(eval_sv(&scope, "signed'(V) < 0"), bit_value(true));
+}
+
+#[test]
+fn signing_functions_give_a_flat_vector_of_the_operands_bits() {
+    let scope = scope_of_sv(
+        "typedef struct packed signed { logic [3:0] a; } S; typedef S [3:2] T; \
+         localparam T V = 8'b10xz0101; localparam bit B = 1'b1; \
+         typedef enum bit [3:0] { E = 4'ha } E_t; localparam E_t P = E;",
+    );
+    for (call, sign) in [
+        ("$signed(V)", Sign::Signed),
+        ("$unsigned(V)", Sign::Unsigned),
+    ] {
+        assert_eq!(typed_sv(&scope, call), DataType::vector(8, sign), "{call}");
+        assert_eq!(eval_sv(&scope, call).to_string(), "8'b10xz0101", "{call}");
+        for (query, expected) in [("dimensions", 1), ("left", 7), ("size", 8)] {
+            let expression = format!("${query}({call})");
+            assert_eq!(
+                eval_sv(&scope, &expression).to_i128(),
+                Some(expected),
+                "{expression}"
+            );
+        }
+        assert_eq!(eval_sv(&scope, &format!("{call}[7]")).to_i128(), Some(1));
+    }
+    assert_eq!(
+        eval_sv(&scope, "$dimensions($unsigned(B))").to_i128(),
+        Some(1)
+    );
+    assert_eq!(eval_sv(&scope, "$left($unsigned(B))").to_i128(), Some(0));
+    assert_eq!(
+        typed_sv(&scope, "$signed(P)"),
+        DataType::vector_of(4, Sign::Signed, true)
+    );
+    assert_eq!(eval_sv(&scope, "$signed(P)").to_i128(), Some(-6));
+}
+
+#[test]
+fn signing_functions_hide_the_operands_packed_struct_fields_in_both_apis() {
+    let declarations = "typedef struct packed {bit [3:0] a, b;} S; localparam S P = 8'hA5;";
+    let scope = scope_of_sv(declarations);
+    for (call, sign, expected) in [
+        ("$signed(P)", Sign::Signed, -91),
+        ("$unsigned(P)", Sign::Unsigned, 165),
+    ] {
+        assert_eq!(
+            typed_sv(&scope, call),
+            DataType::vector_of(8, sign, true),
+            "{call}"
+        );
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+        let expression = format!("{call}.a");
+        let program = format!("module top; {declarations} localparam Q = {expression}; endmodule");
+        let design = iapyx::names::Design::resolve_one("top.sv", &program);
+        let [diagnostic] = design.diagnostics() else {
+            panic!("{expression}: {}", design.render());
+        };
+        assert!(
+            diagnostic.message.contains("has no member `a`"),
+            "{}",
+            design.render()
+        );
+
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, &expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all());
+        };
+        assert!(
+            error.message.contains("has no member `a`"),
+            "{expression}: {}",
+            error.message
+        );
+    }
 }
 
 #[test]
