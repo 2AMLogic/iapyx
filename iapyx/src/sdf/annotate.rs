@@ -927,7 +927,7 @@ impl Annotator<'_> {
             let wanted = wanted.map(|port| (port.object, port.bits(self.design)));
             let mut bits = Vec::new();
             for term in terms {
-                let Some(object) = self.root_object(*term) else {
+                let Some(object) = self.design.root_object(*term) else {
                     continue;
                 };
                 let (low, width) = self
@@ -1054,7 +1054,7 @@ impl Annotator<'_> {
                 let output = output.or_else(|| {
                     path.destinations
                         .first()
-                        .and_then(|destination| self.root_object(*destination))
+                        .and_then(|destination| self.design.root_object(*destination))
                         .map(|object| PortRef {
                             instance: *instance,
                             object,
@@ -1523,7 +1523,7 @@ impl Annotator<'_> {
 
     /// Whether a terminal of the design names a bit of the port.
     fn names(&self, term: ExprId, port: PortRef) -> bool {
-        if self.root_object(term) != Some(port.object) {
+        if self.design.root_object(term) != Some(port.object) {
             return false;
         }
         match self.design.specify_facts().terminals.get(&term) {
@@ -1639,18 +1639,6 @@ impl Annotator<'_> {
             object,
             select,
         })
-    }
-
-    /// The object a path terminal or a check event names, below its selects.
-    fn root_object(&self, expr: ExprId) -> Option<ObjectId> {
-        let mut current = expr;
-        loop {
-            match &self.design.expr(current).kind {
-                ExprKind::Ref(object) => return Some(*object),
-                ExprKind::Select { base, .. } => current = *base,
-                _ => return None,
-            }
-        }
     }
 
     fn port_text(&self, port: PortRef) -> String {
