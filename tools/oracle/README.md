@@ -118,11 +118,12 @@ and runs `cargo test -p iapyx-value --test differential -- --nocapture`,
 `cargo test -p iapyx --test typing_differential -- --nocapture`,
 `cargo test -p iapyx --test name_resolution_differential -- --nocapture`,
 `cargo test -p iapyx --test display_differential -- --nocapture`,
+`cargo test -p iapyx --test sformat_differential -- --nocapture`,
 `cargo test -p iapyx --test gate_differential -- --nocapture`,
 `cargo test -p iapyx --test memfile_differential -- --nocapture` and
 `cargo test -p iapyx --test udp_differential -- --nocapture`. These
 compare the value library, preprocessor, elaboration, typing, name
-resolution, display formatting, the gate and switch primitives, memory files
+resolution, display formatting, string output, the gate and switch primitives, memory files
 and the tables of user-defined primitives with the pinned simulators.
 With that variable set, the tests fail if a required simulator is missing
 from `PATH` or reports a version different from the pinned one.

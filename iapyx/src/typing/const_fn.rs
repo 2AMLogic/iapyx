@@ -206,6 +206,8 @@ impl Local {
 /// function can also look up hierarchical names in the declaring scope.
 struct Locals<'a> {
     parent: &'a dyn Resolver,
+    /// The function's name, the last part of the scope `%m` writes.
+    name: &'a str,
     bindings: &'a RefCell<BTreeMap<String, Local>>,
     read_values: bool,
     constant_function: bool,
@@ -234,6 +236,12 @@ fn unread(local: &Local) -> bool {
 impl Resolver for Locals<'_> {
     fn enclosing(&self) -> Option<&dyn Resolver> {
         Some(self.parent)
+    }
+
+    /// A function is a scope of its own (IEEE 1800-2017 §23.9).
+    fn scope_name(&self) -> Option<String> {
+        let outer = self.parent.scope_name()?;
+        Some(format!("{outer}.{}", self.name))
     }
 
     fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
@@ -2247,6 +2255,7 @@ impl Frame<'_> {
         // among the locals of the function that called it.
         let locals = Locals {
             parent: self.declaring_scope.resolver(),
+            name: &self.name,
             bindings: &self.bindings,
             read_values: true,
             constant_function: self.mode != FrameMode::CheckRuntime,

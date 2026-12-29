@@ -299,6 +299,12 @@ pub trait Resolver {
             .map_or(DelayCorner::Typ, |outer| outer.delay_corner())
     }
 
+    /// The hierarchical name of the scope, what `%m` writes. `None` where
+    /// the scope is part of no hierarchy.
+    fn scope_name(&self) -> Option<String> {
+        self.enclosing()?.scope_name()
+    }
+
     /// The scale of time of the scope: what a time literal is measured in.
     fn time_scale(&self) -> TimeScale {
         self.enclosing()
@@ -394,6 +400,10 @@ impl Resolver for FunctionBindings<'_> {
 
     fn delay_corner(&self) -> DelayCorner {
         self.module.delay_corner()
+    }
+
+    fn scope_name(&self) -> Option<String> {
+        self.module.scope_name()
     }
 
     fn time_scale(&self) -> TimeScale {

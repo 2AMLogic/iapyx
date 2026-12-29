@@ -34,7 +34,7 @@ use std::iter::FusedIterator;
 
 use crate::design::{
     Const, DefKind, Design, Dim, Direction, Element, Found, GateKind, InstanceId, ObjKind,
-    ObjectId, Scale, ScopeId, ScopeKind, TimeScale, Type,
+    ObjectId, ScopeId, ScopeKind, TimeScale, Type,
 };
 
 /// An object of the design. A handle stays valid as long as its design.
@@ -392,11 +392,10 @@ impl<'d> Lookup<'d> {
     /// `vpiTimePrecision` with a NULL handle: the global time precision of
     /// [`Design::time_precision`], as a power of ten of a second.
     pub fn time_precision(&self) -> i32 {
-        exponent(
-            self.design
-                .time_precision()
-                .unwrap_or(TimeScale::DEFAULT.precision),
-        )
+        self.design
+            .time_precision()
+            .unwrap_or(TimeScale::DEFAULT.precision)
+            .exponent()
     }
 
     /// The direction of a port, from the design; VPI gives it on a `vpiPort`
@@ -529,11 +528,6 @@ fn identifier(name: &str) -> String {
         },
         None => name.to_owned(),
     }
-}
-
-/// A precision as a power of ten of a second.
-fn exponent(precision: Scale) -> i32 {
-    precision.unit.exponent() + i32::from(precision.magnitude.ilog10() as u8)
 }
 
 /// The type of a net that is no array.
