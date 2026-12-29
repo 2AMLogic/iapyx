@@ -367,6 +367,33 @@ fn constant_cast_operand(cast: &SyntaxNode) -> Option<SyntaxNode> {
         .map(enclosed)
 }
 
+/// The argument list of a signing function with one positional value
+/// expression (IEEE 1800 §11.7, Annex A.8.2).
+fn signing_function_arguments(call: &SyntaxNode) -> Option<SyntaxNode> {
+    let name = call
+        .child_node(PATH_EXPR)
+        .as_ref()
+        .and_then(only_child)?
+        .first_token()?;
+    if name.kind() != SYSTEM_IDENT
+        || !matches!(name.text(), "$signed" | "$unsigned")
+        || call.child_node(WITH_CLAUSE).is_some()
+    {
+        return None;
+    }
+    let list = call.child_node(ARG_LIST)?;
+    let argument = ast::Arg::cast(only_argument(&list)?)?;
+    let operand = argument.expr()?;
+    if argument.name().is_some()
+        || operand
+            .node()
+            .is_some_and(|node| enclosed(node.clone()).kind() == TYPE_EXPR)
+    {
+        return None;
+    }
+    Some(list)
+}
+
 /// The chain of members, or the select, that `node` encloses when nothing
 /// but parentheses and constant casts is written around it (IEEE 1800
 /// §6.24.2): `(const'(v.a)).x` starts from `v.a`, as `const'(v.a).x`,
@@ -394,17 +421,41 @@ struct ReturnType {
     written: String,
 }
 
-/// The value a cast produces (IEEE 1800 §6.24), for the first member read
-/// after it: how the type is written, and the declaration of that type
-/// when it is a named one.
+/// The value a cast or signing function produces (IEEE 1800 §6.24, §11.7),
+/// for the first member read after it.
 #[derive(Clone)]
 struct CastValue {
-    /// The cast as written, without white space.
+    /// The spelling of the expression for diagnostics.
     text: String,
     written: String,
-    /// `None` for a built-in type, a size or a signing, whose values have
-    /// no member a name reads.
-    ty: Option<TypeRef>,
+    ty: CastType,
+}
+
+impl CastValue {
+    fn missing_member(&self, name: &str, expression: &str) -> String {
+        format!(
+            "`{}` casts to {}, which has no member `{name}` ({expression})",
+            self.text, self.written
+        )
+    }
+}
+
+#[derive(Clone)]
+enum CastType {
+    Builtin,
+    Named(TypeRef),
+    /// A signing function returns a packed vector whose width depends on
+    /// its operand. No select of the vector can expose a member.
+    PackedVector,
+}
+
+impl CastType {
+    fn named(&self) -> Option<&TypeRef> {
+        match self {
+            Self::Named(ty) => Some(ty),
+            _ => None,
+        }
+    }
 }
 
 /// A receiver in a member chain, with its class arguments and instance.
@@ -528,6 +579,8 @@ struct ResultTail {
 #[derive(Clone)]
 struct ResultStep {
     segment: Segment,
+    /// The full member expression when this step was parsed as a MEMBER_EXPR.
+    expression_range: Option<TextRange>,
     /// Restart the diagnostic spelling when parentheses enclose the preceding steps.
     parenthesized: Option<String>,
     /// The selects written on the receiver before this member.
@@ -9033,7 +9086,7 @@ impl Builder {
                 }
                 None => node,
             });
-            chain.push((rest, written, parenthesized));
+            chain.push((current.text_range(), rest, written, parenthesized));
             match inner {
                 Some(inner) if matches!(inner.kind(), MEMBER_EXPR | SELECT_EXPR) => current = inner,
                 other => break other,
@@ -9056,7 +9109,7 @@ impl Builder {
         let mut steps = Vec::new();
         let mut suffix = String::new();
         selects.written = text.clone();
-        for (rest, written, parenthesized) in chain.into_iter().rev() {
+        for (range, rest, written, parenthesized) in chain.into_iter().rev() {
             if let Some(paren) = &parenthesized {
                 selects.written.clone_from(paren);
                 suffix.clear();
@@ -9087,6 +9140,7 @@ impl Builder {
                 randomize = name_text == "randomize";
                 let index_dimension = selects.iterator_index(name_text);
                 steps.push(ResultStep {
+                    expression_range: Some(range),
                     parenthesized,
                     segment: Segment {
                         text: name_text.to_owned(),
@@ -9213,6 +9267,26 @@ impl Builder {
         written: &str,
     ) -> Receiver {
         let callees = self.read_call(scope, file, call);
+        let signing =
+            signing_function_arguments(call).filter(|list| !self.operand_names_a_type(file, list));
+        if let Some(arguments) = signing {
+            let cast = CastValue {
+                text: call.text().to_owned(),
+                written: format!("a vector of `$bits{}` bits", arguments.text()),
+                ty: CastType::PackedVector,
+            };
+            let receivers = vec![ResultReceiver {
+                value: Some(Cursor::Builtin),
+                cast: Some(cast),
+                ..ResultReceiver::default()
+            }];
+            return (
+                written.to_owned(),
+                self.module_result_receivers(receivers, scope),
+                None,
+                ReceiverSelects::default(),
+            );
+        }
         let path = call.child_node(PATH_EXPR);
         if let Some(path) = &path {
             let parsed = path::parse(path);
@@ -9232,6 +9306,35 @@ impl Builder {
             callee,
             ReceiverSelects::default(),
         )
+    }
+
+    /// Whether the operand in `list`, already read, is a name that denotes
+    /// a type, which is no value of a signing function (IEEE 1800 §11.7):
+    /// the call then has no result to read a member of.
+    fn operand_names_a_type(&self, file: FileId, list: &SyntaxNode) -> bool {
+        let Some(path) = only_argument(list)
+            .and_then(ast::Arg::cast)
+            .and_then(|argument| argument.expr())
+            .and_then(|operand| operand.node().cloned())
+            .map(enclosed)
+            .filter(|node| node.kind() == PATH_EXPR)
+        else {
+            return false;
+        };
+        let target = self
+            .references
+            .iter()
+            .rev()
+            .find(|reference| reference.file == file && reference.node == path)
+            .and_then(|reference| reference.target);
+        matches!(target, Some(Target::Symbol(symbol)) if matches!(
+            self.symbols[symbol].kind,
+            SymbolKind::TypeParam { .. }
+                | SymbolKind::Typedef { .. }
+                | SymbolKind::Element(_)
+                | SymbolKind::Covergroup
+                | SymbolKind::Nettype
+        ))
     }
 
     /// A member after a parenthesized expression (IEEE 1800 A.8.1): the
@@ -9372,7 +9475,7 @@ impl Builder {
                 Some(CastValue {
                     text: written.clone(),
                     written: format!("`{spelling}`"),
-                    ty: Some(ty.clone()),
+                    ty: CastType::Named(ty.clone()),
                 })
             } else {
                 // A constant name before the apostrophe gives the vector width (§6.24.1).
@@ -9393,7 +9496,7 @@ impl Builder {
                         Some(CastValue {
                             text: written.clone(),
                             written: format!("a vector of `{spelling}` bits"),
-                            ty: None,
+                            ty: CastType::Builtin,
                         })
                     }
                     _ => None,
@@ -9414,7 +9517,7 @@ impl Builder {
                                 })
                                 .collect::<String>()
                         ),
-                        ty: None,
+                        ty: CastType::Builtin,
                     })
                 }
                 [SyntaxElement::Node(size)] if size.kind() == NUMBER => Some(CastValue {
@@ -9423,12 +9526,12 @@ impl Builder {
                         Some(token) => format!("a vector of `{}` bits", token.text()),
                         None => "a vector type".to_owned(),
                     },
-                    ty: None,
+                    ty: CastType::Builtin,
                 }),
                 [SyntaxElement::Node(size)] if size.kind() == PAREN_EXPR => Some(CastValue {
                     text: written.clone(),
                     written: "a vector type".to_owned(),
-                    ty: None,
+                    ty: CastType::Builtin,
                 }),
                 // A signing cast: the signedness written for the bits of
                 // the operand, as many as it holds (§6.24.1).
@@ -9440,7 +9543,7 @@ impl Builder {
                     Some(CastValue {
                         text: written.clone(),
                         written: vector,
-                        ty: None,
+                        ty: CastType::Builtin,
                     })
                 }
                 // `type ( ... )`: the type of the operand, which is not
@@ -9452,7 +9555,7 @@ impl Builder {
             .map(|cast| ResultReceiver {
                 value: Some(
                     cast.ty
-                        .as_ref()
+                        .named()
                         .and_then(TypeRef::symbol)
                         .map_or(Cursor::Builtin, Cursor::Symbol),
                 ),
@@ -9868,7 +9971,7 @@ impl Builder {
         let mut selected_type = None;
         let next = if let Some(dimension) = step.selects.index_dimension {
             let ty = selected_type.insert(if let Some(cast) = &cast {
-                cast.ty.as_ref().map_or_else(ValueMembers::default, |ty| {
+                cast.ty.named().map_or_else(ValueMembers::default, |ty| {
                     self.cast_type_members(ty, bindings, Some(dimension))
                 })
             } else if let Some(array) = symbol {
@@ -9892,20 +9995,22 @@ impl Builder {
                 }
             }
         } else if let Some(cast) = cast {
+            if matches!(cast.ty, CastType::PackedVector) {
+                let expression = step.expression_range.map_or(text, |range| {
+                    iapyx_syntax::text::slice(self.files[file].parse.source(), range)
+                });
+                self.error(
+                    file,
+                    segment.node.text_range(),
+                    cast.missing_member(&segment.text, expression),
+                );
+                return;
+            }
             let ty =
-                selected_type.insert(cast.ty.as_ref().map_or_else(ValueMembers::default, |ty| {
+                selected_type.insert(cast.ty.named().map_or_else(ValueMembers::default, |ty| {
                     self.cast_type_members(ty, bindings, None)
                 }));
-            self.cast_member(
-                &cast,
-                ty,
-                segment,
-                file,
-                text,
-                is_call,
-                step.selects.indices,
-                scope,
-            )
+            self.cast_member(&cast, ty, step, file, text, scope)
         } else if let Some(function) = symbol.filter(|&id| self.is_subprogram(id)) {
             // A method can omit its argument list (IEEE 1800 A.8.1).
             self.returned_member(
@@ -9991,7 +10096,7 @@ impl Builder {
         if receiver.enclosing.is_some() {
             return false;
         }
-        let cast_type = receiver.cast.as_ref().and_then(|cast| cast.ty.as_ref());
+        let cast_type = receiver.cast.as_ref().and_then(|cast| cast.ty.named());
         let array_type = cast_type.or_else(|| self.named_types.get(&symbol));
         let key_type = step
             .selects
@@ -10215,20 +10320,19 @@ impl Builder {
     /// a value of the type the cast names, whose members are read as those
     /// of a value of the type are. A built-in type and a size have no
     /// member a name reads.
-    #[allow(clippy::too_many_arguments)]
     fn cast_member(
         &mut self,
         cast: &CastValue,
         ty: &ValueMembers,
-        segment: &Segment,
+        step: &ResultStep,
         file: FileId,
         text: &str,
-        is_call: bool,
-        receiver_indices: usize,
         written_in: ScopeId,
     ) -> Option<Cursor> {
+        let segment = &step.segment;
         let name = &segment.text;
-        let members = match self.value_member(ty, name, is_call, receiver_indices) {
+        let receiver_indices = step.selects.indices;
+        let members = match self.value_member(ty, name, step.call, receiver_indices) {
             Ok(cursor) => {
                 self.check_virtual_component(ty, name, receiver_indices, file, &segment.node, text);
                 return Some(cursor);
@@ -10246,10 +10350,7 @@ impl Builder {
                 self.enum_type_name(enumeration)
             )
         } else {
-            format!(
-                "`{}` casts to {}, which has no member `{name}` ({text})",
-                cast.text, cast.written
-            )
+            cast.missing_member(name, text)
         };
         self.error(file, segment.node.text_range(), message);
         None
@@ -12798,6 +12899,7 @@ impl Builder {
                     }
                     receiver.push_str(&written);
                     steps.push(ResultStep {
+                        expression_range: None,
                         parenthesized: None,
                         segment: segment.clone(),
                         selects,
@@ -13450,6 +13552,7 @@ impl Builder {
             .enumerate()
             .skip(first)
             .map(|(index, segment)| ResultStep {
+                expression_range: None,
                 segment: segment.clone(),
                 parenthesized: None,
                 selects: if index == first {
@@ -14505,6 +14608,7 @@ impl Builder {
             ..ResultReceiver::default()
         };
         let step = ResultStep {
+            expression_range: None,
             segment: segment.clone(),
             parenthesized: None,
             selects: ReceiverSelects::after(&previous.text, &previous.selects),
@@ -14538,6 +14642,7 @@ impl Builder {
             .map(|(index, segment)| {
                 let previous = &parsed.segments[index - 1];
                 ResultStep {
+                    expression_range: None,
                     segment: segment.clone(),
                     parenthesized: None,
                     selects: ReceiverSelects::after(&previous.text, &previous.selects),

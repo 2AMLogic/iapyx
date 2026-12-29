@@ -2729,8 +2729,7 @@ impl Arg {
 
     /// The name of a named argument, `.name(expression)` (IEEE 1800).
     pub fn name(&self) -> Option<&str> {
-        let first = self.0.first_token()?;
-        (first.kind() == DOT).then(|| name_of(&self.0)).flatten()
+        name_of(&self.0)
     }
 
     /// Whether the argument is empty.

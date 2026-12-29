@@ -408,6 +408,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 **Rules**
 
 - `$signed` and `$unsigned`, called by a bare system identifier, with one argument given by position and no `with` clause (IEEE 1800-2017 Annex A.8.2);
+- Each returns a one-dimensional packed vector with the width, bits and state type of its operand and the requested signedness (IEEE 1800-2017 §11.7). The result is one-dimensional whatever the operand declares, `[0:0]` for one bit, and the references disagree: for `logic [3:6]`, `$dimensions` and `$size` of `$signed(V)` are 1 and 4 here and in Verilator 5.054 and 0 and 4 in Icarus Verilog 13.0; for `bit`, they are 1 and 1 here, 0 and 1 in Icarus Verilog and 0 and 0 in Verilator. This crate follows §11.7.
 - a type parameter used as the argument is a type, not a value
 
 **Implemented by**
@@ -419,6 +420,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 - `tests/typing.rs::signed_and_unsigned_keep_the_bits_and_change_the_sign`
 - `tests/typing_sv.rs::the_signedness_functions_take_no_named_argument_no_scoped_name_and_no_with_clause`
+- `tests/typing_sv.rs::signing_functions_give_a_flat_vector_of_the_operands_bits`
+- `tests/typing_sv.rs::signing_functions_hide_the_operands_packed_struct_fields_in_both_apis`
+- `tests/typing_differential.rs::signing_function_result_shapes_are_pinned_against_both_references`
 
 ### 1364-2005 §7.12
 

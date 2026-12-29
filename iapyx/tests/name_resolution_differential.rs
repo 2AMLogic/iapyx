@@ -14225,6 +14225,50 @@ fn members_after_a_signing_cast_are_refused_as_the_references_refuse_the_form() 
     check_typed("member-after-signing-cast", &programs);
 }
 
+/// `$signed` and `$unsigned` return a one-dimensional packed array (IEEE
+/// 1800 §11.7), so a member after either is reported. Neither reference reads
+/// a member after the call, so each is held to its refusal.
+#[test]
+fn members_after_a_signing_function_are_refused_as_the_references_refuse_the_form() {
+    let programs = [
+        Typed {
+            name: "a_member_the_argument_type_declares",
+            program: concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module top; s_t v; initial $display($signed(v).a); endmodule\n",
+            ),
+            verilator: "Not expecting SIGNED under a DOT in dotted expression",
+            iverilog: "syntax error",
+            ours: &[
+                "`$signed(v)` casts to a vector of `$bits(v)` bits, which has no member `a` ($signed(v).a)",
+            ],
+        },
+        Typed {
+            name: "the_other_function_in_parentheses",
+            program: concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module top; s_t v; initial $display(($unsigned(v)).b); endmodule\n",
+            ),
+            verilator: "Not expecting UNSIGNED under a DOT in dotted expression",
+            iverilog: "syntax error",
+            ours: &[
+                "`$unsigned(v)` casts to a vector of `$bits(v)` bits, which has no member `b` (($unsigned(v)).b)",
+            ],
+        },
+        Typed {
+            name: "a_signing_function_no_member_follows",
+            program: concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module top; s_t v; int r; initial r = $unsigned(v); endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+    ];
+    check_typed("member-after-signing-function", &programs);
+}
+
 /// Runs each program through name resolution and Verilator, the latter by
 /// `lint`, and collects what is not as expected of them: name resolution
 /// reports one diagnostic per fragment expected of it, and Verilator
