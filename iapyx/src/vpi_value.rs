@@ -16,7 +16,7 @@ use std::fmt;
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::format::{self, Base};
-use crate::typing::value::unsigned_real;
+use crate::typing::value::{collapse_unknown, convert_bits, convert_string_bits, real_of_bits};
 
 /// A value that can be read.
 #[derive(Clone, Copy, Debug)]
@@ -191,8 +191,6 @@ fn real_bits(real: f64) -> Vec4 {
 }
 
 fn get_vector(bits: &Vec4, sign: Sign, format: Format) -> Value {
-    let negative =
-        || sign.is_signed() && bits.width() > 0 && bits.bit(bits.width() - 1) == Bit::One;
     match format {
         Format::BinStr => Value::Str(format::digits(Base::Binary, bits).into_bytes()),
         Format::OctStr => Value::Str(format::digits(Base::Octal, bits).into_bytes()),
@@ -200,42 +198,14 @@ fn get_vector(bits: &Vec4, sign: Sign, format: Format) -> Value {
         Format::DecStr => Value::Str(format::decimal(bits, sign).into_bytes()),
         Format::Int => {
             // The low 32 bits, `x` and `z` as 0, after sign extension.
-            let mut word = bits
-                .zero_plane()
-                .first()
-                .zip(bits.one_plane().first())
-                .map_or(0, |(zero, one)| (one & !zero) as u32);
-            if bits.width() < 32 && negative() {
-                word |= u32::MAX << bits.width();
-            }
-            Value::Int(word as i32)
+            let word = convert_bits(bits, 32, sign, true).to_u128();
+            Value::Int(word.map_or(0, |word| word as i32))
         }
-        Format::Real => {
-            let known = known(bits);
-            // The sign is that of the value once `x` and `z` are 0 (§6.12.2).
-            Value::Real(
-                if sign.is_signed() && known.width() > 0 && known.bit(known.width() - 1) == Bit::One
-                {
-                    -unsigned_real(&known.neg(known.width(), Sign::Unsigned))
-                } else {
-                    unsigned_real(&known)
-                },
-            )
-        }
+        // The sign is that of the value once `x` and `z` are 0 (§6.12.2).
+        Format::Real => Value::Real(real_of_bits(&collapse_unknown(bits), sign)),
         Format::String => Value::Str(format::text(bits)),
         Format::Vector => Value::Vector(words(bits)),
     }
-}
-
-/// `bits` with every `x` and `z` made 0.
-fn known(bits: &Vec4) -> Vec4 {
-    let ones: Vec<u64> = bits
-        .zero_plane()
-        .iter()
-        .zip(bits.one_plane())
-        .map(|(zero, one)| one & !zero)
-        .collect();
-    Vec4::from_value(bits.width(), &ones)
 }
 
 fn words(bits: &Vec4) -> Vec<VecVal> {
@@ -283,19 +253,7 @@ pub fn put_vector(width: u32, put: Put<'_>) -> Result<Vec4, PutError> {
             Vec4::from_value(width, &limbs)
         }
         Put::Real(real) => Vec4::from_real(width, real, false),
-        Put::String(text) => {
-            let mut bits = Vec4::zero(width);
-            let ascending = text
-                .iter()
-                .rev()
-                .flat_map(|&byte| (0..8).map(move |i| byte >> i & 1 != 0));
-            for (i, one) in (0..width).zip(ascending) {
-                if one {
-                    bits.set_bit(i, Bit::One);
-                }
-            }
-            bits
-        }
+        Put::String(text) => convert_string_bits(text, width),
         Put::Vector(words) => {
             let expected = width.div_ceil(32) as usize;
             if words.len() != expected {
@@ -328,7 +286,7 @@ pub fn put_real(put: Put<'_>) -> Result<f64, PutError> {
         Put::BinStr(text) => {
             let width = real_binary_width(text.len())?;
             let bits = binary_vector(text, width)?;
-            Ok(unsigned_real(&known(&bits)))
+            Ok(real_of_bits(&collapse_unknown(&bits), Sign::Unsigned))
         }
         Put::String(_) | Put::Vector(_) => Err(PutError::NotForReal),
     }
