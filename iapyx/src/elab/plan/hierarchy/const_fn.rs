@@ -1377,18 +1377,6 @@ impl<'a, 'b> Scopes<'a, 'b> {
     }
 }
 
-/// A name as the typing layer's evaluator read it in a scope of the
-/// hierarchy: the constant it denotes and its type, with the diagnostics of
-/// the read. A name that denotes no value gives `Value::Error`.
-pub(in crate::elab) struct Named {
-    pub value: Value,
-    pub ty: DataType,
-    pub diagnostics: Vec<Diagnostic>,
-    /// The functions the read checked, as the declared type of a net or a
-    /// variable calls one in its bounds.
-    pub ran: HashSet<Loc>,
-}
-
 /// The first name of a path, as a simple identifier.
 fn first_name(path: &SyntaxNode) -> Option<String> {
     let name = path.child_nodes(PATH_NAME).next()?;
@@ -1425,16 +1413,11 @@ impl Scopes<'_, '_> {
     }
 }
 
-/// Reads the name a path starts with through the typing layer's evaluator:
-/// the constant it denotes in the scope `id` and its type. The read stops
-/// before `before`, a select of the path or the name a method call writes
-/// after its receiver.
-fn read_name(
-    scopes: Scopes<'_, '_>,
-    id: ScopeId,
-    path: &SyntaxNode,
-    before: Option<&SyntaxNode>,
-) -> Named {
+/// Reads a bare name whole through the typing layer's evaluator: the
+/// constant it denotes in the scope `id`, and whether its type is two-state
+/// (IEEE 1800-2017 §6.11.2). A name that denotes no value is of no two-state
+/// type.
+fn read_name(scopes: Scopes<'_, '_>, id: ScopeId, path: &SyntaxNode) -> ExpressionResult {
     let file = scopes.with_scope(id, |scope| scope.file);
     let name = first_name(path);
     let declared = name
@@ -1443,7 +1426,7 @@ fn read_name(
     let evaluation = Evaluation::default();
     let mut diagnostics = Diagnostics::new();
     let evaluated = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
-        evaluator.path_name(path, before)
+        evaluator.path_name(path)
     });
     let mut reported = reports(file, &evaluation, &diagnostics);
     let value = if evaluated.is_type {
@@ -1489,9 +1472,10 @@ fn read_name(
             reported.retain(|diagnostic| diagnostic.code == Code::Unsupported);
         }
     }
-    Named {
+    let two_state = !matches!(value, Value::Error) && two_state(&evaluated.ty);
+    ExpressionResult {
         value,
-        ty: evaluated.ty,
+        two_state,
         diagnostics: reported,
         ran: evaluation.ran.into_inner(),
     }
@@ -1848,7 +1832,7 @@ fn dispatch(
     typed: impl FnOnce(SyntaxNode) -> ExpressionResult,
 ) -> ExpressionResult {
     match bare(node) {
-        Bare::Name(path) => read_name(scopes, id, &path, None).into(),
+        Bare::Name(path) => read_name(scopes, id, &path),
         Bare::Expression(top) => match shortreal_conversion(&top) {
             Some(name) => unread_function(scopes, id, &top, &name),
             None => typed(top),
@@ -2145,19 +2129,5 @@ fn two_state(ty: &DataType) -> bool {
     match ty {
         DataType::Array(array) => two_state(&array.element_type()),
         ty => ty.is_integral() && ty.is_two_state(),
-    }
-}
-
-impl From<Named> for ExpressionResult {
-    /// A name gives the state of the type it was read in (IEEE 1800-2017
-    /// §6.11.2); a name that denotes no value is of no two-state type.
-    fn from(named: Named) -> Self {
-        let two_state = !matches!(named.value, Value::Error) && two_state(&named.ty);
-        ExpressionResult {
-            value: named.value,
-            two_state,
-            diagnostics: named.diagnostics,
-            ran: named.ran,
-        }
     }
 }
