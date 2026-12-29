@@ -560,6 +560,83 @@ none does.
 | bounds of a scalar | inapplicable | `[0:0]` | §37.16 detail 23 gives bounds of a packed dimension, which it has not |
 | full name through an escaped identifier | spelled as written, `top.\esc.net ` | backslash dropped, `top.esc.net` | §5.6.1 covers the identifier, not the joined path |
 
+## Handles and callbacks
+
+`iapyx::vpi::handles` and `iapyx::vpi::callbacks` are safe Rust with no C
+ABI, so no checklist row above is ticked by them. There is no kernel yet:
+`iapyx/tests/vpi_callbacks.rs` drives the registry with a synthetic sequence
+of points.
+
+**Handles.** One table issues the handles of design objects, iterators and
+callbacks, and resolves each only as what it is. An object has one handle,
+valid for the whole simulation (W1); freeing it does nothing. An iterator is
+freed by the scan that finds its end, or by `vpi_free_object` (W2). The
+storage of a freed iterator or callback is reused under a new generation, so
+an old handle answers `Freed` and never names the new entry.
+
+**Removal.** Removing a pending callback prevents its delivery, also when it
+is already due. Removing a callback that has fired, or removing one a second
+time, succeeds as `NotPending` and changes nothing (W7). The registry does not
+remember which of the two ended a callback.
+
+**Order.** The caller reaches the points of a time step in this order, and may
+repeat the events and the two points between them:
+
+| Point | Delivered |
+|---|---|
+| start of a later time step (`advance`) | `cbNextSimTime` |
+| delays ending now | `cbAfterDelay`, by end time and then registration |
+| events of the design | `cbValueChange` of each changed object |
+| read-write synchronisation | `cbReadWriteSynch` |
+| after the last event | `cbReadOnlySynch` |
+| no event and no delay left, or a finish | `cbEndOfSimulation` (W16) |
+
+Callbacks of one reason due together are delivered in registration order. A
+callback registered while its own point is being delivered waits for that
+point to be reached again, so the events the earlier callbacks caused can run
+first. A `cbNextSimTime` alone makes no further time step. A delay is a 64-bit
+count from now (W8); one that would end after the last 64-bit time never
+fires.
+
+**Registration by phase.** "Same step" means the next time the caller reaches
+that point before the time advances.
+
+| Registered from | `cbAfterDelay` of zero | `cbReadWriteSynch` | `cbReadOnlySynch` | `cbNextSimTime` |
+|---|---|---|---|---|
+| start of simulation, start of a step, a delay, a value change | same step | same step | same step | next step |
+| read-write synchronisation | same step, leading back to events | same step | same step | next step |
+| read-only synchronisation | error `ReadOnlyPhase` | error `ReadOnlyPhase` | same step | next step |
+
+In the read-only phase `Registry::writes_allowed` is false. The two errors and
+that answer follow IEEE 1800-2017 §38.36.2 (`cbReadOnlySynch` allows no value
+to be written and no event to be scheduled before the next one already
+scheduled) and §4.4.2.9 (no new value change in the current time slot once the
+Postponed region is reached). `cbReadOnlySynch` and `cbNextSimTime`
+schedule no work in the step and stay legal. A positive delay is legal in
+every phase.
+
+**What the references do**, recorded on 2026-12-29 with the pinned Icarus
+Verilog 13.0 and Verilator 5.054 by `tools/vpi-order/run.sh`; the output is in
+`tools/vpi-order/data/`. A Verilated model delivers nothing by itself: the
+main program decides which reason is due. The probe's main loop follows the
+order of `share/lib/verilator/verilator.cpp` of cocotb v2.1.0, so the order
+*between* reasons in the Verilator column is cocotb's.
+
+| Case | Icarus Verilog | Verilator | iapyx |
+|---|---|---|---|
+| `cbNextSimTime` and `cbAfterDelay` at one step, either registered first | `cbNextSimTime` first | `cbNextSimTime` first (the main loop's choice) | the same |
+| ties of `cbStartOfSimulation`, `cbEndOfSimulation`, `cbValueChange`, `cbNextSimTime` | reverse of registration | registration | registration |
+| ties of `cbAfterDelay`, `cbReadWriteSynch`, `cbReadOnlySynch` | registration | registration | registration |
+| `cbNextSimTime` registered during the start of a step | next step | next step | next step |
+| `cbAfterDelay` of zero, from a delay or a read-write callback | same step | next step | same step |
+| `cbReadWriteSynch` from a `cbReadWriteSynch` | same step | next step | same step |
+| `cbReadOnlySynch` from a `cbReadOnlySynch` | same step | next step | same step |
+| `cbReadWriteSynch` or a zero delay from a `cbReadOnlySynch` | a handle, then `SCHEDULER ERROR` and no delivery | a handle, delivered in the next step | typed error |
+
+IEEE 1800-2017 §38.36 gives no order between callbacks of one reason, as far
+as this project knows it, so the second row is a free choice. Where a zero delay or a synchronisation asks for the current
+time, iapyx delivers in the current step (§38.36.2).
+
 ## Measurements
 
 Environment: Linux x86_64 on an Intel Xeon Platinum 8488C, cocotb 2.1.0
@@ -676,7 +753,4 @@ top level as the last three arguments.
   `enum` was not measured. It decides which object types a
   SystemVerilog first bench needs, and confirms the object-type table's
   warning about `vpiLogicVar`.
-- **`cbNextSimTime` ordering** relative to `cbAfterDelay` at the same time
-  step was seen once, in the feature bench, and not compared between the
-  oracles.
 - **cocotb `master`** after 2.1.0 was not read; the pin is the release.
