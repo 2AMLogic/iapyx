@@ -26,10 +26,14 @@ Choices the standard leaves open, and differences from Icarus:
   sign is taken. Icarus reads an 8-bit signed `1000000x` as `-0`; iapyx
   reads `-128`.
 - **A real in an integer or bit format** is rounded away from zero at a half.
-  A positive integer has as many bits as it needs; a negative one is two's
-  complement in at least 64 bits. Icarus does the same for binary, but writes
-  binary digits for octal and hexadecimal digits for a string; iapyx writes
-  octal and, as §38.15 asks, the number in decimal notation.
+  A positive integer takes its unsigned width. A negative integer takes its
+  signed two's-complement width, with a minimum of 64 bits. For `-2^63`,
+  both iapyx and Icarus return 64 binary digits and hex `8000000000000000`.
+- **String formats for a real.** For `2.5`, Icarus returns binary `11` and
+  hex `3`. It reports `vpiOctStrVal` and `vpiStringVal` as unsupported and
+  leaves each string pointer null in a freshly zero-initialized result.
+  iapyx returns octal `3` for the rounded integer and the text `2.5` for
+  the real itself (§38.15).
 - **A NaN or an infinity** read in an integer or bit format is 64 bits of
   `x`, so an integer read gives 0. Icarus reads a NaN as the bits of the
   least 64-bit integer.
@@ -51,8 +55,9 @@ and `z` as 0 when the value is stored, which is not done here.
 | Written | iapyx | Icarus |
 |---|---|---|
 | short binary string (`11`, `x1`, `z1` into 8 bits) | extended with 0, or with a leading `x` or `z` | the same |
-| long binary string | low bits kept | the same |
+| long binary string written to an integral object | low bits kept | the same |
 | empty binary string | `Empty` | assertion failure |
+| binary string of more than `u32::MAX` digits written to a real | `TooManyDigits` | unmeasured |
 | `1_0` | `BadDigit` | assertion failure |
 | `12ab`, `?`, ` 1` | `BadDigit` | all `x` (`12ab` with a warning) |
 | `-1` | `BadDigit` | all ones |

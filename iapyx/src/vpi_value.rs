@@ -88,6 +88,8 @@ pub enum PutError {
     Empty,
     /// A byte that is no binary digit, at this index of the string.
     BadDigit { at: usize, byte: u8 },
+    /// A binary string written to a real exceeds the maximum `Vec4` width.
+    TooManyDigits { found: usize },
     /// A vector array that does not have `ceil(width / 32)` words.
     WordCount { expected: usize, found: usize },
     /// A format that a real object does not take.
@@ -102,6 +104,11 @@ impl fmt::Display for PutError {
                 f,
                 "byte {at} of the binary string, '{}', is not 0, 1, x or z",
                 byte.escape_ascii()
+            ),
+            PutError::TooManyDigits { found } => write!(
+                f,
+                "the binary string has {found} digits, exceeding the maximum width of {}",
+                u32::MAX
             ),
             PutError::WordCount { expected, found } => write!(
                 f,
@@ -170,9 +177,13 @@ fn real_bits(real: f64) -> Vec4 {
         return Vec4::zero(1);
     }
     // A magnitude of at least 1 has a biased exponent of at least 1023.
-    let length = ((magnitude.to_bits() >> 52) & 0x7ff) as u32 - 1022;
+    let bits = magnitude.to_bits();
+    let length = (bits >> 52) as u32 - 1022;
     let width = if real < 0.0 {
-        (length + 1).max(64)
+        // -2^n fits in n+1 signed bits. Other magnitudes with that exponent
+        // need one more bit, and have a nonzero binary64 fraction field.
+        let fraction = bits & ((1u64 << 52) - 1);
+        (length + u32::from(fraction != 0)).max(64)
     } else {
         length
     };
@@ -262,18 +273,7 @@ fn words(bits: &Vec4) -> Vec<VecVal> {
 ///   ignored.
 pub fn put_vector(width: u32, put: Put<'_>) -> Result<Vec4, PutError> {
     Ok(match put {
-        Put::BinStr(text) => {
-            let digits = binary(text)?;
-            let fill = match digits[0] {
-                unknown @ (Bit::X | Bit::Z) => unknown,
-                _ => Bit::Zero,
-            };
-            let mut bits = Vec4::filled(width, fill);
-            for (i, &digit) in (0..width).zip(digits.iter().rev()) {
-                bits.set_bit(i, digit);
-            }
-            bits
-        }
+        Put::BinStr(text) => binary_vector(text, width)?,
         Put::Int(value) => {
             let extension = if value < 0 { u64::MAX } else { 0 };
             let mut limbs = vec![extension; iapyx_value::vec4::lanes_for(width)];
@@ -318,30 +318,61 @@ pub fn put_vector(width: u32, put: Put<'_>) -> Result<Vec4, PutError> {
 }
 
 /// The new value of a real object. A binary string is read as an unsigned
-/// number with `x` and `z` as 0; a string is illegal (§38.34), and a vector
-/// has no width to be read in.
+/// number with `x` and `z` as 0. Its digit count must fit the `u32` width
+/// of a `Vec4`. A string is illegal (§38.34), and a vector has no width to
+/// be read in.
 pub fn put_real(put: Put<'_>) -> Result<f64, PutError> {
     match put {
         Put::Real(real) => Ok(real),
         Put::Int(value) => Ok(f64::from(value)),
-        Put::BinStr(text) => Ok(unsigned_real(&known(&Vec4::from_bits(&binary(text)?)))),
+        Put::BinStr(text) => {
+            let width = real_binary_width(text.len())?;
+            let bits = binary_vector(text, width)?;
+            Ok(unsigned_real(&known(&bits)))
+        }
         Put::String(_) | Put::Vector(_) => Err(PutError::NotForReal),
     }
 }
 
-/// The digits of a binary string, most significant first; at least one.
-fn binary(text: &[u8]) -> Result<Vec<Bit>, PutError> {
-    if text.is_empty() {
-        return Err(PutError::Empty);
+fn real_binary_width(digits: usize) -> Result<u32, PutError> {
+    u32::try_from(digits).map_err(|_| PutError::TooManyDigits { found: digits })
+}
+
+fn binary_vector(text: &[u8], width: u32) -> Result<Vec4, PutError> {
+    let fill = match text.first() {
+        None => return Err(PutError::Empty),
+        Some(b'x' | b'X') => Bit::X,
+        Some(b'z' | b'Z') => Bit::Z,
+        _ => Bit::Zero,
+    };
+    let mut bits = Vec4::filled(width, fill);
+    for (at, &byte) in text.iter().enumerate() {
+        let digit = match byte {
+            b'0' => Bit::Zero,
+            b'1' => Bit::One,
+            b'x' | b'X' => Bit::X,
+            b'z' | b'Z' => Bit::Z,
+            _ => return Err(PutError::BadDigit { at, byte }),
+        };
+        let index = text.len() - 1 - at;
+        if index < width as usize {
+            bits.set_bit(index as u32, digit);
+        }
     }
-    text.iter()
-        .enumerate()
-        .map(|(at, &byte)| match byte {
-            b'0' => Ok(Bit::Zero),
-            b'1' => Ok(Bit::One),
-            b'x' | b'X' => Ok(Bit::X),
-            b'z' | b'Z' => Ok(Bit::Z),
-            _ => Err(PutError::BadDigit { at, byte }),
-        })
-        .collect()
+    Ok(bits)
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_binary_width_limit() {
+        let max = u32::MAX as usize;
+        assert_eq!(real_binary_width(max), Ok(u32::MAX));
+        assert_eq!(
+            real_binary_width(max + 1),
+            Err(PutError::TooManyDigits { found: max + 1 })
+        );
+    }
 }

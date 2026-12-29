@@ -257,11 +257,56 @@ fn a_vector_of_the_wrong_length_is_an_error() {
 }
 
 #[test]
+fn real_reads_at_the_signed_64_bit_minimum() {
+    let min = i64::MIN as f64;
+    let read = |real, format| get(Object::Real(real), format);
+    // Pinned Icarus returns exactly 64 binary digits and 16 hex digits.
+    assert_eq!(
+        read(min, Format::BinStr),
+        Value::Str(b"1000000000000000000000000000000000000000000000000000000000000000".to_vec())
+    );
+    assert_eq!(
+        read(min, Format::HexStr),
+        Value::Str(b"8000000000000000".to_vec())
+    );
+    assert_eq!(
+        read(min, Format::Vector),
+        Value::Vector(vec![
+            VecVal { aval: 0, bval: 0 },
+            VecVal {
+                aval: 0x8000_0000,
+                bval: 0
+            },
+        ])
+    );
+    // The next more negative real needs 65 bits, as does -2^64.
+    assert_eq!(
+        read(min.next_down(), Format::HexStr),
+        Value::Str(b"17ffffffffffff800".to_vec())
+    );
+    assert_eq!(
+        read(min * 2.0, Format::HexStr),
+        Value::Str(b"10000000000000000".to_vec())
+    );
+}
+
+#[test]
+fn binary_writes_to_reals_use_the_whole_input() {
+    let write = |text: &str| put_real(Put::BinStr(text.as_bytes()));
+    // 2^100 plus half a unit in the last place. The low bit breaks the tie.
+    let halfway = format!("1{}1{}", "0".repeat(52), "0".repeat(46));
+    let high = 2f64.powi(100);
+    assert_eq!(write(&format!("{halfway}Z")), Ok(high));
+    assert_eq!(write(&format!("{halfway}1")), Ok(high.next_up()));
+    assert_eq!(write("1Z_?"), Err(PutError::BadDigit { at: 2, byte: b'_' }));
+}
+
+#[test]
 fn real_objects() {
     let read = |real, format| get(Object::Real(real), format);
     let str = |text: &str| Value::Str(text.as_bytes().to_vec());
     assert_eq!(read(2.5, Format::Real), Value::Real(2.5));
-    // Rounded away from zero; the integer and bit formats as Icarus.
+    // Icarus rounds halfway cases away from zero for integer and binary reads.
     assert_eq!(read(2.5, Format::Int), Value::Int(3));
     assert_eq!(read(-2.5, Format::Int), Value::Int(-3));
     assert_eq!(read(2.5, Format::BinStr), str("11"));
@@ -271,7 +316,7 @@ fn real_objects() {
     );
     assert_eq!(read(-2.5, Format::DecStr), str("-3"));
     assert_eq!(read(-0.4, Format::DecStr), str("0"));
-    assert_eq!(read(2.5, Format::OctStr), str("3"));
+    assert_eq!(read(2.5, Format::HexStr), str("3"));
     assert_eq!(read(1e20, Format::DecStr), str("100000000000000000000"));
     assert_eq!(read(-1e20, Format::DecStr), str("-100000000000000000000"));
     assert_eq!(
@@ -287,7 +332,10 @@ fn real_objects() {
             },
         ])
     );
-    // §38.15: the string form is the real itself. Icarus rounds it.
+    // Icarus reports octal and string reads of a real as unsupported.
+    // iapyx formats the rounded integer in octal and the real itself as text.
+    assert_eq!(read(2.5, Format::OctStr), str("3"));
+    assert_eq!(read(8.5, Format::OctStr), str("11"));
     assert_eq!(read(2.5, Format::String), str("2.5"));
     assert_eq!(read(1.0 / 3.0, Format::String), str("0.3333333333333333"));
     assert_eq!(read(1e20, Format::String), str("1e+20"));
