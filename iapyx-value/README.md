@@ -118,6 +118,13 @@ range, the output of a gate fed by a signal of ambiguous strength, which
 §7.10.4 makes ambiguous in turn; no such output is handed to a net
 resolution yet, and that is left as a gap.
 
+### Net types
+
+[`resolve_net`] resolves a net under its net type: wired and and wired or,
+the pulls of `tri0` and `tri1`, the supplies, and the charge of a `trireg`.
+The rules, their clauses and what the references do differently are in
+[`docs/net-resolution.md`](../docs/net-resolution.md).
+
 ## Measured throughput
 
 `cargo bench -p iapyx-value --bench throughput` (design: the operators on

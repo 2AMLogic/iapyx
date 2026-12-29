@@ -30,7 +30,7 @@ pub(super) use value::Value;
 #[cfg(test)]
 mod tests;
 
-use crate::design::{Code, Diagnostic, Loc, Section, TimeScale};
+use crate::design::{Code, Diagnostic, Loc, Scale, Section, TimeScale};
 
 #[cfg(test)]
 use crate::design::{path_segments, PathSegment};
@@ -315,6 +315,8 @@ pub struct Plan {
     pub scopes: Vec<Scope>,
     pub roots: Vec<ScopeId>,
     pub diagnostics: Vec<Diagnostic>,
+    /// The time precisions the sources declare.
+    pub time_precisions: Vec<Scale>,
 }
 
 /// Parses nothing and elaborates everything: the definitions of `files`, and
@@ -341,13 +343,19 @@ impl Plan {
             scopes: Vec::new(),
             roots: Vec::new(),
             diagnostics: Vec::new(),
+            time_precisions: Vec::new(),
         };
         let timing: Vec<_> = design
             .files
             .iter()
             .enumerate()
             .map(|(file, source)| {
-                timing::UnitTiming::collect(&source.parse.syntax(), file, &mut design.diagnostics)
+                timing::UnitTiming::collect(
+                    &source.parse.syntax(),
+                    file,
+                    &mut design.diagnostics,
+                    &mut design.time_precisions,
+                )
             })
             .collect();
         let mut seen: BTreeMap<String, usize> = BTreeMap::new();

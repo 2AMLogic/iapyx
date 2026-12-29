@@ -15,7 +15,8 @@
 //! and `$value$plusargs` over a list of arguments, and [`random`] computes
 //! explicitly seeded legacy random draws. These tasks and functions await
 //! execution support. [`vcd`] writes a waveform from a stream of
-//! changes. Coverage by language section is in
+//! changes. [`vpi`] is the read-only object lookup over a design that the VPI
+//! routines will use. Coverage by language section is in
 //! `docs/name-resolution-coverage.md`, `docs/typing-coverage.md` and
 //! `docs/elaboration-coverage.md`. See `docs/elaborated-design.md` for the
 //! design representation. The connections of an instantiation are matched
@@ -44,3 +45,4 @@ mod time_rules;
 pub mod typing;
 pub mod udp;
 pub mod vcd;
+pub mod vpi;
