@@ -146,7 +146,8 @@ impl Builder {
                 (_, PROCD_ASSIGN) if is_continuous(&child) => {
                     return Some("a procedural continuous assignment");
                 }
-                // A compound assignment and `++` read their target.
+                // A compound assignment and `++` read their target; their
+                // operators are tokens other than a plain `=`.
                 (BLOCKING_ASSIGN, LVALUE) => target = has_token(&node, EQ),
                 (NONBLOCKING_ASSIGN, LVALUE) => target = true,
                 (_, SELECT) => target = false,

@@ -979,6 +979,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 **What is not resolved**
 
 - Whether two virtual interface types are the same, the parameters of the interface included, and so whether one may be assigned to the other, needs the type system (§25.9, §6.22.3).
+- A component of a virtual interface read in the inferred sensitivity list of `always_comb` or `always_latch` is not reported (§9.2.2.2.1, §9.2.2.3), nor is one read under `@*` outside an `always` procedure, as in `initial @* x = vif.a;` (§9.4.2.2).
 - A net of a user-defined nettype is not read: its declaration is reported as `is a net type, not a type` (§6.6.7), so a component of a virtual interface in its declaration assignment is not reported.
 - An instance array the interface declares is not indexed through a virtual interface: `vo.sub[0].x` is reported as an instance unavailable in the static instance tree.
 - A virtual interface of an interface that contains a hierarchical reference or a port that references another interface is not reported (§25.9), which needs elaboration.

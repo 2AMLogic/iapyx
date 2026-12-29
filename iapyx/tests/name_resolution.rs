@@ -29938,6 +29938,7 @@ fn a_component_of_a_virtual_interface_is_used_in_a_procedural_statement_alone() 
         "initial begin x = vif.a; vif.a = c; @(posedge vif.a); wait (vif.b) x = vif.f(); end",
         "initial forever @(vif.a) x = vif.W;",
         "always begin @(vif.a); x = c; end",
+        // A known gap (#1254): its inferred sensitivity list is not checked.
         "always_comb x = vif.a;",
         "always @(posedge c) x <= vif.a;",
         "bus u(); wire w = u.a; assign x = u.b; always @(u.a) c = u.b;",
@@ -30012,8 +30013,12 @@ fn a_component_of_a_virtual_interface_is_not_in_an_implicit_sensitivity_list() {
         "always @* begin @(vif.a); x = c; end",
         "always @* y = vif.W;",
         "always @* x = vif.f();",
+        // Known gaps (#1254), not the standard's verdict: §9.4.2.2 gives
+        // this `@*` a list too, and §9.2.2.2.1 and §9.2.2.3 give
+        // `always_comb` and `always_latch` an inferred one.
         "initial @* x = vif.a;",
         "always_comb x = vif.a;",
+        "always_latch if (c) x = vif.a;",
         "bus u(); always @* x = u.a;",
     ] {
         clean(&resolve(&top(body)));
