@@ -15743,7 +15743,8 @@ fn virtual_interface_disagreements_with_verilator_follow_the_standard() {
     // (§6.18, §25.9), which Verilator loses.
     // The components reached through a virtual interface are used in
     // procedural statements alone (§25.9), and Verilator reads one in a
-    // continuous assignment and in a sensitivity list.
+    // continuous assignment, in a sensitivity list and in a port or gate
+    // terminal connection (§23.3.3).
     let programs: &[(&str, &str, &[&str], &[&str])] = &[
         (
             "a_component_in_a_continuous_assignment",
@@ -15762,6 +15763,61 @@ fn virtual_interface_disagreements_with_verilator_follow_the_standard() {
             "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic y; always @(vif.x) y = 1; endmodule\n",
             &[],
             &["`x` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.x)"],
+        ),
+        (
+            "a_component_connected_to_a_port",
+            concat!(
+                "interface bus; logic a, b; endinterface\n",
+                "module sub(input logic i, output logic o); assign o = i; endmodule\n",
+                "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive\n",
+                "module top; virtual bus vif; logic c; wire w; sub s(.i(vif.a), .o(w)); endmodule\n",
+            ),
+            &[],
+            &["`a` is reached through a virtual interface, whose components shall not be used in a port connection (§25.9) (vif.a)"],
+        ),
+        (
+            "a_component_an_output_port_drives",
+            concat!(
+                "interface bus; logic a, b; endinterface\n",
+                "module sub(input logic i, output logic o); assign o = i; endmodule\n",
+                "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive\n",
+                "module top; virtual bus vif; logic c; wire w; sub s(.i(c), .o(vif.b)); endmodule\n",
+            ),
+            &[],
+            &["`b` is reached through a virtual interface, whose components shall not be used in a port connection (§25.9) (vif.b)"],
+        ),
+        (
+            "a_component_connected_to_a_primitive",
+            concat!(
+                "interface bus; logic a, b; endinterface\n",
+                "module sub(input logic i, output logic o); assign o = i; endmodule\n",
+                "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive\n",
+                "module top; virtual bus vif; logic c; wire w; inv g(w, vif.a); endmodule\n",
+            ),
+            &[],
+            &["`a` is reached through a virtual interface, whose components shall not be used in a port connection (§25.9) (vif.a)"],
+        ),
+        (
+            "a_component_connected_to_a_gate_terminal",
+            concat!(
+                "interface bus; logic a, b; endinterface\n",
+                "module sub(input logic i, output logic o); assign o = i; endmodule\n",
+                "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive\n",
+                "module top; virtual bus vif; logic c; wire w; and g(w, vif.a, c); endmodule\n",
+            ),
+            &[],
+            &["`a` is reached through a virtual interface, whose components shall not be used in a gate terminal connection (§25.9) (vif.a)"],
+        ),
+        (
+            "a_component_a_gate_drives",
+            concat!(
+                "interface bus; logic a, b; endinterface\n",
+                "module sub(input logic i, output logic o); assign o = i; endmodule\n",
+                "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive\n",
+                "module top; virtual bus vif; logic c; wire w; not (vif.b, c); endmodule\n",
+            ),
+            &[],
+            &["`b` is reached through a virtual interface, whose components shall not be used in a gate terminal connection (§25.9) (vif.b)"],
         ),
         (
             "a_virtual_interface_as_an_interface_item",

@@ -1,12 +1,16 @@
 //! Where a component of a virtual interface may be used (IEEE 1800 §25.9):
-//! in a procedural statement alone, not in a continuous assignment and not in
-//! a sensitivity list.
+//! in a procedural statement alone, not in a continuous assignment, the
+//! implicit one of a port or gate terminal connection included, and not in a
+//! sensitivity list.
 
 use super::{Builder, ValueMembers, VirtualMember};
-use crate::names::FileId;
+use crate::names::{path, ElementKind, FileId, SymbolKind};
 use iapyx_syntax::syntax::SyntaxNode;
 use iapyx_syntax::text::TextRange;
-use iapyx_syntax::SyntaxKind::{ALWAYS, CONT_ASSIGN, DECL_ITEM, EQ, EVENT_CONTROL, NET_DECL};
+use iapyx_syntax::SyntaxKind::{
+    ALWAYS, CONT_ASSIGN, DECL_ITEM, EQ, EVENT_CONTROL, INSTANTIATION, NET_DECL, PATH_EXPR,
+    PORT_CONNECTION,
+};
 
 impl Builder {
     /// The report of the component `name` of the virtual interface `ty`,
@@ -64,9 +68,29 @@ impl Builder {
         }
     }
 
+    /// What a connection of `instantiation` is, when it is an implicit
+    /// continuous assignment: a terminal of a gate, which names no
+    /// definition, or a port connection of a module, an interface, a program
+    /// or a primitive (§23.3.3). The actual of a checker instance is none
+    /// (§17.3).
+    fn connected_in(&self, instantiation: &SyntaxNode) -> Option<&'static str> {
+        let Some(type_node) = instantiation.child_node(PATH_EXPR) else {
+            return Some("a gate terminal connection");
+        };
+        let definition = *self.definitions.get(&path::identifier(&type_node)?)?;
+        match self.symbols[definition].kind {
+            SymbolKind::Element(element) => {
+                let kind = self.elements[element].kind;
+                (kind.is_instantiated() || kind == ElementKind::Primitive)
+                    .then_some("a port connection")
+            }
+            _ => None,
+        }
+    }
+
     /// What the text at `range` is part of, when that is a continuous
-    /// assignment, a net declaration assignment included (§10.3), or the
-    /// sensitivity list of an `always` procedure: the event control written
+    /// assignment, a net declaration assignment (§10.3) and a port or gate
+    /// terminal connection included, or the sensitivity list of an `always` procedure: the event control written
     /// before its statement. An event control within a statement is a
     /// procedural one.
     fn non_procedural_context(&self, file: FileId, range: TextRange) -> Option<&'static str> {
@@ -75,6 +99,8 @@ impl Builder {
             outer.start <= range.start && range.end <= outer.end
         };
         let mut node = self.files[file].parse.syntax();
+        // The innermost instantiation around the text.
+        let mut instantiation = None;
         while let Some(child) = node.children().find(|child| holds(child)) {
             match (node.kind(), child.kind()) {
                 (_, CONT_ASSIGN) => return Some("a continuous assignment"),
@@ -88,7 +114,13 @@ impl Builder {
                         return Some("a continuous assignment");
                     }
                 }
+                (INSTANTIATION, _) => instantiation = Some(node.clone()),
                 _ => {}
+            }
+            if child.kind() == PORT_CONNECTION {
+                if let Some(used_in) = instantiation.as_ref().and_then(|i| self.connected_in(i)) {
+                    return Some(used_in);
+                }
             }
             node = child;
         }
