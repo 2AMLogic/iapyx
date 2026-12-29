@@ -6,8 +6,8 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use iapyx::design::{Design, Found, InstanceId, PathId, TimingCheckId};
-use iapyx::elab::{elaborate, SourceFile};
+use iapyx::design::{Found, InstanceId, PathId, TimingCheckId};
+use iapyx::elab::{elaborate_for_sdf, SdfElaboration, SourceFile};
 use iapyx::sdf::{annotate, read, Corner, SdfFile, Transition};
 
 #[path = "differential_common/mod.rs"]
@@ -21,12 +21,12 @@ use oracle_scratch::Scratch;
 const T: usize = Transition::ZeroToOne as usize;
 const F: usize = Transition::OneToZero as usize;
 
-fn design(text: &str) -> Design {
+fn design(text: &str) -> SdfElaboration {
     let parse = iapyx_syntax::parse(text);
     assert!(parse.is_ok(), "{}", parse.render("t.v"));
-    let elaborated = elaborate(vec![SourceFile::new("t.v", parse)], None);
+    let elaborated = elaborate_for_sdf(vec![SourceFile::new("t.v", parse)], None);
     assert!(!elaborated.has_errors(), "{}", elaborated.render());
-    elaborated.design
+    elaborated
 }
 
 fn read_clean(text: &str) -> SdfFile {
@@ -35,21 +35,24 @@ fn read_clean(text: &str) -> SdfFile {
     file
 }
 
-fn instance(design: &Design, path: &str) -> InstanceId {
+fn instance(input: &SdfElaboration, path: &str) -> InstanceId {
+    let design = &input.design;
     match design.find(path) {
         Some(Found::Instance(instance)) => instance,
         _ => panic!("no instance {path}"),
     }
 }
 
-fn path(design: &Design, instance: InstanceId, text: &str) -> PathId {
+fn path(input: &SdfElaboration, instance: InstanceId, text: &str) -> PathId {
+    let design = &input.design;
     design
         .paths_of(instance)
         .find(|id| design.path_text(*id).starts_with(text))
         .unwrap_or_else(|| panic!("no path {text}"))
 }
 
-fn check(design: &Design, instance: InstanceId, text: &str) -> TimingCheckId {
+fn check(input: &SdfElaboration, instance: InstanceId, text: &str) -> TimingCheckId {
+    let design = &input.design;
     design
         .timing_checks_of(instance)
         .find(|id| design.timing_check_text(*id).starts_with(text))
@@ -369,6 +372,118 @@ fn design_value_lists_expand_by_table_30_2() {
     );
 }
 
+/// IEEE 1800 §30.5.1: a negative delay the design declares is zero, in the
+/// `x` delays derived from it and before an `INCREMENT` adds to it.
+#[test]
+fn a_negative_design_delay_is_zero() {
+    use Transition::*;
+    let design = design("`timescale 1ps/1ps\nmodule gate (output wire y, input wire a);\n    buf (y, a); specify (a => y) = (-3, 5); endspecify\nendmodule\nmodule top; wire y, a; gate u (.y(y), .a(a)); endmodule\n");
+    let top = instance(&design, "top");
+    let id = path(&design, instance(&design, "top.u"), "(a => y)");
+
+    let found = annotate(&design, &file(GATE_U, "", ""), top, Corner::Typ);
+    let delay = found.path(id).delay;
+    assert_eq!(delay[ZeroToOne as usize], Some(0));
+    assert_eq!(delay[OneToZero as usize], Some(5_000));
+    assert_eq!(delay[ZeroToX as usize], Some(0));
+    assert_eq!(delay[XToOne as usize], Some(0));
+    assert_eq!(delay[OneToX as usize], Some(5_000));
+    assert_eq!(delay[XToZero as usize], Some(5_000));
+
+    let increment = read_clean(
+        "(DELAYFILE (SDFVERSION \"3.0\") (DIVIDER .) (TIMESCALE 1ps)\n\
+         (CELL (CELLTYPE \"gate\") (INSTANCE u)\n\
+         (DELAY (INCREMENT (IOPATH a y (5) (5))))))\n",
+    );
+    let found = annotate(&design, &increment, top, Corner::Typ);
+    let delay = found.path(id).delay;
+    assert_eq!(delay[ZeroToOne as usize], Some(5_000));
+    assert_eq!(delay[OneToZero as usize], Some(10_000));
+}
+
+/// IEEE 1800 §30.5.1: a delay that becomes negative when it is evaluated
+/// again with an annotated specparam is zero too.
+#[test]
+fn a_negative_reevaluated_delay_is_zero() {
+    use Transition::*;
+    let design = design("`timescale 1ps/1ps\nmodule gate (output wire y, input wire a);\n    specparam D = 20;\n    buf (y, a); specify (a => y) = (D - 10, 5); endspecify\nendmodule\nmodule top; wire y, a; gate u (.y(y), .a(a)); endmodule\n");
+    let top = instance(&design, "top");
+    let id = path(&design, instance(&design, "top.u"), "(a => y)");
+
+    let found = delays(&design, top, "(LABEL (ABSOLUTE (D (3))))", Corner::Typ);
+    assert_eq!(found.warnings, []);
+    let delay = found.path(id).delay;
+    assert_eq!(delay[ZeroToOne as usize], Some(0));
+    assert_eq!(delay[ZeroToX as usize], Some(0));
+    assert_eq!(delay[OneToZero as usize], Some(5_000));
+}
+
+/// One path `(a => y)` of a module at the given timescale, annotated with
+/// `labels` in picoseconds: its rise delay.
+fn labelled_delay(timescale: &str, declared: &str, delay: &str, labels: &str) -> Option<i64> {
+    let input = design(&format!(
+        "`timescale {timescale}\nmodule gate (output wire y, input wire a);\n\
+         {declared}\nbuf (y, a); specify (a => y) = {delay}; endspecify\nendmodule\n\
+         module top; wire y, a; gate u (.y(y), .a(a)); endmodule\n"
+    ));
+    let top = instance(&input, "top");
+    let id = path(&input, instance(&input, "top.u"), "(a => y)");
+    let found = delays(&input, top, labels, Corner::Typ);
+    assert_eq!(found.warnings, [], "{declared} {labels}");
+    found.path(id).delay[Transition::ZeroToOne as usize]
+}
+
+/// A label keeps the width and sign elaboration gave an integral specparam.
+#[test]
+fn a_label_keeps_the_width_and_sign_of_the_specparam() {
+    let declared = "specparam D = 4'b0001;";
+    let of = |delay, labels| labelled_delay("1ps/1ps", declared, delay, labels);
+    for labels in ["(LABEL (INCREMENT (D (0))))", "(LABEL (ABSOLUTE (D (1))))"] {
+        assert_eq!(of("~D", labels), Some(14_000), "{labels}");
+        assert_eq!(of("$bits(D)", labels), Some(4_000), "{labels}");
+    }
+}
+
+/// An `INCREMENT` adds to the value an expression reads, and only the delay
+/// is rounded to the precision.
+#[test]
+fn an_increment_starts_from_the_typed_value_of_the_specparam() {
+    let real = |labels| labelled_delay("1ps/1ps", "specparam D = 1, E = D / 4.0;", "E * 4", labels);
+    assert_eq!(real("(LABEL (ABSOLUTE (D (3))))"), Some(3_000));
+    assert_eq!(
+        real("(LABEL (ABSOLUTE (D (3))) (INCREMENT (E (0))))"),
+        Some(3_000)
+    );
+    // 600 ps is 0.6 of the unit, which the range rounds to 1; 1.6 is 2.
+    let ranged = |labels| labelled_delay("1ns/1ps", "specparam [3:0] N = 0;", "N", labels);
+    assert_eq!(ranged("(LABEL (ABSOLUTE (N (600))))"), Some(1_000_000));
+    assert_eq!(
+        ranged("(LABEL (ABSOLUTE (N (600))) (INCREMENT (N (600))))"),
+        Some(2_000_000)
+    );
+}
+
+/// A whole number of module units keeps every bit, beyond what `f64` holds.
+#[test]
+fn a_whole_label_keeps_every_bit() {
+    let of = |delay, labels| labelled_delay("1fs/1fs", "specparam [63:0] D = 0;", delay, labels);
+    // The SDF timescale is 1 ps.
+    let label = "(LABEL (ABSOLUTE (D (9007199254740.993))))";
+    assert_eq!(of("D & 1", label), Some(1));
+    assert_eq!(of("D", label), Some(9_007_199_254_740_993));
+    let added = "(LABEL (ABSOLUTE (D (9007199254740.993))) (INCREMENT (D (0.002))))";
+    assert_eq!(of("D", added), Some(9_007_199_254_740_995));
+}
+
+/// A value too large for an integral specparam is truncated and reported.
+#[test]
+fn a_label_that_does_not_fit_its_specparam_warns() {
+    let (input, top, u) = gate("specify specparam D = 4'b0001; (a[0] => y[0]) = D; endspecify");
+    let found = delays(&input, top, "(LABEL (ABSOLUTE (D (20))))", Corner::Typ);
+    assert_eq!(found.path(path(&input, u, "(a[0]")).delay[T], Some(4_000));
+    assert_eq!(found.warnings.len(), 1, "{:?}", found.warnings);
+}
+
 /// SDF 3.0 §3-27, §3-28, §3-33; IEEE 1364-2001 §16.2.2, Table 63: a timing
 /// check entry matches by type, terminals, edges and conditions.
 #[test]
@@ -434,14 +549,15 @@ fn timing_checks_match_by_type_terminals_edges_and_conditions() {
 /// zero (SDF 3.0 §3-30).
 #[test]
 fn setuphold_annotates_both_limits_and_its_conditions_match() {
-    let design = design("`timescale 1ps/1ps\nmodule dffc (output reg q, input wire d, input wire clk, input wire en);\n    reg notif;\n    always @(posedge clk) q <= d;\n    specify\n        $setuphold(posedge clk &&& en, d &&& en, 1, 2);\n        $setuphold(posedge clk, d, 3, 4, notif, en, en);\n    endspecify\nendmodule\nmodule top; reg d, clk, en; wire q; dffc u (.q(q), .d(d), .clk(clk), .en(en)); endmodule\n");
-    let top = instance(&design, "top");
-    let checks: Vec<TimingCheckId> = design
-        .timing_checks_of(instance(&design, "top.u"))
+    let input = design("`timescale 1ps/1ps\nmodule dffc (output reg q, input wire d, input wire clk, input wire en);\n    reg notif;\n    always @(posedge clk) q <= d;\n    specify\n        $setuphold(posedge clk &&& en, d &&& en, 1, 2);\n        $setuphold(posedge clk, d, 3, 4, notif, en, en);\n    endspecify\nendmodule\nmodule top; reg d, clk, en; wire q; dffc u (.q(q), .d(d), .clk(clk), .en(en)); endmodule\n");
+    let top = instance(&input, "top");
+    let checks: Vec<TimingCheckId> = input
+        .design
+        .timing_checks_of(instance(&input, "top.u"))
         .collect();
     let (first, second) = (checks[0], checks[1]);
     let found = annotate(
-        &design,
+        &input,
         &file(U, "", "(SETUPHOLD (COND en d) (COND en (posedge clk)) (10) (20)) (SETUP d (posedge clk) (30))"),
         top,
         Corner::Typ,
@@ -454,7 +570,7 @@ fn setuphold_annotates_both_limits_and_its_conditions_match() {
     assert_eq!(found.check(second).limits, [Some(30_000), Some(4_000)]);
 
     let found = annotate(
-        &design,
+        &input,
         &file(
             U,
             "",
@@ -470,7 +586,7 @@ fn setuphold_annotates_both_limits_and_its_conditions_match() {
     assert_eq!(found.check(second).limits, [Some(11_000), Some(21_000)]);
 
     let found = annotate(
-        &design,
+        &input,
         &file(U, "", "\n  (SETUPHOLD d (posedge clk) (-30) (20))"),
         top,
         Corner::Typ,
@@ -604,10 +720,10 @@ fn a_wrong_instance_a_wrong_port_and_a_wrong_condition_warn() {
 /// a `PORT` is a delay at the load alone.
 #[test]
 fn interconnect_matches_its_source_and_its_load() {
-    let design = design("`timescale 1ps/1ps\nmodule drv (output wire y, input wire a);\n    assign y = a;\n    specify (a => y) = (0); endspecify\nendmodule\nmodule ld (input wire b, input wire clk);\n    specify $setup(b, posedge clk, 0); endspecify\nendmodule\nmodule top;\n    wire y, b, clk, a;\n    drv d (.y(y), .a(a));\n    ld l (.b(y), .clk(clk));\nendmodule\n");
-    let top = instance(&design, "top");
-    let d = instance(&design, "top.d");
-    let l = instance(&design, "top.l");
+    let input = design("`timescale 1ps/1ps\nmodule drv (output wire y, input wire a);\n    assign y = a;\n    specify (a => y) = (0); endspecify\nendmodule\nmodule ld (input wire b, input wire clk);\n    specify $setup(b, posedge clk, 0); endspecify\nendmodule\nmodule top;\n    wire y, b, clk, a;\n    drv d (.y(y), .a(a));\n    ld l (.b(y), .clk(clk));\nendmodule\n");
+    let top = instance(&input, "top");
+    let d = instance(&input, "top.d");
+    let l = instance(&input, "top.l");
     let divider = |delays: &str| {
         read_clean(&format!(
             "(DELAYFILE (SDFVERSION \"3.0\") (DIVIDER /) (TIMESCALE 1ps)\n\
@@ -616,7 +732,7 @@ fn interconnect_matches_its_source_and_its_load() {
         ))
     };
     let found = annotate(
-        &design,
+        &input,
         &divider("(INTERCONNECT d/y l/b (10) (15)) (PORT l/clk (5))"),
         top,
         Corner::Typ,
@@ -624,6 +740,7 @@ fn interconnect_matches_its_source_and_its_load() {
     assert_eq!(found.warnings, []);
     assert_eq!((found.counts.interconnect, found.counts.port), (1, 1));
     assert_eq!(found.interconnects.len(), 2);
+    let design = &input.design;
     let d_y = iapyx::sdf::PortRef {
         instance: d,
         object: design
@@ -651,7 +768,7 @@ fn interconnect_matches_its_source_and_its_load() {
 
     // A source that is not an output port matches nothing (SDF 3.0 §3-22).
     let found = annotate(
-        &design,
+        &input,
         &divider("(INTERCONNECT l/b d/y (1))"),
         top,
         Corner::Typ,
@@ -665,7 +782,7 @@ fn interconnect_matches_its_source_and_its_load() {
 
     // `PORT` with `INTERCONNECT` on one port is reported (SDF 3.0 §3-23).
     let found = annotate(
-        &design,
+        &input,
         &divider("(PORT l/b (1)) (INTERCONNECT d/y l/b (2))"),
         top,
         Corner::Typ,
@@ -725,7 +842,7 @@ fn pulse_limits_come_from_pathpulse_percent_and_delvals() {
     assert_eq!(found.path(simple).reject, [None; 12]);
 }
 /// The design and its instance `top.u`, a `gate` with the body given.
-fn gate(body: &str) -> (Design, InstanceId, InstanceId) {
+fn gate(body: &str) -> (SdfElaboration, InstanceId, InstanceId) {
     let design = design(&format!(
         "`timescale 1ps/1ps\nmodule gate (output wire [1:0] y, input wire [1:0] a, input wire en);\n\
          {body}\nendmodule\n\
@@ -736,7 +853,12 @@ fn gate(body: &str) -> (Design, InstanceId, InstanceId) {
     (design, top, u)
 }
 
-fn delays(design: &Design, top: InstanceId, sdf: &str, corner: Corner) -> iapyx::sdf::Annotation {
+fn delays(
+    design: &SdfElaboration,
+    top: InstanceId,
+    sdf: &str,
+    corner: Corner,
+) -> iapyx::sdf::Annotation {
     let file = read_clean(&format!(
         "(DELAYFILE (SDFVERSION \"3.0\") (DIVIDER .) (TIMESCALE 1ps)\n\
          (CELL (CELLTYPE \"gate\") (INSTANCE u)\n{sdf}))\n"
@@ -761,28 +883,242 @@ fn design_delays_are_the_constant_evaluators() {
     }
 }
 
-/// IEEE 1364-2001 §16.2.3: a delay that is an annotated specparam takes its
-/// new value; one computed from it is reported as not re-evaluated.
+/// IEEE 1364-2001 §16.2.3: an expression that reads an annotated specparam,
+/// directly or through other specparams, is evaluated with the new value.
 #[test]
 fn a_label_reaches_the_delays_that_read_the_specparam() {
-    let (design, top, u) = gate(
-        "specify specparam D = 1; specparam E = D; (a[0] => y[0]) = D; \
-         (a[1] => y[1]) = D * 2; (en => y[0]) = E; endspecify",
+    let (input, top, u) = gate(
+        "specify specparam D = 1; specparam E = D; specparam G = E + 1; \
+         (a[0] => y[0]) = D; (a[1] => y[1]) = D * 2; (en => y[0]) = E; \
+         (en => y[1]) = G; endspecify",
     );
-    let found = delays(&design, top, "(LABEL (ABSOLUTE (D (5))))", Corner::Typ);
-    assert_eq!(found.path(path(&design, u, "(a[0]")).delay[T], Some(5_000));
-    assert_eq!(found.path(path(&design, u, "(a[1]")).delay[T], None);
-    assert_eq!(found.path(path(&design, u, "(en")).delay[T], None);
-    assert_eq!(found.warnings.len(), 2, "{:?}", warnings(&found));
+    let delay = |found: &iapyx::sdf::Annotation, text| found.path(path(&input, u, text)).delay[T];
+    let all = |found: &iapyx::sdf::Annotation| {
+        ["(a[0]", "(a[1]", "(en => y[0]", "(en => y[1]"].map(|text| delay(found, text))
+    };
+    let before = input.design.paths().to_vec();
+    let found = delays(&input, top, "(LABEL (ABSOLUTE (D (5))))", Corner::Typ);
+    assert_eq!(found.warnings, []);
+    assert_eq!(all(&found), [5_000, 10_000, 5_000, 6_000].map(Some));
+
+    let found = delays(&input, top, "(LABEL (INCREMENT (D (4))))", Corner::Typ);
+    assert_eq!(all(&found), [5_000, 10_000, 5_000, 6_000].map(Some));
+
+    // An increment of a dependent specparam adds to what it evaluates to
+    // with the labels before it.
+    let found = delays(
+        &input,
+        top,
+        "(LABEL (ABSOLUTE (D (5))) (INCREMENT (E (2))))",
+        Corner::Typ,
+    );
+    assert_eq!(found.warnings, []);
+    assert_eq!(all(&found), [5_000, 10_000, 7_000, 8_000].map(Some));
 
     // An explicit delay wins over the label.
     let found = delays(
-        &design,
+        &input,
         top,
-        "(DELAY (ABSOLUTE (IOPATH a[0] y[0] (9)))) (LABEL (ABSOLUTE (D (5))))",
+        "(DELAY (ABSOLUTE (IOPATH a[1] y[1] (9)))) (LABEL (ABSOLUTE (D (5))))",
         Corner::Typ,
     );
-    assert_eq!(found.path(path(&design, u, "(a[0]")).delay[T], Some(9_000));
+    assert_eq!(delay(&found, "(a[1]"), Some(9_000));
+    assert_eq!(delay(&found, "(en => y[0]"), Some(5_000));
+
+    // The design is not changed.
+    assert_eq!(input.design.paths(), before);
+    assert_eq!(
+        all(&delays(&input, top, "", Corner::Typ)),
+        [1, 2, 1, 2].map(|d| Some(d * 1_000))
+    );
+}
+
+/// A failed increment overrides the declaration until another label replaces
+/// it, including when an expression reads a second label with a known value.
+#[test]
+fn an_unknown_label_stays_unknown_when_its_initializer_becomes_known_again() {
+    let (design, top, u) = gate(
+        "specify specparam D = 1, M = 8 / D; specparam N = M + 1; \
+         (a[0] => y[0]) = M + D; (a[1] => y[1]) = D + M; \
+         (en => y[0]) = N; (en => y[1]) = D; endspecify",
+    );
+    let labels = "(ABSOLUTE (D (0))) (INCREMENT (M (1))) (ABSOLUTE (D (4)))";
+    let found = delays(&design, top, &format!("(LABEL {labels})"), Corner::Typ);
+    for text in ["(a[0]", "(a[1]", "(en => y[0]"] {
+        assert_eq!(found.path(path(&design, u, text)).delay[T], None, "{text}");
+    }
+    assert_eq!(
+        found.path(path(&design, u, "(en => y[1]")).delay[T],
+        Some(4_000)
+    );
+    assert!(found
+        .warnings
+        .iter()
+        .any(|warning| warning.message.contains("increment of M")));
+
+    // Incrementing a reader of M also leaves it unknown, even if M is
+    // subsequently replaced with a known value.
+    let found = delays(
+        &design,
+        top,
+        &format!("(LABEL {labels} (INCREMENT (N (1))) (ABSOLUTE (M (7))))"),
+        Corner::Typ,
+    );
+    assert_eq!(found.path(path(&design, u, "(en => y[0]")).delay[T], None);
+
+    let found = delays(
+        &design,
+        top,
+        &format!("(LABEL {labels} (ABSOLUTE (M (7))))"),
+        Corner::Typ,
+    );
+    assert_eq!(found.path(path(&design, u, "(a[0]")).delay[T], Some(11_000));
+    assert_eq!(
+        found.path(path(&design, u, "(en => y[0]")).delay[T],
+        Some(8_000)
+    );
+}
+
+/// A function body that reads a specparam's value already has an elaboration
+/// diagnostic, before an SDF file can change the delay.
+#[test]
+fn a_constant_function_body_cannot_hide_a_specparam_value_read() {
+    for (module, specify) in [("specparam D = 1;", ""), ("", "specparam D = 1;")] {
+        let text = format!(
+            "module m(input a, output y); {module}
+                   function integer f(); f = D; endfunction
+                   specify {specify} (a => y) = f(); endspecify endmodule"
+        );
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(&text);
+        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+        let input = elaborate_for_sdf(vec![SourceFile::new("m.sv", parse)], None);
+        assert!(input.has_errors());
+        let diagnostics = input.render();
+        assert!(
+            diagnostics.contains(
+                "`D` is a specparam: its value is unavailable in this constant expression"
+            ),
+            "{diagnostics}"
+        );
+    }
+}
+
+/// The annotated values are read with the semantics of elaboration: several
+/// in one expression, `min:typ:max` at the corner, parameters, the range of a
+/// specparam, a constant function, integer and real arithmetic.
+#[test]
+fn a_reevaluated_expression_has_the_semantics_of_elaboration() {
+    let (design, top, u) = gate(
+        "parameter P = 3; \
+         function integer twice(input integer v); twice = v * 2; endfunction \
+         specify specparam D = 1, F = 2; specparam [3:0] N = 1; specparam R = 1.0; \
+         specparam M = D + 1 : D + 2 : D + 3; \
+         (a[0] => y[0]) = D * P + F; (a[1] => y[1]) = M; \
+         (en => y[0]) = N + 0; (en => y[1]) = twice(D) + D / 2; \
+         (a[0] => y[1]) = R / 2; (a[1] => y[0]) = N; endspecify",
+    );
+    let sdf = "(LABEL (ABSOLUTE (D (5)) (F (7)) (N (18)) (R (5))))";
+    for (corner, mintypmax) in [(Corner::Min, 6), (Corner::Typ, 7), (Corner::Max, 8)] {
+        let found = delays(&design, top, sdf, corner);
+        assert_eq!(found.warnings, []);
+        for (text, expected) in [
+            ("(a[0] => y[0]", 22_000),
+            ("(a[1] => y[1]", mintypmax * 1_000),
+            ("(en => y[0]", 2_000),
+            ("(en => y[1]", 12_000),
+            ("(a[0] => y[1]", 3_000),
+            ("(a[1] => y[0]", 2_000),
+        ] {
+            let delay = found.path(path(&design, u, text)).delay[T];
+            assert_eq!(delay, Some(expected), "{text} {corner:?}");
+        }
+    }
+}
+
+/// Timing check limits, the `$width` threshold and the `PATHPULSE$` limits
+/// that depend on an annotated specparam are evaluated again, and an explicit
+/// entry still wins.
+#[test]
+fn a_label_reaches_checks_thresholds_and_pulse_limits() {
+    let (design, top, u) = gate(
+        "specify specparam D = 1; specparam E = D + 1; \
+         specparam PATHPULSE$ = (D * 2, E * 3); (en => y[0]) = 20; \
+         $setup(a[0], posedge en, D * 3); $hold(posedge en, a[0], E); \
+         $width(posedge en, D * 4, E - 1); endspecify",
+    );
+    let label = "(LABEL (ABSOLUTE (D (5))))";
+    let found = delays(&design, top, label, Corner::Typ);
+    assert_eq!(found.warnings, []);
+    let pulse = found.path(path(&design, u, "(en"));
+    assert_eq!(
+        (pulse.reject[T], pulse.error[T]),
+        (Some(10_000), Some(18_000))
+    );
+    let limits =
+        |found: &iapyx::sdf::Annotation, text| found.check(check(&design, u, text)).clone();
+    assert_eq!(limits(&found, "$setup").limits, [Some(15_000)]);
+    assert_eq!(limits(&found, "$hold").limits, [Some(6_000)]);
+    assert_eq!(limits(&found, "$width").limits, [Some(20_000)]);
+    assert_eq!(limits(&found, "$width").threshold, Some(5_000));
+
+    let found = delays(
+        &design,
+        top,
+        &format!("(TIMINGCHECK (SETUP a[0] (posedge en) (9))) (DELAY (PATHPULSE (3) (4))) {label}"),
+        Corner::Typ,
+    );
+    assert_eq!(found.warnings, []);
+    assert_eq!(limits(&found, "$setup").limits, [Some(9_000)]);
+    let pulse = found.path(path(&design, u, "(en"));
+    assert_eq!(
+        (pulse.reject[T], pulse.error[T]),
+        (Some(3_000), Some(4_000))
+    );
+}
+
+/// Each instance is read with its own parameters and labels, a label value
+/// with a fraction of the unit is a real, and an expression with no value
+/// under the labels is unknown with a warning.
+#[test]
+fn a_label_is_read_in_its_own_instance_and_unit() {
+    let design = design(
+        "`timescale 1ns/1ps
+module gate #(parameter P = 1) (output wire y, z, input wire a);
+    specparam D = 1;
+    specify (a => y) = D * P; (a => z) = 8 / D; endspecify
+endmodule
+module top;
+    wire a, y, z, v, w;
+    gate u (.y(y), .z(z), .a(a));
+    gate #(.P(4)) s (.y(v), .z(w), .a(a));
+endmodule
+",
+    );
+    let top = instance(&design, "top");
+    let annotated = |sdf: &str| {
+        let file = read_clean(&format!(
+            "(DELAYFILE (SDFVERSION \"3.0\") (DIVIDER .) (TIMESCALE 1ps)\n{sdf})\n"
+        ));
+        annotate(&design, &file, top, Corner::Typ)
+    };
+    let delays = |found: &iapyx::sdf::Annotation, name: &str| {
+        let gate = instance(&design, name);
+        ["(a => y)", "(a => z)"].map(|text| found.path(path(&design, gate, text)).delay[T])
+    };
+    let found = annotated(
+        "(CELL (CELLTYPE \"gate\") (INSTANCE u) (LABEL (ABSOLUTE (D (2500)))))
+         (CELL (CELLTYPE \"gate\") (INSTANCE s) (LABEL (ABSOLUTE (D (2000)))))",
+    );
+    assert_eq!(found.warnings, []);
+    assert_eq!(delays(&found, "top.u"), [Some(2_500_000), Some(3_200_000)]);
+    assert_eq!(delays(&found, "top.s"), [Some(8_000_000), Some(4_000_000)]);
+
+    // An integer divided by zero is unknown.
+    let found = annotated("(CELL (CELLTYPE \"gate\") (INSTANCE u) (LABEL (ABSOLUTE (D (0)))))");
+    assert_eq!(delays(&found, "top.u"), [Some(0), None]);
+    assert_eq!(delays(&found, "top.s"), [Some(4_000_000), Some(8_000_000)]);
+    assert_eq!(found.warnings.len(), 1, "{:?}", warnings(&found));
+    assert!(found.warnings[0].message.contains("has no value"));
 }
 
 /// A selected terminal matches the paths that share a bit with it, and a
@@ -874,7 +1210,11 @@ fn recovery_removal_and_recrem_match_the_control_first() {
 }
 
 /// The limits of the check of `top.u` whose text starts with `prefix`.
-fn limits_of(design: &Design, found: &iapyx::sdf::Annotation, prefix: &str) -> Vec<Option<i64>> {
+fn limits_of(
+    design: &SdfElaboration,
+    found: &iapyx::sdf::Annotation,
+    prefix: &str,
+) -> Vec<Option<i64>> {
     found
         .check(check(design, instance(design, "top.u"), prefix))
         .limits
@@ -883,7 +1223,7 @@ fn limits_of(design: &Design, found: &iapyx::sdf::Annotation, prefix: &str) -> V
 
 /// A `gate` cell of `top.u` with the timing checks given, annotated with the
 /// `TIMINGCHECK` section given.
-fn annotated(body: &str, sdf: &str) -> (Design, iapyx::sdf::Annotation) {
+fn annotated(body: &str, sdf: &str) -> (SdfElaboration, iapyx::sdf::Annotation) {
     let design = design(&format!(
         "`timescale 1ps/1ps\nmodule gate (input wire d, input wire clk, input wire rst, input wire en);\n\
          reg notif;\n    specify {body} endspecify\nendmodule\n\
@@ -1188,8 +1528,9 @@ fn pulse_limits_are_independent() {
 /// one arc, and an entry for one bit keeps what another gave the next.
 #[test]
 fn an_iopath_selects_arcs_of_a_path() {
-    let (design, top, u) = gate("specify (a => y) = 1; endspecify");
-    let id = path(&design, u, "(a => y)");
+    let (input, top, u) = gate("specify (a => y) = 1; endspecify");
+    let id = path(&input, u, "(a => y)");
+    let design = &input.design;
     let object = |name| {
         design
             .lookup(design.instance(u).scope.unwrap(), name)
@@ -1197,7 +1538,7 @@ fn an_iopath_selects_arcs_of_a_path() {
     };
     let (a, y) = (object("a"), object("y"));
     let found = delays(
-        &design,
+        &input,
         top,
         "(DELAY (ABSOLUTE (IOPATH a[0] y[1] (9))))",
         Corner::Typ,
@@ -1205,7 +1546,7 @@ fn an_iopath_selects_arcs_of_a_path() {
     assert_eq!((found.counts.iopath, found.warnings.len()), (0, 1));
 
     let found = delays(
-        &design,
+        &input,
         top,
         "(DELAY (ABSOLUTE (IOPATH a[0] y[0] (2)) (IOPATH a[1] y[1] (3))))",
         Corner::Typ,
@@ -1220,20 +1561,23 @@ fn an_iopath_selects_arcs_of_a_path() {
 /// every entry of a cell without an instance is reported where it stands.
 #[test]
 fn names_are_looked_up_in_the_scope_the_path_reaches() {
-    let design =
+    let input =
         design("`timescale 1ps/1ps\nmodule top; wire x; if (1) begin : G wire x; end endmodule\n");
-    let top = instance(&design, "top");
+    let top = instance(&input, "top");
     let cell = |instance: &str, delays: &str| {
         let file = read_clean(&format!(
             "(DELAYFILE (SDFVERSION \"3.0\") (DIVIDER .) (TIMESCALE 1ps)\n\
              (CELL (CELLTYPE \"top\") (INSTANCE {instance})\n(DELAY (ABSOLUTE {delays}))))\n"
         ));
-        annotate(&design, &file, top, Corner::Typ)
+        annotate(&input, &file, top, Corner::Typ)
     };
     let found = cell("", "(NETDELAY G.x (9))");
     assert_eq!(found.warnings, []);
-    let block = design.object(found.interconnects[0].load.object).scope;
-    assert_ne!(Some(block), design.instance(top).scope);
+    let block = input
+        .design
+        .object(found.interconnects[0].load.object)
+        .scope;
+    assert_ne!(Some(block), input.design.instance(top).scope);
 
     let found = cell("nowhere", "(NETDELAY x (1))\n(NETDELAY x (2))");
     let lines: Vec<usize> = warnings(&found).iter().map(|found| found.0).collect();
@@ -1353,7 +1697,8 @@ fn the_corpus_designs_annotate_without_a_warning() {
             corpus("gates.v"),
             corpus(&format!("{directory}/{base}.v"))
         );
-        let design = design(&text);
+        let input = design(&text);
+        let design = &input.design;
         let top = design
             .roots()
             .iter()
@@ -1361,7 +1706,7 @@ fn the_corpus_designs_annotate_without_a_warning() {
             .find(|root| design.instance_path(*root) == base)
             .unwrap();
         let sdf = corpus(&format!("{directory}/{base}.sdf"));
-        let found = annotate(&design, &read_clean(&sdf), top, Corner::Typ);
+        let found = annotate(&input, &read_clean(&sdf), top, Corner::Typ);
         assert_eq!(found.warnings, [], "{directory}");
         assert_eq!(found.counts.iopath, iopath, "{directory}");
         assert_eq!(found.counts.interconnect, interconnect, "{directory}");
@@ -1389,19 +1734,19 @@ fn the_corpus_designs_annotate_without_a_warning() {
                 .unwrap()
         };
         let flop = first_of("g_dff");
-        let id = path(&design, flop, "(posedge clk =>");
+        let id = path(&input, flop, "(posedge clk =>");
         assert_eq!(
             (found.path(id).delay[T], found.path(id).delay[F]),
             (Some(80_000), Some(90_000)),
             "{directory}"
         );
         assert_eq!(
-            found.check(check(&design, flop, "$setup")).limits,
+            found.check(check(&input, flop, "$setup")).limits,
             [Some(20_000)],
             "{directory}"
         );
         assert_eq!(
-            found.check(check(&design, flop, "$width")).limits,
+            found.check(check(&input, flop, "$width")).limits,
             [Some(100_000)],
             "{directory}"
         );

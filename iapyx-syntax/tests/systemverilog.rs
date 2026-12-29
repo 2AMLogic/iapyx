@@ -7264,7 +7264,10 @@ fn an_omitted_end_label_is_not_the_declared_name() {
         .collect();
     assert_eq!(labels, [None, Some("D".to_owned())]);
 
-    let parsed = ok("module m(input clk, a, b);\n\
+    // The labels of the unnamed clocking blocks are reported, and are kept
+    // in the tree all the same.
+    let parsed = parse_systemverilog(
+        "module m(input clk, a, b);\n\
          sequence s; a; endsequence\n sequence s2; a; endsequence : s2\n\
          property p; a; endproperty\n property p2; a; endproperty : p2\n\
          clocking cb @(posedge clk); endclocking\n\
@@ -7273,7 +7276,13 @@ fn an_omitted_end_label_is_not_the_declared_name() {
          global clocking @(posedge clk); endclocking : trailing\n\
          covergroup g @(posedge clk); endgroup\n\
          covergroup g2 @(posedge clk); endgroup : g2\n\
-         endmodule\n");
+         endmodule\n",
+    );
+    assert_eq!(
+        parsed.render("m.sv"),
+        "m.sv:8:48: error: a closing label requires a named clocking block\n\
+         m.sv:9:47: error: a closing label requires a named clocking block\n"
+    );
     let sequences: Vec<_> = parsed
         .syntax()
         .descendants()
@@ -11191,4 +11200,49 @@ fn a_delay_of_ieee_1800_that_is_an_expression_requires_parentheses() {
     // `#1step` is a clocking skew alone (§14.4).
     let parsed = parse_systemverilog("module m; initial #1step q = 1; endmodule");
     assert!(!parsed.is_ok());
+}
+
+#[test]
+fn a_closing_label_of_an_unnamed_generate_or_clocking_block_is_reported() {
+    // A label repeats the name of the block it closes (A.4.2, A.6.11), and a
+    // block written without a name has none to repeat.
+    for (item, block) in [
+        ("if (1) begin end : other", "generate block"),
+        ("if (1) begin : g end else begin end : g", "generate block"),
+        (
+            "case (1) default: begin end : other endcase",
+            "generate block",
+        ),
+        (
+            "for (genvar i = 0; i < 2; i++) begin end : other",
+            "generate block",
+        ),
+        ("generate begin end : other endgenerate", "generate block"),
+        (
+            "if (1) begin : g if (1) begin end : g end",
+            "generate block",
+        ),
+        ("if (1) begin end : \\other ", "generate block"),
+        (
+            "default clocking @(posedge c); endclocking : other",
+            "clocking block",
+        ),
+        (
+            "global clocking @(posedge c); endclocking : other",
+            "clocking block",
+        ),
+    ] {
+        let source = format!("module m;\n{item}\nendmodule\n");
+        let column = item.rfind(" : ").unwrap() + 4;
+        let parsed = parse_systemverilog(&source);
+        assert_eq!(
+            parsed.render("m.sv"),
+            format!("m.sv:2:{column}: error: a closing label requires a named {block}\n"),
+            "{item}"
+        );
+        assert_eq!(parsed.syntax().text(), source);
+    }
+    // Either spelling of the opening name names the block.
+    ok("module m; if (1) g : begin end : g if (1) begin : h end : h endmodule");
+    ok("module m; default clocking cb @(posedge c); endclocking : cb endmodule");
 }

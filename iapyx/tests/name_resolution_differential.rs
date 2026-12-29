@@ -7589,6 +7589,11 @@ fn class_member_access_agrees_with_verilator() {
     let ours_hidden = |member: &str, qualifier: &str, owner: &str| {
         format!("`{member}` is `{qualifier}` in the class `{owner}`")
     };
+    let ours_static_init = |member: &str, what: &str, verb: &str, text: &str| {
+        format!(
+            "`{member}` is a {what} of the class `C` that is not static, so the initializer of the static property `y` does not {verb} it without an object ({text})"
+        )
+    };
     let ours_reads = |member: &str, owner: &str, method: &str| {
         format!(
             "`{member}` is a property of the class `{owner}` that is not static, so the static method `{method}` does not read it without an object"
@@ -8206,6 +8211,27 @@ fn class_member_access_agrees_with_verilator() {
         (
             "static_property_initializer_reads_nonstatic_property",
             declared("class C; int x = 2; static int y = x + 1; endclass\n"),
+            // Verilator accepts the read; no object holds `x` there (§8.9).
+            (Vec::new(), vec![ours_static_init("x", "property", "read", "x")]),
+        ),
+        (
+            "static_property_initializer_reads_this",
+            declared("class C; int x = 2; static int y = this.x; endclass\n"),
+            (Vec::new(), vec![ours_static_init("x", "property", "read", "this.x")]),
+        ),
+        (
+            "static_property_initializer_calls_nonstatic_method",
+            declared("class C; function int f(); return 1; endfunction static int y = f(); endclass\n"),
+            refused(calls("f"), ours_static_init("f", "method", "call", "f")),
+        ),
+        (
+            "static_property_initializer_calls_this_method",
+            declared("class C; function int f(); return 1; endfunction static int y = this.f(); endclass\n"),
+            refused(calls("f"), ours_static_init("f", "method", "call", "this.f")),
+        ),
+        (
+            "static_property_initializer_reads_static_members",
+            declared("class C; static int s = 2; static function int g(); return 1; endfunction static int y = s + g() + this.s; endclass\n"),
             accepted.clone(),
         ),
         (
@@ -11407,6 +11433,58 @@ fn end_labels_of_verification_constructs_follow_the_standard() {
             },
         ],
     );
+}
+
+/// A generate block and a clocking block written without a name have none for
+/// a closing label to repeat (IEEE 1800 A.4.2, A.6.11), which the parser
+/// reports. Verilator 5.054 refuses the label of a generate block and accepts
+/// that of a clocking block.
+#[test]
+fn end_labels_of_unnamed_blocks_follow_the_standard() {
+    let references = references();
+    let work = Scratch::new("iapyx-names", "unnamed-end-labels");
+    let clocking = |qualifier: &str| {
+        format!(
+            "module top; logic c; {qualifier} clocking @(posedge c); endclocking : other endmodule\n"
+        )
+    };
+    let probes = [
+        (
+            "module top; if (1) begin end : other endmodule\n".to_owned(),
+            "Unnamed block must not have end label",
+            "syntax error, unexpected ':'",
+            "a closing label requires a named generate block",
+        ),
+        (
+            clocking("default"),
+            "syntax error",
+            "",
+            "a closing label requires a named clocking block",
+        ),
+        (
+            clocking("global"),
+            "syntax error",
+            "",
+            "a closing label requires a named clocking block",
+        ),
+    ];
+    for (index, (program, from_iverilog, from_verilator, from_us)) in probes.iter().enumerate() {
+        let parsed = Language::SystemVerilog.parse(program);
+        assert!(parsed.render("top.sv").contains(from_us), "{program}");
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let (verdict, expected) = match *simulator {
+                "iverilog" => (iverilog(&source, work.path(), index), from_iverilog),
+                _ => (verilator(&source), from_verilator),
+            };
+            let as_expected = match &verdict {
+                Ok(()) => expected.is_empty(),
+                Err(error) => !expected.is_empty() && error.contains(expected),
+            };
+            assert!(as_expected, "{program}: {simulator} {version} {verdict:?}");
+        }
+    }
 }
 
 /// `default clocking name;` selects a clocking block (IEEE 1800 §14.11).
@@ -15663,10 +15741,87 @@ fn virtual_interface_disagreements_with_verilator_follow_the_standard() {
     // does not read through a virtual interface. A typedef names the type
     // a virtual interface declaration selects, the modport included
     // (§6.18, §25.9), which Verilator loses.
+    // The components reached through a virtual interface are used in
+    // procedural statements alone (§25.9), and Verilator reads one in a
+    // continuous assignment, in a sensitivity list and in a port or gate
+    // terminal connection (§23.3.3).
     let programs: &[(&str, &str, &[&str], &[&str])] = &[
         (
+            "a_component_in_a_continuous_assignment",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; wire w; assign w = vif.x; endmodule\n",
+            &[],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a continuous assignment (§25.9) (vif.x)"],
+        ),
+        (
+            "a_component_in_a_net_declaration_assignment",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; wire w = vif.x; endmodule\n",
+            &[],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a continuous assignment (§25.9) (vif.x)"],
+        ),
+        (
+            "a_component_in_a_sensitivity_list",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic y; always @(vif.x) y = 1; endmodule\n",
+            &[],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.x)"],
+        ),
+        (
+            "a_component_connected_to_a_port",
+            concat!(
+                "interface bus; logic a, b; endinterface\n",
+                "module sub(input logic i, output logic o); assign o = i; endmodule\n",
+                "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive\n",
+                "module top; virtual bus vif; logic c; wire w; sub s(.i(vif.a), .o(w)); endmodule\n",
+            ),
+            &[],
+            &["`a` is reached through a virtual interface, whose components shall not be used in a port connection (§25.9) (vif.a)"],
+        ),
+        (
+            "a_component_an_output_port_drives",
+            concat!(
+                "interface bus; logic a, b; endinterface\n",
+                "module sub(input logic i, output logic o); assign o = i; endmodule\n",
+                "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive\n",
+                "module top; virtual bus vif; logic c; wire w; sub s(.i(c), .o(vif.b)); endmodule\n",
+            ),
+            &[],
+            &["`b` is reached through a virtual interface, whose components shall not be used in a port connection (§25.9) (vif.b)"],
+        ),
+        (
+            "a_component_connected_to_a_primitive",
+            concat!(
+                "interface bus; logic a, b; endinterface\n",
+                "module sub(input logic i, output logic o); assign o = i; endmodule\n",
+                "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive\n",
+                "module top; virtual bus vif; logic c; wire w; inv g(w, vif.a); endmodule\n",
+            ),
+            &[],
+            &["`a` is reached through a virtual interface, whose components shall not be used in a port connection (§25.9) (vif.a)"],
+        ),
+        (
+            "a_component_connected_to_a_gate_terminal",
+            concat!(
+                "interface bus; logic a, b; endinterface\n",
+                "module sub(input logic i, output logic o); assign o = i; endmodule\n",
+                "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive\n",
+                "module top; virtual bus vif; logic c; wire w; and g(w, vif.a, c); endmodule\n",
+            ),
+            &[],
+            &["`a` is reached through a virtual interface, whose components shall not be used in a gate terminal connection (§25.9) (vif.a)"],
+        ),
+        (
+            "a_component_a_gate_drives",
+            concat!(
+                "interface bus; logic a, b; endinterface\n",
+                "module sub(input logic i, output logic o); assign o = i; endmodule\n",
+                "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive\n",
+                "module top; virtual bus vif; logic c; wire w; not (vif.b, c); endmodule\n",
+            ),
+            &[],
+            &["`b` is reached through a virtual interface, whose components shall not be used in a gate terminal connection (§25.9) (vif.b)"],
+        ),
+        (
             "a_virtual_interface_as_an_interface_item",
-            "interface bus; logic x; endinterface\ninterface other; virtual bus vif; logic y; assign y = vif.x; endinterface\nmodule top; other o(); initial $display(o.y); endmodule\n",
+            "interface bus; logic x; endinterface\ninterface other; virtual bus vif; logic y; initial y = vif.x; endinterface\nmodule top; other o(); initial $display(o.y); endmodule\n",
             &[],
             &["`vif` is a virtual interface of `bus`; a virtual interface shall not be used as an item of an interface (§25.9)"],
         ),

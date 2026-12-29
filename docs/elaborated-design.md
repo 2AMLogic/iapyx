@@ -22,7 +22,7 @@ syntax, so running one never looks at the text it came from.
 |---|---|---|
 | definitions | A module, a `macromodule`, an interface, a program, a built-in gate or switch type, or a user-defined primitive | name; kind; the ports and parameters of a module header, in order, a port with the object it binds when the header names it apart from the port or binds the port to a select of it, and with the objects of the concatenation it binds; where it was written |
 | instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent instance, its enclosing scope, its children, its own scope, its processes, the module paths and the system timing checks its specify blocks declare, the clocking blocks it declares and its default clocking block, its port connections, the part of its object, or the concatenation of its objects, each port binds where the header gives one, the delay of an instance of a user-defined primitive (one value, or rise and fall; a gate's delay is on its process), its time scale, where it was written |
-| scopes | An instance's own scope, a generate scope, a named statement block, a block without a name that declares, or the scope of the variables a `for` header declares | name, empty for a loop's scope; the enclosing scope; the instance it belongs to; the objects it declares, in source order |
+| scopes | An instance's own scope, a generate scope, a named statement block, a block without a name that declares, or the scope of the variables a `for` header declares | its kind (instance, generate, block or subroutine); name, empty for a loop's scope; the enclosing scope; the instance it belongs to; the objects it declares, in source order |
 | objects | A net, a variable, a parameter, a localparam, a specparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; whether a block variable, named event or loop variable has automatic storage; a net's strength, charge, delay and vector kind; where the name was written |
 | types | An element with its packed and unpacked dimensions | `reg`, `logic`, `bit`, `integer`, `time`, the integer and real atom types of IEEE 1800, `string`, `event`; the dimensions with their bounds resolved |
 | processes | What the kernel schedules | a static variable initializer, the construct (`initial`, `always`, `always_comb`, `always_ff`, `always_latch`, `final`), a continuous assignment, or a gate instance; the instance and scope it runs in |
@@ -38,7 +38,9 @@ order of declaration, because a body is read in two passes: the first
 declares, the second lowers. A hierarchical name resolves to an object of
 any instance, when all are lowered. `Design::find` resolves paths such as
 `top.g[1].u.q` through instance and generate scopes. Use `instance_path`,
-`scope_path` and `object_path` to render names.
+`scope_path` and `object_path` to render names. `Design::time_precision` is
+the global time precision (IEEE 1800-2017 §3.14.3), declarations no
+instance keeps included.
 
 An expression is one of these: a constant, with its value (an integer as
 a four-state vector of the literal's width or a context-sized fill bit, a real, a string's bytes with
@@ -1740,7 +1742,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   one; the output of a row is `0`, `1` or `x`, and the next state of a
   sequential row one of them or `-`. An `initial` statement names the
   output and gives it `1'b0`, `1'b1` or `1'bx`. An instance takes one
-  terminal per port. A rule broken is an error with the code `udp` where
+  terminal per port. Rows of one kind that match the same event and state
+  and give different outputs, and a row of all-`x` inputs that gives
+  another output than `x`, break a rule too (IEEE 1800-2017 §29.3.4);
+  those rows are held. A rule broken is an error with the code `udp` where
   it stands: a primitive a rule leaves without a known output or input is
   held by none, and another is held with the rows that could be read, so a
   design with an error is not run. With the pinned references, both read a
@@ -1751,7 +1756,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   names the files that record it. In a primitive array each terminal takes
   one bit. For example, `p u[1:0](y, a, en)` with two-bit vectors declared
   `[0:1]` and a scalar `en` connects `u[1]` to `y[0], a[0], en` and `u[0]`
-  to `y[1], a[1], en`. Running the table is the kernel's job.
+  to `y[1], a[1], en`. The table is evaluated by `iapyx::udp`
+  ([user-defined-primitives.md](user-defined-primitives.md)); scheduling
+  its output is the kernel's job.
   The clause references follow the syntax crate and Verilator's
   diagnostics. They have not been checked against the standard's text.
 

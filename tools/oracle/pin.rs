@@ -4,6 +4,8 @@
 //! `iapyx-preproc/tests/differential.rs`,
 //! `iapyx/tests/differential_common/mod.rs`, `iapyx/tests/typing_differential.rs`,
 //! `iapyx/tests/scan_differential.rs`,
+//! `iapyx/tests/gate_differential.rs`,
+//! `iapyx/tests/udp_differential.rs`,
 //! `iapyx/tests/elaboration_conformance.rs`,
 //! `iapyx-syntax/tests/conformance.rs` and
 //! `tools/result-compare/tests/oracle.rs` include this file with `#[path]`.
@@ -117,7 +119,7 @@ pub fn check_pin(name: &str, program: &OsStr) {
 /// measured. Best effort: the stdout is read whether or not the command
 /// succeeded, a first line of whitespace only is returned empty, and a
 /// reference that cannot be run or prints no line gives `unknown`.
-#[allow(dead_code)] // the value and typing differential tests alone call it
+#[allow(dead_code)] // the value, typing and gate differential tests alone call it
 pub fn version_banner(name: &str) -> String {
     Command::new(name)
         .arg(version_flag(name))

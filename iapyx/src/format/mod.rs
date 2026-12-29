@@ -20,7 +20,26 @@ mod time;
 
 pub(crate) use integer::decimal;
 
+/// The bytes of `bits` as a string: unknown bits read as 0, leading zero
+/// bytes dropped and every other zero byte a space, as `%0s` writes it.
+pub(crate) fn text(bits: &Vec4) -> Vec<u8> {
+    let spec = Spec {
+        width: Some(0),
+        ..Spec::default()
+    };
+    integer::string(spec, bits)
+}
+
+/// A real in decimal with at most 16 significant digits, as `%.16g`.
+pub(crate) fn real_string(value: f64) -> String {
+    real::general(value, 16, false)
+}
+
+use std::borrow::Cow;
+
 use iapyx_value::{Bit, Sign, Strength, Vec4};
+
+use crate::typing::value::{bytes_of, convert_string_bits};
 
 /// The widest field a conversion pads to. A wider one is reported and held
 /// to this, so that a format string cannot ask for an allocation of its own
@@ -176,6 +195,56 @@ pub fn format(format: &[u8], arguments: &[Argument], context: &Context<'_>) -> F
     expand(format, &mut rest, context, &mut out);
     list(&mut rest, context, &mut out);
     out
+}
+
+/// The text of `$sformat` and `$sformatf`: `arguments` begins with the
+/// format argument, the second of `$sformat` and the first of `$sformatf`,
+/// which is read as a format string whether it is a literal or not. No other
+/// argument is one (IEEE 1800-2017 §21.3.3): a literal left over is written
+/// as it is. `$swrite` and its variants take a `$display` list instead, so
+/// [`display`] gives their text.
+///
+/// An integral format is read as the string it holds, its zero bytes dropped.
+/// A real, a net or an empty format argument gives no text and a diagnostic.
+#[must_use]
+pub fn sformat(arguments: &[Argument], context: &Context<'_>) -> Formatted {
+    let mut out = Formatted::default();
+    let mut rest = arguments.iter();
+    let format = match rest.next() {
+        Some(Argument::Literal(bytes) | Argument::Str(bytes)) => Cow::Borrowed(&bytes[..]),
+        Some(Argument::Vector(bits, _)) => Cow::Owned(bytes_of(bits)),
+        Some(_) => {
+            report(&mut out, Problem::Incompatible, b"format");
+            return out;
+        }
+        None => {
+            report(&mut out, Problem::MissingArgument, b"format");
+            return out;
+        }
+    };
+    expand(&format, &mut rest, context, &mut out);
+    for argument in rest {
+        unformatted(argument, context, &mut out);
+    }
+    out
+}
+
+/// The value a `string` destination takes from the text of a call: the text
+/// without its zero bytes, which a string does not hold (IEEE 1800-2017
+/// §6.16).
+#[must_use]
+pub fn string_value(text: &[u8]) -> Vec<u8> {
+    text.iter().copied().filter(|&byte| byte != 0).collect()
+}
+
+/// The value a packed destination `width` bits wide takes from the text of a
+/// call, as from a string literal: eight bits a byte, the last byte the least
+/// significant, extended with zeros on the left when the text is short and
+/// cut on the left when it is long (IEEE 1364-2005 §3.6, §5.2.3; IEEE
+/// 1800-2017 §5.9, §21.3.3). A zero byte is kept as eight zero bits.
+#[must_use]
+pub fn packed_value(text: &[u8], width: u32) -> Vec4 {
+    convert_string_bits(text, width)
 }
 
 /// An argument list, from where `arguments` stands.
@@ -384,7 +453,7 @@ fn width_limit(length: usize) -> usize {
 }
 
 /// The decimal number at `at`, saturating, when a digit stands there.
-fn number(format: &[u8], at: &mut usize) -> Option<usize> {
+pub(crate) fn number(format: &[u8], at: &mut usize) -> Option<usize> {
     let mut value: Option<usize> = None;
     while let Some(digit) = format.get(*at).filter(|byte| byte.is_ascii_digit()) {
         let digit = usize::from(digit - b'0');

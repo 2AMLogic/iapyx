@@ -22,6 +22,7 @@ use std::rc::Rc;
 
 mod interface_names;
 mod specialization;
+mod virtual_interface_context;
 use specialization::{ConstructorTarget, HandlePath, MemberPrefix};
 pub(super) use specialization::{
     DependentBase, DependentMember, DependentNew, DependentScope, ScopedMember,
@@ -252,6 +253,10 @@ const ARRAY_METHODS_WITH_ARGUMENTS: &[&str] = &[
     "next",
     "prev",
 ];
+
+/// How [`Resolver::object_of_class`] names the initializer of a static
+/// property, before the name of the property.
+const STATIC_INITIALIZER: &str = "the initializer of the static property";
 
 /// Whether `name` is a method built into every object: `randomize()` and
 /// `get_randstate()` are read with or without parentheses, the others
@@ -4281,14 +4286,24 @@ impl Builder {
         parameterized
     }
 
+    /// Only a simple name can name a definition. In `p::chk`, `p` can
+    /// name a package even when a module has the same name (§3.13, §17.3).
+    fn instance_definition(&self, path: &Path) -> Option<SymbolId> {
+        let [name] = path.segments.as_slice() else {
+            return None;
+        };
+        self.definitions.get(&name.text).copied()
+    }
+
     /// What one instantiation instantiates: the element, or the element of
     /// the checker; `None` when that is reported where the name is written.
     fn resolve_target(&mut self, pending: PendingTarget) -> Option<ElementId> {
         let file = self.symbols[pending.symbol].file;
-        let name = path::identifier(&pending.node)?;
+        let path = path::parse(&pending.node);
+        let name = path.text();
         let node = pending.node.clone();
         let mut element = None;
-        if let Some(&symbol) = self.definitions.get(&name) {
+        if let Some(symbol) = self.instance_definition(&path) {
             let SymbolKind::Element(named) = self.symbols[symbol].kind else {
                 unreachable!("a definition is a design element")
             };
@@ -9932,6 +9947,7 @@ impl Builder {
         }
         let members = match self.value_member(&ty, name, is_call, selects.indices) {
             Ok(cursor) => {
+                self.check_virtual_component(&ty, name, selects.indices, file, &segment.node, text);
                 self.note_randomized(&cursor, segment, file, ty.scope, false);
                 return Some(cursor);
             }
@@ -10011,7 +10027,10 @@ impl Builder {
     ) -> Option<Cursor> {
         let name = &segment.text;
         let members = match self.value_member(ty, name, is_call, receiver_indices) {
-            Ok(cursor) => return Some(cursor),
+            Ok(cursor) => {
+                self.check_virtual_component(ty, name, receiver_indices, file, &segment.node, text);
+                return Some(cursor);
+            }
             Err(members) => members,
         };
         let message = if let Some(enumeration) =
@@ -11162,8 +11181,7 @@ impl Builder {
             SymbolKind::Element(element) => element,
             _ => unreachable!("a definition or a checker is a design element"),
         };
-        path::identifier(type_node)
-            .and_then(|name| self.definitions.get(&name).copied())
+        self.instance_definition(&path::parse(type_node))
             .map(element)
             .filter(|&element| self.elements[element].kind.is_instantiated())
             .or_else(|| {
@@ -16904,14 +16922,7 @@ impl Builder {
         if let Some(receiver) = self
             .receiver_class(written_in)
             .filter(|&class| self.derives_from(class, owner))
-            .filter(|_| {
-                let at = segment.node.text_range().start;
-                !self
-                    .static_property_ranges
-                    .range((file, 0.into())..=(file, at))
-                    .next_back()
-                    .is_some_and(|(_, &end)| at < end)
-            })
+            .filter(|_| !self.in_static_property(file, &segment.node))
         {
             if let Some((qualifier, arguments)) = qualifier {
                 if self.in_generic_class(self.elements[owner].scope) && self.wildcard_uses.is_none()
@@ -17100,7 +17111,7 @@ impl Builder {
                         return Ok(());
                     }
                     return Err(format!(
-                        "the initializer of the static property `{}`",
+                        "{STATIC_INITIALIZER} `{}`",
                         ast::DeclItem::from_syntax(property.clone())
                             .name()
                             .unwrap_or_default()
@@ -17153,9 +17164,38 @@ impl Builder {
             .find(|&id| self.scopes[id].kind == ScopeKind::Class)
     }
 
-    /// A static method has no object of its class, so a property or a
-    /// method of the class that is not static is read or called through an
-    /// object only (IEEE 1800 §8.10). By name, after `::`, after `this` and
+    /// The initializer of a static property a name is written in, as a
+    /// diagnostic names it (IEEE 1800 §8.9). `None` anywhere else, the
+    /// dimensions of the property included.
+    fn static_initializer(
+        &self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+    ) -> Option<String> {
+        // Few names are written in such a declaration: look no further
+        // for the rest.
+        if !self.in_static_property(file, node) {
+            return None;
+        }
+        self.object_of_class(scope, file, &self.nodes_around(scope, file, node))
+            .err()
+            .filter(|without| without.starts_with(STATIC_INITIALIZER))
+    }
+
+    /// Whether a name is written in the declaration of a static property.
+    fn in_static_property(&self, file: FileId, node: &SyntaxNode) -> bool {
+        let at = node.text_range().start;
+        self.static_property_ranges
+            .range((file, 0.into())..=(file, at))
+            .next_back()
+            .is_some_and(|(_, &end)| at < end)
+    }
+
+    /// A static method has no object of its class, and a static property is
+    /// part of none, so a property or a method of the class that is not
+    /// static is read or called there through an object only (IEEE 1800
+    /// §8.9, §8.10). By name, after `::`, after `this` and
     /// after `super`, such a member is reported at the name, `text` being
     /// what the name is written as. Returns whether it was reported.
     fn check_static_method_member(
@@ -17169,7 +17209,11 @@ impl Builder {
         let Some(owner) = self.object_member_class(symbol) else {
             return false;
         };
-        let Some((method, _)) = self.static_method(written_in) else {
+        let Some(without) = self
+            .static_method(written_in)
+            .map(|(method, _)| format!("the static method `{}`", self.symbols[method].name))
+            .or_else(|| self.static_initializer(written_in, file, node))
+        else {
             return false;
         };
         let declared = &self.symbols[symbol];
@@ -17180,12 +17224,11 @@ impl Builder {
         };
         let member = &declared.name;
         let owner = &self.elements[owner].name;
-        let method = &self.symbols[method].name;
         self.error(
             file,
             node.text_range(),
             format!(
-                "`{member}` is a {what} of the class `{owner}` that is not static, so the static method `{method}` does not {verb} it without an object ({text})"
+                "`{member}` is a {what} of the class `{owner}` that is not static, so {without} does not {verb} it without an object ({text})"
             ),
         );
         true
@@ -18559,6 +18602,14 @@ impl Builder {
                 return Some(Cursor::Builtin);
             }
             Ok(cursor) => {
+                self.check_virtual_component(
+                    &ty,
+                    &segment.text,
+                    selects.indices,
+                    file,
+                    &segment.node,
+                    text,
+                );
                 self.note_randomized(&cursor, segment, file, ty.scope, held);
                 return Some(cursor);
             }

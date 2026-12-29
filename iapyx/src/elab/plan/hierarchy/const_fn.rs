@@ -26,7 +26,7 @@ mod path_delay;
 
 use path_delay::PathDelay;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::string::Undefined;
@@ -315,7 +315,7 @@ impl Plan {
 #[derive(Clone, Copy)]
 struct Scopes<'a, 'b> {
     plan: &'a Plan,
-    path_delay: Option<&'a PathDelay>,
+    path_delay: Option<&'a PathDelay<'a>>,
     building: Option<&'a RefCell<&'b mut Builder>>,
     /// Procedural declarations visible at the call site. Declaration
     /// scopes resolve names through the hierarchy alone.
@@ -646,6 +646,19 @@ pub(in crate::elab::plan) fn probe_variable_type(
 }
 
 impl Resolver for ScopeView<'_, '_> {
+    fn scope_name(&self) -> Option<String> {
+        let mut segments = Vec::new();
+        let mut current = Some(self.id);
+        while let Some(id) = current {
+            current = self.scopes.with_scope(id, |scope| {
+                segments.push(scope.segment.clone());
+                scope.parent
+            });
+        }
+        segments.reverse();
+        Some(crate::elab::plan::render_path(&segments))
+    }
+
     fn delay_corner(&self) -> DelayCorner {
         self.scopes
             .path_delay
@@ -1681,6 +1694,52 @@ pub(in crate::elab) fn expression_at_corner(
     let mut result = read(scopes, scope, node, target);
     result.diagnostics.extend(delay.diagnostics.into_inner());
     result
+}
+
+/// The value of a constant of a specify block at `corner`, as
+/// [`expression_at_corner`] reads it, with the specparams of `annotated` in
+/// place of their declared values (IEEE 1364-2001 §16.2.3).
+pub(in crate::elab) fn expression_annotated(
+    plan: &Plan,
+    scope: ScopeId,
+    node: &SyntaxNode,
+    annotated: &HashMap<(ScopeId, usize), Value>,
+    corner: DelayCorner,
+) -> ExpressionResult {
+    let delay = PathDelay::annotated(corner, annotated);
+    let site = Site {
+        reference: None,
+        in_specparam: true,
+        declaration: &|_| None,
+    };
+    let mut scopes = Scopes::resolved(plan, &site);
+    scopes.path_delay = Some(&delay);
+    let mut result = read(scopes, scope, node, None);
+    result.diagnostics.extend(delay.diagnostics.into_inner());
+    result
+}
+
+/// The value of the specparam `index` of `scope` under the same reading.
+pub(in crate::elab) fn specparam_annotated(
+    plan: &Plan,
+    scope: ScopeId,
+    index: usize,
+    annotated: &HashMap<(ScopeId, usize), Value>,
+    corner: DelayCorner,
+) -> Option<Value> {
+    let delay = PathDelay::annotated(corner, annotated);
+    let site = Site {
+        reference: None,
+        in_specparam: true,
+        declaration: &|_| None,
+    };
+    let mut scopes = Scopes::resolved(plan, &site);
+    scopes.path_delay = Some(&delay);
+    let binding = delay.specparam(scopes, scope, index)?;
+    if !delay.diagnostics.borrow().is_empty() {
+        return None;
+    }
+    value_of(binding.ty()?, binding.value()?.clone()).ok()
 }
 
 /// [`in_width`] in a finished plan, where the expression stands in `site`.

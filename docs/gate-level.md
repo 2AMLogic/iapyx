@@ -3,19 +3,19 @@
 Design note for epic #25 (gate-level timing and batched regressions), phase 1.
 It records what IEEE 1364 and IEEE 1497 require of a simulator that annotates
 a gate-level netlist, and which of those constructs the open-PDK standard-cell
-libraries actually contain. The engine work that reads this note is a later
-phase. Of what it describes, the SDF file reader
-([SDF reader coverage](#sdf-reader-coverage)), the annotator
-([Annotation](#annotation)) and the choice of a path delay and the filtering
-of pulses ([Path delay evaluation](#path-delay-evaluation)) are implemented;
-running `$sdf_annotate`, the kernel that uses the delays and the checks are
-not.
+libraries actually contain. iapyx can [read SDF](#sdf-reader-coverage),
+[annotate a design](#annotation), [select module path delays and filter
+pulses](#path-delay-evaluation), [evaluate timing
+checks](#timing-check-coverage), and [evaluate user-defined primitive
+tables](user-defined-primitives.md). Running `$sdf_annotate` and applying the
+delays and timing checks during simulation are future kernel work.
 
 ## Sources and editions
 
 | Source | What was read | Used for |
 |---|---|---|
 | IEEE Std 1364-2001, *Verilog hardware description language* | Clauses 3.7, 4.3, 5, 6.1, 7, 8, 12.1, 14, 15, 16, 17.2.9 | Specify blocks, timing checks, SDF annotation, gate and net delays |
+| [IEEE Std 1800-2017, *SystemVerilog*](https://ieeexplore.ieee.org/document/8299595) | Clauses 30 and 31 | Path delays, pulse filtering and timing check evaluation, including window boundaries, conditioned events and notifiers |
 | Open Verilog International, *Standard Delay Format Specification, Version 3.0*, May 1995 | Chapters 2 to 4 | SDF file anatomy and the meaning of each SDF entry; this is the text IEEE Std 1497 standardised |
 | `google/skywater-pdk-libs-sky130_fd_sc_hd` at `ac7fb61f06e6470b94e8afdf7c25268f62fbd7b1` | `cells/**/*.v`, `models/**/*.v`, `cells/**/*tt_025C_1v80.lib.json` | Census |
 | `fossi-foundation/globalfoundries-pdk-libs-gf180mcu_fd_sc_mcu7t5v0` at `0ef8889a8df0acf959683fbe73013f342a2206a2` | `cells/**/*.v`, `models/**/*.v`, `cells/**/*tt_025C_5v00.lib` | Census |
@@ -225,15 +225,24 @@ carries constraints for synthesis and is ignored.
 
 ### What is built
 
-[`iapyx::sdf::annotate`](../iapyx/src/sdf/annotate.rs) takes a design, the
-tables the reader gives, the instance the file is applied at and the member
-of `min:typ:max` a run uses, and returns an `Annotation`: the delay of each
-of the twelve transitions of every module path and interconnect of the
-design, the pulse limits of every path, the limit of every timing check and
-the value of every annotated specparam, all in femtoseconds at that corner,
-with a warning per entry that matched nothing. It changes neither the design
-nor the tables. The rules, each with the clause it follows and a test in
-`iapyx/tests/sdf_annotate.rs`:
+[`iapyx::sdf::annotate`](../iapyx/src/sdf/annotate.rs) takes the result of
+`iapyx::elab::elaborate_for_sdf`, the tables from the SDF reader, the
+instance to annotate and the `min:typ:max` corner. It returns an
+`Annotation` with the delays of all twelve transitions of every module
+path and interconnect, the pulse limits of each path, the limits of each
+timing check and the value of each annotated specparam. Times are in
+femtoseconds at the selected corner. Entries that match nothing produce a
+warning.
+
+`elaborate_for_sdf` takes the same parsed files and optional top as
+`elaborate`. Its result keeps the hierarchy and the specify expressions
+beside the design so several files or corners can use the same elaboration.
+Each `annotate` call starts with the declared values. After the last call,
+`into_elaborated()` releases those inputs and returns the design and its
+diagnostics. Ordinary `elaborate` releases the parse trees before it returns.
+
+The matching rules below give the clause each follows. The tests are in
+`iapyx/tests/sdf_annotate.rs`.
 
 - **Cells.** The cell without an `INSTANCE` path is the instance the file is
   applied at and the paths of the others start there; `INSTANCE *` is every
@@ -315,11 +324,18 @@ nor the tables. The rules, each with the clause it follows and a test in
   at the port it names.
 - **`LABEL`** annotates the specparam of its name (IEEE 1364-2001 §16.2.3);
   a value of one is required. `LABEL` entries are read before all others, so
-  an explicit delay or limit wins. A delay or limit that is the specparam
-  alone takes the new value; any other expression that reads it, directly or
-  through another specparam, is not re-evaluated: it is unknown, with a
-  warning. `TIMINGENV` and `RETAIN` are ignored without a
-  warning (IEEE 1364-2001 §16.2.1, Table 62).
+  an explicit delay or limit wins. A delay, limit, threshold or `PATHPULSE$`
+  limit that reads an annotated specparam, directly or through other
+  specparams, is evaluated again at the corner by elaboration's constant
+  reader, with the annotated values in place of the declared ones; so is the
+  value an `INCREMENT` adds to when the specparam depends on an annotated
+  one. An annotated value is a time in the unit of its module: a real where
+  the specparam was declared as one or the value has a fraction, else an
+  integer, converted to the range the specparam declares. An expression that
+  then has no value is unknown, with a warning. An increment with no known
+  sum leaves its specparam unknown until another label replaces it.
+  `TIMINGENV` and `RETAIN` are ignored without a warning (IEEE 1364-2001
+  §16.2.1, Table 62).
 
 Not annotated, and reported as a warning at the entry: a `DEVICE` on an
 instance without module paths, such as a gate primitive, and a `NETDELAY` on
@@ -667,3 +683,66 @@ edge-sensitive path and applies the events; resolving the delay expressions,
 SDF `Annotation` ([Annotation](#annotation)), which holds limits per
 transition where `Path` holds one pair for all of them; the global limit
 percentages (§30.7.2); and the larger of path and distributed delays (§30.6).
+
+## Timing check coverage
+
+`iapyx::timing::evaluate` takes one elaborated check, its limits and `$width`
+threshold, and the timed transitions with the sampled bit of each `&&&`
+conditioning signal, and returns the violations. `toggle_notifier` gives the
+notifier's next value. Nothing schedules either one: the simulation kernel
+will call them. This section cites IEEE 1800-2017.
+
+**Neither pinned reference evaluates these timing checks.** The
+[reference probe](../iapyx/tests/timing/oracle_probe.v) violates `$setup`,
+`$hold`, `$width` and `$period` once each, with a separate notifier for
+each check. Icarus Verilog 13.0 with `-gspecify` warns that timing checks
+are unsupported. Verilator 5.054 with `--timing -Wwarn-SPECIFYIGN` reports
+`SPECIFYIGN`. Both print `setup=0 hold=0 width=0 period=0`.
+The evaluator therefore uses hand-written clause tests in
+`iapyx/tests/timing.rs` and has no differential test for violations.
+
+| Construct | Evaluation |
+|---|---|
+| `$setup`, `$hold`, `$setuphold`, `$recovery`, `$removal`, `$recrem`, `$width`, `$period` | evaluated (§31.3, §31.4.4, §31.4.5) |
+| `posedge`, `negedge`, `edge`, `edge [...]`, `z` read as `x` | evaluated (§31.5) |
+| `&&&` conditions | evaluated from the low bit of the conditioning signal (§31.7) |
+| Notifier | `0` and `1` toggle and `z` stays. For `x`, iapyx chooses `0` from the two values allowed by §31.6, Table 31-13 |
+| Delayed reference and data arguments | accepted and not read: with limits that are not negative the delayed signals are copies (§31.9). Driving them is left to the kernel |
+| Negative limits and thresholds | refused |
+| Timestamp and timecheck condition arguments | refused |
+| `$skew`, `$timeskew`, `$fullskew`, `$nochange` | refused |
+
+The refused rows are tracked in issue #1211.
+
+With `t` the timestamp and `c` the time of the checking event, §31.3.1
+and §31.3.4 put both endpoints outside the `$setup` and `$removal`
+violation window (`0 < c - t < limit`). Sections 31.3.2 and 31.3.5 include
+the starting endpoint for `$hold` and `$recovery` (`0 <= c - t < limit`).
+Thus only the latter two can fail on simultaneous events, and a zero limit
+makes each window empty. For non-negative limits, §31.3.3 and §31.3.6 give
+the equivalence to the individual checks. When both limits are positive, they
+also let the event that occurs second be the timecheck event and include a
+simultaneous pair from either side. So for such a pair iapyx follows the order
+of the listed events: data then reference is a `$setup` or `$removal`
+violation, and reference then data is a `$hold` or `$recovery` violation.
+The `$width` and `$period` tests use `threshold < c - t < limit` and
+`c - t < limit`, respectively (§31.4.4–5).
+
+Section 31.7 sorts the comparisons in a condition into two kinds. The
+deterministic ones are `===`, `!==`, `~` and no operation at all. The
+nondeterministic ones are `==` and `!=`. IEEE 1800-2017 §31.7 gives the rule
+for each kind: "When comparisons are deterministic, an x value on the
+conditioning signal shall not enable the timing check. For
+nondeterministic comparisons, an x on the conditioning signal shall enable
+the timing check." The rule follows the kind of comparison, not the value
+the expression would have elsewhere: `en !== 0` is true of an `x` in an
+ordinary expression, and as a timing-check condition it is still not
+enabled by one. The sampled bit there is the low bit of `en`. The
+quotation speaks of `x` only; treating a sampled `z` like `x` is the
+evaluator's own choice.
+
+Three points are this implementation's reading: an event at the time of the
+checking one does not hide an earlier event from a window that leaves out its
+end, whatever order the two are listed in; the opposite edge of an
+`edge [...]` list on `$width` is each pair reversed; and on a vector an edge
+is matched against the bits the caller gives, the least significant one.

@@ -5734,6 +5734,8 @@ fn a_static_initializer_and_a_constant_of_a_class_have_no_object() {
     };
     let property = "the initializer of the static property `y`";
     for (call, method) in BUILTIN_OBJECT_METHODS {
+        // `s` is a property that is not static, which is reported for itself.
+        let call = call.replace("(s)", "(\"\")");
         for (prefix, owner) in [("this.", "C"), ("super.", "B"), ("", "C")] {
             let written = format!("{prefix}{method}");
             for item in [
@@ -13408,6 +13410,7 @@ fn a_wildcard_or_implicit_connection_binds_a_checker_instance_in_the_instantiati
 #[test]
 fn a_checker_is_named_through_its_package() {
     let design = resolve(concat!(
+        "module p(input logic a); endmodule\n",
         "package p; checker c(logic a); endchecker endpackage\n",
         "module top(input logic x); p::c ck(x); import p::c; c ck2(x); ",
         "import p::*; c ck3(x); endmodule\n",
@@ -21837,7 +21840,7 @@ fn a_static_method_does_not_read_a_member_that_is_not_static_by_name() {
         "class B; int x = 1; static int w = 6; function int f(); return 2; endfunction endclass\n",
         "class C extends B;\n",
         "  int y = x + f();\n",
-        "  static int z = x + 1;\n",
+        "  static int z = w + 1;\n",
         "  static int s = 3;\n",
         "  static function int g();\n",
         "    int k = 4;\n",
@@ -22102,6 +22105,48 @@ fn a_static_method_does_not_read_a_member_that_is_not_static_by_name() {
             line,
             at,
             &[without(member, what, owner, method, verb, text).as_str()],
+        );
+    }
+}
+
+#[test]
+fn a_static_property_initializer_does_not_read_a_member_that_is_not_static() {
+    let design = resolve(concat!(
+        "class B; int bx = 1; static int bs = 2; endclass\n",
+        "class C extends B;\n",
+        "  static int s = 3;\n",
+        "  static function int g(); return 1; endfunction\n",
+        "  static int y = s + bs + g() + this.s + super.bs + C::g();\n",
+        "  int x = 1;\n",
+        "  int own = x + bx + this.x + s;\n",
+        "endclass\n",
+        "module top; C c = new; endmodule\n",
+    ));
+    clean(&design);
+    for (initializer, member, what, owner, verb, text) in [
+        ("x", "x", "property", "C", "read", "x"),
+        ("this.x", "x", "property", "C", "read", "this.x"),
+        ("bx + 1", "bx", "property", "B", "read", "bx"),
+        ("super.bx", "bx", "property", "B", "read", "super.bx"),
+        ("f()", "f", "method", "C", "call", "f"),
+        ("this.f()", "f", "method", "C", "call", "this.f"),
+    ] {
+        let program = format!(
+            "class B; int bx = 1; endclass\nclass C extends B;\n  int x; function int f(); return 1; endfunction\n  static int y = {initializer};\nendclass\nmodule top; endmodule\n"
+        );
+        let at = match initializer {
+            "bx + 1" => "bx +",
+            "super.bx" => "bx;",
+            "f()" | "this.f()" => "f();",
+            _ => "x;",
+        };
+        error_at(
+            &program,
+            4,
+            at,
+            &[&format!(
+                "`{member}` is a {what} of the class `{owner}` that is not static, so the initializer of the static property `y` does not {verb} it without an object ({text})"
+            )],
         );
     }
 }
@@ -29812,6 +29857,157 @@ fn last_line_member(program: &str, path: &str, member: &str, expected: &str) {
         path,
         member,
         expected.to_owned(),
+    );
+}
+
+#[test]
+fn a_component_of_a_virtual_interface_is_used_in_a_procedural_statement_alone() {
+    // The components of the interface a virtual interface is of "can only be
+    // used in procedural statements; they cannot be used in continuous
+    // assignments or sensitivity lists" (§25.9).
+    let bus = "interface bus; logic a, b; logic [3:0] d; parameter W = 4; \
+               function logic f(); return a; endfunction endinterface\n";
+    let top =
+        |body: &str| format!("{bus}module top; virtual bus vif; logic x, c; {body} endmodule\n");
+    let assignment = "a continuous assignment";
+    let sensitivity = "a sensitivity list";
+    let refused = [
+        ("assign x = vif.a;", "vif.a", "a", assignment),
+        ("assign vif.a = c;", "vif.a", "a", assignment),
+        ("assign x = c ? vif.d[0] : c;", "vif.d[0]", "d", assignment),
+        ("assign x = vif.f();", "vif.f", "f", assignment),
+        ("assign x = c & vif.W;", "vif.W", "W", assignment),
+        ("wire w = vif.a;", "vif.a", "a", assignment),
+        ("wire u = c, w = vif.a;", "vif.a", "a", assignment),
+        (
+            "if (1) begin : g assign x = vif.a; end",
+            "vif.a",
+            "a",
+            assignment,
+        ),
+        (
+            "function virtual bus g(); return vif; endfunction assign x = g().a;",
+            "g().a",
+            "a",
+            assignment,
+        ),
+        (
+            "virtual bus arr[2]; assign x = arr[1].a;",
+            "arr[1].a",
+            "a",
+            assignment,
+        ),
+        ("always @(vif.a) x = c;", "vif.a", "a", sensitivity),
+        (
+            "always @* x = c; always @(posedge vif.b) x = c;",
+            "vif.b",
+            "b",
+            sensitivity,
+        ),
+        (
+            "always_ff @(posedge c or negedge vif.a) x <= c;",
+            "vif.a",
+            "a",
+            sensitivity,
+        ),
+    ];
+    for (body, path, member, used_in) in refused {
+        let program = top(body);
+        let design = resolve(&program);
+        let expected = format!(
+            "`{member}` is reached through a virtual interface, whose components shall not be used in {used_in} (§25.9) ({path})"
+        );
+        one_error(&design, &[&expected]);
+    }
+    // Two instances of the module report the name once.
+    let program = format!(
+        "{bus}module m; virtual bus vif; wire x; assign x = vif.a; endmodule\nmodule top; m u(); m v(); endmodule\n"
+    );
+    one_error(
+        &resolve(&program),
+        &["shall not be used in a continuous assignment"],
+    );
+    // A handle of a class holds the virtual interface alike.
+    let program = format!(
+        "{bus}class C; virtual bus vif; endclass\nmodule top; C c; wire x; assign x = c.vif.a; endmodule\n"
+    );
+    one_error(&resolve(&program), &["(§25.9) (c.vif.a)"]);
+    // Procedural statements, the event controls within them included, and
+    // the members of an instance.
+    for body in [
+        "initial begin x = vif.a; vif.a = c; @(posedge vif.a); wait (vif.b) x = vif.f(); end",
+        "initial forever @(vif.a) x = vif.W;",
+        "always begin @(vif.a); x = c; end",
+        "always_comb x = vif.a;",
+        "always @(posedge c) x <= vif.a;",
+        "bus u(); wire w = u.a; assign x = u.b; always @(u.a) c = u.b;",
+        "virtual bus arr[2]; wire [31:0] n; assign n = arr.size();",
+    ] {
+        clean(&resolve(&top(body)));
+    }
+}
+
+#[test]
+fn a_component_of_a_virtual_interface_is_not_connected_to_a_port_or_a_terminal() {
+    // A port connection is an implicit continuous assignment (§23.3.3), and
+    // a gate drives and reads its terminals continuously (§28), where the
+    // components of a virtual interface shall not be used (§25.9).
+    let others = "interface bus; logic a, b; endinterface\n\
+                  module sub(input logic i, output logic o); endmodule\n\
+                  interface ifc(input logic i); endinterface\n\
+                  program prg(input logic i); endprogram\n\
+                  primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive\n";
+    let top = |body: &str| {
+        format!("{others}module top; virtual bus vif; logic x, c; wire w; {body} endmodule\n")
+    };
+    let port = "a port connection";
+    let terminal = "a gate terminal connection";
+    let refused = [
+        ("sub s(.i(vif.a), .o(w));", "a", port),
+        ("sub s(.i(c), .o(vif.b));", "b", port),
+        ("sub s(vif.a, w);", "a", port),
+        ("sub s[1:0](.i(c & vif.a), .o());", "a", port),
+        ("ifc u(.i(vif.a));", "a", port),
+        ("prg p(vif.a);", "a", port),
+        ("inv g(w, vif.a);", "a", port),
+        ("and g(w, vif.a, c);", "a", terminal),
+        ("not (vif.b, c);", "b", terminal),
+        ("if (1) begin : g buf (w, vif.a); end", "a", terminal),
+    ];
+    for (body, member, used_in) in refused {
+        let expected = format!(
+            "`{member}` is reached through a virtual interface, whose components shall not be used in {used_in} (§25.9) (vif.{member})"
+        );
+        one_error(&resolve(&top(body)), &[&expected]);
+    }
+    // The members of an instance are no components of a virtual interface,
+    // and the actual of a checker instance is no continuous assignment
+    // (§17.3).
+    clean(&resolve(&top(
+        "bus u(); sub s(.i(u.a), .o(u.b)); and g(w, u.a, c);",
+    )));
+    let program = format!(
+        "{others}checker chk(logic i); endchecker\nmodule top; virtual bus vif; chk k(vif.a); endmodule\n"
+    );
+    clean(&resolve(&program));
+}
+
+#[test]
+fn a_virtual_component_is_allowed_in_a_qualified_checker_actual_despite_a_module_name_collision() {
+    // Packages and definitions have separate namespaces (§3.13). Only the
+    // module connection is an implicit continuous assignment (§23.3.3).
+    let program = "interface bus; logic a; endinterface\n\
+                   module p(input logic i); endmodule\n\
+                   package p; checker chk(logic i); endchecker endpackage\n\
+                   module top; virtual bus vif;\n\
+                     p::chk k(vif.a);\n\
+                     p m(vif.a);\n\
+                   endmodule\n";
+    one_error_at(
+        program,
+        6,
+        "a",
+        &["`a` is reached through a virtual interface, whose components shall not be used in a port connection (§25.9) (vif.a)".into()],
     );
 }
 

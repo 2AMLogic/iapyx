@@ -3179,7 +3179,7 @@ fn a_user_defined_primitive_is_held_with_its_ports_its_initial_value_and_its_tab
         "    1 1 : 0 ;\n",
         "    1 x : x ;\n",
         "    X ? : x ;\n",
-        "    b B : 1 ;\n",
+        "    0 B : 1 ;\n",
         "  endtable\n",
         "endprimitive\n",
         "primitive dff (q, clk, d);\n",
@@ -3189,12 +3189,12 @@ fn a_user_defined_primitive_is_held_with_its_ports_its_initial_value_and_its_tab
         "  table\n",
         "    (01) 0 : ? : 0 ;\n",
         "    (0X) 1 : b : 1 ;\n",
-        "    (B1) ? : ? : - ;\n",
+        "    (B1) x : 0 : - ;\n",
         "    R    x : 1 : x ;\n",
         "    f    0 : 0 : - ;\n",
-        "    P    ? : ? : 1 ;\n",
+        "    P    1 : ? : 1 ;\n",
         "    (10) ? : ? : 0 ;\n",
-        "    *    ? : ? : x ;\n",
+        "    ?    * : ? : x ;\n",
         "    n    1 : 1 : 0 ;\n",
         "  endtable\n",
         "endprimitive\n",
@@ -3260,7 +3260,7 @@ fn a_user_defined_primitive_is_held_with_its_ports_its_initial_value_and_its_tab
                 UdpNext::Level(UdpLevel::Unknown)
             ),
             (
-                vec![level(UdpLevel::Bit), level(UdpLevel::Bit)],
+                vec![level(UdpLevel::Zero), level(UdpLevel::Bit)],
                 None,
                 UdpNext::Level(UdpLevel::One)
             ),
@@ -3303,9 +3303,9 @@ fn a_user_defined_primitive_is_held_with_its_ports_its_initial_value_and_its_tab
             (
                 vec![
                     edge(UdpEdge::Transition(UdpLevel::Bit, UdpLevel::One)),
-                    level(UdpLevel::Any)
+                    level(UdpLevel::Unknown)
                 ],
-                any(),
+                Some(UdpLevel::Zero),
                 UdpNext::Hold
             ),
             (
@@ -3319,7 +3319,7 @@ fn a_user_defined_primitive_is_held_with_its_ports_its_initial_value_and_its_tab
                 UdpNext::Hold
             ),
             (
-                vec![edge(UdpEdge::Positive), level(UdpLevel::Any)],
+                vec![edge(UdpEdge::Positive), level(UdpLevel::One)],
                 any(),
                 UdpNext::Level(UdpLevel::One)
             ),
@@ -3332,7 +3332,7 @@ fn a_user_defined_primitive_is_held_with_its_ports_its_initial_value_and_its_tab
                 UdpNext::Level(UdpLevel::Zero)
             ),
             (
-                vec![edge(UdpEdge::Any), level(UdpLevel::Any)],
+                vec![level(UdpLevel::Any), edge(UdpEdge::Any)],
                 any(),
                 UdpNext::Level(UdpLevel::Unknown)
             ),
@@ -3361,7 +3361,7 @@ fn a_user_defined_primitive_is_held_with_its_ports_its_initial_value_and_its_tab
                 "    1 1 : 0 ;\n",
                 "    1 x : x ;\n",
                 "    x ? : x ;\n",
-                "    b b : 1 ;\n",
+                "    0 b : 1 ;\n",
                 "  endtable\n",
                 "endprimitive"
             ),
@@ -3377,12 +3377,12 @@ fn a_user_defined_primitive_is_held_with_its_ports_its_initial_value_and_its_tab
                 "  table\n",
                 "    (01) 0 : ? : 0 ;\n",
                 "    (0x) 1 : b : 1 ;\n",
-                "    (b1) ? : ? : - ;\n",
+                "    (b1) x : 0 : - ;\n",
                 "    r x : 1 : x ;\n",
                 "    f 0 : 0 : - ;\n",
-                "    p ? : ? : 1 ;\n",
+                "    p 1 : ? : 1 ;\n",
                 "    (10) ? : ? : 0 ;\n",
-                "    * ? : ? : x ;\n",
+                "    ? * : ? : x ;\n",
                 "    n 1 : 1 : 0 ;\n",
                 "  endtable\n",
                 "endprimitive"
@@ -3776,6 +3776,149 @@ fn the_rules_of_a_user_defined_primitive_are_errors_with_the_code_udp() {
         panic!("one primitive")
     };
     assert_eq!(udp.entries.len(), 2);
+}
+
+/// A table gives one combination of inputs, edges included, one output, and
+/// inputs that are all `x` the output `x` (IEEE 1800-2017 §29.3.4). Two rows
+/// of one kind that disagree where both match are an error at the later of
+/// them; a level-sensitive row may disagree with an edge-sensitive one
+/// (§29.9).
+#[test]
+fn the_rows_of_a_user_defined_primitive_that_disagree_are_errors_with_the_code_udp() {
+    // A primitive with the inputs `a` and `b`, one row on each line from 3.
+    let table = |sequential: bool, rows: &[&str]| {
+        let header = if sequential {
+            "output reg q"
+        } else {
+            "output q"
+        };
+        plain(&format!(
+            "module top; endmodule\nprimitive p ({header}, input a, input b); table\n{}\nendtable endprimitive\n",
+            rows.join("\n")
+        ))
+    };
+    let combinational: &[(&str, &str, bool)] = &[
+        ("1 0 : 0 ;", "1 0 : 1 ;", true),
+        ("1 0 : 0 ;", "1 0 : 0 ;", false),
+        ("1 0 : 0 ;", "1 1 : 1 ;", false),
+        ("? 0 : 0 ;", "1 ? : 1 ;", true),
+        ("? 0 : 0 ;", "1 ? : 0 ;", false),
+        ("? 0 : 0 ;", "1 1 : 1 ;", false),
+        ("b 0 : 0 ;", "0 0 : 1 ;", true),
+        ("b 0 : 0 ;", "x 0 : 1 ;", false),
+        ("? 0 : 0 ;", "x 0 : x ;", true),
+        ("10 : 0 ;", "1 b : 1 ;", true),
+    ];
+    let sequential: &[(&str, &str, bool)] = &[
+        // Level-sensitive rows.
+        ("1 0 : ? : 0 ;", "1 0 : ? : 1 ;", true),
+        ("1 0 : ? : 0 ;", "1 0 : ? : 0 ;", false),
+        ("1 0 : 0 : 0 ;", "1 0 : 1 : 1 ;", false),
+        ("1 0 : b : 0 ;", "1 0 : x : 1 ;", false),
+        ("1 0 : b : 0 ;", "1 0 : 1 : 1 ;", true),
+        // `-` is the state it keeps.
+        ("1 0 : 0 : - ;", "1 0 : 0 : 0 ;", false),
+        ("1 0 : 1 : - ;", "1 0 : 1 : 0 ;", true),
+        ("1 0 : ? : - ;", "1 0 : 0 : 0 ;", false),
+        ("1 0 : ? : - ;", "1 0 : ? : 0 ;", true),
+        ("1 0 : ? : - ;", "1 0 : ? : - ;", false),
+        // Edges on one input, by what they match.
+        ("r 0 : ? : 0 ;", "(01) 0 : ? : 1 ;", true),
+        ("r 0 : ? : 0 ;", "r 0 : ? : 0 ;", false),
+        ("f 0 : ? : 0 ;", "(10) 0 : ? : 1 ;", true),
+        ("r 0 : ? : 0 ;", "f 0 : ? : 1 ;", false),
+        ("p 0 : ? : 0 ;", "* 0 : ? : 1 ;", true),
+        ("p 0 : ? : 0 ;", "(0x) 0 : ? : 1 ;", true),
+        ("p 0 : ? : 0 ;", "n 0 : ? : 1 ;", false),
+        ("n 0 : ? : 0 ;", "(x0) 0 : ? : 1 ;", true),
+        ("(??) 0 : ? : 0 ;", "(b1) 0 : ? : 1 ;", true),
+        ("(?0) 0 : ? : 0 ;", "(?1) 0 : ? : 1 ;", false),
+        // No edge is a level that stands.
+        ("(00) 0 : ? : 0 ;", "(??) 0 : ? : 1 ;", false),
+        ("(bb) 0 : ? : 0 ;", "(01) 0 : ? : 0 ;", false),
+        // The other inputs and the current state.
+        ("r 0 : ? : 0 ;", "r 1 : ? : 1 ;", false),
+        ("r ? : ? : 0 ;", "r 1 : ? : 1 ;", true),
+        ("r 0 : 0 : 1 ;", "r 0 : 1 : 0 ;", false),
+        ("r 0 : 0 : - ;", "r 0 : ? : 0 ;", false),
+        ("r 0 : 1 : - ;", "r 0 : ? : 0 ;", true),
+        // Edges on different inputs are different events.
+        ("r ? : ? : 0 ;", "? r : ? : 1 ;", false),
+        // A level-sensitive row decides over an edge-sensitive one (§29.9).
+        ("1 0 : ? : 0 ;", "r 0 : ? : 1 ;", false),
+    ];
+    let cases = combinational
+        .iter()
+        .map(|case| (false, case))
+        .chain(sequential.iter().map(|case| (true, case)));
+    let mut failures = Vec::new();
+    for (sequential, &(first, second, conflicts)) in cases {
+        for rows in [[first, second], [second, first]] {
+            let found = table(sequential, &rows);
+            let row = |row: &str| row.trim_end_matches(" ;").to_owned();
+            let expected: Vec<String> = conflicts
+                .then(|| {
+                    format!(
+                        "top.v:4:1: the rows `{}` and `{}` of the primitive `p` match the same \
+                         inputs and current state and give different outputs (IEEE 1800-2017 \
+                         §29.3.4)",
+                        row(rows[0]),
+                        row(rows[1])
+                    )
+                })
+                .into_iter()
+                .collect();
+            let codes = found.diagnostics.iter().all(|it| it.code == Code::Udp);
+            let held = found.design.udps()[0].entries.len();
+            if errors_of(&found) != expected || !codes || held != 2 || !found.design.is_complete() {
+                failures.push(format!("{rows:?}: {}", found.render()));
+            }
+        }
+    }
+
+    // Inputs that are all `x`: `-` gives `x` from the current state `x` alone.
+    let unknown: &[(bool, &str, Option<&str>)] = &[
+        (false, "x x : x ;", None),
+        (false, "x x : 0 ;", Some("0")),
+        (false, "X X : 1 ;", Some("1")),
+        (false, "x ? : 1 ;", None),
+        (true, "x x : ? : x ;", None),
+        (true, "x x : ? : 1 ;", Some("1")),
+        (true, "x x : 0 : 0 ;", Some("0")),
+        (true, "x x : x : - ;", None),
+        (true, "x x : 0 : - ;", Some("-")),
+        (true, "x x : ? : - ;", Some("-")),
+        (true, "x x : b : - ;", Some("-")),
+        // A row with an edge does not write `x` for every input.
+        (true, "(1x) x : ? : 1 ;", None),
+    ];
+    for &(sequential, row, given) in unknown {
+        let found = table(sequential, &[row]);
+        let expected: Vec<String> = given
+            .map(|given| {
+                format!(
+                    "top.v:3:1: a row of the primitive `p` writes `x` for every input, so its \
+                     output is `x`, and it gives `{given}` (IEEE 1800-2017 §29.3.4)"
+                )
+            })
+            .into_iter()
+            .collect();
+        if errors_of(&found) != expected || !found.design.is_complete() {
+            failures.push(format!("{row}: {}", found.render()));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // A row is reported once, whatever it disagrees with.
+    for rows in [
+        ["x x : 1 ;", "x x : x ;"],
+        ["x x : x ;", "x x : 1 ;"],
+        ["? ? : 0 ;", "x x : 1 ;"],
+    ] {
+        assert_eq!(errors_of(&table(false, &rows)).len(), 1, "{rows:?}");
+    }
+    let found = table(false, &["0 0 : 0 ;", "0 ? : 0 ;", "? 0 : 1 ;"]);
+    assert_eq!(errors_of(&found).len(), 1, "{}", found.render());
 }
 
 #[test]

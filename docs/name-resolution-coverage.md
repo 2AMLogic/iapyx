@@ -972,13 +972,13 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A virtual interface shall not be used as a port, as an interface item or as a member of a union, which is reported at the declaration;
 - a member of a struct is allowed.
 - A virtual interface is not connected to an interface port, being a variable (§25.3).
+- The components reached through a virtual interface are used in procedural statements alone (§25.9): one read or written in a continuous assignment, a net declaration assignment and a port or gate terminal connection included (§23.3.3), or in the sensitivity list of an `always` procedure, the event control written before its statement, is reported at the member. An event control within a statement is a procedural one, and the actual of a checker instance is no continuous assignment (§17.3).
 - An instance the interface declares is reached through a virtual interface by its definition, as a virtual interface denotes no one instance of it.
 
 **What is not resolved**
 
 - Whether two virtual interface types are the same, the parameters of the interface included, and so whether one may be assigned to the other, needs the type system (§25.9, §6.22.3).
-- A member of a virtual interface in a continuous assignment or in a sensitivity list is not reported, and Verilator 5.054 accepts it;
-- which pass reads the rule is to be decided.
+- A component of a virtual interface is not reported in a procedural continuous assignment (§10.6), in the implicit sensitivity list of `always @*`, or in an assignment to a net of a user-defined nettype.
 - An instance array the interface declares is not indexed through a virtual interface: `vo.sub[0].x` is reported as an instance unavailable in the static instance tree.
 - A virtual interface of an interface that contains a hierarchical reference or a port that references another interface is not reported (§25.9), which needs elaboration.
 
@@ -1370,6 +1370,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A static method has no object of its class (§8.10), so a property or a method of the class that is not static is reported at the name when a static method reads or calls it by name, after `::`, after `this` or `super`, in a block of its body and in a method declared outside the class;
 - the methods built into every object are methods of an object, so a static method reports them too, by name and after `this` or `super`, and so do the initializer of a static property, which is part of no object (§8.9), and a constant expression in the body of a class, such as a dimension or the value of a parameter;
 - a static member, a local, an argument, a member of a handle and a constructor after `::` are not.
+- The initializer of a static property is part of no object (§8.9), so a property or a method of the class that is not static is reported there too, by name and after `this`, `super` or `::`.
+- Verilator 5.054 refuses such a method and accepts such a property, `static int y = x + 1;`, which the resolver refuses as there is no object to read it from.
 - A name is reported once, by the first rule it breaks: a nested class without an object of its outer class (§8.23), then a static method without an object (§8.10), then access.
 - A class handle of an instance of an element with a type parameter is the specialization that the instance gives its declared type (§8.25): its members and its methods are read there through a hierarchical name, a named argument of a method called on it names its formal, a member that is `local` is reported as read outside the class (§8.18), and a `new` assigning the handle, or a value whose type the type parameter gives, through the instance constructs the class that instance gives and calls its constructor under the same rule (§8.7, §8.18).
 - A `new` in the body of an element with a type parameter, initializing or assigning a value whose type the parameter gives, constructs the class of each instantiation and calls its constructor under the same rule: one that is `local` in the class an instantiation gives is reported at the `new`, and the default decides where an instantiation gives nothing.
@@ -1403,8 +1405,6 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - In the initializer, both references accept `int y = this.x;`, and Verilator 5.054 accepts `int y = this.randomize();`.
 - In the arguments, both references accept `extends B(this.x)` and `extends B(super.bx)`, and Verilator 5.054 accepts `extends B(this.get_randstate())` and stops on an internal fault at `extends B(this.randomize())`, which is no refusal of `this`.
 - Icarus Verilog 13.0 has none of the methods built into every object, so it refuses `randomize()` and `get_randstate()` in both places.
-- A property or a method of the class that is not static is not reported in the initializer of a static property when it is named by name or after `this`, `static int y = this.f();` and `static int y = f();`, which Verilator 5.054 refuses, and Icarus Verilog 13.0 refuses the first and crashes on the second;
-- after `::` it is reported.
 - Verilator 5.054 faults on `extends C#(D)::Inner` (`Extended class is unresolved`), so that form has no differential probe and the standard decides.
 - A member read through a value whose declared type is a type parameter of the enclosing generic class, and a `new` constructing the class such a parameter gives, are read in each specialization of the class the design uses;
 - what is still read in the default specialization: the own type parameters of a generic class nested in a generic one when no specialization of the nested one is used, and a read in nested generic classes, which is read from the innermost that has a used specialization.
@@ -2008,12 +2008,12 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - The name in `default clocking name;` is that of a clocking block, declared before or after it (§14.11).
 - The label of a method whose body a declaration outside the class gives names the method (§8.24).
 - The label of `endconfig` is the name of the configuration it closes (A.1.5), and the label of a named procedural block is compared by the parser (A.6.3).
+- A generate block and a clocking block written without a name have none for a label to repeat: the parser reports `if (1) begin end : other` and `default clocking @(posedge c); endclocking : other` at the label, as it does the label of an unnamed procedural block. The label introduces no name.
+- Icarus Verilog 13.0 and Verilator 5.054 refuse a label after an unnamed generate block. Verilator 5.054 accepts one after an unnamed default or global clocking block, which Icarus Verilog 13.0 reports as a syntax error.
 - Icarus Verilog 13.0 and Verilator 5.054 refuse a label of another name after `endmodule`, `endprogram`, `endpackage`, `endclass`, `endfunction` and `endtask` and after the `end` of a generate block; Verilator 5.054 reads no label after `endinterface`, and Icarus Verilog 13.0 reads no checker and no method declared outside its class. Verilator 5.054 refuses a label of another name after `endgroup`, `endsequence` and `endproperty` and accepts one after `endclocking`; Icarus Verilog 13.0 reports a syntax error on all four constructs. See the end label probes below.
 
 **What is not resolved**
 
-- The resolver accepts an end label on an unnamed generate block, such as `if (1) begin end : other`.
-- The resolver accepts an end label on an unnamed default or global clocking block, `default clocking @(posedge c); endclocking : other`. The label remains unbound and introduces no name.
 - A member of a clocking signal, a field of the struct it samples, is reported: the resolver does not give a clocking signal the type of the signal it names.
 
 **Read by**
@@ -4175,14 +4175,17 @@ virtual interface used as a port was an interface port.
 | `typedef virtual bus.m v1_t; v1_t v;` and `v.y` | A typedef names the type, the modport included (§6.18). | Accept |
 | `modport m(input .v(x));` and `vif.v` | An alias the modport declares is read through it (§25.5.4). | Reject, `Member 'v' not found in interface 'bus'` |
 | `virtual bus.m vif;` and `vif.cb.x` for a clocking block `cb` | A signal of a clocking block is a member of the block, through a virtual interface too (§14.3, §25.9). | Accept |
-| `assign y = vif.x;` and `always @(vif.x)` | A member in a continuous assignment or a sensitivity list is not reported. | Accept |
+| `assign w = vif.x;`, `wire w = vif.x;` and `always @(vif.x)` | A component of a virtual interface shall not be used in a continuous assignment or a sensitivity list, reported at the member. | Accept |
+| `sub s(.i(vif.a), .o(vif.b));`, `inv g(w, vif.a);` for a primitive `inv`, and `and g(w, vif.a, c);` | A port or gate terminal connection is a continuous assignment (§23.3.3), so the component is reported. | Accept |
 
 `virtual_interfaces_agree_with_verilator` holds Verilator 5.054 and the
 resolver to the verdicts of the first eight rows, and
 `virtual_interface_disagreements_with_verilator_follow_the_standard` holds
 each to its own verdict on the next four, where Verilator accepts what §25.9
-forbids and reads neither an alias nor the modport a typedef names. The last
-two rows have rule tests only.
+forbids and reads neither an alias nor the modport a typedef names, and on the
+last two rows, where Verilator accepts what §25.9 forbids. Icarus Verilog 13.0
+reports a syntax error for a `virtual` interface variable. The clocking block
+row has rule tests only.
 
 ## Interface class probes against the pinned simulators
 

@@ -1,0 +1,1 @@
+- Name resolution reports a property or a method that is not static when the initializer of a static property reads or calls it by name or after `this` or `super`; no object holds it there (IEEE 1800 §8.9, #180).

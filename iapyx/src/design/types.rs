@@ -428,6 +428,12 @@ pub struct Scale {
 }
 
 impl Scale {
+    /// The power of ten of a second this is: `-8` for 10ns.
+    pub(crate) fn exponent(self) -> i32 {
+        // The magnitude is 1, 10 or 100, so its logarithm is 0, 1 or 2.
+        self.unit.exponent() + self.magnitude.ilog10() as i32
+    }
+
     /// Reads `1ns`, `10 us` or `100ps`.
     pub fn parse(text: &str) -> Option<Scale> {
         let text = text.trim();

@@ -10,10 +10,10 @@ mod timing;
 
 pub(super) use blocks::block_names;
 pub(super) use hierarchy::const_fn::{
-    argument_types, data_type, elaborated_type, expression_at_corner, expression_resolved,
-    expression_type_resolved, in_width_resolved, lookup_resolved, query_expression_resolved,
-    token_resolved, type_resolved, written_dimension, written_type, Declaration, ExpressionResult,
-    Formals, Lowered, Site,
+    argument_types, data_type, elaborated_type, expression_annotated, expression_at_corner,
+    expression_resolved, expression_type_resolved, in_width_resolved, lookup_resolved,
+    query_expression_resolved, specparam_annotated, token_resolved, type_resolved,
+    written_dimension, written_type, Declaration, ExpressionResult, Formals, Lowered, Site,
 };
 
 use std::collections::BTreeMap;
@@ -30,7 +30,7 @@ pub(super) use value::Value;
 #[cfg(test)]
 mod tests;
 
-use crate::design::{Code, Diagnostic, Loc, Section, TimeScale};
+use crate::design::{Code, Diagnostic, Loc, Scale, Section, TimeScale};
 
 #[cfg(test)]
 use crate::design::{path_segments, PathSegment};
@@ -315,6 +315,8 @@ pub struct Plan {
     pub scopes: Vec<Scope>,
     pub roots: Vec<ScopeId>,
     pub diagnostics: Vec<Diagnostic>,
+    /// The time precisions the sources declare.
+    pub time_precisions: Vec<Scale>,
 }
 
 /// Parses nothing and elaborates everything: the definitions of `files`, and
@@ -341,13 +343,19 @@ impl Plan {
             scopes: Vec::new(),
             roots: Vec::new(),
             diagnostics: Vec::new(),
+            time_precisions: Vec::new(),
         };
         let timing: Vec<_> = design
             .files
             .iter()
             .enumerate()
             .map(|(file, source)| {
-                timing::UnitTiming::collect(&source.parse.syntax(), file, &mut design.diagnostics)
+                timing::UnitTiming::collect(
+                    &source.parse.syntax(),
+                    file,
+                    &mut design.diagnostics,
+                    &mut design.time_precisions,
+                )
             })
             .collect();
         let mut seen: BTreeMap<String, usize> = BTreeMap::new();

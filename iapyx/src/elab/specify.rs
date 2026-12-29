@@ -775,8 +775,15 @@ impl Elaborator<'_> {
             return None;
         }
         let selected = [0, 1, 2].map(|corner| super::constant(&values[corner]));
-        let facts = self.builder.specify_facts();
-        facts.constants.insert(lowered, selected);
+        self.builder
+            .specify_facts()
+            .constants
+            .insert(lowered, selected);
+        if let Some(sites) = &mut self.specify_sites {
+            sites
+                .constants
+                .insert(lowered, (ctx.plan_scope, written.clone()));
+        }
         Some((lowered, values))
     }
 
