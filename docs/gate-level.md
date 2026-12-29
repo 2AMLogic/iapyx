@@ -729,14 +729,17 @@ The `$width` and `$period` tests use `threshold < c - t < limit` and
 `c - t < limit`, respectively (§31.4.4–5).
 
 Section 31.7 sorts the comparisons in a condition into two kinds. The
-deterministic ones are `===`, `!==`, `~` and no operation at all, and with
-these an `x` on the conditioning signal does not enable the check. The
-nondeterministic ones are `==` and `!=`, and with these an `x` does enable
-it. The rule follows the kind of comparison, not the value the expression
-would have elsewhere: `en !== 0` is true of an `x` in an ordinary
-expression, and as a timing-check condition it is still not enabled by one.
-The sampled bit there is the low bit of `en`. The evaluator treats a sampled
-`z` like `x`.
+deterministic ones are `===`, `!==`, `~` and no operation at all. The
+nondeterministic ones are `==` and `!=`. IEEE 1800-2017 §31.7 gives the rule
+for each kind: "When comparisons are deterministic, an x value on the
+conditioning signal shall not enable the timing check. For
+nondeterministic comparisons, an x on the conditioning signal shall enable
+the timing check." The rule follows the kind of comparison, not the value
+the expression would have elsewhere: `en !== 0` is true of an `x` in an
+ordinary expression, and as a timing-check condition it is still not
+enabled by one. The sampled bit there is the low bit of `en`. The
+quotation speaks of `x` only; treating a sampled `z` like `x` is the
+evaluator's own choice.
 
 Three points are this implementation's reading: an event at the time of the
 checking one does not hide an earlier event from a window that leaves out its
