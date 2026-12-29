@@ -728,12 +728,15 @@ violation, and reference then data is a `$hold` or `$recovery` violation.
 The `$width` and `$period` tests use `threshold < c - t < limit` and
 `c - t < limit`, respectively (§31.4.4–5).
 
-Section 31.7 distinguishes a scalar `==` or `!=` comparison, which enables
-the event on an `x` input, from `===`, `!==`, `~` and a bare expression,
-which disable it on `x`. For example, in `en !== 0` the sampled bit is
-the low bit of `en`. Testing the ordinary comparison result would lose
-the distinction between `en = 1` and `en = x`. The evaluator treats a
-sampled `z` like `x` for these conditions.
+Section 31.7 sorts the comparisons in a condition into two kinds. The
+deterministic ones are `===`, `!==`, `~` and no operation at all, and with
+these an `x` on the conditioning signal does not enable the check. The
+nondeterministic ones are `==` and `!=`, and with these an `x` does enable
+it. The rule follows the kind of comparison, not the value the expression
+would have elsewhere: `en !== 0` is true of an `x` in an ordinary
+expression, and as a timing-check condition it is still not enabled by one.
+The sampled bit there is the low bit of `en`. The evaluator treats a sampled
+`z` like `x`.
 
 Three points are this implementation's reading: an event at the time of the
 checking one does not hide an earlier event from a window that leaves out its
