@@ -1420,9 +1420,13 @@ impl Evaluator<'_> {
                 .error(value.text_range(), "a type parameter requires a data type");
             return None;
         }
-        Some(Binding::Type(
-            self.type_in(&value).unwrap_or(DataType::Error),
-        ))
+        let ty = self.type_in(&value).unwrap_or(DataType::Error);
+        // As a value default does, one that reads a parameter port with
+        // neither a type nor a default value leaves its name unbound.
+        if ty == DataType::Error && !self.undetermined_reads(&value).is_empty() {
+            return None;
+        }
+        Some(Binding::Type(ty))
     }
 
     /// The value parameter one assignment of a parameter declaration
@@ -2034,6 +2038,10 @@ impl MapScope {
                     diags,
                     undetermined,
                 );
+            } else if let Some(name) = assign.syntax().child_node(SyntaxKind::NAME) {
+                // A second declaration whose default is not a constant is
+                // still a second declaration of the name.
+                self.declared_twice(name.text(), name_range(assign.syntax()), diags);
             }
         }
     }
@@ -2063,10 +2071,16 @@ impl MapScope {
             let (Binding::Value { ty, .. } | Binding::Type(ty)) = binding else {
                 continue;
             };
-            if *ty == DataType::Error || self.get(name).is_some() {
+            // The error type of a parameter port that writes neither a type
+            // nor a default value is its declaration, not a failed read: a
+            // function declared after it reads it as such.
+            let undetermined = other.is_undetermined(name);
+            if (*ty == DataType::Error && !undetermined) || self.get(name).is_some() {
                 continue;
             }
-            if other.is_net(name) {
+            if undetermined {
+                self.insert_undetermined(name, binding.clone());
+            } else if other.is_net(name) {
                 self.insert_net(name, ty.clone());
             } else {
                 self.insert(name, binding.clone());

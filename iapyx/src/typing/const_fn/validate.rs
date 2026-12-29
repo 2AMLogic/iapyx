@@ -20,6 +20,9 @@ pub(super) enum BodyError {
     /// declaration. An elaborator that declares the scope itself reports
     /// the name as well.
     DeclaredTwice(TextRange, String),
+    /// The reads of parameter ports with neither a type nor a default value,
+    /// each at its name, in source order. Never empty.
+    Undetermined(Vec<(TextRange, String)>),
 }
 
 impl From<(TextRange, String)> for BodyError {
@@ -215,6 +218,21 @@ impl<'a> WalkSite<'a> {
                 _ => Access::Index,
             },
         }
+    }
+}
+
+/// Keeps the reads of parameter ports with neither a type nor a default value
+/// in `found`, so that the walk goes on to report each one.
+fn defer(
+    checked: Result<(), BodyError>,
+    found: &mut Vec<(TextRange, String)>,
+) -> Result<(), BodyError> {
+    match checked {
+        Err(BodyError::Undetermined(reads)) => {
+            found.extend(reads);
+            Ok(())
+        }
+        other => other,
     }
 }
 
@@ -627,6 +645,7 @@ fn walk(
     let mut enums: Vec<usize> = Vec::new();
     // The operands of the type queries met so far, each read for a type.
     let mut operands: Vec<TextRange> = Vec::new();
+    let mut undetermined = Vec::new();
     while let Some(visit) = pending.pop() {
         let (node, mut access) = match visit {
             Visit::Node(node, access) => (node, access),
@@ -742,7 +761,10 @@ fn walk(
                     } else {
                         Access::Write
                     };
-                    check_path(&path, access, &locals, scope, at_site)?;
+                    defer(
+                        check_path(&path, access, &locals, scope, at_site),
+                        &mut undetermined,
+                    )?;
                     pending.extend(
                         path.child_nodes(SELECT)
                             .map(|select| Visit::Node(select, site.select_access(access))),
@@ -762,12 +784,15 @@ fn walk(
                 let path = ast::PathExpr::from_syntax(node.clone());
                 access = path_access(&node, access, scope);
                 if !site.names_checked() {
-                    check_named(&path, access, &locals, scope, at_site, calls.is_some())?;
+                    let checked =
+                        check_named(&path, access, &locals, scope, at_site, calls.is_some());
+                    defer(checked, &mut undetermined)?;
                 }
             }
             LVALUE => {
                 if let Some(path) = node.child_node(PATH_EXPR) {
-                    check_path(&path, Access::Write, &locals, scope, at_site)?;
+                    let checked = check_path(&path, Access::Write, &locals, scope, at_site);
+                    defer(checked, &mut undetermined)?;
                 }
             }
             _ => {}
@@ -866,7 +891,8 @@ fn walk(
                 for child in node.children() {
                     if child.kind() == PATH_EXPR {
                         if !site.names_checked() {
-                            check_type_name(&child, access, &locals, scope, at_site)?;
+                            let checked = check_type_name(&child, access, &locals, scope, at_site);
+                            defer(checked, &mut undetermined)?;
                         }
                     } else {
                         pending.push(Visit::Node(child, access));
@@ -940,6 +966,9 @@ fn walk(
             _ => pending.extend(node.children().map(|child| Visit::Node(child, access))),
         }
         pending[start..].reverse();
+    }
+    if !undetermined.is_empty() {
+        return Err(BodyError::Undetermined(undetermined));
     }
     Ok(disable_targets)
 }
@@ -1512,6 +1541,13 @@ fn check_name(
     } else if local.is_some() {
         return Ok(());
     } else if let Some(message) = scope.reference_error(name, node.text_range()) {
+        if message == crate::typing::expr::undetermined_parameter_read(name) {
+            let at = node
+                .child_node(PATH_NAME)
+                .and_then(|name| name.first_token())
+                .map_or_else(|| node.text_range(), |token| token.text_range());
+            return Err(BodyError::Undetermined(vec![(at, message)]));
+        }
         message
     } else {
         match scope.constant_name(name) {

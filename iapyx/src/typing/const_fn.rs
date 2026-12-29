@@ -725,10 +725,13 @@ impl<'a> Evaluator<'a> {
                 }
                 Ok(false) => break Self::poison(),
                 Err(error) => {
-                    let (validate::BodyError::Invalid(range, _)
-                    | validate::BodyError::DeclaredTwice(range, _)
-                    | validate::BodyError::VariableRead(range, _)) = &error;
-                    if !reads.borrow_mut().retry(*range) {
+                    let range = match &error {
+                        validate::BodyError::Invalid(range, _)
+                        | validate::BodyError::DeclaredTwice(range, _)
+                        | validate::BodyError::VariableRead(range, _) => *range,
+                        validate::BodyError::Undetermined(found) => found[0].0,
+                    };
+                    if !reads.borrow_mut().retry(range) {
                         break self.invalid_function_body(error);
                     }
                 }
@@ -1073,6 +1076,12 @@ impl<'a> Evaluator<'a> {
             }
             validate::BodyError::VariableRead(range, message) => {
                 self.diags.runtime_value_error(range, message);
+                Self::poison()
+            }
+            validate::BodyError::Undetermined(reads) => {
+                for (range, message) in reads {
+                    self.diags.error(range, message);
+                }
                 Self::poison()
             }
         }

@@ -1158,6 +1158,21 @@ impl Evaluator<'_> {
             .collect()
     }
 
+    /// Each read in `node` of a parameter port with neither a type nor a
+    /// default value: the range of the name, and the error of reading it.
+    pub(super) fn undetermined_reads(&self, node: &SyntaxNode) -> Vec<(TextRange, String)> {
+        std::iter::once(node.clone())
+            .chain(node.descendants())
+            .filter(|node| node.kind() == SyntaxKind::PATH_EXPR)
+            .filter_map(|node| {
+                let name = node.child_text(SyntaxKind::PATH_NAME)?;
+                let message = self.scope.reference_error(name, node.text_range())?;
+                let at = node.child_node(SyntaxKind::PATH_NAME)?.first_token()?;
+                (message == undetermined_parameter_read(name)).then(|| (at.text_range(), message))
+            })
+            .collect()
+    }
+
     /// Find the binding with the longest matching prefix of the names.
     pub(super) fn lookup_path_binding(
         &self,
@@ -1189,11 +1204,19 @@ impl Evaluator<'_> {
     ) -> Evaluated {
         let node = path.syntax();
         let names = self.path_binding_names(node, before);
-        if let Some(message) = names
-            .first()
-            .and_then(|name| self.scope.reference_error(name, node.text_range()))
-        {
-            return self.error(node.text_range(), message);
+        if let Some((name, message)) = names.first().and_then(|name| {
+            let message = self.scope.reference_error(name, node.text_range())?;
+            Some((*name, message))
+        }) {
+            if message != undetermined_parameter_read(name) {
+                return self.error(node.text_range(), message);
+            }
+            // Such a read is reported at the name it reads, and so are those
+            // in the selects after it, which are not typed any further.
+            for (at, message) in self.undetermined_reads(node) {
+                self.diags.error(at, message);
+            }
+            return Self::poison();
         }
         if let Some(error) = self.hierarchical_constant_reference(node) {
             return error;

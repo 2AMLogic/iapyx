@@ -510,10 +510,22 @@ impl MapScope {
         if self.declared_twice(name, at, diags) {
             return;
         }
-        self.insert(name, binding);
         if undetermined {
-            self.undetermined.insert(identifier_key(name).to_owned());
+            self.insert_undetermined(name, binding);
+        } else {
+            self.insert(name, binding);
         }
+    }
+
+    /// A parameter port with neither a type nor a default value.
+    pub(super) fn insert_undetermined(&mut self, name: &str, binding: Binding) {
+        self.insert(name, binding);
+        self.undetermined.insert(identifier_key(name).to_owned());
+    }
+
+    /// Whether the name is such a parameter port.
+    pub(super) fn is_undetermined(&self, name: &str) -> bool {
+        self.undetermined.contains(identifier_key(name))
     }
 
     /// A runtime variable declared const has no elaboration-time value,
