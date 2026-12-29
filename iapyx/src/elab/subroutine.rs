@@ -14,7 +14,7 @@ use super::{direction_of, plan, Ctx, Elaborator, NonValueName};
 use crate::body_rules::{self, Body, Rule};
 use crate::design::{
     Argument, Callee, Code, Direction, Expr, ExprId, ExprKind, Initializer, Loc, ObjKind, Object,
-    ObjectId, Scope, ScopeId, Section, Select, Stmt, StmtKind, Subroutine, SubroutineId,
+    ObjectId, Scope, ScopeId, ScopeKind, Section, Select, Stmt, StmtKind, Subroutine, SubroutineId,
     SubroutineKind, Type, TypeId,
 };
 use crate::elab::{Diagnostic, Severity};
@@ -530,6 +530,7 @@ impl Elaborator<'_> {
             .or_default()
             .insert(key.to_owned(), NonValueName::Subroutine(id));
         let own = self.builder.add_scope(Scope {
+            kind: ScopeKind::Subroutine,
             name: name.clone(),
             parent: Some(ctx.scope),
             instance: ctx.instance,
