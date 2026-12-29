@@ -29938,10 +29938,88 @@ fn a_component_of_a_virtual_interface_is_used_in_a_procedural_statement_alone() 
         "initial begin x = vif.a; vif.a = c; @(posedge vif.a); wait (vif.b) x = vif.f(); end",
         "initial forever @(vif.a) x = vif.W;",
         "always begin @(vif.a); x = c; end",
+        // A known gap (#1254): its inferred sensitivity list is not checked.
         "always_comb x = vif.a;",
         "always @(posedge c) x <= vif.a;",
         "bus u(); wire w = u.a; assign x = u.b; always @(u.a) c = u.b;",
         "virtual bus arr[2]; wire [31:0] n; assign n = arr.size();",
+    ] {
+        clean(&resolve(&top(body)));
+    }
+}
+
+#[test]
+fn a_component_of_a_virtual_interface_is_not_continuously_assigned_in_a_procedure() {
+    // `assign` and `force` in a procedure are continuous assignments (§10.6),
+    // where a component of a virtual interface shall not be used (§25.9).
+    let bus = "interface bus; logic a; logic [3:0] d; endinterface\n";
+    let top = |body: &str| {
+        format!("{bus}module top; virtual bus vif; logic x, c; wire [3:0] w; {body} endmodule\n")
+    };
+    for (body, path, member) in [
+        ("initial assign x = vif.a;", "vif.a", "a"),
+        ("initial assign vif.a = c;", "vif.a", "a"),
+        ("initial force x = vif.a;", "vif.a", "a"),
+        ("initial force vif.a = c;", "vif.a", "a"),
+        ("initial force w[vif.d] = c;", "vif.d", "d"),
+    ] {
+        let expected = format!(
+            "`{member}` is reached through a virtual interface, whose components shall not be used in a procedural continuous assignment (§25.9) ({path})"
+        );
+        one_error(&resolve(&top(body)), &[&expected]);
+    }
+    // `deassign` and `release` assign no value.
+    for body in [
+        "initial deassign vif.a;",
+        "initial release vif.a;",
+        "bus u(); initial begin assign x = u.a; force u.a = c; end",
+    ] {
+        clean(&resolve(&top(body)));
+    }
+}
+
+#[test]
+fn a_component_of_a_virtual_interface_is_not_in_an_implicit_sensitivity_list() {
+    // The list of `@*` holds each net and variable the statement reads, save
+    // those read only in `wait` and event expressions and the targets of
+    // assignments (§9.4.2.2).
+    let bus = "interface bus; logic a; logic [3:0] d; parameter W = 4; \
+               function logic f(); return a; endfunction endinterface\n";
+    let top = |body: &str| {
+        format!("{bus}module top; virtual bus vif; logic x, c; logic [3:0] y; {body} endmodule\n")
+    };
+    for (body, path, member) in [
+        ("always @* x = vif.a;", "vif.a", "a"),
+        ("always @(*) if (vif.a) x = c;", "vif.a", "a"),
+        ("always @* begin x <= c & vif.a; end", "vif.a", "a"),
+        ("always @* y[vif.d] = c;", "vif.d", "d"),
+        ("always @* vif.d[vif.a] = c;", "vif.a", "a"),
+        ("always @* vif.d += y;", "vif.d", "d"),
+        ("always @* vif.d++;", "vif.d", "d"),
+        ("always @* $display(vif.a);", "vif.a", "a"),
+        ("always @* wait (c) x = vif.a;", "vif.a", "a"),
+    ] {
+        let expected = format!(
+            "`{member}` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) ({path})"
+        );
+        one_error(&resolve(&top(body)), &[&expected]);
+    }
+    for body in [
+        "always @* vif.a = c;",
+        "always @* vif.a <= c;",
+        "always @* vif.d[0] = c;",
+        "always @* {vif.a, x} = y;",
+        "always @* begin wait (vif.a) x = c; end",
+        "always @* begin @(vif.a); x = c; end",
+        "always @* y = vif.W;",
+        "always @* x = vif.f();",
+        // Known gaps (#1254), not the standard's verdict: §9.4.2.2 gives
+        // this `@*` a list too, and §9.2.2.2.1 and §9.2.2.3 give
+        // `always_comb` and `always_latch` an inferred one.
+        "initial @* x = vif.a;",
+        "always_comb x = vif.a;",
+        "always_latch if (c) x = vif.a;",
+        "bus u(); always @* x = u.a;",
     ] {
         clean(&resolve(&top(body)));
     }
