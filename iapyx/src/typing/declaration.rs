@@ -346,8 +346,8 @@ impl Evaluator<'_> {
     /// The type a cast casts to: what stands before its apostrophe (IEEE
     /// 1800-2017 §6.24). A size, a constant expression (Annex A.8.5), gives
     /// a vector of that many bits with the signedness of the operand, signed
-    /// for a real; a signing alone is the operand's type with that
-    /// signedness; `const'` is the operand's own type. `size` is the width
+    /// for a real; a signing alone, a vector `[$bits(x)-1:0]` of the
+    /// operand's bits with that signedness; `const'` is the operand's own type. `size` is the width
     /// of a size cast, which [`Self::cast_size_written`] and
     /// [`Self::cast_width`] read before the operand. The optional sign
     /// identifies a cast that changes only the signing. `operand` is the
@@ -402,12 +402,16 @@ impl Evaluator<'_> {
             .signing
             .filter(|_| parts.element.is_none() && parts.record.is_none() && parts.named.is_none());
         if let Some(sign) = signing {
-            return match operand {
-                DataType::Vector(_)
-                | DataType::PackedArray(_)
-                | DataType::Struct(StructType { packed: true, .. }) => {
-                    Ok((operand.with_sign(sign), Some(sign)))
-                }
+            // A signing cast gives what a packed array of one dimension,
+            // `[$bits(x)-1:0]`, would hold after being assigned the operand,
+            // of `bit` elements for a two-state operand and of `logic`
+            // otherwise (IEEE 1800-2017 §6.24.1): the dimensions, members
+            // and enum names of the operand's type do not survive it.
+            return match operand.bit_width() {
+                Some(width) if operand.is_integral() => Ok((
+                    DataType::packed_vector_of(width, sign, operand.is_two_state()),
+                    Some(sign),
+                )),
                 _ => Err(self.error(
                     node.text_range(),
                     format!("`{operand}` has no bits to sign or to unsign"),

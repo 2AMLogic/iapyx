@@ -604,6 +604,22 @@ impl DataType {
         ))
     }
 
+    /// A vector like [`Self::vector_of`] that declares its one packed
+    /// dimension, `[width-1:0]`, at every width, so one bit is `[0:0]` and
+    /// no scalar: the result of `$signed` and `$unsigned` (IEEE 1800-2017
+    /// §11.7) and of a signing cast (§6.24.1).
+    pub(crate) fn packed_vector_of(width: u32, sign: Sign, two_state: bool) -> Self {
+        Self::Vector(VectorType {
+            element: if two_state {
+                ElementType::Bit
+            } else {
+                ElementType::Logic
+            },
+            sign,
+            dims: vec![Range::new(i128::from(width) - 1, 0)],
+        })
+    }
+
     /// The one-bit result of a comparison, a reduction or a logical
     /// operator: `bit` when `two_state` is set and `logic` otherwise.
     pub fn flag_of(two_state: bool) -> Self {
