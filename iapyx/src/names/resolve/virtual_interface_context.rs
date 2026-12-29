@@ -125,7 +125,8 @@ impl Builder {
     /// are read (§9.4.2.2).
     ///
     /// The list of `always_comb` and `always_latch` is moreover without what
-    /// the procedure writes, anywhere in it (§9.2.2.2.1, §9.2.2.3).
+    /// the procedure writes, anywhere in it or in a function it calls
+    /// (§9.2.2.2.1, §9.2.2.3).
     fn non_procedural_context(
         &self,
         file: FileId,
@@ -196,9 +197,9 @@ impl Builder {
         }
         let listed = implicit
             && !target
-            && !inferred
-                .zip(path_expr)
-                .is_some_and(|(procedure, read)| written::writes(&procedure, &read, range));
+            && !inferred.zip(path_expr).is_some_and(|(procedure, read)| {
+                self.procedure_writes(file, &procedure, &read, range)
+            });
         listed.then_some("a sensitivity list")
     }
 }

@@ -30106,6 +30106,73 @@ fn a_component_of_a_virtual_interface_is_not_in_an_inferred_sensitivity_list() {
 }
 
 #[test]
+fn what_a_called_function_writes_is_not_in_the_inferred_sensitivity_list() {
+    // An expression written within any function called within the block is
+    // left out too (§9.2.2.2.1), however the call is written, and so is the
+    // actual of an `output` or `inout` argument.
+    for items in [
+        "function void s(); vif.a = c; endfunction \
+         always_comb begin s(); x = vif.a; end",
+        "function void s; vif.a = c; endfunction \
+         always_comb begin s; x = vif.a; end",
+        "always_comb begin x = vif.a; s(); end \
+         function void s(); vif.a = c; endfunction",
+        "function void s(); t(); endfunction function void t(); vif.a = c; s(); endfunction \
+         always_latch begin s(); x = vif.a; end",
+        "function int s(); vif.a = c; return 0; endfunction always_comb x = s() + vif.a;",
+        "if (1) begin : g function void s(); vif.a = c; endfunction \
+         always_comb begin s(); x = vif.a; end end",
+        "class C; static function void s(); vif.a = c; endfunction endclass \
+         always_comb begin C::s(); x = vif.a; end",
+        "function void s(output logic o); o = c; endfunction \
+         always_comb begin s(vif.a); x = vif.a; end",
+        "function void s(input int k, inout logic o); endfunction \
+         always_comb begin s(.o(vif.a), .k(1)); x = vif.a; end",
+        "function void s(output logic p, o); endfunction \
+         always_comb begin s(x, vif.a); x = vif.a; end",
+        "function void s(input int k = 0, output logic o); endfunction \
+         always_comb begin s(, vif.a); x = vif.a; end",
+        "task s; output logic o; o = c; endtask \
+         always_comb begin s(vif.a); x = vif.a; end",
+        "function void s(); t(vif.a); endfunction function void t(output logic o); endfunction \
+         always_comb begin s(); x = vif.a; end",
+    ] {
+        clean(&resolve(&with_virtual_bus(items)));
+    }
+    clean(&resolve(
+        "interface bus; logic a; endinterface\n\
+         package p; function void s(output logic o); o = 0; endfunction endpackage\n\
+         function void u(output logic o); o = 0; endfunction\n\
+         module top; import p::*; virtual bus vif; logic x, y, z;\n\
+         always_comb begin p::s(vif.a); x = vif.a; end\n\
+         always_comb begin s(vif.a); y = vif.a; end\n\
+         always_comb begin u(vif.a); z = vif.a; end\n\
+         endmodule\n",
+    ));
+    for items in [
+        // The contents of a task add nothing (§9.2.2.2.1).
+        "task s; vif.a = c; endtask always_comb begin s(); x = vif.a; end",
+        // A function no one calls.
+        "function void s(); vif.a = c; endfunction always_comb x = vif.a;",
+        // A local of the function, or of a block in it, is another variable.
+        "function void s(); virtual bus vif; vif.a = c; endfunction \
+         always_comb begin s(); x = vif.a; end",
+        "function void s(); begin virtual bus vif; vif.a = c; end endfunction \
+         always_comb begin s(); x = vif.a; end",
+        // An `input` or a `ref` argument is not written by the call.
+        "function void s(input logic o); endfunction \
+         always_comb begin s(vif.a); x = 0; end",
+        "function automatic void s(ref logic o); endfunction \
+         always_comb begin s(vif.a); x = 0; end",
+    ] {
+        one_error(
+            &resolve(&with_virtual_bus(items)),
+            &[&in_a_sensitivity_list("a", "vif.a")],
+        );
+    }
+}
+
+#[test]
 fn what_an_always_comb_or_always_latch_writes_is_not_in_its_sensitivity_list() {
     // An expression the procedure also writes is not in the inferred list
     // (§9.2.2.2.1, §9.2.2.3), wherever in the procedure it is written.
