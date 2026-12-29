@@ -65,8 +65,11 @@ through the same reading (Table 6-9). The result initializes a string and
 compares as a string. An integral target requires an explicit conversion.
 A string literal alone is the unsigned constant it
 stands for (IEEE 1364-2005 §2.6.1), and a concatenation of those alone is
-a vector. Two strings, or a string and an integral value, compare by
-their characters with `==` and `!=`. Ordering with `<`, `<=`, `>` and
+a vector. With a string operand, `==` and `!=` compare the characters and
+return `logic`. The case equalities `===` and `!==` return `bit`
+(IEEE 1800-2017 §11.3, Table 11-1). They compare known characters as
+plain `case` does. An integral operand containing `x` or `z` never matches
+a string. Ordering with `<`, `<=`, `>` and
 `>=` takes two strings, or a string and a string literal (IEEE 1800-2017
 §6.16, Table 6-9), and returns a two-state `bit`. At the first byte that
 differs the smaller byte is less, and a string that is a prefix of the
@@ -136,7 +139,9 @@ ambiguous, so an `x` or a `z` bit is not equal to itself; two variable-size
 arrays of different lengths differ, and two associative arrays agree when
 each key of one names an entry of the other whose element agrees. The bit is
 `bit` when each operand is of a two-state type in every part, and `logic`
-otherwise. The other comparison operators take no unpacked operand.
+otherwise. `===` and `!==` compare the same operands, each bit of a part, an
+`x` or a `z` included, matching the same bit alone (§11.4.5). The relational
+and wildcard operators take no unpacked operand.
 
 An assignment pattern has the type of its target (IEEE 1800-2017 §10.9),
 so it is read where a target is known: at the top of an initializer, in
@@ -254,7 +259,8 @@ completed entry. Compound assignments and `++` read the element first
 through `Frame::selected_value`. `num` and `exists` give an `int`. If evaluating the key of `exists` changes the array, the
 lookup reads its current entries using the receiver selectors already
 evaluated. A constant function calls `delete` as a
-statement or as `void'( ... )`, and `Frame::delete_entries` removes the
+statement or as `void'( ... )`, with its parentheses or, for every entry,
+without them, and `Frame::delete_entries` removes the
 entry its key names or every entry and gives their bits back. An
 assignment pattern gives the array its entries: `Evaluator::assoc_pattern`
 in [`constructs.rs`](../iapyx/src/typing/constructs.rs) reads each `key:
@@ -268,7 +274,7 @@ reported as unsupported where it is written.
 
 The methods that find a key, `first`, `last`, `next` and `prev`, and a
 `foreach` over the array take the keys in the order of the index type (IEEE
-1800-2017 §7.8, §12.7.5): `key_before`, `sorted_keys` and `iterated_key` in
+1800-2017 §7.8, §12.7.3): `key_before`, `sorted_keys` and `iterated_key` in
 [`methods.rs`](../iapyx/src/typing/methods.rs) order two strings by their
 characters and two integral values by their size with the signedness of
 the index type, and find the smallest key, the largest, the smallest one
@@ -318,7 +324,78 @@ select uses the updated queue. This also applies to a queue in a struct
 member or an array element. Earlier indices are evaluated once. With
 `q = '{1, 3, 7}`, the slice `q[q.pop_front():$]` gives `'{7}`.
 A string-width query such as `$bits(a[1].pop_front())` reads the selected
-string and preserves the queue when `a` is a const local.
+string and preserves the queue when `a` is a const local. Of a queue that is
+not `const`, `$bits` reads the pop for its type and its value only where the
+width depends on it: a queue of strings loses the element, as Verilator 5.054
+reads it at run time, and a queue of `int` keeps it, the width of `int`
+coming from its type.
+`delete`, `pop_front` and `pop_back` take no argument they require, so each
+is also written without its parentheses (Annex A.8.2): `q.delete;`,
+`q.pop_front;` and `x = q.pop_front + 1`. The path is then the call with no
+argument. As a statement `Frame::bare_array_write` reads it, through
+`Frame::array_call`, and where a value is read `Evaluator::path` asks
+`Evaluator::bare_array_write` in
+[`methods.rs`](../iapyx/src/typing/methods.rs) before it reads the path,
+which reaches `Frame::pop_operand` as the call does. The type of what
+precedes the name tells the method from a member of a struct of the same
+name (`Frame::bare_written`), and `Frame::bare_write_target` refuses an
+array that is not the function's to write, a `const` variable or a constant
+of the scope, where the statement runs and where it does not; the operand
+of a type query is not checked. `push_back`, `push_front` and `insert`
+require arguments, and are errors at the method name without their
+parentheses (`Evaluator::no_arguments`). Icarus Verilog 13.0 and Verilator
+5.054 read the spellings without parentheses at run time, and part on which
+of two pops in one expression comes first: this crate reads the left one
+first, as Icarus Verilog does.
+A method that gives a value and needs no argument is written without its
+parentheses as a statement of a constant function too (Annex A.8.2; §13.4):
+`s.len;`, `e.next;`, `q.size;` and `void'(s.len);`. `Frame::bare_method_statement`
+reads the path as the expression it stands in is and does without the value,
+on a variable of the function, an argument, a member or an element of one, a
+`const` variable and a constant of the scope; a method that writes an array
+is read before it. A path that is one name alone, `s;`, is a call by its
+name of what is no task or function, and is refused at the name where the
+name is a variable, an argument or a constant (`Frame::name_alone`), in a
+statement that runs and in one that does not, as Verilator 5.054 refuses it
+at compile time. Before, the first was refused as a call of the name the
+path starts with, and the second only where the statement ran.
+Before a constant function runs, its declaration pass checks method names
+and argument counts in `Frame::check_method_arguments`. It types the
+receiver without reading arguments and skips the operand of a type query.
+It checks a standalone path as a subroutine call, so both `s.bogus;` and
+`if (0) s.bogus;` report an error at `bogus`. This check applies to strings,
+enums, arrays, structs and constants in scope. A call of any name on a type
+`has_no_methods` names (an integral type that is no enum, a real, a struct or
+union, a chandle) is the same error. In method calls, member
+expressions and standalone paths the same diagnostic wording comes from
+`no_such_method` in [`methods.rs`](../iapyx/src/typing/methods.rs). For example,
+`` `bogus` is not a method of a value of type `string` ``. Name resolution
+reports invalid names before the declaration pass, which reports other
+receiver errors once. Unsupported methods are diagnosed when their
+statements are typed.
+Verilator 5.054 rejects a wrong argument count or an unknown method in an
+untaken branch. Icarus Verilog 13.0 accepts these forms in an untaken branch.
+A method is called on the value of an expression too, as a `primary` ends
+in a member, a method call or a select after a call, a parenthesized
+expression or a cast (IEEE 1800-2017 Annex A.8.1; §6.24):
+`s.substr(0, 1).len()`, `(s).len()`, `e_t'(2).name()`, `ek(0).next()` for a
+function that gives an enum value, `(T).b[1]` for a struct constant and
+`s.substr(0, 1)[0]`. `Evaluator::member_of_value` and
+`Evaluator::select_of_value` read what stands before the `.` or the `[` on
+its own. Enum `first`, `last` and `num` need only the receiver's type.
+A key iterator can write during evaluation of a selector or method
+argument, so a grouped variable is read again through its resolved
+selectors. Methods that write the receiver require a directly named path:
+on such a value a method that writes its string is reported as not read
+where no value is read, as a statement of its own or under `void'`, and
+gives no value where one is read, as on a path.
+The declaration pass checks the receiver and method arguments in untaken
+statements, including nested calls. A standalone statement, a `void'` cast
+used as a statement and a standalone `for` step require a callable member.
+Verilator 5.054 reads the forms at run time and refuses a string cast, a
+literal, a concatenation and a system function call as the receiver, and
+a select after a parenthesized expression. Icarus Verilog 13.0 rejects the
+string method chain.
 A branch of a conditional that is not taken pops nothing. Under an
 ambiguous condition both arms are read, as the arms of a real or a string
 conditional are, and arms of an unpacked type give their common value when
@@ -357,7 +434,7 @@ name and in a later one alike:
 [`const_fn.rs`](../iapyx/src/typing/const_fn.rs) counts the elements of a
 dynamic array or a queue in a later dimension each time the loop over it
 starts, at the element the loop variables before it select, and keeps that
-bound while the loop runs (§12.7.5). A fixed-size dimension maps its declared
+bound while the loop runs (§12.7.3). A fixed-size dimension maps its declared
 index to its position from the left bound before selecting that element,
 through a dynamic, a queue or an associative dimension alike
 (`Frame::foreach_selected`).
@@ -506,7 +583,9 @@ declared range names, a whole struct or a member of one, a member of a
 packed struct as a part select of its bits), and costs a step of a budget
 per statement and per pass of a loop, so one that never ends is reported.
 The values it reads are evaluated with the same walk as any expression,
-including nested calls.
+including nested calls. The condition of an `if`, of a `while`, of a `do`
+or of a `for` is read once, for its type and its value together
+(`Evaluator::evaluate_whole`), so an error in it is reported once.
 An index outside the declared range, or one with an `x` or a `z`, gives no
 element a value (IEEE 1800-2017 §11.5.1).
 A `foreach` gives each loop variable, in nested loops, the indices of one
@@ -527,6 +606,19 @@ Repeated calls in one evaluation reuse the checks for foreach headers and call
 arguments, along with local parameters of the same function declaration.
 Constant functions run during these declaration checks share a second statement
 budget of the same size as the execution budget.
+A constant function returns a string, an unpacked struct or an array of any
+kind as it returns an integral or a real value (IEEE 1800-2017 §13.4,
+§13.4.1; §6.16, §6.8, §7.4 to §7.10): the type before the function's name is
+its return type, read through a typedef or written inline, and the variable
+of its name has that type in the body. `return expression;` converts the
+expression to the return type as an assignment does, and a value of another
+type is reported at the expression; a function that ends without a `return`
+or an assignment to its name gives the default value of the return type.
+The call gives a value of the return type wherever an expression is read: a
+member, an element, a method or a select after it reads that value as it
+reads a constant's, and it is passed whole to a formal of its type. A
+method that writes what it is called on has no variable to write on such a
+value and is reported as on the value of any expression.
 `new [ size ]` gives a dynamic array of the function as many elements as
 its size names, each the default value of its type, the elements of the
 array the value in parentheses names, which shall be one array the
@@ -556,12 +648,20 @@ or `void'(s.itoa(n));` (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15),
 gives the string it names, a variable of the function, an argument it
 received, or an element or a member of one, the text the method writes.
 Such a method gives no value: read where a value is needed, it is an
-error, and its type is `void`, as the cast `void'(expression)` is.
+error, and its type is `void`, as the cast `void'(expression)` is. On the
+value of an expression, which no variable holds, it is not read where no
+value is, `s.substr(0, 1).putc(0, "z");` and `void'(s.substr(0, 1).putc(0,
+"z"));` being reported as not read at the method.
 In SystemVerilog a constant function can call a function as a statement, written
 `f(x);`, `void'(f(x));` or `f;` (IEEE 1800-2017 §13.4, A.6.10):
 `Frame::call_statement` runs it as a call read for a value runs and does
 without the value it gives. A function declared `void` is called this way
 alone; a task and a system task are not called from a constant function.
+A constant system function is a statement too, `$clog2(x);` or
+`void'($clog2(x));`, and a cast to `void` of what is no call is an error.
+A method that gives a value, written without its parentheses as a statement,
+`s.len;` or `void'(s.len);`, is read the same way, and a name alone that is
+no task or function, `s;`, is an error at the name.
 A constant function can also assign to a character with `s[i] = c`
 (§6.16.2). Compound assignments and increments read the selected byte
 before writing it back.
@@ -573,23 +673,19 @@ the errors of the language, with the range of the construct; the
 [coverage table](typing-coverage.md) lists each with a test that proves
 it is reported where it is written. Today those are the assignment
 patterns that are neither positional nor keyed by an index, a member's
-name or a type (a pattern that mixes values with keys and
-values without, a keyed pattern for a dynamic array or a queue, a data
+name or a type (a keyed pattern for a dynamic array or a queue, a data
 type as the key of a pattern for an associative array, a `default` that
-reaches into the elements of one), `new` as an operand of an expression or
-as an argument of a call, a
+reaches into the elements of one), a
 slice of a queue on the left-hand side of an assignment with out-of-range
 or reversed bounds or a mismatched source length, a slice written by a
 compound assignment or increment, a select after the slice on the
 left-hand side or a slice on which a writing method is called, a
 `foreach` over a dynamic array, a queue or an associative array in a
-dimension that follows an empty loop variable, a method that writes a
-dynamic array, a queue or an associative array called without its
-parentheses, as `a.delete;`,
-a `case ... matches` statement in a constant function, a statement of a
-constant function that is a cast to `void` of anything but a call or a call
-of a system function, classes, interfaces, tagged unions, randomize, and
-any name or type in another scope.
+dimension that follows an empty loop variable,
+a `case ... matches` statement in a constant function, classes, interfaces, tagged unions, randomize,
+and any name or type in another scope. A packed struct can be returned and
+selected from directly, as in `mk(7).a`, and so can a string, an unpacked
+struct or an array.
 
 ## Tests
 

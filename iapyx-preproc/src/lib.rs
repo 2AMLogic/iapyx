@@ -4,7 +4,6 @@
 
 pub mod diagnostic;
 pub mod directive;
-pub mod expr;
 mod macros;
 pub mod preprocessor;
 pub mod scan;

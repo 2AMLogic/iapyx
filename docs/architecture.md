@@ -20,7 +20,7 @@ workspace member as `Cargo.toml` names it.
 
 | Crate | Stage | Status | What it does |
 |---|---|---|---|
-| `iapyx` | driver | built | The published crate holds [name resolution](../iapyx/src/names/mod.rs), [expression typing and constant evaluation](typing.md), the elaborator and the kernel-facing [design tables](elaborated-design.md). See the coverage by language section for [name resolution](name-resolution-coverage.md), [typing](typing-coverage.md) and [elaboration](elaboration-coverage.md). A stage that has no crate of its own yet starts here. |
+| `iapyx` | driver | built | The published crate holds [name resolution](../iapyx/src/names/mod.rs), [expression typing and constant evaluation](typing.md), the elaborator, the kernel-facing [design tables](elaborated-design.md), the [text of the display tasks](display-formatting.md), the [memory files](memory-files.md) of `$readmemh` and `$writememh`, the [formatted input](formatted-input.md) of `$sscanf` and `$fscanf`, the [file table](file-io.md) of `$fopen` and the other file calls and the [tables of user-defined primitives](user-defined-primitives.md). See the coverage by language section for [name resolution](name-resolution-coverage.md), [typing](typing-coverage.md) and [elaboration](elaboration-coverage.md). A stage that has no crate of its own yet starts here. |
 | `tools/preproc-fuzz` | tool | built | The fuzz target of `iapyx-preproc`: random directive soup preprocessed for a bounded time in CI, with the source map checked on every input. It takes no part in a run. |
 | `tools/result-compare` | tool | built | Compares two simulation runs: value change dumps signal by signal at each time with four-state values, `$display` output as text under a normalisation list, and exit status and `$finish` time ([README](../tools/result-compare/README.md), [rules](comparison.md)). It takes no part in a run. |
 | `tools/timing-census` | tool | built | Counts the gate-level timing and SDF constructs in pinned cell libraries; the census behind [`gate-level.md`](gate-level.md). It takes no part in a run. |
@@ -59,10 +59,26 @@ stage's input.
 | Parsing | Preprocessed text | A lossless syntax tree that keeps every token, and a typed view over it. | `iapyx-syntax` | built |
 | Elaboration | Parsed compilation units with source maps | Design tables for instances, scopes, objects and processes, with parameters and generate constructs resolved. See [coverage](elaboration-coverage.md). | `iapyx` | built |
 | SDF reading | An SDF file | Typed delay and timing-check tables, times in femtoseconds, one diagnostic per bad construct. See [coverage](gate-level.md#sdf-reader-coverage). | `iapyx` | built |
-| Annotation | An elaborated gate-level design and the SDF tables | The same design with delays attached. | `iapyx` | planned |
+| Memory files | The text of a memory file, or the words of a memory | The writes of `$readmemb` or `$readmemh` with a diagnostic per broken rule, or the text of `$writememb` or `$writememh` for the words. See [coverage](memory-files.md). | `iapyx` | built |
+| File table | A base directory, the standard streams and the arguments of a file call | What the call returns, and the files read and written. See [file I/O](file-io.md). | `iapyx` | built |
+| Primitive tables | An elaborated user-defined primitive, its previous and new inputs and its output | The output after one event, read from the table's rows. See [the rules](user-defined-primitives.md). | `iapyx` | built |
+| Annotation | An elaborated gate-level design and the SDF tables, the instance a file is applied at and the `min:typ:max` member a run uses | The delay of every transition of every module path and interconnect, the pulse limits, the limit of every timing check and the value of every annotated specparam, in femtoseconds, with a warning per unmatched entry. The design and the tables are not changed. See [coverage](gate-level.md#annotation). | `iapyx` | built |
 | Compilation | An elaborated design, annotated where it has an SDF file | The kernel's intermediate representation. | `iapyx` | planned |
 | Simulation | The intermediate representation and the run options | Value changes over simulated time, under the standard's scheduling semantics, until the design finishes. | `iapyx`, `iapyx-value` | planned |
+| VCD writing | Header text, a time scale, signal declarations, selected scopes and a stream of changes | A four-state [value change dump](comparison.md#the-waveform-rule-the-end-of-each-time-step) on any Rust writer. | `iapyx`, `iapyx-value` | built |
 | Results | Value changes and process output | The log, the waveform dump and an exit status. | `iapyx` | planned |
+
+[`iapyx::vcd`](../iapyx/src/vcd.rs) takes a `Header` (the `$date` and
+`$version` texts and a `design::Scale`) and declarations with scope paths. It
+reads no clock, so equal inputs give identical bytes. Names for the same signal share one identifier code.
+Selection follows `$dumpvars(levels, scope)`, counting the named scope as
+level one and taking the whole subtree for zero. The writer accepts
+`iapyx_value::Vec4` and real values directly. Running the dump system tasks
+and connecting the writer to the kernel are still planned.
+
+[`iapyx::evcd`](../iapyx/src/evcd.rs) is the separate writer of the
+[extended dumps](extended-vcd.md) of `$dumpports`, which record the drivers
+and strengths of ports.
 
 Two things cross these stages rather than sit in one:
 
@@ -95,7 +111,8 @@ piece of behaviour implements is cited where it is implemented. By stage:
 - Annotation: IEEE 1497, Standard Delay Format.
 - Simulation: the scheduling semantics (IEEE 1800, clause 4), four-state
   logic and strengths.
-- Results: the value change dump format, and the system tasks that print.
+- Results: the four-state value change dump format (IEEE 1364-2005 §18.2)
+  and the system tasks that print.
 - VPI: the VPI chapters of IEEE 1800.
 
 ## Rules that hold across every stage

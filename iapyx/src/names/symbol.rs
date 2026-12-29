@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use iapyx_syntax::SyntaxNode;
 
 use super::build::ClassBindings;
-use super::{ElementId, FileId, InstanceId, ScopeId, SymbolId};
+use super::{ElementId, FileId, InstanceId, ScopeId, SymbolId, TextRange};
 
 /// A declaration at the compilation unit or nested in another element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +127,10 @@ pub struct Element {
     /// The interface classes an interface class extends after the first
     /// (§8.26), each with what the clause gives its type parameters.
     pub(super) further_bases: Vec<(ElementId, ClassBindings)>,
+    /// The interface classes the `implements` clause of a class names
+    /// (§8.26), each with what the clause gives its type parameters and
+    /// where its name is written in the clause.
+    pub(super) implemented: Vec<(ElementId, ClassBindings, TextRange)>,
     /// Whether the class is an `interface class` (§8.26).
     pub interface_class: bool,
 }
@@ -157,6 +161,8 @@ pub enum ScopeKind {
     Class,
     /// The body of a checker.
     Checker,
+    /// The body of a clocking block (IEEE 1800 §14.2).
+    Clocking,
     Function,
     Task,
     /// A sequential or parallel block, or the header of a `for`.
@@ -191,6 +197,7 @@ impl ScopeKind {
             Self::Package => "package",
             Self::Class => "class",
             Self::Checker => "checker",
+            Self::Clocking => "clocking block",
             Self::Function => "function",
             Self::Task => "task",
             Self::Block => "block",
@@ -338,6 +345,8 @@ pub enum SymbolKind {
     Modport,
     ModportAlias,
     Clocking,
+    /// A signal of a clocking block, read as `cb.name` (IEEE 1800 §14.3).
+    ClockingSignal,
     /// The label of a statement.
     Label,
     Let,
@@ -401,6 +410,7 @@ impl SymbolKind {
             Self::Modport => "a modport",
             Self::ModportAlias => "a modport alias",
             Self::Clocking => "a clocking block",
+            Self::ClockingSignal => "a clocking signal",
             Self::Label => "a statement label",
             Self::Let => "a let declaration",
             Self::Nettype => "a net type",

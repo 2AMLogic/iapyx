@@ -391,7 +391,10 @@ dependencies = [
  "iapyx-preproc",
  "iapyx-syntax",
  "iapyx-value",
+ "proptest",
  "rustix",
+ "serde",
+ "serde_json",
  "toml_edit",
 ]
 
@@ -399,7 +402,6 @@ dependencies = [
 name = "iapyx-preproc"
 version = "0.0.0"
 dependencies = [
- "iapyx-syntax",
  "rustix",
 ]
 
@@ -450,6 +452,12 @@ dependencies = [
  "cranelift-native",
  "libloading",
 ]
+
+[[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "libc"
@@ -657,6 +665,8 @@ dependencies = [
 name = "result-compare"
 version = "0.0.0"
 dependencies = [
+ "iapyx",
+ "iapyx-value",
  "rustix",
 ]
 
@@ -719,6 +729,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
 ]
 
 [[package]]
@@ -935,3 +958,9 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
 ]
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"

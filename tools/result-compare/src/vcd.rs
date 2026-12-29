@@ -210,9 +210,12 @@ impl Reader {
     }
 }
 
-/// The declared range after a name (`q [3:0]`) is not part of the name;
-/// the word index of an array (`cpuregs[3]`) is.
-fn strip_index(name: &str) -> &str {
+/// Drop a range attached to a plain name. Escaped identifiers extend
+/// through the whole token, and array word indices (`cpuregs[3]`) stay.
+fn reference_name(name: &str) -> &str {
+    if name.starts_with('\\') {
+        return name;
+    }
     match (name.rfind('['), name.ends_with(']')) {
         (Some(open), true) if name[open..].contains(':') => &name[..open],
         _ => name,
@@ -407,7 +410,7 @@ pub fn parse(text: &str) -> Result<Dump, Error> {
                         .token()
                         .ok_or_else(|| reader.error("$var has no name"))?;
                     let mut path = parser.scopes.clone();
-                    path.push(strip_index(&name).to_string());
+                    path.push(reference_name(&name).to_string());
                     let path = path.join(".");
                     if parser.paths.contains(&path) {
                         return Err(reader.error(format!("variable `{path}` is declared twice")));

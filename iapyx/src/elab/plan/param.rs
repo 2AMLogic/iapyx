@@ -581,26 +581,17 @@ fn written(node: &SyntaxNode) -> String {
     node.text().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The one identifier a name is, when the expression is a name with no
-/// select; the simple name, as an escaped identifier writes it.
-pub(super) fn single_name(node: &SyntaxNode) -> Option<String> {
+/// Whether an expression is one name with no select.
+fn is_a_name(node: &SyntaxNode) -> bool {
     // The parser may wrap an expression in more than one `EXPR` node.
     let mut node = node.clone();
     while node.kind() == EXPR {
-        node = node.children().next()?;
+        let Some(inner) = node.children().next() else {
+            return false;
+        };
+        node = inner;
     }
-    if node.kind() != PATH_EXPR || node.child_nodes(SELECT).next().is_some() {
-        return None;
-    }
-    let mut names = node.child_nodes(PATH_NAME);
-    let name = names.next()?;
-    let name = name.first_token_text()?;
-    names.next().is_none().then(|| super::simple_name(name))
-}
-
-/// Whether an expression is one name with no select.
-fn is_a_name(node: &SyntaxNode) -> bool {
-    single_name(node).is_some()
+    crate::elab::expr::simple_name(&node).is_some()
 }
 
 /// The value a default or an instance override gives a parameter, in the

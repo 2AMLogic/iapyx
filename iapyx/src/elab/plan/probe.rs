@@ -61,7 +61,7 @@ impl Plan {
                     for (block, label) in &around {
                         if let Some(name) = label.as_ref().and_then(SyntaxNode::first_token_text) {
                             let (_, blocks_by_site) =
-                                lowered.get_or_init(|| super::super::lower(self));
+                                lowered.get_or_init(|| super::super::lower(self, None));
                             if let Some(n) = blocks_by_site
                                 .get(&(scope, block.text_range()))
                                 .and_then(|block| block.segment)
@@ -249,7 +249,7 @@ impl Probe<'_> {
     fn lowered_object(&self, block: TextRange, name: &str) -> Option<(&Design, ObjectId)> {
         let (elaborated, blocks) = self
             .lowered
-            .get_or_init(|| super::super::lower(self.design));
+            .get_or_init(|| super::super::lower(self.design, None));
         // Lowering resolves block declarations before it reports unsupported
         // procedural expressions, such as casts, string method calls and
         // process calls.
@@ -289,8 +289,11 @@ impl Probe<'_> {
             ))
         };
         if let Some((design, id)) = self.lowered_object(block, name) {
-            let ty = super::data_type(design.r#type(design.object(id).ty));
-            return Some(match crate::elab::decl::constant_of(design, id) {
+            let object = design.object(id);
+            let declared = design.r#type(object.ty);
+            let value = crate::elab::decl::constant_of(design, object, declared);
+            let ty = super::data_type(declared);
+            return Some(match value {
                 Some(value) => Declaration::LoweredConstant { ty, value },
                 None if decl.kind() == PARAM_DECL => unread(),
                 None => Declaration::LoweredVariable(ty),

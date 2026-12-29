@@ -2,9 +2,8 @@
 //! (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9). A string literal is a
 //! vector of eight bits a character, so every escape sequence reads exactly
 //! one byte, and a backslash and a line break read none. The typing layer,
-//! expression elaboration, the plan's constant evaluation and the
-//! preprocessor's `` `elsif `` expression all read a literal through
-//! [`unescape`], so no two of them disagree on what a literal holds.
+//! expression elaboration and the plan's constant evaluation all read a
+//! literal through [`unescape`], so they agree on what a literal holds.
 //!
 //! An escape sequence neither standard defines is not decided here. The
 //! literal holds the character after the backslash, and the sequence is

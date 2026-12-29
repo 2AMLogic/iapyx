@@ -237,7 +237,7 @@ impl VectorType {
 
     /// The packed dimensions, then the implicit innermost range of an
     /// integer atom (§6.3.2), which type matching (§6.22.1) and a `foreach`
-    /// (§12.7.5) both read.
+    /// (§12.7.3) both read.
     pub(crate) fn matching_ranges(&self) -> impl Iterator<Item = Range> + '_ {
         let width = self.element.width();
         self.dims

@@ -10,6 +10,7 @@ use iapyx_value::{Bit, Vec4};
 use super::{Def, DefKind, Elaborator};
 use crate::design::{Code, Const, Loc, Udp, UdpEdge, UdpEntry, UdpLevel, UdpNext, UdpSymbol};
 use crate::typing::scope::identifier_key;
+use crate::udp::{accepts, fires};
 
 /// How a port declaration declares a name.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,6 +79,81 @@ fn levels(token: &SyntaxToken) -> Option<Vec<UdpLevel>> {
         QUESTION => Some(vec![UdpLevel::Any]),
         _ => None,
     }
+}
+
+/// The three values a table tells apart; `z` reads as `x`.
+const VALUES: [UdpLevel; 3] = [UdpLevel::Zero, UdpLevel::One, UdpLevel::Unknown];
+
+/// A row as it is written, without its `;`, comments and line breaks.
+fn row_text(row: &SyntaxNode) -> String {
+    let mut text = String::new();
+    let mut gap = false;
+    for token in row.descendant_tokens() {
+        if token.is_trivia() {
+            gap = !text.is_empty();
+        } else if token.kind() != SEMI {
+            if std::mem::take(&mut gap) {
+                text.push(' ');
+            }
+            text.push_str(token.text());
+        }
+    }
+    text
+}
+
+/// Whether a row writes `x` for every input and gives the output another
+/// value (IEEE 1800-2017 §29.3.4). `-` gives the current state, so it is
+/// `x` on a row whose current state is written `x` and on no other.
+fn known_from_unknown_inputs(row: &UdpEntry) -> bool {
+    let unknown = UdpSymbol::Level(UdpLevel::Unknown);
+    let gives_x = match row.output {
+        UdpNext::Level(level) => level == UdpLevel::Unknown,
+        UdpNext::Hold => row.state == Some(UdpLevel::Unknown),
+    };
+    !row.inputs.is_empty() && row.inputs.iter().all(|symbol| *symbol == unknown) && !gives_x
+}
+
+/// Whether two rows of one kind, both level-sensitive or both with an edge,
+/// match one event from one current state and give different outputs (IEEE
+/// 1800-2017 §29.3.4). A level-sensitive row and an edge-sensitive one may
+/// differ: the former decides (§29.9). One input changes in an event, so
+/// edges on different inputs match no event together.
+fn conflict(first: &UdpEntry, second: &UdpEntry) -> bool {
+    let edge_at = |row: &UdpEntry| {
+        row.inputs
+            .iter()
+            .position(|symbol| matches!(symbol, UdpSymbol::Edge(_)))
+    };
+    if edge_at(first) != edge_at(second) {
+        return false;
+    }
+    let inputs_overlap = first
+        .inputs
+        .iter()
+        .zip(second.inputs.iter())
+        .all(|pair| match pair {
+            (UdpSymbol::Level(a), UdpSymbol::Level(b)) => VALUES
+                .iter()
+                .any(|&value| accepts(*a, value) && accepts(*b, value)),
+            (UdpSymbol::Edge(a), UdpSymbol::Edge(b)) => VALUES.iter().any(|&before| {
+                VALUES
+                    .iter()
+                    .any(|&after| fires(*a, before, after) && fires(*b, before, after))
+            }),
+            _ => false,
+        });
+    let gives = |row: &UdpEntry, state: UdpLevel| match row.output {
+        UdpNext::Level(level) => level,
+        UdpNext::Hold => state,
+    };
+    // A combinational row has no current state, and every state passes.
+    inputs_overlap
+        && VALUES.iter().any(|&state| {
+            [first, second]
+                .iter()
+                .all(|row| row.state.is_none_or(|written| accepts(written, state)))
+                && gives(first, state) != gives(second, state)
+        })
 }
 
 impl Elaborator<'_> {
@@ -376,6 +452,9 @@ impl Elaborator<'_> {
         name: &str,
     ) -> Box<[UdpEntry]> {
         let mut entries = Vec::new();
+        // The text of each row in `entries` that a later row is compared
+        // with, and where in `entries` it stands.
+        let mut compared: Vec<(usize, String)> = Vec::new();
         let mut rows = 0;
         for entry in primitive.entries() {
             rows += 1;
@@ -453,12 +532,41 @@ impl Elaborator<'_> {
                 );
                 continue;
             };
-            entries.push(UdpEntry {
+            let row = UdpEntry {
                 inputs,
                 state,
                 output,
                 loc,
-            });
+            };
+            // A row is reported once: one that breaks the rule for inputs
+            // that are all `x` is compared with no other.
+            if known_from_unknown_inputs(&row) {
+                self.udp_error(
+                    loc,
+                    format!(
+                        "a row of the primitive `{name}` writes `x` for every input, so its \
+                         output is `x`, and it gives `{}` (IEEE 1800-2017 §29.3.4)",
+                        row.output.text()
+                    ),
+                );
+            } else {
+                let text = row_text(entry.syntax());
+                if let Some((_, earlier)) = compared
+                    .iter()
+                    .find(|(at, _)| conflict(&entries[*at], &row))
+                {
+                    self.udp_error(
+                        loc,
+                        format!(
+                            "the rows `{earlier}` and `{text}` of the primitive `{name}` match \
+                             the same inputs and current state and give different outputs (IEEE \
+                             1800-2017 §29.3.4)"
+                        ),
+                    );
+                }
+                compared.push((entries.len(), text));
+            }
+            entries.push(row);
         }
         if rows == 0 {
             if let Some(table) = primitive.syntax().descendant(UDP_TABLE) {

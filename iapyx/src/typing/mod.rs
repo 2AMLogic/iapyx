@@ -54,7 +54,7 @@ pub(crate) mod const_fn;
 mod constructs;
 pub mod data_type;
 mod declaration;
-pub(crate) use declaration::{signing_only, writes_type};
+pub(crate) use declaration::{enum_member_names, signing_only, writes_type};
 pub mod diagnostics;
 mod evaluator;
 mod expr;

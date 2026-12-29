@@ -1548,7 +1548,7 @@ impl<'s> Parser<'s> {
         self.complete(path);
         self.opt_signing();
         self.opt_dimension();
-        self.decl_items();
+        self.decl_items(Self::expr);
         self.expect(SEMI);
         self.complete(mark);
     }
@@ -1577,7 +1577,7 @@ impl<'s> Parser<'s> {
             }
             self.opt_signing();
             self.opt_dimension();
-            self.decl_items();
+            self.decl_items(Self::expr);
         }
         self.expect(SEMI);
         self.complete(mark);
@@ -1627,7 +1627,7 @@ impl<'s> Parser<'s> {
         if self.at(HASH) {
             self.delay();
         }
-        self.decl_items();
+        self.decl_items(Self::expr);
         self.expect(SEMI);
         self.complete(mark);
     }
@@ -1693,7 +1693,7 @@ impl<'s> Parser<'s> {
         }
         self.opt_signing();
         self.opt_dimension();
-        self.decl_items();
+        self.decl_items(Self::variable_initializer);
         self.expect(SEMI);
         self.complete(mark);
     }
@@ -1702,7 +1702,7 @@ impl<'s> Parser<'s> {
     fn simple_decl(&mut self, kind: SyntaxKind) {
         let mark = self.start(kind);
         self.bump();
-        self.decl_items();
+        self.decl_items(Self::expr);
         self.expect(SEMI);
         self.complete(mark);
     }
@@ -1824,7 +1824,7 @@ impl<'s> Parser<'s> {
 
     /// `name [range] [= expression] {, ...}`: a declaration's name list
     /// (§A.2.1.2 `list_of_variable_identifiers`).
-    fn decl_items(&mut self) {
+    fn decl_items(&mut self, initializer: fn(&mut Self)) {
         loop {
             let before = self.raw();
             let item = self.start(DECL_ITEM);
@@ -1839,7 +1839,7 @@ impl<'s> Parser<'s> {
                     }
                 }
                 if self.eat(EQ) {
-                    self.expr();
+                    initializer(self);
                 }
                 self.complete(item);
             } else {
@@ -2374,7 +2374,8 @@ impl<'s> Parser<'s> {
             self.sv_data_type();
             self.complete(ty);
         } else {
-            self.expr();
+            // `param_expression` is a `mintypmax_expression`.
+            self.mintypmax();
         }
     }
 
@@ -2586,11 +2587,7 @@ impl<'s> Parser<'s> {
         while !self.at_any(&[RPAREN, EOF]) {
             let before = self.raw();
             self.reset_suppress();
-            if self.is_sv() {
-                self.sv_tf_port(true);
-            } else {
-                self.tf_port(true);
-            }
+            self.tf_port(true);
             if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
@@ -2605,12 +2602,14 @@ impl<'s> Parser<'s> {
     /// In a header, or after the first name of a declaration in a body,
     /// the direction may be left out to continue the previous one.
     fn tf_port(&mut self, in_header: bool) {
+        if self.is_sv() {
+            self.sv_tf_port(in_header);
+            return;
+        }
         let mark = self.start(TF_PORT);
         self.attributes();
         if self.at_any(&[KW_input, KW_output, KW_inout]) {
             self.bump();
-        } else if !in_header {
-            self.error("expected `input`, `output` or `inout`");
         }
         if self.at(KW_reg) || self.kind().is_net_type() {
             let net = self.start(NET_TYPE);
@@ -2622,10 +2621,21 @@ impl<'s> Parser<'s> {
         self.opt_signing();
         self.opt_dimension();
         self.name();
-        if self.eat(EQ) {
-            self.expr();
-        }
+        self.tf_port_default(false);
         self.complete(mark);
+    }
+
+    /// Only a SystemVerilog header can supply a default to a call (§13.5.3).
+    /// Keep a rejected expression, including a lone literal token, for the
+    /// diagnostic at the declaration.
+    fn tf_port_default(&mut self, allowed: bool) {
+        if self.eat(EQ) {
+            let rejected = (!allowed).then(|| self.start(REJECTED_PORT_DEFAULT));
+            self.expr();
+            if let Some(mark) = rejected {
+                self.complete(mark);
+            }
+        }
     }
 
     /// Task/function ports and block items may be interleaved before the
@@ -2636,16 +2646,9 @@ impl<'s> Parser<'s> {
 
     /// One direction declaration, including the names that inherit its type.
     fn tf_body_ports(&mut self) {
-        if self.is_sv() {
-            self.sv_tf_port(false);
-            while self.eat(COMMA) {
-                self.sv_tf_port(true);
-            }
-        } else {
+        self.tf_port(false);
+        while self.eat(COMMA) {
             self.tf_port(false);
-            while self.eat(COMMA) {
-                self.tf_port(true);
-            }
         }
         self.expect(SEMI);
     }
@@ -2824,12 +2827,14 @@ impl<'s> Parser<'s> {
             return;
         }
         let mark = self.start(GENERATE_BLOCK);
-        if !self.at(KW_begin) {
+        let mut named = !self.at(KW_begin);
+        if named {
             self.name();
             self.expect(COLON);
         }
         self.expect(KW_begin);
         if self.eat(COLON) {
+            named = true;
             self.name();
         }
         while !self.at_any(&[KW_end, EOF])
@@ -2843,7 +2848,7 @@ impl<'s> Parser<'s> {
         }
         self.expect(KW_end);
         if self.is_sv() {
-            self.end_label();
+            self.optional_name_end_label(named, "generate block");
         }
         self.complete(mark);
     }
@@ -4286,14 +4291,19 @@ impl<'s> Parser<'s> {
         let mark = self.start(TASK_ENABLE);
         self.flush_trivia();
         let start = self.events.len();
+        let concatenation = self.at(LBRACE);
         self.lvalue_expr(path_start);
         match self.kind() {
             EQ => {
                 self.retype(mark, BLOCKING_ASSIGN);
                 self.wrap_lvalue(start);
                 self.bump();
-                self.delay_or_event_control(DelayBefore::Value);
-                self.expr();
+                if concatenation || self.at_any(&[HASH, AT, KW_repeat]) {
+                    self.delay_or_event_control(DelayBefore::Value);
+                    self.expr();
+                } else {
+                    self.variable_initializer();
+                }
                 self.expect(SEMI);
             }
             kind if is_compound_assignment(kind) => {

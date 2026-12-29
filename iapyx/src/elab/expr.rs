@@ -14,7 +14,8 @@ use super::hierarchical::{HierarchicalNames, Typed};
 use super::{plan, Ctx, Elaborator};
 use crate::design::{
     BinaryOp, Callee, Code, Const, Diagnostic, Element, Expr, ExprId, ExprKind, Loc, ObjectId,
-    Section, Select, Severity, SubroutineKind, TimeUnit, TimingCheckKind, UnaryOp, VectorKind,
+    Section, Select, Severity, SubroutineId, SubroutineKind, TimeUnit, TimingCheckKind, UnaryOp,
+    VectorKind,
 };
 use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::literal::{self, LiteralError, MAX_WIDTH};
@@ -24,6 +25,11 @@ impl Elaborator<'_> {
     /// Lowers an expression node to an expression of the design.
     pub(crate) fn lower_expr(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
         let loc = self.loc(node);
+        // A recovered expression may be missing operands or have an ERROR
+        // in their place. Its parser diagnostic already explains the failure.
+        if node.contains_error_node() {
+            return self.unread_expr(loc);
+        }
         match node.kind() {
             EXPR => {
                 let Some(inner) = node
@@ -50,7 +56,11 @@ impl Elaborator<'_> {
                     loc,
                 })
             }
-            PATH_EXPR => self.path(ctx, node),
+            PATH_EXPR => {
+                let expr = self.path(ctx, node);
+                self.array_operand_type(ctx, node, expr);
+                expr
+            }
             PAREN_EXPR => match node.children().next() {
                 Some(inner) => self.lower_expr(ctx, &inner),
                 None => {
@@ -70,13 +80,19 @@ impl Elaborator<'_> {
                     self.unsupported(Section::SvExpressions, loc, "a unary operator");
                     return self.unread_expr(loc);
                 };
-                let operand = self.written(ctx, &operand);
-                self.builder.add_expr(Expr {
+                let operand = self.operand(ctx, &operand);
+                let expr = self.builder.add_expr(Expr {
                     kind: ExprKind::Unary { op, operand },
                     loc,
-                })
+                });
+                self.array_operand_type(ctx, node, expr);
+                expr
             }
-            BINARY_EXPR => self.binary(ctx, node),
+            BINARY_EXPR => {
+                let expr = self.binary(ctx, node);
+                self.array_operand_type(ctx, node, expr);
+                expr
+            }
             CONDITIONAL_EXPR => {
                 let operands = self.operands(ctx, node, 3);
                 let kind = ExprKind::Conditional {
@@ -84,7 +100,9 @@ impl Elaborator<'_> {
                     then: operands[1],
                     otherwise: operands[2],
                 };
-                self.builder.add_expr(Expr { kind, loc })
+                let expr = self.builder.add_expr(Expr { kind, loc });
+                self.array_operand_type(ctx, node, expr);
+                expr
             }
             CONCAT => {
                 let mut parts = Vec::new();
@@ -97,7 +115,11 @@ impl Elaborator<'_> {
                 self.selects(ctx, node.child_nodes(SELECT), concat, loc)
             }
             REPLICATION => self.replication(ctx, node),
-            CALL => self.call(ctx, node, false),
+            CALL => {
+                let expr = self.call(ctx, node, false);
+                self.array_operand_type(ctx, node, expr);
+                expr
+            }
             MIN_TYP_MAX => {
                 let operands = self.operands(ctx, node, 3);
                 let kind = ExprKind::MinTypMax {
@@ -156,13 +178,13 @@ impl Elaborator<'_> {
                 Some(Written::Node(ast::ExprKind::Binary(inner))) => {
                     node = inner.syntax().clone();
                 }
-                first => break first.map(|first| self.written(ctx, &first)),
+                first => break first.map(|first| self.operand(ctx, &first)),
             }
         };
         while let Some((node, written)) = chain.pop() {
             let loc = self.loc(&node);
             let mut operands: Vec<ExprId> = left.into_iter().collect();
-            operands.extend(written.map(|expr| self.written(ctx, &expr)));
+            operands.extend(written.map(|expr| self.operand(ctx, &expr)));
             while operands.len() < 2 {
                 operands.push(self.unread_expr(loc));
             }
@@ -199,13 +221,23 @@ impl Elaborator<'_> {
         written
     }
 
+    /// An operand of an operator expression, lowered within
+    /// [`Self::operator_operands`]: an instance array reads the width of
+    /// an operator expression alone, never of an operand within one.
+    fn operand(&mut self, ctx: Ctx, written: &Written) -> ExprId {
+        self.operator_operands += 1;
+        let expr = self.written(ctx, written);
+        self.operator_operands -= 1;
+        expr
+    }
+
     /// The `count` operands of a node, each lowered; a missing operand is
     /// reported.
     fn operands(&mut self, ctx: Ctx, node: &SyntaxNode, count: usize) -> Vec<ExprId> {
         let mut operands: Vec<ExprId> = self
             .written_operands(node, count)
             .iter()
-            .map(|expr| self.written(ctx, expr))
+            .map(|expr| self.operand(ctx, expr))
             .collect();
         while operands.len() < count {
             operands.push(self.unread_expr(self.loc(node)));
@@ -228,6 +260,45 @@ impl Elaborator<'_> {
                 self.range(written.text_range()),
                 "an operand of a concatenation shall be sized".to_owned(),
             );
+        }
+    }
+
+    /// Keep the self-determined type of an array operand while its syntax
+    /// is available (IEEE 1800 §11.5.1, §11.6.1). Operators type their own
+    /// operands in context. Names and resolved functions already have a
+    /// declared type, and a single vector select has a known bit range.
+    fn array_operand_type(&mut self, ctx: Ctx, node: &SyntaxNode, expr: ExprId) {
+        if !ctx.array_actual || self.operator_operands != 0 {
+            return;
+        }
+        match self.design().expr(expr).kind {
+            ExprKind::Select { base, .. } if self.vector_object(base).is_some() => return,
+            ExprKind::Select { .. }
+            | ExprKind::Unary { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Conditional { .. }
+            | ExprKind::Call {
+                callee: Callee::System(_),
+                ..
+            } => {}
+            _ => return,
+        }
+        let typed = self.with_array_operand_site(ctx, |site| {
+            plan::expression_type_resolved(
+                self.hierarchy,
+                ctx.plan_scope,
+                node,
+                site,
+                plan::Lowered {
+                    fixed_slices: &self.fixed_slices,
+                    ..plan::Lowered::default()
+                },
+            )
+        });
+        if let Ok(ty) = typed {
+            if ty.is_integral() {
+                self.array_types.insert(expr, ty);
+            }
         }
     }
 
@@ -393,7 +464,7 @@ impl Elaborator<'_> {
     /// available, without replacing the expression in a whole connection.
     fn select_or_count_operand(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
         let expr = self.lower_expr(ctx, node);
-        if ctx.array_actual
+        if (ctx.array_actual || ctx.port_actual)
             && !matches!(
                 self.design().expr(expr).kind,
                 ExprKind::Const(_) | ExprKind::Unsupported
@@ -405,7 +476,13 @@ impl Elaborator<'_> {
                     .to_i128()
             });
             if let Some(value) = value {
-                self.array_constants.insert(expr, value);
+                if ctx.array_actual {
+                    self.array_constants.insert(expr, value);
+                }
+                if let Ok(value) = i64::try_from(value) {
+                    let facts = self.builder.specify_facts();
+                    facts.select_constants.insert(expr, value);
+                }
             }
         }
         expr
@@ -464,8 +541,8 @@ impl Elaborator<'_> {
                         [(msb, *first), (lsb, *second)],
                     );
                 }
-                if ctx.initializer.is_some() {
-                    self.check_initializer_slice(ctx, node, base, &bounds, &select);
+                if ctx.initializer.is_some() || ctx.array_actual {
+                    self.check_fixed_slice(ctx, node, base, &bounds, &select);
                 }
                 Some(select)
             }
@@ -593,7 +670,9 @@ impl Elaborator<'_> {
             }
             if let Callee::System(name) = &callee {
                 self.check_bit_query_operand(ctx, name, &args);
-                if !statement {
+                if statement {
+                    self.timing_check_as_a_statement(name, loc);
+                } else {
                     self.system_task_in_an_expression(name, loc);
                 }
             }
@@ -653,6 +732,26 @@ impl Elaborator<'_> {
             self.refuse_call(
                 loc,
                 format!("`${name}` is a {what} and cannot be called in an expression"),
+            );
+        }
+    }
+
+    /// A system timing check called as a statement, `initial $setup(a, b,
+    /// 1);` or `$setup;`: a specify block alone holds a timing check (IEEE
+    /// 1364-2005 clause 15; IEEE 1800 §31.2, A.7.5.1), so the call is one
+    /// error at its name, with the code of the rules of a timing check, as
+    /// both references refuse it with a syntax error, wherever a statement
+    /// stands: in a process, in a task, in a function and in the step of a
+    /// `for` header.
+    pub(super) fn timing_check_as_a_statement(&mut self, name: &str, loc: Loc) {
+        if is_timing_check(name) {
+            self.error(
+                Code::TimingCheck,
+                loc,
+                format!(
+                    "`${name}` is a system timing check and is written in a specify block alone, \
+                     not as a statement (IEEE 1364-2005 clause 15; IEEE 1800 §31.2, A.7.5.1)"
+                ),
             );
         }
     }
@@ -906,13 +1005,36 @@ impl Elaborator<'_> {
         plan::data_type(self.design().r#type(self.design().object(object).ty))
     }
 
+    /// The variable that holds a function's declared result, if any.
+    pub(super) fn function_result(&self, id: SubroutineId) -> Option<ObjectId> {
+        match self.design().subroutine(id).kind {
+            SubroutineKind::Function { returns } => returns,
+            SubroutineKind::Task => None,
+        }
+    }
+
     /// The type a lowered expression holds where lowering knows it: the
-    /// declared type of an object, the element an index of an unpacked
-    /// array names, or the elements a slice of one of fixed size takes
-    /// (IEEE 1800 §7.6).
+    /// declared type of an object or function result, the element an index
+    /// of an unpacked array names, or the elements a slice of a fixed-size
+    /// array takes (IEEE 1800 §7.6). A chain of selects is read from its
+    /// name outwards, without a frame per select.
     pub(crate) fn stored_type(&self, expr: ExprId) -> Option<DataType> {
-        match &self.design().expr(expr).kind {
+        let mut selects = Vec::new();
+        let mut base = expr;
+        while let ExprKind::Select {
+            base: inner,
+            select,
+        } = &self.design().expr(base).kind
+        {
+            selects.push(select);
+            base = *inner;
+        }
+        let mut stored = match &self.design().expr(base).kind {
             ExprKind::Ref(id) => Some(self.object_type(*id)),
+            ExprKind::Call {
+                callee: Callee::Function(id),
+                ..
+            } => Some(self.object_type(self.function_result(*id)?)),
             // A clockvar has the type of the signal its block samples or
             // drives.
             ExprKind::Clockvar(var) => self
@@ -920,30 +1042,38 @@ impl Elaborator<'_> {
                 .clocking_signal(*var)
                 .signal
                 .and_then(|signal| self.stored_type(signal)),
-            ExprKind::Select { base, select } => {
-                let DataType::Array(mut array) = self.stored_type(*base)? else {
-                    return None;
-                };
-                let ArrayDimension::Fixed(_) = array.dims.first()? else {
-                    return None;
-                };
-                let constant = |expr: &ExprId| self.design_constant(*expr);
-                let length = match select {
-                    Select::Bit(_) => return Some(array.element_type()),
-                    Select::Part { left, right } => constant(left)?
-                        .checked_sub(constant(right)?)?
-                        .checked_abs()?
-                        .checked_add(1)?,
-                    Select::Up { width, .. } | Select::Down { width, .. } => constant(width)?,
-                };
-                array.dims[0] = ArrayDimension::Fixed(Range {
-                    left: 0,
-                    right: length.checked_sub(1).filter(|right| *right >= 0)?,
-                });
-                Some(DataType::Array(array))
-            }
             _ => None,
+        };
+        for select in selects.into_iter().rev() {
+            stored = self.selected_type(stored?, select);
         }
+        stored
+    }
+
+    /// The type a select of a value of the unpacked array type `stored`
+    /// holds: an element, or the elements a slice of a fixed-size array
+    /// takes (IEEE 1800 §7.6).
+    fn selected_type(&self, stored: DataType, select: &Select) -> Option<DataType> {
+        let DataType::Array(mut array) = stored else {
+            return None;
+        };
+        let ArrayDimension::Fixed(_) = array.dims.first()? else {
+            return None;
+        };
+        let constant = |expr: &ExprId| self.design_constant(*expr);
+        let length = match select {
+            Select::Bit(_) => return Some(array.element_type()),
+            Select::Part { left, right } => constant(left)?
+                .checked_sub(constant(right)?)?
+                .checked_abs()?
+                .checked_add(1)?,
+            Select::Up { width, .. } | Select::Down { width, .. } => constant(width)?,
+        };
+        array.dims[0] = ArrayDimension::Fixed(Range {
+            left: 0,
+            right: length.checked_sub(1).filter(|right| *right >= 0)?,
+        });
+        Some(DataType::Array(array))
     }
 
     /// Whether the expression is written in braces, or a branch of it is.
@@ -975,7 +1105,7 @@ impl Elaborator<'_> {
     /// layer's own finding in the value of an assignment, at the same
     /// place, so it is neither reported again from there nor a reason to
     /// hold back the rest of what the layer found.
-    fn reported_in_apart_from_selects(&self, loc: Loc) -> bool {
+    pub(super) fn reported_in_apart_from_selects(&self, loc: Loc) -> bool {
         let within = |diagnostic: &Diagnostic| {
             diagnostic.severity == Severity::Error
                 && diagnostic.loc.is_some_and(|at| loc.contains(at))
@@ -1064,19 +1194,7 @@ impl Elaborator<'_> {
         }
         // Only a known type of the value is compared: a call the evaluator
         // could not read has the type its function returns.
-        let source = match queried {
-            Ok(ty) => Some(ty),
-            Err(_) => match &self.design().expr(rhs).kind {
-                ExprKind::Call {
-                    callee: Callee::Function(id),
-                    ..
-                } => match self.design().subroutine(*id).kind {
-                    SubroutineKind::Function { returns: Some(id) } => Some(self.object_type(id)),
-                    _ => None,
-                },
-                _ => self.stored_type(rhs),
-            },
-        };
+        let source = queried.ok().or_else(|| self.stored_type(rhs));
         let source = if self.awaits_type(rhs) {
             Some(Typed::Awaited(rhs))
         } else {
@@ -1123,13 +1241,19 @@ pub(crate) fn simple_name(node: &SyntaxNode) -> Option<&str> {
         .flatten()
 }
 
+/// Whether a system name, without its `$`, is one of the twelve system
+/// timing checks (IEEE 1364-2005 clause 15; IEEE 1800 clause 31).
+pub(super) fn is_timing_check(name: &str) -> bool {
+    TimingCheckKind::from_name(&format!("${name}")).is_some()
+}
+
 /// Whether a system name, without its `$`, names a call that returns no
 /// value: a system task (IEEE 1364-2005 clause 17; IEEE 1800 clauses 20
 /// and 21), or a system timing check, which a specify block alone holds
 /// (IEEE 1364-2005 clause 15; IEEE 1800 clause 31). Each is a statement.
 /// A name the standard does not have may be a function of the user's.
 pub(super) fn returns_no_value(name: &str) -> bool {
-    is_system_task(name) || TimingCheckKind::from_name(&format!("${name}")).is_some()
+    is_system_task(name) || is_timing_check(name)
 }
 
 /// Whether the argument of a system task at `position` can name a scope of

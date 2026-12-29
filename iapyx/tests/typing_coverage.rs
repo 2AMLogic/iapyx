@@ -105,7 +105,12 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 21] = [
+const PROBES: [Probe; 19] = [
+    Probe {
+        section: "§21.3.3",
+        construct: "%p",
+        source: "localparam string S = $sformatf(\"%p\", 1);",
+    },
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
@@ -115,11 +120,6 @@ const PROBES: [Probe; 21] = [
         section: "§7.3",
         construct: "tagged",
         source: "typedef union tagged { int a; bit b; } u_t;",
-    },
-    Probe {
-        section: "§10.9",
-        construct: "mixed",
-        source: "localparam int A[2] = '{1, default: 0};",
     },
     Probe {
         section: "§10.9",
@@ -163,12 +163,6 @@ const PROBES: [Probe; 21] = [
     },
     Probe {
         section: "§7.5, §7.8, §7.10",
-        construct: "new",
-        source: "function automatic int f(); int x = 1; int d[]; x = 1 + new[3]; return x; endfunction \
-                 localparam P = f();",
-    },
-    Probe {
-        section: "§7.5, §7.8, §7.10",
         construct: "a slice on the left-hand side",
         source: "function automatic int f(); int q[$] = '{3, 7, 9}; q[1:3] = '{7, 8, 9}; return 1; endfunction \
                  localparam P = f();",
@@ -178,12 +172,6 @@ const PROBES: [Probe; 21] = [
         construct: "a select that appends",
         source: "function automatic int f(); int q[$][$]; q[q.size()].push_back(7); return 1; endfunction \
                  localparam P = f();",
-    },
-    Probe {
-        section: "§7.8, §7.9",
-        construct: "delete",
-        source: "function automatic int f(); int a[string]; a[\"k\"] = 1; a.delete; return a.num(); \
-                 endfunction localparam P = f();",
     },
     Probe {
         section: "§13.4",
@@ -204,8 +192,7 @@ const PROBES: [Probe; 21] = [
     Probe {
         section: "§18",
         construct: "randomize",
-        source: "function integer f; integer x; \
-                 begin if (x.randomize()) f = 1; else f = 0; end endfunction localparam P = f();",
+        source: "event x; localparam P = x.randomize();",
     },
     Probe {
         section: "§4.3, §26",

@@ -29,6 +29,7 @@
 pub mod clocking;
 pub mod diagnostic;
 pub mod expr;
+pub mod gate;
 pub mod source;
 pub mod specify;
 pub mod stmt;
@@ -50,8 +51,8 @@ pub use expr::{BinaryOp, Callee, Const, Expr, ExprKind, Select, UnaryOp};
 pub use source::{Expansion, Loc, Place, Position, SourceUnit, Sources};
 pub use specify::{
     DataSource, EdgeTransition, ModulePath, PathCondition, PathConnection, Polarity, PulseLimits,
-    PulseStyle, PulseStyleDeclaration, TimingCheck, TimingCheckArgument, TimingCheckEdge,
-    TimingCheckEvent, TimingCheckKind,
+    PulseStyle, PulseStyleDeclaration, TimingCheck, TimingCheckArgument, TimingCheckCondition,
+    TimingCheckEdge, TimingCheckEvent, TimingCheckKind,
 };
 pub use stmt::{
     AssertionKind, CaseArm, CaseKind, Deferred, Delay, Edge, EventControl, Join, LoopDimension,
@@ -282,7 +283,7 @@ impl GateKind {
     /// connected to something that takes a value.
     pub fn outputs(self) -> (usize, Option<usize>) {
         match self {
-            GateKind::Buf | GateKind::Not => (1, None),
+            GateKind::Buf | GateKind::Not | GateKind::Pullup | GateKind::Pulldown => (1, None),
             GateKind::Tran
             | GateKind::Tranif0
             | GateKind::Tranif1
@@ -376,6 +377,8 @@ pub struct Connection {
     /// The port, by its index in the definition's list.
     pub port: Option<u32>,
     /// The expression; `None` for an unconnected port or a rejected ref actual.
+    /// Where the elements of an instance array reach one [`ExprId`] that
+    /// calls a function, it is one evaluation, whose result they share.
     pub expr: Option<ExprId>,
     pub loc: Loc,
 }
@@ -414,14 +417,34 @@ pub struct Instance {
     /// it declares one.
     pub default_clocking: Option<ClockingId>,
     pub connections: Vec<Connection>,
+    /// The delay of an instance of a user-defined primitive: one value, or
+    /// the rise and fall values in the order written (IEEE 1800-2017 A.5.4
+    /// `delay2`). `None` without one, and for every other instance; the
+    /// delay of a gate is on its process ([`ProcessKind::Gate`]).
+    pub delay: Option<Delay>,
     pub time_scale: Option<TimeScale>,
     pub loc: Loc,
 }
 
-/// A scope: an instance's own, or a named block's (IEEE 1364-2005
-/// §9.8.1).
+/// The construct a scope comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopeKind {
+    /// An instance's own scope.
+    Instance,
+    /// A generate block (IEEE 1800 §27), one iteration of a loop included.
+    Generate,
+    /// A block of statements, named or not: `begin`, `fork` or the scope of
+    /// a loop's variables (IEEE 1800 §9.3).
+    Block,
+    /// A task or a function.
+    Subroutine,
+}
+
+/// A scope: an instance's own, a generate block's, a named block's (IEEE
+/// 1364-2005 §9.8.1) or a subroutine's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Scope {
+    pub kind: ScopeKind,
     pub name: String,
     pub parent: Option<ScopeId>,
     pub instance: InstanceId,
@@ -501,6 +524,15 @@ pub struct Object {
     pub port: Option<Direction>,
     /// Whether the rules for implicit nets declared the object.
     pub implicit: bool,
+    /// Whether a block variable, named event or loop variable has automatic
+    /// storage (IEEE 1800 §6.21). Each entry has separate storage.
+    /// Forked processes extend the lifetime of their enclosing activations:
+    /// after `join_any` or `join_none` a child can still use its own call's
+    /// variables, including those declared outside the fork. The activation
+    /// lasts through scope exit and completion of its spawned processes.
+    /// Subroutine arguments and body variables take their lifetime from
+    /// `Subroutine::automatic` and their declarations.
+    pub automatic: bool,
     /// A net's strength, charge and delay.
     pub net: Option<NetProps>,
     pub loc: Loc,
@@ -572,6 +604,8 @@ pub struct Design {
     instances: Vec<Instance>,
     scopes: Vec<Scope>,
     block_segments: HashMap<ScopeId, usize>,
+    /// The finest time precision the sources declare or an instance has.
+    time_precision: Option<Scale>,
     objects: Vec<Object>,
     types: Vec<Type>,
     exprs: Vec<Expr>,
@@ -598,6 +632,32 @@ pub struct Design {
     /// The hierarchical name each expression was written as, `u[1].x`, with
     /// its indexes evaluated: the text of the reference.
     reference_names: HashMap<ExprId, Box<str>>,
+    /// What elaboration knows of the expressions of the specify blocks,
+    /// which an annotator reads.
+    specify: SpecifyFacts,
+}
+
+/// What elaboration read of the specify blocks beside their expressions.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct SpecifyFacts {
+    /// The value of each constant expression under the `min`, `typ` and
+    /// `max` selections, as the constant evaluator gives it.
+    pub constants: HashMap<ExprId, [Option<Const>; 3]>,
+    /// Each condition as the source spells it, white space apart.
+    pub conditions: HashMap<ExprId, Box<str>>,
+    /// Timing conditions with a scalar operator applied to a sampled signal.
+    pub timing_conditions: HashMap<ExprId, TimingCheckCondition>,
+    /// The bits each terminal names: the lowest, counted from the least
+    /// significant bit of its object, and how many.
+    pub terminals: HashMap<ExprId, (u64, u64)>,
+    /// The specparams the value of each specparam reads.
+    pub specparam_reads: HashMap<ObjectId, Vec<ObjectId>>,
+    /// The value of each specparam under the `min`, `typ` and `max`
+    /// selections.
+    pub specparam_values: HashMap<ObjectId, [Option<Const>; 3]>,
+    /// The values of the constant select operands of port connections that
+    /// are not literals.
+    pub select_constants: HashMap<ExprId, i64>,
 }
 
 /// Puts a design together, table by table.
@@ -615,6 +675,7 @@ impl Builder {
                 instances: Vec::new(),
                 scopes: Vec::new(),
                 block_segments: HashMap::new(),
+                time_precision: None,
                 objects: Vec::new(),
                 types: Vec::new(),
                 exprs: Vec::new(),
@@ -632,6 +693,7 @@ impl Builder {
                 ref_bindings: HashMap::new(),
                 port_selects: HashMap::new(),
                 reference_names: HashMap::new(),
+                specify: SpecifyFacts::default(),
             },
         }
     }
@@ -772,6 +834,11 @@ impl Builder {
     }
 
     /// Gives an instance a module path of one of its specify blocks.
+    /// The record of what an annotator reads of the specify blocks.
+    pub fn specify_facts(&mut self) -> &mut SpecifyFacts {
+        &mut self.design.specify
+    }
+
     pub fn add_path(&mut self, path: ModulePath) -> PathId {
         let id = PathId::from(self.design.paths.len() as u32);
         self.design.instances[path.instance.index()].paths.push(id);
@@ -890,6 +957,17 @@ impl Builder {
     /// Gives an instance the time scale its delays are read in.
     pub fn set_time_scale(&mut self, instance: InstanceId, scale: Option<TimeScale>) {
         self.design.instances[instance.index()].time_scale = scale;
+        if let Some(scale) = scale {
+            self.declare_time_precision(scale.precision);
+        }
+    }
+
+    /// Takes a time precision into the design-wide one, which is the finest.
+    pub fn declare_time_precision(&mut self, precision: Scale) {
+        let finest = &mut self.design.time_precision;
+        if finest.is_none_or(|finest| precision.femtoseconds() < finest.femtoseconds()) {
+            *finest = Some(precision);
+        }
     }
 
     pub fn design(&self) -> &Design {
@@ -904,6 +982,14 @@ impl Builder {
 impl Design {
     pub fn sources(&self) -> &Sources {
         &self.sources
+    }
+
+    /// The global time precision: the finest of the precisions the
+    /// `` `timescale `` directives and the `timeunit` and `timeprecision`
+    /// declarations give, and of those of the instances (IEEE 1800-2017
+    /// §3.14.3). `None` when nothing gives one.
+    pub fn time_precision(&self) -> Option<Scale> {
+        self.time_precision
     }
 
     /// The user-defined primitives of the design, in the order they were
@@ -987,6 +1073,10 @@ impl Design {
         self.port_selects.get(&(instance, port as u32)).copied()
     }
 
+    pub(crate) fn specify_facts(&self) -> &SpecifyFacts {
+        &self.specify
+    }
+
     pub fn types(&self) -> &[Type] {
         &self.types
     }
@@ -1001,6 +1091,17 @@ impl Design {
 
     pub fn expr(&self, id: ExprId) -> &Expr {
         &self.exprs[id.index()]
+    }
+
+    /// The object a path terminal or a check event names, below its selects.
+    pub(crate) fn root_object(&self, mut expr: ExprId) -> Option<ObjectId> {
+        loop {
+            match self.expr(expr).kind {
+                ExprKind::Ref(object) => return Some(object),
+                ExprKind::Select { base, .. } => expr = base,
+                _ => return None,
+            }
+        }
     }
 
     /// Visit an expression and then each operand's subtree in written order.
@@ -1236,6 +1337,17 @@ impl Design {
             .or_else(|| self.find_by_path(&segments))
     }
 
+    /// Finds an instance, scope or object by a hierarchical name that starts
+    /// in `scope` and goes down from it.
+    pub fn find_in(&self, scope: ScopeId, path: &str) -> Option<Found> {
+        self.walk(Found::Scope(scope), &path_segments(path)?)
+            .or_else(|| {
+                // A path through an `unnamedblk<n>` segment.
+                let path = format!("{}.{path}", self.container_path(scope));
+                self.find_by_path(&path_segments(&path)?)
+            })
+    }
+
     /// Finds a scope or an object by the path `scope_path` writes for it
     /// when a segment names a block without a name, which the walk of
     /// `find_by_walk` does not take.
@@ -1265,7 +1377,11 @@ impl Design {
             .iter()
             .copied()
             .find(|root| first.matches_local_name(&self.instance(*root).name))?;
-        let mut found = Found::Instance(root);
+        self.walk(Found::Instance(root), rest)
+    }
+
+    /// Goes down from `found` by one segment at a time.
+    fn walk(&self, mut found: Found, rest: &[PathSegment<'_>]) -> Option<Found> {
         for (index, segment) in rest.iter().enumerate() {
             let scope = match found {
                 Found::Instance(instance) => self.instance(instance).scope?,
@@ -1282,16 +1398,8 @@ impl Design {
                 })
             {
                 found = Found::Instance(child);
-            } else if let Some((id, _)) = self.scopes.iter().enumerate().find(|(id, candidate)| {
-                // A scope without a name is no segment of a path, so what
-                // it holds is named through the scope around it, as
-                // `scope_path` writes it. Of several of one name the one
-                // that owns the plain path is the one this path names.
-                segment.matches_local_name(&candidate.name)
-                    && self.named_parent(candidate.parent) == Some(scope)
-                    && !self.block_segments.contains_key(&ScopeId::from(*id as u32))
-            }) {
-                found = Found::Scope(ScopeId::from(id as u32));
+            } else if let Some(child) = self.child_scope(scope, segment) {
+                found = Found::Scope(child);
             } else if index + 1 == rest.len() && segment.index.is_none() {
                 return self.lookup(scope, segment.identifier).map(Found::Object);
             } else {
@@ -1299,6 +1407,39 @@ impl Design {
             }
         }
         Some(found)
+    }
+
+    /// The scope `segment` names in `scope`. A scope without a name is no
+    /// segment of a path, so what it holds is named through the scope around
+    /// it, as `scope_path` writes it. Of several of one name a named scope
+    /// takes the one that owns the plain path; a scope without a name, which
+    /// only [`Self::find_in`] starts from, takes its own.
+    fn child_scope(&self, scope: ScopeId, segment: &PathSegment<'_>) -> Option<ScopeId> {
+        let anonymous = self.scope(scope).name.is_empty();
+        let named = || {
+            (0..self.scopes.len() as u32)
+                .map(ScopeId::from)
+                .filter(|&id| segment.matches_local_name(&self.scope(id).name))
+        };
+        if anonymous {
+            if let Some(id) = named().find(|&id| self.scope(id).parent == Some(scope)) {
+                return Some(id);
+            }
+        }
+        named().find(|&id| {
+            let mut parent = self.scope(id).parent;
+            while let Some(above) = parent {
+                if above == scope {
+                    return anonymous || !self.block_segments.contains_key(&id);
+                }
+                let above = self.scope(above);
+                if !above.name.is_empty() {
+                    break;
+                }
+                parent = above.parent;
+            }
+            false
+        })
     }
 
     /// The nearest scope with a name, from `scope` outward.
@@ -1805,32 +1946,23 @@ impl Design {
                 self.write_list(out, parts, 1);
                 out.push_str("}}");
             }
-            ExprKind::Select { base, select } => {
-                self.write_expr(out, *base, 14);
-                match select {
-                    Select::Bit(index) => {
-                        out.push('[');
-                        self.write_expr(out, *index, 1);
-                        out.push(']');
-                    }
-                    Select::Part { left, right } => {
-                        out.push('[');
-                        self.write_expr(out, *left, 1);
-                        out.push(':');
-                        self.write_expr(out, *right, 1);
-                        out.push(']');
-                    }
-                    Select::Up { base, width } | Select::Down { base, width } => {
-                        out.push('[');
-                        self.write_expr(out, *base, 1);
-                        out.push_str(if matches!(select, Select::Up { .. }) {
-                            " +: "
-                        } else {
-                            " -: "
-                        });
-                        self.write_expr(out, *width, 1);
-                        out.push(']');
-                    }
+            ExprKind::Select { .. } => {
+                // A select binds as tightly as the select it is the base
+                // of, so a chain is written from its base outwards without
+                // a frame per select.
+                let mut selects = Vec::new();
+                let mut base = id;
+                while let ExprKind::Select {
+                    base: inner,
+                    select,
+                } = &self.expr(base).kind
+                {
+                    selects.push(select);
+                    base = *inner;
+                }
+                self.write_expr(out, base, 14);
+                for select in selects.into_iter().rev() {
+                    self.write_select(out, select);
                 }
             }
             ExprKind::Call { callee, args } => match callee {
@@ -1863,6 +1995,35 @@ impl Design {
         }
         if parens {
             out.push(')');
+        }
+    }
+
+    /// The `[ ... ]` after the expression it selects.
+    fn write_select(&self, out: &mut String, select: &Select) {
+        match select {
+            Select::Bit(index) => {
+                out.push('[');
+                self.write_expr(out, *index, 1);
+                out.push(']');
+            }
+            Select::Part { left, right } => {
+                out.push('[');
+                self.write_expr(out, *left, 1);
+                out.push(':');
+                self.write_expr(out, *right, 1);
+                out.push(']');
+            }
+            Select::Up { base, width } | Select::Down { base, width } => {
+                out.push('[');
+                self.write_expr(out, *base, 1);
+                out.push_str(if matches!(select, Select::Up { .. }) {
+                    " +: "
+                } else {
+                    " -: "
+                });
+                self.write_expr(out, *width, 1);
+                out.push(']');
+            }
         }
     }
 
@@ -1994,11 +2155,24 @@ impl Design {
                 }
                 out.push_str(" end");
             }
-            StmtKind::Parallel { name, join, stmts } => {
+            StmtKind::Parallel {
+                name,
+                join,
+                entry,
+                stmts,
+            } => {
                 out.push_str("fork");
                 if let Some(name) = name {
                     out.push_str(" : ");
                     out.push_str(name);
+                }
+                if !entry.is_empty() {
+                    out.push_str(" (entry:");
+                    for stmt in entry.iter() {
+                        out.push(' ');
+                        self.write_stmt(out, *stmt);
+                    }
+                    out.push(')');
                 }
                 for stmt in stmts.iter() {
                     out.push(' ');
@@ -2164,12 +2338,8 @@ impl Design {
                 out.push(';');
             }
             StmtKind::ProceduralAssign { kind, lhs, rhs } => {
-                out.push_str(match kind {
-                    ProcdAssignKind::Assign => "assign ",
-                    ProcdAssignKind::Deassign => "deassign ",
-                    ProcdAssignKind::Force => "force ",
-                    ProcdAssignKind::Release => "release ",
-                });
+                out.push_str(kind.keyword());
+                out.push(' ');
                 out.push_str(&self.expr_text(*lhs));
                 if let Some(rhs) = rhs {
                     out.push_str(" = ");
@@ -2222,20 +2392,7 @@ impl Design {
                 out.push_str(" (");
                 out.push_str(&self.expr_text(*cond));
                 out.push(')');
-                match (pass, fail) {
-                    (Some(pass), Some(fail)) => {
-                        out.push(' ');
-                        self.write_stmt(out, *pass);
-                        out.push_str(" else ");
-                        self.write_stmt(out, *fail);
-                    }
-                    (Some(pass), None) => self.write_body(out, Some(*pass)),
-                    (None, Some(fail)) => {
-                        out.push_str(" else ");
-                        self.write_stmt(out, *fail);
-                    }
-                    (None, None) => out.push(';'),
-                }
+                self.write_actions(out, *pass, *fail);
             }
             StmtKind::RandCase { arms } => {
                 out.push_str("randcase");
@@ -2259,20 +2416,7 @@ impl Design {
                     out.push_str(&self.expr_text(*event));
                 }
                 out.push(')');
-                match (pass, fail) {
-                    (Some(pass), Some(fail)) => {
-                        out.push(' ');
-                        self.write_stmt(out, *pass);
-                        out.push_str(" else ");
-                        self.write_stmt(out, *fail);
-                    }
-                    (Some(pass), None) => self.write_body(out, Some(*pass)),
-                    (None, Some(fail)) => {
-                        out.push_str(" else ");
-                        self.write_stmt(out, *fail);
-                    }
-                    (None, None) => out.push(';'),
-                }
+                self.write_actions(out, *pass, *fail);
             }
             StmtKind::CycleDelay { count, body } => {
                 out.push_str("##");
@@ -2298,6 +2442,20 @@ impl Design {
                 self.write_stmt(out, body);
             }
             None => out.push(';'),
+        }
+    }
+
+    fn write_actions(&self, out: &mut String, pass: Option<StmtId>, fail: Option<StmtId>) {
+        match fail {
+            None => self.write_body(out, pass),
+            Some(fail) => {
+                if let Some(pass) = pass {
+                    out.push(' ');
+                    self.write_stmt(out, pass);
+                }
+                out.push_str(" else ");
+                self.write_stmt(out, fail);
+            }
         }
     }
 

@@ -7,6 +7,7 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
+use crate::typing::case::{CaseComparison, DontCares};
 use crate::typing::constructs::flag;
 use crate::typing::data_type::{DataType, ElementType, RealType, VectorType};
 use crate::typing::diagnostics::Diagnostics;
@@ -80,6 +81,12 @@ fn numeric(ty: &DataType) -> bool {
     ty.is_integral() || ty.is_real()
 }
 
+/// The type of an operator whose value is not asked for, with the state its
+/// operands carry forward.
+fn typed_result(ty: DataType, two_state: bool) -> Evaluated {
+    Evaluated::new(ty, None).computed(two_state)
+}
+
 /// The real type of an expression over reals: `shortreal` when both
 /// operands are, `real` otherwise (IEEE 1800-2017 §6.3.3).
 fn real_result(first: &DataType, second: &DataType) -> DataType {
@@ -102,6 +109,37 @@ fn real_number(value: &Option<Value>) -> Option<f64> {
     value
         .as_ref()
         .map(|value| real_of(value).unwrap_or(f64::NAN))
+}
+
+/// The value of an integral `+ - * / % & | ^ ~^ ^~` over two evaluated
+/// operands. The operands are taken to the width of the evaluation, whichever
+/// gave them their own width: a concatenation or a comparison keeps its
+/// width inside a wider expression. `None` when an operand is not integral.
+fn integral_arithmetic_value(
+    kind: SyntaxKind,
+    left: &Option<Value>,
+    right: &Option<Value>,
+    at_width: u32,
+    sign: Sign,
+) -> Option<Value> {
+    let (Some(left), Some(right)) = (bits_of(left), bits_of(right)) else {
+        return None;
+    };
+    let (left, right) = (left.resized(at_width, sign), right.resized(at_width, sign));
+    Some(Value::Int(
+        match kind {
+            SyntaxKind::PLUS => left.add(&right, at_width, sign),
+            SyntaxKind::DASH => left.sub(&right, at_width, sign),
+            SyntaxKind::STAR => left.mul(&right, at_width, sign),
+            SyntaxKind::SLASH => left.div(&right, at_width, sign),
+            SyntaxKind::PERCENT => left.rem(&right, at_width, sign),
+            SyntaxKind::AMP => left.and(&right, at_width, sign),
+            SyntaxKind::PIPE => left.or(&right, at_width, sign),
+            SyntaxKind::CARET => left.xor(&right, at_width, sign),
+            _ => left.xnor(&right, at_width, sign),
+        },
+        sign,
+    ))
 }
 
 /// The result determined by the left operand alone, if any.
@@ -387,47 +425,14 @@ impl Evaluator<'_> {
             return Self::poison();
         }
         if !numeric(first) || !numeric(second) {
-            return self.error(
-                lhs.range().cover(rhs.range()),
-                format!(
-                    "`{}` needs integral or real operands, not `{first}` and `{second}`",
-                    operator_name(kind)
-                ),
-            );
+            return self.operands_not_numeric(kind, lhs.range().cover(rhs.range()), first, second);
         }
         if first.is_real() || second.is_real() {
-            if matches!(class_of(kind), Some(Class::Bitwise)) {
-                return self.error(
-                    lhs.range().cover(rhs.range()),
-                    format!(
-                        "`{}` needs integral operands, and one is real",
-                        operator_name(kind)
-                    ),
-                );
-            }
-            if !want {
-                return Evaluated::new(real_result(first, second), None);
-            }
-            let left = lhs.eval(self, SELF);
-            let right = rhs.eval(self, SELF);
-            if left.ty == DataType::Error || right.ty == DataType::Error {
-                return Self::poison();
-            }
-            let value = match (real_number(&left.value), real_number(&right.value)) {
-                (Some(left), Some(right)) => Some(Value::Real(match kind {
-                    SyntaxKind::PLUS => left + right,
-                    SyntaxKind::DASH => left - right,
-                    SyntaxKind::STAR => left * right,
-                    SyntaxKind::SLASH => left / right,
-                    _ => left % right,
-                })),
-                _ => None,
-            };
-            return Evaluated::new(real_result(first, second), value);
+            return self.real_arithmetic(kind, lhs, rhs, first, second, want);
         }
         let (Some(first_width), Some(second_width)) = (first.bit_width(), second.bit_width())
         else {
-            return self.error(lhs.range(), format!("`{first}` has no bits"));
+            return self.no_bits(first, lhs.range());
         };
         let Ok(width) = checked_width(first_width.max(second_width), "the expression") else {
             return self.error(lhs.range().cover(rhs.range()), "the expression is too wide");
@@ -438,14 +443,96 @@ impl Evaluator<'_> {
         );
         let ty = result_vector(width, own_sign, [first, second]);
         if !want {
-            return Evaluated::new(ty, None)
-                .computed(first_operand.operand_two_state() && second_operand.operand_two_state());
+            return typed_result(
+                ty,
+                first_operand.operand_two_state() && second_operand.operand_two_state(),
+            );
         }
         // The type is signed when both operands are; the evaluation takes the
         // signedness of the whole expression the operator is in (§5.5.1).
         let sign = ctx.sign.unwrap_or(own_sign);
+        let at_width = ctx.width.map_or(width, |context| context.max(width));
+        self.integral_arithmetic(kind, lhs, rhs, at_width, sign, ty)
+    }
+
+    /// Reports an arithmetic or a bitwise operator with an operand that is
+    /// neither integral nor real.
+    fn operands_not_numeric(
+        &mut self,
+        kind: SyntaxKind,
+        range: TextRange,
+        first: &DataType,
+        second: &DataType,
+    ) -> Evaluated {
+        self.error(
+            range,
+            format!(
+                "`{}` needs integral or real operands, not `{first}` and `{second}`",
+                operator_name(kind)
+            ),
+        )
+    }
+
+    /// Reports an operator over a type that has no bits, as an unsized one.
+    fn no_bits(&mut self, ty: &DataType, range: TextRange) -> Evaluated {
+        self.error(range, format!("`{ty}` has no bits"))
+    }
+
+    /// [`Self::arithmetic`] where an operand is real: the value is a real
+    /// for the arithmetic operators, and a bitwise operator is refused.
+    fn real_arithmetic(
+        &mut self,
+        kind: SyntaxKind,
+        lhs: Operand<'_>,
+        rhs: Operand<'_>,
+        first: &DataType,
+        second: &DataType,
+        want: bool,
+    ) -> Evaluated {
+        if matches!(class_of(kind), Some(Class::Bitwise)) {
+            return self.error(
+                lhs.range().cover(rhs.range()),
+                format!(
+                    "`{}` needs integral operands, and one is real",
+                    operator_name(kind)
+                ),
+            );
+        }
+        if !want {
+            return Evaluated::new(real_result(first, second), None);
+        }
+        let left = lhs.eval(self, SELF);
+        let right = rhs.eval(self, SELF);
+        if left.ty == DataType::Error || right.ty == DataType::Error {
+            return Self::poison();
+        }
+        let value = match (real_number(&left.value), real_number(&right.value)) {
+            (Some(left), Some(right)) => Some(Value::Real(match kind {
+                SyntaxKind::PLUS => left + right,
+                SyntaxKind::DASH => left - right,
+                SyntaxKind::STAR => left * right,
+                SyntaxKind::SLASH => left / right,
+                _ => left % right,
+            })),
+            _ => None,
+        };
+        Evaluated::new(real_result(first, second), value)
+    }
+
+    /// [`Self::arithmetic`] of integral operands, evaluated `width` bits
+    /// wide and with the signedness of the whole expression the operator is
+    /// in (§5.5.1).
+    fn integral_arithmetic(
+        &mut self,
+        kind: SyntaxKind,
+        lhs: Operand<'_>,
+        rhs: Operand<'_>,
+        width: u32,
+        sign: Sign,
+        ty: DataType,
+    ) -> Evaluated {
         let at = Context {
-            width: Some(ctx.width.map_or(width, |context| context.max(width))),
+            width: Some(width),
             sign: Some(sign),
             zero_replication: false,
         };
@@ -454,31 +541,9 @@ impl Evaluator<'_> {
         if left.ty == DataType::Error || right.ty == DataType::Error {
             return Self::poison();
         }
-        // The operands are taken to the width of the evaluation, whichever
-        // gave them their own width: a concatenation or a comparison keeps
-        // its width inside a wider expression.
-        let at_width = at.width.unwrap_or(width);
-        let value = match (bits_of(&left.value), bits_of(&right.value)) {
-            (Some(left), Some(right)) => {
-                let (left, right) = (left.resized(at_width, sign), right.resized(at_width, sign));
-                Some(Value::Int(
-                    match kind {
-                        SyntaxKind::PLUS => left.add(&right, at_width, sign),
-                        SyntaxKind::DASH => left.sub(&right, at_width, sign),
-                        SyntaxKind::STAR => left.mul(&right, at_width, sign),
-                        SyntaxKind::SLASH => left.div(&right, at_width, sign),
-                        SyntaxKind::PERCENT => left.rem(&right, at_width, sign),
-                        SyntaxKind::AMP => left.and(&right, at_width, sign),
-                        SyntaxKind::PIPE => left.or(&right, at_width, sign),
-                        SyntaxKind::CARET => left.xor(&right, at_width, sign),
-                        _ => left.xnor(&right, at_width, sign),
-                    },
-                    sign,
-                ))
-            }
-            _ => None,
-        };
-        Evaluated::new(ty, value).computed(left.operand_two_state() && right.operand_two_state())
+        let two_state = left.operand_two_state() && right.operand_two_state();
+        let value = integral_arithmetic_value(kind, &left.value, &right.value, width, sign);
+        Evaluated::new(ty, value).computed(two_state)
     }
 
     /// `i ** j`: the base is context-determined and the exponent is
@@ -516,7 +581,7 @@ impl Evaluator<'_> {
             return Evaluated::new(real_result(first, second), value);
         }
         let Some(width) = first.bit_width() else {
-            return self.error(lhs.text_range(), format!("`{first}` has no bits"));
+            return self.no_bits(first, lhs.text_range());
         };
         let own_sign = first.sign().unwrap_or_default();
         let exponent_sign = second.sign().unwrap_or_default();
@@ -579,7 +644,7 @@ impl Evaluator<'_> {
             );
         }
         let Some(width) = first.bit_width() else {
-            return self.error(lhs.range(), format!("`{first}` has no bits"));
+            return self.no_bits(first, lhs.range());
         };
         let own_sign = first.sign().unwrap_or_default();
         let ty = result_vector(width, own_sign, [first, second]);
@@ -625,7 +690,9 @@ impl Evaluator<'_> {
     /// accepts two strings or a string and an integral value. String
     /// ordering accepts two strings or a string and a string literal
     /// (§6.16, Table 6-9), and gives a two-state bit in the lexicographic
-    /// order whose sign `compare` gives (§6.16.6). `==` and `!=` compare
+    /// order whose sign `compare` gives (§6.16.6). `===` and `!==` take two
+    /// strings or a string and an integral operand, using plain `case`
+    /// matching (§11.3, Table 11-1). `==`, `!=`, `===` and `!==` compare
     /// two values of one unpacked type part by part.
     fn comparison(
         &mut self,
@@ -647,26 +714,34 @@ impl Evaluator<'_> {
             kind,
             SyntaxKind::LT | SyntaxKind::LE | SyntaxKind::GT | SyntaxKind::GE
         ) && can_order_strings(lhs, first, rhs, second);
-        let string_equality = matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE)
+        let equality = matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE);
+        let case_equality = matches!(kind, SyntaxKind::EQ3 | SyntaxKind::NE3);
+        let string_equality = (equality || case_equality)
             && ((left_string && (right_string || second.is_integral()))
                 || (right_string && first.is_integral()));
         if string_order || string_equality {
+            // A case equality's bit is never `x`, and a string is two-state.
+            let two_state = string_order || case_equality;
             if !want {
-                return flag(None, string_order);
+                return flag(None, two_state);
             }
             let left = self.eval_element(lhs, SELF, want);
             let right = self.eval_element(rhs, SELF, want);
-            let value = match (
-                left.value.as_ref().and_then(string_of),
-                right.value.as_ref().and_then(string_of),
-            ) {
-                (Some(left), Some(right)) => Some(compare_strings(kind, &left, &right)),
-                _ => None,
-            };
-            return flag(value, string_order);
+            let value = left
+                .value
+                .as_ref()
+                .zip(right.value.as_ref())
+                .and_then(|(left, right)| {
+                    if case_equality {
+                        let equal = CaseComparison::String.matches(left, right, DontCares::None)?;
+                        Some(Bit::from_bool(equal == (kind == SyntaxKind::EQ3)))
+                    } else {
+                        Some(compare_strings(kind, &string_of(left)?, &string_of(right)?))
+                    }
+                });
+            return flag(value, two_state);
         }
-        let equality = matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE);
-        if equality && (first.is_aggregate() || second.is_aggregate()) {
+        if (equality || case_equality) && (first.is_aggregate() || second.is_aggregate()) {
             return self.unpacked_equality(kind, lhs, rhs, first, second, want);
         }
         if !numeric(first) || !numeric(second) {
@@ -720,7 +795,7 @@ impl Evaluator<'_> {
         }
         let (Some(first_width), Some(second_width)) = (first.bit_width(), second.bit_width())
         else {
-            return self.error(range, format!("`{first}` has no bits"));
+            return self.no_bits(first, range);
         };
         let Ok(width) = checked_width(first_width.max(second_width), "the comparison") else {
             return self.error(range, "the comparison is too wide");
@@ -771,12 +846,14 @@ impl Evaluator<'_> {
         flag(bit, left.operand_two_state() && right.operand_two_state())
     }
 
-    /// `==` and `!=` over two values of one unpacked type (IEEE 1800-2017
-    /// §11.4.6): the operands shall be of equivalent types (§6.22.2), and
-    /// each pair of elements or members compares under `==`, so a pair that
-    /// differs makes the whole differ and otherwise a pair that is ambiguous
-    /// makes the whole ambiguous. The bit is `bit` when each operand is of a
-    /// two-state type in every part, and `logic` otherwise.
+    /// `==`, `!=`, `===` and `!==` over two values of one unpacked type
+    /// (IEEE 1800-2017 §11.2.2, §11.4.5): the operands shall be of
+    /// equivalent types (§6.22.2), and each pair of elements or members
+    /// compares under the operator. Under `==` a pair that differs makes the
+    /// whole differ and otherwise a pair that is ambiguous makes the whole
+    /// ambiguous; under `===` an `x` or a `z` bit matches the same bit, so
+    /// the result is always known. The bit is `bit` when each operand is of
+    /// a two-state type in every part, and `logic` otherwise.
     fn unpacked_equality(
         &mut self,
         kind: SyntaxKind,
@@ -805,12 +882,18 @@ impl Evaluator<'_> {
             return Self::poison();
         }
         let bit = match (&left.value, &right.value) {
-            (Some(left), Some(right)) => Some(match logical_equality(left, right) {
-                equal if kind == SyntaxKind::EQ2 => equal,
-                Bit::Zero => Bit::One,
-                Bit::One => Bit::Zero,
-                _ => Bit::X,
-            }),
+            (Some(left), Some(right)) => {
+                let equal = match kind {
+                    SyntaxKind::EQ2 | SyntaxKind::NE => logical_equality(left, right),
+                    _ => Bit::from_bool(case_equality(left, right)),
+                };
+                Some(match equal {
+                    equal if matches!(kind, SyntaxKind::EQ2 | SyntaxKind::EQ3) => equal,
+                    Bit::Zero => Bit::One,
+                    Bit::One => Bit::Zero,
+                    _ => Bit::X,
+                })
+            }
             _ => None,
         };
         flag(bit, two_state)
@@ -1635,6 +1718,21 @@ pub(super) fn compare_strings(kind: SyntaxKind, first: &[u8], second: &[u8]) -> 
 /// element agrees; the value a `default` gave one is no entry and is not
 /// compared. Values of different kinds do not compare.
 fn logical_equality(left: &Value, right: &Value) -> Bit {
+    part_equality(left, right, &|left, right| left.eq(right, Sign::Unsigned))
+}
+
+/// `===` over two values of one type (IEEE 1800-2017 §11.4.5): the parts
+/// compare as [`logical_equality`] walks them, except that each bit of an
+/// integral part, an `x` or a `z` included, matches the same bit alone.
+fn case_equality(left: &Value, right: &Value) -> bool {
+    part_equality(left, right, &|left, right| {
+        left.case_eq(right, Sign::Unsigned)
+    }) == Bit::One
+}
+
+/// The walk [`logical_equality`] and [`case_equality`] share, with
+/// `integral` comparing the bits of two integral parts.
+fn part_equality(left: &Value, right: &Value, integral: &dyn Fn(&Vec4, &Vec4) -> Bit) -> Bit {
     fn combined(all: Bit, part: Bit) -> Bit {
         match (all, part) {
             (Bit::Zero, _) | (_, Bit::Zero) => Bit::Zero,
@@ -1643,7 +1741,7 @@ fn logical_equality(left: &Value, right: &Value) -> Bit {
         }
     }
     match (left, right) {
-        (Value::Int(left, _), Value::Int(right, _)) => left.eq(right, Sign::Unsigned),
+        (Value::Int(left, _), Value::Int(right, _)) => integral(left, right),
         (Value::Real(left), Value::Real(right)) => Bit::from_bool(left == right),
         (Value::Str(left), Value::Str(right)) => Bit::from_bool(left == right),
         (Value::Array(left), Value::Array(right)) | (Value::Struct(left), Value::Struct(right)) => {
@@ -1652,7 +1750,7 @@ fn logical_equality(left: &Value, right: &Value) -> Bit {
             }
             left.iter()
                 .zip(right)
-                .map(|(left, right)| logical_equality(left, right))
+                .map(|(left, right)| part_equality(left, right, integral))
                 .fold(Bit::One, combined)
         }
         (Value::Assoc(left, _), Value::Assoc(right, _)) => {
@@ -1664,7 +1762,9 @@ fn logical_equality(left: &Value, right: &Value) -> Bit {
                     right
                         .iter()
                         .find(|(seen, _)| Value::key_names(key, seen))
-                        .map_or(Bit::Zero, |(_, element)| logical_equality(value, element))
+                        .map_or(Bit::Zero, |(_, element)| {
+                            part_equality(value, element, integral)
+                        })
                 })
                 .fold(Bit::One, combined)
         }

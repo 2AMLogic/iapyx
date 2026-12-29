@@ -19,6 +19,7 @@ pub mod expr;
 mod hierarchical;
 pub mod items;
 mod pulse;
+pub(crate) mod reevaluate;
 mod select;
 mod specify;
 pub mod stmt;
@@ -32,6 +33,7 @@ pub use crate::design::ParameterOrigin as Origin;
 pub use plan::param::{Declared, ParamType};
 pub use plan::value::Value;
 pub use plan::{param, value};
+pub use reevaluate::{elaborate_for_sdf, SdfElaboration};
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -45,10 +47,10 @@ use iapyx_syntax::{
 use crate::design::{
     Builder, Code, Const, Def, DefId, DefKind, Diagnostic, Dim, Direction, Element, ExprId,
     ExprKind, GateKind, Instance, InstanceId, Loc, NetType, ObjKind, Object, ObjectId, Param,
-    ParameterOrigin, Port, Scope, ScopeId, Section, Severity, SourceUnit, Sources, StmtId,
-    SubroutineId, Type, TypeId,
+    ParameterOrigin, Port, Scope, ScopeId, ScopeKind, Section, Select, Severity, SourceUnit,
+    Sources, StmtId, SubroutineId, Type, TypeId,
 };
-use crate::typing::scope::identifier_key;
+use crate::typing::scope::{identifier_key, DelayCorner};
 use clocking::DefaultClaim;
 use hierarchical::{HierarchicalNames, References};
 
@@ -127,6 +129,8 @@ pub(crate) struct Ctx {
     in_process: bool,
     /// Read select operands and replication counts for an instance-array actual.
     array_actual: bool,
+    /// Keep the values of the constant select operands of a port connection.
+    port_actual: bool,
     /// The enclosing subroutine while lowering a declaration initializer.
     initializer: Option<SubroutineId>,
     /// What a hierarchical name of the expression being lowered stands for.
@@ -207,6 +211,7 @@ struct UnitDirectives {
 
 pub(crate) struct Elaborator<'a> {
     hierarchy: &'a plan::Plan,
+    specify_sites: Option<&'a mut reevaluate::SpecifySites>,
     builder: Builder,
     /// The unit every location of this text is in.
     unit: u32,
@@ -234,8 +239,19 @@ pub(crate) struct Elaborator<'a> {
     /// Self-determined values of nonliteral operands in instance-array connections.
     /// The design keeps the original expression when a port takes it whole.
     array_constants: HashMap<ExprId, i128>,
-    /// Validated fixed-array slices of the initializer currently being lowered.
-    initializer_slices: Vec<(SyntaxNode, crate::typing::DataType)>,
+    /// Self-determined types of array operands whose layout is not in the
+    /// design: operators, system functions and selects beyond a single vector.
+    array_types: HashMap<ExprId, crate::typing::DataType>,
+    /// The actual of an instance array that calls a function, by the scope
+    /// the array is written in and the place of the connection, so that
+    /// every element connects the one expression.
+    array_calls: HashMap<(ScopeId, Loc), ExprId>,
+    /// How many operands of operator expressions are being lowered, one
+    /// within another: an instance array types its actual, not an operand
+    /// within an operator of it.
+    operator_operands: usize,
+    /// Validated fixed-array slices in the current initializer or connection.
+    fixed_slices: Vec<(SyntaxNode, crate::typing::DataType)>,
     /// The named blocks a statement is in, innermost last.
     blocks: Vec<(Loc, StmtId)>,
     /// What the statements of the process or of the body of a subroutine
@@ -332,8 +348,9 @@ pub(crate) struct Elaborator<'a> {
 
 /// Elaborates parsed compilation units into a syntax-free design.
 /// With no named top, starts from the modules that no other module instantiates.
+/// Use [`elaborate_for_sdf`] to retain the inputs for SDF annotation.
 pub fn elaborate(files: Vec<SourceFile>, top: Option<&str>) -> Elaborated {
-    lower(&plan::build(files, top)).0
+    lower(&plan::build(files, top), None).0
 }
 
 #[derive(Default)]
@@ -346,13 +363,17 @@ struct ProceduralBlock {
 
 type ProceduralBlocks = HashMap<(plan::ScopeId, TextRange), ProceduralBlock>;
 
-fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
+fn lower(
+    hierarchy: &plan::Plan,
+    specify_sites: Option<&mut reevaluate::SpecifySites>,
+) -> (Elaborated, ProceduralBlocks) {
     let mut sources = Sources::new();
     for file in &hierarchy.files {
         sources.add(file.source());
     }
     let mut elaborator = Elaborator {
         hierarchy,
+        specify_sites,
         builder: Builder::new(sources),
         unit: 0,
         diagnostics: Vec::new(),
@@ -365,7 +386,10 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         port_conflicts: std::collections::HashSet::new(),
         port_selects: HashMap::new(),
         array_constants: HashMap::new(),
-        initializer_slices: Vec::new(),
+        array_types: HashMap::new(),
+        array_calls: HashMap::new(),
+        operator_operands: 0,
+        fixed_slices: Vec::new(),
         blocks: Vec::new(),
         refusals: None,
         loop_variables: std::collections::HashSet::new(),
@@ -393,6 +417,9 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         cycle_delays: Vec::new(),
         references: References::default(),
     };
+    for &precision in &hierarchy.time_precisions {
+        elaborator.builder.declare_time_precision(precision);
+    }
     elaborator.run();
     (
         Elaborated {
@@ -472,6 +499,7 @@ impl Elaborator<'_> {
         }
         self.resolve_hierarchical_calls();
         self.resolve_references();
+        self.check_retained_operands();
         self.finish_clocking();
         self.report_held_duplicates();
     }
@@ -844,7 +872,8 @@ impl Elaborator<'_> {
     /// ([`Self::no_place_for_specparams`]) and reports none again. Where
     /// each task and function declares its ports is checked in the same
     /// walk, in a package, a checker and a class too, whose other items it
-    /// does not read. The walk also refuses the defaults and the
+    /// does not read: a default value written after a port of the body is
+    /// refused there too. The walk also refuses the defaults and the
     /// initializers Verilog-2005 does not give a task, a function or a
     /// block, and a declaration in a block without a name. The stack is
     /// explicit: it passes through expressions, which nest as deep as an
@@ -881,12 +910,14 @@ impl Elaborator<'_> {
                     for inner in node.descendants() {
                         if matches!(inner.kind(), FUNCTION_DECL | TASK_DECL) {
                             self.refuse_body_ports_beside_a_list(&inner);
+                            self.refuse_body_port_defaults(&inner);
                         }
                     }
                     continue;
                 }
                 FUNCTION_DECL | TASK_DECL => {
                     self.refuse_body_ports_beside_a_list(&node);
+                    self.refuse_body_port_defaults(&node);
                     self.refuse_verilog_2005_defaults(&node);
                     self.refuse_verilog_2005_initializers(&node);
                     place
@@ -1336,6 +1367,7 @@ impl Elaborator<'_> {
                 self.unit = scope.file as u32;
                 let loc = self.loc(site.expect("generate scope has a source node"));
                 let block = self.builder.add_scope(Scope {
+                    kind: ScopeKind::Generate,
                     name: scope.name.clone(),
                     parent: Some(parent.scope),
                     instance: parent.instance,
@@ -1349,6 +1381,7 @@ impl Elaborator<'_> {
                         plan_scope: id,
                         in_process: false,
                         array_actual: false,
+                        port_actual: false,
                         initializer: None,
                         names: HierarchicalNames::Read,
                         in_function: false,
@@ -1395,11 +1428,11 @@ impl Elaborator<'_> {
                         }
                     }
                 };
-                let connections = match (parent, site) {
-                    (Some(parent), Some(node)) => {
-                        self.instance_inputs(parent, def, node, scope.element.is_some())
+                let (connections, delay) = match (parent, site, &scope.instantiation) {
+                    (Some(parent), Some(node), Some(instantiation)) => {
+                        self.instance_inputs(parent, def, node, instantiation, scope.element)
                     }
-                    _ => Vec::new(),
+                    _ => (Vec::new(), None),
                 };
                 let instance = self.builder.add_instance(Instance {
                     def,
@@ -1415,6 +1448,7 @@ impl Elaborator<'_> {
                     clocking_blocks: Vec::new(),
                     default_clocking: None,
                     connections,
+                    delay,
                     time_scale: None,
                     loc,
                 });
@@ -1424,6 +1458,7 @@ impl Elaborator<'_> {
                 let Some(module) = module else { return };
                 self.unit = scope.file as u32;
                 let own_scope = self.builder.add_scope(Scope {
+                    kind: ScopeKind::Instance,
                     name: scope.name.clone(),
                     parent: None,
                     instance,
@@ -1436,6 +1471,7 @@ impl Elaborator<'_> {
                     plan_scope: id,
                     in_process: false,
                     array_actual: false,
+                    port_actual: false,
                     initializer: None,
                     names: HierarchicalNames::Read,
                     in_function: false,
@@ -1475,6 +1511,7 @@ impl Elaborator<'_> {
                     },
                     port: None,
                     implicit: false,
+                    automatic: false,
                     net: None,
                     loc,
                 },
@@ -1501,12 +1538,14 @@ impl Elaborator<'_> {
             )
             .collect();
         constants.sort_by_key(|(loc, _, _)| (loc.unit, loc.start));
+        let mut specparams = Vec::new();
         for (_, index, is_specparam) in constants {
             if is_specparam {
                 let specparam = &scope.specparams[index];
                 let loc = self.name_loc(&specparam.declared.decl);
                 let (value, ty) = self.constant_object(&specparam.value, &specparam.ty, loc);
-                self.declare(Object {
+                specparams.push((specparam.name.clone(), &specparam.declared.decl));
+                let object = self.declare(Object {
                     name: specparam.name.clone(),
                     scope: ctx.scope,
                     ty,
@@ -1516,9 +1555,13 @@ impl Elaborator<'_> {
                     },
                     port: None,
                     implicit: false,
+                    automatic: false,
                     net: None,
                     loc,
                 });
+                if let (Some(sites), Some(object)) = (&mut self.specify_sites, object) {
+                    sites.specparams.insert(object, (ctx.plan_scope, index));
+                }
                 continue;
             }
             let param = &scope.params[index];
@@ -1538,6 +1581,7 @@ impl Elaborator<'_> {
                     },
                     port: None,
                     implicit: false,
+                    automatic: false,
                     net: None,
                     loc,
                 },
@@ -1545,6 +1589,7 @@ impl Elaborator<'_> {
                 &param.ty,
             );
         }
+        self.record_specparam_reads(ctx, &specparams);
         if let Some(def) = def {
             if let Some(module) = self.modules[def.index()].clone() {
                 self.declare_header(ctx, &module);
@@ -2028,6 +2073,7 @@ impl Elaborator<'_> {
             ty,
             port: None,
             implicit: true,
+            automatic: false,
             net: None,
             loc,
         })
@@ -2069,7 +2115,60 @@ impl Elaborator<'_> {
     ) -> ExprId {
         let expr = self.lvalue(ctx, node, implicit);
         self.check_writable_target(expr);
+        self.check_target_selects(expr);
         expr
+    }
+
+    /// Refuses a destination that applies more selects than its object has
+    /// dimensions for (IEEE 1800-2017 §11.5.1): each index consumes one, an
+    /// unpacked one first and a packed one next, then the bits of an integer
+    /// atom (§7.4.1), or the byte of a `string` (§6.16) and then the bits of
+    /// that byte, and the select past the last names nothing to write. A hierarchical name is checked where
+    /// it resolves, and unread types already have a diagnostic.
+    fn check_target_selects(&mut self, expr: ExprId) {
+        match &self.design().expr(expr).kind {
+            ExprKind::Concat(parts) => {
+                let parts = parts.to_vec();
+                for part in parts {
+                    self.check_target_selects(part);
+                }
+            }
+            ExprKind::Select { base, .. } => {
+                let mut object = *base;
+                let mut indices = 1;
+                while let ExprKind::Select { base, .. } = self.design().expr(object).kind {
+                    indices += 1;
+                    object = base;
+                }
+                let ExprKind::Ref(id) = self.design().expr(object).kind else {
+                    return;
+                };
+                let object = self.design().object(id);
+                let ty = self.design().r#type(object.ty);
+                if ty.is_error() {
+                    return;
+                }
+                // An assignment can write a string byte, or bits of that
+                // byte, beyond the dimensions the lvalue check counts.
+                let string_selects = if ty.element == Element::String { 2 } else { 0 };
+                let selectable = Self::selectable_dimensions(ty) + string_selects;
+                if indices <= selectable {
+                    return;
+                }
+                // Quoted from the source, as written. A target written
+                // over several lines is joined into one.
+                let loc = self.design().expr(expr).loc;
+                let target = self.design().sources().text(loc).unwrap_or(&object.name);
+                let message = format!(
+                    "`{}` selects {indices} dimension{} of `{}`, which allows {selectable}",
+                    target.replace(['\r', '\n'], " "),
+                    if indices == 1 { "" } else { "s" },
+                    object.name,
+                );
+                self.error(Code::Assignment, loc, message);
+            }
+            _ => {}
+        }
     }
 
     /// Checks the written objects of a target. Select operands may still read constants.
@@ -2101,14 +2200,51 @@ impl Elaborator<'_> {
         writable
     }
 
+    /// Follow the bases of nested selects, leaving their index expressions alone.
+    fn select_base(&self, mut expr: ExprId) -> ExprId {
+        while let ExprKind::Select { base, .. } = self.design().expr(expr).kind {
+            expr = base;
+        }
+        expr
+    }
+
     /// Whether an expression can take a value: a name, a select of one,
     /// or a concatenation of those.
     pub(crate) fn is_lvalue(&self, expr: ExprId) -> bool {
         match &self.design().expr(expr).kind {
-            ExprKind::Select { base, .. } => self.names_object(*base),
             ExprKind::Concat(parts) => parts.iter().all(|part| self.is_lvalue(*part)),
+            ExprKind::Select { base, .. } => {
+                // Each preceding index must leave a dimension for this
+                // select. Only the outermost select may be a part-select.
+                let mut object = *base;
+                let mut indices = 0;
+                while let ExprKind::Select { base, select } = &self.design().expr(object).kind {
+                    if !matches!(select, Select::Bit(_)) {
+                        return false;
+                    }
+                    indices += 1;
+                    object = *base;
+                }
+                let ExprKind::Ref(id) = self.design().expr(object).kind else {
+                    return self.is_name_reference(object);
+                };
+                self.can_select_after(id, indices)
+            }
             _ => self.names_object(expr),
         }
+    }
+
+    fn can_select_after(&self, object: ObjectId, indices: usize) -> bool {
+        let ty = self.design().r#type(self.design().object(object).ty);
+        indices < Self::selectable_dimensions(ty)
+    }
+
+    /// Each bit or element index consumes a dimension. An integer atom
+    /// has one implicit packed dimension after any declared ranges (§7.4.1).
+    fn selectable_dimensions(ty: &Type) -> usize {
+        ty.unpacked.len()
+            + ty.packed.len()
+            + usize::from(ty.element.bits().is_some_and(|bits| bits > 1))
     }
 
     /// Whether an expression is the name of an object, a hierarchical one
@@ -2123,8 +2259,8 @@ impl Elaborator<'_> {
     fn declare_item(&mut self, ctx: Ctx, def: Option<DefId>, item: Item) {
         match item {
             Item::Net(node) => self.declare_net(ctx, def, node.syntax()),
-            Item::Var(node) => self.declare_var(ctx, def, node.syntax()),
-            Item::Event(node) => self.declare_event(ctx, def, &node),
+            Item::Var(node) => self.declare_var(ctx, def, node.syntax(), false),
+            Item::Event(node) => self.declare_event(ctx, def, &node, false),
             Item::Port(node) => {
                 if let Some(def) = def {
                     self.record_port(ctx, def, node.syntax());
@@ -2213,6 +2349,62 @@ impl Elaborator<'_> {
                     self.initializer_loc(item.syntax(), &value),
                     port_initializer_message(direction, written, name),
                 );
+            }
+        }
+    }
+
+    /// Keeps the value of a specparam under each of the `min`, `typ` and
+    /// `max` selections, where it has one.
+    fn record_specparam_values(&mut self, ctx: Ctx, object: ObjectId, declaration: &SyntaxNode) {
+        let ObjKind::Specparam {
+            value: Some(typed), ..
+        } = &self.design().object(object).kind
+        else {
+            return;
+        };
+        let typed = typed.clone();
+        let Some(written) = ast::exprs(declaration).last() else {
+            return;
+        };
+        let corners = [DelayCorner::Min, DelayCorner::Typ, DelayCorner::Max];
+        let [min, typ, max] = corners.map(|corner| {
+            let site = decl::ConstantSite::PathDelay(corner);
+            constant(&self.declaration_constant(ctx, &written, site))
+        });
+        // The declared value carries the range of the specparam, so it
+        // stands for every selection the expression does not tell apart.
+        let values = if min == typ && typ == max {
+            [Some(typed.clone()), Some(typed.clone()), Some(typed)]
+        } else {
+            [min, Some(typed), max]
+        };
+        let facts = self.builder.specify_facts();
+        facts.specparam_values.insert(object, values);
+    }
+
+    /// Records which specparams of the scope the value of each one names,
+    /// for an annotator that changes one (IEEE 1364-2001 §16.2.3).
+    fn record_specparam_reads(&mut self, ctx: Ctx, specparams: &[(String, &SyntaxNode)]) {
+        for (name, declaration) in specparams {
+            let Some(reader) = self.design().lookup(ctx.scope, name) else {
+                continue;
+            };
+            self.record_specparam_values(ctx, reader, declaration);
+            let read: Vec<ObjectId> = declaration
+                .descendant_tokens()
+                .filter(|token| !token.is_trivia())
+                .filter_map(|token| self.design().lookup(ctx.scope, token.text()))
+                .filter(|object| {
+                    *object != reader
+                        && matches!(
+                            self.design().object(*object).kind,
+                            ObjKind::Specparam { .. }
+                        )
+                })
+                .collect();
+            if !read.is_empty() {
+                let facts = self.builder.specify_facts();
+                facts.specparam_reads.insert(reader, read);
             }
         }
     }

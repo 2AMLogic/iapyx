@@ -175,8 +175,7 @@
 //! Verilator 5.054 refuses a field or an enum name declared twice at its
 //! second declaration in each, where the resolver reports it once, which
 //! `aggregates_a_base_typedef_gives_a_type_parameter_agree_with_verilator`
-//! holds both to. It expands the range of an enum name (§6.19.2), which the
-//! resolver reports it does not; the same test holds each to its verdict.
+//! holds both to. Both expand a ranged enum name (§6.19.2).
 //!
 //! The programs with `::` after the name of a class (IEEE 1800 §8.7,
 //! §8.10, §8.25.1) have Verilator 5.054 as their one reference as well. It
@@ -559,6 +558,9 @@
 //! one reference as well: it accepts each, and
 //! `interface_classes_declared_after_their_use_follow_the_standard` holds
 //! the resolver to the standard.
+//! `a_type_selected_through_an_incomplete_forward_type_follows_the_standard`
+//! has `::` select a type through a class before its definition (§6.18),
+//! which Verilator 5.054 accepts outside a typedef declaration too.
 //!
 //! The programs about the package name space (IEEE 1800 §3.13, §23.7.1)
 //! have a package `p` and another use of its name. Icarus Verilog 13.0
@@ -627,6 +629,13 @@ use oracle_scratch::Scratch;
 
 /// Programs both references elaborate, so name resolution reports nothing.
 const ACCEPTED: &[(&str, &str)] = &[
+    (
+        "ranged_enum_literals_in_a_package",
+        concat!(
+            "package p; typedef enum {A[2], B[2:4], C[4:3]} E; endpackage\n",
+            "module top; import p::*; initial $display(A0, A1, B2, B3, B4, C4, p::C3); endmodule\n",
+        ),
+    ),
     (
         "inline_enum_return_declares_literals_in_the_module",
         concat!(
@@ -1321,6 +1330,16 @@ const ACCEPTED: &[(&str, &str)] = &[
 
 /// Programs both references refuse, and what name resolution says of each.
 const REJECTED: &[(&str, &str, &[&str])] = &[
+    (
+        "ranged_enum_literal_conflicts_with_a_written_name",
+        "module top; typedef enum {A[3], A2} E; endmodule\n",
+        &["`A2` is already declared in this scope as an enum literal"],
+    ),
+    (
+        "ranged_enum_literal_has_no_unsuffixed_name",
+        "module top; typedef enum {A[3]} E; initial $display(A); endmodule\n",
+        &["`A` is not declared"],
+    ),
     (
         "inline_enum_return_literal_is_not_a_function_local",
         concat!(
@@ -7204,9 +7223,7 @@ fn aggregates_given_to_type_parameters_agree_with_verilator() {
 /// Verilog 13.0 reading no class. In each of the three it refuses a field
 /// or an enum name declared twice at the second declaration, where the
 /// resolver reports it once, and both read a field of a struct whose fields
-/// differ. They disagree on `enum {Z[2]}`, where each is held to its own
-/// verdict: Verilator expands the range (§6.19.2), which the resolver
-/// reports it does not, once in each of the three.
+/// differ. Both accept the ranged literals in `enum {Z[2]}` (§6.19.2).
 #[test]
 fn aggregates_a_base_typedef_gives_a_type_parameter_agree_with_verilator() {
     type Verdicts = (&'static [&'static str], &'static [&'static str]);
@@ -7260,16 +7277,7 @@ fn aggregates_a_base_typedef_gives_a_type_parameter_agree_with_verilator() {
                 &["top.sv:2:21: error: `Z` is already declared in this scope as an enum literal; the first declaration is at 2:18"],
             ),
         ),
-        // Verilator expands the range (§6.19.2); the resolver does not yet.
-        (
-            "an_enum_name_with_a_range",
-            "enum {Z[2]}",
-            "d.f",
-            (
-                &[],
-                &["top.sv:2:19: error: expanding the range of enum literal `Z` requires constant evaluation"],
-            ),
-        ),
+        ("an_enum_name_with_a_range", "enum {Z[2]}", "d.f", (&[], &[])),
         (
             "a_struct_whose_fields_differ",
             "struct packed {int z; int w;}",
@@ -7588,6 +7596,11 @@ fn class_member_access_agrees_with_verilator() {
         |member: &str| format!("Cannot call non-static member function '{member}' without object");
     let ours_hidden = |member: &str, qualifier: &str, owner: &str| {
         format!("`{member}` is `{qualifier}` in the class `{owner}`")
+    };
+    let ours_static_init = |member: &str, what: &str, verb: &str, text: &str| {
+        format!(
+            "`{member}` is a {what} of the class `C` that is not static, so the initializer of the static property `y` does not {verb} it without an object ({text})"
+        )
     };
     let ours_reads = |member: &str, owner: &str, method: &str| {
         format!(
@@ -8206,6 +8219,27 @@ fn class_member_access_agrees_with_verilator() {
         (
             "static_property_initializer_reads_nonstatic_property",
             declared("class C; int x = 2; static int y = x + 1; endclass\n"),
+            // Verilator accepts the read; no object holds `x` there (§8.9).
+            (Vec::new(), vec![ours_static_init("x", "property", "read", "x")]),
+        ),
+        (
+            "static_property_initializer_reads_this",
+            declared("class C; int x = 2; static int y = this.x; endclass\n"),
+            (Vec::new(), vec![ours_static_init("x", "property", "read", "this.x")]),
+        ),
+        (
+            "static_property_initializer_calls_nonstatic_method",
+            declared("class C; function int f(); return 1; endfunction static int y = f(); endclass\n"),
+            refused(calls("f"), ours_static_init("f", "method", "call", "f")),
+        ),
+        (
+            "static_property_initializer_calls_this_method",
+            declared("class C; function int f(); return 1; endfunction static int y = this.f(); endclass\n"),
+            refused(calls("f"), ours_static_init("f", "method", "call", "this.f")),
+        ),
+        (
+            "static_property_initializer_reads_static_members",
+            declared("class C; static int s = 2; static function int g(); return 1; endfunction static int y = s + g() + this.s; endclass\n"),
             accepted.clone(),
         ),
         (
@@ -8317,6 +8351,12 @@ module top; C#(bit) c = new; initial $display(c.f()); endmodule"
         ),
         ("module_forwards_same", leaf, "leaf #(2) u();", true),
         ("module_forwards_other", leaf, "leaf #(1) u();", false),
+        (
+            "module_forwards_escaped_parameter",
+            r"module leaf #(int \W+ = 1); initial $display(C#(\W+ )::f()); endmodule",
+            "leaf #(3) u();",
+            false,
+        ),
     ] {
         let program = format!(
             "class C #(int P); local static int s; static function int f(); return C#(2)::s; endfunction endclass\n{caller}\nmodule top; {top} endmodule"
@@ -11124,6 +11164,408 @@ fn a_local_parameter_after_the_design_statement_is_refused_by_all_three() {
     }
 }
 
+/// The label after the keyword that closes a declaration, and after the
+/// `end` of a generate block, is the name of what the construct declares
+/// (IEEE 1800 A.1.2, A.2.3, A.2.4, A.4.2). Icarus Verilog 13.0 and
+/// Verilator 5.054 refuse a label of another name after `endmodule`,
+/// `endprogram`, `endpackage`, `endclass`, `endfunction`, `endtask` and the
+/// `end` of a generate block of each construct, and accept one that names
+/// the declaration. These are the programs all three refuse and the
+/// programs all three elaborate.
+#[test]
+fn end_labels_match_the_references() {
+    check_typed(
+        "end-labels",
+        &[
+            Typed {
+                name: "a_module",
+                program: "module top; endmodule : other\n",
+                iverilog: "module end label `other` doesn't match module name `top`",
+                verilator: "End label 'other' does not match begin label 'top'",
+                ours: &["`other` does not name the module `top` it closes"],
+            },
+            Typed {
+                name: "an_instantiated_module",
+                program: "module leaf; endmodule : other\nmodule top; leaf u(); endmodule\n",
+                iverilog: "module end label `other` doesn't match module name `leaf`",
+                verilator: "End label 'other' does not match begin label 'leaf'",
+                ours: &["`other` does not name the module `leaf` it closes"],
+            },
+            Typed {
+                name: "a_program",
+                program: "program p; endprogram : other\nmodule top; endmodule\n",
+                iverilog: "program end label `other` doesn't match program name `p`",
+                verilator: "End label 'other' does not match begin label 'p'",
+                ours: &["`other` does not name the program `p` it closes"],
+            },
+            Typed {
+                name: "a_package",
+                program: "package p; int x; endpackage : other\nmodule top; import p::*; int y = x; endmodule\n",
+                iverilog: "package end label `other` doesn't match package name `p`",
+                verilator: "End label 'other' does not match begin label 'p'",
+                ours: &["`other` does not name the package `p` it closes"],
+            },
+            Typed {
+                name: "a_class",
+                program: "class c; endclass : other\nmodule top; endmodule\n",
+                iverilog: "class end label `other` doesn't match class name `c`",
+                verilator: "End label 'other' does not match begin label 'c'",
+                ours: &["`other` does not name the class `c` it closes"],
+            },
+            Typed {
+                name: "a_function",
+                program: "module top; function void f(); endfunction : other endmodule\n",
+                iverilog: "function end label `other` doesn't match function name `f`",
+                verilator: "End label 'other' does not match begin label 'f'",
+                ours: &["`other` does not name the function `f` it closes"],
+            },
+            Typed {
+                name: "a_task",
+                program: "module top; task t(); endtask : other endmodule\n",
+                iverilog: "task end label `other` doesn't match task name `t`",
+                verilator: "End label 'other' does not match begin label 't'",
+                ours: &["`other` does not name the task `t` it closes"],
+            },
+            Typed {
+                name: "a_method_of_a_class",
+                program: "class c; task t(); endtask : other endclass\nmodule top; endmodule\n",
+                iverilog: "task end label `other` doesn't match task name `t`",
+                verilator: "End label 'other' does not match begin label 't'",
+                ours: &["`other` does not name the task `t` it closes"],
+            },
+            Typed {
+                name: "a_generate_block_of_a_conditional",
+                program: "module top; if (1) begin : g end : other endmodule\n",
+                iverilog: "block end label `other` doesn't match block name `g`",
+                verilator: "End label 'other' does not match begin label 'g'",
+                ours: &["`other` does not name the generate block `g` it closes"],
+            },
+            Typed {
+                name: "a_generate_block_of_a_case",
+                program: "module top; case (1) default: begin : g end : other endcase endmodule\n",
+                iverilog: "block end label `other` doesn't match block name `g`",
+                verilator: "End label 'other' does not match begin label 'g'",
+                ours: &["`other` does not name the generate block `g` it closes"],
+            },
+            Typed {
+                name: "a_generate_block_of_a_loop",
+                program: "module top; for (genvar i = 0; i < 2; i++) begin : g end : other endmodule\n",
+                iverilog: "block end label `other` doesn't match block name `g`",
+                verilator: "End label 'other' does not match begin label 'g'",
+                ours: &["`other` does not name the generate block `g` it closes"],
+            },
+            Typed {
+                name: "a_nested_generate_block",
+                program: "module top; if (1) begin : outer if (1) begin : inner end end : other endmodule\n",
+                iverilog: "block end label `other` doesn't match block name `outer`",
+                verilator: "End label 'other' does not match begin label 'outer'",
+                ours: &["`other` does not name the generate block `outer` it closes"],
+            },
+            Typed {
+                name: "a_module_named_by_its_label",
+                program: "module top; endmodule : top\n",
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_class_named_by_its_label",
+                program: "class c; endclass : c\nmodule top; endmodule\n",
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_function_and_a_task_named_by_their_labels",
+                program: "module top; function void f(); endfunction : f task t(); endtask : t endmodule\n",
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "generate_blocks_named_by_their_labels",
+                program: "module top; if (1) begin : g wire w; end : g else begin : g wire w; end : g case (1) default: begin : k wire w; end : k endcase endmodule\n",
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+        ],
+    );
+}
+
+/// A reference that reads no construct says nothing of its label: Verilator
+/// 5.054 reads no label after `endinterface`, and Icarus Verilog 13.0 reads
+/// no checker and no method declared outside its class. The standard
+/// decides, and the resolver follows it.
+#[test]
+fn end_labels_a_reference_does_not_read_follow_the_standard() {
+    check_typed(
+        "end-labels-differ",
+        &[
+            Typed {
+                name: "an_interface",
+                program: "interface i; endinterface : other\nmodule top; endmodule\n",
+                iverilog: "interface end label `other` doesn't match interface name `i`",
+                verilator: "",
+                ours: &["`other` does not name the interface `i` it closes"],
+            },
+            Typed {
+                name: "a_checker",
+                program: "checker c; endchecker : other\nmodule top; endmodule\n",
+                iverilog: "syntax error",
+                verilator: "End label 'other' does not match begin label 'c'",
+                ours: &["`other` does not name the checker `c` it closes"],
+            },
+            Typed {
+                name: "a_method_declared_outside_its_class",
+                program: "class c; extern function void f(); endclass\nfunction void c::f(); endfunction : other\nmodule top; endmodule\n",
+                iverilog: "External methods are not yet supported",
+                verilator: "End label 'other' does not match begin label 'f'",
+                ours: &["`other` does not name the function `f` it closes"],
+            },
+            Typed {
+                name: "an_interface_named_by_its_label",
+                program: "interface i; endinterface : i\nmodule top; endmodule\n",
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+        ],
+    );
+}
+
+/// Before its definition a forward type is incomplete, and only a typedef
+/// declaration may select a type through it with `::` (IEEE 1800 §6.18).
+/// Verilator 5.054 accepts the selection anywhere, and Icarus Verilog 13.0
+/// reads none of these programs. The standard decides, and the resolver
+/// follows it.
+#[test]
+fn a_type_selected_through_an_incomplete_forward_type_follows_the_standard() {
+    let program = |body: &str| {
+        format!("module top; typedef class C; {body}\nclass C; typedef int T; endclass endmodule\n")
+    };
+    check_typed(
+        "incomplete-forward-type",
+        &[
+            Typed {
+                name: "a_variable",
+                program: &program("C::T x;"),
+                iverilog: "syntax error",
+                verilator: "",
+                ours: &["`C` is an incomplete forward type before its definition"],
+            },
+            Typed {
+                name: "a_typedef",
+                program: &program("typedef C::T c_t; c_t y;"),
+                iverilog: "syntax error",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "an_alias_of_a_complete_class",
+                program: "class C; typedef int T; endclass typedef class A;\n\
+                          module top; A::T x; endmodule typedef C A;\n",
+                iverilog: "syntax error",
+                verilator: "",
+                ours: &["`A` is an incomplete forward type before its definition"],
+            },
+        ],
+    );
+}
+
+/// `endgroup`, `endsequence`, `endproperty` (IEEE 1800 A.2.10, A.2.11) and
+/// `endclocking` (A.6.11) take the name of what they close. Verilator 5.054
+/// refuses a label of another name after the first three and accepts one
+/// after `endclocking`; Icarus Verilog 13.0 reads none of the four
+/// constructs. The standard decides, and the resolver follows it.
+#[test]
+fn end_labels_of_verification_constructs_follow_the_standard() {
+    let clocking = |sequence_label: &str, property_label: &str| {
+        format!(
+            "module top; logic c; clocking ck @(posedge c);\n\
+             sequence s; 1; endsequence : {sequence_label}\n\
+             property p; 1; endproperty : {property_label}\n\
+             endclocking : ck endmodule\n"
+        )
+    };
+    check_typed(
+        "end-labels-verification",
+        &[
+            Typed {
+                name: "a_covergroup",
+                program: "module top; covergroup cg; endgroup : other endmodule\n",
+                iverilog: "syntax error",
+                verilator: "End label 'other' does not match begin label 'cg'",
+                ours: &["`other` does not name the covergroup `cg` it closes"],
+            },
+            Typed {
+                name: "a_covergroup_named_by_its_label",
+                program: "module top; covergroup cg; endgroup : cg endmodule\n",
+                iverilog: "syntax error",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_sequence",
+                program: "module top; sequence s; 1; endsequence : other endmodule\n",
+                iverilog: "syntax error",
+                verilator: "End label 'other' does not match begin label 's'",
+                ours: &["`other` does not name the sequence `s` it closes"],
+            },
+            Typed {
+                name: "a_sequence_named_by_its_label",
+                program: "module top; sequence s; 1; endsequence : s endmodule\n",
+                iverilog: "syntax error",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_property",
+                program: "module top; property p; 1; endproperty : other endmodule\n",
+                iverilog: "syntax error",
+                verilator: "End label 'other' does not match begin label 'p'",
+                ours: &["`other` does not name the property `p` it closes"],
+            },
+            Typed {
+                name: "a_property_named_by_its_label",
+                program: "module top; property p; 1; endproperty : p endmodule\n",
+                iverilog: "syntax error",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "an_embedded_covergroup",
+                program:
+                    "class c; covergroup cg; endgroup : other endclass\nmodule top; endmodule\n",
+                iverilog: "syntax error",
+                verilator: "End label 'other' does not match begin label 'cg'",
+                ours: &["`other` does not name the covergroup `cg` it closes"],
+            },
+            Typed {
+                name: "a_clocking_block",
+                program:
+                    "module top; logic c; clocking ck @(posedge c); endclocking : other endmodule\n",
+                iverilog: "syntax error",
+                verilator: "",
+                ours: &["`other` does not name the clocking block `ck` it closes"],
+            },
+            Typed {
+                name: "a_clocking_block_named_by_its_label",
+                program:
+                    "module top; logic c; clocking ck @(posedge c); endclocking : ck endmodule\n",
+                iverilog: "syntax error",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_mislabeled_sequence_in_a_clocking_block",
+                program: &clocking("wrong_s", "p"),
+                iverilog: "syntax error",
+                verilator: "End label 'wrong_s' does not match begin label 's'",
+                ours: &["`wrong_s` does not name the sequence `s` it closes"],
+            },
+            Typed {
+                name: "a_mislabeled_property_in_a_clocking_block",
+                program: &clocking("s", "wrong_p"),
+                iverilog: "syntax error",
+                verilator: "End label 'wrong_p' does not match begin label 'p'",
+                ours: &["`wrong_p` does not name the property `p` it closes"],
+            },
+            Typed {
+                name: "matched_assertion_labels_in_a_clocking_block",
+                program: &clocking("s", "p"),
+                iverilog: "syntax error",
+                verilator: "Unsupported: assertion items in clocking blocks",
+                ours: &[],
+            },
+        ],
+    );
+}
+
+/// A generate block and a clocking block written without a name have none for
+/// a closing label to repeat (IEEE 1800 A.4.2, A.6.11), which the parser
+/// reports. Verilator 5.054 refuses the label of a generate block and accepts
+/// that of a clocking block.
+#[test]
+fn end_labels_of_unnamed_blocks_follow_the_standard() {
+    let references = references();
+    let work = Scratch::new("iapyx-names", "unnamed-end-labels");
+    let clocking = |qualifier: &str| {
+        format!(
+            "module top; logic c; {qualifier} clocking @(posedge c); endclocking : other endmodule\n"
+        )
+    };
+    let probes = [
+        (
+            "module top; if (1) begin end : other endmodule\n".to_owned(),
+            "Unnamed block must not have end label",
+            "syntax error, unexpected ':'",
+            "a closing label requires a named generate block",
+        ),
+        (
+            clocking("default"),
+            "syntax error",
+            "",
+            "a closing label requires a named clocking block",
+        ),
+        (
+            clocking("global"),
+            "syntax error",
+            "",
+            "a closing label requires a named clocking block",
+        ),
+    ];
+    for (index, (program, from_iverilog, from_verilator, from_us)) in probes.iter().enumerate() {
+        let parsed = Language::SystemVerilog.parse(program);
+        assert!(parsed.render("top.sv").contains(from_us), "{program}");
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let (verdict, expected) = match *simulator {
+                "iverilog" => (iverilog(&source, work.path(), index), from_iverilog),
+                _ => (verilator(&source), from_verilator),
+            };
+            let as_expected = match &verdict {
+                Ok(()) => expected.is_empty(),
+                Err(error) => !expected.is_empty() && error.contains(expected),
+            };
+            assert!(as_expected, "{program}: {simulator} {version} {verdict:?}");
+        }
+    }
+}
+
+/// `default clocking name;` selects a clocking block (IEEE 1800 §14.11).
+/// Verilator 5.054 agrees; Icarus Verilog 13.0 reads no such selection.
+#[test]
+fn a_default_clocking_selection_follows_the_standard() {
+    check_typed(
+        "default-clocking-selection",
+        &[
+            Typed {
+                name: "a_block_declared_later",
+                program: "module top; logic c; default clocking cb; clocking cb @(posedge c); endclocking endmodule\n",
+                iverilog: "syntax error",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_variable",
+                program: "module top; logic c; default clocking c; endmodule\n",
+                iverilog: "syntax error",
+                verilator: "'c' is not a clocking identifier",
+                ours: &["`c` is a variable, not a clocking block"],
+            },
+            Typed {
+                name: "an_undeclared_name",
+                program: "module top; default clocking missing; endmodule\n",
+                iverilog: "syntax error",
+                verilator: "Can't find definition of clocking: 'missing'",
+                ours: &["`missing` is not declared"],
+            },
+        ],
+    );
+}
+
 /// IEEE 1800 §33.4: a design statement names "the library and cell of the
 /// top-level module or modules", which "cannot be configurations
 /// themselves" (§33.4.1.1); "there cannot be more than one default clause
@@ -13783,6 +14225,50 @@ fn members_after_a_signing_cast_are_refused_as_the_references_refuse_the_form() 
     check_typed("member-after-signing-cast", &programs);
 }
 
+/// `$signed` and `$unsigned` return a one-dimensional packed array (IEEE
+/// 1800 §11.7), so a member after either is reported. Neither reference reads
+/// a member after the call, so each is held to its refusal.
+#[test]
+fn members_after_a_signing_function_are_refused_as_the_references_refuse_the_form() {
+    let programs = [
+        Typed {
+            name: "a_member_the_argument_type_declares",
+            program: concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module top; s_t v; initial $display($signed(v).a); endmodule\n",
+            ),
+            verilator: "Not expecting SIGNED under a DOT in dotted expression",
+            iverilog: "syntax error",
+            ours: &[
+                "`$signed(v)` casts to a vector of `$bits(v)` bits, which has no member `a` ($signed(v).a)",
+            ],
+        },
+        Typed {
+            name: "the_other_function_in_parentheses",
+            program: concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module top; s_t v; initial $display(($unsigned(v)).b); endmodule\n",
+            ),
+            verilator: "Not expecting UNSIGNED under a DOT in dotted expression",
+            iverilog: "syntax error",
+            ours: &[
+                "`$unsigned(v)` casts to a vector of `$bits(v)` bits, which has no member `b` (($unsigned(v)).b)",
+            ],
+        },
+        Typed {
+            name: "a_signing_function_no_member_follows",
+            program: concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module top; s_t v; int r; initial r = $unsigned(v); endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+    ];
+    check_typed("member-after-signing-function", &programs);
+}
+
 /// Runs each program through name resolution and Verilator, the latter by
 /// `lint`, and collects what is not as expected of them: name resolution
 /// reports one diagnostic per fragment expected of it, and Verilator
@@ -15137,6 +15623,42 @@ fn virtual_interfaces_agree_with_verilator() {
             &[],
         ),
         (
+            "a_component_written_in_always_comb",
+            "interface bus; logic x; logic [3:0] d; endinterface\nmodule top; bus b(); virtual bus vif = b; logic c, y; always_comb vif.x = c; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_component_written_in_always_latch",
+            "interface bus; logic x; logic [3:0] d; endinterface\nmodule top; bus b(); virtual bus vif = b; logic c, y; always_latch if (c) vif.x <= c; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_component_a_called_function_writes_and_always_comb_reads",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic y; function void s(); vif.x = 0; endfunction always_comb begin s(); y = vif.x; end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_component_an_output_argument_writes_and_always_comb_reads",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic y; function void s(output logic o); o = 0; endfunction always_comb begin s(vif.x); y = vif.x; end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_component_written_and_then_read_in_always_comb",
+            "interface bus; logic x; logic [3:0] d; endinterface\nmodule top; bus b(); virtual bus vif = b; logic c, y; always_comb begin vif.x = c; y = vif.x; end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_component_read_and_then_written_in_always_latch",
+            "interface bus; logic x; logic [3:0] d; endinterface\nmodule top; bus b(); virtual bus vif = b; logic c, y; always_latch if (c) begin y = vif.x; vif.x = c; end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
             "a_member_the_interface_lacks",
             &format!("{VIRTUAL_BUS}module top; virtual bus vif; initial $display(vif.zz); endmodule\n"),
             &["Member 'zz' not found in interface 'bus'"],
@@ -15346,10 +15868,131 @@ fn virtual_interface_disagreements_with_verilator_follow_the_standard() {
     // does not read through a virtual interface. A typedef names the type
     // a virtual interface declaration selects, the modport included
     // (§6.18, §25.9), which Verilator loses.
+    // The components reached through a virtual interface are used in
+    // procedural statements alone (§25.9), and Verilator reads one in a
+    // continuous assignment, a procedural one (§10.6) included, in a
+    // sensitivity list, the implicit one of `always @*` and the inferred one
+    // of `always_comb` and `always_latch` (§9.2.2.2.1, §9.2.2.3) included,
+    // and in a port or gate terminal connection (§23.3.3).
     let programs: &[(&str, &str, &[&str], &[&str])] = &[
         (
+            "a_component_in_a_continuous_assignment",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; wire w; assign w = vif.x; endmodule\n",
+            &[],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a continuous assignment (§25.9) (vif.x)"],
+        ),
+        (
+            "a_component_in_a_net_declaration_assignment",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; wire w = vif.x; endmodule\n",
+            &[],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a continuous assignment (§25.9) (vif.x)"],
+        ),
+        (
+            "a_component_in_a_sensitivity_list",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic y; always @(vif.x) y = 1; endmodule\n",
+            &[],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.x)"],
+        ),
+        (
+            "a_component_in_a_procedural_continuous_assignment",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic y; initial assign y = vif.x; endmodule\n",
+            &[],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a procedural continuous assignment (§25.9) (vif.x)"],
+        ),
+        (
+            "a_component_in_a_force",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic y; initial force y = vif.x; endmodule\n",
+            &[],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a procedural continuous assignment (§25.9) (vif.x)"],
+        ),
+        (
+            "a_component_in_an_implicit_sensitivity_list",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic y; always @* y = vif.x; endmodule\n",
+            &[],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.x)"],
+        ),
+        (
+            "a_component_read_in_always_comb",
+            "interface bus; logic x; logic [3:0] d; endinterface\nmodule top; bus b(); virtual bus vif = b; logic c, y; logic [3:0] z; always_comb y = vif.x; endmodule\n",
+            &[],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.x)"],
+        ),
+        (
+            "a_component_a_called_task_writes_and_always_comb_reads",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic y; task s; vif.x = 0; endtask always_comb begin s(); y = vif.x; end endmodule\n",
+            &[],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.x)"],
+        ),
+        (
+            "a_component_read_in_always_latch",
+            "interface bus; logic x; logic [3:0] d; endinterface\nmodule top; bus b(); virtual bus vif = b; logic c, y; logic [3:0] z; always_latch if (c) y = vif.x; endmodule\n",
+            &[],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.x)"],
+        ),
+        (
+            "a_component_in_a_target_index_in_always_comb",
+            "interface bus; logic x; logic [3:0] d; endinterface\nmodule top; bus b(); virtual bus vif = b; logic c, y; logic [3:0] z; always_comb z[vif.d] = c; endmodule\n",
+            &[],
+            &["`d` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.d)"],
+        ),
+        (
+            "a_component_connected_to_a_port",
+            concat!(
+                "interface bus; logic a, b; endinterface\n",
+                "module sub(input logic i, output logic o); assign o = i; endmodule\n",
+                "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive\n",
+                "module top; virtual bus vif; logic c; wire w; sub s(.i(vif.a), .o(w)); endmodule\n",
+            ),
+            &[],
+            &["`a` is reached through a virtual interface, whose components shall not be used in a port connection (§25.9) (vif.a)"],
+        ),
+        (
+            "a_component_an_output_port_drives",
+            concat!(
+                "interface bus; logic a, b; endinterface\n",
+                "module sub(input logic i, output logic o); assign o = i; endmodule\n",
+                "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive\n",
+                "module top; virtual bus vif; logic c; wire w; sub s(.i(c), .o(vif.b)); endmodule\n",
+            ),
+            &[],
+            &["`b` is reached through a virtual interface, whose components shall not be used in a port connection (§25.9) (vif.b)"],
+        ),
+        (
+            "a_component_connected_to_a_primitive",
+            concat!(
+                "interface bus; logic a, b; endinterface\n",
+                "module sub(input logic i, output logic o); assign o = i; endmodule\n",
+                "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive\n",
+                "module top; virtual bus vif; logic c; wire w; inv g(w, vif.a); endmodule\n",
+            ),
+            &[],
+            &["`a` is reached through a virtual interface, whose components shall not be used in a port connection (§25.9) (vif.a)"],
+        ),
+        (
+            "a_component_connected_to_a_gate_terminal",
+            concat!(
+                "interface bus; logic a, b; endinterface\n",
+                "module sub(input logic i, output logic o); assign o = i; endmodule\n",
+                "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive\n",
+                "module top; virtual bus vif; logic c; wire w; and g(w, vif.a, c); endmodule\n",
+            ),
+            &[],
+            &["`a` is reached through a virtual interface, whose components shall not be used in a gate terminal connection (§25.9) (vif.a)"],
+        ),
+        (
+            "a_component_a_gate_drives",
+            concat!(
+                "interface bus; logic a, b; endinterface\n",
+                "module sub(input logic i, output logic o); assign o = i; endmodule\n",
+                "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive\n",
+                "module top; virtual bus vif; logic c; wire w; not (vif.b, c); endmodule\n",
+            ),
+            &[],
+            &["`b` is reached through a virtual interface, whose components shall not be used in a gate terminal connection (§25.9) (vif.b)"],
+        ),
+        (
             "a_virtual_interface_as_an_interface_item",
-            "interface bus; logic x; endinterface\ninterface other; virtual bus vif; logic y; assign y = vif.x; endinterface\nmodule top; other o(); initial $display(o.y); endmodule\n",
+            "interface bus; logic x; endinterface\ninterface other; virtual bus vif; logic y; initial y = vif.x; endinterface\nmodule top; other o(); initial $display(o.y); endmodule\n",
             &[],
             &["`vif` is a virtual interface of `bus`; a virtual interface shall not be used as an item of an interface (§25.9)"],
         ),
@@ -15454,13 +16097,13 @@ fn interface_classes_agree_with_verilator() {
         ),
         (
             "a_class_implementing_an_interface_class",
-            "interface class A; pure virtual function int a(); endclass\nclass D implements A; function int a(); return 1; endfunction endclass\nmodule top; D d; int y; initial y = d.a(); endmodule\n",
+            "interface class A; pure virtual function int a(); endclass\nclass D implements A; virtual function int a(); return 1; endfunction endclass\nmodule top; D d; int y; initial y = d.a(); endmodule\n",
             &[],
             &[],
         ),
         (
             "a_type_of_an_implemented_interface_class_names_its_class",
-            "interface class A; typedef int t1_t; pure virtual function t1_t a(); endclass\nclass D implements A; function A::t1_t a(); return 1; endfunction endclass\nmodule top; D d; int y; initial y = d.a(); endmodule\n",
+            "interface class A; typedef int t1_t; pure virtual function t1_t a(); endclass\nclass D implements A; virtual function A::t1_t a(); return 1; endfunction endclass\nmodule top; D d; int y; initial y = d.a(); endmodule\n",
             &[],
             &[],
         ),
@@ -15520,6 +16163,607 @@ fn interface_classes_agree_with_verilator() {
         ),
     ];
     check_with_verilator("interface-classes", programs);
+}
+
+#[test]
+fn concrete_classes_with_pure_virtual_methods_follow_section_8_21() {
+    let base = "virtual class Base; pure virtual function int measure(); endclass\n";
+    let worker = |body: &str| {
+        format!("{base}class Worker extends Base; {body} endclass\nmodule top; endmodule\n")
+    };
+    let missing =
+        "concrete class `Worker` does not implement pure virtual method `Base::measure` (§8.21)";
+    let cases: &[(&str, &str, &str, &[&str])] = &[
+        (
+            "pure task declared in a concrete class",
+            "class Worker; pure virtual task run(); endclass\nmodule top; endmodule\n",
+            "Illegal to have 'pure virtual' in non-virtual class",
+            &["concrete class `Worker` declares pure virtual method `run` (§8.21)"],
+        ),
+        (
+            "inherited through an abstract intermediate class",
+            &format!("{base}virtual class Middle extends Base; endclass\nclass Worker extends Middle; endclass\nmodule top; endmodule\n"),
+            "missing implementation for 'measure'",
+            &[missing],
+        ),
+        (
+            "override without repeating the virtual qualifier",
+            &worker("function int measure(); return 1; endfunction"),
+            "",
+            &[],
+        ),
+        (
+            "implementation inherited from an abstract intermediate class",
+            &format!("{base}virtual class Middle extends Base; function int measure(); return 1; endfunction endclass\nclass Worker extends Middle; endclass\nmodule top; endmodule\n"),
+            "",
+            &[],
+        ),
+        ("property hiding a function", &worker("int measure;"), "", &[missing]),
+        ("task hiding a function", &worker("task measure(); endtask"), "", &[missing]),
+        (
+            "static method hiding a virtual function",
+            &worker("static function int measure(); return 0; endfunction"),
+            "Static methods cannot be virtual",
+            &[missing],
+        ),
+        (
+            "prototype inherited from a parameterized class",
+            "virtual class Base #(type T = int); pure virtual function T measure(); endclass\nclass Worker extends Base#(int); endclass\nmodule top; endmodule\n",
+            "",
+            &[missing],
+        ),
+    ];
+    // Icarus 13.0 rejects the prototype at parse time, including in legal designs.
+    let programs: Vec<_> = cases
+        .iter()
+        .map(|&(name, program, verilator, ours)| Typed {
+            name,
+            program,
+            verilator,
+            ours,
+            iverilog: "syntax error",
+        })
+        .collect();
+    check_typed("concrete-pure-methods", &programs);
+}
+
+#[test]
+fn implemented_interface_methods_agree_with_verilator() {
+    // "Each pure virtual method from an interface class shall have a
+    // virtual method implementation in order to be implemented by a
+    // non-abstract class. When an interface class is implemented by a
+    // class, the required implementations of interface class methods may
+    // be provided by inherited virtual method implementations" (§8.26).
+    // "An inherited non-virtual method does not provide an implementation
+    // for a method of an implemented interface class" (§8.26.2), a virtual
+    // class may implement an interface class in part (§8.26.7), and "A
+    // subclass implicitly implements all of the interface classes
+    // implemented by its superclass" (§8.26). Verilator 5.054 gives the
+    // same verdicts, its report at the class where the resolver's is at
+    // the interface class in the clause. Icarus Verilog 13.0 reads no
+    // class.
+    let missing = |class: &str, interface: &str, name: &str| {
+        format!("Class '{class}' implements '{interface}' but is missing implementation for '{name}' (IEEE 1800-2023 8.26)")
+    };
+    let extended = |class: &str, base: &str, name: &str| {
+        format!("Class '{class}' extends '{base}' but is missing implementation for '{name}' (IEEE 1800-2023 8.26)")
+    };
+    let no_method = |class: &str, interface: &str, name: &str| {
+        format!("`{class}` implements `{interface}` and has no method `{name}`; each pure virtual method of an interface class shall have a virtual method implementation in a class that implements it (§8.26)")
+    };
+    let not_virtual = |class: &str, interface: &str| {
+        format!("`{class}` implements `{interface}` and `f` is not a virtual method in it; each pure virtual method of an interface class shall have a virtual method implementation in a class that implements it, and the keyword `virtual` shall be used unless the virtual method is inherited (§8.26)")
+    };
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_class_without_the_method",
+            "interface class I; pure virtual function bit f(); endclass\nclass C implements I; endclass\nmodule top; endmodule\n",
+            &[&missing("C", "I", "f")],
+            &[&no_method("C", "I", "f")],
+        ),
+        (
+            "a_class_without_the_task",
+            "interface class I; pure virtual task t(int a); endclass\nclass C implements I; endclass\nmodule top; endmodule\n",
+            &[&missing("C", "I", "t")],
+            &[&no_method("C", "I", "t")],
+        ),
+        (
+            "each_method_reported_once",
+            "interface class I; pure virtual function bit f(); pure virtual task t(); endclass\nclass C implements I; endclass\nmodule top; endmodule\n",
+            &[&missing("C", "I", "f"), &missing("C", "I", "t")],
+            &[&no_method("C", "I", "f"), &no_method("C", "I", "t")],
+        ),
+        (
+            "a_class_inheriting_a_method_that_is_not_virtual",
+            "interface class IntfClass; pure virtual function void f(); endclass\nclass BaseClass; function void f(); $display(\"Called BaseClass::f()\"); endfunction endclass\nclass ExtClass extends BaseClass implements IntfClass; endclass\nmodule top; ExtClass e; endmodule\n",
+            &[&missing("ExtClass", "IntfClass", "f")],
+            &[&not_virtual("ExtClass", "IntfClass")],
+        ),
+        (
+            "the_example_of_the_clause",
+            "interface class IntfClass;\n  pure virtual function bit funcA();\n  pure virtual function bit funcB();\nendclass\nvirtual class ClassA implements IntfClass;\n  virtual function bit funcA();\n    return (1);\n  endfunction\n  pure virtual function bit funcB();\nendclass\nclass ClassB extends ClassA;\n  virtual function bit funcB();\n    return (1);\n  endfunction\nendclass\nmodule top; ClassB b; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_inheriting_the_implementation",
+            "interface class IntfClass; pure virtual function bit funcBase(); pure virtual function bit funcExt(); endclass\nclass BaseClass; virtual function bit funcBase(); return (1); endfunction endclass\nclass ExtClass extends BaseClass implements IntfClass; virtual function bit funcExt(); return (0); endfunction endclass\nmodule top; ExtClass e; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_subclass_of_a_class_that_implements",
+            "interface class A; pure virtual function bit f(); endclass\nclass B implements A; virtual function bit f(); return (1); endfunction endclass\nclass C extends B; endclass\nmodule top; C c; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "an_implementation_through_an_extern_prototype",
+            "interface class I; pure virtual function bit f(); endclass\nclass C implements I; extern virtual function bit f(); endclass\nfunction bit C::f(); return (1); endfunction\nmodule top; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_methods_an_interface_class_inherits",
+            "interface class I1; pure virtual function bit f(); endclass\ninterface class I2 extends I1; pure virtual function bit g(); endclass\nclass C implements I2; virtual function bit f(); return (1); endfunction endclass\nmodule top; endmodule\n",
+            &[&missing("C", "I2", "g")],
+            &[&no_method("C", "I2", "g")],
+        ),
+        (
+            "each_interface_class_of_the_clause",
+            "interface class I1; pure virtual function bit f(); endclass\ninterface class I2; pure virtual function bit g(); endclass\nclass C implements I1, I2; virtual function bit f(); return (1); endfunction endclass\nmodule top; endmodule\n",
+            &[&missing("C", "I2", "g")],
+            &[&no_method("C", "I2", "g")],
+        ),
+        (
+            "an_interface_class_named_through_a_typedef",
+            "interface class I; pure virtual function bit f(); endclass\ntypedef I Alias;\nclass C implements Alias; endclass\nmodule top; endmodule\n",
+            &[&missing("C", "I", "f")],
+            &[&no_method("C", "I", "f")],
+        ),
+        (
+            "a_class_that_extends_a_virtual_class_holding_the_prototype",
+            "interface class I; pure virtual function bit f(); endclass\nvirtual class B implements I; pure virtual function bit f(); endclass\nclass C extends B; endclass\nmodule top; endmodule\n",
+            &[&extended("C", "B", "f")],
+            &["`C` implements `I` through the base class `B` and is not virtual, and `f` is a pure virtual method prototype in it; each pure virtual method of an interface class shall have a virtual method implementation in order to be implemented by a non-abstract class (§8.26)"],
+        ),
+        (
+            "a_class_whose_base_class_lacks_the_method",
+            "interface class I; pure virtual function bit f(); endclass\nclass B implements I; endclass\nclass C extends B; endclass\nmodule top; endmodule\n",
+            &[&missing("B", "I", "f")],
+            &[&no_method("B", "I", "f")],
+        ),
+        (
+            "a_class_that_names_the_interface_class_again",
+            "interface class I; pure virtual function bit f(); endclass\nclass B implements I; endclass\nclass C extends B implements I; endclass\nmodule top; endmodule\n",
+            &[&missing("B", "I", "f"), &missing("C", "I", "f")],
+            &[&no_method("B", "I", "f"), &no_method("C", "I", "f")],
+        ),
+        (
+            "a_virtual_class_then_an_explicit_clause",
+            "interface class I; pure virtual function bit f(); endclass\nvirtual class B implements I; pure virtual function bit f(); endclass\nclass C extends B implements I; endclass\nmodule top; endmodule\n",
+            &[&extended("C", "B", "f"), &missing("C", "I", "f")],
+            &["`C` implements `I` and is not virtual, and `f` is a pure virtual method prototype in it; each pure virtual method of an interface class shall have a virtual method implementation in order to be implemented by a non-abstract class (§8.26)"],
+        ),
+        (
+            "a_pure_prototype_in_a_class_that_is_not_virtual",
+            "interface class I; pure virtual function bit f(); endclass\nclass C implements I; pure virtual function bit f(); endclass\nmodule top; endmodule\n",
+            &["Illegal to have 'pure virtual' in non-virtual class (IEEE 1800-2023 8.21)"],
+            &["`C` implements `I` and is not virtual, and `f` is a pure virtual method prototype in it; each pure virtual method of an interface class shall have a virtual method implementation in order to be implemented by a non-abstract class (§8.26)"],
+        ),
+        (
+            "a_method_that_overrides_an_inherited_virtual_one_without_the_keyword",
+            "interface class I; pure virtual function bit f(); endclass\nclass B; virtual function bit f(); return (1); endfunction endclass\nclass C extends B implements I; function bit f(); return (0); endfunction endclass\nmodule top; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "one_method_of_two_interface_classes",
+            "interface class IntfBase1; pure virtual function bit funcBase(); endclass\ninterface class IntfBase2; pure virtual function bit funcBase(); endclass\nvirtual class ClassBase; pure virtual function bit funcBase(); endclass\nclass ClassExt extends ClassBase implements IntfBase1, IntfBase2;\n  virtual function bit funcBase();\n    return (0);\n  endfunction\nendclass\nmodule top; ClassExt e; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            // Verilator reports the collision of the name (§8.26.6.2) and
+            // not what the virtual class lacks (§8.26.7).
+            "a_virtual_class_of_two_interface_classes_declaring_one_method",
+            "interface class I1; pure virtual function bit f(); endclass\ninterface class I2; pure virtual function bit f(); endclass\nvirtual class V implements I1, I2; endclass\nmodule top; endmodule\n",
+            &["Class 'V' implements 'I2' but missing inheritance conflict resolution for 'f' (IEEE 1800-2023 8.26.6.2)"],
+            &[
+                "`V` implements `I1` and has neither a virtual method implementation of `f` nor a pure virtual method prototype of it; a virtual class shall define or inherit a pure virtual method prototype or a virtual method implementation for each pure virtual method of each interface class it implements (§8.26, §8.26.7)",
+                "`V` implements `I2` and has neither a virtual method implementation of `f` nor a pure virtual method prototype of it; a virtual class shall define or inherit a pure virtual method prototype or a virtual method implementation for each pure virtual method of each interface class it implements (§8.26, §8.26.7)",
+            ],
+        ),
+    ];
+    check_with_verilator("implemented-interface-methods", programs);
+}
+
+#[test]
+fn implemented_interface_methods_follow_the_standard_where_verilator_differs() {
+    // "The keyword virtual shall be used unless the virtual method is
+    // inherited" (§8.26), so an implementation written without it provides
+    // none, and a property of the name is no method. "When an interface
+    // class is implemented by a virtual class, the virtual class must do
+    // one of the following for each interface class method prototype:
+    // Provide a method implementation; Re-declare the method prototype
+    // with the pure qualifier" (§8.26.7). Verilator 5.054 reads each of
+    // these programs, and reads no parameterized interface class for its
+    // methods. Icarus Verilog 13.0 reads no class.
+    let neither = |class: &str, interface: &str| {
+        format!("`{class}` implements `{interface}` and has neither a virtual method implementation of `f` nor a pure virtual method prototype of it; a virtual class shall define or inherit a pure virtual method prototype or a virtual method implementation for each pure virtual method of each interface class it implements (§8.26, §8.26.7)")
+    };
+    let not_virtual = |class: &str, interface: &str, name: &str| {
+        format!("`{class}` implements `{interface}` and `{name}` is not a virtual method in it; each pure virtual method of an interface class shall have a virtual method implementation in a class that implements it, and the keyword `virtual` shall be used unless the virtual method is inherited (§8.26)")
+    };
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "an_implementation_that_is_not_virtual",
+            "interface class I; pure virtual function bit f(); endclass\nclass C implements I; function bit f(); return (1); endfunction endclass\nmodule top; endmodule\n",
+            &[],
+            &[&not_virtual("C", "I", "f")],
+        ),
+        (
+            "an_implementation_whose_return_type_is_a_type_of_the_interface_class",
+            "interface class A; typedef int t1_t; pure virtual function t1_t a(); endclass\nclass D implements A; function A::t1_t a(); return 1; endfunction endclass\nmodule top; D d; int y; initial y = d.a(); endmodule\n",
+            &[],
+            &[&not_virtual("D", "A", "a")],
+        ),
+        (
+            "a_property_of_the_name",
+            "interface class I; pure virtual function bit f(); endclass\nclass C implements I; int f; endclass\nmodule top; endmodule\n",
+            &[],
+            &["`C` implements `I` and has no method `f`; each pure virtual method of an interface class shall have a virtual method implementation in a class that implements it (§8.26)"],
+        ),
+        (
+            "a_parameterized_interface_class",
+            "interface class PutImp #(type PUT_T = logic); pure virtual function void put(PUT_T a); endclass\nclass Fifo #(type T = logic) implements PutImp #(T); endclass\nmodule top; endmodule\n",
+            &[],
+            &["`Fifo` implements `PutImp` and has no method `put`; each pure virtual method of an interface class shall have a virtual method implementation in a class that implements it (§8.26)"],
+        ),
+        (
+            "a_virtual_class_that_neither_implements_nor_redeclares",
+            "interface class I; pure virtual function bit f(); endclass\nvirtual class V implements I; endclass\nmodule top; endmodule\n",
+            &[],
+            &[&neither("V", "I")],
+        ),
+        (
+            "a_virtual_class_with_a_method_that_is_not_virtual",
+            "interface class I; pure virtual function bit f(); endclass\nvirtual class V implements I; function bit f(); return (1); endfunction endclass\nmodule top; endmodule\n",
+            &[],
+            &[&neither("V", "I")],
+        ),
+        (
+            "a_virtual_class_completed_by_the_class_derived_from_it",
+            "interface class I; pure virtual function bit f(); endclass\nvirtual class V implements I; endclass\nclass C extends V; virtual function bit f(); return (1); endfunction endclass\nmodule top; C c; endmodule\n",
+            &[],
+            &[&neither("V", "I")],
+        ),
+    ];
+    check_with_verilator("implemented-interface-standard", programs);
+}
+
+#[test]
+fn inherited_interface_class_names_that_collide_follow_the_standard_where_verilator_differs() {
+    // "The subclass shall provide parameter and/or type declarations that
+    // override all such name collisions" (§8.26.6.2), and there is no
+    // diamond between specializations (§8.26.6.3). Verilator 5.054 lints
+    // each of these programs, the ones the standard refuses too. Icarus
+    // Verilog 13.0 reads no class.
+    const PUT_GET: &str = concat!(
+        "interface class PutImp #(type T = logic); pure virtual function void put(T a); endclass\n",
+        "interface class GetImp #(type T = logic); pure virtual function T get(); endclass\n",
+    );
+    let overridden = format!(
+        "{PUT_GET}interface class PutGet #(type TYPE = logic) extends PutImp #(TYPE), GetImp #(TYPE); typedef TYPE T; endclass\nmodule top; endmodule\n"
+    );
+    let collides = format!(
+        "{PUT_GET}interface class PutGet #(type TYPE = logic) extends PutImp #(TYPE), GetImp #(TYPE); endclass\nmodule top; endmodule\n"
+    );
+    let diamond = |parameter: &str| {
+        format!(
+            "interface class B #(type T = int); endclass\ninterface class E1 extends B #(bit); endclass\ninterface class E2 extends B #({parameter}); endclass\ninterface class E3 extends E1, E2; endclass\nmodule top; endmodule\n"
+        )
+    };
+    let same = diamond("bit");
+    let different = diamond("logic");
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        ("a_parameter_overridden", &overridden, &[], &[]),
+        (
+            "a_parameter_of_two_interface_classes",
+            &collides,
+            &[],
+            &["`PutGet` inherits `T` from interface class `PutImp` and from interface class `GetImp`"],
+        ),
+        ("a_diamond", &same, &[], &[]),
+        (
+            "two_specializations",
+            &different,
+            &[],
+            &["`E3` inherits `T` from two specializations of interface class `B`"],
+        ),
+        (
+            "a_type_and_a_method",
+            "interface class A; typedef int t; endclass\ninterface class B; pure virtual function void t(); endclass\ninterface class C extends A, B; endclass\nmodule top; endmodule\n",
+            &[],
+            &["`C` inherits `t` from interface class `A` and from interface class `B`"],
+        ),
+    ];
+    check_with_verilator("inherited-interface-names", programs);
+}
+
+#[test]
+fn inherited_interface_names_through_a_typedef_a_class_and_a_dimensioned_type_follow_the_standard_where_verilator_differs(
+) {
+    // There is no diamond between specializations of an interface class that
+    // differ in what a typedef, a class or a dimensioned type gives a
+    // parameter (§8.26.6.3, §6.18, §8.25.1), so the parameter and the type
+    // of both are inherited and shall be overridden (§8.26.6.2). Verilator
+    // 5.054 lints each of these programs, the ones the standard refuses too.
+    // Icarus Verilog 13.0 reads no class.
+    const BASE: &str = "interface class Base #(type T = int); typedef int t; endclass\n";
+    let diamond = |declarations: &str, first: &str, second: &str| {
+        format!(
+            "{declarations}{BASE}interface class E1 extends Base{first}; endclass\ninterface class E2 extends Base{second}; endclass\ninterface class E3 extends E1, E2; endclass\nmodule top; endmodule\n"
+        )
+    };
+    fn refused_in(
+        class: &'static str,
+        name: &'static str,
+        program: String,
+    ) -> (&'static str, String, Vec<String>) {
+        let collides = |member: &str| {
+            format!(
+                "`{class}` inherits `{member}` from two specializations of interface class `Base`, and declares no parameter or type `{member}` to override them (§8.26.6.2, §8.26.6.3)"
+            )
+        };
+        (name, program, vec![collides("T"), collides("t")])
+    }
+    let refused = |name: &'static str, program: String| refused_in("E3", name, program);
+    fn accepted(name: &'static str, program: String) -> (&'static str, String, Vec<String>) {
+        (name, program, Vec::new())
+    }
+    let programs = [
+        refused(
+            "a_typedef",
+            diamond("typedef int TI; typedef bit TB;\n", "#(TI)", "#(TB)"),
+        ),
+        refused(
+            "a_typedef_and_a_keyword",
+            diamond("typedef int TI;\n", "#(TI)", "#(bit)"),
+        ),
+        refused(
+            "a_chain_of_typedefs",
+            diamond(
+                "typedef int TI; typedef TI TA; typedef bit TB;\n",
+                "#(TA)",
+                "#(TB)",
+            ),
+        ),
+        refused(
+            "a_typedef_in_a_package",
+            diamond(
+                "package pk; typedef int TI; typedef bit TB; endpackage\n",
+                "#(pk::TI)",
+                "#(pk::TB)",
+            ),
+        ),
+        refused(
+            "a_class",
+            diamond("class C; endclass\nclass D; endclass\n", "#(C)", "#(D)"),
+        ),
+        refused(
+            "a_class_and_a_keyword",
+            diamond("class C; endclass\n", "#(C)", "#(int)"),
+        ),
+        refused(
+            "a_class_specialization",
+            diamond(
+                "class C #(type X = int); endclass\n",
+                "#(C #(bit))",
+                "#(C #(logic))",
+            ),
+        ),
+        refused(
+            "a_typedef_of_a_class",
+            diamond(
+                "class C; endclass\nclass D; endclass\ntypedef C CA; typedef D CB;\n",
+                "#(CA)",
+                "#(CB)",
+            ),
+        ),
+        refused(
+            "a_packed_dimension",
+            diamond("", "#(logic [1:0])", "#(logic [3:0])"),
+        ),
+        refused(
+            "a_packed_array_and_a_vector",
+            diamond("", "#(logic [1:0])", "#(logic)"),
+        ),
+        refused(
+            "a_typedef_of_a_packed_array",
+            diamond(
+                "typedef logic [1:0] L2; typedef logic [3:0] L4;\n",
+                "#(L2)",
+                "#(L4)",
+            ),
+        ),
+        refused(
+            "a_typedef_of_an_unpacked_array",
+            diamond(
+                "typedef int IA2 [2]; typedef int IA3 [3];\n",
+                "#(IA2)",
+                "#(IA3)",
+            ),
+        ),
+        refused(
+            "a_struct",
+            diamond(
+                "typedef struct {int a;} s1; typedef struct {int a;} s2;\n",
+                "#(s1)",
+                "#(s2)",
+            ),
+        ),
+        refused(
+            "an_enum",
+            diamond(
+                "typedef enum {A1, A2} e1; typedef enum {B1, B2} e2;\n",
+                "#(e1)",
+                "#(e2)",
+            ),
+        ),
+        accepted(
+            "one_type_through_a_typedef",
+            diamond("typedef int TI;\n", "#(TI)", "#(int)"),
+        ),
+        accepted(
+            "one_class_through_a_typedef",
+            diamond(
+                "package pk; class C; endclass typedef C CA; endpackage\nimport pk::C;\n",
+                "#(C)",
+                "#(pk::CA)",
+            ),
+        ),
+        accepted(
+            "one_packed_array",
+            diamond("", "#(logic [1:0])", "#(reg [1:0])"),
+        ),
+        refused_in(
+            "B",
+            "a_specialization_of_a_generic_interface_class",
+            concat!(
+                "interface class Base #(type T = int); typedef int t; endclass\n",
+                "interface class B #(type U = int) extends Base#(U), Base#(bit); endclass\n",
+                "interface class C extends B#(logic); endclass\n",
+                "module top; endmodule\n",
+            )
+            .to_owned(),
+        ),
+        (
+            "the_specialization_of_a_generic_interface_class_that_inherits_one",
+            concat!(
+                "interface class Base #(type T = int); typedef int t; endclass\n",
+                "interface class B #(type U = int) extends Base#(U), Base#(bit); endclass\n",
+                "interface class C extends B#(bit); endclass\n",
+                "module top; endmodule\n",
+            )
+            .to_owned(),
+            Vec::new(),
+        ),
+    ];
+    check_with_verilator_by(
+        "inherited-interface-specializations",
+        programs
+            .into_iter()
+            .map(|(name, program, ours)| (name, program, Vec::<String>::new(), ours)),
+        verilator,
+    );
+}
+
+#[test]
+fn a_collision_in_a_used_specialization_of_an_interface_class_follows_the_standard_where_verilator_differs(
+) {
+    // A specialization of a generic interface class that inherits a name
+    // from two specializations of a base shall override it, whoever names
+    // that specialization (§8.26.6.2, §8.26.6.3): a handle, a typedef, an
+    // `implements` clause, the specialization of a generic class that
+    // implements it, and an instantiation of the module the classes are
+    // declared in (§6.20.3). Verilator 5.054 lints each of these programs,
+    // the ones the standard refuses too. Icarus Verilog 13.0 reads no class.
+    const BASES: &str = concat!(
+        "interface class Base #(type T = int); typedef int t; endclass\n",
+        "interface class B #(type U = int) extends Base#(U), Base#(bit); endclass\n",
+    );
+    let collides = |class: &str, member: &str| {
+        format!(
+            "`{class}` inherits `{member}` from two specializations of interface class `Base`, and declares no parameter or type `{member}` to override them (§8.26.6.2, §8.26.6.3)"
+        )
+    };
+    let of_b = || vec![collides("B", "T"), collides("B", "t")];
+    let in_top = |body: &str| format!("{BASES}module top; {body} endmodule\n");
+    let programs = [
+        (
+            "a_handle",
+            in_top("B#(logic) b;"),
+            of_b(),
+        ),
+        (
+            "the_default_specialization",
+            in_top("B b;"),
+            of_b(),
+        ),
+        ("a_legal_specialization", in_top("B#(bit) b;"), Vec::new()),
+        (
+            "a_typedef",
+            format!("{BASES}typedef B#(logic) BL;\nmodule top; endmodule\n"),
+            of_b(),
+        ),
+        (
+            "an_implements_clause",
+            format!("{BASES}class D implements B#(logic); endclass\nmodule top; endmodule\n"),
+            of_b(),
+        ),
+        (
+            "an_implements_clause_naming_the_legal_specialization",
+            format!("{BASES}class D implements B#(bit); endclass\nmodule top; endmodule\n"),
+            Vec::new(),
+        ),
+        (
+            "two_implemented_specializations",
+            format!("{BASES}class D implements B#(bit), B#(logic); endclass\nmodule top; endmodule\n"),
+            of_b(),
+        ),
+        (
+            "two_implemented_specializations_reversed",
+            format!("{BASES}class D implements B#(logic), B#(bit); endclass\nmodule top; endmodule\n"),
+            of_b(),
+        ),
+        (
+            "an_actual_of_an_implemented_interface",
+            format!("{BASES}interface class W #(type X=int); endclass\nclass D implements W#(B#(logic)); endclass\nmodule top; endmodule\n"),
+            of_b(),
+        ),
+        (
+            "a_typedef_in_an_implemented_interface",
+            format!("{BASES}interface class W #(type X=int); typedef B#(X) Alias; endclass\nclass D implements W#(logic); endclass\nmodule top; endmodule\n"),
+            of_b(),
+        ),
+        (
+            "a_generic_class_implementing_it_through_its_parameter",
+            format!(
+                "{BASES}class D #(type V = int) implements B#(V); endclass\nmodule top; D#(logic) d; endmodule\n"
+            ),
+            of_b(),
+        ),
+        (
+            "type_reference_in_a_typedef",
+            in_top("typedef type(B#(logic)) Alias; Alias h;"),
+            of_b(),
+        ),
+        (
+            "type_reference_in_an_implemented_interface",
+            format!("{BASES}interface class W #(type X=int); endclass\nclass D implements W#(type(B#(logic))); endclass\nmodule top; endmodule\n"),
+            of_b(),
+        ),
+        (
+            "instance_value_through_both_arms",
+            String::from("interface class Base #(int V=0); typedef int t; endclass\nmodule m #(int P=0);\ninterface class L extends Base#(P); endclass\ninterface class R extends Base#(0); endclass\ninterface class E extends L, R; endclass\nendmodule\nmodule top; m #(1) u(); endmodule\n"),
+            vec![collides("E", "V"), collides("E", "t")],
+        ),
+        (
+            "an_instantiation_of_the_module",
+            format!(
+                "{BASES}module m #(type P = int);\n  interface class E1 extends Base#(P); endclass\n  interface class E2 extends Base#(bit); endclass\n  interface class E3 extends E1, E2; endclass\nendmodule\nmodule top; m #(.P(logic)) u(); endmodule\n"
+            ),
+            vec![collides("E3", "T"), collides("E3", "t")],
+        ),
+    ];
+    check_with_verilator_by(
+        "used-interface-specializations",
+        programs
+            .into_iter()
+            .map(|(name, program, ours)| (name, program, Vec::<String>::new(), ours)),
+        verilator,
+    );
 }
 
 #[test]

@@ -308,7 +308,7 @@ pub(super) fn typed_call_tree(
                 };
                 (function, call.args(), call.syntax().clone())
             }
-            TASK_ENABLE => {
+            TASK_ENABLE | EXPR_STMT => {
                 let Some((function, path)) = function_called_by_name(&node, &[], site) else {
                     continue;
                 };
@@ -732,6 +732,31 @@ fn walk(
                     record_call(function, None, &path, access, queried, calls.as_deref_mut())?;
                     continue;
                 }
+                // A method that writes its array, called without parentheses
+                // (IEEE 1800-2017 Annex A.8.2), assigns to what precedes it in
+                // the path, as the call with parentheses does: a statement
+                // that is a path alone reads no member of a struct.
+                if let Some(path) = node.child_node(PATH_EXPR).filter(writes_array_by_name) {
+                    let access = if access == Access::Names {
+                        access
+                    } else {
+                        Access::Write
+                    };
+                    check_path(&path, access, &locals, scope, at_site)?;
+                    pending.extend(
+                        path.child_nodes(SELECT)
+                            .map(|select| Visit::Node(select, site.select_access(access))),
+                    );
+                    continue;
+                }
+            }
+            // `void'(f);` calls the function `f;` does (§6.24, A.6.10).
+            EXPR_STMT => {
+                if let Some((function, path)) = function_called_by_name(&node, &locals, scope) {
+                    let queried = in_operand(&operands, &path);
+                    record_call(function, None, &path, access, queried, calls.as_deref_mut())?;
+                    continue;
+                }
             }
             PATH_EXPR => {
                 let path = ast::PathExpr::from_syntax(node.clone());
@@ -975,7 +1000,7 @@ fn check_header(node: &SyntaxNode, locals: &[(String, Local)]) -> Result<(), Bod
                 // The selects of the path read names of their own.
                 pending.extend(node.children());
             }
-            ATTRIBUTE => {}
+            ATTRIBUTE | REJECTED_PORT_DEFAULT => {}
             // A bare key may name a struct member, as in the body.
             PATTERN_ITEM => {
                 let item = ast::PatternItem::from_syntax(node);
@@ -1289,8 +1314,18 @@ fn call_children(
     Ok(())
 }
 
-/// The function a statement calls by its name alone, `f;`, with the path
-/// that names it: one name, with no select, that is no local of the body.
+/// Whether a path ends in the name of a method that writes a dynamic array,
+/// a queue or an associative array, as `q.delete` does (IEEE 1800-2017
+/// §7.5.3, §7.9.2, §7.10.2). Its name alone tells it.
+fn writes_array_by_name(path: &SyntaxNode) -> bool {
+    dotted_method_name(&ast::PathExpr::from_syntax(path.clone())).is_some_and(|name| {
+        name.first_token_text()
+            .is_some_and(|text| ArrayMethod::writes_name(identifier_key(text)))
+    })
+}
+
+/// The function a statement calls by its name alone, `f;` or `void'(f);`,
+/// with the path that names it: one name, with no select, that is no local of the body.
 fn function_called_by_name(
     node: &SyntaxNode,
     locals: &[(String, Local)],
@@ -1299,7 +1334,14 @@ fn function_called_by_name(
     if !node.language().is_systemverilog() {
         return None;
     }
-    let path = node.child_node(PATH_EXPR)?;
+    let path = if node.kind() == EXPR_STMT {
+        super::void_operand(&ast::ExprStmt::from_syntax(node.clone()))?
+    } else {
+        node.child_node(PATH_EXPR)?
+    };
+    if path.kind() != PATH_EXPR {
+        return None;
+    }
     let name = path.child_text(PATH_NAME)?;
     if path.child_nodes(PATH_NAME).nth(1).is_some() || path.child_node(SELECT).is_some() {
         return None;

@@ -6,11 +6,11 @@
 //! entry does not hide the entries after it. [`SdfFile::to_sdf`] prints the
 //! tables back as SDF.
 //!
-//! Nothing here matches an entry to a specify path or a timing check; that is
-//! the work of the annotator. The tables keep what it needs: every
-//! `min:typ:max` member and value slot that the file leaves empty stays
-//! empty, the values of a path keep their count and grouping, conditions keep
-//! their text, and every entry keeps the line it starts on.
+//! [`annotate()`] matches entries to specify paths and timing checks in the
+//! design prepared by [`crate::elab::elaborate_for_sdf`]. Every `min:typ:max`
+//! member and value slot that the file leaves empty stays empty, the values of a path
+//! keep their count and grouping, conditions keep their text, and every
+//! entry keeps the line it starts on.
 //!
 //! The coverage of each SDF construct is in `docs/gate-level.md`, section
 //! "SDF reader coverage". The rules follow Open Verilog International,
@@ -20,9 +20,14 @@
 //! draft V0.10 (June 2000), which also has `NETDELAY`. Both are read whatever
 //! `SDFVERSION` says.
 
+pub mod annotate;
 mod read;
 mod write;
 
+pub use annotate::{
+    annotate, Annotation, CheckTiming, Corner, Counts, Interconnect, LabelValue, PathTiming,
+    PortRef, Transition, Transitions, Warning,
+};
 pub use read::read;
 
 /// A time in femtoseconds, already scaled by the file's `TIMESCALE`.

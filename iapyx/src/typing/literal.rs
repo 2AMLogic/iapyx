@@ -2,7 +2,7 @@
 //! the unbased literals of IEEE 1800-2017 §5.7. A string literal is read by
 //! [`iapyx_syntax::string`], the one reader of its escapes.
 
-mod digits;
+pub(crate) mod digits;
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{SyntaxKind, SyntaxNode};

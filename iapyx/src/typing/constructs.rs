@@ -60,7 +60,21 @@ impl Evaluator<'_> {
             }
             return self.call_function(call, &function, want);
         }
-        match self.scope.lookup_type(&names) {
+        self.callee_not_a_function(call, &callee, &segments, &names, want)
+    }
+
+    /// [`Self::call`] of a callee the scope does not know as a function: a
+    /// value or a type used as one, or a method of a value, `s.len()`.
+    fn callee_not_a_function(
+        &mut self,
+        call: &ast::Call,
+        callee: &ast::PathExpr,
+        segments: &[String],
+        names: &[&str],
+        want: bool,
+    ) -> Evaluated {
+        let node = call.syntax();
+        match self.scope.lookup_type(names) {
             Some(Binding::Value { ty, .. }) => self.error(
                 node.text_range(),
                 format!(
@@ -83,7 +97,7 @@ impl Evaluator<'_> {
                         .map(|_| names[..len].join("."))
                 });
                 match prefix {
-                    Some(prefix) => match self.method_call_on(&callee, call, want) {
+                    Some(prefix) => match self.method_call_on(callee, call, want) {
                         Some(evaluated) => evaluated,
                         None => self
                             .unsupported(node.text_range(), format!("a method call on `{prefix}`")),
@@ -614,47 +628,16 @@ impl Evaluator<'_> {
 
     // ---- assignment patterns (IEEE 1800-2017 §10.9) ------------------------------
 
-    /// A `new [ size ] [ ( source ) ]` at the top of `expr`, through
-    /// grouping parentheses: a dynamic array of `size` elements in the
-    /// type its target gives (IEEE 1800-2017 §7.5.1). An optional
-    /// assignment-compatible array supplies the leading elements in order.
-    /// Each remaining element takes its type's default value. Returns
-    /// `None` when `expr` is no `new` with a size.
-    pub(crate) fn new_array(
-        &mut self,
-        expr: &SyntaxNode,
-        target: Option<&DataType>,
-        want: bool,
-    ) -> Option<Evaluated> {
-        let mut expr = expr.clone();
-        let start_depth = self.spendings.depth.get();
-        for depth in start_depth..self.options.max_depth {
-            let Unwrapped::Node(node) = Self::unwrap(&expr) else {
-                return None;
-            };
-            if node.kind() == SyntaxKind::PAREN_EXPR {
-                expr = ast::ParenExpr::from_syntax(node).inner()?;
-                continue;
-            }
-            let new = ast::NewExpr::cast(node)?;
-            let size = new.size()?;
-            self.spendings.depth.set(depth + 1);
-            let evaluated = self.new_elements(&new, &size, target, want);
-            self.spendings.depth.set(start_depth);
-            return Some(evaluated);
-        }
-        // Let ordinary evaluation report the depth limit.
-        None
-    }
-
-    /// The array `new` of `node` makes with the size in `brackets`, for a
-    /// target of `target` (IEEE 1800-2017 §7.5.1, §7.6): its type is the
-    /// target's, which shall be a dynamic array, and its value is read in
-    /// a constant function alone, `new` giving the array its elements at
-    /// run time. The size is a constant, known, nonnegative integer. The
-    /// value in parentheses is read once, and each element it gives is
-    /// charged.
-    fn new_elements(
+    /// A `new [ size ] [ ( source ) ]` at the top of an expression: a
+    /// dynamic array of `size` elements in the type its target gives
+    /// (IEEE 1800-2017 §7.5.1, §7.6). The target shall be a dynamic array,
+    /// and the value is read in a constant function alone, `new` giving the
+    /// array its elements at run time. The size is a constant, known,
+    /// nonnegative integer. An optional assignment-compatible array
+    /// supplies the leading elements in order and each remaining element
+    /// takes its type's default value; the value in parentheses is read
+    /// once, and each element it gives is charged.
+    pub(super) fn new_elements(
         &mut self,
         node: &ast::NewExpr,
         brackets: &SyntaxNode,
@@ -683,13 +666,7 @@ impl Evaluator<'_> {
                 ),
                 )
             }
-            None => {
-                return self.unsupported(
-                    range,
-                    "a `new` expression that is not the whole of an initializer or of the \
-                     right-hand side of an assignment",
-                )
-            }
+            None => return self.error(range, MISPLACED_NEW),
         };
         if want && !self.scope.is_constant_function() {
             return self.error(
@@ -840,9 +817,11 @@ impl Evaluator<'_> {
         let Some(target) = target.filter(|target| **target != DataType::Error) else {
             return self.unsupported(node.text_range(), "an assignment pattern");
         };
-        // The checks of the form and the path that reads the entries share
-        // one list of them.
-        let items: Vec<ast::PatternItem> = pattern.items().collect();
+        let items: Vec<_> = pattern.items().collect();
+        // The grammar requires all entries to use the same form.
+        let keyed = items
+            .first()
+            .is_some_and(|item| !matches!(key_of(item), Key::Positional));
         match target {
             DataType::Array(array) => match array.dims.first() {
                 Some(ArrayDimension::Fixed(range)) => {
@@ -850,19 +829,17 @@ impl Evaluator<'_> {
                         return self.error(node.text_range(), "the array has too many elements");
                     };
                     let element = array.element_type();
-                    match self.keyed_form(&items) {
-                        Err(reported) => reported,
-                        Ok(true) => {
-                            self.keyed_pattern(pattern, target, *range, &element, &items, want)
-                        }
-                        Ok(false) => self.positional_pattern(
+                    if keyed {
+                        self.keyed_pattern(pattern, target, *range, &element, &items, want)
+                    } else {
+                        self.positional_pattern(
                             pattern,
                             target,
                             Some(count),
                             std::iter::repeat(&element),
                             &items,
                             want,
-                        ),
+                        )
                     }
                 }
                 // A dynamic array or a queue takes as many elements as a
@@ -871,20 +848,20 @@ impl Evaluator<'_> {
                 // index, and the array has no range to place them in.
                 Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
                     let element = array.element_type();
-                    match self.keyed_form(&items) {
-                        Err(reported) => reported,
-                        Ok(true) => self.unsupported(
+                    if keyed {
+                        self.unsupported(
                             node.text_range(),
                             "a keyed assignment pattern for a dynamic array or a queue",
-                        ),
-                        Ok(false) => self.positional_pattern(
+                        )
+                    } else {
+                        self.positional_pattern(
                             pattern,
                             target,
                             None,
                             std::iter::repeat(&element),
                             &items,
                             want,
-                        ),
+                        )
                     }
                 }
                 // An associative array takes a keyed pattern alone: an entry
@@ -892,20 +869,16 @@ impl Evaluator<'_> {
                 // §10.9, §7.8), and an empty pattern gives none.
                 Some(ArrayDimension::Any | ArrayDimension::Associative(_)) => {
                     let element = array.element_type();
-                    match self.keyed_form(&items) {
-                        Err(reported) => reported,
-                        Ok(true) => {
-                            self.assoc_pattern(pattern, target, array, &element, &items, want)
-                        }
-                        Ok(false) if items.is_empty() => Evaluated::new(
-                            target.clone(),
-                            want.then(|| Value::Assoc(Vec::new(), None)),
-                        ),
-                        Ok(false) => self.error(
+                    if keyed {
+                        self.assoc_pattern(pattern, target, array, &element, &items, want)
+                    } else if items.is_empty() {
+                        Evaluated::new(target.clone(), want.then(|| Value::Assoc(Vec::new(), None)))
+                    } else {
+                        self.error(
                             node.text_range(),
                             "an assignment pattern for an associative array gives each entry its \
                              key, as `key: value`",
-                        ),
+                        )
                     }
                 }
                 None => self.unsupported(
@@ -916,40 +889,35 @@ impl Evaluator<'_> {
             DataType::Struct(record) if record.union => {
                 self.unsupported(node.text_range(), "an assignment pattern for a union")
             }
-            DataType::Struct(record) => match self.keyed_form(&items) {
-                Err(reported) => reported,
-                Ok(true) => self.member_pattern(pattern, target, record, &items, want),
-                Ok(false) => self.positional_pattern(
-                    pattern,
-                    target,
-                    Some(record.members.len() as u128),
-                    record.members.iter().map(|member| &member.ty),
-                    &items,
-                    want,
-                ),
-            },
+            DataType::Struct(record) if keyed => {
+                self.member_pattern(pattern, target, record, &items, want)
+            }
+            DataType::Struct(record) => self.positional_pattern(
+                pattern,
+                target,
+                Some(record.members.len() as u128),
+                record.members.iter().map(|member| &member.ty),
+                &items,
+                want,
+            ),
             integral @ (DataType::Vector(_) | DataType::PackedArray(_)) => {
                 match packed_dimension(integral) {
-                    Some((range, element)) => match self.keyed_form(&items) {
-                        Err(reported) => reported,
-                        Ok(true) => {
-                            self.keyed_pattern(pattern, target, range, &element, &items, want)
-                        }
-                        Ok(false) => {
-                            let Some(count) = range.checked_len() else {
-                                return self
-                                    .error(node.text_range(), "the type has too many elements");
-                            };
-                            self.positional_pattern(
-                                pattern,
-                                target,
-                                Some(count),
-                                std::iter::repeat(&element),
-                                &items,
-                                want,
-                            )
-                        }
-                    },
+                    Some((range, element)) if keyed => {
+                        self.keyed_pattern(pattern, target, range, &element, &items, want)
+                    }
+                    Some((range, element)) => {
+                        let Some(count) = range.checked_len() else {
+                            return self.error(node.text_range(), "the type has too many elements");
+                        };
+                        self.positional_pattern(
+                            pattern,
+                            target,
+                            Some(count),
+                            std::iter::repeat(&element),
+                            &items,
+                            want,
+                        )
+                    }
                     None => self.unsupported(
                         node.text_range(),
                         format!("an assignment pattern for a value of type `{integral}`"),
@@ -961,27 +929,6 @@ impl Evaluator<'_> {
                 format!("an assignment pattern for a value of type `{other}`"),
             ),
         }
-    }
-
-    /// Whether the pattern of `items` is keyed throughout (`Ok(true)`),
-    /// positional throughout (`Ok(false)`), or of a form that is not read
-    /// (IEEE 1800-2017 §10.9): a pattern takes one form or the other. A
-    /// data type as a key is a keyed entry, for a fixed-size array as for
-    /// an unpacked struct. `Err` is what was reported.
-    fn keyed_form(&mut self, items: &[ast::PatternItem]) -> Result<bool, Evaluated> {
-        let keyed = items
-            .first()
-            .is_some_and(|item| !matches!(key_of(item), Key::Positional));
-        for item in items {
-            let mixed = match key_of(item) {
-                Key::Positional => keyed,
-                Key::Default | Key::Expression(_) | Key::Type => !keyed,
-            };
-            if mixed {
-                return Err(self.unsupported(item.syntax().text_range(), MIXED));
-            }
-        }
-        Ok(keyed)
     }
 
     /// A keyed assignment pattern for a fixed-size unpacked array, a
@@ -2113,9 +2060,9 @@ impl Evaluator<'_> {
     }
 }
 
-/// A pattern that gives some elements by position and others by key, which
-/// is not read.
-const MIXED: &str = "an assignment pattern that mixes values with no key and entries with a key";
+/// The one place the grammar gives `new[...]` (IEEE 1800-2017 §7.5.1).
+pub(super) const MISPLACED_NEW: &str = "`new[...]` stands only as the whole right-hand side of a \
+     declaration assignment or of a blocking assignment to a dynamic array";
 
 /// The key of an element of an assignment pattern: what stands before its
 /// value (IEEE 1800-2017 §10.9.1).

@@ -21,4 +21,7 @@
   names other than the first input and the first output terminal of a path
   declaration is ignored, as §30.7.1 has it, with a warning. The design
   holds the limits and the styles, and nothing filters a pulse by them yet.
-  A range before a `PATHPULSE$` specparam is reported as not elaborated yet.
+  A range before a `PATHPULSE$` specparam, `specparam [3:0] PATHPULSE$a$y =
+  (2, 9);`, is read as the range of any specparam is, once per instance,
+  and gives no limit its width; a bound that is no constant integer is an
+  error at the bound, where Icarus Verilog 13.0 reads the range in silence.

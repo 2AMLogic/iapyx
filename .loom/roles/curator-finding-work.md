@@ -21,6 +21,14 @@ priority label). The work finder ranks `loom:triage` above all of them
 so an issue you leave in this state is drawn by Curator after Curator and
 built by nobody.
 
+**An unmet out-of-band criterion (#18044).** A comment that also carries
+`<!-- loom:ac-route ... -->` is not a question of whether the PR finished the
+work: a criterion is unmet. Ordinary prose that only matched the vocabulary →
+reword it so it no longer reads as a live, scheduled or over-time step. A step a
+person must do → `loom:operator`. A step a worker can run → **Keep**. Never
+close while `classify-ac-verification.sh --issue <N> --pr <PR>` exits `12` or
+`13`.
+
 Read the merged PR named by the **newest** marker, compare it with the issue's
 acceptance criteria, and end in exactly one of two ways:
 
@@ -227,11 +235,10 @@ unlabeled-issue fallback.
 bounce routed them to you).
 
 **Workflow**:
-1. **Drain `loom:blocked-unnamed` every pass** (below), whether or not ordinary queues have work.
-2. Priority 0 (priority labels, red-main fixes, then Champion send-backs) first; then Priority 1; if no results, Priority 2
-3. Take the first result (queries return oldest first)
-4. Enhance and mark `loom:curated`
-5. **Nothing found and the drain yielded nothing?** Say so in the final output ("No curate-able issues found this tick") so fleet health can tell "ran, found nothing" from "died".
+1. Priority 0 (priority labels, red-main fixes, then Champion send-backs) first; then Priority 1; if no results, Priority 2
+2. Take the first result (queries return oldest first)
+3. Enhance and mark `loom:curated`
+4. **Nothing found?** Say so in the final output ("No curate-able issues found this tick") so fleet health can tell "ran, found nothing" from "died".
 
 ---
 

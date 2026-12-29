@@ -364,16 +364,18 @@ fn blocks(
 
 /// What an object is.
 fn kind(object: &iapyx::design::Object) -> String {
-    let kind = match &object.kind {
+    let mut kind = match &object.kind {
         ObjKind::Net(net) => net.to_string(),
         ObjKind::Var => "var".to_owned(),
         ObjKind::Param { local, .. } => if *local { "localparam" } else { "parameter" }.to_owned(),
         ObjKind::Specparam { .. } => "specparam".to_owned(),
         ObjKind::Event => "event".to_owned(),
     };
-    if object.implicit {
-        format!("{kind} (implicit)")
-    } else {
-        kind
+    if object.automatic {
+        kind.push_str(" (automatic)");
     }
+    if object.implicit {
+        kind.push_str(" (implicit)");
+    }
+    kind
 }

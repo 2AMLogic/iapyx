@@ -581,6 +581,9 @@ pub enum SyntaxKind {
     FUNCTION_DECL,
     /// One port of a task or function (§A.2.1.1): `[input] [reg] [signed] [range] name`.
     TF_PORT,
+    /// The expression after `=` on a body port, or on any Verilog-2005
+    /// task or function port. Kept for diagnostics at its source range.
+    REJECTED_PORT_DEFAULT,
     /// `generate ... endgenerate` and what is inside (§12.4).
     GENERATE_REGION,
     /// A `begin ... end` inside a generate region (§12.4.1).

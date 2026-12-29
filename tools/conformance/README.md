@@ -32,6 +32,7 @@ tools/conformance/conformance pin                        # the pinned revision
 tools/conformance/conformance fetch                      # download, verify, unpack
 tools/conformance/conformance path                       # where it was unpacked
 tools/conformance/conformance list                       # the tests a run selects
+tools/conformance/conformance list --json                # the same, with what a run gives a simulator
 tools/conformance/conformance run --simulator iverilog   # run them, print the table
 tools/conformance/conformance run --simulator verilator \
     --summary tools/conformance/baselines/verilator.json # and write a summary
@@ -67,6 +68,13 @@ Every option below applies to `list` and `run` alike.
 A test with no `:type:` line is treated as `parsing` and `elaboration`, so
 it is not in the default `simulation` selection; `--type all`, `--type
 parsing` or `--type elaboration` selects it.
+
+`list --json` prints the same selection as one JSON array, a record per test
+with the columns of the listing and what a run gives a simulator for it: the
+files, the include directories, the defines, the top module (`null` when the
+test declares none) and each tool's `runner_<tool>_flags`, as the runner
+resolved them. A harness that runs the selection itself reads the records
+instead of reading the suite's metadata a second time.
 
 Tests that need a library the suite archive does not carry are not run; the
 selection line on stderr says how many and which library. At the pinned
@@ -206,7 +214,10 @@ tools/conformance/conformance run --type preprocessing --name iapyx-preproc --st
 
 At the pinned revision all 100 pass; the `pinned-oracles` CI job runs this
 after fetching the suite. The same selection through `iverilog -E` and
-`verilator -E` passes 98 and 96.
+`verilator -E` passes 98 and 96. The pass rate of iapyx by clause, and its
+change from report to report, is kept in
+[`docs/status.md`](../../docs/status.md) by
+[`tools/status`](../status/README.md).
 
 ### The front end's tests
 
@@ -230,7 +241,10 @@ run takes an `--unsupported-regex`. A test the suite expects to be accepted
 is then `unsupported` when it waits on such a construct and a `fail` when
 iapyx rejects it. Neither run is `--strict`: elaboration does not read every
 construct yet, and what it reads is tracked by language section in
-[`docs/elaboration-coverage.md`](../../docs/elaboration-coverage.md).
+[`docs/elaboration-coverage.md`](../../docs/elaboration-coverage.md). The
+pass rate of iapyx by clause for both stages, and its change from report to
+report, is kept in [`docs/status.md`](../../docs/status.md) by
+[`tools/status`](../status/README.md).
 
 ### Elaboration's tests
 
@@ -238,12 +252,12 @@ The tests typed `elaboration` that carry the tags of IEEE 1800 §6.20.2 to
 §6.20.6 and of §13.4.3 are the elaboration conformance of `iapyx`, recorded
 in [`docs/elaboration-conformance.md`](../../docs/elaboration-conformance.md).
 Elaboration is a library entry point, so its test runs it in-process and takes
-the selection from this runner; the references it runs itself, each stopped
-before simulation: Icarus Verilog with `iverilog` alone, Verilator with
-`--lint-only`.
+the selection and each test's inputs from the records of `list --json`; the
+references it runs itself, each stopped before simulation: Icarus Verilog
+with `iverilog` alone, Verilator with `--lint-only`.
 
 ```sh
-tools/conformance/conformance list --type elaboration \
+tools/conformance/conformance list --json --type elaboration \
     --tag 6.20.2 --tag 6.20.3 --tag 6.20.4 --tag 6.20.5 --tag 6.20.6 --tag 13.4.3
 cargo test -p iapyx --test elaboration_conformance -- --nocapture
 ```

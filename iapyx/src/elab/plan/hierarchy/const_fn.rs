@@ -26,7 +26,7 @@ mod path_delay;
 
 use path_delay::PathDelay;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::string::Undefined;
@@ -301,8 +301,7 @@ impl Plan {
                 (name.starts_with("genblk")
                     && scope.children.iter().any(|&child| {
                         let child = &self.scopes[child];
-                        matches!(child.kind, ScopeKind::Generate { named: false, .. })
-                            && child.identifier() == name
+                        child.is_unnamed_generate() && child.identifier() == name
                     }))
                 .then_some(Declaration::Other)
             };
@@ -316,7 +315,7 @@ impl Plan {
 #[derive(Clone, Copy)]
 struct Scopes<'a, 'b> {
     plan: &'a Plan,
-    path_delay: Option<&'a PathDelay>,
+    path_delay: Option<&'a PathDelay<'a>>,
     building: Option<&'a RefCell<&'b mut Builder>>,
     /// Procedural declarations visible at the call site. Declaration
     /// scopes resolve names through the hierarchy alone.
@@ -647,6 +646,19 @@ pub(in crate::elab::plan) fn probe_variable_type(
 }
 
 impl Resolver for ScopeView<'_, '_> {
+    fn scope_name(&self) -> Option<String> {
+        let mut segments = Vec::new();
+        let mut current = Some(self.id);
+        while let Some(id) = current {
+            current = self.scopes.with_scope(id, |scope| {
+                segments.push(scope.segment.clone());
+                scope.parent
+            });
+        }
+        segments.reverse();
+        Some(crate::elab::plan::render_path(&segments))
+    }
+
     fn delay_corner(&self) -> DelayCorner {
         self.scopes
             .path_delay
@@ -1096,15 +1108,7 @@ pub(super) fn type_in_building<T>(
     read: impl FnOnce(&mut Evaluator<'_>) -> Result<T, Option<SyntaxNode>>,
 ) -> TypeRead<T> {
     let builder = RefCell::new(&mut *cx.builder);
-    let scopes = Scopes {
-        plan: cx.design,
-        path_delay: None,
-        building: Some(&builder),
-        site_declaration: &|_| None,
-        reference: None,
-        allow_specparam_values: cx.in_specparam,
-        read_at: None,
-    };
+    let scopes = Scopes::building(cx.design, &builder, cx.in_specparam);
     type_read(scopes, cx.scope, node, read)
 }
 
@@ -1290,15 +1294,7 @@ pub(in crate::elab::plan) fn value_of(ty: &DataType, value: Typed) -> Result<Val
 /// the first-match search reaches it.
 pub(super) fn case_types(cx: &mut Context<'_>, expressions: &[&SyntaxNode]) -> Vec<DataType> {
     let builder = RefCell::new(&mut *cx.builder);
-    let scopes = Scopes {
-        plan: cx.design,
-        path_delay: None,
-        building: Some(&builder),
-        site_declaration: &|_| None,
-        reference: None,
-        allow_specparam_values: cx.in_specparam,
-        read_at: None,
-    };
+    let scopes = Scopes::building(cx.design, &builder, cx.in_specparam);
     scopes.with_evaluator(
         cx.scope,
         &Evaluation::default(),
@@ -1327,15 +1323,7 @@ pub(super) fn case_of_types(
     let mut diagnostics = Diagnostics::new();
     let selected = {
         let builder = RefCell::new(&mut *cx.builder);
-        let scopes = Scopes {
-            plan: cx.design,
-            path_delay: None,
-            building: Some(&builder),
-            site_declaration: &|_| None,
-            reference: None,
-            allow_specparam_values: cx.in_specparam,
-            read_at: None,
-        };
+        let scopes = Scopes::building(cx.design, &builder, cx.in_specparam);
         scopes.with_evaluator(cx.scope, &evaluation, &mut diagnostics, |evaluator| {
             let selected = evaluator.with_elaboration_constant(|evaluator| {
                 evaluator.case_of_types(expressions, false)
@@ -1354,7 +1342,11 @@ pub(super) fn case_of_types(
     let mut reported = reports(file, &evaluation, &diagnostics);
     // A read that gives no type and reports nothing reports it, unless the
     // value it could not read is a parameter's own, whose report stands.
-    if selected.is_err() && reported.is_empty() && !evaluation.unnamed_value.get() {
+    if selected.is_err()
+        && reported.is_empty()
+        && !evaluation.unnamed_value.get()
+        && !diagnostics.encountered_syntax_error
+    {
         reported.push(Diagnostic::error(
             Code::Parameter,
             loc(file, selector.text_range()),
@@ -1511,16 +1503,8 @@ fn read_name(
 pub(super) fn lookup(cx: &mut Context<'_>, name: &str) -> Option<Value> {
     let builder = RefCell::new(&mut *cx.builder);
     let evaluation = Evaluation::default();
-    let value = Scopes {
-        plan: cx.design,
-        path_delay: None,
-        building: Some(&builder),
-        site_declaration: &|_| None,
-        reference: None,
-        allow_specparam_values: cx.in_specparam,
-        read_at: None,
-    }
-    .resolve(cx.scope, name, &evaluation);
+    let value =
+        Scopes::building(cx.design, &builder, cx.in_specparam).resolve(cx.scope, name, &evaluation);
     builder.into_inner().ran.extend(evaluation.ran.into_inner());
     value
 }
@@ -1636,6 +1620,21 @@ impl<'a, 'b> Scopes<'a, 'b> {
             read_at: None,
         }
     }
+
+    /// The scopes of a plan under construction, read through `builder`: a
+    /// parameter is resolved as a read names it, and a specparam gives its
+    /// value only where `in_specparam` is set.
+    fn building(plan: &'a Plan, builder: &'a RefCell<&'b mut Builder>, in_specparam: bool) -> Self {
+        Self {
+            plan,
+            path_delay: None,
+            building: Some(builder),
+            site_declaration: &|_| None,
+            reference: None,
+            allow_specparam_values: in_specparam,
+            read_at: None,
+        }
+    }
 }
 
 /// A constant expression in the scopes being built ([`read_typed`]), where
@@ -1648,15 +1647,7 @@ pub(super) fn expression(
     context: EvaluationContext,
 ) -> ExpressionResult {
     let builder = RefCell::new(&mut *cx.builder);
-    let scopes = Scopes {
-        plan: cx.design,
-        path_delay: None,
-        building: Some(&builder),
-        site_declaration: &|_| None,
-        reference: None,
-        allow_specparam_values: cx.in_specparam,
-        read_at: None,
-    };
+    let scopes = Scopes::building(cx.design, &builder, cx.in_specparam);
     dispatch(scopes, cx.scope, node, |_| {
         read_typed(scopes, cx.scope, node, target, context)
     })
@@ -1669,15 +1660,7 @@ pub(super) fn expression_in_width(
     width: Option<u32>,
 ) -> ExpressionResult {
     let builder = RefCell::new(&mut *cx.builder);
-    let scopes = Scopes {
-        plan: cx.design,
-        path_delay: None,
-        building: Some(&builder),
-        site_declaration: &|_| None,
-        reference: None,
-        allow_specparam_values: cx.in_specparam,
-        read_at: None,
-    };
+    let scopes = Scopes::building(cx.design, &builder, cx.in_specparam);
     in_width(scopes, cx.scope, node, width)
 }
 
@@ -1711,6 +1694,52 @@ pub(in crate::elab) fn expression_at_corner(
     let mut result = read(scopes, scope, node, target);
     result.diagnostics.extend(delay.diagnostics.into_inner());
     result
+}
+
+/// The value of a constant of a specify block at `corner`, as
+/// [`expression_at_corner`] reads it, with the specparams of `annotated` in
+/// place of their declared values (IEEE 1364-2001 §16.2.3).
+pub(in crate::elab) fn expression_annotated(
+    plan: &Plan,
+    scope: ScopeId,
+    node: &SyntaxNode,
+    annotated: &HashMap<(ScopeId, usize), Value>,
+    corner: DelayCorner,
+) -> ExpressionResult {
+    let delay = PathDelay::annotated(corner, annotated);
+    let site = Site {
+        reference: None,
+        in_specparam: true,
+        declaration: &|_| None,
+    };
+    let mut scopes = Scopes::resolved(plan, &site);
+    scopes.path_delay = Some(&delay);
+    let mut result = read(scopes, scope, node, None);
+    result.diagnostics.extend(delay.diagnostics.into_inner());
+    result
+}
+
+/// The value of the specparam `index` of `scope` under the same reading.
+pub(in crate::elab) fn specparam_annotated(
+    plan: &Plan,
+    scope: ScopeId,
+    index: usize,
+    annotated: &HashMap<(ScopeId, usize), Value>,
+    corner: DelayCorner,
+) -> Option<Value> {
+    let delay = PathDelay::annotated(corner, annotated);
+    let site = Site {
+        reference: None,
+        in_specparam: true,
+        declaration: &|_| None,
+    };
+    let mut scopes = Scopes::resolved(plan, &site);
+    scopes.path_delay = Some(&delay);
+    let binding = delay.specparam(scopes, scope, index)?;
+    if !delay.diagnostics.borrow().is_empty() {
+        return None;
+    }
+    value_of(binding.ty()?, binding.value()?.clone()).ok()
 }
 
 /// [`in_width`] in a finished plan, where the expression stands in `site`.
@@ -1931,8 +1960,7 @@ fn read_typed(
                     evaluator
                         .with_elaboration_constant(|evaluator| {
                             evaluator
-                                .assignment_pattern(node, None, true)
-                                .or_else(|| evaluator.new_array(node, None, true))
+                                .pattern_or_new(node, None, true)
                                 .unwrap_or_else(|| evaluator.eval(node, context, true))
                         })
                         .value
@@ -1970,6 +1998,7 @@ fn read_typed(
     if matches!(read.value, Value::Error)
         && read.diagnostics.is_empty()
         && !evaluation.unnamed_value.get()
+        && !diagnostics.encountered_syntax_error
     {
         read.diagnostics.push(Diagnostic::error(
             Code::Parameter,

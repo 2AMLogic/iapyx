@@ -1,0 +1,225 @@
+//! Where a component of a virtual interface may be used (IEEE 1800 §25.9):
+//! in a procedural statement alone, not in a continuous assignment, the
+//! implicit one of a port or gate terminal connection and the procedural one
+//! of §10.6 included, and not in a sensitivity list, the implicit one of
+//! `always @*` and the inferred one of `always_comb` and `always_latch`
+//! included.
+
+mod written;
+
+use super::{Builder, Cursor, ValueMembers, VirtualMember};
+use crate::names::{path, ElementKind, FileId, SymbolKind};
+use iapyx_syntax::syntax::SyntaxNode;
+use iapyx_syntax::text::TextRange;
+use iapyx_syntax::SyntaxKind;
+use iapyx_syntax::SyntaxKind::{
+    KW_always_comb, KW_always_latch, KW_assign, KW_force, ALWAYS, BLOCKING_ASSIGN, CONT_ASSIGN,
+    DECL_ITEM, EQ, EVENT_CONTROL, EVENT_EXPR, EXPR, INSTANTIATION, LVALUE, NET_DECL,
+    NONBLOCKING_ASSIGN, PATH_EXPR, PORT_CONNECTION, PROCD_ASSIGN, SELECT, STAR, VAR_DECL,
+    WAIT_STMT,
+};
+
+impl Builder {
+    /// The report of the component `name` of the virtual interface `ty`,
+    /// read at `node`, when it is read where the standard does not let a
+    /// component of a virtual interface be used. `None` when the member is
+    /// not reached through a virtual interface.
+    pub(super) fn virtual_component_problem(
+        &self,
+        ty: &ValueMembers,
+        name: &str,
+        receiver_indices: usize,
+        file: FileId,
+        node: &SyntaxNode,
+        text: &str,
+    ) -> Option<String> {
+        let virtual_interface = ty.virtual_interface.as_ref()?;
+        // A method of an array of virtual interfaces is no component.
+        if receiver_indices < ty.unpacked_rank {
+            return None;
+        }
+        let Some(VirtualMember::Found(member)) = self.virtual_member(virtual_interface, name)
+        else {
+            return None;
+        };
+        let used_in =
+            self.non_procedural_context(file, node.text_range(), self.is_signal(&member))?;
+        Some(format!(
+            "`{name}` is reached through a virtual interface, whose components shall not be used in {used_in} (§25.9) ({text})"
+        ))
+    }
+
+    /// Report [`Builder::virtual_component_problem`] once, however many
+    /// instances read the name.
+    pub(super) fn check_virtual_component(
+        &mut self,
+        ty: &ValueMembers,
+        name: &str,
+        receiver_indices: usize,
+        file: FileId,
+        node: &SyntaxNode,
+        text: &str,
+    ) {
+        let Some(message) =
+            self.virtual_component_problem(ty, name, receiver_indices, file, node, text)
+        else {
+            return;
+        };
+        let range = node.text_range();
+        if !self
+            .diagnostics
+            .iter()
+            .any(|seen| seen.file == file && seen.range == range && seen.message == message)
+        {
+            self.error(file, range, message);
+        }
+    }
+
+    /// What a connection of `instantiation` is, when it is an implicit
+    /// continuous assignment: a terminal of a gate, which names no
+    /// definition, or a port connection of a module, an interface, a program
+    /// or a primitive (§23.3.3). The actual of a checker instance is none
+    /// (§17.3).
+    fn connected_in(&self, instantiation: &SyntaxNode) -> Option<&'static str> {
+        let Some(type_node) = instantiation.child_node(PATH_EXPR) else {
+            return Some("a gate terminal connection");
+        };
+        let definition = self.instance_definition(&path::parse(&type_node))?;
+        match self.symbols[definition].kind {
+            SymbolKind::Element(element) => {
+                let kind = self.elements[element].kind;
+                (kind.is_instantiated() || kind == ElementKind::Primitive)
+                    .then_some("a port connection")
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a member is a net or a variable, which alone an implicit
+    /// sensitivity list takes (§9.4.2.2).
+    fn is_signal(&self, member: &Cursor) -> bool {
+        let (&Cursor::Symbol(symbol) | &Cursor::Member(symbol)) = member else {
+            return false;
+        };
+        matches!(
+            self.symbols[symbol].kind,
+            SymbolKind::Net
+                | SymbolKind::Var
+                | SymbolKind::Port { .. }
+                | SymbolKind::PortAlias
+                | SymbolKind::ModportAlias
+                | SymbolKind::ClockingSignal
+        )
+    }
+
+    /// What the text at `range` is part of, when that is a continuous
+    /// assignment, a net declaration assignment (§10.3) and a port or gate
+    /// terminal connection included, a procedural continuous assignment
+    /// (§10.6), or the sensitivity list of an `always` procedure: the event
+    /// control written before its statement. An event control within a
+    /// statement is a procedural one.
+    ///
+    /// The list of `@*` is what the statement reads, when `signal` says the
+    /// text names a net or a variable: not what is read only in a `wait` or
+    /// an event control, and not the target of an assignment, whose indices
+    /// are read (§9.4.2.2).
+    ///
+    /// The list of `always_comb` and `always_latch` is moreover without what
+    /// the procedure writes, anywhere in it or in a function it calls
+    /// (§9.2.2.2.1, §9.2.2.3).
+    fn non_procedural_context(
+        &self,
+        file: FileId,
+        range: TextRange,
+        signal: bool,
+    ) -> Option<&'static str> {
+        let holds = |node: &SyntaxNode| {
+            let outer = node.text_range();
+            outer.start <= range.start && range.end <= outer.end
+        };
+        let mut node = self.files[file].parse.syntax();
+        // The innermost instantiation around the text.
+        let mut instantiation = None;
+        // Whether the text is in the statement of `always @*`, and whether
+        // it is the target an assignment writes without reading it.
+        let mut implicit = false;
+        let mut target = false;
+        // The `always_comb` or `always_latch` around the text, and the name
+        // the text is part of.
+        let mut inferred = None;
+        let mut path_expr = None;
+        while let Some(child) = node.children().find(|child| holds(child)) {
+            match (node.kind(), child.kind()) {
+                (_, CONT_ASSIGN) => return Some("a continuous assignment"),
+                (ALWAYS, EVENT_CONTROL) => return Some("a sensitivity list"),
+                (ALWAYS, _) => {
+                    if has_token(&node, KW_always_comb) || has_token(&node, KW_always_latch) {
+                        inferred = Some(node.clone());
+                    }
+                    implicit = signal && (inferred.is_some() || has_implicit_list(&node));
+                }
+                (_, EVENT_CONTROL) => implicit = false,
+                (WAIT_STMT, EXPR) => implicit = false,
+                (_, PROCD_ASSIGN) if is_continuous(&child) => {
+                    return Some("a procedural continuous assignment");
+                }
+                // A compound assignment and `++` read their target; their
+                // operators are tokens other than a plain `=`.
+                (BLOCKING_ASSIGN, LVALUE) => target = has_token(&node, EQ),
+                (NONBLOCKING_ASSIGN, LVALUE) => target = true,
+                (_, SELECT) => target = false,
+                // The value of a net, not its dimensions before the `=`.
+                (NET_DECL, DECL_ITEM) | (VAR_DECL, DECL_ITEM)
+                    if node.kind() == NET_DECL
+                        || self
+                            .nettype_declarations
+                            .contains(&(file, child.text_range().start)) =>
+                {
+                    let assigned = child.children_with_tokens().any(|element| {
+                        element.kind() == EQ && element.text_range().end <= range.start
+                    });
+                    if assigned {
+                        return Some("a continuous assignment");
+                    }
+                }
+                (INSTANTIATION, _) => instantiation = Some(node.clone()),
+                _ => {}
+            }
+            if node.kind() == PATH_EXPR {
+                path_expr = Some(node.clone());
+            }
+            if child.kind() == PORT_CONNECTION {
+                if let Some(used_in) = instantiation.as_ref().and_then(|i| self.connected_in(i)) {
+                    return Some(used_in);
+                }
+            }
+            node = child;
+        }
+        let listed = implicit
+            && !target
+            && !inferred.zip(path_expr).is_some_and(|(procedure, read)| {
+                self.procedure_writes(file, &procedure, &read, range)
+            });
+        listed.then_some("a sensitivity list")
+    }
+}
+
+/// Whether `node` has a token of `kind` as a child of its own.
+fn has_token(node: &SyntaxNode, kind: SyntaxKind) -> bool {
+    node.children_with_tokens()
+        .any(|element| element.kind() == kind)
+}
+
+/// Whether the `always` procedure `node` is written `always @*` or
+/// `always @(*)`.
+fn has_implicit_list(node: &SyntaxNode) -> bool {
+    node.child_node(EVENT_CONTROL).is_some_and(|control| {
+        has_token(&control, STAR) && control.child_node(EVENT_EXPR).is_none()
+    })
+}
+
+/// Whether a procedural assignment is `assign` or `force`, which drive their
+/// target continuously (§10.6); `deassign` and `release` assign nothing.
+fn is_continuous(node: &SyntaxNode) -> bool {
+    has_token(node, KW_assign) || has_token(node, KW_force)
+}

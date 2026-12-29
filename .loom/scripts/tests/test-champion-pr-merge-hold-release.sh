@@ -92,7 +92,9 @@ chmod +x "$WORK/.loom/scripts/post-comment.sh"
 # FIX_EVENTS   issues/N/events payload; FIX_EVENTS_FAIL=1 makes the read fail
 # FIX_CENSUS_ISSUES / FIX_CENSUS_COMMENTS_DIR  REST candidate pages + per-PR comment pages for the census (#16698)
 # #13200: the facts file lives under /tmp/loom-champion/<sha256 of the git common dir, first 12 hex>, not in .git.
-FACTS_DIR="/tmp/loom-champion/$(printf '%s\n' "$WORK" | sha256sum | cut -c1-12)"
+FACTS_KEY="$(printf '%s\n' "$WORK" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-12)"
+[[ "$FACTS_KEY" =~ ^[0-9a-f]{12}$ ]] || { echo "FAIL: could not derive the facts key"; exit 1; }
+FACTS_DIR="/tmp/loom-champion/$FACTS_KEY"
 mkdir -p "$FACTS_DIR"; trap 'rm -rf "$WORK" "$FACTS_DIR"' EXIT
 git() { [[ "$*" == "rev-parse --path-format=absolute --git-common-dir" ]] && echo "$WORK"; }
 # Write the "0. PR facts" file the precheck reads, from FIX_PR + FIX_COMMENTS.
@@ -330,6 +332,16 @@ assert_contains "$OUT" "MANUAL=true" "a human loom:blocked removal still release
 FIX_EVENTS=$(UNLABELED=loom:operator unlabeled_event "2026-10-10T03:00:00Z")
 OUT=$(run_precheck)
 assert_contains "$OUT" "MANUAL=true" "a loom:operator removal before the recommendation still releases"
+# #17616: a PR capped again carries a second recommendation. The inbox
+# clearing between the two is still not a release.
+REC2_COMMENT=$(jq -n '{author: {login: "loom-fleet-dispatch"}, body: "<!-- champion:capped-hold-recommendation -->\ncapped again", createdAt: "2026-10-10T18:00:00Z"}')
+FIX_COMMENTS="[$HOLD_COMMENT, $REC_COMMENT, $REC2_COMMENT]"
+FIX_EVENTS=$(UNLABELED=loom:operator unlabeled_event "2026-10-10T12:00:00Z")
+OUT=$(run_precheck)
+assert_contains "$OUT" "BLOCKED=true PRIOR=true MANUAL=false" "an inbox clearing between two recommendations is not release (e)"
+FIX_EVENTS=$(UNLABELED=loom:operator unlabeled_event "2026-10-10T03:00:00Z")
+OUT=$(run_precheck)
+assert_contains "$OUT" "MANUAL=true" "a loom:operator removal before the first recommendation still releases"
 FIX_COMMENTS="[$HOLD_COMMENT]"
 echo
 

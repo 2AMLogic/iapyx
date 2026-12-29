@@ -1,0 +1,1 @@
+- `iapyx::files::FileTable`, the file table of one simulation instance behind `$fopen`, `$fclose`, `$fgetc`, `$ungetc`, `$fgets`, `$fscanf`, `$fread`, `$fseek`, `$ftell`, `$rewind`, `$feof`, `$ferror` and `$fflush`. Nothing executes a call yet. See `docs/file-io.md`.

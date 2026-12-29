@@ -10,8 +10,8 @@
 mod common;
 
 use common::{
-    code_tables, coverage_table, crate_dir, defines_function, escaped_cells, read, repo_root,
-    says_nothing, unfenced,
+    code_tables, coverage_table, crate_dir, defines_function, escaped_cells, is_separator_row,
+    read, repo_root, says_nothing, unfenced,
 };
 use iapyx::design::{Code, ProcessKind, Section, Severity, SourceUnit};
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
@@ -190,12 +190,15 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "instance_arrays",
-            // The ports and the terminals bind by bit; an actual of an
-            // operator expression is the part not read.
+            // The ports and the terminals bind by bit, an actual of an
+            // operator expression, a call and a select of an array word
+            // included; an unpacked array as a whole is the part not read.
             UNREAD(concat!(
-                "module top; wire [3:0] y, a; wire [1:0] c, d;\n",
+                "module top; wire [3:0] y, a; wire [1:0] c, d; wire [3:0] words [1:0];\n",
+                "  function [3:0] f(input [3:0] x); f = x; endfunction\n",
                 "  buf b[3:0] (y, a); and g[1:0] (c, a[1:0], d);\n",
-                "  m u[1:0] (a, y); m v[1:0] (a & y, y);\n",
+                "  m u[1:0] (a, y); m v[1:0] (a & y, y); m w[1:0] (f(a), y);\n",
+                "  m t[1:0] (words[0], y); m s[1:0] (words, y);\n",
                 "endmodule\n",
                 "module m(input [3:0] i, output [3:0] o); wire w; endmodule\n",
             )),
@@ -305,11 +308,14 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "local_declarations",
-            SV_UNREAD(concat!(
+            // A block's parameters and variables, in a module declared
+            // `automatic`, whose block variables inherit its lifetime.
+            SV(concat!(
                 "module automatic top;\n",
                 "  initial begin : b\n",
                 "    localparam p = 1;\n",
                 "    int i;\n",
+                "    int k = i + p;\n",
                 "  end\n",
                 "endmodule\n",
             )),
@@ -334,16 +340,18 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         (
             "tasks_functions",
             // The tasks and functions of the design are held with their calls,
-            // a call through a hierarchy among them; a default value of an
-            // `output` argument is not read.
+            // a call through a hierarchy among them, and a default value of an
+            // `output`, an `inout` or a `ref` argument; an unpacked array
+            // concatenation as an initializer of a variable a function declares
+            // is not read.
             SV_UNREAD(concat!(
                 "module child; function f; input a; f = a; endfunction endmodule\n",
                 "module top; reg r;\n",
                 "  function f; input a; f = a; endfunction\n",
                 "  task t; input a; $display(a); endtask\n",
-                "  task d(output q = 1); begin end endtask\n",
+                "  function automatic int d; int c[2] = {1, 2}; return c[0]; endfunction\n",
                 "  child u();\n",
-                "  initial begin r = f(1); t(2); r = u.f(1); d(r); end\n",
+                "  initial begin r = f(1); t(2); r = u.f(1); r = d(); end\n",
                 "endmodule\n",
             )),
         ),
@@ -364,21 +372,17 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "udps",
-            Probe {
-                language: Language::Verilog2005,
-                text: concat!(
-                    "module top; wire [1:0] y, a; udp1 u (y[0], a[0]); udp1 v[1:0] (y, a); endmodule\n",
-                    "primitive udp1(out, a); output out; input a; table 0 : 0; 1 : 1; endtable endprimitive\n",
-                ),
-                shown: Shown::Reported(Some(Section::InstanceArrays)),
-            },
+            VERILOG(concat!(
+                "module top; wire [1:0] y, a; udp1 u (y[0], a[0]); udp1 v[1:0] (y, a); endmodule\n",
+                "primitive udp1(out, a); output out; input a; table 0 : 0; 1 : 1; endtable endprimitive\n",
+            )),
         ),
         (
             "specify",
             UNREAD(concat!(
                 "module top(input a, b, output y); assign y = a & b;\n",
                 "  specparam t = 1;\n",
-                "  specify specparam u = 1; (a => y) = 1; (b *> y) = (1, 2); $setup(a, posedge b, 1); $hold(posedge b, u.a, 1);\n",
+                "  specify specparam u = 1; specparam [3:0] PATHPULSE$ = (1, 2); (a => y) = 1; (b *> y) = (1, 2); $setup(a, posedge b, 1); $hold(posedge b, u.a, 1);\n",
                 "  endspecify\n",
                 "endmodule\n",
             )),
@@ -784,18 +788,6 @@ fn test_exists(file: &str, name: &str) -> bool {
     defines_function(&base.join(file), name)
 }
 
-/// Whether a line is the separator of a table: cells of `-` and `:` alone.
-fn is_separator(line: &str) -> bool {
-    let cells = escaped_cells(line);
-    !cells.is_empty()
-        && cells.iter().all(|cell| {
-            !cell.is_empty()
-                && cell
-                    .chars()
-                    .all(|character| character == '-' || character == ':')
-        })
-}
-
 /// What keeps a file of the directory of the disagreements from being a row
 /// of the table (CONTRIBUTING.md, "Everything else"): a name in lower case
 /// of two words at least, `<issue>-<words>.md`, the first word the issue
@@ -830,7 +822,10 @@ fn disagreement_problems(name: &str, text: &str, header: &str) -> Vec<String> {
             header.trim()
         ));
     }
-    if lines.get(1).is_none_or(|line| !is_separator(line)) {
+    if lines
+        .get(1)
+        .is_none_or(|line| !is_separator_row(&escaped_cells(line)))
+    {
         problems.push(format!(
             "{name}:2: the second line is the separator of the table"
         ));
@@ -889,7 +884,7 @@ fn every_disagreement_after_the_table_is_a_row_in_a_file_of_its_own() {
         panic!("the table of the disagreements has no header")
     };
     assert!(
-        is_separator(separator),
+        is_separator_row(&escaped_cells(separator)),
         "the second line of the table is its separator: {separator}"
     );
     let mut names: Vec<String> = fs::read_dir(repo_root().join(DISAGREEMENTS))

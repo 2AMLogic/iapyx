@@ -86,10 +86,28 @@ disagreement is recorded. The reference versions are pinned in
 builds and verifies them for local runs and CI. The public SystemVerilog
 conformance suite is run by [`tools/conformance`](tools/conformance/README.md),
 which records an outcome per test by IEEE clause against any simulator and
-keeps both references' baselines.
+keeps both references' baselines. The pass rate of iapyx itself, by clause
+and by corpus design, is [`docs/status.md`](docs/status.md): regenerated
+from `main` after every merge by [`tools/status`](tools/status/README.md),
+with the change since the previous report.
 
 ## Documentation
 
+- [`docs/random-functions.md`](docs/random-functions.md) covers the eight
+  explicitly seeded legacy random functions and their seed updates, and the
+  `$urandom` generator with its process and object seeding.
+- [`docs/display-formatting.md`](docs/display-formatting.md): what the display
+  tasks write, and where the two references part.
+- [`docs/formatted-input.md`](docs/formatted-input.md): what `$sscanf` and
+  `$fscanf` read into four-state values, and where the references part.
+- [`docs/file-io.md`](docs/file-io.md): the file table behind `$fopen` and the
+  other file calls, and where the references part.
+- [`docs/memory-files.md`](docs/memory-files.md): how `$readmemb`, `$readmemh`,
+  `$writememb` and `$writememh` read and write a memory file, and where the
+  two references part.
+- [`docs/user-defined-primitives.md`](docs/user-defined-primitives.md): how the
+  table of a user-defined primitive gives its output, the event contract of
+  the evaluator, and where the two references part.
 - [`docs/architecture.md`](docs/architecture.md): the crate layout and the
   path from source text to results.
 - [`docs/syntax.md`](docs/syntax.md): the syntax tree, how it is built,
@@ -102,6 +120,9 @@ keeps both references' baselines.
   lists the rules implemented and where the reference simulators disagree.
 - [`docs/elaborated-design.md`](docs/elaborated-design.md): the design tables
   and source locations the kernel can read directly.
+- [`docs/gates.md`](docs/gates.md): how the built-in gate and switch
+  primitives are evaluated on four-state inputs and strengths, and where
+  the two references cannot confirm the result.
 - [`docs/elaboration-coverage.md`](docs/elaboration-coverage.md): which
   sections of IEEE 1364 and 1800 elaboration reads, the instance tree it
   builds, and where the two references disagree.
@@ -125,6 +146,9 @@ keeps both references' baselines.
 - [`docs/comparison.md`](docs/comparison.md): how two simulation runs are
   compared, waveforms, output text and exit status, and the rule for the
   ordering differences the standard leaves open.
+- [`docs/status.md`](docs/status.md): the pass rate of iapyx on `main` by
+  IEEE clause and by corpus design, and its change since the previous
+  report; written by [`tools/status`](tools/status/README.md).
 
 ## Licence
 

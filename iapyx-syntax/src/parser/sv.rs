@@ -204,6 +204,7 @@ impl<'s> Parser<'s> {
             | KW_bind | KW_struct | KW_union | KW_enum | KW_event | KW_nettype => Item,
             kind if kind.is_net_type() || kind.is_data_type_keyword() || kind.is_lifetime() => Item,
             IDENT | ESCAPED_IDENT | SYSTEM_IDENT if self.sv_at_declaration() => Item,
+            IDENT | ESCAPED_IDENT if self.sv_at_delayed_declaration() => Item,
             _ => return None,
         })
     }
@@ -248,6 +249,20 @@ impl<'s> Parser<'s> {
             self.bump();
             self.method_name();
         }
+    }
+
+    /// The `[ : name ]` that closes a generate block or a clocking block,
+    /// which may be written without a name. A label repeats the name of what
+    /// it closes (§A.4.2, §A.6.11), so one after a block with none is
+    /// reported at the label.
+    pub(super) fn optional_name_end_label(&mut self, named: bool, block: &str) {
+        if !named && self.at(COLON) && matches!(self.nth(1), IDENT | ESCAPED_IDENT | KW_new) {
+            self.bump();
+            self.error(format!("a closing label requires a named {block}"));
+            self.method_name();
+            return;
+        }
+        self.end_label();
     }
 
     /// `[lifetime]`: `automatic` or `static` after a module, interface,
@@ -638,7 +653,7 @@ impl<'s> Parser<'s> {
         } else {
             self.sv_data_type();
         }
-        self.decl_items();
+        self.decl_items(Self::variable_initializer);
         self.expect(SEMI);
         self.complete(mark);
     }
@@ -743,21 +758,24 @@ impl<'s> Parser<'s> {
 
     /// The data declaration without the `;` that ends it. A `var` may
     /// stand without a data type, which is then implicit (§A.2.1.1
-    /// `var_data_type`), wherever `implicit_type` holds: a declaration of
-    /// a body. The header of a `for` requires the type (§12.7.1
-    /// `for_variable_declaration`).
-    pub(super) fn sv_data_declaration_body(&mut self, implicit_type: bool) {
+    /// `var_data_type`), in a body. The header of a `for` requires a data
+    /// type and an expression for the initializer (§12.7.1, Annex A.6.8).
+    pub(super) fn sv_data_declaration_body(&mut self, in_body: bool) {
         let mut var = false;
         while self.at_any(&[KW_const, KW_var]) || self.kind().is_lifetime() {
             var |= self.at(KW_var);
             self.bump();
         }
-        if var && implicit_type {
+        if var && in_body {
             self.sv_data_type_or_implicit();
         } else {
             self.sv_data_type();
         }
-        self.decl_items();
+        self.decl_items(if in_body {
+            Self::variable_initializer
+        } else {
+            Self::expr
+        });
     }
 
     /// A declaration whose type is named by an identifier: `pkg::type
@@ -765,9 +783,45 @@ impl<'s> Parser<'s> {
     pub(super) fn sv_typed_decl(&mut self) {
         let mark = self.start(VAR_DECL);
         self.sv_data_type();
-        self.decl_items();
+        // The delay of a net of a user-defined nettype (§A.2.1.3).
+        if self.at(HASH) {
+            self.delay();
+        }
+        self.decl_items(Self::variable_initializer);
         self.expect(SEMI);
         self.complete(mark);
+    }
+
+    /// Whether a declaration with a delay after its type starts here, `nt
+    /// #5 d ;` (§A.2.1.3 `net_declaration` of a `nettype_identifier`). No
+    /// instantiation is read so: its instance name is followed by `(`. A
+    /// delay written `#( ... )` is read as the parameter values of a type.
+    fn sv_at_delayed_declaration(&self) -> bool {
+        let Some((n, _)) = self.after_named_type() else {
+            return false;
+        };
+        if self.nth(n) != HASH || self.nth(n + 1) == LPAREN {
+            return false;
+        }
+        // The delay: a number with its time unit, or a name, in a package or
+        // the compilation unit.
+        let mut n = n + 1;
+        if matches!(self.nth(n), INT_NUMBER | REAL_NUMBER) {
+            n += 1;
+            if self.nth(n) == TIME_UNIT {
+                n += 1;
+            }
+        } else {
+            n += 1;
+            while self.nth(n) == COLON2 {
+                n += 2;
+            }
+        }
+        matches!(self.nth(n), IDENT | ESCAPED_IDENT)
+            && matches!(
+                self.nth(self.after_balanced_brackets(n + 1)),
+                SEMI | COMMA | EQ
+            )
     }
 
     /// A net declaration's data type (§A.2.1.1): `wire logic [7:0] w`,
@@ -827,6 +881,12 @@ impl<'s> Parser<'s> {
             }
             if self.at_paren_expr() {
                 self.tf_header_ports();
+            } else if self
+                .after_type_path()
+                .is_some_and(|(n, _)| self.nth(n) == SEMI)
+            {
+                // `[package_scope | class_scope] tf_identifier`.
+                self.named_type();
             } else {
                 if !self.at_any(&[IDENT, ESCAPED_IDENT]) || self.nth(1) != SEMI {
                     self.sv_data_type_or_implicit();
@@ -1038,7 +1098,7 @@ impl<'s> Parser<'s> {
         let mark = self.start(PORT_DECL);
         self.bump();
         self.port_data_type();
-        self.decl_items();
+        self.decl_items(Self::expr);
         self.expect(SEMI);
         self.complete(mark);
     }
@@ -1165,20 +1225,16 @@ impl<'s> Parser<'s> {
                 self.bump();
                 self.bump();
             }
-            _ => {
-                if !in_header {
-                    self.error("expected `input`, `output`, `inout` or `ref`");
-                }
-            }
+            // The first port in a body declaration starts with its
+            // direction. A later port can inherit it.
+            _ => {}
         }
         self.eat(KW_var);
         self.sv_data_type_or_implicit();
         let item = self.start(DECL_ITEM);
         self.name();
         self.unpacked_dimensions();
-        if self.eat(EQ) {
-            self.expr();
-        }
+        self.tf_port_default(in_header);
         self.complete(item);
         self.complete(mark);
     }
@@ -1308,6 +1364,7 @@ impl<'s> Parser<'s> {
             IDENT | ESCAPED_IDENT | SYSTEM_IDENT if self.sv_at_declaration() => {
                 self.sv_typed_decl()
             }
+            IDENT | ESCAPED_IDENT if self.sv_at_delayed_declaration() => self.sv_typed_decl(),
             _ => return false,
         }
         true
@@ -1865,6 +1922,7 @@ impl<'s> Parser<'s> {
         match self.kind() {
             APOSTROPHE => self.assign_pattern(false),
             KW_type if self.nth(1) == LPAREN => self.type_expr(),
+            KW_new if self.nth(1) == LBRACKET => self.dynamic_array_new(ERROR),
             KW_new => self.new_expr(),
             KW_null => self.bump(),
             KW_tagged => self.tagged_expr(),
@@ -1905,15 +1963,44 @@ impl<'s> Parser<'s> {
         true
     }
 
-    /// `new [size] [(value)]`, the dynamic array's, or `new [(arguments)]`,
-    /// the class's (§7.7.1, §8.7).
+    /// A variable declaration or an undelayed blocking assignment admits
+    /// dynamic_array_new as the entire RHS (Annex A.2.4 and A.6.2).
+    pub(super) fn variable_initializer(&mut self) {
+        if self.at(KW_new) && self.nth(1) == LBRACKET {
+            let rhs = self.start(EXPR);
+            self.dynamic_array_new(NEW_EXPR);
+            self.complete(rhs);
+        } else {
+            self.expr();
+        }
+    }
+
+    /// `new [size] [(value)]` (§7.5.1). In expression position consume
+    /// the entire misplaced allocation as one error for parser recovery.
+    fn dynamic_array_new(&mut self, kind: SyntaxKind) {
+        let start = self.range();
+        let mark = self.start(kind);
+        self.bump();
+        self.select();
+        if self.at_paren_expr() {
+            self.call_args(false);
+        }
+        self.complete(mark);
+        if kind == ERROR {
+            self.diagnostics.push(Diagnostic::error(
+                start.cover(self.tokens[self.pos - 1].range),
+                "`new[...]` stands only as the whole right-hand side of a declaration \
+                 assignment or of a blocking assignment to a dynamic array",
+            ));
+        }
+    }
+
+    /// A class constructor or shallow copy (§8.7, §8.12).
     fn new_expr(&mut self) {
-        let sized = self.nth(1) == LBRACKET;
-        let invalid = self.in_return_or_call_args && !sized;
+        let invalid = self.in_return_or_call_args;
         if invalid {
-            // Annex A requires an expression in both positions. Each class_new
-            // can be consumed in full, so report it without suppressing errors
-            // at other allocations in the same statement.
+            // Each class_new can be consumed in full, so diagnose all
+            // misplaced constructors in the same statement.
             self.diagnostics.push(Diagnostic::error(
                 self.range(),
                 "a class `new` cannot appear in a return value or call argument",
@@ -1921,13 +2008,9 @@ impl<'s> Parser<'s> {
         }
         let mark = self.start(if invalid { ERROR } else { NEW_EXPR });
         self.bump();
-        if sized {
-            self.select();
-        }
         if self.at_paren_expr() {
             self.call_args(false);
-        } else if !sized && self.at_expr_start() && !self.at(LBRACE) {
-            // `new handle`: a shallow copy of an object (§8.12).
+        } else if self.at_expr_start() && !self.at(LBRACE) {
             self.expr();
         }
         self.complete(mark);
@@ -1958,23 +2041,27 @@ impl<'s> Parser<'s> {
         let mark = self.start(ASSIGN_PATTERN);
         self.bump();
         self.expect(LBRACE);
+        let mut first_keyed = None;
         while !self.at_any(&[RBRACE, EOF]) {
             let before = self.raw();
             let item = self.start(PATTERN_ITEM);
-            if pattern && self.at(DOT) {
+            let keyed = if pattern && self.at(DOT) {
                 self.bump();
                 self.unqualified_name();
                 if self.eat(COLON) {
                     self.pattern();
                 }
+                false
             } else if self.at(KW_default) && self.nth(1) == COLON {
                 self.bump();
                 self.bump();
                 self.pattern_value(pattern);
+                true
             } else if self.pattern_key_ahead() {
                 self.pattern_key();
                 self.expect(COLON);
                 self.pattern_value(pattern);
+                true
             } else {
                 let start = self.events.len();
                 self.pattern_value(pattern);
@@ -1984,6 +2071,19 @@ impl<'s> Parser<'s> {
                     self.concat(ConcatContext::Bare);
                     self.complete(start);
                 }
+                false
+            };
+            // Matching patterns (§12.6) have a separate grammar. An
+            // assignment pattern (A.6.7.1) uses one form throughout.
+            if !pattern && *first_keyed.get_or_insert(keyed) != keyed {
+                let range = self.tokens[before]
+                    .range
+                    .cover(self.tokens[self.pos - 1].range);
+                self.error_at(
+                    range,
+                    "an assignment pattern gives a key to every value or to none",
+                );
+                self.retype(mark, ERROR);
             }
             self.complete(item);
             if !self.eat(COMMA) || self.raw() == before {

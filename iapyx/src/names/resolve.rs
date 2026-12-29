@@ -20,7 +20,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::rc::Rc;
 
+mod interface_names;
 mod specialization;
+mod virtual_interface_context;
 use specialization::{ConstructorTarget, HandlePath, MemberPrefix};
 pub(super) use specialization::{
     DependentBase, DependentMember, DependentNew, DependentScope, ScopedMember,
@@ -49,6 +51,7 @@ use super::{
 };
 use crate::connections::{match_connections, Matches, Reached, Wildcard};
 use crate::typing::methods::{EnumMethod, Method, StringMethod};
+use crate::typing::scope::identifier_key;
 
 /// Why an argument of a class parameter assignment is given to no parameter
 /// of the class (IEEE 1800 §8.25).
@@ -251,6 +254,10 @@ const ARRAY_METHODS_WITH_ARGUMENTS: &[&str] = &[
     "prev",
 ];
 
+/// How [`Resolver::object_of_class`] names the initializer of a static
+/// property, before the name of the property.
+const STATIC_INITIALIZER: &str = "the initializer of the static property";
+
 /// Whether `name` is a method built into every object: `randomize()` and
 /// `get_randstate()` are read with or without parentheses, the others
 /// only as calls (IEEE 1800 §18.8, §18.9, §18.13.3). A declaration of the
@@ -360,6 +367,33 @@ fn constant_cast_operand(cast: &SyntaxNode) -> Option<SyntaxNode> {
         .map(enclosed)
 }
 
+/// The argument list of a signing function with one positional value
+/// expression (IEEE 1800 §11.7, Annex A.8.2).
+fn signing_function_arguments(call: &SyntaxNode) -> Option<SyntaxNode> {
+    let name = call
+        .child_node(PATH_EXPR)
+        .as_ref()
+        .and_then(only_child)?
+        .first_token()?;
+    if name.kind() != SYSTEM_IDENT
+        || !matches!(name.text(), "$signed" | "$unsigned")
+        || call.child_node(WITH_CLAUSE).is_some()
+    {
+        return None;
+    }
+    let list = call.child_node(ARG_LIST)?;
+    let argument = ast::Arg::cast(only_argument(&list)?)?;
+    let operand = argument.expr()?;
+    if argument.name().is_some()
+        || operand
+            .node()
+            .is_some_and(|node| enclosed(node.clone()).kind() == TYPE_EXPR)
+    {
+        return None;
+    }
+    Some(list)
+}
+
 /// The chain of members, or the select, that `node` encloses when nothing
 /// but parentheses and constant casts is written around it (IEEE 1800
 /// §6.24.2): `(const'(v.a)).x` starts from `v.a`, as `const'(v.a).x`,
@@ -387,17 +421,41 @@ struct ReturnType {
     written: String,
 }
 
-/// The value a cast produces (IEEE 1800 §6.24), for the first member read
-/// after it: how the type is written, and the declaration of that type
-/// when it is a named one.
+/// The value a cast or signing function produces (IEEE 1800 §6.24, §11.7),
+/// for the first member read after it.
 #[derive(Clone)]
 struct CastValue {
-    /// The cast as written, without white space.
+    /// The spelling of the expression for diagnostics.
     text: String,
     written: String,
-    /// `None` for a built-in type, a size or a signing, whose values have
-    /// no member a name reads.
-    ty: Option<TypeRef>,
+    ty: CastType,
+}
+
+impl CastValue {
+    fn missing_member(&self, name: &str, expression: &str) -> String {
+        format!(
+            "`{}` casts to {}, which has no member `{name}` ({expression})",
+            self.text, self.written
+        )
+    }
+}
+
+#[derive(Clone)]
+enum CastType {
+    Builtin,
+    Named(TypeRef),
+    /// A signing function returns a packed vector whose width depends on
+    /// its operand. No select of the vector can expose a member.
+    PackedVector,
+}
+
+impl CastType {
+    fn named(&self) -> Option<&TypeRef> {
+        match self {
+            Self::Named(ty) => Some(ty),
+            _ => None,
+        }
+    }
 }
 
 /// A receiver in a member chain, with its class arguments and instance.
@@ -416,6 +474,18 @@ struct ResultReceiver {
     previous: Option<Segment>,
     /// The value is the one a cast produces, whose type is its own.
     cast: Option<CastValue>,
+}
+
+/// The label after the keyword that closes a construct, with what it names:
+/// the construct, its name, and the symbol a label that names it refers to.
+struct ClosedLabel {
+    scope: ScopeId,
+    file: FileId,
+    node: SyntaxNode,
+    what: &'static str,
+    name: String,
+    rule: String,
+    symbol: Option<SymbolId>,
 }
 
 /// What a chain of members starts from: the text of its receiver, the
@@ -509,6 +579,8 @@ struct ResultTail {
 #[derive(Clone)]
 struct ResultStep {
     segment: Segment,
+    /// The full member expression when this step was parsed as a MEMBER_EXPR.
+    expression_range: Option<TextRange>,
     /// Restart the diagnostic spelling when parentheses enclose the preceding steps.
     parenthesized: Option<String>,
     /// The selects written on the receiver before this member.
@@ -1318,6 +1390,22 @@ enum Base {
     Typedef(SymbolId, ElementId, ClassBindings),
 }
 
+/// What a class that implements an interface class lacks for one of its
+/// pure virtual methods (IEEE 1800 §8.26, §8.26.7).
+#[derive(Clone, Copy)]
+enum Lack {
+    /// No method of the name in the class or in a base class.
+    Missing,
+    /// A method of the name that is not virtual: an inherited one provides
+    /// no implementation (§8.26.2), and the keyword `virtual` shall be used
+    /// unless the virtual method is inherited.
+    NotVirtual,
+    /// The method is a `pure` prototype, in a class that is not virtual.
+    Pure,
+    /// A virtual class has neither a prototype nor an implementation.
+    Neither,
+}
+
 struct Tables<'a> {
     scopes: &'a [Scope],
     elements: &'a [DesignElement],
@@ -1585,7 +1673,7 @@ const WORK: &str = "work";
 /// One name of a cell reference of a configuration (A.1.5): an identifier,
 /// or the `*` the parser reads in its place.
 struct CellName {
-    /// The identifier, without its backslash.
+    /// The identifier key or `*`.
     text: String,
     /// The `NAME` node; `None` for `*`.
     node: Option<SyntaxNode>,
@@ -1822,7 +1910,7 @@ fn method_arguments(node: &SyntaxNode) -> Vec<MethodArgument> {
             }
             if let Some(name) = port.name() {
                 arguments.push(MethodArgument {
-                    name: path::identifier_text(name).to_owned(),
+                    name: identifier_key(name).to_owned(),
                     direction,
                     default: port.default_value(),
                 });
@@ -1845,7 +1933,7 @@ fn method_argument_mismatch(
             .map(|token| {
                 let text = node.text_at(token.text_range());
                 match token.kind() {
-                    ESCAPED_IDENT => (IDENT, path::identifier_text(text)),
+                    ESCAPED_IDENT => (IDENT, identifier_key(text)),
                     kind => (kind, text),
                 }
             })
@@ -1959,7 +2047,7 @@ fn array_iterator(filter: &SyntaxNode, arguments: Option<&SyntaxNode>) -> Option
     (path.kind() == PATH_EXPR
         && name.kind() == PATH_NAME
         && matches!(token.kind(), IDENT | ESCAPED_IDENT))
-    .then(|| path::identifier_text(token.text()).to_owned())
+    .then(|| identifier_key(token.text()).to_owned())
 }
 
 /// A dotted array manipulation call with an iterator expression (§7.12).
@@ -1997,7 +2085,7 @@ fn constraint_list(filter: &SyntaxNode) -> Option<Vec<(SyntaxNode, String)>> {
                 .filter_map(|name| {
                     let token = name.first_token()?;
                     matches!(token.kind(), IDENT | ESCAPED_IDENT)
-                        .then(|| (name, path::identifier_text(token.text()).to_owned()))
+                        .then(|| (name, identifier_key(token.text()).to_owned()))
                 })
                 .collect()
         })
@@ -2015,7 +2103,7 @@ fn item_filter(node: &SyntaxNode) -> Option<(SyntaxNode, String, Option<SyntaxNo
     (matches!(token.kind(), IDENT | ESCAPED_IDENT) && path.children().count() == 1).then(|| {
         (
             path.clone(),
-            path::identifier_text(token.text()).to_owned(),
+            identifier_key(token.text()).to_owned(),
             filter.child_node(EXPR),
         )
     })
@@ -2332,6 +2420,7 @@ impl Builder {
         self.resolve_bases_and_wildcards(&mut other, Vec::new(), &mut bases);
         self.check_extern_prototypes();
         self.check_base_cycles(&bases);
+        self.check_implementations();
         for &scope in &other {
             self.resolve_types(scope);
             if let Some(element) = self.scopes[scope].element {
@@ -2341,6 +2430,7 @@ impl Builder {
         self.check_port_dimensions();
         self.resolve_deferred_types();
         self.resolve_type_members();
+        let mut interface_checks = self.check_interface_names();
         self.classify_binds();
         let parameterized = self.resolve_targets();
         self.check_method_lifetimes();
@@ -2361,8 +2451,10 @@ impl Builder {
             self.resolve_names(scope);
         }
         self.resolve_configs();
+        self.check_end_labels();
         self.check_wildcard_conflicts();
-        self.check_specialized_receivers();
+        self.check_specialized_receivers(&mut interface_checks);
+        self.report_interface_conflicts(interface_checks);
         self.check_forward_typedefs();
     }
 
@@ -2762,6 +2854,9 @@ impl Builder {
             );
             return None;
         }
+        // `endfunction [ : function_identifier ]` (A.2.3, A.2.4): the label
+        // of the declaration names the method whose body it gives.
+        self.out_of_block_label(class_scope, file, &node, kind, symbol, method);
         let inner = self.symbols[symbol].members?;
         if let Some((first, first_file, _)) = self.out_of_block_bodies.get(&inner) {
             let first = (*first_file, first.text_range());
@@ -3717,7 +3812,9 @@ impl Builder {
             lexical
                 .as_ref()
                 .is_ok_and(|&(symbol, _)| match self.symbols[symbol].kind {
-                    SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => true,
+                    SymbolKind::Typedef { .. }
+                    | SymbolKind::TypeParam { .. }
+                    | SymbolKind::Nettype => true,
                     SymbolKind::Element(element) => {
                         self.elements[element].kind == ElementKind::Class
                     }
@@ -3824,7 +3921,65 @@ impl Builder {
         match binding {
             Ok(symbol) => {
                 target = Some(symbol);
+                for &declared in &pending.symbols {
+                    let Some(node) = self.typed_net_ports.remove(&declared) else {
+                        continue;
+                    };
+                    let port = &self.symbols[declared];
+                    if self.symbols[symbol].kind == SymbolKind::Nettype {
+                        self.nettype_declarations
+                            .insert((file, node.text_range().start));
+                    } else if matches!(
+                        port.kind,
+                        SymbolKind::Port {
+                            direction: Direction::Input | Direction::Inout
+                        }
+                    ) {
+                        // An `output` may be a variable of any type; an
+                        // `input` or `inout` is a net. Report the later of
+                        // the two declarations.
+                        let (mut first, mut second) = (port.node.text_range(), node.text_range());
+                        let mut kind = port.kind.as_str();
+                        if second.start < first.start {
+                            std::mem::swap(&mut first, &mut second);
+                            kind = SymbolKind::Var.as_str();
+                        }
+                        let message = format!(
+                            "`{}` is already declared in this scope as {kind}; the first declaration is at {}",
+                            port.name,
+                            self.position(port.file, first)
+                        );
+                        self.error(file, second, message);
+                    }
+                }
+                if pending.delayed && self.symbols[symbol].kind != SymbolKind::Nettype {
+                    self.error(
+                        file,
+                        pending.node.text_range(),
+                        format!(
+                            "`{}` is not a net type; only a net of a user-defined nettype takes a delay after its type name (§A.2.1.3)",
+                            parsed.text()
+                        ),
+                    );
+                }
                 match self.symbols[symbol].kind {
+                    SymbolKind::Nettype
+                        if Self::virtual_type(pending.data_type.as_ref()).is_some() =>
+                    {
+                        self.error(
+                            file,
+                            pending.node.text_range(),
+                            format!(
+                                "`{}` is a net type, not an interface; a virtual interface names an interface (§25.9)",
+                                parsed.text()
+                            ),
+                        );
+                    }
+                    SymbolKind::Nettype
+                        if pending.net || self.symbols[first].kind == SymbolKind::Nettype =>
+                    {
+                        self.declare_of_nettype(file, symbol, &pending);
+                    }
                     SymbolKind::Element(element)
                         if self.elements[element].kind == ElementKind::Interface =>
                     {
@@ -3948,6 +4103,11 @@ impl Builder {
                         }
                     }
                     _ => {
+                        // `p::nt` names `nt`, not the package before it.
+                        let name = parsed
+                            .segments
+                            .last()
+                            .map_or(name.as_str(), |segment| segment.text.as_str());
                         let message = match &self.symbols[symbol].kind {
                             SymbolKind::Element(element) => {
                                 let what = self.elements[*element].kind.with_article();
@@ -3995,6 +4155,12 @@ impl Builder {
                         pending.node.text_range(),
                         format!("`{name}` is not declared: no interface of that name is declared"),
                     );
+                } else if pending.delayed && self.definitions.contains_key(&name) {
+                    self.error(
+                        file,
+                        pending.node.text_range(),
+                        format!("`{name}` is instantiated without a list of port connections"),
+                    );
                 } else {
                     self.miss(file, &pending.node, &name, miss);
                 }
@@ -4009,6 +4175,101 @@ impl Builder {
             instance: None,
             sites: Vec::new(),
         });
+    }
+
+    /// A net of the user-defined nettype `nettype`, or another name for
+    /// it (IEEE 1800 §6.6.7): what is declared has the data type of the
+    /// nettype.
+    fn declare_of_nettype(&mut self, file: FileId, nettype: SymbolId, pending: &PendingType) {
+        let name = self.symbols[nettype].name.clone();
+        if let Some(data_type) = &pending.data_type {
+            if data_type.packed_dimensions().next().is_some() {
+                self.error(
+                    file,
+                    data_type.syntax().text_range(),
+                    format!("`{name}` is a net type, which takes no packed dimension (§A.2.1.3)"),
+                );
+            }
+            // `#( ... )` after the name is the delay, not parameter values.
+            if let Some(values) = data_type
+                .class_type()
+                .and_then(|class| class.syntax().child_node(PARAM_VALUE_ASSIGNMENT))
+            {
+                let values_written: Vec<_> = values
+                    .child_node(PARAM_VALUE_LIST)
+                    .into_iter()
+                    .flat_map(|list| list.child_nodes(PARAM_VALUE).collect::<Vec<_>>())
+                    .collect();
+                // A delay is one expression, neither named, a data type nor
+                // `$`, and nothing follows it.
+                let one_delay = !pending.delayed
+                    && matches!(
+                        &values_written[..],
+                        [value] if value.child_node(NAME).is_none()
+                            && value.child_node(DATA_TYPE).is_none()
+                            && value.text() != "$"
+                    );
+                if !one_delay {
+                    self.error(
+                        file,
+                        values.text_range(),
+                        format!("a net of the net type `{name}` takes one delay (§A.2.1.3)"),
+                    );
+                }
+            }
+        }
+        let ty = self.typedef_reference(nettype);
+        for &declared in &pending.symbols {
+            let at = (file, self.symbols[declared].node.text_range().start);
+            match self.symbols[declared].kind {
+                SymbolKind::Var => {
+                    self.symbols[declared].kind = SymbolKind::Net;
+                    self.nettype_declarations.insert(at);
+                }
+                SymbolKind::Nettype => {
+                    self.nettype_declarations.insert(at);
+                }
+                _ => {}
+            }
+            self.type_bindings.insert(declared, nettype);
+            if let Some(ty) = &ty {
+                self.named_types.insert(declared, ty.clone());
+            }
+        }
+    }
+
+    /// The resolution function a nettype declaration names after `with`
+    /// (IEEE 1800 §6.6.7): a function, and a static one when it is a method
+    /// of a class.
+    fn resolution_function(&mut self, scope: ScopeId, file: FileId, path: SyntaxNode) {
+        let parsed = path::parse(&path);
+        let name = parsed.text();
+        let range = path.text_range();
+        let reported = self.diagnostics.len();
+        let (target, _) = self.reference_path(scope, file, path, PathUse::Call, None);
+        let Some(Target::Symbol(symbol) | Target::Member(symbol)) = target else {
+            return;
+        };
+        if self.diagnostics.len() > reported {
+            return;
+        }
+        let what = match &self.symbols[symbol].kind {
+            SymbolKind::Function => {
+                let in_class = self.scopes[self.symbols[symbol].scope].kind == ScopeKind::Class;
+                if !in_class || self.is_static_member(symbol) {
+                    return;
+                }
+                "a method that is not static"
+            }
+            kind => kind.as_str(),
+        };
+        self.error(
+            file,
+            range,
+            format!(
+                "`{name}` is {what}; the resolution function of a nettype is a function, static when it is a class method (§6.6.7)"
+            ),
+        );
     }
 
     /// The type a declaration writes as a virtual interface (IEEE 1800
@@ -4219,6 +4480,7 @@ impl Builder {
                         *alias_members = members;
                         declaration.members = members;
                     }
+                    SymbolKind::Nettype => declaration.members = members,
                     kind if kind.is_value() => declaration.members = members,
                     _ => {}
                 }
@@ -4244,14 +4506,24 @@ impl Builder {
         parameterized
     }
 
+    /// Only a simple name can name a definition. In `p::chk`, `p` can
+    /// name a package even when a module has the same name (§3.13, §17.3).
+    fn instance_definition(&self, path: &Path) -> Option<SymbolId> {
+        let [name] = path.segments.as_slice() else {
+            return None;
+        };
+        self.definitions.get(&name.text).copied()
+    }
+
     /// What one instantiation instantiates: the element, or the element of
     /// the checker; `None` when that is reported where the name is written.
     fn resolve_target(&mut self, pending: PendingTarget) -> Option<ElementId> {
         let file = self.symbols[pending.symbol].file;
-        let name = path::identifier(&pending.node)?;
+        let path = path::parse(&pending.node);
+        let name = path.text();
         let node = pending.node.clone();
         let mut element = None;
-        if let Some(&symbol) = self.definitions.get(&name) {
+        if let Some(symbol) = self.instance_definition(&path) {
             let SymbolKind::Element(named) = self.symbols[symbol].kind else {
                 unreachable!("a definition is a design element")
             };
@@ -4693,7 +4965,7 @@ impl Builder {
             let at = instance
                 .child_node(NAME)
                 .map_or_else(|| instance.text_range(), |node| node.text_range());
-            let name = path::identifier_text(name);
+            let name = identifier_key(name);
             let first = self.scopes[body].symbols.get(name).copied();
             let mut available = Vec::new();
             let mut clash = None;
@@ -5138,6 +5410,228 @@ impl Builder {
                 self.resolve_config(element);
             }
         }
+    }
+
+    /// The name `default clocking name ;` selects is that of a clocking
+    /// block (IEEE 1800 §14.11). Any other clocking declaration is a scope,
+    /// read on its own.
+    fn default_clocking_reference(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
+        if self.wildcard_uses.is_some()
+            || !ast::ClockingDecl::from_syntax(node.clone()).is_default_reference()
+        {
+            return;
+        }
+        let Some(node) = node.child_node(NAME) else {
+            return;
+        };
+        let Some(name) = path::identifier(&node) else {
+            return;
+        };
+        let used = self.used(file, &node);
+        let target = match self.lookup(scope, &name, used) {
+            Ok(symbol) if self.symbols[symbol].kind == SymbolKind::Clocking => Some(symbol),
+            Ok(symbol) => {
+                let what = self.symbols[symbol].kind.as_str();
+                self.error(
+                    file,
+                    node.text_range(),
+                    format!("`{name}` is {what}, not a clocking block (§14.11)"),
+                );
+                None
+            }
+            Err(miss) => {
+                self.miss(file, &node, &name, miss);
+                None
+            }
+        };
+        self.references.push(Reference {
+            node,
+            scope,
+            file,
+            target: target.map(Target::Symbol),
+            instance: None,
+            sites: Vec::new(),
+        });
+    }
+
+    /// The label after the keyword that closes a declaration, `endmodule : m`,
+    /// `endfunction : f` and `endgroup : cg`, and after the `end` of a
+    /// generate block, is the name of what the construct declares (IEEE 1800
+    /// A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.6.11). A mismatched
+    /// label is reported at the label. A match refers to the declaration.
+    /// The label of `endconfig` is read with its configuration (A.1.5).
+    /// The parser checks the label of a named procedural block (A.6.3).
+    fn check_end_labels(&mut self) {
+        let mut closed = Vec::new();
+        for (element, declaration) in self.elements.iter().enumerate() {
+            let (what, end) = match declaration.kind {
+                ElementKind::Module | ElementKind::Macromodule => ("module", KW_endmodule),
+                ElementKind::Interface => ("interface", KW_endinterface),
+                ElementKind::Program => ("program", KW_endprogram),
+                ElementKind::Package => ("package", KW_endpackage),
+                ElementKind::Class => ("class", KW_endclass),
+                ElementKind::Checker => ("checker", KW_endchecker),
+                _ => continue,
+            };
+            let Some(node) = Self::end_label(&declaration.node, end) else {
+                continue;
+            };
+            let declared_in = self.scopes[declaration.scope].parent;
+            let symbol = self.element_symbol(element).or_else(|| {
+                declared_in
+                    .and_then(|scope| self.scopes[scope].symbols.get(&declaration.name).copied())
+            });
+            closed.push(ClosedLabel {
+                scope: declaration.scope,
+                file: declaration.file,
+                node,
+                what,
+                name: declaration.name.clone(),
+                rule: format!("the label of `end{what}` is the name of the {what} (A.1.2)"),
+                symbol,
+            });
+        }
+        for (symbol, declaration) in self.symbols.iter().enumerate() {
+            // An embedded covergroup is a variable (§19.4), so it is told
+            // by its declaration; the others by what the symbol is.
+            let (what, end, keyword, clause) = match (&declaration.kind, declaration.node.kind()) {
+                (SymbolKind::Function, _) => ("function", KW_endfunction, "endfunction", "A.2.3"),
+                (SymbolKind::Task, _) => ("task", KW_endtask, "endtask", "A.2.4"),
+                (SymbolKind::Sequence, _) => ("sequence", KW_endsequence, "endsequence", "A.2.10"),
+                (SymbolKind::Property, _) => ("property", KW_endproperty, "endproperty", "A.2.10"),
+                (_, COVERGROUP_DECL) => ("covergroup", KW_endgroup, "endgroup", "A.2.11"),
+                (SymbolKind::Clocking, _) => {
+                    ("clocking block", KW_endclocking, "endclocking", "A.6.11")
+                }
+                _ => continue,
+            };
+            if let Some(node) = Self::end_label(&declaration.node, end) {
+                closed.push(ClosedLabel {
+                    scope: declaration.scope,
+                    file: declaration.file,
+                    node,
+                    what,
+                    name: declaration.name.clone(),
+                    rule: format!("the label of `{keyword}` is the name of the {what} ({clause})"),
+                    symbol: Some(symbol),
+                });
+            }
+        }
+        // A generate block declares its name in the scope around it, and
+        // the alternatives of a conditional share one symbol (§27.5, §27.6).
+        let mut blocks = BTreeMap::new();
+        for (symbol, declaration) in self.symbols.iter().enumerate() {
+            match &declaration.kind {
+                SymbolKind::Scope => {
+                    if let Some(members) = declaration.members {
+                        blocks.insert(members, symbol);
+                    }
+                }
+                SymbolKind::ConditionalScope(alternatives) => {
+                    for &alternative in alternatives {
+                        blocks.insert(alternative, symbol);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for (scope, block) in self.scopes.iter().enumerate() {
+            let (Some(name), Some(node), Some(declared_in)) =
+                (block.name.clone(), block.node.clone(), block.parent)
+            else {
+                continue;
+            };
+            if !matches!(
+                block.kind,
+                ScopeKind::GenerateBlock | ScopeKind::GenerateLoop
+            ) || node.kind() != GENERATE_BLOCK
+            {
+                continue;
+            }
+            let Some(label) = Self::end_label(&node, KW_end) else {
+                continue;
+            };
+            let range = label.text_range();
+            if !seen.insert((block.file, range.start, range.end)) {
+                continue;
+            }
+            closed.push(ClosedLabel {
+                scope: declared_in,
+                file: block.file,
+                node: label,
+                what: "generate block",
+                name,
+                rule: "the label after `end` is the name of the generate block (A.4.2)".to_owned(),
+                symbol: blocks.get(&scope).copied(),
+            });
+        }
+        for label in closed {
+            self.closed_label(label);
+        }
+    }
+
+    /// The label after the keyword that closes the body a declaration
+    /// outside the class gives a method (IEEE 1800 §8.24) names the method.
+    fn out_of_block_label(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        kind: ScopeKind,
+        symbol: SymbolId,
+        name: &str,
+    ) {
+        let (what, end, clause) = match kind {
+            ScopeKind::Task => ("task", KW_endtask, "A.2.4"),
+            _ => ("function", KW_endfunction, "A.2.3"),
+        };
+        if let Some(node) = Self::end_label(node, end) {
+            self.closed_label(ClosedLabel {
+                scope,
+                file,
+                node,
+                what,
+                name: name.to_owned(),
+                rule: format!("the label of `end{what}` is the name of the {what} ({clause})"),
+                symbol: Some(symbol),
+            });
+        }
+    }
+
+    /// The label after a keyword that closes a construct names the `what`
+    /// called `name`: one of another name is reported at the label, and one
+    /// that names it is a reference to its `symbol`.
+    fn closed_label(&mut self, label: ClosedLabel) {
+        let named = path::identifier(&label.node).is_some_and(|written| written == label.name);
+        if !named {
+            self.error(
+                label.file,
+                label.node.text_range(),
+                format!(
+                    "`{}` does not name the {} `{}` it closes: {}",
+                    label.node.text(),
+                    label.what,
+                    label.name,
+                    label.rule
+                ),
+            );
+        }
+        let symbol = named.then_some(label.symbol).flatten();
+        self.connection_reference(label.scope, label.file, label.node, symbol);
+    }
+
+    /// The `NAME` after the keyword `end` that closes `node`, when a label
+    /// follows it. This assumes nested declarations have their own nodes.
+    /// Parser recovery can expose a nested closing keyword as a direct child.
+    fn end_label(node: &SyntaxNode, end: iapyx_syntax::SyntaxKind) -> Option<SyntaxNode> {
+        node.children_with_tokens()
+            .skip_while(|element| element.kind() != end)
+            .filter_map(|element| match element {
+                SyntaxElement::Node(node) if node.kind() == NAME => Some(node),
+                _ => None,
+            })
+            .next()
     }
 
     /// The names of one configuration. iapyx reads no library map file, so
@@ -7076,6 +7570,294 @@ impl Builder {
         self.error(first.file, site, message);
     }
 
+    /// The class and each class its `extends` clause names as its base, the
+    /// class first. A class reached again around a cycle, and an interface
+    /// class, which a class may not extend (§8.26.2), end the chain.
+    fn class_chain(&self, element: ElementId) -> Vec<ElementId> {
+        let mut chain = vec![element];
+        let mut seen = BTreeSet::from([element]);
+        let mut class = element;
+        while let Some(base) = self.elements[class].base {
+            if self.elements[base].interface_class || !seen.insert(base) {
+                break;
+            }
+            chain.push(base);
+            class = base;
+        }
+        chain
+    }
+
+    /// Whether the class is declared `virtual`, an abstract class (§8.21).
+    fn is_virtual_class(&self, class: ElementId) -> bool {
+        ClassDecl::cast(self.elements[class].node.clone()).is_some_and(|class| class.is_virtual())
+    }
+
+    /// Whether the method `symbol` is declared `virtual`, and whether it is
+    /// declared `pure`, a prototype without an implementation (§8.21).
+    fn method_qualifiers(&self, symbol: SymbolId) -> Option<(bool, bool)> {
+        self.member_qualifiers
+            .get(&symbol)
+            .map(|qualifiers| (qualifiers.is_virtual, qualifiers.is_pure))
+    }
+
+    /// The names of the pure virtual methods the interface class declares
+    /// and inherits from the interface classes it extends (§8.26, §8.26.3).
+    fn interface_prototypes(&self, interface: ElementId) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![interface];
+        while let Some(class) = pending.pop() {
+            if !seen.insert(class) {
+                continue;
+            }
+            for &symbol in self.scopes[self.elements[class].scope].symbols.values() {
+                if matches!(
+                    self.symbols[symbol].kind,
+                    SymbolKind::Function | SymbolKind::Task
+                ) && self.method_qualifiers(symbol) == Some((true, true))
+                {
+                    names.insert(self.symbols[symbol].name.clone());
+                }
+            }
+            pending.extend(self.elements[class].bases());
+        }
+        names
+    }
+
+    /// The methods named `name` that the class `chain` names first and its
+    /// base classes declare, the class's own first, each with whether it is
+    /// declared `virtual` and whether it is `pure`.
+    fn methods_named(&self, chain: &[ElementId], name: &str) -> Vec<(bool, bool)> {
+        chain
+            .iter()
+            .filter_map(|&class| {
+                let symbol = self.scopes[self.elements[class].scope]
+                    .symbols
+                    .get(name)
+                    .copied()?;
+                matches!(
+                    self.symbols[symbol].kind,
+                    SymbolKind::Function | SymbolKind::Task
+                )
+                .then(|| self.method_qualifiers(symbol))
+                .flatten()
+            })
+            .collect()
+    }
+
+    /// Where the name of the class is written in its declaration.
+    fn class_name_site(&self, class: ElementId) -> TextRange {
+        ClassDecl::cast(self.elements[class].node.clone())
+            .and_then(|class| class.child(NAME))
+            .map_or_else(
+                || self.elements[class].node.text_range(),
+                |name| name.text_range(),
+            )
+    }
+
+    /// Pure virtual prototypes still awaiting an implementation in a concrete
+    /// class (§8.21). Its nearest concrete ancestor has already been checked.
+    /// Replay the intervening declarations from base to derived so an abstract
+    /// class can either implement a method or declare it pure again.
+    fn unimplemented_pure_methods(&self, chain: &[ElementId]) -> Vec<(ElementId, SymbolId)> {
+        let depth = 1 + chain[1..]
+            .iter()
+            .take_while(|&&base| self.is_virtual_class(base))
+            .count();
+        let mut pending = BTreeMap::new();
+        for &class in chain[..depth].iter().rev() {
+            let scope = self.elements[class].scope;
+            for (name, &id) in &self.scopes[scope].symbols {
+                let method = &self.symbols[id];
+                if method.scope != scope || !self.is_subprogram(id) {
+                    continue;
+                }
+                let Some(qualifiers) = self.member_qualifiers.get(&id) else {
+                    continue;
+                };
+                let key = (name, method.node.kind());
+                if qualifiers.is_pure && qualifiers.is_virtual {
+                    pending.insert(key, (class, id));
+                } else if !qualifiers.is_static && !qualifiers.is_pure {
+                    // An override inherits virtual dispatch (§8.20). An extern
+                    // declaration's body is checked by check_extern_prototypes.
+                    pending.remove(&key);
+                }
+            }
+        }
+        pending.into_values().collect()
+    }
+
+    /// What the class `chain` names first lacks for the method `name` of an
+    /// interface class it implements (§8.26, §8.26.7): nothing when a class
+    /// that is not virtual has a virtual method implementation of it, or a
+    /// virtual class a pure virtual method prototype or a virtual method
+    /// implementation of it.
+    fn lacks_method(&self, chain: &[ElementId], name: &str, virtual_class: bool) -> Option<Lack> {
+        let methods = self.methods_named(chain, name);
+        let virtual_method = methods.iter().any(|&(is_virtual, _)| is_virtual);
+        if virtual_class {
+            return (!virtual_method && !methods.first().is_some_and(|&(_, pure)| pure))
+                .then_some(Lack::Neither);
+        }
+        match methods.first() {
+            None => Some(Lack::Missing),
+            Some(&(_, true)) => Some(Lack::Pure),
+            Some(_) => (!virtual_method).then_some(Lack::NotVirtual),
+        }
+    }
+
+    /// The diagnostic of the class `class` that lacks `lack` for the method
+    /// `name` of the interface class `interface` it implements (§8.26,
+    /// §8.26.7). The class implements the interface class through the base
+    /// class `through` when its own clause does not name the interface
+    /// class.
+    fn lack_message(
+        &self,
+        class: ElementId,
+        name: &str,
+        through: Option<ElementId>,
+        interface: ElementId,
+        lack: Lack,
+    ) -> String {
+        let class = &self.elements[class].name;
+        let interface = &self.elements[interface].name;
+        let implements = match through {
+            Some(through) => format!(
+                "`{class}` implements `{interface}` through the base class `{}`",
+                self.elements[through].name
+            ),
+            None => format!("`{class}` implements `{interface}`"),
+        };
+        let (what, rule, clauses) = match lack {
+            Lack::Missing => (
+                format!("and has no method `{name}`"),
+                "each pure virtual method of an interface class shall have a virtual method implementation in a class that implements it",
+                "§8.26",
+            ),
+            Lack::NotVirtual => (
+                format!("and `{name}` is not a virtual method in it"),
+                "each pure virtual method of an interface class shall have a virtual method implementation in a class that implements it, and the keyword `virtual` shall be used unless the virtual method is inherited",
+                "§8.26",
+            ),
+            Lack::Pure => (
+                format!(
+                    "and is not virtual, and `{name}` is a pure virtual method prototype in it"
+                ),
+                "each pure virtual method of an interface class shall have a virtual method implementation in order to be implemented by a non-abstract class",
+                "§8.26",
+            ),
+            Lack::Neither => (
+                format!(
+                    "and has neither a virtual method implementation of `{name}` nor a pure virtual method prototype of it"
+                ),
+                "a virtual class shall define or inherit a pure virtual method prototype or a virtual method implementation for each pure virtual method of each interface class it implements",
+                "§8.26, §8.26.7",
+            ),
+        };
+        format!("{implements} {what}; {rule} ({clauses})")
+    }
+
+    /// Report each class that implements an interface class without what
+    /// each pure virtual method of the interface class requires of it
+    /// (IEEE 1800 §8.26, §8.26.2, §8.26.7). Each pure virtual method shall
+    /// have a virtual method implementation in a class that is not virtual:
+    /// one the class declares, or one it inherits from a base class. An
+    /// inherited method that is not virtual provides none, and a method
+    /// stays virtual in the classes that override it (§8.20). A virtual
+    /// class shall define or inherit a pure virtual method prototype or a
+    /// virtual method implementation of each. A subclass implicitly
+    /// implements the interface classes its base classes implement. The
+    /// report is at the name in the `implements` clause of the class; a
+    /// class that implements the interface class through a base class is
+    /// reported at its own name, unless a base class is reported for the
+    /// same method. Whether an implementation has the prototype's
+    /// arguments and return value (§8.20) is the typing's. A concrete class
+    /// must also implement pure virtual methods independently of any interface
+    /// it implements (§8.21).
+    fn check_implementations(&mut self) {
+        for element in 0..self.elements.len() {
+            if self.elements[element].kind != ElementKind::Class
+                || self.elements[element].interface_class
+            {
+                continue;
+            }
+            let chain = self.class_chain(element);
+            // Each interface class the chain implements, with the index of
+            // the base class whose clause names it (§8.26).
+            let mut implemented: Vec<(ElementId, usize)> = Vec::new();
+            for (index, &class) in chain.iter().enumerate().rev() {
+                for &(interface, _, _) in &self.elements[class].implemented {
+                    if !implemented.iter().any(|&(other, _)| other == interface) {
+                        implemented.push((interface, index));
+                    }
+                }
+            }
+            let file = self.elements[element].file;
+            let virtual_class = self.is_virtual_class(element);
+            let mut pure_interface_methods = BTreeSet::new();
+            for (interface, owner) in implemented {
+                let own = self.elements[element]
+                    .implemented
+                    .iter()
+                    .find(|&&(other, _, _)| other == interface)
+                    .map(|&(_, _, site)| site);
+                for name in self.interface_prototypes(interface) {
+                    let Some(lack) = self.lacks_method(&chain, &name, virtual_class) else {
+                        continue;
+                    };
+                    // A base class that implements the interface class and
+                    // lacks the method is reported for it; the class is
+                    // reported too when its own clause names the interface.
+                    let cascaded = (1..=owner).rev().any(|index| {
+                        self.lacks_method(
+                            &chain[index..],
+                            &name,
+                            self.is_virtual_class(chain[index]),
+                        )
+                        .is_some()
+                    });
+                    if cascaded && own.is_none() {
+                        continue;
+                    }
+                    let (site, through) = match own {
+                        Some(site) => (site, None),
+                        None => (self.class_name_site(element), Some(chain[owner])),
+                    };
+                    self.error(
+                        file,
+                        site,
+                        self.lack_message(element, &name, through, interface, lack),
+                    );
+                    if matches!(lack, Lack::Pure) {
+                        pure_interface_methods.insert(name);
+                    }
+                }
+            }
+            if virtual_class {
+                continue;
+            }
+            for (owner, id) in self.unimplemented_pure_methods(&chain) {
+                let method = &self.symbols[id];
+                let name = &method.name;
+                // The interface diagnostic already identifies this prototype.
+                if pure_interface_methods.contains(name) {
+                    continue;
+                }
+                let class = &self.elements[element].name;
+                let (site, message) = if owner == element {
+                    let site = build::named_range(&method.node);
+                    (site, format!("concrete class `{class}` declares pure virtual method `{name}` (§8.21)"))
+                } else {
+                    let base = &self.elements[owner].name;
+                    let site = self.class_name_site(element);
+                    (site, format!("concrete class `{class}` does not implement pure virtual method `{base}::{name}` (§8.21)"))
+                };
+                self.error(file, site, message);
+            }
+        }
+    }
+
     /// Reads one class type of the `extends` or the `implements` clause of
     /// `element` (IEEE 1800 §8.26.2): what `extends` names is bound as the
     /// base of the class, or as an interface class it further extends, and
@@ -7288,15 +8070,22 @@ impl Builder {
         }
         // An interface class inherits from every interface class it extends
         // (§8.26). The cycle check uses every resolved base, even if the
-        // first is unbound.
+        // first is unbound. What `implements` names is kept for the check
+        // that the class has a method for each pure virtual method of the
+        // interface class (§8.26), and with what the clause gives the type
+        // parameters of that class, for the names it inherits in that
+        // specialization.
         if clause == Clause::Extends && first {
             self.elements[element].base = Some(target);
             self.elements[element].base_arguments = arguments;
         } else if clause == Clause::Extends && interface {
-            let further = &mut self.elements[element].further_bases;
-            if !further.iter().any(|&(base, _)| base == target) {
-                further.push((target, arguments));
-            }
+            self.elements[element]
+                .further_bases
+                .push((target, arguments));
+        } else if clause == Clause::Implements && target_interface {
+            self.elements[element]
+                .implemented
+                .push((target, arguments, range));
         }
         // Only what `extends` names closes a cycle of base classes.
         (clause == Clause::Extends).then_some((target, last.node.text_range()))
@@ -7695,6 +8484,41 @@ impl Builder {
             PATH_EXPR => {
                 self.reference(scope, file, child, PathUse::Value, None);
             }
+            NETTYPE_DECL => {
+                // The name after `with` is the resolution function; the
+                // rest of the declaration is read as it is written.
+                let function = child
+                    .child_node(PATH_EXPR)
+                    .or_else(|| child.child_node(CLASS_TYPE));
+                if let Some(function) = function {
+                    let alias = child.child_node(NAME).is_some_and(|name| {
+                        self.nettype_declarations
+                            .contains(&(file, name.text_range().start))
+                    });
+                    if let Some(data_type) = child.child_node(DATA_TYPE) {
+                        if alias {
+                            self.error(
+                                file,
+                                function.text_range(),
+                                "another name for a net type takes no resolution function (§6.6.7)"
+                                    .to_owned(),
+                            );
+                        }
+                        self.walk(scope, file, &data_type);
+                    }
+                    // `C#(T)::f` is written as a class type holding the path.
+                    let path = if function.kind() == CLASS_TYPE {
+                        function.child_node(PATH_EXPR)
+                    } else {
+                        Some(function)
+                    };
+                    if let Some(path) = path {
+                        self.resolution_function(scope, file, path);
+                    }
+                } else {
+                    queue(pending, scope, child);
+                }
+            }
             // A member following a call, parentheses or a cast (IEEE 1800 A.8.1).
             MEMBER_EXPR => self.result_member(scope, file, &child),
             CALL => {
@@ -7721,6 +8545,10 @@ impl Builder {
             PROPERTY_IF if is_constraint_foreach(&child) => {
                 let inner = self.constraint_loop(scope, file, &child);
                 queue(pending, inner, child);
+            }
+            TYPE_EXPR if self.wildcard_uses.is_none() => {
+                self.read_type_operand(scope, file, &child);
+                queue(pending, scope, child);
             }
             UNPACKED_DIMENSION => {
                 if let Some(path) = dimension_path(&child) {
@@ -7769,6 +8597,9 @@ impl Builder {
                     .unwrap_or_else(|| child.clone()),
                 ScopeKind::Covergroup,
             ),
+            // `default clocking cb;` declares nothing: it names a block,
+            // which may be declared after it (§14.11).
+            CLOCKING_DECL => self.default_clocking_reference(scope, file, &child),
             kind if opens_scope(kind) => {}
             // The block of a constraint declared outside its class is read in
             // the class (§18.5.1), once the declaration is bound to it.
@@ -7841,7 +8672,7 @@ impl Builder {
             .filter(|_| {
                 call.child_node(PATH_EXPR)
                     .and_then(|path| path.child_nodes(PATH_NAME).last())
-                    .is_some_and(|name| path::identifier_text(name.text()) == "randomize")
+                    .is_some_and(|name| identifier_key(name.text()) == "randomize")
             });
         let parsed_callee = call.child_node(PATH_EXPR).map(|path| path::parse(&path));
         let mut object = Vec::new();
@@ -8255,7 +9086,7 @@ impl Builder {
                 }
                 None => node,
             });
-            chain.push((rest, written, parenthesized));
+            chain.push((current.text_range(), rest, written, parenthesized));
             match inner {
                 Some(inner) if matches!(inner.kind(), MEMBER_EXPR | SELECT_EXPR) => current = inner,
                 other => break other,
@@ -8278,7 +9109,7 @@ impl Builder {
         let mut steps = Vec::new();
         let mut suffix = String::new();
         selects.written = text.clone();
-        for (rest, written, parenthesized) in chain.into_iter().rev() {
+        for (range, rest, written, parenthesized) in chain.into_iter().rev() {
             if let Some(paren) = &parenthesized {
                 selects.written.clone_from(paren);
                 suffix.clear();
@@ -8296,7 +9127,7 @@ impl Builder {
             let constraint = rest
                 .iter()
                 .find(|part| part.kind() == PATH_NAME)
-                .filter(|name| path::identifier_text(name.text()) == "randomize")
+                .filter(|name| identifier_key(name.text()) == "randomize")
                 .and(filter)
                 .filter(|_| iterator.is_none())
                 .filter(|filter| constraint_block(filter).is_some())
@@ -8305,10 +9136,11 @@ impl Builder {
                 // The member read, with what is written after it, is the
                 // receiver of the member that follows it.
                 let receiver = format!("{}{written}", selects.written);
-                let name_text = path::identifier_text(name.text());
+                let name_text = identifier_key(name.text());
                 randomize = name_text == "randomize";
                 let index_dimension = selects.iterator_index(name_text);
                 steps.push(ResultStep {
+                    expression_range: Some(range),
                     parenthesized,
                     segment: Segment {
                         text: name_text.to_owned(),
@@ -8435,6 +9267,26 @@ impl Builder {
         written: &str,
     ) -> Receiver {
         let callees = self.read_call(scope, file, call);
+        let signing =
+            signing_function_arguments(call).filter(|list| !self.operand_names_a_type(file, list));
+        if let Some(arguments) = signing {
+            let cast = CastValue {
+                text: call.text().to_owned(),
+                written: format!("a vector of `$bits{}` bits", arguments.text()),
+                ty: CastType::PackedVector,
+            };
+            let receivers = vec![ResultReceiver {
+                value: Some(Cursor::Builtin),
+                cast: Some(cast),
+                ..ResultReceiver::default()
+            }];
+            return (
+                written.to_owned(),
+                self.module_result_receivers(receivers, scope),
+                None,
+                ReceiverSelects::default(),
+            );
+        }
         let path = call.child_node(PATH_EXPR);
         if let Some(path) = &path {
             let parsed = path::parse(path);
@@ -8454,6 +9306,35 @@ impl Builder {
             callee,
             ReceiverSelects::default(),
         )
+    }
+
+    /// Whether the operand in `list`, already read, is a name that denotes
+    /// a type, which is no value of a signing function (IEEE 1800 §11.7):
+    /// the call then has no result to read a member of.
+    fn operand_names_a_type(&self, file: FileId, list: &SyntaxNode) -> bool {
+        let Some(path) = only_argument(list)
+            .and_then(ast::Arg::cast)
+            .and_then(|argument| argument.expr())
+            .and_then(|operand| operand.node().cloned())
+            .map(enclosed)
+            .filter(|node| node.kind() == PATH_EXPR)
+        else {
+            return false;
+        };
+        let target = self
+            .references
+            .iter()
+            .rev()
+            .find(|reference| reference.file == file && reference.node == path)
+            .and_then(|reference| reference.target);
+        matches!(target, Some(Target::Symbol(symbol)) if matches!(
+            self.symbols[symbol].kind,
+            SymbolKind::TypeParam { .. }
+                | SymbolKind::Typedef { .. }
+                | SymbolKind::Element(_)
+                | SymbolKind::Covergroup
+                | SymbolKind::Nettype
+        ))
     }
 
     /// A member after a parenthesized expression (IEEE 1800 A.8.1): the
@@ -8594,7 +9475,7 @@ impl Builder {
                 Some(CastValue {
                     text: written.clone(),
                     written: format!("`{spelling}`"),
-                    ty: Some(ty.clone()),
+                    ty: CastType::Named(ty.clone()),
                 })
             } else {
                 // A constant name before the apostrophe gives the vector width (§6.24.1).
@@ -8615,7 +9496,7 @@ impl Builder {
                         Some(CastValue {
                             text: written.clone(),
                             written: format!("a vector of `{spelling}` bits"),
-                            ty: None,
+                            ty: CastType::Builtin,
                         })
                     }
                     _ => None,
@@ -8636,7 +9517,7 @@ impl Builder {
                                 })
                                 .collect::<String>()
                         ),
-                        ty: None,
+                        ty: CastType::Builtin,
                     })
                 }
                 [SyntaxElement::Node(size)] if size.kind() == NUMBER => Some(CastValue {
@@ -8645,12 +9526,12 @@ impl Builder {
                         Some(token) => format!("a vector of `{}` bits", token.text()),
                         None => "a vector type".to_owned(),
                     },
-                    ty: None,
+                    ty: CastType::Builtin,
                 }),
                 [SyntaxElement::Node(size)] if size.kind() == PAREN_EXPR => Some(CastValue {
                     text: written.clone(),
                     written: "a vector type".to_owned(),
-                    ty: None,
+                    ty: CastType::Builtin,
                 }),
                 // A signing cast: the signedness written for the bits of
                 // the operand, as many as it holds (§6.24.1).
@@ -8662,7 +9543,7 @@ impl Builder {
                     Some(CastValue {
                         text: written.clone(),
                         written: vector,
-                        ty: None,
+                        ty: CastType::Builtin,
                     })
                 }
                 // `type ( ... )`: the type of the operand, which is not
@@ -8674,7 +9555,7 @@ impl Builder {
             .map(|cast| ResultReceiver {
                 value: Some(
                     cast.ty
-                        .as_ref()
+                        .named()
                         .and_then(TypeRef::symbol)
                         .map_or(Cursor::Builtin, Cursor::Symbol),
                 ),
@@ -9090,7 +9971,7 @@ impl Builder {
         let mut selected_type = None;
         let next = if let Some(dimension) = step.selects.index_dimension {
             let ty = selected_type.insert(if let Some(cast) = &cast {
-                cast.ty.as_ref().map_or_else(ValueMembers::default, |ty| {
+                cast.ty.named().map_or_else(ValueMembers::default, |ty| {
                     self.cast_type_members(ty, bindings, Some(dimension))
                 })
             } else if let Some(array) = symbol {
@@ -9114,20 +9995,22 @@ impl Builder {
                 }
             }
         } else if let Some(cast) = cast {
+            if matches!(cast.ty, CastType::PackedVector) {
+                let expression = step.expression_range.map_or(text, |range| {
+                    iapyx_syntax::text::slice(self.files[file].parse.source(), range)
+                });
+                self.error(
+                    file,
+                    segment.node.text_range(),
+                    cast.missing_member(&segment.text, expression),
+                );
+                return;
+            }
             let ty =
-                selected_type.insert(cast.ty.as_ref().map_or_else(ValueMembers::default, |ty| {
+                selected_type.insert(cast.ty.named().map_or_else(ValueMembers::default, |ty| {
                     self.cast_type_members(ty, bindings, None)
                 }));
-            self.cast_member(
-                &cast,
-                ty,
-                segment,
-                file,
-                text,
-                is_call,
-                step.selects.indices,
-                scope,
-            )
+            self.cast_member(&cast, ty, step, file, text, scope)
         } else if let Some(function) = symbol.filter(|&id| self.is_subprogram(id)) {
             // A method can omit its argument list (IEEE 1800 A.8.1).
             self.returned_member(
@@ -9213,7 +10096,7 @@ impl Builder {
         if receiver.enclosing.is_some() {
             return false;
         }
-        let cast_type = receiver.cast.as_ref().and_then(|cast| cast.ty.as_ref());
+        let cast_type = receiver.cast.as_ref().and_then(|cast| cast.ty.named());
         let array_type = cast_type.or_else(|| self.named_types.get(&symbol));
         let key_type = step
             .selects
@@ -9371,6 +10254,7 @@ impl Builder {
         }
         let members = match self.value_member(&ty, name, is_call, selects.indices) {
             Ok(cursor) => {
+                self.check_virtual_component(&ty, name, selects.indices, file, &segment.node, text);
                 self.note_randomized(&cursor, segment, file, ty.scope, false);
                 return Some(cursor);
             }
@@ -9436,21 +10320,23 @@ impl Builder {
     /// a value of the type the cast names, whose members are read as those
     /// of a value of the type are. A built-in type and a size have no
     /// member a name reads.
-    #[allow(clippy::too_many_arguments)]
     fn cast_member(
         &mut self,
         cast: &CastValue,
         ty: &ValueMembers,
-        segment: &Segment,
+        step: &ResultStep,
         file: FileId,
         text: &str,
-        is_call: bool,
-        receiver_indices: usize,
         written_in: ScopeId,
     ) -> Option<Cursor> {
+        let segment = &step.segment;
         let name = &segment.text;
-        let members = match self.value_member(ty, name, is_call, receiver_indices) {
-            Ok(cursor) => return Some(cursor),
+        let receiver_indices = step.selects.indices;
+        let members = match self.value_member(ty, name, step.call, receiver_indices) {
+            Ok(cursor) => {
+                self.check_virtual_component(ty, name, receiver_indices, file, &segment.node, text);
+                return Some(cursor);
+            }
             Err(members) => members,
         };
         let message = if let Some(enumeration) =
@@ -9464,10 +10350,7 @@ impl Builder {
                 self.enum_type_name(enumeration)
             )
         } else {
-            format!(
-                "`{}` casts to {}, which has no member `{name}` ({text})",
-                cast.text, cast.written
-            )
+            cast.missing_member(name, text)
         };
         self.error(file, segment.node.text_range(), message);
         None
@@ -10130,7 +11013,7 @@ impl Builder {
             let option = node
                 .first_token()
                 .map_or(String::new(), |token| token.text().to_owned());
-            let name = path::identifier_text(member.text());
+            let name = identifier_key(member.text());
             let spelled = format!("{option}.{name}");
             let allowed = option_levels(&option, name);
             if allowed.is_empty() {
@@ -10601,8 +11484,7 @@ impl Builder {
             SymbolKind::Element(element) => element,
             _ => unreachable!("a definition or a checker is a design element"),
         };
-        path::identifier(type_node)
-            .and_then(|name| self.definitions.get(&name).copied())
+        self.instance_definition(&path::parse(type_node))
             .map(element)
             .filter(|&element| self.elements[element].kind.is_instantiated())
             .or_else(|| {
@@ -10841,11 +11723,7 @@ impl Builder {
                     .map(|&symbol| self.symbols[symbol].name.as_str())
             })
             .collect();
-        let matches = Rc::new(match_connections(
-            &connections,
-            &ports,
-            path::identifier_text,
-        ));
+        let matches = Rc::new(match_connections(&connections, &ports, identifier_key));
         self.connection_matches.insert(key, Rc::clone(&matches));
         Some(matches)
     }
@@ -10974,6 +11852,70 @@ impl Builder {
             .copied()
     }
 
+    /// `::` selects a type through `class`, named by the segment `prefix` of
+    /// the path at `node`; `written` is what that segment names. While it,
+    /// a typedef it stands for or the class is an incomplete forward type,
+    /// which each is before its definition, only a typedef declaration may
+    /// do that (IEEE 1800 §6.18).
+    fn incomplete_type_prefix(
+        &mut self,
+        written: Option<SymbolId>,
+        class: ElementId,
+        prefix: &path::Segment,
+        node: &SyntaxNode,
+        file: FileId,
+        parsed: &Path,
+    ) {
+        if self.wildcard_uses.is_some() {
+            return;
+        }
+        let range = node.text_range();
+        // Typedef declarations do not nest, so only the last one to start
+        // before the path, which its keyword does, can hold it.
+        let in_typedef = self
+            .typedef_ranges
+            .range(..(file, range.start, range.start))
+            .next_back()
+            .is_some_and(|&(holder, _, end)| holder == file && range.end <= end);
+        if in_typedef {
+            return;
+        }
+        let used = Use::at(file, node);
+        let incomplete = |symbol: &SymbolId| {
+            let definition = &self.symbols[*symbol];
+            self.forward_typedefs.contains_key(symbol)
+                && used < Use::at(definition.file, &definition.node)
+        };
+        // The class of a typedef is complete no sooner than each typedef
+        // that leads to it.
+        let mut visited = BTreeSet::new();
+        let aliases = std::iter::successors(written, |symbol| {
+            matches!(self.symbols[*symbol].kind, SymbolKind::Typedef { .. })
+                .then(|| self.named_types.get(symbol)?.symbol())
+                .flatten()
+        })
+        .take_while(|&symbol| visited.insert(symbol));
+        let Some(symbol) = aliases
+            .chain(self.class_symbol(self.elements[class].scope))
+            .find(incomplete)
+        else {
+            return;
+        };
+        let range = prefix.node.text_range();
+        let message = format!(
+            "`{}` is an incomplete forward type before its definition, so only a typedef declaration may select a type with `::` through it ({parsed}) (§6.18)",
+            self.symbols[symbol].name
+        );
+        // A path is read once for each instance and specialization.
+        let reported = self
+            .diagnostics
+            .iter()
+            .any(|seen| seen.file == file && seen.range == range && seen.message == message);
+        if !reported {
+            self.error(file, range, message);
+        }
+    }
+
     /// A class name may resolve to its declaration or to its qualified scope.
     fn require_type(&self, target: Target) -> Result<(), &'static str> {
         match target {
@@ -11000,13 +11942,27 @@ impl Builder {
         let Some(arg) = list.child_node(ARG) else {
             return;
         };
-        if Self::type_data(&arg).is_some_and(|ty| ty.child_node(CLASS_TYPE).is_some()) {
-            if let Some(ty) = self.check_type_value(scope, file, &arg) {
-                self.class_type_uses
-                    .insert(source_loc(file, &arg), (scope, ty));
+        self.read_type_operand(scope, file, &arg);
+    }
+
+    /// Both a type reference (§6.23) and a type-query system call (§20.6)
+    /// admit a data type or an expression in the scope of the operand.
+    fn read_type_operand(&mut self, scope: ScopeId, file: FileId, operand: &SyntaxNode) {
+        let at = source_loc(file, operand);
+        if self
+            .class_type_uses
+            .get(&at)
+            .is_some_and(|(read_in, _)| *read_in == scope)
+        {
+            return;
+        }
+        if Self::type_data(operand).is_some_and(|ty| ty.child_node(CLASS_TYPE).is_some()) {
+            if let Some(ty) = self.check_type_value(scope, file, operand) {
+                self.class_type_uses.insert(at, (scope, ty));
             }
-        } else if let Some(path) = ast::Arg::from_syntax(arg)
-            .expr()
+        } else if let Some(path) = operand
+            .child_node(EXPR)
+            .and_then(ast::expr_of)
             .and_then(|expr| expression_path(&expr))
         {
             self.actual_uses
@@ -11424,7 +12380,26 @@ impl Builder {
         file: FileId,
         argument: &SyntaxNode,
     ) -> Option<TypeActual> {
+        // A type reference with a data-type operand denotes that very type
+        // (§6.23). Preserve the operand's actuals when this argument is
+        // forwarded through another class or module parameter.
         let data_type = Self::type_data(argument);
+        let query = argument
+            .child_node(EXPR)
+            .or_else(|| {
+                data_type
+                    .clone()
+                    .filter(|ty| ty.child_node(DIMENSION).is_none())
+            })
+            .and_then(|parent| parent.child_node(TYPE_EXPR));
+        if let Some(query) = query.filter(|query| Self::type_data(query).is_some()) {
+            let actual = self.type_override(scope, file, &query)?;
+            if let TypeActual::Read(ty) = &actual {
+                self.class_type_uses
+                    .insert(source_loc(file, &query), (scope, ty.clone()));
+            }
+            return Some(actual);
+        }
         let actual = match self.type_actual_path(file, argument) {
             Ok(Some(path)) => path,
             Ok(None) => {
@@ -11835,13 +12810,40 @@ impl Builder {
         for select in node.child_nodes(SELECT) {
             self.walk(scope, file, &select);
         }
-        let (_, calls) = self.reference_path(scope, file, node.clone(), usage, predicate);
+        let reported = self.diagnostics.len();
+        let (target, calls) = self.reference_path(scope, file, node.clone(), usage, predicate);
+        if self.diagnostics.len() == reported {
+            self.check_nettype_name(file, &node, target);
+        }
         // The specialization check reads type actuals. The ordinary walk
         // reads value actuals and any nested expressions in the caller.
         for assignment in node.child_nodes(PARAM_VALUE_ASSIGNMENT) {
             self.walk(scope, file, &assignment);
         }
         calls
+    }
+
+    /// A nettype name is neither a value nor a data type (IEEE 1800
+    /// §6.6.7), so an expression that names one is reported, the operand of
+    /// a type query or a cast included. A declaration's type is read
+    /// elsewhere.
+    fn check_nettype_name(&mut self, file: FileId, node: &SyntaxNode, target: Option<Target>) {
+        let Some(Target::Symbol(symbol) | Target::Member(symbol)) = target else {
+            return;
+        };
+        if self.symbols[symbol].kind != SymbolKind::Nettype {
+            return;
+        }
+        let parsed = path::parse(node);
+        let range = parsed
+            .segments
+            .last()
+            .map_or(node.text_range(), |segment| segment.node.text_range());
+        let message = format!(
+            "`{}` is a net type, not a value or a data type (§6.6.7)",
+            self.symbols[symbol].name
+        );
+        self.error(file, range, message);
     }
 
     /// Resolve the path itself after its select expressions have been read.
@@ -11897,6 +12899,7 @@ impl Builder {
                     }
                     receiver.push_str(&written);
                     steps.push(ResultStep {
+                        expression_range: None,
                         parenthesized: None,
                         segment: segment.clone(),
                         selects,
@@ -12549,6 +13552,7 @@ impl Builder {
             .enumerate()
             .skip(first)
             .map(|(index, segment)| ResultStep {
+                expression_range: None,
                 segment: segment.clone(),
                 parenthesized: None,
                 selects: if index == first {
@@ -13205,6 +14209,10 @@ impl Builder {
                         }
                         _ => None,
                     };
+                    let written = match &current {
+                        Cursor::Symbol(id) => Some(*id),
+                        _ => None,
+                    };
                     let stepped = self.step_scope(
                         qualifier,
                         segment,
@@ -13291,6 +14299,9 @@ impl Builder {
                             _ => false,
                         });
                         if selects_type {
+                            self.incomplete_type_prefix(
+                                written, class, previous, node, file, parsed,
+                            );
                             if !current_specialization {
                                 self.bind_scope_type_defaults(class, &mut scope_arguments);
                                 self.bind_class_bases(
@@ -13597,6 +14608,7 @@ impl Builder {
             ..ResultReceiver::default()
         };
         let step = ResultStep {
+            expression_range: None,
             segment: segment.clone(),
             parenthesized: None,
             selects: ReceiverSelects::after(&previous.text, &previous.selects),
@@ -13630,6 +14642,7 @@ impl Builder {
             .map(|(index, segment)| {
                 let previous = &parsed.segments[index - 1];
                 ResultStep {
+                    expression_range: None,
                     segment: segment.clone(),
                     parenthesized: None,
                     selects: ReceiverSelects::after(&previous.text, &previous.selects),
@@ -16264,6 +17277,7 @@ impl Builder {
                     (self.symbols[id].kind.as_str(), members)
                 }
                 SymbolKind::Covergroup => ("a covergroup type", self.symbols[id].members),
+                SymbolKind::Nettype => ("a net type", self.symbols[id].members),
                 SymbolKind::Element(id) if self.elements[id].kind == ElementKind::Class => {
                     ("a class", Some(self.elements[id].scope))
                 }
@@ -16314,14 +17328,7 @@ impl Builder {
         if let Some(receiver) = self
             .receiver_class(written_in)
             .filter(|&class| self.derives_from(class, owner))
-            .filter(|_| {
-                let at = segment.node.text_range().start;
-                !self
-                    .static_property_ranges
-                    .range((file, 0.into())..=(file, at))
-                    .next_back()
-                    .is_some_and(|(_, &end)| at < end)
-            })
+            .filter(|_| !self.in_static_property(file, &segment.node))
         {
             if let Some((qualifier, arguments)) = qualifier {
                 if self.in_generic_class(self.elements[owner].scope) && self.wildcard_uses.is_none()
@@ -16510,7 +17517,7 @@ impl Builder {
                         return Ok(());
                     }
                     return Err(format!(
-                        "the initializer of the static property `{}`",
+                        "{STATIC_INITIALIZER} `{}`",
                         ast::DeclItem::from_syntax(property.clone())
                             .name()
                             .unwrap_or_default()
@@ -16563,9 +17570,38 @@ impl Builder {
             .find(|&id| self.scopes[id].kind == ScopeKind::Class)
     }
 
-    /// A static method has no object of its class, so a property or a
-    /// method of the class that is not static is read or called through an
-    /// object only (IEEE 1800 §8.10). By name, after `::`, after `this` and
+    /// The initializer of a static property a name is written in, as a
+    /// diagnostic names it (IEEE 1800 §8.9). `None` anywhere else, the
+    /// dimensions of the property included.
+    fn static_initializer(
+        &self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+    ) -> Option<String> {
+        // Few names are written in such a declaration: look no further
+        // for the rest.
+        if !self.in_static_property(file, node) {
+            return None;
+        }
+        self.object_of_class(scope, file, &self.nodes_around(scope, file, node))
+            .err()
+            .filter(|without| without.starts_with(STATIC_INITIALIZER))
+    }
+
+    /// Whether a name is written in the declaration of a static property.
+    fn in_static_property(&self, file: FileId, node: &SyntaxNode) -> bool {
+        let at = node.text_range().start;
+        self.static_property_ranges
+            .range((file, 0.into())..=(file, at))
+            .next_back()
+            .is_some_and(|(_, &end)| at < end)
+    }
+
+    /// A static method has no object of its class, and a static property is
+    /// part of none, so a property or a method of the class that is not
+    /// static is read or called there through an object only (IEEE 1800
+    /// §8.9, §8.10). By name, after `::`, after `this` and
     /// after `super`, such a member is reported at the name, `text` being
     /// what the name is written as. Returns whether it was reported.
     fn check_static_method_member(
@@ -16579,7 +17615,11 @@ impl Builder {
         let Some(owner) = self.object_member_class(symbol) else {
             return false;
         };
-        let Some((method, _)) = self.static_method(written_in) else {
+        let Some(without) = self
+            .static_method(written_in)
+            .map(|(method, _)| format!("the static method `{}`", self.symbols[method].name))
+            .or_else(|| self.static_initializer(written_in, file, node))
+        else {
             return false;
         };
         let declared = &self.symbols[symbol];
@@ -16590,12 +17630,11 @@ impl Builder {
         };
         let member = &declared.name;
         let owner = &self.elements[owner].name;
-        let method = &self.symbols[method].name;
         self.error(
             file,
             node.text_range(),
             format!(
-                "`{member}` is a {what} of the class `{owner}` that is not static, so the static method `{method}` does not {verb} it without an object ({text})"
+                "`{member}` is a {what} of the class `{owner}` that is not static, so {without} does not {verb} it without an object ({text})"
             ),
         );
         true
@@ -16978,7 +18017,7 @@ impl Builder {
                 let members = declaration.members.filter(|&scope| {
                     !matches!(
                         self.scopes[scope].kind,
-                        ScopeKind::Function | ScopeKind::Task
+                        ScopeKind::Function | ScopeKind::Task | ScopeKind::Clocking
                     )
                 });
                 match members {
@@ -17440,7 +18479,8 @@ impl Builder {
             Cursor::Builtin => Some(Cursor::Builtin),
             Cursor::CoverageOption(type_option, level) => {
                 let option = if type_option { "type_option" } else { "option" };
-                if option_levels(option, path::identifier_text(&segment.text)).is_empty() {
+                let levels = option_levels(option, &segment.text);
+                if levels.is_empty() {
                     self.error(
                         file,
                         segment.node.text_range(),
@@ -17453,7 +18493,7 @@ impl Builder {
                     );
                     return None;
                 }
-                if !option_levels(option, path::identifier_text(&segment.text)).contains(&level) {
+                if !levels.contains(&level) {
                     self.error(
                         file,
                         segment.node.text_range(),
@@ -17968,6 +19008,14 @@ impl Builder {
                 return Some(Cursor::Builtin);
             }
             Ok(cursor) => {
+                self.check_virtual_component(
+                    &ty,
+                    &segment.text,
+                    selects.indices,
+                    file,
+                    &segment.node,
+                    text,
+                );
                 self.note_randomized(&cursor, segment, file, ty.scope, held);
                 return Some(cursor);
             }
@@ -18320,8 +19368,7 @@ impl Builder {
         let class_method = call && matches!(name, "strlen" | "puts");
         let recognized = match members {
             None => {
-                let bare_string_method =
-                    matches!(method, Some(method @ Method::String(_)) if !method.takes_arguments());
+                let bare_string_method = matches!(method, Some(method @ Method::String(_)) if !method.takes_arguments(&crate::typing::data_type::DataType::String));
                 builtin_call
                     || array_method
                     || bare_string_method

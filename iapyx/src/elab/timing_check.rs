@@ -20,7 +20,7 @@ use super::{expr, Ctx, Elaborator};
 use crate::design::{
     BinaryOp, Callee, Code, Edge, EdgeTransition, Element, ExprId, ExprKind, Loc, ObjKind,
     ObjectId, Section, Select, SubroutineKind, TimingCheck, TimingCheckArgument as Argument,
-    TimingCheckEdge, TimingCheckEvent, TimingCheckKind, UnaryOp,
+    TimingCheckCondition, TimingCheckEdge, TimingCheckEvent, TimingCheckKind, UnaryOp,
 };
 use crate::typing::system::takes_value;
 
@@ -318,7 +318,16 @@ impl Elaborator<'_> {
         let value = self.argument_value(written)?;
         let signal = self.check_signal(ctx, &value, End::Event)?;
         let condition = match written.condition() {
-            Some(condition) => Some(self.check_condition(ctx, kind, argument, &condition)?),
+            Some(written) => {
+                let expr = self.check_condition(ctx, kind, argument, &written)?;
+                if let Some(test) = self.scalar_condition(expr, &written) {
+                    self.builder
+                        .specify_facts()
+                        .timing_conditions
+                        .insert(expr, test);
+                }
+                Some(expr)
+            }
             None => None,
         };
         Some(TimingCheckEvent {
@@ -326,6 +335,54 @@ impl Elaborator<'_> {
             signal,
             condition,
         })
+    }
+
+    /// Recognize the scalar forms of §31.7 while the spelling of the
+    /// constant is available. Any other expression is itself the signal.
+    fn scalar_condition(&self, expr: ExprId, written: &SyntaxNode) -> Option<TimingCheckCondition> {
+        use BinaryOp::{CaseEq, CaseNe, Eq, Ne};
+        match self.design().expr(expr).kind {
+            ExprKind::Unary {
+                op: UnaryOp::BitNot,
+                operand,
+            } => Some(TimingCheckCondition {
+                signal: operand,
+                active: Bit::Zero,
+                unknown_enables: false,
+            }),
+            ExprKind::Binary {
+                op: op @ (Eq | Ne | CaseEq | CaseNe),
+                lhs,
+                ..
+            } => {
+                let mut outer = written.clone();
+                while matches!(outer.kind(), EXPR | PAREN_EXPR) {
+                    outer = outer.child_after_attributes()?;
+                }
+                let ast::Expr::Node(ast::ExprKind::Number(number)) =
+                    ast::all_exprs(outer).nth(1)?
+                else {
+                    return None;
+                };
+                let digit = match (number.size(), number.base(), number.digits()) {
+                    (None, None, None) => number.text().trim(),
+                    (None | Some("1"), Some("'b" | "'B"), Some(digit)) => digit,
+                    _ => return None,
+                };
+                let one = match digit {
+                    "0" => false,
+                    "1" => true,
+                    _ => return None,
+                };
+                let high = one == matches!(op, Eq | CaseEq);
+                Some(TimingCheckCondition {
+                    signal: lhs,
+                    active: if high { Bit::One } else { Bit::Zero },
+                    unknown_enables: matches!(op, Eq | Ne),
+                })
+            }
+            _ => None,
+        }
     }
 
     /// A signal a check names, `clk`, `d[1]` or `d[3:0]` (IEEE 1800 A.7.3).
@@ -482,6 +539,7 @@ impl Elaborator<'_> {
         if !self.is_read(lowered) {
             return None;
         }
+        self.record_condition(lowered, value);
         let systemverilog = value.language().is_systemverilog();
         let Some(found) = self.without_value(lowered, systemverilog) else {
             return Some(lowered);
@@ -590,20 +648,35 @@ impl Elaborator<'_> {
                     self.computed(operand, systemverilog)?;
                 }
             }
-            ExprKind::Select { base, select } => {
-                let given = self.gives(*base, systemverilog)?;
-                // The base comes first, and the rest are indices and widths.
-                for index in found.operands().into_iter().skip(1) {
-                    self.computed(index, systemverilog)?;
+            ExprKind::Select { .. } => {
+                // A chain of selects is read from its base outwards: the
+                // base comes first, then each index and width, without a
+                // frame per select.
+                let mut selects = Vec::new();
+                let mut base = expr;
+                while let ExprKind::Select {
+                    base: inner,
+                    select,
+                } = &design.expr(base).kind
+                {
+                    selects.push((base, *inner, select));
+                    base = *inner;
                 }
-                return match (given, select) {
-                    (Gives::Value, _) => Ok(given),
-                    (Gives::Events(0), _) => Err(self.no_value(*base)),
-                    (Gives::Events(dimensions), Select::Bit(_)) => {
-                        Ok(Gives::Events(dimensions - 1))
+                let mut given = self.gives(base, systemverilog)?;
+                for (select_expr, inner, select) in selects.into_iter().rev() {
+                    for index in design.expr(select_expr).operands().into_iter().skip(1) {
+                        self.computed(index, systemverilog)?;
                     }
-                    (Gives::Events(_), _) => Ok(given),
-                };
+                    given = match (given, select) {
+                        (Gives::Value, _) => Ok(given),
+                        (Gives::Events(0), _) => Err(self.no_value(inner)),
+                        (Gives::Events(dimensions), Select::Bit(_)) => {
+                            Ok(Gives::Events(dimensions - 1))
+                        }
+                        (Gives::Events(_), _) => Ok(given),
+                    }?;
+                }
+                return Ok(given);
             }
             ExprKind::Call { callee, args } => return self.call_gives(callee, args, systemverilog),
         }

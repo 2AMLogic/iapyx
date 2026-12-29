@@ -11,6 +11,10 @@ for the project status.
 - **`sdf`** reads SDF 3.0 files into typed delay and timing-check tables;
   nothing annotates a design with them yet. See its
   [coverage](../docs/gate-level.md#sdf-reader-coverage).
+- **`memfile`** reads the files of `$readmemb` and `$readmemh` into the writes
+  they make, and writes the words of a memory as `$writememb` and
+  `$writememh` do; nothing executes the tasks yet. See
+  [memory files](../docs/memory-files.md).
 - **`names`** resolves scopes, package imports and exports, hierarchical
   names, and interfaces and modports over the syntax tree. It records
   resolved references and reports unresolved names with source locations.

@@ -153,19 +153,25 @@ pub fn escaped_cells(line: &str) -> Vec<String> {
     cells
 }
 
-fn is_separator(line: &str) -> bool {
-    let trimmed = line.trim();
-    if !trimmed.starts_with('|') {
-        return false;
-    }
-    let found = cells(trimmed);
-    !found.is_empty()
-        && found.iter().all(|cell| {
+/// Whether the cells of a row are those of the separator of a table: at
+/// least one cell, none empty, and each of `-` and `:` alone. How the
+/// cells are read from the line is left to the caller.
+pub fn is_separator_row(cells: &[String]) -> bool {
+    !cells.is_empty()
+        && cells.iter().all(|cell| {
             !cell.is_empty()
                 && cell
                     .chars()
                     .all(|character| character == '-' || character == ':')
         })
+}
+
+fn is_separator(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('|') {
+        return false;
+    }
+    is_separator_row(&cells(trimmed))
 }
 
 pub fn tables(md: &str) -> Vec<Table> {

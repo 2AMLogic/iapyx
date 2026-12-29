@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 use crate::diagnostic::{Diagnostic, Diagnostics, Severity};
 use crate::directive;
-use crate::expr;
 use crate::macros::{tokenize, ItemKind, Macro, Param, Traced};
 use crate::scan::{self, Cursor};
 use crate::source::{Expansion, ExpansionId, FileId, Origin, SourceMap, Sources, Span};
@@ -36,10 +35,6 @@ const CLOSERS: &[&str] = &[
     "endchecker",
 ];
 const CONDITIONALS: &[&str] = &["ifdef", "ifndef", "elsif", "else", "endif"];
-const OPERATORS: &[&str] = &[
-    "<<<", ">>>", "&&", "||", "==", "!=", "<=", ">=", "<<", ">>", "~&", "~|", "~^", "^~", "!", "~",
-    "+", "-", "*", "/", "%", "&", "|", "^", "<", ">",
-];
 
 /// Reads a file the sources name.
 pub trait Loader {
@@ -193,13 +188,10 @@ struct Level {
     /// the enclosing one for text being expanded inside it.
     expansion: Option<ExpansionId>,
     /// Whether the text is the body of that expansion, against the
-    /// arguments of its use or an expression being expanded inside it.
+    /// arguments of its use.
     own: bool,
     /// The origins of the text, for anything that is not a file.
     traced: Option<Traced>,
-    /// The output length when the level was entered, to see whether it
-    /// produced anything.
-    mark: usize,
     /// The whole macro use that produced the level.
     site: Origin,
 }
@@ -231,9 +223,10 @@ struct Engine<'a> {
     segments: Vec<(usize, Origin)>,
     stack: Vec<Level>,
     conds: Vec<Cond>,
-    /// A space to put before the next thing written, where a directive or an
-    /// empty expansion was removed.
-    pending: Option<Origin>,
+    /// A space to put before the next thing written, where a directive was
+    /// removed, and whether a selected conditional branch starts there. An
+    /// empty expansion owes none: both references join its neighbours.
+    pending: Option<(Origin, bool)>,
     /// How many macro strings `" are open.
     string_depth: u32,
     string_open: Origin,
@@ -334,7 +327,6 @@ impl<'a> Engine<'a> {
             expansion: None,
             own: false,
             traced: None,
-            mark: self.out.len(),
             site: Origin {
                 span: Span::new(file, 0, 0),
                 expansion: None,
@@ -509,14 +501,16 @@ impl<'a> Engine<'a> {
     fn emit_verbatim(&mut self, text: &str, origin: Origin) {
         if self.string_depth == 0 {
             // White space would end the escaped identifier the text
-            // continues.
-            if self.escaped
-                || text.bytes().any(|byte| byte == b'\n')
-                || text.bytes().all(scan::is_space_or_newline)
-            {
+            // continues. Text that begins with white space separates itself.
+            // A line break further on does not separate the first token of a
+            // selected branch from the one before its group; elsewhere it
+            // cancels the space.
+            if self.escaped || text.bytes().next().is_some_and(scan::is_space_or_newline) {
                 self.pending = None;
-            } else if let Some(origin) = self.pending.take() {
-                self.push_raw(" ", origin);
+            } else if let Some((origin, branch)) = self.pending.take() {
+                if branch || !text.contains('\n') {
+                    self.push_raw(" ", origin);
+                }
             }
         }
         self.push_raw(text, origin);
@@ -595,11 +589,7 @@ impl<'a> Engine<'a> {
     }
 
     fn pop_level(&mut self) {
-        if let Some(level) = self.stack.pop() {
-            if level.expansion.is_some() && self.out.len() == level.mark && !self.skipping() {
-                self.pending = Some(level.site);
-            }
-        }
+        self.stack.pop();
     }
 
     fn skip_step(&mut self) {
@@ -794,7 +784,7 @@ impl<'a> Engine<'a> {
     fn finish(&mut self, cursor: &mut Cursor, origin: Origin) {
         self.end_directive(cursor);
         self.emit_newlines(cursor.lines, origin);
-        self.pending = Some(origin);
+        self.pending = Some((origin, false));
         self.set_pos(cursor);
     }
 
@@ -1099,46 +1089,64 @@ impl<'a> Engine<'a> {
         self.finish(cursor, origin);
     }
 
+    /// Reads the macro name of an `ifdef, `ifndef or `elsif and returns
+    /// whether the condition holds (IEEE 1800-2017 §22.6).
+    fn read_condition(
+        &mut self,
+        name: &str,
+        cursor: &mut Cursor,
+        origin: Origin,
+        active: bool,
+    ) -> Option<bool> {
+        // In skipped text only the nesting of the group matters, and
+        // a block comment there is skipped whole, as the text around
+        // it is: both references keep the group either way.
+        let skip = |cursor: &mut Cursor<'_>| {
+            if active {
+                cursor.skip_blank();
+            } else {
+                cursor.skip_blank_whole_comments();
+            }
+        };
+        skip(cursor);
+        let selected = cursor
+            .identifier()
+            .map(|id| self.defined(id) != (name == "ifndef"));
+        if active && selected.is_none() {
+            self.error(origin, format!("`{name}` needs a macro name"));
+            Self::to_line_end(cursor);
+        }
+        let after_name = cursor.pos;
+        skip(cursor);
+        let has_separator = cursor.pos > after_name;
+        self.end_directive(cursor);
+        self.emit_newlines(cursor.lines, origin);
+        self.set_pos(cursor);
+        if active && selected == Some(true) && cursor.lines == 0 && cursor.peek() != Some(b'\n') {
+            if has_separator {
+                // This space belongs to the selected branch. Write it before
+                // another directive can replace the pending separator.
+                self.emit(" ", self.tick_origin(after_name));
+            } else {
+                self.pending = Some((origin, true));
+            }
+        }
+        selected
+    }
+
     fn conditional(&mut self, name: &str, cursor: &mut Cursor, origin: Origin) {
         let active_before = !self.skipping();
         match name {
             "ifdef" | "ifndef" => {
-                // In skipped text only the nesting of the group matters, and
-                // a block comment there is skipped whole, as the text around
-                // it is: both references keep the group either way.
-                let skip = |cursor: &mut Cursor<'_>| {
-                    if active_before {
-                        cursor.skip_blank();
-                    } else {
-                        cursor.skip_blank_whole_comments();
-                    }
-                };
-                skip(cursor);
-                match cursor.identifier() {
-                    None => {
-                        if active_before {
-                            self.error(origin, format!("`{name}` needs a macro name"));
-                            Self::to_line_end(cursor);
-                        }
-                    }
-                    Some(macro_name) => {
-                        let on = self.defined(macro_name) != (name == "ifndef");
-                        self.conds.push(Cond {
-                            parent_active: active_before,
-                            active: active_before && on,
-                            taken: on,
-                            in_else: false,
-                            tick: origin,
-                        });
-                        if active_before {
-                            self.pending = Some(origin);
-                        }
-                    }
+                if let Some(on) = self.read_condition(name, cursor, origin, active_before) {
+                    self.conds.push(Cond {
+                        parent_active: active_before,
+                        active: active_before && on,
+                        taken: on,
+                        in_else: false,
+                        tick: origin,
+                    });
                 }
-                skip(cursor);
-                self.end_directive(cursor);
-                self.emit_newlines(cursor.lines, origin);
-                self.set_pos(cursor);
             }
             "elsif" => {
                 let Some(top) = self.conds.last().copied() else {
@@ -1154,31 +1162,21 @@ impl<'a> Engine<'a> {
                 if top.in_else && active_before {
                     self.error(origin, "`elsif` after `else`");
                 }
-                if top.parent_active && !top.taken {
-                    let raw = self.expression(cursor);
-                    self.end_directive(cursor);
-                    self.set_pos(cursor);
-                    self.emit_newlines(cursor.lines, origin);
-                    let value = self
-                        .expand_captured(raw)
-                        .and_then(|text| expr::evaluate(&text, &|name| self.defined(name)));
-                    match value {
-                        Ok(value) => {
-                            let top = self.conds.last_mut().expect("a condition");
-                            top.active = value;
-                            top.taken |= value;
-                        }
-                        Err(message) => {
-                            self.conds.last_mut().expect("a condition").active = false;
-                            self.error(origin, format!("in this `elsif`: {message}"));
-                        }
+                // A sibling of a branch already taken still needs its name.
+                // Only peek: the line belongs to the skipped branch.
+                if top.parent_active && top.taken {
+                    let mut peek = Cursor::new(cursor.text, cursor.pos);
+                    peek.skip_blank();
+                    if peek.identifier().is_none() {
+                        self.error(origin, "`elsif` needs a macro name");
                     }
-                } else {
-                    self.conds.last_mut().expect("a condition").active = false;
                 }
-                if !self.skipping() {
-                    self.pending = Some(origin);
-                }
+                let on = top.parent_active
+                    && !top.taken
+                    && self.read_condition(name, cursor, origin, true) == Some(true);
+                let top = self.conds.last_mut().expect("a condition");
+                top.active = on;
+                top.taken |= on;
             }
             "else" => {
                 let repeated = match self.conds.last_mut() {
@@ -1197,7 +1195,7 @@ impl<'a> Engine<'a> {
                     self.error(origin, "`else` after `else`");
                 }
                 if !self.skipping() {
-                    self.pending = Some(origin);
+                    self.pending = Some((origin, true));
                 }
             }
             _ => {
@@ -1205,7 +1203,7 @@ impl<'a> Engine<'a> {
                     self.error(origin, "`endif` without a matching `ifdef` or `ifndef`");
                 }
                 if !self.skipping() {
-                    self.pending = Some(origin);
+                    self.pending = Some((origin, false));
                 }
             }
         }
@@ -1213,88 +1211,6 @@ impl<'a> Engine<'a> {
 
     fn defined(&self, name: &str) -> bool {
         self.macros.contains_key(name) || name == "__FILE__" || name == "__LINE__"
-    }
-
-    /// Reads the constant expression of an `elsif` as written, up to the
-    /// first text that cannot continue it, which is a block comment that is
-    /// not closed on the directive's line. The cursor's line breaks are the
-    /// caller's to emit.
-    fn expression(&mut self, cursor: &mut Cursor) -> Traced {
-        let text = cursor.text.to_owned();
-        let mut raw = Traced::default();
-        cursor.skip_blank();
-        loop {
-            if cursor.at_line_end() {
-                break;
-            }
-            let start = cursor.pos;
-            let rest = &text[start..];
-            let byte = rest.as_bytes()[0];
-            if scan::is_space(byte) {
-                cursor.pos += 1;
-                continue;
-            }
-            if scan::comment_len(rest).is_some() {
-                if scan::block_comment_past_line(rest).is_some() {
-                    break;
-                }
-                cursor.skip_comment();
-                continue;
-            }
-            let length = match byte {
-                b'`' => {
-                    let Some(name_length) = rest[1..]
-                        .bytes()
-                        .next()
-                        .filter(|&b| scan::is_ident_start(b))
-                        .map(|_| scan::identifier_len(&rest[1..]))
-                    else {
-                        break;
-                    };
-                    let mut end = start + 1 + name_length;
-                    let mut probe = Cursor::new(&text, end);
-                    probe.skip_blank_lines();
-                    if probe.peek() == Some(b'(') {
-                        probe.bump();
-                        let _ = self.arguments(&mut probe);
-                        end = probe.pos;
-                    }
-                    Some(end - start)
-                }
-                b'"' => Some(scan::string_len(rest).0),
-                b'0'..=b'9' | b'\'' => Some(number_len(rest)),
-                b if scan::is_ident_start(b) => Some(scan::identifier_len(rest)),
-                b'(' | b')' => Some(1),
-                _ => OPERATORS
-                    .iter()
-                    .find(|op| rest.starts_with(**op))
-                    .map(|op| op.len()),
-            };
-            let Some(length) = length else {
-                break;
-            };
-            cursor.lines += scan::count_newlines(&rest[..length]);
-            cursor.pos = start + length;
-            for (range, origin) in self.run_origins(start, cursor.pos) {
-                raw.push(&text[range], origin);
-            }
-        }
-        raw
-    }
-
-    fn expand_captured(&mut self, raw: Traced) -> Result<String, String> {
-        let site = raw.origin_at(0);
-        let level = Level {
-            text: Arc::from(raw.text.as_str()),
-            pos: 0,
-            file: None,
-            expansion: self.current_expansion(),
-            own: false,
-            traced: Some(raw),
-            mark: self.out.len(),
-            site,
-        };
-        Ok(self.capture(level, true).text)
     }
 
     /// Runs the engine over `level` until it is exhausted and returns what it
@@ -1454,7 +1370,6 @@ impl<'a> Engine<'a> {
             expansion: Some(enclosing),
             own: false,
             traced: Some(argument.clone()),
-            mark: self.out.len(),
             site: argument.origin_at(0),
         };
         let mut expanded = self.capture(level, true);
@@ -1596,7 +1511,6 @@ impl<'a> Engine<'a> {
             expansion: Some(expansion),
             own: true,
             traced: Some(traced),
-            mark: self.out.len(),
             site,
         }
     }
@@ -1622,12 +1536,11 @@ impl<'a> Engine<'a> {
         let mut cursor = Cursor::new(&text, self.top_pos());
         let Some((traced, site, expansion)) = self.expand_use(name, &mut cursor, origin) else {
             self.set_pos(&cursor);
-            self.pending = Some(origin);
+            self.pending = Some((origin, false));
             return;
         };
         self.set_pos(&cursor);
         if traced.text.is_empty() {
-            self.pending = Some(site);
             return;
         }
         self.push_level(self.expansion_level(traced, site, expansion));
@@ -1726,7 +1639,6 @@ impl<'a> Engine<'a> {
                 expansion: None,
                 own: false,
                 traced: None,
-                mark: self.out.len(),
                 site: origin,
             });
         }
@@ -1839,10 +1751,4 @@ fn argument_plain_len(text: &str) -> usize {
             ) && !scan::is_space_or_newline(byte)
         })
         .count()
-}
-
-/// The length of the number literal at the start of `text`: as many bytes
-/// as the evaluation of an `elsif` expression reads as one number.
-pub(crate) fn number_len(text: &str) -> usize {
-    scan::number_span(text).end
 }

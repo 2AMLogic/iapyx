@@ -13,7 +13,8 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{Diagnostic, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
-use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType};
+use crate::format::{self, Argument};
+use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, VectorType};
 use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
 use crate::typing::expr::{integral_bits, real_of};
 use crate::typing::value::{convert_bits, Value};
@@ -298,7 +299,7 @@ pub(crate) fn takes_value(name: &str, index: usize) -> bool {
 }
 
 /// The functions a constant expression may call.
-const FUNCTIONS: [&str; 44] = [
+const FUNCTIONS: [&str; 45] = [
     "signed",
     "unsigned",
     "bits",
@@ -343,6 +344,7 @@ const FUNCTIONS: [&str; 44] = [
     "onehot0",
     "isunknown",
     "countbits",
+    "sformatf",
 ];
 
 /// Resolves a constant system function by its exact spelling (IEEE 1800-2017
@@ -535,7 +537,8 @@ impl BitQuery {
     }
 
     /// `$countbits` and each of these system functions has a bare identifier
-    /// and no `with` clause (IEEE 1800-2017 syntax 20-9).
+    /// and no `with` clause (IEEE 1800-2017 syntax 20-9). The array queries
+    /// and `$sformatf` are held to the same form and language through this.
     pub(crate) fn validate_call(
         callee: &ast::PathExpr,
         call: Option<&ast::Call>,
@@ -807,6 +810,14 @@ fn query_dimensions(mut ty: &DataType, is_expression: bool) -> (Vec<Dimension>, 
     (dimensions, unpacked)
 }
 
+/// The bytes of an argument that is a string literal.
+fn literal_bytes(arg: &ast::Arg) -> Vec<u8> {
+    match arg.expr() {
+        Some(ast::Expr::Str(token)) => iapyx_syntax::string::unescape(token.text()).bytes,
+        _ => Vec::new(),
+    }
+}
+
 impl Evaluator<'_> {
     pub(crate) fn system_function(
         &mut self,
@@ -940,9 +951,138 @@ impl Evaluator<'_> {
         match name {
             "bits" => self.bits_function(args, range, want),
             "clog2" => self.clog2(args, range, want),
+            "sformatf" => self.sformatf(callee, call, args, range, want),
             name if is_array_query(name) => self.array_query(name, args, range, want),
             _ => self.unsupported(range, format!("the system function `${name}`")),
         }
+    }
+
+    /// `$sformatf(format, ...)`: a `string` holding the text
+    /// [`format::sformat`] gives of its arguments (IEEE 1800-2017 §21.3.3),
+    /// with the scope and the time scale of the caller. It has a value where
+    /// every argument is constant. A conversion that cannot be rendered is an
+    /// error. A trailing `%` and a field held to the limit are rendered, and
+    /// have no warning: a constant has nowhere to leave one.
+    fn sformatf(
+        &mut self,
+        callee: &ast::PathExpr,
+        call: Option<&ast::Call>,
+        args: &[ast::Arg],
+        range: TextRange,
+        want: bool,
+    ) -> Evaluated {
+        let written_name = callee.name().unwrap_or_default();
+        if let Err(diagnostic) = BitQuery::validate_call(callee, call, written_name) {
+            return self.error(diagnostic.range, diagnostic.message);
+        }
+        if args.is_empty() {
+            return self.error(range, "`$sformatf` takes a format argument");
+        }
+        let mut arguments = Vec::with_capacity(args.len());
+        // Every argument is read, so that each one that is wrong is reported.
+        let mut complete = true;
+        for (index, arg) in args.iter().enumerate() {
+            if arg.name().is_some() {
+                return self.error(
+                    arg.syntax().text_range(),
+                    "`$sformatf` takes no named argument",
+                );
+            }
+            if arg.is_empty() {
+                arguments.push(Argument::Empty);
+                continue;
+            }
+            let literal = matches!(arg.expr(), Some(ast::Expr::Str(_)));
+            let evaluated = self.argument(arg, SELF, want);
+            let evaluated = self.only_value(evaluated, arg.syntax().text_range());
+            if evaluated.ty == DataType::Error {
+                complete = false;
+                continue;
+            }
+            // The format is read as the bytes of a string, which a real
+            // does not have.
+            if index == 0 && evaluated.ty.is_real() {
+                self.diags.error(
+                    arg.syntax().text_range(),
+                    "the format of `$sformatf` is a string or an integral value",
+                );
+                complete = false;
+                continue;
+            }
+            if !want {
+                continue;
+            }
+            match evaluated.value {
+                Some(Value::Int(bits, sign)) => arguments.push(if literal {
+                    Argument::Literal(literal_bytes(arg))
+                } else {
+                    Argument::Vector(bits, sign)
+                }),
+                Some(Value::Real(value)) => arguments.push(Argument::Real(value)),
+                Some(Value::Str(bytes)) => arguments.push(Argument::Str(bytes)),
+                Some(_) => {
+                    self.diags.error(
+                        arg.syntax().text_range(),
+                        format!(
+                            "`$sformatf` does not write a value of type {}",
+                            evaluated.ty
+                        ),
+                    );
+                    complete = false;
+                }
+                // The evaluation that found no value has said why.
+                None => complete = false,
+            }
+        }
+        if !complete {
+            return Evaluated::error();
+        }
+        if !want {
+            return Evaluated::new(DataType::String, None);
+        }
+        let time_scale = self.time_scale();
+        let scope = self.scope.scope_name();
+        let formatted = format::sformat(
+            &arguments,
+            &format::Context {
+                base: format::Base::Decimal,
+                scope: scope.as_deref(),
+                library: None,
+                time_unit: time_scale.unit.exponent() as i8,
+                time_precision: time_scale.precision.exponent() as i8,
+                time_format: None,
+            },
+        );
+        let mut rendered = true;
+        for diagnostic in &formatted.diagnostics {
+            // Every problem is named, so that a new one has to be placed.
+            match diagnostic.problem {
+                // The text is complete: the `%` is in it, and the field has
+                // the width or precision of the limit.
+                format::Problem::TrailingPercent | format::Problem::TooLarge => continue,
+                format::Problem::Unsupported => {
+                    let conversion = String::from_utf8_lossy(&diagnostic.conversion);
+                    self.diags
+                        .unsupported(range, format!("`{conversion}` in a constant `$sformatf`"));
+                }
+                // A stand-in such as `<%d>` is in the text.
+                format::Problem::MissingArgument
+                | format::Problem::UnknownConversion
+                | format::Problem::Malformed
+                | format::Problem::Incompatible => {
+                    self.diags
+                        .error(range, format!("`$sformatf`: {diagnostic}"));
+                }
+            }
+            rendered = false;
+        }
+        if !rendered {
+            return Evaluated::error();
+        }
+        Evaluated::new(
+            DataType::String,
+            Some(Value::Str(format::string_value(&formatted.text))),
+        )
     }
 
     /// The arguments of a function of one argument, read each on its own.
@@ -963,9 +1103,10 @@ impl Evaluator<'_> {
         }
     }
 
-    /// `$signed(x)` and `$unsigned(x)`: the bits of `x` read with that
-    /// signedness, at the width of `x` (IEEE 1364-2005 §5.5.2). The one
-    /// argument is given by position (IEEE 1800-2017 Annex A.8.2).
+    /// `$signed(x)` and `$unsigned(x)` return the bits of `x` as a
+    /// one-dimensional packed vector of the requested signedness
+    /// (IEEE 1364-2005 §5.5.2; IEEE 1800-2017 §11.7). The one argument
+    /// is given by position (Annex A.8.2).
     fn sign_function(
         &mut self,
         name: &str,
@@ -992,17 +1133,25 @@ impl Evaluator<'_> {
         } else {
             Sign::Unsigned
         };
-        let ty = match &evaluated.ty {
-            DataType::Vector(_)
-            | DataType::PackedArray(_)
-            | DataType::Struct(StructType { packed: true, .. }) => evaluated.ty.with_sign(sign),
-            other => {
-                return self.error(
-                    range,
-                    format!("`${name}` needs an integral argument, and this is a {other}"),
-                );
-            }
+        let Some(width) = evaluated.ty.bit_width() else {
+            return self.error(
+                range,
+                format!(
+                    "`${name}` needs an integral argument, and this is a {}",
+                    evaluated.ty
+                ),
+            );
         };
+        let ty = DataType::Vector(VectorType {
+            element: if evaluated.ty.is_two_state() {
+                ElementType::Bit
+            } else {
+                ElementType::Logic
+            },
+            sign,
+            // A one-bit result still has the packed range [0:0].
+            dims: vec![Range::new(i128::from(width) - 1, 0)],
+        });
         let bits = evaluated.value.as_ref().and_then(integral_bits);
         Evaluated::new(ty, bits.map(|bits| Value::Int(bits, sign)))
     }

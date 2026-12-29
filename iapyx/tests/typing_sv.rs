@@ -559,6 +559,11 @@ fn a_type_reference_is_compared_with_another_by_equality_alone() {
             "not with `+`",
         ),
         (
+            "localparam P = $signed(type(i)).a;",
+            "type(i)",
+            "`type ( expression )` is a type, not a value",
+        ),
+        (
             "localparam P = !type(i);",
             "type(i)",
             "`type ( expression )` is a type, not a value",
@@ -1477,9 +1482,15 @@ fn the_signedness_functions_take_no_named_argument_no_scoped_name_and_no_with_cl
             "$unsigned(V,)",
             "`$unsigned` takes one argument",
         ),
+        ("$signed(,).a", "$signed(,)", "`$signed` takes one argument"),
         (
             "$signed(.x(1))",
             ".x(1)",
+            "`$signed` takes no named argument",
+        ),
+        (
+            "$signed((* mark *) .x(3))",
+            "(* mark *) .x(3)",
             "`$signed` takes no named argument",
         ),
         (
@@ -2096,7 +2107,7 @@ fn selects_of_packed_struct_arrays_count_elements() {
     assert_eq!(eval_sv(&scope, "$signed(SV) < 0"), bit_value(true));
     assert_eq!(
         typed_sv(&scope, "$signed(SV)"),
-        ty("SV").with_sign(Sign::Signed)
+        DataType::vector(8, Sign::Signed)
     );
     assert_eq!(
         typed_sv(&scope, "SV[1:0] < 0"),
@@ -2127,14 +2138,90 @@ fn packed_struct_array_signing_casts_keep_the_array_type() {
     let array = scope.get("V").unwrap().ty().unwrap();
     for (cast, sign, expected) in [
         ("signed'(V)", Sign::Signed, -91),
-        ("$signed(V)", Sign::Signed, -91),
         ("unsigned'(V)", Sign::Unsigned, 165),
-        ("$unsigned(V)", Sign::Unsigned, 165),
     ] {
         assert_eq!(typed_sv(&scope, cast), array.with_sign(sign), "{cast}");
         assert_eq!(eval_sv(&scope, cast).to_i128(), Some(expected), "{cast}");
     }
     assert_eq!(eval_sv(&scope, "signed'(V) < 0"), bit_value(true));
+}
+
+#[test]
+fn signing_functions_give_a_flat_vector_of_the_operands_bits() {
+    let scope = scope_of_sv(
+        "typedef struct packed signed { logic [3:0] a; } S; typedef S [3:2] T; \
+         localparam T V = 8'b10xz0101; localparam bit B = 1'b1; \
+         typedef enum bit [3:0] { E = 4'ha } E_t; localparam E_t P = E;",
+    );
+    for (call, sign) in [
+        ("$signed(V)", Sign::Signed),
+        ("$unsigned(V)", Sign::Unsigned),
+    ] {
+        assert_eq!(typed_sv(&scope, call), DataType::vector(8, sign), "{call}");
+        assert_eq!(eval_sv(&scope, call).to_string(), "8'b10xz0101", "{call}");
+        for (query, expected) in [("dimensions", 1), ("left", 7), ("size", 8)] {
+            let expression = format!("${query}({call})");
+            assert_eq!(
+                eval_sv(&scope, &expression).to_i128(),
+                Some(expected),
+                "{expression}"
+            );
+        }
+        assert_eq!(eval_sv(&scope, &format!("{call}[7]")).to_i128(), Some(1));
+    }
+    assert_eq!(
+        eval_sv(&scope, "$dimensions($unsigned(B))").to_i128(),
+        Some(1)
+    );
+    assert_eq!(eval_sv(&scope, "$left($unsigned(B))").to_i128(), Some(0));
+    assert_eq!(
+        typed_sv(&scope, "$signed(P)"),
+        DataType::vector_of(4, Sign::Signed, true)
+    );
+    assert_eq!(eval_sv(&scope, "$signed(P)").to_i128(), Some(-6));
+}
+
+#[test]
+fn signing_functions_hide_the_operands_packed_struct_fields_in_both_apis() {
+    let declarations = "typedef struct packed {bit [3:0] a, b;} S; localparam S P = 8'hA5;";
+    let scope = scope_of_sv(declarations);
+    for (call, sign, expected) in [
+        ("$signed(P)", Sign::Signed, -91),
+        ("$unsigned(P)", Sign::Unsigned, 165),
+    ] {
+        assert_eq!(
+            typed_sv(&scope, call),
+            DataType::vector_of(8, sign, true),
+            "{call}"
+        );
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+        let expression = format!("{call}.a");
+        let program = format!("module top; {declarations} localparam Q = {expression}; endmodule");
+        let design = iapyx::names::Design::resolve_one("top.sv", &program);
+        let [diagnostic] = design.diagnostics() else {
+            panic!("{expression}: {}", design.render());
+        };
+        assert!(
+            diagnostic.message.contains("has no member `a`"),
+            "{}",
+            design.render()
+        );
+
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, &expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all());
+        };
+        assert!(
+            error.message.contains("has no member `a`"),
+            "{expression}: {}",
+            error.message
+        );
+    }
 }
 
 #[test]
@@ -4218,14 +4305,86 @@ fn an_ambiguous_condition_with_unpacked_branches_reads_both_arms() {
     );
 }
 
+/// IEEE 1800-2017 §11.2.2, §11.4.5: `===` and `!==` compare two values of
+/// one unpacked type part by part, an `x` or a `z` bit matching the same bit
+/// alone, so the result is known where `==` is ambiguous. Verilator 5.054
+/// reads `x` as 0, so the values with an unknown bit are checked here alone.
+#[test]
+fn case_equality_of_unpacked_values_compares_each_bit() {
+    let scope = scope_of_sv(
+        "typedef struct { logic [1:0] l; real r; string s; int m[2]; } mix_t; \
+         localparam mix_t P = '{2'b1x, 1.5, \"ab\", '{7, 8}}, Q = '{2'b1x, 1.5, \"ab\", '{7, 8}}, \
+         R = '{2'b1z, 1.5, \"ab\", '{7, 8}}, W = '{2'b1x, 1.5, \"ac\", '{7, 8}}; \
+         localparam logic L[2] = '{1'bx, 1'bz}, L2[2] = '{1'bx, 1'bz}, L3[2] = '{1'bz, 1'bz}; \
+         localparam logic DL[] = '{1'bx}, DM[] = '{1'bx}, DN[] = '{1'bx, 1'bx}; \
+         localparam logic QL[$] = '{1'bz}, QM[$] = '{1'b0}; \
+         localparam logic AA[string] = '{\"a\": 1'bx, \"b\": 1'b0}; \
+         localparam logic AB[string] = '{\"b\": 1'b0, \"a\": 1'bx}; \
+         localparam logic AC[string] = '{\"a\": 1'bz, \"b\": 1'b0}; \
+         localparam int D[2] = '{5, 6}, G[3] = '{5, 6, 7}; \
+         function automatic int same(logic a, logic b); \
+           logic x[2], y[2]; x = '{a, 1'b0}; y = '{b, 1'b0}; \
+           if (x === y) return 1; return 0; \
+         endfunction",
+    );
+    let one = || Value::int(1, 1, Sign::Unsigned);
+    let zero = || Value::int(0, 1, Sign::Unsigned);
+    for expression in [
+        "P === Q",
+        "L === L2",
+        "DL === DM",
+        "AA === AB",
+        "D === D",
+        "P !== R",
+        "P !== W",
+        "L !== L3",
+        "DL !== DN",
+        "QL !== QM",
+        "AA !== AC",
+    ] {
+        assert_eq!(eval_sv(&scope, expression), one(), "{expression}");
+    }
+    for expression in [
+        "P === R",
+        "P === W",
+        "L === L3",
+        "DL === DN",
+        "QL === QM",
+        "AA === AC",
+        "P !== Q",
+        "L !== L2",
+        "DL !== DM",
+        "AA !== AB",
+        "D !== D",
+    ] {
+        assert_eq!(eval_sv(&scope, expression), zero(), "{expression}");
+    }
+    assert_eq!(eval_sv(&scope, "same(1'bx, 1'bx)").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "same(1'bx, 1'bz)").to_i128(), Some(0));
+    assert_eq!(typed_sv(&scope, "D === D"), DataType::bit());
+    assert_eq!(typed_sv(&scope, "L !== L2"), DataType::logic());
+    for (expression, operator) in [("D === G", "==="), ("D !== 1", "!==")] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+        let messages = diagnostics.messages();
+        assert!(
+            messages.len() == 1
+                && messages[0].starts_with(&format!(
+                    "`{operator}` compares operands of equivalent types"
+                )),
+            "{expression}: {messages:?}"
+        );
+    }
+}
+
 /// IEEE 1800-2017 §11.4.6: `==` and `!=` compare two values of one unpacked
 /// type, each pair of elements or members under `==`. A pair that differs
 /// makes the whole differ, and otherwise a pair that is ambiguous makes the
 /// whole ambiguous, so an `x` or a `z` bit is not equal to itself. The
 /// operands shall be of equivalent types (§6.22.2), fixed dimensions
 /// corresponding by length; the result is `bit` when each operand is of a
-/// two-state type in every part and `logic` otherwise; and the other
-/// comparison operators take no unpacked operand. Verilator 5.054 reads `x`
+/// two-state type in every part and `logic` otherwise; and the relational and
+/// wildcard operators take no unpacked operand. Verilator 5.054 reads `x`
 /// as 0, and Icarus Verilog 13.0 reads no unpacked array as an operand;
 /// `docs/typing-coverage.md` records the disagreement.
 #[test]
@@ -4331,6 +4490,7 @@ fn equality_of_unpacked_values_compares_each_part() {
         ("D == 5", "int $ [0:1]", "logic signed [31:0]"),
         ("5 != D", "logic signed [31:0]", "int $ [0:1]"),
         ("D == \"ab\"", "int $ [0:1]", "logic [15:0]"),
+        ("5 === D", "logic signed [31:0]", "int $ [0:1]"),
     ] {
         let operator = expression.split(' ').nth(1).unwrap();
         let expected = format!(
@@ -4359,12 +4519,9 @@ fn equality_of_unpacked_values_compares_each_part() {
         ("D <= F", "int $ [0:1]", "int $ [0:1]"),
         ("D > F", "int $ [0:1]", "int $ [0:1]"),
         ("D >= F", "int $ [0:1]", "int $ [0:1]"),
-        ("D === F", "int $ [0:1]", "int $ [0:1]"),
-        ("D !== F", "int $ [0:1]", "int $ [0:1]"),
         ("D ==? F", "int $ [0:1]", "int $ [0:1]"),
         ("D !=? F", "int $ [0:1]", "int $ [0:1]"),
         ("D < 5", "int $ [0:1]", "logic signed [31:0]"),
-        ("5 === D", "logic signed [31:0]", "int $ [0:1]"),
     ] {
         let operator = expression.split(' ').nth(1).unwrap();
         let mut diagnostics = Diagnostics::new();
@@ -5181,7 +5338,7 @@ fn a_constant_function_assigns_a_member_of_a_struct() {
 /// not at all. The loop variable is an `int` of the loop alone: it shadows
 /// a local for the body and is restored after, and its value at the end of
 /// a pass gives the next index. `break`, `continue`, `return` and `disable`
-/// leave the loop as they leave any other (IEEE 1800-2017 §6.3.2, §12.7.5,
+/// leave the loop as they leave any other (IEEE 1800-2017 §6.3.2, §12.7.3,
 /// §13.4).
 #[test]
 fn a_constant_function_iterates_with_foreach() {
@@ -9364,26 +9521,6 @@ fn an_unused_default_is_typed_for_an_array_and_not_read_for_a_struct() {
 fn the_forms_of_an_assignment_pattern_are_reported_before_its_entries() {
     for (declarations, construct, message) in [
         (
-            "localparam int A[2] = '{0: '{1}, 2};",
-            "2",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "localparam int A[2] = '{int: '{1}, 2};",
-            "2",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "localparam int A[2] = '{0: 1, 2{3}};",
-            "2{3}",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "typedef struct { int a; byte b; } s_t; localparam s_t S = '{1, byte: '{2}};",
-            "byte: '{2}",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
             "localparam int A[2] = '{2{1}, '{3, 4}};",
             "'{2{1}, '{3, 4}}",
             "the assignment pattern has 3 values, and `int $ [0:1]` has 2 elements",
@@ -9748,7 +9885,8 @@ fn nested_assignment_patterns_of_struct_constants() {
 /// an error at the value, as they are at the top of an initializer (IEEE
 /// 1800-2017 §10.9). A pattern written for an element of a type a pattern
 /// does not initialize, as a `real`, is unsupported where it is written,
-/// and so is a pattern that mixes values with keys and values without. A
+/// and a pattern that mixes values with keys and values without is an
+/// error. A
 /// pattern for a packed member or element has that packed type and gives it
 /// its parts. A `default` that is a pattern is read in the type of each
 /// member it fills.
@@ -9828,18 +9966,6 @@ fn nested_assignment_pattern_errors_point_at_the_nested_pattern_or_its_value() {
             "'{3}",
             "error",
             "the assignment pattern has 1 value, and `int` has 32 elements",
-        ),
-        (
-            "localparam int A[2][2] = '{'{0: 1, 2}, '{3, 4}};",
-            "2",
-            "unsupported",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "localparam int A[2][2] = '{'{1, 2}, '{default: 3, 4}};",
-            "4",
-            "unsupported",
-            "an assignment pattern that mixes values with no key and entries with a key",
         ),
         (
             "typedef struct { int a; int b[2]; } q_t; localparam q_t Q = '{default: '{1, 2}};",
@@ -10001,6 +10127,74 @@ fn nested_assignment_patterns_are_bounded_in_depth() {
     );
     assert_eq!(eval_sv(&wide, &first).to_i128(), Some(1));
     assert_eq!(eval_sv(&wide, &second).to_i128(), Some(2));
+}
+
+/// Grouping parentheses, the assignment pattern and its operands each use
+/// one level of the evaluator's depth budget.
+#[test]
+fn a_grouped_assignment_pattern_is_bounded_in_depth() {
+    let scope = scope_of_sv("int a[2];");
+    let target = scope.get("a").unwrap().ty().unwrap().clone();
+    for parens in 0..=3u32 {
+        let node = expr_sv(&format!(
+            "{}'{{1, 2}}{}",
+            "(".repeat(parens as usize),
+            ")".repeat(parens as usize)
+        ));
+        for max_depth in 0..=parens + 2 {
+            let options = Options {
+                max_depth,
+                ..Options::default()
+            };
+            let mut diagnostics = Diagnostics::new();
+            let mut evaluator = Evaluator::with_options(&scope, &mut diagnostics, options);
+            let value = evaluator.evaluate(&node, Some(&target));
+            if max_depth < parens + 2 {
+                assert!(value.is_none());
+                assert_eq!(
+                    diagnostics.messages(),
+                    [format!(
+                        "the expression nests deeper than {max_depth} levels"
+                    )]
+                );
+            } else {
+                assert!(value.is_some());
+                assert!(diagnostics.is_empty());
+            }
+        }
+    }
+}
+
+/// A sized allocation and its size each use one level of the budget.
+#[test]
+fn a_dynamic_array_initializer_is_bounded_in_depth() {
+    let parse = Language::SystemVerilog.parse("module m; int d[] = new[2]; endmodule");
+    assert!(parse.is_ok());
+    let node = parse
+        .syntax()
+        .descendant(iapyx_syntax::SyntaxKind::EXPR)
+        .unwrap();
+    let scope = scope_of_sv("int d[];");
+    let target = scope.get("d").unwrap().ty().unwrap().clone();
+    for max_depth in 0..=2 {
+        let options = Options {
+            max_depth,
+            ..Options::default()
+        };
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::with_options(&scope, &mut diagnostics, options);
+        evaluator.check_assignment(&node, &target);
+        if max_depth < 2 {
+            assert_eq!(
+                diagnostics.messages(),
+                [format!(
+                    "the expression nests deeper than {max_depth} levels"
+                )]
+            );
+        } else {
+            assert!(diagnostics.is_empty());
+        }
+    }
 }
 
 /// The declarations of a module body, and the diagnostics reading them
@@ -10942,9 +11136,8 @@ fn packed_patterns_inside_aggregates_variables_and_constant_functions() {
     }
 }
 
-/// The other forms of assignment pattern are not read yet: one that mixes
-/// values with no key and keyed entries, a keyed pattern for a dynamic
-/// array or a queue, a data type as the key of a pattern for an
+/// The other forms of assignment pattern are not read yet: a keyed pattern
+/// for a dynamic array or a queue, a data type as the key of a pattern for an
 /// associative array, a pattern for a value of a type that
 /// has no parts, as a `real`, an enum or a scalar of one bit, a pattern for
 /// a union, and a pattern with no type from its context. Each is reported
@@ -10952,36 +11145,6 @@ fn packed_patterns_inside_aggregates_variables_and_constant_functions() {
 #[test]
 fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
     for (declarations, construct, message) in [
-        (
-            "localparam int A[4] = '{2{1, 2}, default: 0};",
-            "default: 0",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "localparam int A[2] = '{1, default: 0};",
-            "default: 0",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "localparam int A[2] = '{default: 0, 1};",
-            "1",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "localparam int A[2] = '{0: 1, 2};",
-            "2",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "typedef struct { int a; byte b; } s_t; localparam s_t S = '{1, b: 2};",
-            "b: 2",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "typedef struct { int a; byte b; } s_t; localparam s_t S = '{a: 1, default: 2, 3};",
-            "3",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
         (
             "localparam int A[string] = '{int: 1, \"x\": 2};",
             "int",
@@ -13422,12 +13585,12 @@ fn method_errors_point_at_the_method_or_its_argument() {
         ),
         (
             "S.bogus",
-            "a value of type `string` has no method `bogus`",
+            "`bogus` is not a method of a value of type `string`",
             2..7,
         ),
         (
             "N.bogus",
-            "a value of type `enum logic [2:0] { X, Y }` has no method `bogus`",
+            "`bogus` is not a method of a value of type `enum logic [2:0] { X, Y }`",
             2..7,
         ),
         ("N.next(1, 2)", "takes 0 or 1 arguments, not 2", 0..12),
@@ -13838,26 +14001,23 @@ fn string_methods_that_write_report_a_value_read_the_receiver_and_the_arguments(
         }
     }
 
-    // A statement that is an expression of any other kind is still not
-    // read: a cast to `void` of what is no call.
+    // A cast to `void` of what is no call is an error (§13.4.1, A.6.10).
     let source = "module m; function automatic int f(); string s = \"ab\"; void'(s); return s.len(); endfunction \
-                  function void nothing(); endfunction localparam int R = f(); endmodule";
+                  localparam int R = f(); endmodule";
     let parse = Language::SystemVerilog.parse(source);
     assert!(parse.is_ok(), "{}", parse.render("m.sv"));
     let (scope, diagnostics) = scope_reporting_of(&parse);
     assert!(scope.get("R").and_then(Binding::value).is_none());
-    let [unsupported] = diagnostics.unsupported_constructs() else {
+    let [error] = diagnostics.errors() else {
         panic!("{:?}", diagnostics.all());
     };
     assert_eq!(
-        unsupported.message,
-        "an expression as a statement of a constant function is not supported yet"
+        error.message,
+        "`s` is a variable of the function, not a task or a function, and no statement can call it"
     );
-    assert_eq!(
-        &parse.source()[unsupported.range.start.as_usize()..unsupported.range.end.as_usize()],
-        "void'(s);"
-    );
-    assert!(diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
+    let (start, end) = error.range.as_usize();
+    assert_eq!(&parse.source()[start..end], "s");
+    assert!(diagnostics.unsupported_constructs().is_empty());
 }
 
 /// A call of a function is a statement of a constant function (IEEE
@@ -14073,8 +14233,8 @@ fn unevaluated_call_arguments_report_pattern_errors_at_the_pattern() {
 /// What a call of a function as a statement of a constant function reports,
 /// and where (IEEE 1800-2017 §13.4, A.6.10): a task and a system task are
 /// not called from a constant function, the arguments are checked as those
-/// of any call, a function declared `void` gives no value, a statement that
-/// is not a call of a function is not read, and recursion has an end.
+/// of any call, a function declared `void` gives no value, a cast to `void`
+/// of what is no call is an error, and recursion has an end.
 #[test]
 fn call_statements_of_a_constant_function_report_what_breaks_a_rule() {
     let decls = "task automatic t(input int a); endtask";
@@ -14124,16 +14284,16 @@ fn call_statements_of_a_constant_function_report_what_breaks_a_rule() {
         (
             "int x = 0;",
             "void'(x);",
-            "void'(x);",
-            "unsupported",
-            "an expression as a statement of a constant function is not supported yet",
+            "x",
+            "error",
+            "`x` is a variable of the function, not a task or a function",
         ),
         (
             "int x = 0;",
-            "void'($clog2(3));",
-            "void'($clog2(3));",
-            "unsupported",
-            "an expression as a statement of a constant function is not supported yet",
+            "void'(x + 1);",
+            "x + 1",
+            "error",
+            "a cast to `void` as a statement takes a call of a function or of a method",
         ),
         (
             "int x = 0;",
@@ -14264,6 +14424,132 @@ fn a_constant_function_reports_a_jump_outside_a_loop_and_a_return_without_a_valu
         Some(-1)
     );
     assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+}
+
+/// A constant system function is called as a statement of a constant
+/// function, alone or under `void'`, and a function by its name alone under
+/// `void'` as without it (IEEE 1800-2017 §13.4.1, Annex A.6.10, A.8.2):
+/// the call runs and its value is done without.
+#[test]
+fn system_functions_and_names_alone_are_call_statements_of_a_constant_function() {
+    for statement in [
+        "$clog2(x);",
+        "void'($clog2(x));",
+        "void'($bits(x));",
+        "void'($signed(x));",
+        "void'($rtoi(1.5));",
+        "void'($sformatf(\"%0d\", x));",
+        "for (int i = 0; i < 2; i++) void'($clog2(i));",
+        "if (x == 0) void'($clog2(x));",
+        "void'(h);",
+        "if (x == 0) void'(h);",
+        "void'(v);",
+    ] {
+        let source = format!(
+            "module m; function automatic int h(input int y = 1); return y; endfunction \
+             function automatic void v(); endfunction \
+             function automatic int f(input int x); {statement} return x; endfunction \
+             localparam int R = f(3); endmodule"
+        );
+        let (scope, diagnostics) = common::module_reporting_sv(&source);
+        assert!(diagnostics.is_empty(), "{statement}: {diagnostics:?}");
+        assert_eq!(
+            scope
+                .get("R")
+                .and_then(Binding::value)
+                .and_then(Value::to_i128),
+            Some(3),
+            "{statement}"
+        );
+    }
+
+    // The argument of the call is evaluated, with what it does to a queue.
+    let source = "module m; function automatic int f(); int q[$] = '{4, 5, 6}; \
+                  void'($clog2(q.pop_front())); return q.size(); endfunction \
+                  localparam int R = f(); endmodule";
+    let (scope, diagnostics) = common::module_reporting_sv(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(
+        scope
+            .get("R")
+            .and_then(Binding::value)
+            .and_then(Value::to_i128),
+        Some(2)
+    );
+
+    // The function `void'(f);` names runs: here it has no end.
+    let source = "module m; function automatic int f(); void'(f); return 1; endfunction \
+                  localparam int R = f(); endmodule";
+    let (_, diagnostics) = common::module_reporting_sv(source);
+    assert!(
+        diagnostics
+            .messages()
+            .iter()
+            .any(|message| message.contains("call one another deeper than")),
+        "{diagnostics:?}"
+    );
+}
+
+/// A cast to `void` as a statement of a constant function takes a
+/// subroutine call (IEEE 1800-2017 Annex A.6.10): any other operand is one
+/// error at the operand, and a wrong system function call one error at the
+/// call, where the statement runs and where it does not.
+#[test]
+fn a_statement_that_casts_no_call_to_void_is_an_error_wherever_it_stands() {
+    let no_call = "a cast to `void` as a statement takes a call of a function or of a method";
+    for (operand, message) in [
+        ("x + 1", no_call),
+        ("-x", no_call),
+        ("1", no_call),
+        ("\"a\"", no_call),
+        ("a[0]", no_call),
+        ("(g(x))", no_call),
+        ("g(x) + 1", no_call),
+        ("int'(g(x))", no_call),
+        ("x ? g(x) : 0", no_call),
+        ("{x, x}", no_call),
+        ("x++", no_call),
+    ] {
+        for guard in ["", "if (0) "] {
+            let source = format!(
+                "module m; function automatic int g(input int y); return y; endfunction \
+                 function automatic int f(input int x); int a[2]; {guard}void'({operand}); \
+                 return x; endfunction localparam int R = f(3); endmodule"
+            );
+            let (scope, diagnostics) = common::module_reporting_sv(&source);
+            assert!(
+                scope.get("R").and_then(Binding::value).is_none(),
+                "{source}"
+            );
+            let [error] = diagnostics.errors() else {
+                panic!("{source}: {diagnostics:?}");
+            };
+            assert_eq!(error.message, message, "{source}");
+            let (start, end) = error.range.as_usize();
+            assert_eq!(&source[start..end], operand, "{source}");
+        }
+    }
+
+    for statement in ["$clog2();", "void'($clog2());"] {
+        for guard in ["", "if (0) "] {
+            let source = format!(
+                "module m; function automatic int f(); {guard}{statement} return 1; endfunction \
+                 localparam int R = f(); endmodule"
+            );
+            let (scope, diagnostics) = common::module_reporting_sv(&source);
+            assert!(
+                scope.get("R").and_then(Binding::value).is_none(),
+                "{source}"
+            );
+            let [error] = diagnostics.errors() else {
+                panic!("{source}: {diagnostics:?}");
+            };
+            assert!(
+                error.message.contains("`$clog2` takes one argument"),
+                "{error:?}"
+            );
+        }
+    }
 }
 
 /// A call of a function as a statement of a constant function is typed
@@ -15338,46 +15624,32 @@ fn unsupported_types_report_a_diagnostic_with_their_location() {
     );
 }
 
-/// The methods of a value of another type than a string, an enum, a
-/// dynamic array or a queue are not read, and are reported as unsupported
-/// where they are called. The diagnostic names the call, not the whole
-/// expression. `size` of a fixed-size array is an error, as
-/// `dynamic_arrays_and_queues_have_values` shows.
+/// A real has no method, so a call on one is an error at the name (IEEE
+/// 1800-2017 §6.12). A name written after it without parentheses is read as
+/// a path, and reported as unsupported.
 #[test]
-fn methods_of_values_are_not_read_yet() {
-    let scope = scope_of_sv(
-        "typedef enum { e0, e1 } state_t; localparam string S = \"hi\"; localparam state_t E = e1; localparam real R = 1.5; localparam int A[2] = '{1, 2};",
-    );
-    for text in ["R.num", "R.size()"] {
-        let node = expr_sv(text);
-        let mut diagnostics = Diagnostics::new();
-        let _ = common::with_scope(&scope, &mut diagnostics, |evaluator| {
-            evaluator.type_of(&node)
-        });
-        let unsupported = diagnostics.unsupported_constructs();
-        assert_eq!(unsupported.len(), 1, "{text}: {:?}", diagnostics.messages());
-        assert!(
-            unsupported[0]
-                .message
-                .starts_with("a method of a value of type")
-                || unsupported[0].message.starts_with("a method call on"),
-            "{text}: {}",
-            unsupported[0].message
-        );
-        assert!(
-            diagnostics.errors().is_empty(),
-            "{text}: {:?}",
-            diagnostics.messages()
-        );
-    }
+fn a_call_on_a_real_constant_is_an_error_at_the_name() {
+    let scope = scope_of_sv("localparam real R = 1.5;");
+    let node = expr_sv("R.num");
+    let mut diagnostics = Diagnostics::new();
+    let _ = common::with_scope(&scope, &mut diagnostics, |evaluator| {
+        evaluator.type_of(&node)
+    });
+    assert_eq!(diagnostics.unsupported_constructs().len(), 1);
+    assert!(diagnostics.errors().is_empty());
+
     let node = expr_sv("1 + R.size()");
     let mut diagnostics = Diagnostics::new();
     let _ = common::with_scope(&scope, &mut diagnostics, |evaluator| {
         evaluator.type_of(&node)
     });
-    let range = diagnostics.unsupported_constructs()[0].range;
+    assert_eq!(
+        diagnostics.messages(),
+        ["`size` is not a method of a value of type `real`"]
+    );
+    let range = diagnostics.errors()[0].range;
     let offset = range.start.as_usize() - node.text_range().start.as_usize();
-    assert_eq!(&node.text()[offset..offset + range.len()], "R.size()");
+    assert_eq!(&node.text()[offset..offset + range.len()], "size");
 }
 
 // ---- regressions from review of the typing increment ------------------------------
@@ -20575,6 +20847,41 @@ fn non_constant_system_functions_have_types() {
     assert!(scope.get("r").is_some() && scope.get("t").is_some());
 }
 
+/// An explicit seed makes the draw repeatable at run time (§20.15).
+#[test]
+fn seeded_random_functions_are_signed_and_nonconstant() {
+    let scope = scope_of_sv("integer seed;");
+    for call in [
+        "$random(seed)",
+        "$dist_uniform(seed, -8, 13)",
+        "$dist_normal(seed, -3, 7)",
+        "$dist_exponential(seed, 12)",
+        "$dist_poisson(seed, 8)",
+        "$dist_chi_square(seed, 7)",
+        "$dist_t(seed, 5)",
+        "$dist_erlang(seed, 3, 12)",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, call, &mut diagnostics),
+            DataType::int(),
+            "{call}"
+        );
+        assert!(diagnostics.messages().is_empty(), "{call}");
+        assert!(
+            eval_sv_diags(&scope, call, &mut diagnostics).is_none(),
+            "{call}"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|m| m.contains("not a constant system function")),
+            "{call}"
+        );
+    }
+}
+
 /// `$bits` and the array query functions take a built-in type keyword as
 /// well as an expression or a typedef name (IEEE 1800-2017 §20.6.2, §20.7).
 #[test]
@@ -21001,14 +21308,13 @@ fn string_ordering_requires_strings_or_string_literals() {
     }
 }
 
-/// The case equalities `===` and `!==` and the wildcard equalities `==?`
-/// and `!=?` take integral operands (IEEE 1800-2017 §11.4.5, §11.4.6): two
-/// strings are an error at the comparison, as two reals are, and not a
-/// comparison of strings.
+/// The wildcard equalities `==?` and `!=?` take integral operands (IEEE
+/// 1800-2017 §11.3, Table 11-1): two strings are an error at the comparison,
+/// as two reals are, and not a comparison of strings.
 #[test]
-fn the_case_and_wildcard_equalities_take_no_strings() {
+fn the_wildcard_equalities_take_no_strings() {
     let scope = scope_of_sv("localparam string S = \"hi\"; localparam string U = \"ho\";");
-    for operator in ["===", "!==", "==?", "!=?"] {
+    for operator in ["==?", "!=?"] {
         let mut diagnostics = Diagnostics::new();
         let text = format!("S {operator} U");
         assert_eq!(
@@ -21849,7 +22155,7 @@ fn a_queue_append_counts_against_the_width_limit() {
 
 /// A `foreach` over a dynamic array or a queue in a constant function runs
 /// its body once for each element the array holds when the loop starts, the
-/// loop variable taking 0 on (IEEE 1800-2017 §12.7.5): a local, an argument,
+/// loop variable taking 0 on (IEEE 1800-2017 §12.7.3): a local, an argument,
 /// a member of a struct and a constant of the scope. An array that holds no
 /// element runs the body not at all, and the body may write the elements.
 #[test]
@@ -21893,7 +22199,7 @@ const MISWRITTEN_ROW: &str = "function automatic int miswritten(input int c);
 
 /// A `foreach` whose loop variable takes the elements of a dynamic array or
 /// a queue nested in another dimension of its array (IEEE 1800-2017
-/// §12.7.5, §7.5.1, §7.10.1): the inner loop runs its body once for each
+/// §12.7.3, §7.5.1, §7.10.1): the inner loop runs its body once for each
 /// element the array holds when that loop starts, at the element the loop
 /// variables before it select, whatever the dimension before it is, and for
 /// as many levels as the array has. The body writes the elements, reads
@@ -21903,7 +22209,7 @@ const MISWRITTEN_ROW: &str = "function automatic int miswritten(input int c);
 /// loop starts, at each pass of the loop before it: a row resized before its
 /// loop starts is read at its new size, and one resized by the loop over it
 /// keeps the size it had when that loop started, as the standard leaves the
-/// results of a size that changes during a loop undefined (§12.7.5) and as
+/// results of a size that changes during a loop undefined (§12.7.3) and as
 /// the first dimension is read.
 #[test]
 fn a_foreach_iterates_a_dynamic_array_or_a_queue_nested_in_another_dimension() {
@@ -21961,7 +22267,7 @@ const MISWRITTEN_KEYS: &str = "function automatic int miswritten(input int c);
 
 /// A `foreach` whose loop variable takes the keys of an associative array
 /// in a dimension after the first the loop variables of its array name
-/// (IEEE 1800-2017 §12.7.5, §7.8): the inner loop runs its body once for
+/// (IEEE 1800-2017 §12.7.3, §7.8): the inner loop runs its body once for
 /// each key the array holds when that loop starts, at the element the loop
 /// variables before it select, in the order of the index type, and the
 /// loop variable has that type and belongs to the loop alone, whatever the
@@ -22534,9 +22840,6 @@ fn default_values_charge_fixed_parts_of_variable_size_aggregates() {
 #[test]
 fn array_method_diagnostics_depend_on_the_receiver_and_name() {
     for (body, method, unsupported) in [
-        ("return q.pop_front;", "pop_front", true),
-        ("return s.q.pop_front;", "pop_front", true),
-        ("q.pop_front; return 1;", "pop_front", true),
         ("return q.sum();", "sum", true),
         ("return d.sum;", "sum", true),
         ("return a.sum();", "sum", true),
@@ -22786,12 +23089,10 @@ fn type_query_operand_and_unevaluable_argument_of_array_methods() {
     assert!(errors >= 1);
 }
 
-/// What is not read of a method that writes an array is reported where it
-/// is written: a pop that is an operand of a larger expression, a method
-/// that gives no value where a value is read, a wrong number of arguments
-/// and an argument of another type, a method of the other kind of array, a
-/// call without parentheses, and the methods of an associative array and
-/// the other methods of a queue, which stay unsupported.
+/// A method that writes an array does not write a `const` variable
+/// (IEEE 1800-2017 §6.20.6): the call is an error at its receiver and
+/// method, written with its parentheses or without them, where the
+/// statement runs and where it does not.
 #[test]
 fn methods_that_write_an_array_do_not_write_a_const_variable() {
     for (locals, statement, target) in [
@@ -22801,6 +23102,51 @@ fn methods_that_write_an_array_do_not_write_a_const_variable() {
         ("const int q[$] = '{1};", "q.delete();", "q.delete"),
         ("const int q[$] = '{1};", "q.delete(0);", "q.delete"),
         ("const int q[$] = '{1};", "if (0) q.delete();", "q.delete"),
+        ("const int q[$] = '{1};", "q.delete;", "q.delete"),
+        ("const int q[$] = '{1};", "if (0) q.delete;", "q.delete"),
+        ("const int q[$] = '{1};", "q.pop_front;", "q.pop_front"),
+        ("const int q[$] = '{1};", "if (0) q.pop_back;", "q.pop_back"),
+        ("const int q[$] = '{1};", "void'(q.pop_back);", "q.pop_back"),
+        (
+            "const int q[$] = '{1}; int x = q.pop_front;",
+            "",
+            "q.pop_front",
+        ),
+        (
+            "const int q[$] = '{1}; int x;",
+            "x = 1 + q.pop_back;",
+            "q.pop_back",
+        ),
+        (
+            "const int q[$] = '{0}; int a[1]; int x;",
+            "if (0) x = a[q.pop_front];",
+            "q.pop_front",
+        ),
+        (
+            "const int q[$] = '{1};",
+            "return q.pop_front;",
+            "q.pop_front",
+        ),
+        (
+            "const int q[$] = '{1};",
+            "if (q.pop_back) return 2;",
+            "q.pop_back",
+        ),
+        (
+            "const int q[$] = '{1}; int n = 0;",
+            "while (n < 1) n += q.pop_back;",
+            "q.pop_back",
+        ),
+        (
+            "const int q[$] = '{1}; int x;",
+            "x = $clog2(q.pop_front);",
+            "q.pop_front",
+        ),
+        (
+            "const string q[$] = '{\"ab\"}; string s;",
+            "s = q.pop_front;",
+            "q.pop_front",
+        ),
         (
             "const int q[$] = '{1}; int x = q.pop_front();",
             "",
@@ -22859,10 +23205,12 @@ fn methods_that_write_an_array_do_not_write_a_const_variable() {
 /// What is not read of a method that writes an array is reported where it
 /// is written: a method that gives no value where a value is read, a wrong
 /// number of arguments and an argument of another type, a method of the
-/// other kind of array, a call without parentheses, and the methods of an
-/// associative array and the other methods of a queue, which stay
-/// unsupported. A pop as an operand of a larger expression is read
-/// (`a_pop_as_an_operand_of_a_larger_expression_is_read_where_it_is_written`).
+/// other kind of array, a method that takes arguments called without its
+/// parentheses, and the other methods of a queue, which stay unsupported.
+/// A pop as an operand of a larger expression is read
+/// (`a_pop_as_an_operand_of_a_larger_expression_is_read_where_it_is_written`),
+/// and so is a method that takes no argument written without its
+/// parentheses (`methods_that_write_an_array_are_read_without_parentheses`).
 #[test]
 fn methods_that_write_an_array_report_what_is_not_read() {
     for (body, message, unsupported) in [
@@ -22926,22 +23274,33 @@ fn methods_that_write_an_array_report_what_is_not_read() {
             false,
         ),
         (
-            "q.pop_front; return 1;",
-            "the `pop_front` method of a queue called without parentheses in a constant \
-             function is not supported yet",
-            true,
+            "int x; x = q.delete;",
+            "the `delete` method of a queue gives no value: it writes the array it is called \
+             on, and is called as a statement",
+            false,
         ),
         (
-            "q.delete;",
-            "the `delete` method of a dynamic array or a queue called without parentheses \
-             in a constant function is not supported yet",
-            true,
+            "q.push_back;",
+            "`push_back` is a method of a dynamic array or a queue: call it with parentheses and \
+             its required arguments",
+            false,
         ),
         (
-            "a.delete;",
-            "the `delete` method of an associative array called without parentheses in a \
-             constant function is not supported yet",
-            true,
+            "q.push_front;",
+            "`push_front` is a method of a dynamic array or a queue: call it with parentheses and \
+             its required arguments",
+            false,
+        ),
+        (
+            "q.insert;",
+            "`insert` is a method of a dynamic array or a queue: call it with parentheses and \
+             its required arguments",
+            false,
+        ),
+        (
+            "d.pop_front;",
+            "`pop_front` is not a method of a value of type `int $ []`",
+            false,
         ),
         (
             "q.reverse();",
@@ -23037,6 +23396,1384 @@ fn a_pop_outside_a_constant_function_is_reported_as_unsupported() {
     let (start, end) = unsupported.range.as_usize();
     assert_eq!(&parse.source()[start..end], "pop_front");
     assert!(diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
+}
+
+/// A method that writes an array and takes no argument is read without its
+/// parentheses as it is with them (IEEE 1800-2017 Annex A.8.2, §7.5.3,
+/// §7.9.2, §7.10.2): `delete` of a queue, a dynamic array and an
+/// associative array as a statement, and `pop_front` and `pop_back` as a
+/// statement, under a `void'` cast and wherever a value is read, over a
+/// local, an argument, a member of a struct, an element of an array and an
+/// entry of an associative array, in an automatic function and in a static
+/// one. Verilator 5.054 reads the same bodies at run time and Icarus
+/// Verilog 13.0 those of the static functions
+/// (`tests/typing_differential.rs`). A member of a struct that has the name
+/// of such a method stays a member.
+#[test]
+fn methods_that_write_an_array_are_read_without_parentheses() {
+    let scope = scope_of_sv(&format!(
+        "{}\n{}",
+        common::BARE_ARRAY_WRITES,
+        common::BARE_ARRAY_WRITES_BOTH
+    ));
+    for (text, expected) in common::BARE_ARRAY_WRITE_RESULTS
+        .into_iter()
+        .chain(common::BARE_ARRAY_WRITE_BOTH_RESULTS)
+    {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{text}: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
+    }
+
+    // In a call a conditional does not take and in the initializer of a
+    // runtime variable, each spelling is checked and gives no diagnostic.
+    for (item, typed) in [
+        ("localparam int R = 1 ? 0 : f();", Some(0)),
+        ("localparam int R = f();", Some(407)),
+        ("int R = f();", None),
+    ] {
+        let source = format!(
+            "module m; typedef struct {{ int q[$]; int a[string]; }} s_t; \
+             typedef struct {{ int pop_front; int delete; }} names_t; \
+             function automatic int f(); int q[$] = '{{4, 5, 6}}; int d[] = '{{1, 2}}; \
+             int a[string]; s_t s; names_t n; int x; \
+             a[\"k\"] = 1; s.q.push_back(7); s.a[\"k\"] = 2; n.pop_front = 3; n.delete = 4; \
+             x = q.pop_front; q.pop_back; d.delete; a.delete; s.q.pop_front; s.a.delete; \
+             void'(q.pop_front); q.delete; \
+             return 100 * x + 10 * q.size() + d.size() + a.num() + s.q.size() + s.a.num() \
+             + n.pop_front + n.delete; endfunction {item} endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for element in common::module_items(&parse) {
+            scope.add_item(&element, &mut diagnostics);
+        }
+        assert!(diagnostics.is_empty(), "{source}: {:?}", diagnostics.all());
+        assert_eq!(
+            scope
+                .get("R")
+                .and_then(Binding::value)
+                .and_then(Value::to_i128),
+            typed,
+            "{source}"
+        );
+    }
+}
+
+/// A method that writes an array breaks the rules without its parentheses
+/// that it breaks with them, in a call that runs, in one a conditional does
+/// not take and in the initializer of a runtime variable: a write to a
+/// `const` variable (IEEE 1800-2017 §6.20.6) and to what is not a variable
+/// of the function (§13.4.3), a method that gives no value where a value is
+/// read, a method of the other kind of array and a select that appends.
+/// What is read with the parentheses is read without them: a pop in an
+/// index, under a `void'` cast and as the operand of `$bits`, which is not
+/// evaluated. A method that takes arguments is an error at its name without
+/// them, and a pop outside a constant function stays unsupported.
+#[test]
+fn a_method_without_parentheses_is_checked_as_the_call_with_them_is() {
+    const ITEMS: [&str; 3] = [
+        "localparam int R = f();",
+        "localparam int R = 1 ? 0 : f();",
+        "int R = f();",
+    ];
+    // The value of `R` and each diagnostic: its message, whether it reports
+    // an unsupported construct, and the text it is reported at.
+    let report = |body: &str, item: &str| {
+        let source = format!(
+            "module m; localparam int Q[$] = '{{1, 2}}; int g[$]; \
+             function automatic int f(); int q[$] = '{{2, 1, 0}}; int qq[$][$]; int d[]; \
+             int a[string]; int t[3] = '{{10, 20, 30}}; const int c[$] = '{{1}}; \
+             const string cs[$] = '{{\"ab\", \"cde\"}}; const int k[string]; int x; \
+             {body} return x + q.size(); endfunction \
+             {item} endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for element in common::module_items(&parse) {
+            scope.add_item(&element, &mut diagnostics);
+        }
+        let unsupported = diagnostics.unsupported_constructs().len();
+        let reported: Vec<(String, String)> = diagnostics
+            .all()
+            .iter()
+            .map(|diagnostic| {
+                let (start, end) = diagnostic.range.as_usize();
+                (
+                    diagnostic.message.clone(),
+                    parse.source()[start..end].to_string(),
+                )
+            })
+            .collect();
+        let value = scope
+            .get("R")
+            .and_then(Binding::value)
+            .and_then(Value::to_i128);
+        (value, unsupported, reported)
+    };
+
+    for (bare, call, value, message, construct) in [
+        ("q.delete;", "q.delete();", Some(0), "", ""),
+        ("q.pop_front;", "q.pop_front();", Some(2), "", ""),
+        (
+            "x = 10 * q.pop_back;",
+            "x = 10 * q.pop_back();",
+            Some(2),
+            "",
+            "",
+        ),
+        (
+            "void'(q.pop_front);",
+            "void'(q.pop_front());",
+            Some(2),
+            "",
+            "",
+        ),
+        (
+            "x = t[q.pop_front];",
+            "x = t[q.pop_front()];",
+            Some(32),
+            "",
+            "",
+        ),
+        // Of two pops in one expression the left one comes first.
+        (
+            "x = q.pop_front + 10 * q.pop_front;",
+            "x = q.pop_front() + 10 * q.pop_front();",
+            Some(13),
+            "",
+            "",
+        ),
+        (
+            "x = $bits(q.pop_front);",
+            "x = $bits(q.pop_front());",
+            Some(35),
+            "",
+            "",
+        ),
+        (
+            "x = $bits(c.pop_front);",
+            "x = $bits(c.pop_front());",
+            Some(35),
+            "",
+            "",
+        ),
+        // The characters of a string are read for `$bits`, and a `const`
+        // queue keeps the element (§20.6.2).
+        (
+            "x = $bits(cs.pop_front) + 100 * cs.size();",
+            "x = $bits(cs.pop_front()) + 100 * cs.size();",
+            Some(219),
+            "",
+            "",
+        ),
+        (
+            "a[\"k\"] = 1; a.delete; x = a.num();",
+            "a[\"k\"] = 1; a.delete(); x = a.num();",
+            Some(3),
+            "",
+            "",
+        ),
+        (
+            "c.delete;",
+            "c.delete();",
+            None,
+            "cannot assign to const variable `c`",
+            "c.delete",
+        ),
+        (
+            "c.pop_front;",
+            "c.pop_front();",
+            None,
+            "cannot assign to const variable `c`",
+            "c.pop_front",
+        ),
+        (
+            "x = c.pop_back;",
+            "x = c.pop_back();",
+            None,
+            "cannot assign to const variable `c`",
+            "c.pop_back",
+        ),
+        (
+            "x = 1 + c.pop_back;",
+            "x = 1 + c.pop_back();",
+            None,
+            "cannot assign to const variable `c`",
+            "c.pop_back",
+        ),
+        (
+            "k.delete;",
+            "k.delete();",
+            None,
+            "cannot assign to const variable `k`",
+            "k.delete",
+        ),
+        (
+            "Q.delete;",
+            "Q.delete();",
+            None,
+            "a constant function shall only assign its own variables, its arguments and its \
+             name, and `Q` is none of them",
+            "Q.delete",
+        ),
+        (
+            "x = Q.pop_front;",
+            "x = Q.pop_front();",
+            None,
+            "a constant function shall only assign its own variables, its arguments and its \
+             name, and `Q` is none of them",
+            "Q.pop_front",
+        ),
+        (
+            "x = q.delete;",
+            "x = q.delete();",
+            None,
+            "the `delete` method of a queue gives no value: it writes the array it is called \
+             on, and is called as a statement",
+            "delete",
+        ),
+        (
+            "x = qq[qq.size()].pop_back + 1;",
+            "x = qq[qq.size()].pop_back() + 1;",
+            None,
+            "a method that writes an array through a select that appends an element to a \
+             queue in a constant function is not supported yet",
+            "qq[qq.size()].pop_back",
+        ),
+    ] {
+        let taken = report(bare, ITEMS[0]);
+        assert_eq!(taken.0, value, "{bare}: {taken:?}");
+        match taken.2.as_slice() {
+            [] => assert!(message.is_empty(), "{bare}: nothing is reported"),
+            [(reported, at)] => {
+                assert_eq!(reported, message, "{bare}");
+                assert_eq!(at, construct, "{bare}");
+            }
+            more => panic!("{bare}: {more:?}"),
+        }
+        // A diagnostic that quotes the call quotes it as it is written.
+        let spelled = |(value, unsupported, reported): (_, _, Vec<(String, String)>)| {
+            let reported: Vec<(String, String)> = reported
+                .into_iter()
+                .map(|(message, at)| (message.replace("()", ""), at.replace("()", "")))
+                .collect();
+            (value, unsupported, reported)
+        };
+        for item in ITEMS {
+            assert_eq!(
+                spelled(report(bare, item)),
+                spelled(report(call, item)),
+                "{bare} in `{item}`"
+            );
+        }
+    }
+
+    // A pop is no method of a dynamic array, with the parentheses or without
+    // them: an error at the name, in the same words.
+    for body in ["d.pop_front;", "d.pop_front();"] {
+        for item in ITEMS {
+            let (value, unsupported, reported) = report(body, item);
+            assert_eq!(value, None, "{body} in `{item}`");
+            assert_eq!(unsupported, 0, "{body} in `{item}`: {reported:?}");
+            let [(message, at)] = reported.as_slice() else {
+                panic!("{body} in `{item}`: {reported:?}");
+            };
+            assert_eq!(
+                message, "`pop_front` is not a method of a value of type `int $ []`",
+                "{body} in `{item}`: {message}"
+            );
+            assert_eq!(at, "pop_front", "{body} in `{item}`");
+        }
+    }
+
+    // A method that takes arguments names them, where the statement runs and
+    // where it does not.
+    for (body, method) in [
+        ("q.push_back;", "push_back"),
+        ("q.push_front;", "push_front"),
+        ("q.insert;", "insert"),
+    ] {
+        for item in ITEMS {
+            let (value, unsupported, reported) = report(body, item);
+            assert_eq!(value, None, "{body} in `{item}`");
+            assert_eq!(unsupported, 0, "{body} in `{item}`: {reported:?}");
+            let [(message, at)] = reported.as_slice() else {
+                panic!("{body} in `{item}`: {reported:?}");
+            };
+            assert_eq!(
+                message,
+                &format!(
+                    "`{method}` is a method of a dynamic array or a queue: call it with \
+                     parentheses and its required arguments"
+                ),
+                "{body} in `{item}`"
+            );
+            assert_eq!(at, method, "{body} in `{item}`");
+        }
+    }
+
+    // Outside a constant function there is no variable to write.
+    let source = "module m; localparam int Q[$] = '{1}; localparam int R = Q.pop_front; \
+                  localparam int S = Q.size; endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert!(scope.get("R").is_none());
+    assert_eq!(
+        scope
+            .get("S")
+            .and_then(Binding::value)
+            .and_then(Value::to_i128),
+        Some(1)
+    );
+    let [unsupported] = diagnostics.unsupported_constructs() else {
+        panic!("{:?}", diagnostics.all())
+    };
+    assert_eq!(
+        unsupported.message,
+        "the `pop_front` method of a queue, which writes it, outside a constant function is \
+         not supported yet"
+    );
+    let (start, end) = unsupported.range.as_usize();
+    assert_eq!(&parse.source()[start..end], "pop_front");
+    assert!(diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
+}
+
+/// A count of arguments no method takes is an error whether or not its
+/// statement runs, once, at the call or at the name written without
+/// parentheses (IEEE 1800-2017 §6.16, §6.19.5, §7.5, §7.9, §7.10.2).
+#[test]
+fn a_method_in_a_statement_that_does_not_run_has_its_arguments_counted() {
+    let source = |body: &str| {
+        format!(
+            "module m; typedef enum {{A, B}} e_t; function automatic int f(); int q[$]; \
+             int qq[$][$]; int d[]; int a[string]; string s; string k; e_t e; int x; \
+             {body} return 1; endfunction localparam int R = f(); endmodule"
+        )
+    };
+    for (body, at, message) in [
+        (
+            "if (0) q.push_back();",
+            "q.push_back()",
+            "takes 1 argument, not 0",
+        ),
+        (
+            "if (0) q.push_back;",
+            "push_back",
+            "call it with parentheses",
+        ),
+        (
+            "if (0) q.insert(1);",
+            "q.insert(1)",
+            "takes 2 arguments, not 1",
+        ),
+        (
+            "if (0) q.delete(1, 2);",
+            "q.delete(1, 2)",
+            "takes 0 or 1 arguments, not 2",
+        ),
+        (
+            "if (0) d.delete(0);",
+            "d.delete(0)",
+            "takes no arguments, not 1",
+        ),
+        (
+            "if (0) x = q.size(3);",
+            "q.size(3)",
+            "takes no arguments, not 1",
+        ),
+        (
+            "if (0) x = q.pop_front(1);",
+            "q.pop_front(1)",
+            "takes no arguments, not 1",
+        ),
+        (
+            "if (0) x = qq[$].size(3);",
+            "qq[$].size(3)",
+            "takes no arguments, not 1",
+        ),
+        (
+            "if (0) x = a.exists();",
+            "a.exists()",
+            "takes 1 argument, not 0",
+        ),
+        (
+            "if (0) x = s.len(3);",
+            "s.len(3)",
+            "takes no arguments, not 1",
+        ),
+        ("if (0) s.putc();", "s.putc()", "takes 2 arguments, not 0"),
+        ("if (0) x = s.getc;", "getc", "call it with parentheses"),
+        (
+            "if (0) e = e.next(1, 2);",
+            "e.next(1, 2)",
+            "takes 0 or 1 arguments, not 2",
+        ),
+        (
+            "if (0) begin int y = q.size(3); end",
+            "q.size(3)",
+            "takes no arguments, not 1",
+        ),
+        (
+            "while (0) q.push_back();",
+            "q.push_back()",
+            "takes 1 argument, not 0",
+        ),
+        (
+            "x = 0 ? q.size(3) : 1;",
+            "q.size(3)",
+            "takes no arguments, not 1",
+        ),
+        // Where the statement runs the mistake is reported once too.
+        ("q.push_back();", "q.push_back()", "takes 1 argument, not 0"),
+        ("x = q.size(3);", "q.size(3)", "takes no arguments, not 1"),
+    ] {
+        let source = source(body);
+        let (_, diagnostics) = common::module_reporting_sv(&source);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{body}: {diagnostics:?}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{body}: {diagnostics:?}");
+        };
+        assert!(error.message.contains(message), "{body}: {}", error.message);
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{body}: {}", error.message);
+    }
+
+    // Calls that give each method what it takes, and members of a struct
+    // that have the names of methods, are left alone.
+    for body in [
+        "if (0) begin q.push_back(1); q.insert(0, 1); q.delete(); q.delete(0); end",
+        "if (0) begin q.delete; q.pop_front; d.delete; a.delete; a.delete(\"a\"); end",
+        "if (0) x = q.size + q.size() + d.size() + a.num + a.exists(\"a\") + a.first(k);",
+        "if (0) x = qq[$].size() + s.len + s.substr(0, 1).len() + e.next(1) + e.prev;",
+        "if (0) x = $bits(q.size) + $bits(q.size());",
+        "begin struct { int size; int getc; } t; if (0) x = t.size + t.getc; end",
+    ] {
+        let (_, diagnostics) = common::module_reporting_sv(&source(body));
+        assert!(diagnostics.all().is_empty(), "{body}: {diagnostics:?}");
+    }
+}
+
+/// A method of a constant of the scope is checked where its statement does
+/// not run as a method of a variable of the function is (IEEE 1800-2017
+/// §6.16, §6.19.5): a string, an enum and a name of an enum the module
+/// declares. The count of the arguments is reported once, at the call or at
+/// the name written without its parentheses, where the statement runs and
+/// where it does not.
+#[test]
+fn a_method_of_a_constant_of_the_scope_is_checked_where_its_statement_does_not_run() {
+    let source = |body: &str| {
+        format!(
+            "module m; localparam string P = \"abc\"; typedef enum {{A, B}} e_t; \
+             localparam e_t E = B; function automatic int f(); int x; \
+             {body} return 1; endfunction localparam int R = f(); endmodule"
+        )
+    };
+    for (body, at, message) in [
+        (
+            "if (0) x = P.len(3);",
+            "P.len(3)",
+            "the `len` method of a string takes no arguments, not 1",
+        ),
+        (
+            "if (0) x = P.getc;",
+            "getc",
+            "`getc` is a method of a string: call it with parentheses",
+        ),
+        (
+            "while (0) x = P.substr(1);",
+            "P.substr(1)",
+            "the `substr` method of a string takes 2 arguments, not 1",
+        ),
+        (
+            "if (0) x = E.next(1, 2);",
+            "E.next(1, 2)",
+            "the `next` method of an enum takes 0 or 1 arguments, not 2",
+        ),
+        (
+            "if (0) x = E.first(1);",
+            "E.first(1)",
+            "the `first` method of an enum takes no arguments, not 1",
+        ),
+        (
+            "for (x = 0; x < 0; x = x + 1) x = A.name(1);",
+            "A.name(1)",
+            "the `name` method of an enum takes no arguments, not 1",
+        ),
+        (
+            "x = 1 ? 1 : B.num(3);",
+            "B.num(3)",
+            "the `num` method of an enum takes no arguments, not 1",
+        ),
+        // Where the statement runs the mistake is reported once too.
+        ("x = P.len(3);", "P.len(3)", "takes no arguments, not 1"),
+        (
+            "x = E.prev(1, 2);",
+            "E.prev(1, 2)",
+            "takes 0 or 1 arguments, not 2",
+        ),
+    ] {
+        let source = source(body);
+        let (_, diagnostics) = common::module_reporting_sv(&source);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{body}: {diagnostics:?}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{body}: {diagnostics:?}");
+        };
+        assert!(error.message.contains(message), "{body}: {}", error.message);
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{body}: {}", error.message);
+    }
+
+    // What each method takes, and the operand of a type query, which is not
+    // evaluated.
+    for body in [
+        "if (0) x = P.len + P.toupper.len() + P.compare(\"b\");",
+        "if (0) x = E.next + E.prev + E.last + A.first + A.name;",
+        "if (0) x = $bits(P.len(3)) + $bits(E.next(1, 2));",
+    ] {
+        let (_, diagnostics) = common::module_reporting_sv(&source(body));
+        assert!(diagnostics.all().is_empty(), "{body}: {diagnostics:?}");
+    }
+}
+
+/// A name that is no method of the value it is written after is an error of
+/// the language, reported at the name in a statement that does not run as it
+/// is where the statement runs (IEEE 1800-2017 §6.16, §6.19.5, §7.5, §7.8,
+/// §7.10.2; Annex A.8.2, A.6.10): a name that is no method at all, and a method of
+/// another kind of value. With parentheses the call is refused, without
+/// them the member, and a path that is a statement of its own as the call
+/// is, on a struct too, in one wording. The receiver is a variable of the
+/// function, a member, an element or a slice of one, or a constant of the
+/// scope.
+#[test]
+fn a_name_that_is_no_method_of_its_receiver_is_an_error_where_its_statement_does_not_run() {
+    let source = |body: &str| {
+        format!(
+            "module m; typedef enum {{A, B}} e_t; localparam e_t E = B; \
+             localparam string P = \"abc\"; int rtq[$]; \
+             function automatic int f(); int q[$]; int qq[$][$]; int d[]; int a[string]; \
+             string s; e_t e; int x; \
+             {body} return 1; endfunction localparam int R = f(); endmodule"
+        )
+    };
+    for (body, at, message) in [
+        (
+            "if (0) x = q.bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `int $ [$]`",
+        ),
+        (
+            "if (0) q.bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `int $ [$]`",
+        ),
+        (
+            "if (0) x = q.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `int $ [$]`",
+        ),
+        // A path that is a statement of its own is refused as the call is.
+        (
+            "if (0) q.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `int $ [$]`",
+        ),
+        (
+            "if (0) x = q.len();",
+            "len",
+            "`len` is not a method of a value of type `int $ [$]`",
+        ),
+        (
+            "if (0) x = q.len;",
+            "len",
+            "`len` is not a method of a value of type `int $ [$]`",
+        ),
+        (
+            "if (0) x = qq[0].bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `int $ [$]`",
+        ),
+        (
+            "if (0) x = qq[$].bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `int $ [$]`",
+        ),
+        (
+            "if (0) x = d.bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `int $ []`",
+        ),
+        (
+            "if (0) x = a.bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `int $ [string]`",
+        ),
+        (
+            "if (0) x = s.bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "if (0) x = s.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "if (0) x = s.num();",
+            "num",
+            "`num` is not a method of a value of type `string`",
+        ),
+        (
+            "if (0) x = s.size;",
+            "size",
+            "`size` is not a method of a value of type `string`",
+        ),
+        (
+            "if (0) x = s.toupper.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "if (0) x = e.len();",
+            "len",
+            "`len` is not a method of a value of type `enum int { A, B }`",
+        ),
+        (
+            "if (0) x = e.size(1);",
+            "size",
+            "`size` is not a method of a value of type `enum int { A, B }`",
+        ),
+        (
+            "if (0) x = e.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `enum int { A, B }`",
+        ),
+        (
+            "if (0) x = P.bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "if (0) x = E.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `enum int { A, B }`",
+        ),
+        (
+            "begin struct { string name; } t; if (0) x = t.name.bogus(); end",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "begin struct { int m; string name; } t; if (0) x = t.m + t.name.bogus; end",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        // Every statement of a body that does not run.
+        (
+            "while (0) x = q.bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "do x = 1; while (s.bogus());",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "for (x = 0; x < 0; x = x + 1) x = q.bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "repeat (0) x = q.bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "x = 0 ? q.bogus() : 1;",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "x = 1 ? 1 : q.bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "case (x) 0: x = 1; default: x = q.bogus(); endcase",
+            "bogus",
+            "is not a method",
+        ),
+        (
+            "if (x) x = q.bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "foreach (q[i]) x = q.bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "if (0) if (x) x = q.bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "if (0) begin int y = q.bogus(); end",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "if (0) return q.bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        // Where the statement runs, the same error in the same words.
+        (
+            "x = q.bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `int $ [$]`",
+        ),
+        (
+            "x = q.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `int $ [$]`",
+        ),
+        (
+            "q.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `int $ [$]`",
+        ),
+        (
+            "x = s.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "x = e.len();",
+            "len",
+            "`len` is not a method of a value of type `enum int { A, B }`",
+        ),
+        // A path that is a statement of its own on a string, an enum, a
+        // struct or a constant of the scope is refused in the same words,
+        // where the statement runs and where it does not.
+        (
+            "s.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "if (0) s.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "if (0) s.size;",
+            "size",
+            "`size` is not a method of a value of type `string`",
+        ),
+        (
+            "if (0) e.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `enum int { A, B }`",
+        ),
+        (
+            "e.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `enum int { A, B }`",
+        ),
+        (
+            "if (0) P.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "if (0) E.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `enum int { A, B }`",
+        ),
+        (
+            "begin struct { int a; string name; } t; if (0) t.bogus; end",
+            "bogus",
+            "`bogus` is not a method of a value of type `struct { int a, string name }`",
+        ),
+        (
+            "begin struct { int a; string name; } t; if (0) t.a; end",
+            "a",
+            "`a` is not a method of a value of type `struct { int a, string name }`",
+        ),
+        (
+            "begin struct { int a; string name; } t; t.name.bogus; end",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "begin struct { int a; string name; } t; if (0) t.name.bogus; end",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        // Every statement of a body that does not run.
+        (
+            "while (0) s.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "repeat (0) e.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `enum int { A, B }`",
+        ),
+        (
+            "case (x) default: s.bogus; endcase",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "if (0) if (x) P.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "for (x = 0; x < 0; x = x + 1) s.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "void'(s.bogus);",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+    ] {
+        let source = source(body);
+        let (_, diagnostics) = common::module_reporting_sv(&source);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{body}: {diagnostics:?}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{body}: {diagnostics:?}");
+        };
+        assert!(error.message.contains(message), "{body}: {}", error.message);
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{body}: {}", error.message);
+    }
+
+    // Each call of a body is reported, once, in the same words.
+    let body = "if (0) begin x = q.bogus(); x = s.bogus; s.bogus; end";
+    let (_, diagnostics) = common::module_reporting_sv(&source(body));
+    let messages = diagnostics.messages();
+    assert_eq!(
+        messages,
+        [
+            "`bogus` is not a method of a value of type `int $ [$]`",
+            "`bogus` is not a method of a value of type `string`",
+            "`bogus` is not a method of a value of type `string`",
+        ],
+        "{messages:?}"
+    );
+
+    // The declaration walk reports standalone paths on both sides of a
+    // return. Reading a struct field as a value in the same block is valid.
+    let body = "begin struct { int a; } t; x = t.a; t.a; return 0; P.bogus; end";
+    let (_, diagnostics) = common::module_reporting_sv(&source(body));
+    assert_eq!(
+        diagnostics.messages(),
+        [
+            "`a` is not a method of a value of type `struct { int a }`",
+            "`bogus` is not a method of a value of type `string`",
+        ],
+        "{body}: {diagnostics:?}"
+    );
+
+    // An error in the receiver is an error of the language, reported once
+    // whether or not the statement runs, whatever is written after it.
+    let real = "`real` is not an integer";
+    let member = "`int` has no member `y`";
+    for (body, message) in [
+        ("if (0) x = q[r].size(1);", real),
+        ("x = q[r].size(1);", real),
+        ("if (0) x = x.y.size(1);", member),
+        ("if (0) x = x.y.bogus;", member),
+        ("if (0) x = P[x.y].len();", member),
+        ("if (0) x = qq[r].bogus();", real),
+        ("if (0) x = qq[qq[r].size()].size();", real),
+        ("if (0) x = qq[r].delete;", real),
+        ("qq[r].delete;", real),
+    ] {
+        let source = source(&format!("begin real r; {body} end"));
+        let (_, diagnostics) = common::module_reporting_sv(&source);
+        assert_eq!(diagnostics.messages(), [message], "{body}");
+    }
+
+    // Members of a struct, a method this crate does not read yet, a type
+    // as the receiver, a member of a value of another type, the operand of a type query
+    // and a `with` clause are left to where the statement is typed; a name
+    // alone is `a_name_alone_in_a_statement_of_a_constant_function`.
+    for body in [
+        "begin struct { int len; int bogus; string size; } t; if (0) x = t.len + t.bogus + t.size; end",
+        "begin struct { int len; int bogus; string name; } t; if (0) x = t.len + t.bogus + t.name; end",
+        "if (0) begin x = q.sum(); x = d.reverse(); x = a.min(); x = q.sort(); end",
+        "if (0) begin typedef int t2; x = t2.bogus(1); end",
+        "if (0) x = e_t.first(1);",
+        "if (0) x = x.len;",
+        "if (0) x = $bits(q.bogus()) + $bits(q.bogus);",
+        "if (0) x = q.bogus() with (x > 1);",
+    ] {
+        let (_, diagnostics) = common::module_reporting_sv(&source(body));
+        assert!(diagnostics.all().is_empty(), "{body}: {diagnostics:?}");
+    }
+
+    // A receiver the names of the body report is reported by them alone.
+    for (body, message) in [
+        (
+            "if (0) x = y.bogus();",
+            "a constant function shall not read a hierarchical name",
+        ),
+        (
+            "if (0) x = u.v.len(3);",
+            "a constant function shall not read a hierarchical name",
+        ),
+        ("if (0) x = rtq.size(1);", "`rtq` is a variable"),
+    ] {
+        let (_, diagnostics) = common::module_reporting_sv(&source(body));
+        let messages = diagnostics.messages();
+        assert_eq!(messages.len(), 1, "{body}: {messages:?}");
+        assert!(messages[0].contains(message), "{body}: {messages:?}");
+    }
+}
+
+/// A method that gives a value, written as a statement of a constant
+/// function without its parentheses, is the call with none (IEEE 1800-2017
+/// Annex A.8.2; §6.16, §6.19.5, §7.5, §7.8; §13.4, A.6.10): `s.len;`,
+/// `e.next;`, `q.size;`, `a.num;` and `P.len;` read the method as the
+/// expression it stands in is, on a variable of the function, an argument, a
+/// member or an element of one, a `const` variable and a constant of the
+/// scope, and the value it gives is done without, as a statement of its own
+/// and under `void'`, in a statement that runs and in one that does not. It
+/// writes nothing. Before, each was refused as a call of the name the path
+/// starts with.
+#[test]
+fn a_method_that_gives_a_value_is_called_as_a_statement_without_its_parentheses() {
+    const HEAD: &str = "module m; typedef enum {A, B} e_t; localparam e_t E = B; \
+         localparam string P = \"abc\"; \
+         function automatic int f(string arg); int q[$]; int d[]; int a[string]; string s; \
+         e_t e; int x; struct { string name; } t; int qq[$][$]; string aa[string]; \
+         const string c = \"const\"; const int cq[$] = '{1}; \
+         s = \"hello\"; q = '{1, 2}; d = new[2]; a[\"k\"] = 7; e = B; t.name = \"member\"; \
+         qq[0] = '{5}; aa[\"k\"] = \"entry\"; x = 0; ";
+    const TAIL: &str =
+        " return 1000 * s.len() + 100 * q.size() + 10 * (e == B) + (s == \"hello\"); \
+         endfunction localparam int R = f(\"argument\"); endmodule";
+    for statement in [
+        // Every method of a string that gives a value and needs no argument.
+        "s.len;",
+        "s.toupper;",
+        "s.tolower;",
+        "s.atoi;",
+        "s.atohex;",
+        "s.atooct;",
+        "s.atobin;",
+        "s.atoreal;",
+        // Every method of an enum.
+        "e.next;",
+        "e.prev;",
+        "e.first;",
+        "e.last;",
+        "e.num;",
+        "e.name;",
+        // The methods that give a value of a queue, a dynamic array and an
+        // associative array.
+        "q.size;",
+        "d.size;",
+        "a.size;",
+        "a.num;",
+        // An argument, a member of a struct, an element of a queue of queues
+        // and an entry of an associative array.
+        "arg.len;",
+        "t.name.len;",
+        "qq[0].size;",
+        "aa[\"k\"].len;",
+        // A `const` variable takes it: nothing is written.
+        "c.len;",
+        "cq.size;",
+        // A constant of the scope.
+        "P.len;",
+        "E.next;",
+        "A.name;",
+        // Under a cast to `void`.
+        "void'(s.len);",
+        "void'(e.next);",
+        "void'(q.size);",
+        "void'(d.size);",
+        "void'(P.len);",
+        "void'(t.name.len);",
+        // On the value of an expression.
+        "s.substr(0, 1).len;",
+        "void'(s.substr(0, 1).len);",
+        // Several in one block, and each statement of a body that does not run.
+        "begin s.len; e.next; q.size; P.len; end",
+        "if (x) s.len;",
+        "if (x) void'(e.next);",
+        "while (x) q.size;",
+        "do d.size; while (x);",
+        "for (x = 0; x < 2; x = x + 1) a.num;",
+        "repeat (0) P.len;",
+        "case (x) 1: s.len; default: e.next; endcase",
+        "if (x) if (s == \"hello\") qq[0].size;",
+    ] {
+        let source = format!("{HEAD}{statement}{TAIL}");
+        let (scope, diagnostics) = common::module_reporting_sv(&source);
+        assert!(
+            diagnostics.all().is_empty(),
+            "{statement}: {:?}",
+            diagnostics.all()
+        );
+        // The value is done without and the receiver is as it was: the
+        // string, the queue and the enum are read again after the statement.
+        assert_eq!(eval_sv(&scope, "R").to_i128(), Some(5211), "{statement}");
+        // The same statement in a function the initializer of a runtime
+        // variable calls, which is typed and not run.
+        let runtime =
+            format!("{HEAD}{statement} return 1; endfunction int V = f(\"argument\"); endmodule");
+        let (_, diagnostics) = common::module_reporting_sv(&runtime);
+        assert!(
+            diagnostics.all().is_empty(),
+            "{statement} where a runtime variable is initialized: {:?}",
+            diagnostics.all()
+        );
+    }
+
+    // Where the statement follows a write to its receiver, the method sees
+    // the receiver as it is then, and the value it gives is still done
+    // without: the return value reads the receiver again.
+    for (body, expected) in [
+        ("for (x = 0; x < 3; x = x + 1) s.len;", 5211),
+        ("s = \"abc\"; s.len;", 3210),
+        ("q.delete; q.size;", 5011),
+        ("e = A; e.name;", 5201),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "typedef enum {{A, B}} e_t; \
+             function automatic int f(); int q[$] = '{{1, 2}}; string s = \"hello\"; e_t e = B; \
+             int x; {body} return 1000 * s.len() + 100 * q.size() + 10 * (e == B) + (s == \"hello\"); \
+             endfunction localparam int R = f();"
+        ));
+        assert_eq!(eval_sv(&scope, "R").to_i128(), Some(expected), "{body}");
+    }
+
+    // The statement costs a step of the budget as any statement does: a
+    // loop of four passes whose body is `q.size;` needs four steps more than
+    // the same loop with an empty body.
+    let scope = scope_of_sv(
+        "function automatic int with_method(); int q[$]; \
+         for (int i = 0; i < 4; i++) begin q.size; end return 1; endfunction \
+         function automatic int without_method(); \
+         for (int i = 0; i < 4; i++) begin end return 1; endfunction",
+    );
+    let steps_needed = |function: &str| {
+        (1..=64).find(|steps| {
+            let mut diagnostics = Diagnostics::new();
+            let mut evaluator = Evaluator::with_options(
+                &scope,
+                &mut diagnostics,
+                Options {
+                    max_steps: *steps,
+                    ..Options::default()
+                },
+            );
+            let call = expr_sv(&format!("{function}()"));
+            evaluator.evaluate(&call, None).is_some() && diagnostics.is_empty()
+        })
+    };
+    let with = steps_needed("with_method").expect("the loop with the method ends");
+    let without = steps_needed("without_method").expect("the other loop ends");
+    assert_eq!(
+        with - without,
+        4,
+        "the method statement is a step of the budget"
+    );
+
+    // A mistake in the statement is reported once, in the same words whether
+    // the statement runs or not, at the call or at the name.
+    let source = |body: &str| {
+        format!(
+            "module m; function automatic int f(); int q[$]; string s; int x; \
+             {body} return 1; endfunction localparam int R = f(); endmodule"
+        )
+    };
+    for (body, at, message) in [
+        (
+            "s.len(1);",
+            "s.len(1)",
+            "the `len` method of a string takes no arguments, not 1",
+        ),
+        (
+            "if (0) s.len(1);",
+            "s.len(1)",
+            "the `len` method of a string takes no arguments, not 1",
+        ),
+        (
+            "s.getc;",
+            "getc",
+            "`getc` is a method of a string: call it with parentheses and its required arguments",
+        ),
+        ("q.push_back;", "push_back", "call it with parentheses"),
+        (
+            "q.num;",
+            "num",
+            "`num` is not a method of a value of type `int $ [$]`",
+        ),
+        (
+            "s.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+    ] {
+        let source = source(body);
+        let (_, diagnostics) = common::module_reporting_sv(&source);
+        let [error] = diagnostics.errors() else {
+            panic!("{body}: {diagnostics:?}");
+        };
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{body}: {diagnostics:?}"
+        );
+        assert!(error.message.contains(message), "{body}: {}", error.message);
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{body}: {}", error.message);
+    }
+}
+
+/// A path that is a statement of its own and is one name alone, `s;`, is a
+/// call of a task or a function by its name (IEEE 1800-2017 Annex A.6.10,
+/// A.8.2), and an error at the name where the name is a variable of the
+/// function, an argument, a `const` variable, a constant of the function or
+/// of the scope, or a name of an enum, in a statement that runs and in one
+/// that does not: Verilator 5.054 refuses each at compile time, and Icarus
+/// Verilog 13.0 at elaboration. Before, the error came only where the
+/// statement ran, as a call the constant function may not make. A function
+/// is called by its name alone as before, and a task and a system task keep
+/// their own diagnostics.
+#[test]
+fn a_name_alone_in_a_statement_of_a_constant_function() {
+    const FUNCTION: &str = "function automatic void quiet(); endfunction \
+         function automatic int give(input int a); return a + 1; endfunction \
+         function automatic int f(string arg); int x; ";
+    let source = |body: &str| {
+        format!(
+            "module m; typedef enum {{A, B}} e_t; localparam e_t E = B; \
+             localparam string P = \"abc\"; localparam int K = 4; \
+             {FUNCTION}{body} return 1; endfunction localparam int R = f(\"arg\"); endmodule"
+        )
+    };
+    let variable =
+        "is a variable of the function, not a task or a function, and no statement can call it";
+    let constant =
+        "is a constant of the scope, not a task or a function, and no statement can call it";
+    let r#const = "is a `const` variable of the function, not a task or a function, and no statement can call it";
+    let declared =
+        "is a constant of the function, not a task or a function, and no statement can call it";
+    for (body, name, at, what) in [
+        // Where the statement runs.
+        ("x;", "x", "x", variable),
+        ("arg;", "arg", "arg", variable),
+        ("begin int y; y; end", "y", "y", variable),
+        ("begin int y[2]; y[0]; end", "y", "y[0]", variable),
+        ("P;", "P", "P", constant),
+        ("E;", "E", "E", constant),
+        ("A;", "A", "A", constant),
+        ("K;", "K", "K", constant),
+        ("begin const string c = \"c\"; c; end", "c", "c", r#const),
+        ("begin parameter int W = 2; W; end", "W", "W", declared),
+        (
+            "begin typedef enum {Z0, Z1} z_t; Z0; end",
+            "Z0",
+            "Z0",
+            declared,
+        ),
+        // In every statement of a body that does not run.
+        ("if (0) x;", "x", "x", variable),
+        ("if (x) arg;", "arg", "arg", variable),
+        ("while (0) P;", "P", "P", constant),
+        ("do E; while (0);", "E", "E", constant),
+        ("for (x = 0; x < 0; x = x + 1) A;", "A", "A", constant),
+        ("repeat (0) K;", "K", "K", constant),
+        ("case (x) default: x; endcase", "x", "x", variable),
+        ("if (0) begin int y; y; end", "y", "y", variable),
+        ("if (0) if (x) arg;", "arg", "arg", variable),
+    ] {
+        let source = source(body);
+        let (scope, diagnostics) = common::module_reporting_sv(&source);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{body}: {diagnostics:?}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{body}: {diagnostics:?}");
+        };
+        assert_eq!(
+            error.message,
+            format!("`{name}` {what}"),
+            "{body}: {}",
+            error.message
+        );
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{body}: {}", error.message);
+        assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
+    }
+
+    // Each statement of a body is reported, once, in order.
+    let every = source("if (0) begin x; arg; P; end return 0;");
+    let (scope, diagnostics) = common::module_reporting_sv(&every);
+    assert!(scope.get("R").and_then(Binding::value).is_none());
+    assert_eq!(diagnostics.errors().len(), 3, "{:?}", diagnostics.all());
+
+    // A function is called by its name alone as before: one declared `void`
+    // runs, one with an argument is refused for the count, and a task, a
+    // system task and an unknown name keep their own diagnostics.
+    for (body, message) in [
+        ("quiet;", ""),
+        ("give;", "`give` takes 1 argument, not 0"),
+        ("$display;", "a call of `$display` in a constant function"),
+        ("nothere;", "`nothere` is not a name this scope knows"),
+        (
+            "begin typedef int t2; t2; end",
+            "a call of `t2` in a constant function",
+        ),
+    ] {
+        let (_, diagnostics) = common::module_reporting_sv(&source(body));
+        let messages = diagnostics.messages();
+        if message.is_empty() {
+            assert!(messages.is_empty(), "{body}: {messages:?}");
+        } else {
+            assert_eq!(messages.len(), 1, "{body}: {messages:?}");
+            assert!(messages[0].contains(message), "{body}: {messages:?}");
+        }
+    }
+
+    // The same in a constant function read as Verilog-2005, where a task
+    // is enabled by its name alone.
+    let source = "module m; function integer f; integer x; x; f = 1; endfunction \
+                  localparam integer R = f(); endmodule";
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let (_, diagnostics) = module_reporting_in(language, source);
+        let [error] = diagnostics.errors() else {
+            panic!("{language:?}: {diagnostics:?}");
+        };
+        assert!(
+            error.message.contains(variable),
+            "{language:?}: {}",
+            error.message
+        );
+        assert_eq!(
+            &source[error.range.start.as_usize()..error.range.end.as_usize()],
+            "x"
+        );
+    }
+}
+
+/// An error in the condition of an `if`, of a `while`, of a `do` or of a
+/// `for` in a constant function is reported once: the condition was read
+/// once for its type and again for its value, and each read reported it.
+#[test]
+fn an_error_in_the_condition_of_a_branch_or_of_a_loop_is_reported_once() {
+    let source = |body: &str| {
+        format!(
+            "module m; typedef struct {{ int y; }} st_t; \
+             function automatic int f(); int x; st_t st; real r; string s; \
+             {body} return 1; endfunction localparam int R = f(); endmodule"
+        )
+    };
+    for (body, at, message, unsupported) in [
+        ("if (st.y.z) x = 1;", "z", "`int` has no member `z`", false),
+        ("if (x.y) x = 1;", "y", "`int` has no member `y`", false),
+        ("while (x.y) x = 1;", "y", "`int` has no member `y`", false),
+        (
+            "do x = 1; while (x.y);",
+            "y",
+            "`int` has no member `y`",
+            false,
+        ),
+        (
+            "for (x = 0; x.y; x = x + 1) x = 1;",
+            "y",
+            "`int` has no member `y`",
+            false,
+        ),
+        ("if (st.z.y) x = 1;", "z", "has no member `z`", false),
+        (
+            "if (r.q) x = 1;",
+            "q",
+            "a method of a value of type `real` is not supported yet",
+            true,
+        ),
+        (
+            "if (s.q) x = 1;",
+            "q",
+            "`q` is not a method of a value of type `string`",
+            false,
+        ),
+        (
+            "while (s.putc(0)) x = 1;",
+            "s.putc(0)",
+            "the `putc` method of a string takes 2 arguments, not 1",
+            false,
+        ),
+        (
+            "if (x++) x = 1;",
+            "x++",
+            "an increment or a decrement in an expression is not supported yet",
+            true,
+        ),
+        (
+            "if (--x) x = 1;",
+            "--x",
+            "`--` is not a unary operator",
+            false,
+        ),
+    ] {
+        let source = source(body);
+        let (_, diagnostics) = common::module_reporting_sv(&source);
+        let reported = diagnostics.all();
+        assert_eq!(reported.len(), 1, "{body}: {diagnostics:?}");
+        assert_eq!(
+            diagnostics.unsupported_constructs().len() == 1,
+            unsupported,
+            "{body}: {diagnostics:?}"
+        );
+        assert!(
+            reported[0].message.contains(message),
+            "{body}: {}",
+            reported[0].message
+        );
+        let (start, end) = reported[0].range.as_usize();
+        assert_eq!(&source[start..end], at, "{body}: {}", reported[0].message);
+    }
+
+    // A condition that is read as a value reports what it reads once too.
+    let (_, diagnostics) = common::module_reporting_sv(&source("if (s.len(3)) x = 1;"));
+    assert_eq!(diagnostics.messages().len(), 1, "{diagnostics:?}");
 }
 
 /// `pop_front` and `pop_back` written as an operand of a larger expression
@@ -23247,12 +24984,14 @@ const SIZED: &str = r#"localparam N = 3;
              return d.size() * 100 + d[0] * 10 + d[1];
            endfunction
            function automatic int parenthesized();
-             int a[] = '{1}; int d[]; d = (new[3](a));
+             int a[] = '{1}; int d[]; d = new[3]((a));
              return 100 * d.size() + d[0];
            endfunction
            function automatic int in_loop();
              int total = 0;
-             for (int d[] = new[3], i = 0; i < 3; i++) begin d[i] = i + 5; total = total * 10 + d[i]; end
+             for (int i = 0; i < 3; i++) begin
+               int d[] = new[3]; d[i] = i + 5; total = total * 10 + d[i];
+             end
              return total;
            endfunction
            function automatic int in_block();
@@ -23459,12 +25198,8 @@ fn one_diagnostic(body: &str) -> (String, String) {
 /// A `new` that breaks a rule is an error where it is written (IEEE 1364-2005
 /// §4; IEEE 1800-2017 §7.5.1, §7.6): at a size that is negative, not known
 /// or not an integer; at the `new` whose target is not a dynamic array,
-/// whose elements would be too wide or too many, or which stands in a
-/// parameter initializer, `new` being no constant expression outside a
-/// constant function; at the parentheses that hold other than one value; and
-/// at a source that is not an assignment-compatible array. A `new` that is
-/// an operand or an argument is unsupported at the `new`, as Verilator
-/// 5.054 does not parse it as an argument.
+/// whose elements would be too wide or too many; at the parentheses that hold other than one value; and
+/// at a source that is not an assignment-compatible array.
 #[test]
 fn new_reports_what_breaks_a_rule_where_it_is_written() {
     for (statements, construct, message) in [
@@ -23561,33 +25296,87 @@ fn new_reports_what_breaks_a_rule_where_it_is_written() {
             "{statements}: the range is not `{construct}`"
         );
     }
-    // A parameter initializer is no constant function: `new` is an error there,
-    // and at the `new`.
-    assert_eq!(
-        one_diagnostic("localparam int D[] = new[3];"),
+}
+
+/// Each place the grammar gives `new[...]` reads it (IEEE 1800-2017 §7.5.1):
+/// the initializer of a local of either lifetime and of a block, and a
+/// blocking assignment to a variable, an element or a member.
+#[test]
+fn new_is_read_wherever_the_grammar_gives_it() {
+    let scope = scope_of_sv(
+        "typedef struct { int m[]; } s_t; \
+         function automatic int f(); \
+             int a[] = new[2]; int b[][]; s_t s; static int t[] = new[1]; int n; \
+             b = new[2]; b[0] = new[4]; s.m = new[5]; a = new[3](a); \
+             begin : blk int c[] = new[7]; c = new[c.size() + 1](c); n = c.size(); end \
+             return a.size() + 10 * b[0].size() + 100 * s.m.size() + 1000 * t.size() \
+                 + 10000 * n; \
+         endfunction localparam int R = f();",
+    );
+    assert_eq!(eval_sv(&scope, "R").to_i128(), Some(81_543));
+}
+
+/// `===` and `!==` take two strings, or a string and an integral value, as
+/// `==` and `!=` do (IEEE 1800-2017 §11.3, Table 11-1), and give a two-state
+/// bit, as a string holds no `x` or `z`. A real takes neither.
+#[test]
+fn case_equality_of_strings_compares_their_characters() {
+    let scope = scope_of_sv(
+        "localparam string A = \"ab\", B = \"ab\", C = \"abc\", S = \"@\"; \
+         function automatic int same(string x, string y); \
+             if (x === y) return 1; return 0; \
+         endfunction",
+    );
+    let bit = |value| Value::int(value, 1, Sign::Unsigned);
+    for (expression, value) in [
+        ("A === B", 1),
+        ("A !== B", 0),
+        ("A === C", 0),
+        ("A !== C", 1),
+        ("A === \"ab\"", 1),
+        ("\"ac\" !== A", 1),
+        ("A === 16'h6162", 1),
+        ("S === 8'h40", 1),
+        ("8'h40 !== S", 0),
+        ("S === 8'b0100000x", 0),
+        ("S !== 8'b0100000x", 1),
+        ("8'b0100000x === S", 0),
+        ("8'b0100000x !== S", 1),
+        ("S === 8'b0100000z", 0),
+        ("S !== 8'b0100000z", 1),
+        ("8'b0100000z === S", 0),
+        ("8'b0100000z !== S", 1),
+    ] {
+        assert_eq!(eval_sv(&scope, expression), bit(value), "{expression}");
+        assert_eq!(
+            typed_sv(&scope, expression),
+            DataType::bit(),
+            "{expression}"
+        );
+    }
+    for expression in ["type(A == B) == type(logic)", "type(A != B) == type(logic)"] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(1),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "same(A, B)").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "same(A, C)").to_i128(), Some(0));
+    for (expression, message) in [
         (
-            "`new` gives a dynamic array its elements at run time, and a constant expression \
-             outside a constant function cannot hold it"
-                .to_owned(),
-            "new[3]".to_owned()
-        )
-    );
-    // What is not read is unsupported at the `new` alone.
-    let unsupported = "a `new` expression that is not the whole of an initializer or of the \
-                       right-hand side of an assignment is not supported yet";
-    let (found, at) = one_diagnostic(
-        "function automatic int f(); int x; int d[]; x = 1 + new[3]; return x; endfunction \
-         localparam int R = f();",
-    );
-    assert_eq!(found, unsupported);
-    assert_eq!(at, "new[3]");
-    let (_, diagnostics, source) = scope_reporting(
-        "function automatic int g(input int d[]); return d.size(); endfunction \
-         function automatic int f(); return g(new[2]); endfunction localparam int R = f();",
-    );
-    assert_eq!(diagnostics.messages(), [unsupported], "{source}");
-    let (start, end) = diagnostics.unsupported_constructs()[0].range.as_usize();
-    assert_eq!(&source[start..end], "new[2]");
+            "A === 1.5",
+            "`===` needs integral or real operands, not `string` and `real`",
+        ),
+        (
+            "1.5 !== 1.5",
+            "`!==` needs integral operands, and one is real",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+        assert_eq!(diagnostics.messages(), [message], "{expression}");
+    }
 }
 
 /// Where a variable is initialized at run time, `new` is typed and gives no
@@ -26445,7 +28234,7 @@ fn a_key_iterator_gives_minus_one_for_an_argument_narrower_than_the_index_type()
 
 /// A `foreach` over an associative array of a constant function runs its
 /// body once for each key the array holds when the loop starts, in the
-/// order of the index type (IEEE 1800-2017 §12.7.5, §7.8). The loop
+/// order of the index type (IEEE 1800-2017 §12.7.3, §7.8). The loop
 /// variable has the index type, belongs to the loop alone, and takes each
 /// key in turn whatever the body assigns it; `break` and `continue` leave
 /// the loop as they leave any other. A second loop variable iterates the
@@ -26635,8 +28424,8 @@ fn finding_a_key_and_foreach_are_checked_where_no_value_is_read() {
 /// not integral for the wildcard `*`, an index of another type, a method of
 /// another kind of array, a write to a `const` array, and `first`, `last`,
 /// `next` and `prev` and a `foreach` for the wildcard index type `*`
-/// (§7.8.1). What is not read is unsupported where it is written: a
-/// `delete` without parentheses.
+/// (§7.8.1). A `delete` written without its parentheses breaks the rules a
+/// `delete()` does.
 #[test]
 fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
     for (body, construct, message, unsupported) in [
@@ -26872,11 +28661,17 @@ fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
             false,
         ),
         (
-            "a.delete;",
+            "c.delete;",
+            "c.delete",
+            "cannot assign to const variable `c`",
+            false,
+        ),
+        (
+            "int x; x = a.delete;",
             "delete",
-            "the `delete` method of an associative array called without parentheses in a \
-             constant function is not supported yet",
-            true,
+            "the `delete` method of an associative array gives no value: it writes the array \
+             it is called on, and is called as a statement",
+            false,
         ),
         (
             "int i; return q.first(i);",
@@ -27683,7 +29478,7 @@ fn a_default_of_an_associative_array_reads_what_verilator_does_not() {
 /// not integral for the wildcard `*`, a value that cannot take the element
 /// type, the value of a `default` that cannot, and a second `default`. A
 /// data type as a key is not read yet, and a pattern that mixes values
-/// without a key and entries with one is unsupported, as it is for any
+/// without a key and entries with one is an error, as it is for any
 /// array.
 #[test]
 fn assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_it_is_written() {
@@ -27703,13 +29498,6 @@ fn assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_
             "an assignment pattern for an associative array gives each entry its key, as \
              `key: value`",
             false,
-        ),
-        (
-            "int a[string];",
-            "a = '{\"x\": 1, 2};",
-            "2",
-            "an assignment pattern that mixes values with no key and entries with a key",
-            true,
         ),
         (
             "int a[integer];",
@@ -28142,5 +29930,1436 @@ fn a_flat_scope_and_elaboration_read_one_scale_of_time() {
             })
             .expect("the parameter has a value");
         assert_eq!(parameter, Const::Real(value), "{declarations}");
+    }
+}
+
+// ---- a method called on the value of an expression (IEEE 1800-2017 Annex A.8.1) ----
+
+/// The receivers of the tests of a method called on the value of an
+/// expression: a struct, an enum, a string constant, a struct constant and
+/// a function that gives an enum value.
+const EXPRESSION_RECEIVERS: &str = concat!(
+    "typedef struct { int a; string s; int b[2]; } st_t; ",
+    "typedef enum { A, B, C } e_t; ",
+    "localparam string S = \"abcdef\"; ",
+    "localparam st_t T = '{a: 3, s: \"x\", b: '{4, 5}}; ",
+    "localparam e_t E = B; e_t ev; ",
+    "function automatic int fi(); return 3; endfunction ",
+    "typedef struct packed { int a; } packed_t; ",
+    "function automatic packed_t mk(input int n); return packed_t'(n); endfunction ",
+    "function automatic e_t ek(input int n); return e_t'(n); endfunction ",
+);
+
+/// A method called on the value of an expression in a constant expression
+/// (IEEE 1800-2017 Annex A.8.1; §6.16, §6.19.5, §6.24): what stands before
+/// the `.` is the value of a method call, `S.substr(0, 1).len()`, of a
+/// parenthesized expression, `(S).len()`, of a cast, `e_t'(2).name()`, or
+/// of a member or a select of one of those, `(T).s.len()` and
+/// `(T).b[1]`, read first, on its own. A select of such a value reads an
+/// element, a byte or a bit as a select of a name does, `S.substr(0, 1)[0]`
+/// and `(T).s[0]`. A method without its parentheses is read on such a value
+/// as on what a path names, and a name after a struct is a member. Each
+/// form has the type and the value it has on what a path names.
+#[test]
+fn a_method_is_called_on_the_value_of_an_expression() {
+    let scope = scope_of_sv(EXPRESSION_RECEIVERS);
+    for (text, expected) in [
+        ("S.substr(0, 1).len()", 2),
+        ("(S).len()", 6),
+        ("((S)).len()", 6),
+        ("(S.substr(0, 1)).len()", 2),
+        ("S.toupper().tolower().len()", 6),
+        ("S.substr(0, 1)[0]", 97),
+        ("S.substr(0, 1)[1]", 98),
+        ("S.substr(0, 1)[2]", 0),
+        ("S.substr(4, 5)[1]", 102),
+        ("S.substr(0, 1).toupper()[0]", 65),
+        ("ek(0).next()", 1),
+        ("ek(2).prev()", 1),
+        ("(ek(0)).next(2)", 2),
+        ("ek(2).name().len()", 1),
+        ("e_t'(2).name().len()", 1),
+        ("e_t'(B).first()", 0),
+        ("e_t'(A).last()", 2),
+        ("(ek(2)).num()", 3),
+        ("(ev).num()", 3),
+        ("((ev)).first", 0),
+        ("(ev).last.name().len()", 1),
+        ("fi()[2:0][0]", 1),
+        ("S.substr(0, 1)[0][0]", 1),
+        ("mk(7).a", 7),
+        ("string'(S).len()", 6),
+        ("string'(\"abc\").toupper().len()", 3),
+        ("(T).a", 3),
+        ("(T).b[1]", 5),
+        ("(T).s.len()", 1),
+        ("(T).s[0]", 120),
+        ("T.s.len()", 1),
+        ("T.b[0]", 4),
+        ("(E).name().len()", 1),
+        ("(E).next().name().len()", 1),
+        ("(E).next(2).first()", 0),
+        ("(E).num()", 3),
+        ("(E).next", 2),
+        ("S.substr(1, 3).len() * 10 + (T).a", 33),
+        ("S.substr(0, 1).len() + ek(0).next() + (T).a", 6),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    for (text, expected) in [
+        ("S.substr(0, 1).toupper()", "AB"),
+        ("S.toupper().substr(1, 2)", "BC"),
+        ("S.substr(1, 3).tolower()", "bcd"),
+        ("ek(1).name()", "B"),
+        ("(ek(1)).name()", "B"),
+        ("(T).s", "x"),
+        ("string'(\"abc\").toupper()", "ABC"),
+        ("S.substr(0, 1).toupper().tolower()", "ab"),
+    ] {
+        assert_eq!(eval_sv(&scope, text).as_str(), Some(expected), "{text}");
+    }
+    let enumeration = typed_sv(&scope, "E.next");
+    for (text, expected) in [
+        ("S.substr(0, 1)", DataType::String),
+        (
+            "S.substr(0, 1)[0]",
+            vector(ElementType::Byte, Sign::Signed, &[]),
+        ),
+        ("(T).b[1]", DataType::int()),
+        ("(T).s", DataType::String),
+        ("(T).s[1]", vector(ElementType::Byte, Sign::Signed, &[])),
+        ("(T).a", DataType::int()),
+        ("ek(0).next()", enumeration.clone()),
+        ("(ek(2)).name()", DataType::String),
+        ("e_t'(2).name()", DataType::String),
+        ("(e_t'(2))", typed_sv(&scope, "e_t'(2)")),
+        ("S.substr(0, 1).bogus()", DataType::Error),
+        ("(T).z", DataType::Error),
+        ("(T).a(1)", DataType::Error),
+    ] {
+        assert_eq!(typed_sv(&scope, text), expected, "{text}");
+    }
+    // Read for its type alone, as the initializer of a runtime variable is.
+    let mut diagnostics = Diagnostics::new();
+    for text in [
+        "S.substr(0, 1).len()",
+        "(T).s.len()",
+        "string'(S).len()",
+        "$bits(S.substr(0, 1))",
+    ] {
+        let ty = typed_sv_diags(&scope, text, &mut diagnostics);
+        assert_eq!(ty, DataType::int(), "{text}");
+    }
+    assert_eq!(
+        typed_sv_diags(&scope, "ek(0).next()", &mut diagnostics),
+        enumeration
+    );
+    assert!(diagnostics.all().is_empty(), "{diagnostics:?}");
+}
+
+/// A name that is no method of the value of an expression, a member a
+/// struct does not have, a wrong count of arguments and a wrong type of an
+/// argument are reported once, where they are on what a path names: at the
+/// name, or at the whole call for the count (IEEE 1800-2017 §6.16, §6.19.5,
+/// §6.7; Annex A.8.1). A string literal in parentheses is an untyped
+/// vector, which has no method (§5.9). An error in the receiver is reported
+/// by the receiver alone, and not again by what is written after it.
+#[test]
+fn the_errors_of_a_method_on_the_value_of_an_expression_are_reported_where_it_is_written() {
+    let scope = scope_of_sv(EXPRESSION_RECEIVERS);
+    for (text, at, message) in [
+        ("(e_t).num()", "(e_t)", "is a type, not a value"),
+        ("(e_t).num", "(e_t)", "is a type, not a value"),
+        (
+            "fi()[0][0]",
+            "[0]",
+            "a bit select reads one bit, which no select reads again",
+        ),
+        (
+            "(S).len with (1)",
+            "with (1)",
+            "`len` does not accept a `with` clause",
+        ),
+        (
+            "(S).len() with (1)",
+            "with (1)",
+            "`len` does not accept a `with` clause",
+        ),
+        (
+            "S.substr(0, 1).bogus()",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "S.bogus().len()",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "S.substr(0, 1).len(1)",
+            "S.substr(0, 1).len(1)",
+            "the `len` method of a string takes no arguments, not 1",
+        ),
+        (
+            "(S).len(1)",
+            "(S).len(1)",
+            "the `len` method of a string takes no arguments, not 1",
+        ),
+        (
+            "S.substr(1).len()",
+            "S.substr(1)",
+            "the `substr` method of a string takes 2 arguments, not 1",
+        ),
+        (
+            "(ek(0)).next(1, 2)",
+            "(ek(0)).next(1, 2)",
+            "the `next` method of an enum takes 0 or 1 arguments, not 2",
+        ),
+        (
+            "(T).s.compare(T)",
+            "T",
+            "the argument of `compare` is a value of type `struct { int a, string s, int $ [0:1] \
+             b }`, and the method takes a `string`",
+        ),
+        (
+            "(S).compare(, )",
+            "(S).compare(, )",
+            "the `compare` method of a string takes 1 argument, not 2",
+        ),
+        (
+            "(T).z",
+            "z",
+            "`struct { int a, string s, int $ [0:1] b }` has no member `z`",
+        ),
+        (
+            "(T).a(1)",
+            "a",
+            "`a` is not a method of a value of type `struct { int a, string s, int $ [0:1] b }`",
+        ),
+        (
+            "(S).getc",
+            "getc",
+            "`getc` is a method of a string: call it with parentheses and its required arguments",
+        ),
+        (
+            "(\"abc\").len()",
+            "len",
+            "`len` is not a method of a value of type `logic [23:0]`",
+        ),
+        (
+            "(T).s.z",
+            "z",
+            "`z` is not a method of a value of type `string`",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = eval_sv_diags(&scope, text, &mut diagnostics);
+        assert!(value.is_none(), "{text}");
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{text}");
+        let [error] = diagnostics.errors() else {
+            panic!("{text}: {diagnostics:?}");
+        };
+        assert!(error.message.contains(message), "{text}: {}", error.message);
+        let (start, end) = error.range.as_usize();
+        // The expression is read after `module m;\nwire w = ` in the module
+        // the fixture builds (`common::expr_in`).
+        let reported = &text[start - 19..end - 19];
+        assert_eq!(reported, at, "{text}: {}", error.message);
+    }
+    // The operand of a type query is not evaluated, and its errors stand.
+    let mut diagnostics = Diagnostics::new();
+    let ty = typed_sv_diags(&scope, "type(S.substr(0, 1)) == type(S)", &mut diagnostics);
+    assert_eq!(ty, vector(ElementType::Bit, Sign::Unsigned, &[]));
+    assert!(diagnostics.all().is_empty(), "{diagnostics:?}");
+}
+
+/// A method called on the value of an expression in a constant function
+/// (IEEE 1800-2017 Annex A.8.1; §6.16, §6.19.5, §7.5, §7.8, §7.10.2): the
+/// value of a parenthesized local, of an argument, of a member of a struct
+/// and of a constant of the scope, of a call and of a method call, read as
+/// an operand, as the value of an assignment, as a condition and as a
+/// `for` step, under `void'`, and as a statement of its own. A method that
+/// finds a key writes the key into the variable that is its argument, as on
+/// what a path names. A method that writes the array it is called on has
+/// no variable to write on such a value, and is reported as not read, at
+/// its name; a method that writes its string gives no value where one is
+/// read.
+#[test]
+fn a_method_is_called_on_the_value_of_an_expression_in_a_constant_function() {
+    let source = |body: &str| {
+        format!(
+            "module m; typedef struct {{ int a; string s; int b[2]; }} st_t; typedef enum {{A, B, C}} e_t; \
+             localparam st_t T = '{{a: 3, s: \"x\", b: '{{4, 5}}}}; localparam e_t E = B; localparam string P = \"abc\"; \
+             function automatic int f(); string s = \"abcdef\"; st_t t = '{{a: 6, s: \"yz\", b: '{{7, 8}}}}; \
+             int q[$]; int d[]; int aa[string]; string key; int x; int r; \
+             q.push_back(1); q.push_back(2); d = new[2]; d[0] = 7; d[1] = 8; aa[\"x\"] = 1; aa[\"y\"] = 2; \
+             {body} return r; endfunction localparam int R = f(); endmodule"
+        )
+    };
+    for (body, expected) in [
+        ("r = (s).len();", 6),
+        ("r = (t).b[1];", 8),
+        ("r = (t).s.len() + (T).s.len();", 3),
+        ("r = P.substr(0, 1).len();", 2),
+        ("r = (E).next().name().len();", 1),
+        ("r = e_t'(A).name().len() * 10 + (E).num();", 13),
+        ("r = (q).size();", 2),
+        ("r = (d).size();", 2),
+        ("r = (aa).num();", 2),
+        ("r = (aa).exists(\"x\") * 10 + (aa).exists(\"z\");", 10),
+        ("r = s.substr(0, 1)[7];", 0),
+        ("r = s[1];", 98),
+        ("r = 1; void'(s.substr(0, 1).len());", 1),
+        ("r = 1; void'((s).toupper());", 1),
+        ("r = 1; s.substr(0, 1).len();", 1),
+        ("r = 1; (s).len;", 1),
+        ("r = 1; void'((s).len);", 1),
+        ("for (int i = 0; i < 1; (s).len(), i++) r = r + 1;", 1),
+        (
+            "for (int i = 0; i < 1; i = s.substr(0, 1).len()) begin r = (q).size(); break; end",
+            2,
+        ),
+        (
+            "if ((aa).first(key)) begin r = (key == \"x\") ? 70 : 80; \
+             if ((aa).next(key)) r = r + ((key == \"y\") ? 1 : 0); end",
+            71,
+        ),
+        (
+            "r = (q).size() * 1000000 + (d).size() * 100000 + (aa).num() * 10000 \
+             + (aa).exists(\"x\") * 1000 + (s).len() * 10 + (t).b[1] + s.substr(0, 1)[7]; \
+             if ((aa).first(key)) r = r * 100 + 71;",
+            222_106_871,
+        ),
+        (
+            "if ((s).len() == 6 && (t).s == \"yz\" && s.substr(0, 1) == \"ab\") r = 1;",
+            1,
+        ),
+        (
+            "case (s.substr(0, 1)) \"ab\": r = 1; default: r = 2; endcase",
+            1,
+        ),
+    ] {
+        let source = source(body);
+        let (scope, diagnostics) = module_reporting_sv(&source);
+        assert!(diagnostics.all().is_empty(), "{body}: {diagnostics:?}");
+        let value = scope
+            .lookup(&["R"])
+            .and_then(|binding| binding.value().and_then(|value| value.to_i128()));
+        assert_eq!(value, Some(expected), "{body}");
+    }
+    for (body, at, unsupported) in [
+        // A method that writes its string is not read on the value of an
+        // expression as a statement, under `void'` or alone, where the
+        // statement runs.
+        (
+            "s.substr(0, 1).putc(0, \"z\");",
+            "putc",
+            "the `putc` method of a string, which writes it, called on the value of an expression",
+        ),
+        (
+            "void'(s.substr(0, 1).putc(0, \"z\"));",
+            "putc",
+            "the `putc` method of a string, which writes it, called on the value of an expression",
+        ),
+        (
+            "void'((s).putc(0, \"z\"));",
+            "putc",
+            "the `putc` method of a string, which writes it, called on the value of an expression",
+        ),
+        (
+            "void'(s.substr(0, 1).itoa(5));",
+            "itoa",
+            "the `itoa` method of a string, which writes it, called on the value of an expression",
+        ),
+        (
+            "x = $bits((q).pop_front);",
+            "pop_front",
+            "the `pop_front` method of a dynamic array or a queue, which writes it, called on the value of an expression",
+        ),
+        (
+            "x = $bits((q).pop_front());",
+            "pop_front",
+            "the `pop_front` method of a dynamic array or a queue, which writes it, called on the value of an expression",
+        ),
+        (
+            "x = (q).pop_front();",
+            "pop_front",
+            "the `pop_front` method of a dynamic array or a queue, which writes it, called on the \
+             value of an expression",
+        ),
+        (
+            "x = (q).delete();",
+            "delete",
+            "the `delete` method of a dynamic array or a queue, which writes it, called on the \
+             value of an expression",
+        ),
+        (
+            "x = (d).delete();",
+            "delete",
+            "the `delete` method of a dynamic array or a queue, which writes it, called on the \
+             value of an expression",
+        ),
+        (
+            "x = (aa).delete();",
+            "delete",
+            "the `delete` method of an associative array, which writes it, called on the value of \
+             an expression",
+        ),
+        (
+            "x = (q).sum();",
+            "sum",
+            "the `sum` method of a queue in a constant function",
+        ),
+    ] {
+        let source = source(body);
+        let (_, diagnostics) = module_reporting_sv(&source);
+        assert!(diagnostics.errors().is_empty(), "{body}: {diagnostics:?}");
+        let [reported] = diagnostics.unsupported_constructs() else {
+            panic!("{body}: {diagnostics:?}");
+        };
+        assert!(
+            reported.message.contains(unsupported),
+            "{body}: {}",
+            reported.message
+        );
+        let (start, end) = reported.range.as_usize();
+        assert_eq!(&source[start..end], at, "{body}");
+    }
+    for (body, at, message) in [
+        ("r = 1; (t).a;", "a", "is not a method of a value"),
+        ("r = 1; void'((t).a);", "a", "is not a method of a value"),
+        (
+            "for (int i = 0; i < 1; (t).a, i++) r = 1;",
+            "a",
+            "is not a method of a value",
+        ),
+        (
+            "x = (s).putc(0, \"z\");",
+            "putc",
+            "the `putc` method of a string gives no value: it writes the string it is called on, \
+             and is called as a statement",
+        ),
+        (
+            "x = s.substr(0, 1).bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "x = (s).substr(1).len();",
+            "(s).substr(1)",
+            "the `substr` method of a string takes 2 arguments, not 1",
+        ),
+        (
+            "x = (t).z;",
+            "z",
+            "`struct { int a, string s, int $ [0:1] b }` has no member `z`",
+        ),
+        (
+            "x = (t).a(1);",
+            "a",
+            "`a` is not a method of a value of type `struct { int a, string s, int $ [0:1] b }`",
+        ),
+        (
+            "x = (s).getc;",
+            "getc",
+            "`getc` is a method of a string: call it with parentheses and its required arguments",
+        ),
+        (
+            "x = s.bogus().len();",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+    ] {
+        let source = source(body);
+        let (_, diagnostics) = module_reporting_sv(&source);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{body}: {diagnostics:?}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{body}: {diagnostics:?}");
+        };
+        assert!(error.message.contains(message), "{body}: {}", error.message);
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{body}: {}", error.message);
+    }
+}
+
+/// A method called on the value of an expression in a statement of a
+/// constant function that does not run is checked as one that runs: a name
+/// that is no method, a member a struct does not have, a method that needs
+/// its parentheses and a wrong count of arguments are errors once, where
+/// they are where the statement runs (IEEE 1800-2017 Annex A.8.1, §6.16,
+/// §6.19.5, §6.7). The operand of a type query is not evaluated.
+#[test]
+fn a_method_on_the_value_of_an_expression_is_checked_where_its_statement_does_not_run() {
+    let source = |body: &str| {
+        format!(
+            "module m; typedef struct {{ int a; string s; }} st_t; typedef enum {{A, B}} e_t; \
+             localparam e_t E = B; localparam string P = \"abc\"; \
+             function automatic int f(); string s = \"abc\"; st_t t; st_t rows[2]; int q[$]; int x; \
+             {body} return 1; endfunction localparam int R = f(); endmodule"
+        )
+    };
+    for (body, at, message) in [
+        ("if (0) (t).a;", "a", "is not a method of a value"),
+        ("if (0) void'((t).a);", "a", "is not a method of a value"),
+        (
+            "for (int i = 0; i < 0; (t).a, i++) x = 1;",
+            "a",
+            "is not a method of a value",
+        ),
+        (
+            "if (0) x = rows[(s).bogus()].s.len();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        ("if (0) x = (e_t).num();", "(e_t)", "is a type, not a value"),
+        (
+            "if (0) x = (s).len with (1);",
+            "with (1)",
+            "`len` does not accept a `with` clause",
+        ),
+        (
+            "if (0) x = (s).getc((s).bogus());",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "if (0) x = (s).getc(s.len(1));",
+            "s.len(1)",
+            "takes no arguments, not 1",
+        ),
+        (
+            "if (0) x = s.substr(0, 1).bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "if (0) x = s.substr(0, 1).len(1);",
+            "s.substr(0, 1).len(1)",
+            "the `len` method of a string takes no arguments, not 1",
+        ),
+        (
+            "if (0) x = (s).substr(1).len();",
+            "(s).substr(1)",
+            "the `substr` method of a string takes 2 arguments, not 1",
+        ),
+        (
+            "if (0) x = (s).len(2);",
+            "(s).len(2)",
+            "the `len` method of a string takes no arguments, not 1",
+        ),
+        (
+            "if (0) x = (t).z;",
+            "z",
+            "`struct { int a, string s }` has no member `z`",
+        ),
+        (
+            "if (0) x = (t).a(1);",
+            "a",
+            "`a` is not a method of a value of type `struct { int a, string s }`",
+        ),
+        (
+            "if (0) x = (q).bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `int $ [$]`",
+        ),
+        (
+            "if (0) x = (q).size(1);",
+            "(q).size(1)",
+            "the `size` method of a dynamic array or a queue takes no arguments, not 1",
+        ),
+        (
+            "if (0) x = (E).name(1);",
+            "(E).name(1)",
+            "the `name` method of an enum takes no arguments, not 1",
+        ),
+        (
+            "if (0) x = (s).getc;",
+            "getc",
+            "`getc` is a method of a string: call it with parentheses and its required arguments",
+        ),
+        (
+            "if (0) x = s.bogus().len();",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "if (0) x = P.substr(0, 1).bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        // Every statement of a body that does not run.
+        (
+            "while (0) x = (s).bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "do x = 1; while ((s).bogus());",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "for (x = 0; x < 0; x = x + 1) x = (s).bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "repeat (0) x = (s).bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "x = 0 ? (s).bogus() : 1;",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "x = 1 ? 1 : (s).bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "case (x) 0: x = 1; default: x = (s).bogus(); endcase",
+            "bogus",
+            "is not a method",
+        ),
+        (
+            "if (x) x = (s).bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "foreach (q[i]) x = (s).bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "if (0) if (x) x = (s).bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "if (0) begin int y = s.substr(0, 1).bogus(); end",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "if (0) if (x) x = (s).bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+    ] {
+        let source = source(body);
+        let (_, diagnostics) = common::module_reporting_sv(&source);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{body}: {diagnostics:?}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{body}: {diagnostics:?}");
+        };
+        assert!(error.message.contains(message), "{body}: {}", error.message);
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{body}: {}", error.message);
+    }
+
+    // What each method takes, and the operand of a type query, which is not
+    // evaluated. A method that writes what it is called on is reported
+    // where its statement runs, as not read.
+    for body in [
+        "if (0) x = s.substr(0, 1).len() + (s).toupper().len() + (t).a + (q).size() + (E).name().len() + (s).len;",
+        "if (0) x = $bits(s.substr(0, 1).bogus()) + $bits((s).len(1));",
+        "if (0) x = (s).getc($bits((s).bogus()));",
+        "if (0) x = (s).putc(0, \"z\");",
+        "if (0) x = (q).pop_front();",
+    ] {
+        let (_, diagnostics) = common::module_reporting_sv(&source(body));
+        assert!(diagnostics.all().is_empty(), "{body}: {diagnostics:?}");
+    }
+}
+
+/// Iterators can write a selector or method receiver before it is read.
+/// The enum queries use the declared type without executing a queue pop.
+#[test]
+fn a_method_on_the_value_of_an_expression_preserves_side_effects() {
+    for (body, expected) in [
+        ("a[9] = 1; return q[(a).first(q[1])];", 9),
+        ("a[3] = 1; return b.exists((a).first(b[1]));", 1),
+        ("a[3] = 1; return ((b)).exists(a.first(b[1]));", 1),
+        ("a[3] = 1; return (b).exists((a).first(b[1]));", 1),
+        (
+            "a[3] = 1; return (b).first(q[(a).first(b[1])]) * 10 + q[1];",
+            11,
+        ),
+        ("n = eq.pop_front().num(); return 10*n + eq.size();", 21),
+        ("n = eq.pop_front().num; return 10*n + eq.size();", 21),
+        ("n = (eq.pop_front).num(); return 10*n + eq.size();", 21),
+        ("n = eq.pop_back().last; return 10*n + eq.size();", 11),
+        ("n = eq.pop_front().first(); return 10*n + eq.size();", 1),
+        ("n = eq.pop_front().next(); return 10*n + eq.size();", 10),
+    ] {
+        let source = format!(
+            "module m; typedef enum {{ A, B }} e_t;              function automatic int f(); int q[$] = '{{1, 2}}; int a[int]; int b[int];              e_t eq[$] = '{{A}}; int n; {body} endfunction localparam int R = f(); endmodule"
+        );
+        let (scope, diagnostics) = module_reporting_sv(&source);
+        assert!(diagnostics.all().is_empty(), "{body}: {diagnostics:?}");
+        let value = scope
+            .lookup(&["R"])
+            .and_then(|binding| binding.value().and_then(|value| value.to_i128()));
+        assert_eq!(value, Some(expected), "{body}");
+    }
+}
+
+// ---- a function that returns an aggregate (IEEE 1800-2017 §13.4, §13.4.1) ----
+
+/// The functions of the tests of a return type that is an aggregate: a
+/// string built in a loop, a struct, a fixed-size array, a queue, a dynamic
+/// array and an associative array, each through a local of its type and
+/// through the variable of the function's name.
+const AGGREGATE_FUNCTIONS: &str = "typedef struct { int a; byte b; } s_t; \
+     typedef struct { int a[2]; string s; } n_t; \
+     typedef int arr_t[3]; typedef int q_t[$]; typedef int d_t[]; typedef int aa_t[string]; \
+     function automatic string greet(input int n); string s; \
+       for (int i = 0; i < n; i++) s = {s, \"a\"}; return s; endfunction \
+     function automatic string pass(input string s); return s; endfunction \
+     function automatic string name(); name = \"a\"; name = {name, \"b\"}; endfunction \
+     function automatic string fall(); string s; s = \"x\"; endfunction \
+     function automatic string rep(input int n); if (n == 0) return \"\"; return {rep(n - 1), \"z\"}; endfunction \
+     function automatic string pick(input int n); \
+       case (n) 1: return \"one\"; default: return \"other\"; endcase endfunction \
+     function automatic int len(input string s); return s.len(); endfunction \
+     function automatic s_t mk(input int n); s_t v; v.a = n; v.b = 3; return v; endfunction \
+     function automatic s_t by_name(input int n); by_name.a = n; endfunction \
+     function automatic struct { int a; } inline(); return '{a: 1}; endfunction \
+     function automatic n_t nested(input int n); n_t v; v.a = '{n, n + 1}; v.s = \"hi\"; return v; endfunction \
+     function automatic arr_t arr(input int n); arr_t v; \
+       for (int i = 0; i < 3; i++) v[i] = n + i; return v; endfunction \
+     function automatic int total(arr_t v); int t = 0; foreach (v[i]) t += v[i]; return t; endfunction \
+     function automatic int first(s_t v); return v.a; endfunction \
+     function automatic q_t queue(input int n); q_t v; for (int i = 0; i < n; i++) v.push_back(i); return v; endfunction \
+     function automatic d_t dynamic(input int n); d_t v; v = new[n]; \
+       for (int i = 0; i < n; i++) v[i] = 2 * i; return v; endfunction \
+     function automatic aa_t assoc(); aa_t v; v[\"x\"] = 1; v[\"y\"] = 2; return v; endfunction";
+
+/// The `Value` of the constant `name` in `scope`.
+fn constant(scope: &MapScope, name: &str) -> Option<Value> {
+    use iapyx::typing::Resolver as _;
+    scope
+        .lookup(&[name])
+        .and_then(|binding| binding.value().cloned())
+}
+
+/// A constant function whose return type is a string (IEEE 1800-2017 §13.4,
+/// §13.4.1; §6.16): `return expression;` converts the expression to the
+/// return type as an assignment does, the variable of the function's name is
+/// a string the body assigns and reads, and a function that ends without
+/// either gives the empty string. The value of the call is read as a
+/// constant's is: by the methods of a string, by a select, in a comparison,
+/// in a concatenation, in `inside`, in `$bits`, as a `case` value, as an
+/// argument of a call and through a recursive call.
+#[test]
+fn a_constant_function_returns_a_string() {
+    let scope = scope_of_sv(&format!(
+        "{AGGREGATE_FUNCTIONS} localparam string G = greet(3); localparam int L = greet(3).len(); \
+         localparam bit E = (greet(2) == \"aa\"); localparam bit N = (greet(2) == \"aaa\"); \
+         localparam int B = $bits(greet(2)); localparam string U = greet(3).toupper(); \
+         localparam int C = greet(3).compare(\"aaa\"); localparam int A = greet(3).getc(1); \
+         localparam int I = greet(3)[0]; localparam string S = greet(3).substr(1, 1); \
+         localparam string P = pass(greet(2)); localparam string M = name(); localparam int F = fall().len(); \
+         localparam string R = rep(3); localparam string K = pick(1); localparam string K2 = pick(7); \
+         localparam string W = {{greet(2), \"c\"}}; localparam bit D = greet(1) inside {{\"a\"}}; \
+         localparam int Q = len(greet(4)); localparam bit Z = (greet(0) == \"\"); localparam int Y = greet(0).len(); \
+         localparam string O = greet(0);"
+    ));
+    for (name, expected) in [
+        ("G", "aaa"),
+        ("U", "AAA"),
+        ("S", "a"),
+        ("P", "aa"),
+        ("M", "ab"),
+        ("R", "zzz"),
+        ("K", "one"),
+        ("K2", "other"),
+        ("W", "aac"),
+        ("O", ""),
+    ] {
+        assert_eq!(
+            constant(&scope, name),
+            Some(Value::string(expected)),
+            "{name}"
+        );
+    }
+    for (name, expected) in [
+        ("L", 3),
+        ("B", 16),
+        ("C", 0),
+        ("A", 97),
+        ("I", 97),
+        ("F", 0),
+        ("Q", 4),
+        ("Y", 0),
+        ("E", 1),
+        ("N", 0),
+        ("D", 1),
+        ("Z", 1),
+    ] {
+        assert_eq!(
+            constant(&scope, name).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{name}"
+        );
+    }
+}
+
+/// A constant function whose return type is an unpacked struct, written
+/// through a typedef or inline, or a fixed-size unpacked array (IEEE
+/// 1800-2017 §13.4, §13.4.1; §6.8, §7.4): the value of the call is read by
+/// member and by element, at an index inside the range and outside it, and
+/// is passed whole to a formal of its type; a `foreach` in the callee runs
+/// over the array the call gives.
+#[test]
+fn a_constant_function_returns_a_struct_or_an_array() {
+    let scope = scope_of_sv(&format!(
+        "{AGGREGATE_FUNCTIONS} localparam s_t S = mk(7); localparam int A = mk(7).a; \
+         localparam int B = mk(7).b; localparam int Y1 = by_name(5).a; localparam int Y2 = by_name(5).b; \
+         localparam int I = inline().a; localparam n_t N = nested(4); localparam int X = nested(4).a[1]; \
+         localparam int W = nested(4).s.len(); localparam string T = nested(4).s; \
+         localparam arr_t V = arr(10); localparam int E = arr(10)[2]; localparam int E7 = arr(10)[7]; \
+         localparam int TT = total(arr(10)); localparam int TV = total(V); localparam int F = first(mk(9)); \
+         localparam bit EQ = (mk(1) == mk(1)); localparam bit NE = (mk(1) == mk(2)); \
+         localparam bit AE = (arr(10) == arr(10)); localparam int BB = $bits(mk(1)) + $bits(arr(10));"
+    ));
+    assert_eq!(
+        constant(&scope, "S"),
+        Some(Value::Struct(vec![
+            Value::int(7, 32, Sign::Signed),
+            Value::int(3, 8, Sign::Signed)
+        ]))
+    );
+    for (name, expected) in [
+        ("A", 7),
+        ("B", 3),
+        ("Y1", 5),
+        ("Y2", 0),
+        ("I", 1),
+        ("X", 5),
+        ("W", 2),
+        ("E", 12),
+        ("E7", 0),
+        ("TT", 33),
+        ("TV", 33),
+        ("F", 9),
+        ("EQ", 1),
+        ("NE", 0),
+        ("AE", 1),
+        ("BB", 136),
+    ] {
+        assert_eq!(
+            constant(&scope, name).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{name}"
+        );
+    }
+    assert_eq!(constant(&scope, "T"), Some(Value::string("hi")));
+    assert_eq!(
+        constant(&scope, "V"),
+        Some(Value::Array(vec![
+            Value::int(10, 32, Sign::Signed),
+            Value::int(11, 32, Sign::Signed),
+            Value::int(12, 32, Sign::Signed)
+        ]))
+    );
+}
+
+/// A constant function whose return type is a queue, a dynamic array or an
+/// associative array, through a typedef (IEEE 1800-2017 §13.4, §13.4.1;
+/// §7.5, §7.8, §7.10): the value of the call has the elements the callee
+/// gave it, read by index and by key and by `size`, `num` and `exists`, an
+/// index or a key that names no element giving the default value of the
+/// element type. Verilator 5.054 reads these where a variable is
+/// initialized and refuses them where a parameter is; the differential test
+/// asks it at run time.
+#[test]
+fn a_constant_function_returns_a_queue_a_dynamic_array_or_an_associative_array() {
+    let scope = scope_of_sv(&format!(
+        "{AGGREGATE_FUNCTIONS} localparam q_t Q = queue(3); localparam int QS = queue(3).size(); \
+         localparam int QE = Q[1]; localparam int Q7 = queue(3)[7]; localparam int Q0 = queue(0).size(); \
+         localparam d_t D = dynamic(3); localparam int DS = dynamic(3).size(); localparam int DE = dynamic(3)[2]; \
+         localparam int D7 = dynamic(3)[7]; localparam int D0 = dynamic(0).size(); \
+         localparam aa_t A = assoc(); localparam int AN = assoc().num(); \
+         localparam int AE = assoc().exists(\"y\") * 10 + assoc().exists(\"z\"); localparam int AX = A[\"x\"]; \
+         localparam int AZ = A[\"z\"];"
+    ));
+    assert_eq!(
+        constant(&scope, "Q"),
+        Some(Value::Array(vec![
+            Value::int(0, 32, Sign::Signed),
+            Value::int(1, 32, Sign::Signed),
+            Value::int(2, 32, Sign::Signed)
+        ]))
+    );
+    for (name, expected) in [
+        ("QS", 3),
+        ("QE", 1),
+        ("Q7", 0),
+        ("Q0", 0),
+        ("DS", 3),
+        ("DE", 4),
+        ("D7", 0),
+        ("D0", 0),
+        ("AN", 2),
+        ("AE", 10),
+        ("AX", 1),
+        ("AZ", 0),
+    ] {
+        assert_eq!(
+            constant(&scope, name).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{name}"
+        );
+    }
+}
+
+/// What breaks a rule in a function that returns an aggregate is reported
+/// where it is written (IEEE 1800-2017 §10.8, §11.4.13, §6.16, §7.4): a
+/// `return` or an assignment to the variable of the function's name of a
+/// value of another type, a value of the call given to a target or a formal
+/// of another type, an operand of an operator, a member the struct does not
+/// have, a name that is no method, a method that writes its string where a
+/// value is read, and a wrong count of arguments.
+#[test]
+fn a_function_that_returns_an_aggregate_reports_what_breaks_a_rule_where_it_is_written() {
+    for (declarations, at, message) in [
+        (
+            "localparam int X = greet(1);",
+            "greet(1)",
+            "`greet(1)` is a value of type `string`, and the target has type `int`",
+        ),
+        (
+            "localparam string X = mk(1);",
+            "mk(1)",
+            "is a value of type `struct { int a, byte b }`, and the target has type `string`",
+        ),
+        (
+            "localparam int X = arr(10);",
+            "arr(10)",
+            "is a value of type `int $ [0:2]`, and the target has type `int`",
+        ),
+        (
+            "localparam int X = greet(1) + 1;",
+            "greet(1) + 1",
+            "`+` needs integral or real operands, not `string` and `logic signed [31:0]`",
+        ),
+        (
+            "localparam bit X = (greet(1) == mk(1));",
+            "greet(1) == mk(1)",
+            "`==` compares operands of equivalent types, not `string` and `struct { int a, byte b }`",
+        ),
+        (
+            "localparam int X = mk(1).c;",
+            "c",
+            "`struct { int a, byte b }` has no member `c`",
+        ),
+        (
+            "localparam int X = greet(1).bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "localparam int X = mk(1).a(1);",
+            "a",
+            "`a` is not a method of a value of type `struct { int a, byte b }`",
+        ),
+        (
+            "localparam int X = greet(1).putc(0, \"z\");",
+            "putc",
+            "the `putc` method of a string gives no value",
+        ),
+        (
+            "localparam int X = one(greet(1));",
+            "greet(1)",
+            "the argument `n` of `one` is a value of type `string`, and the port has type `int`",
+        ),
+        (
+            "localparam int X = one(arr(10));",
+            "arr(10)",
+            "the argument `n` of `one` is a value of type `int $ [0:2]`, and the port has type `int`",
+        ),
+        (
+            "localparam int X = greet(1, 2);",
+            "greet(1, 2)",
+            "`greet` takes at most 1 argument",
+        ),
+        (
+            "localparam int X = greet();",
+            "greet()",
+            "`greet` takes 1 argument, not 0",
+        ),
+        (
+            "localparam int X = arr(10).size();",
+            "size",
+            "`size` is not a method of a value of type `int $ [0:2]`",
+        ),
+        (
+            "localparam int X = $clog2(mk(1));",
+            "$clog2(mk(1))",
+            "`$clog2` needs an integral argument, and this is a struct { int a, byte b }",
+        ),
+        (
+            "localparam int X = string'(mk(1)).len();",
+            "mk(1)",
+            "the operand of a cast to `string` shall be an integral value or a string, and this is struct { int a, byte b }",
+        ),
+        (
+            "localparam int X = arr(10)[1:0];",
+            "[1:0]",
+            "an element of an array is selected by one index",
+        ),
+        (
+            "localparam int X = greet(1)[1:0];",
+            "[1:0]",
+            "`string` has no bits to select",
+        ),
+    ] {
+        let source = format!(
+            "module m; {AGGREGATE_FUNCTIONS} function automatic int one(input int n); return n; endfunction \
+             {declarations} endmodule\n"
+        );
+        let (_, diagnostics) = module_reporting_sv(&source);
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{declarations}: {diagnostics:?}");
+        let [error] = diagnostics.errors() else {
+            panic!("{declarations}: {diagnostics:?}");
+        };
+        assert!(error.message.contains(message), "{declarations}: {}", error.message);
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{declarations}: {}", error.message);
+    }
+    for (signature, call, body, at, message) in [
+        (
+            "arr_t f(input int n)",
+            "f(1)",
+            "return n;",
+            "n",
+            "`n` is a value of type `int`, and the target has type `int $ [0:2]`",
+        ),
+        (
+            "string f()",
+            "f()",
+            "return 3.5;",
+            "3.5",
+            "`3.5` is a value of type `real`, and the target has type `string`",
+        ),
+        (
+            "string f()",
+            "f()",
+            "f = 1; f = 3.5;",
+            "3.5",
+            "`3.5` is a value of type `real`, and the target has type `string`",
+        ),
+        (
+            "s_t f()",
+            "f()",
+            "s2_t v; return v;",
+            "v",
+            "`v` is a value of type `struct { int a, byte b }`, and the target has type `struct { int a, byte b }`",
+        ),
+        (
+            "arr_t f()",
+            "f()",
+            "q_t v; return v;",
+            "v",
+            "`v` is a value of type `int $ [$]`, and the target has type `int $ [0:2]`",
+        ),
+        (
+            "string f()",
+            "f()",
+            "s_t v; return v;",
+            "v",
+            "`v` is a value of type `struct { int a, byte b }`, and the target has type `string`",
+        ),
+        (
+            "s_t f()",
+            "f()",
+            "f = 1;",
+            "1",
+            "`1` is a value of type `logic signed [31:0]`, and the target has type `struct { int a, byte b }`",
+        ),
+        (
+            "s_t f()",
+            "f()",
+            "f.c = 1;",
+            "c",
+            "`struct { int a, byte b }` has no member `c`",
+        ),
+        (
+            "arr_t f()",
+            "f()",
+            "f = '{1};",
+            "'{1}",
+            "the assignment pattern has 1 value, and `int $ [0:2]` has 3 elements",
+        ),
+        (
+            "string f()",
+            "f()",
+            "return;",
+            "return;",
+            "a `return` without a value in a constant function",
+        ),
+    ] {
+        let source = format!(
+            "module m; typedef struct {{ int a; byte b; }} s2_t; {AGGREGATE_FUNCTIONS} \
+             function automatic {signature}; {body} endfunction localparam int R = {call}; endmodule\n"
+        );
+        let (_, diagnostics) = module_reporting_sv(&source);
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{signature} {body}: {diagnostics:?}");
+        // The call follows: where the function gives an aggregate, the
+        // `int` it is assigned to is reported after the `return`.
+        let [error, ..] = diagnostics.errors() else {
+            panic!("{signature} {body}: {diagnostics:?}");
+        };
+        assert!(diagnostics.errors().len() <= 2, "{signature} {body}: {diagnostics:?}");
+        assert!(error.message.contains(message), "{signature} {body}: {}", error.message);
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{signature} {body}: {}", error.message);
+    }
+}
+
+/// A function that returns an aggregate is checked where its call is not
+/// taken, and typed where no value is read (IEEE 1800-2017 §13.4.3, §11.4.7,
+/// §11.4.11): the `return` of a value of another type in a statement of the
+/// callee that does not run, a name that is no method and a member a struct
+/// does not have in an operand that is not read, in a statement of a caller
+/// that is not run, and in the initializer of a runtime variable.
+#[test]
+fn a_function_that_returns_an_aggregate_is_checked_where_nothing_runs() {
+    let not_taken =
+        "module m; {AGGREGATE_FUNCTIONS} {function} localparam bit C = {call}; endmodule\n";
+    for (function, call, at, message) in [
+        (
+            "function automatic string f(input int n); if (0) return 1.5; return \"a\"; endfunction",
+            "0 && (f(1) == \"x\")",
+            "1.5",
+            "`1.5` is a value of type `real`, and the target has type `string`",
+        ),
+        (
+            "function automatic s_t f(input int n); if (0) return n; return '{a: 1, b: 2}; endfunction",
+            "1 || (f(1).a == 1)",
+            "n",
+            "`n` is a value of type `int`, and the target has type `struct { int a, byte b }`",
+        ),
+        (
+            "function automatic arr_t f(input int n); if (0) return n; return '{1, 2, 3}; endfunction",
+            "0 && (f(1)[0] == 1)",
+            "n",
+            "`n` is a value of type `int`, and the target has type `int $ [0:2]`",
+        ),
+        (
+            "function automatic string f(); if (0) return; return \"a\"; endfunction",
+            "0 && (f() == \"x\")",
+            "return;",
+            "a `return` without a value in a constant function",
+        ),
+        (
+            "function automatic int h(); int x; if (0) x = greet(1).bogus(); return 1; endfunction",
+            "0 && (h() == 1)",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "function automatic int h(); int x; if (0) x = mk(1).c; return 1; endfunction",
+            "0 && (h() == 1)",
+            "c",
+            "`struct { int a, byte b }` has no member `c`",
+        ),
+        (
+            "function automatic int h(); int x; if (0) x = greet(1) + 1; return 1; endfunction",
+            "0 && (h() == 1)",
+            "greet(1) + 1",
+            "`+` needs integral or real operands, not `string` and `logic signed [31:0]`",
+        ),
+        (
+            "",
+            "1 ? 0 : greet(1).bogus()",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "",
+            "0 && (greet(1) == mk(1))",
+            "greet(1) == mk(1)",
+            "`==` compares operands of equivalent types",
+        ),
+        (
+            "",
+            "1 ? 0 : mk(1).c",
+            "c",
+            "`struct { int a, byte b }` has no member `c`",
+        ),
+    ] {
+        let source = not_taken
+            .replace("{AGGREGATE_FUNCTIONS}", AGGREGATE_FUNCTIONS)
+            .replace("{function}", function)
+            .replace("{call}", call);
+        let (_, diagnostics) = module_reporting_sv(&source);
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{call}: {diagnostics:?}");
+        let [error] = diagnostics.errors() else {
+            panic!("{call}: {diagnostics:?}");
+        };
+        assert!(error.message.contains(message), "{call}: {}", error.message);
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{call}: {}", error.message);
+    }
+    // A call that is not taken and breaks no rule gives no diagnostic, and
+    // the initializer of a runtime variable is typed and not run.
+    for (declarations, at, message) in [
+        (
+            "function automatic string f(input int n); if (0) return \"b\"; return \"a\"; endfunction \
+             localparam bit C = 0 && (f(1) == \"x\"); localparam bit C2 = 1 || (mk(1) == mk(2)); \
+             int x = mk(1).a; string y = greet(1);",
+            "",
+            "",
+        ),
+        ("int x = mk(1).c;", "c", "`struct { int a, byte b }` has no member `c`"),
+        ("int x = greet(1) + 1;", "greet(1) + 1", "`+` needs integral or real operands"),
+        ("string y = mk(1);", "mk(1)", "is a value of type `struct { int a, byte b }`, and the target has type `string`"),
+    ] {
+        let source = format!("module m; {AGGREGATE_FUNCTIONS} {declarations} endmodule\n");
+        let (_, diagnostics) = module_reporting_sv(&source);
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{declarations}: {diagnostics:?}");
+        if at.is_empty() {
+            assert!(diagnostics.all().is_empty(), "{declarations}: {diagnostics:?}");
+            continue;
+        }
+        let [error] = diagnostics.errors() else {
+            panic!("{declarations}: {diagnostics:?}");
+        };
+        assert!(error.message.contains(message), "{declarations}: {}", error.message);
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{declarations}: {}", error.message);
+    }
+}
+
+/// The call of a function that returns an aggregate has the return type as
+/// its type, read where nothing is evaluated, and a parameter port's default
+/// can call one (IEEE 1800-2017 §13.4, §A.2.4; §6.16, §6.8, §7.4, §7.5,
+/// §7.8, §7.10).
+#[test]
+fn a_function_that_returns_an_aggregate_is_typed_by_its_return_type() {
+    let scope = scope_of_sv(AGGREGATE_FUNCTIONS);
+    assert_eq!(typed_sv(&scope, "greet(1)"), DataType::String);
+    for (call, declaration) in [
+        ("mk(1)", "s_t x"),
+        ("nested(1)", "n_t x"),
+        ("arr(1)", "arr_t x"),
+        ("queue(1)", "q_t x"),
+        ("dynamic(1)", "d_t x"),
+        ("assoc()", "aa_t x"),
+    ] {
+        let declared = declared_in(&scope, Language::SystemVerilog, declaration);
+        assert_eq!(typed_sv(&scope, call), declared, "{call}");
+    }
+    assert_eq!(
+        typed_sv(&scope, "greet(1).len()"),
+        declared_in(&scope, Language::SystemVerilog, "int x")
+    );
+    assert_eq!(
+        typed_sv(&scope, "mk(1).b"),
+        declared_in(&scope, Language::SystemVerilog, "byte x")
+    );
+    assert_eq!(
+        typed_sv(&scope, "arr(1)[0]"),
+        typed_sv(&scope, "queue(1)[0]")
+    );
+    assert_eq!(
+        typed_sv(&scope, "queue(1)[0]"),
+        declared_in(&scope, Language::SystemVerilog, "int x")
+    );
+    assert_eq!(typed_sv(&scope, "greet(3).substr(0, 1)"), DataType::String);
+    let scope = scope_of_sv_params(
+        "parameter string S = greet(2), parameter int L = greet(2).len()",
+        "",
+        AGGREGATE_FUNCTIONS,
+    );
+    assert_eq!(eval_sv(&scope, "S"), Value::string("aa"));
+    assert_eq!(eval_sv(&scope, "L").to_i128(), Some(2));
+}
+
+/// A function that is checked and not run refuses a name alone as one that
+/// runs does: one an untaken arm of a conditional expression calls, and one
+/// an untaken statement calls (IEEE 1800-2017 Annex A.6.10).
+#[test]
+fn a_name_alone_is_refused_in_a_function_that_is_not_called() {
+    const F: &str = "function automatic int f(); int x; x; return 1; endfunction";
+    for source in [
+        format!("module m; {F} localparam int R = 1 ? 4 : f(); endmodule"),
+        format!(
+            "module m; {F} function automatic int g(); if (0) return f(); return 4; endfunction \
+             localparam int R = g(); endmodule"
+        ),
+        format!(
+            "module m; {F} function automatic int g(); int y; if (0) y = f(); return 4; \
+             endfunction localparam int R = g(); endmodule"
+        ),
+        format!("module m; {F} int v = f(); endmodule"),
+    ] {
+        let (_, diagnostics) = common::module_reporting_sv(&source);
+        let messages: Vec<_> = diagnostics.all().iter().map(|d| &d.message).collect();
+        assert_eq!(
+            messages,
+            [
+                "`x` is a variable of the function, not a task or a function, \
+              and no statement can call it"
+            ],
+            "{source}"
+        );
+    }
+}
+
+/// `first`, `last` and `num` written as a statement read the declared type of
+/// an enum variable of the module alone, as in an expression; `next`, `prev`
+/// and `name` read its value, which is refused (IEEE 1800-2017 §6.19.5).
+#[test]
+fn enum_methods_of_a_module_variable_as_statements() {
+    let source = |statement: &str| {
+        format!(
+            "module m; typedef enum {{A, B}} e_t; e_t e; \
+             typedef struct {{ e_t item; }} r_t; r_t r; e_t a [2]; \
+             function automatic int f(); {statement} return 1; endfunction \
+             localparam int R = f(); endmodule"
+        )
+    };
+    for statement in [
+        "e.first;",
+        "e.last;",
+        "e.num;",
+        "void'(e.first);",
+        "void'(e.last);",
+        "void'(e.num);",
+        "void'(e.first());",
+        "r.item.num;",
+        "a[0].first;",
+        "if (0) e.num;",
+        "if (0) void'(e.last);",
+    ] {
+        let (scope, diagnostics) = common::module_reporting_sv(&source(statement));
+        assert!(
+            diagnostics.all().is_empty(),
+            "{statement}: {:?}",
+            diagnostics.all()
+        );
+        assert_eq!(eval_sv(&scope, "R").to_i128(), Some(1), "{statement}");
+    }
+    for statement in [
+        "e.next;",
+        "e.prev;",
+        "e.name;",
+        "void'(e.next);",
+        "void'(e.name);",
+    ] {
+        let (_, diagnostics) = common::module_reporting_sv(&source(statement));
+        assert!(
+            diagnostics
+                .all()
+                .iter()
+                .any(|d| d.message.contains("variable")),
+            "{statement}: {:?}",
+            diagnostics.all()
+        );
+    }
+}
+
+#[test]
+fn bare_enum_method_statements_require_a_value_receiver() {
+    for method in ["first", "name"] {
+        for cast_to_void in [false, true] {
+            let statement = |receiver: &str| {
+                if cast_to_void {
+                    format!("void'({receiver}.{method});")
+                } else {
+                    format!("{receiver}.{method};")
+                }
+            };
+            let invalid = statement("state_t");
+            for (body, call) in [
+                (invalid.clone(), "f()"),
+                (format!("if (0) {invalid}"), "f()"),
+                (invalid, "1 ? 4 : f()"),
+            ] {
+                let source = format!(
+                    "module m;
+                     function automatic int f();
+                         typedef enum {{ first, second, name }} state_t;
+                         {body}
+                         return 1;
+                     endfunction
+                     localparam int R = {call};
+                     endmodule"
+                );
+                assert_call_diagnostic(&source, "state_t", "a method receiver must be a value");
+            }
+
+            let valid = statement("state");
+            let source = format!(
+                "module m;
+                 function automatic int f();
+                     typedef enum {{ first, second, name }} state_t;
+                     state_t state = second;
+                     {valid}
+                     return state == second;
+                 endfunction
+                 localparam int R = f();
+                 endmodule"
+            );
+            let (scope, diagnostics) = module_reporting_sv(&source);
+            assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+            assert_eq!(eval_sv(&scope, "R").to_i128(), Some(1), "{source}");
+        }
+    }
+}
+
+/// A value of an integral type that is no enum, a real and a struct have no
+/// method (IEEE 1800-2017 §6, §7.2), so a call of a name on one is an error
+/// at the name, in a statement of a constant function that runs and in one
+/// that does not, as Verilator 5.054 refuses each. A path that is a
+/// statement of its own is such a call (Annex A.6.10).
+#[test]
+fn a_method_of_a_type_that_has_none_is_an_error_wherever_it_is_called() {
+    let declarations = "int y; real r; logic [3:0] v; logic [3:0][7:0] pk; \
+         struct { int a; string name; } t; struct packed { logic [3:0] a; } p;";
+    for (statement, name) in [
+        ("y = v.len();", "len"),
+        ("y = x.name();", "name"),
+        ("v.len();", "len"),
+        ("v.len;", "len"),
+        ("x.size;", "size"),
+        ("void'(v.len());", "len"),
+        ("y.size();", "size"),
+        ("r.size();", "size"),
+        ("pk.size();", "size"),
+        ("t.bogus();", "bogus"),
+        ("t.a();", "a"),
+        ("p.bogus();", "bogus"),
+        ("p.a;", "a"),
+    ] {
+        for guard in ["", "if (0) "] {
+            let source = format!(
+                "module m; function automatic int f(input int x); {declarations} \
+                 {guard}{statement} return 1; endfunction \
+                 localparam int R = f(1); endmodule"
+            );
+            let (_, diagnostics) = module_reporting_sv(&source);
+            let messages = diagnostics.messages();
+            assert!(
+                diagnostics.unsupported_constructs().is_empty()
+                    && diagnostics.errors().len() == 1
+                    && diagnostics.errors()[0]
+                        .message
+                        .starts_with(&format!("`{name}` is not a method of a value of type `")),
+                "{guard}{statement}: {messages:?}"
+            );
+        }
     }
 }

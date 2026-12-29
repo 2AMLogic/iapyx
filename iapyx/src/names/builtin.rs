@@ -7,7 +7,7 @@
 
 use iapyx_syntax::{Language, Parse, SyntaxKind};
 
-use super::path;
+use crate::typing::scope::identifier_key;
 
 /// The name of the package, and of its file in a diagnostic.
 pub(super) const PACKAGE: &str = "std";
@@ -74,5 +74,5 @@ pub(super) fn is_named(file: &Parse) -> bool {
         && root
             .descendant_tokens()
             .filter(|token| matches!(token.kind(), SyntaxKind::IDENT | SyntaxKind::ESCAPED_IDENT))
-            .any(|token| NAMES.contains(&path::identifier_text(token.text())))
+            .any(|token| NAMES.contains(&identifier_key(token.text())))
 }

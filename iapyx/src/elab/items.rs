@@ -8,11 +8,12 @@ use iapyx_syntax::SyntaxKind::{self, *};
 use iapyx_syntax::SyntaxNode;
 
 use super::array::{self, whole};
+use super::plan::ArrayElement;
 use super::{Ctx, DefId, Elaborator, PortExpression};
 use crate::connections::{match_connections, Matched, Reached, Refusal};
 use crate::design::{
-    Assign, Charge, Code, Connection, Construct, DefKind, Diagnostic, Direction, Drive, Expr,
-    ExprId, ExprKind, GateKind, Instance, Loc, NetProps, ObjKind, ObjectId, Port, Process,
+    Assign, Charge, Code, Connection, Construct, DefKind, Delay, Diagnostic, Direction, Drive,
+    Expr, ExprId, ExprKind, GateKind, Instance, Loc, NetProps, ObjKind, ObjectId, Port, Process,
     ProcessKind, Section, Select, StmtId, Strength, VectorKind,
 };
 use crate::typing::scope::identifier_key;
@@ -137,8 +138,10 @@ impl Elaborator<'_> {
     }
 
     /// The blocking assignment the initializer of a `for` header's
-    /// declaration stands for, `name = value` (IEEE 1800 §12.7.1). `None`
-    /// for an item the declaration does not initialize.
+    /// declaration stands for, `name = value` (IEEE 1800 §12.7.1), and the
+    /// one the declaration assignment of an automatic variable of a block
+    /// stands for (§6.21). `None` for an item the declaration does not
+    /// initialize.
     pub(crate) fn header_initializer(&mut self, ctx: Ctx, item: &SyntaxNode) -> Option<StmtId> {
         let value = ast::exprs(item).next()?;
         let name = item.child_node(NAME)?;
@@ -211,53 +214,118 @@ impl Elaborator<'_> {
         });
     }
 
-    /// Lowers an instance's connections in the scope that instantiates it:
-    /// each as written, whole. An element of an instance array takes its
-    /// share of each once its own ports are declared
-    /// ([`Self::split_array_ports`]).
+    /// Lower connections in the instantiating scope. A primitive's terminals
+    /// are always scalar, so an array element can take its share here. A
+    /// module waits for its port declarations ([`Self::split_array_ports`]).
     pub(super) fn instance_inputs(
         &mut self,
         ctx: Ctx,
         def: DefId,
         node: &SyntaxNode,
-        array_actual: bool,
-    ) -> Vec<Connection> {
+        instantiation: &ast::Instantiation,
+        element: Option<ArrayElement>,
+    ) -> (Vec<Connection>, Option<Delay>) {
         let instance = ast::Instance::from_syntax(node.clone());
-        // The instance of a primitive takes a delay where the others take
-        // their parameter values.
-        let takes_delay = self.design().def(def).kind == DefKind::Udp;
-        if takes_delay {
-            let array_with_actuals = instance.array().filter(|_| {
-                instance
-                    .connections()
-                    .is_some_and(|list| list.connections().any(|connection| !connection.is_empty()))
-            });
-            if let Some(array) = array_with_actuals {
-                self.unsupported(
-                    Section::InstanceArrays,
-                    self.loc(&array),
-                    "terminal binding for a user-defined primitive array",
-                );
-                Vec::new()
-            } else {
-                self.primitive_terminals(ctx, node, &instance, def)
-            }
+        let connection = ctx.connection(element.is_some());
+        if self.design().def(def).kind == DefKind::Udp {
+            let terminals = self.primitive_terminals(connection, node, &instance, def);
+            let terminals = self.array_terminals(terminals, element, "primitive");
+            (terminals, self.primitive_delay(ctx, instantiation))
         } else {
-            self.connections(ctx.connection(array_actual), &instance, def)
+            (self.connections(connection, &instance, def), None)
         }
+    }
+
+    /// The delay of an instance of a user-defined primitive (IEEE 1800-2017
+    /// A.5.4 `udp_instantiation`, `delay2`), lowered in the instantiating
+    /// scope. The parser does not know that the name is a primitive's: it
+    /// reads `#1`, `#(1:2:3)` and what follows a drive strength as a delay,
+    /// and `#(5)` and `#(3, 4)` as a parameter value assignment.
+    fn primitive_delay(&mut self, ctx: Ctx, inst: &ast::Instantiation) -> Option<Delay> {
+        let delay = inst.syntax().child_node(DELAY);
+        let params = inst.params();
+        if let (Some(_), Some(second)) = (&delay, &params) {
+            self.error(
+                Code::Udp,
+                self.loc(second),
+                "an instance of a primitive takes one delay".to_owned(),
+            );
+            return None;
+        }
+        let (node, values): (SyntaxNode, Vec<SyntaxNode>) = match (delay, params) {
+            (Some(delay), _) => {
+                let values = ast::exprs(&delay).collect();
+                (delay, values)
+            }
+            (None, Some(params)) => {
+                let entries: Vec<SyntaxNode> = params
+                    .child_node(PARAM_VALUE_LIST)
+                    .map_or_else(Vec::new, |list| list.child_nodes(PARAM_VALUE).collect());
+                let mut values = Vec::new();
+                for entry in entries {
+                    let named = entry.first_token().is_some_and(|token| token.kind() == DOT);
+                    let problem = if named {
+                        "a delay of a primitive instance is written by position, not by name"
+                    } else if entry.child_node(DATA_TYPE).is_some() {
+                        "a data type is no delay of a primitive instance"
+                    } else {
+                        values.extend(ast::exprs(&entry).next());
+                        continue;
+                    };
+                    self.error(Code::Udp, self.loc(&entry), problem.to_owned());
+                    return None;
+                }
+                (params, values)
+            }
+            (None, None) => return None,
+        };
+        if values.len() > 2 {
+            self.error(
+                Code::Udp,
+                self.loc(&node),
+                format!(
+                    "an instance of a primitive takes at most two delays, rise and fall, \
+                     and has {}",
+                    values.len()
+                ),
+            );
+            return None;
+        }
+        if values.is_empty() {
+            return None;
+        }
+        let values: Vec<ExprId> = values
+            .iter()
+            .map(|value| self.lower_expr(ctx, value))
+            .collect();
+        Some(Delay {
+            values: values.into_boxed_slice(),
+        })
     }
 
     /// A bare name in a connection can declare an implicit net. Literal
     /// tokens have no syntax node and lower directly to their expression.
     fn connection_expr(&mut self, ctx: Ctx, written: &ast::Expr, driven: bool) -> Option<ExprId> {
+        // The elements of an instance array share one evaluation of an
+        // actual that calls a function: it is lowered once, and every
+        // element connects, or selects from, that one expression.
+        let shared = written
+            .node()
+            .filter(|_| ctx.array_actual)
+            .map(|node| (ctx.scope, self.loc(node)));
+        if let Some(expr) = shared.and_then(|key| self.array_calls.get(&key)) {
+            return Some(*expr);
+        }
         let expr = match written.node() {
             Some(node) => {
                 let expr = self.lvalue(ctx, node, true);
-                if ctx.array_actual
-                    && (self.calls_a_system_task(expr)
-                        || !self.validate_array_actual(ctx, node, expr))
-                {
-                    return None;
+                if ctx.array_actual {
+                    let valid = !self.calls_a_system_task(expr)
+                        && self.validate_array_actual(ctx, node, expr);
+                    self.fixed_slices.clear();
+                    if !valid {
+                        return None;
+                    }
                 }
                 expr
             }
@@ -281,6 +349,16 @@ impl Elaborator<'_> {
                     format!("{kind} `{text}` driven by an instance array requires a known constant {selector}"),
                 );
                 return None;
+            }
+        }
+        if let Some(key) = shared {
+            let calls = self
+                .design()
+                .walk_expr(expr)
+                .into_iter()
+                .any(|expr| matches!(expr.kind, ExprKind::Call { .. }));
+            if calls {
+                self.array_calls.insert(key, expr);
             }
         }
         Some(expr)
@@ -354,7 +432,8 @@ impl Elaborator<'_> {
             }
         }
         if !written.iter().any(ast::PortConnection::is_named) {
-            return self.terminals(ctx, instance);
+            let output = ports.as_ref().and_then(|ports| ports.first());
+            return self.terminals(ctx, &written, output);
         }
         // A primitive whose ports are unknown is in error already, and a
         // name has no terminal to reach.
@@ -366,17 +445,23 @@ impl Elaborator<'_> {
 
     /// The terminals of an instance of a user-defined primitive, in
     /// order, as they are written.
-    fn terminals(&mut self, ctx: Ctx, instance: &ast::Instance) -> Vec<Connection> {
-        let Some(list) = instance.connections() else {
-            return Vec::new();
-        };
-        list.connections()
+    fn terminals(
+        &mut self,
+        ctx: Ctx,
+        written: &[ast::PortConnection],
+        output: Option<&Port>,
+    ) -> Vec<Connection> {
+        written
+            .iter()
             .enumerate()
             .map(|(index, connection)| {
                 let node = connection.syntax();
                 let expr = connection.expr().and_then(|written| {
                     let expr = self.connection_expr(ctx, &written, index == 0)?;
                     if index == 0 {
+                        if ctx.array_actual {
+                            return self.driven_actual(ctx, expr, Some(&output?.name));
+                        }
                         self.check_writable_target(expr);
                     }
                     Some(expr)
@@ -697,7 +782,7 @@ impl Elaborator<'_> {
         node: &SyntaxNode,
         name: &str,
         kind: GateKind,
-        element: Option<super::plan::ArrayElement>,
+        element: Option<ArrayElement>,
     ) {
         let instance = ast::Instance::from_syntax(node.clone());
         let drive = self.drive_strength(inst.syntax());
@@ -749,7 +834,7 @@ impl Elaborator<'_> {
                 loc,
             });
         }
-        let terminals = self.gate_terminals(terminals, element);
+        let terminals = self.array_terminals(terminals, element, "gate");
         let gate = self.builder.add_instance(Instance {
             def,
             name: name.to_owned(),
@@ -764,6 +849,7 @@ impl Elaborator<'_> {
             clocking_blocks: Vec::new(),
             default_clocking: None,
             connections: terminals,
+            delay: None,
             time_scale: None,
             loc,
         });
@@ -806,54 +892,42 @@ impl Elaborator<'_> {
         None
     }
 
-    /// The terminals of one gate of a gate array: each takes its share of
-    /// the terminal as written. A terminal of another width is an error of
-    /// the design, and the gate takes none of it.
-    fn gate_terminals(
+    /// Gates and user-defined primitives have one-bit terminals (IEEE
+    /// 1800 §28.3.6 and clause 29). Split only after binding by position
+    /// or name, leaving the other terminals connected on a width error.
+    fn array_terminals(
         &mut self,
-        terminals: Vec<Connection>,
-        element: Option<super::plan::ArrayElement>,
+        mut terminals: Vec<Connection>,
+        element: Option<ArrayElement>,
+        kind: &str,
     ) -> Vec<Connection> {
         let Some(element) = element else {
             return terminals;
         };
-        terminals
-            .into_iter()
-            .map(|terminal| {
-                let Some(actual) = terminal.expr else {
-                    return terminal;
-                };
-                let loc = terminal.loc;
-                let share = self.array_share(actual, 1, element, loc);
-                match share {
-                    array::Share::Whole => terminal,
-                    array::Share::Part(part) => Connection {
-                        expr: Some(part),
-                        ..terminal
-                    },
-                    array::Share::Unconnected => Connection {
-                        expr: None,
-                        ..terminal
-                    },
-                    array::Share::Mismatch(found) => {
-                        let text = self.design().expr_text(actual);
-                        self.error(
-                            Code::Connection,
-                            loc,
-                            format!(
-                                "a terminal of a gate array of {} gates takes `1` bit, to each gate, or `{}` bits, split between them, and `{text}` has {found}",
-                                element.count,
-                                whole(1, element),
-                            ),
-                        );
-                        Connection {
-                            expr: None,
-                            ..terminal
-                        }
-                    }
+        for terminal in &mut terminals {
+            let Some(actual) = terminal.expr else {
+                continue;
+            };
+            terminal.expr = match self.array_share(actual, 1, element, terminal.loc) {
+                array::Share::Whole => Some(actual),
+                array::Share::Part(part) => Some(part),
+                array::Share::Unconnected => None,
+                array::Share::Mismatch(found) => {
+                    let text = self.design().expr_text(actual);
+                    self.error(
+                        Code::Connection,
+                        terminal.loc,
+                        format!(
+                            "a terminal of a {kind} array of {} {kind}s takes `1` bit, to each {kind}, or `{}` bits, split between them, and `{text}` has {found}",
+                            element.count,
+                            whole(1, element),
+                        ),
+                    );
+                    None
                 }
-            })
-            .collect()
+            };
+        }
+        terminals
     }
 
     // ---- strengths and delays -------------------------------------------

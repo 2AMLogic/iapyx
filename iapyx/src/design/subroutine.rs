@@ -13,9 +13,11 @@ pub struct Argument {
     pub name: String,
     pub direction: Direction,
     pub object: ObjectId,
-    /// The default value of an input argument (IEEE 1800 §13.5.4): the
-    /// expression its declaration writes, lowered in the scope of the
-    /// subroutine, which a call that omits the argument passes.
+    /// The default value of an argument, whatever its direction (IEEE 1800
+    /// §13.5.3): the expression its declaration writes, lowered in the
+    /// scope of the subroutine, which a call that omits the argument
+    /// passes. One of an `output`, an `inout` or a `ref` argument is
+    /// checked as an actual of its direction where a call passes it.
     pub default: Option<ExprId>,
     pub loc: Loc,
 }

@@ -45,10 +45,9 @@ which productions are read is in
   branches, a number's size, base and digits.
 - **One reader of string escapes.** [`string`](module@string) reads a
   string literal's escape sequences into bytes (IEEE 1364-2005 §2.6.1;
-  IEEE 1800-2017 §5.9), once for every stage that reads a literal: the
-  typing layer, expression elaboration, the plan's constant evaluation and
-  the preprocessor's `` `elsif `` expression. An escape neither standard
-  defines is handed back, at its backslash, for the stage to report.
+  IEEE 1800-2017 §5.9) for the typing layer, expression elaboration and
+  the plan's constant evaluation. An escape neither standard defines is
+  handed back, at its backslash, for the stage to report.
 - **Recovery.** A bad construct is reported once, with its file, line and
   column, skipped to the next item or statement boundary, and the rest of
   the file is parsed: ten mistakes give ten diagnostics, and the good items

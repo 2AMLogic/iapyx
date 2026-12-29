@@ -23,7 +23,9 @@ enum Constant {
     Specparam(ScopeId, usize),
 }
 
-pub(super) struct PathDelay {
+pub(super) struct PathDelay<'v> {
+    /// The specparams an annotator gave new values.
+    annotated: Option<&'v HashMap<(ScopeId, usize), Value>>,
     pub(super) corner: DelayCorner,
     pub(super) diagnostics: RefCell<Vec<Diagnostic>>,
     // A pending entry breaks recursive reads. Completed entries let several
@@ -31,9 +33,20 @@ pub(super) struct PathDelay {
     bindings: RefCell<HashMap<Constant, Option<Binding>>>,
 }
 
-impl PathDelay {
+impl<'v> PathDelay<'v> {
+    pub(super) fn annotated(
+        corner: DelayCorner,
+        annotated: &'v HashMap<(ScopeId, usize), Value>,
+    ) -> Self {
+        Self {
+            annotated: Some(annotated),
+            ..Self::new(corner)
+        }
+    }
+
     pub(super) fn new(corner: DelayCorner) -> Self {
         Self {
+            annotated: None,
             corner,
             diagnostics: RefCell::default(),
             bindings: RefCell::default(),
@@ -81,6 +94,13 @@ impl PathDelay {
     ) -> Option<Binding> {
         let specparam = &scopes.plan.scopes[id].specparams[index];
         let initializer = specparam.declared.default.as_ref()?;
+        if let Some(value) = self.annotated.and_then(|found| found.get(&(id, index))) {
+            return self.once(Constant::Specparam(id, index), || {
+                let mut cx = self.initializer(scopes, id, true);
+                let value = param::convert(&mut cx, value.clone(), &specparam.ty, initializer);
+                binding(&value, &specparam.ty.clone().with_value(Some(false)))
+            });
+        }
         if matches!(specparam.value, Value::Error) {
             return None; // The declaration already has a diagnostic.
         }

@@ -34,7 +34,8 @@ use iapyx_syntax::{Language, Parse, SyntaxKind, SyntaxNode};
 use typing_common::{
     ARRAY_METHODS, ASSOCIATIVE_DEFAULTS, ASSOCIATIVE_DEFAULT_RESULTS, ASSOCIATIVE_ITERATORS,
     ASSOCIATIVE_KEYS, ASSOCIATIVE_PATTERNS, ASSOCIATIVE_SIZES, ASSOCIATIVE_SIZE_RESULTS,
-    NESTED_KEYS, NESTED_ROWS, PATTERN_ARGUMENTS, POP_OPERANDS,
+    BARE_ARRAY_WRITES, BARE_ARRAY_WRITES_BOTH, BARE_ARRAY_WRITE_BOTH_RESULTS,
+    BARE_ARRAY_WRITE_RESULTS, NESTED_KEYS, NESTED_ROWS, PATTERN_ARGUMENTS, POP_OPERANDS,
 };
 
 #[path = "../../tools/oracle/iverilog.rs"]
@@ -1727,6 +1728,45 @@ fn size_cast_function_cases() -> Vec<Case> {
     .collect()
 }
 
+/// A signing function returns a one-dimensional packed array (IEEE 1800-2017
+/// §11.7), so this crate reads one dimension of it whatever the operand
+/// declares, `[0:0]` for one bit. The references disagree, and each outcome is
+/// pinned here as `$dimensions` and `$size` of `$signed(V)`: Icarus Verilog
+/// 13.0 gives no dimension, and Verilator 5.054 one for a vector and neither a
+/// dimension nor a size for a `bit`.
+#[test]
+fn signing_function_result_shapes_are_pinned_against_both_references() {
+    let needs_both = "the run reads the shape of a signing function's result in both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    let declarations = [
+        ("vector", "localparam logic [3:6] V = 4'hA;"),
+        ("scalar", "localparam bit V = 1'b1;"),
+    ];
+    let queries = ["$dimensions($signed(V))", "$size($signed(V))"];
+    for ((name, declaration), (ours, iverilog, verilator)) in declarations
+        .into_iter()
+        .zip([([1, 4], "0 4", "1 4"), ([1, 1], "0 1", "0 0")])
+    {
+        let scope = typing_common::scope_of_sv(declaration);
+        let read = queries.map(|query| typing_common::eval_sv(&scope, query).to_i128());
+        assert_eq!(read, ours.map(Some), "{declaration}");
+        let source = format!(
+            "module top; {declaration} initial begin $display(\"%0d %0d\", {}, {}); $finish; end endmodule\n",
+            queries[0], queries[1]
+        );
+        let dir = Scratch::new("iapyx-typing-differential", &format!("signing-{name}"));
+        if have_iverilog {
+            let output = run_iverilog(&dir, name, &source);
+            assert_eq!(output.lines().next(), Some(iverilog), "{declaration}");
+        }
+        if have_verilator {
+            let output = run_verilator(&dir, name, &source);
+            assert_eq!(output.lines().next(), Some(verilator), "{declaration}");
+        }
+    }
+}
+
 #[test]
 fn array_element_assignments_match_both_references() {
     let needs_both = "the run compares constant functions that assign an element of an array with both references";
@@ -2050,7 +2090,7 @@ fn type_reference_comparisons_match_verilator() {
 }
 
 /// The declarations the comparison of two unpacked values stands on (IEEE
-/// 1800-2017 §11.4.6): two fixed-size arrays of one and of two dimensions,
+/// 1800-2017 §11.2.2, §11.4.5): two fixed-size arrays of one and of two dimensions,
 /// two structs and two arrays of a two-state element, each array pair equal
 /// or differing in one element. Icarus Verilog 13.0 reads no unpacked array
 /// as an operand of a parameter, so Verilator 5.054 alone is compared, and
@@ -2067,6 +2107,48 @@ const UNPACKED_EQUALITY: Fixture = Fixture {
         localparam bit B[2] = '{1, 0}; localparam bit B2[2] = '{1, 0}; localparam bit B3[2] = '{1, 1};",
     functions: "",
 };
+
+const STRING_CASE_EQUALITY: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string A = \"ab\"; localparam string B = \"ab\"; \
+        localparam string C = \"abc\";",
+    functions: "",
+};
+
+#[test]
+fn case_equality_of_strings_matches_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 refuses `===` on a string operand",
+    ) {
+        return;
+    }
+    let cases = cases_of(&[
+        "A === B",
+        "A !== B",
+        "A === C",
+        "A !== C",
+        "A === \"ab\"",
+        "\"ac\" !== A",
+        "A === 16'h6162",
+        "type(A === B) == type(bit)",
+        "(A === C) ? 5 : 6",
+        "(A !== C) + 3",
+    ]);
+    let dir = Scratch::new("iapyx-typing-differential", "string-case-equality");
+    let source = module(&STRING_CASE_EQUALITY, &cases);
+    let output = run_verilator(&dir, "string_case_equality", &source);
+    let (mismatches, count) = compare(
+        "verilator",
+        &STRING_CASE_EQUALITY,
+        &cases,
+        &source,
+        &output,
+        true,
+    );
+    eprintln!("string case equality: {count} comparisons with Verilator");
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
 
 #[test]
 fn equality_of_unpacked_values_match_verilator() {
@@ -2089,6 +2171,16 @@ fn equality_of_unpacked_values_match_verilator() {
         "S == T",
         "B == B2",
         "B == B3",
+        "D === F",
+        "D === E",
+        "D !== F",
+        "D !== E",
+        "H === D",
+        "M !== N",
+        "S === T",
+        "S !== T",
+        "B === B3",
+        "type(D === F) == type(bit)",
         "(D == F) ? 5 : 6",
         "(D == E) ? 5 : 6",
         "(D == F) + 3",
@@ -5671,6 +5763,103 @@ fn pops_as_operands_of_a_larger_expression_match_verilator_at_runtime() {
     );
 }
 
+/// A method that writes an array called without its parentheses in a
+/// constant function (IEEE 1800-2017 Annex A.8.2, §7.5.3, §7.9.2, §7.10.2),
+/// the functions of [`BARE_ARRAY_WRITES`] run by Verilator at run time:
+/// `delete` of a queue, a dynamic array and an associative array as a
+/// statement, and `pop_front` and `pop_back` as a statement, under a `void'`
+/// cast and where a value is read, over a local, an argument, a member of a
+/// struct, an element of an array and an entry of an associative array.
+/// Verilator 5.054 reads each as it reads the call with its parentheses.
+/// No expression of the fixture pops twice: of `q.pop_front + 10 *
+/// q.pop_front` on `'{4, 5, 6}` Icarus Verilog 13.0 gives 54, the left
+/// operand popped first, and Verilator 5.054 gives 45, the right one first.
+/// This crate reads the left one first, as it does with the parentheses.
+/// Icarus Verilog 13.0 runs none of these automatic functions;
+/// `methods_without_parentheses_match_both_references_at_runtime` holds
+/// what it runs. All results have the return type `int`.
+#[test]
+fn methods_that_write_an_array_without_parentheses_match_verilator_at_runtime() {
+    if !have_reference(
+        "verilator",
+        "compare the methods that write an array, called without parentheses",
+    ) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: BARE_ARRAY_WRITES,
+    };
+    let calls: Vec<&str> = BARE_ARRAY_WRITE_RESULTS
+        .iter()
+        .map(|(call, _)| *call)
+        .collect();
+    let cases = cases_of(&calls);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "bare-array-writes");
+    let output = run_verilator(&dir, "bare_array_writes", &runtime);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} calls of a method that writes an array without its parentheses, {} \
+         mismatches",
+        mismatches.len()
+    );
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// The same methods without their parentheses over a queue and a dynamic
+/// array in a function of the static lifetime, the functions of
+/// [`BARE_ARRAY_WRITES_BOTH`], which both references run at run time.
+/// Icarus Verilog 13.0 warns that a pop written as a statement is a
+/// function called as a task, and reads it. All results have the return
+/// type `int`.
+#[test]
+fn methods_without_parentheses_match_both_references_at_runtime() {
+    let task = "compare the methods that write an array, called without parentheses";
+    if !have_reference("iverilog", task) || !have_reference("verilator", task) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: BARE_ARRAY_WRITES_BOTH,
+    };
+    let calls: Vec<&str> = BARE_ARRAY_WRITE_BOTH_RESULTS
+        .iter()
+        .map(|(call, _)| *call)
+        .collect();
+    let cases = cases_of(&calls);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "bare-array-writes-both");
+    for (name, output) in [
+        (
+            "iverilog",
+            run_iverilog(&dir, "bare_array_writes_both", &runtime),
+        ),
+        (
+            "verilator",
+            run_verilator(&dir, "bare_array_writes_both", &runtime),
+        ),
+    ] {
+        let (mismatches, comparisons) = compare(name, &fixture, &cases, &source, &output, true);
+        assert_eq!(comparisons, cases.len());
+        eprintln!(
+            "{comparisons} calls of a method that writes an array without its parentheses, {} \
+             mismatches against {name}",
+            mismatches.len()
+        );
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+}
+
 /// The functions that give a dynamic array its elements with `new` and
 /// then read them, which Icarus Verilog 13.0 runs at run time: integral and
 /// real elements, and a copy from a dynamic array.
@@ -7312,6 +7501,672 @@ fn verilator_refuses_a_key_iterator_and_a_foreach_for_the_wildcard_index_type() 
     assert_eq!(refused, 5);
 }
 
+/// A count of arguments no method takes, in a statement that does not run,
+/// is refused by Verilator 5.054, which names the method. Icarus Verilog
+/// 13.0 reads such a statement and is not asked (IEEE 1800-2017 §7.10.2
+/// gives each method its formal arguments).
+#[test]
+fn verilator_refuses_a_miscounted_method_in_a_statement_that_does_not_run() {
+    if !have_reference(
+        "verilator",
+        "compare the argument counts of methods in statements that do not run",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "method-counts");
+    let mut refused = 0;
+    for (name, body, method) in [
+        ("push_back", "if (0) q.push_back();", "push_back"),
+        ("bare_push_back", "if (0) q.push_back;", "push_back"),
+        ("insert", "if (0) q.insert(1);", "insert"),
+        ("delete", "if (0) q.delete(1, 2);", "delete"),
+        ("dynamic_delete", "if (0) d.delete(0);", "delete"),
+        ("size", "if (0) x = q.size(3);", "size"),
+        ("pop_front", "if (0) x = q.pop_front(1);", "pop_front"),
+        ("exists", "if (0) x = a.exists();", "exists"),
+        ("len", "if (0) x = s.len(3);", "len"),
+        ("putc", "if (0) s.putc();", "putc"),
+        ("getc", "if (0) x = s.getc;", "getc"),
+        ("next", "if (0) e = e.next(1, 2);", "next"),
+    ] {
+        let function = format!(
+            "typedef enum {{A, B}} e_t;\nfunction automatic int f(); int q[$]; int d[]; \
+             int a[string]; string s; e_t e; int x; {body} return 1; endfunction"
+        );
+        let source = format!("module m;\n{function}\nlocalparam int R = f();\nendmodule\n");
+        let (_, diagnostics) = typing_common::module_reporting_sv(&source);
+        assert_eq!(diagnostics.errors().len(), 1, "{name}: {diagnostics:?}");
+
+        let runtime = format!(
+            "module m;\n{function}\ninitial begin $display(\"%0d\", f()); $finish; end\nendmodule\n"
+        );
+        let file = dir.path().join(format!("count_{name}.sv"));
+        std::fs::write(&file, runtime).unwrap();
+        let out = std::process::Command::new("verilator")
+            .args([
+                "--lint-only",
+                "-Wno-fatal",
+                "-Wno-lint",
+                "-Wno-style",
+                "--Mdir",
+            ])
+            .arg(dir.path().join(format!("count_{name}_obj")))
+            .arg(&file)
+            .current_dir(dir.path())
+            .output()
+            .expect("run verilator");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{name}: Verilator reads the function:\n{said}"
+        );
+        assert!(
+            said.contains(&format!("passed to .{method} method")),
+            "{name}: Verilator refuses the function for another reason:\n{said}"
+        );
+        refused += 1;
+    }
+    assert_eq!(refused, 12);
+}
+
+/// A name that is no method of the value it is written after, and a method
+/// of a constant of the scope given a count of arguments it does not take,
+/// in a statement that does not run, is refused by Verilator 5.054, which
+/// names the method or its receiver; so is a path that is a statement of
+/// its own and ends in such a name, on a string, an enum, a struct, a
+/// member of one or a constant of the scope, where the statement runs and
+/// where it does not. Icarus Verilog 13.0 reads such a statement and is
+/// not asked (IEEE 1800-2017 §6.16, §6.19.5, §7.5, §7.8, §7.10.2; Annex
+/// A.8.2, A.6.10).
+#[test]
+fn verilator_refuses_a_name_that_is_no_method_in_a_statement_that_does_not_run() {
+    if !have_reference(
+        "verilator",
+        "compare the methods a statement that does not run names",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "no-such-method");
+    let mut refused = 0;
+    for (name, body, said) in [
+        ("queue", "if (0) x = q.bogus();", "queue method 'bogus'"),
+        ("queue_bare", "if (0) x = q.bogus;", "queue method 'bogus'"),
+        ("queue_statement", "if (0) q.bogus;", "queue method 'bogus'"),
+        (
+            "queue_other_kind",
+            "if (0) x = q.len();",
+            "queue method 'len'",
+        ),
+        (
+            "queue_slice",
+            "if (0) x = qq[$].bogus();",
+            "queue method 'bogus'",
+        ),
+        (
+            "dynamic",
+            "if (0) x = d.bogus();",
+            "dynamic array method 'bogus'",
+        ),
+        (
+            "associative",
+            "if (0) x = a.bogus();",
+            "associative array method 'bogus'",
+        ),
+        ("string", "if (0) x = s.bogus();", "string method 'bogus'"),
+        (
+            "string_bare",
+            "if (0) x = s.bogus;",
+            "string method 'bogus'",
+        ),
+        (
+            "string_other_kind",
+            "if (0) x = s.num();",
+            "string method 'num'",
+        ),
+        ("enum", "if (0) x = e.len();", "enum method 'len'"),
+        ("enum_bare", "if (0) x = e.bogus;", "enum method 'bogus'"),
+        ("constant", "if (0) x = P.bogus();", "string method 'bogus'"),
+        (
+            "constant_bare",
+            "if (0) x = E.bogus;",
+            "enum method 'bogus'",
+        ),
+        (
+            "member",
+            "begin struct { string name; } t; if (0) x = t.name.bogus(); end",
+            "string method 'bogus'",
+        ),
+        (
+            "constant_count",
+            "if (0) x = P.len(3);",
+            "passed to .len method",
+        ),
+        (
+            "constant_enum_count",
+            "if (0) x = E.next(1, 2);",
+            "passed to .next method",
+        ),
+        (
+            "constant_name_count",
+            "if (0) x = A.name(1);",
+            "Can't find definition of task/function: 'name'",
+        ),
+        ("string_statement", "s.bogus;", "string method 'bogus'"),
+        (
+            "string_statement_not_run",
+            "if (0) s.bogus;",
+            "string method 'bogus'",
+        ),
+        (
+            "string_statement_other_kind",
+            "if (0) s.size;",
+            "string method 'size'",
+        ),
+        (
+            "enum_statement_not_run",
+            "if (0) e.bogus;",
+            "enum method 'bogus'",
+        ),
+        (
+            "constant_statement_not_run",
+            "if (0) P.bogus;",
+            "string method 'bogus'",
+        ),
+        (
+            "constant_enum_statement_not_run",
+            "if (0) E.bogus;",
+            "enum method 'bogus'",
+        ),
+        (
+            "struct_statement_not_run",
+            "begin struct { int a; string name; } t; if (0) t.bogus; end",
+            "Member call on object",
+        ),
+        (
+            "struct_member_statement_not_run",
+            "begin struct { int a; string name; } t; if (0) t.a; end",
+            "Member call on object",
+        ),
+        (
+            "member_statement_not_run",
+            "begin struct { int a; string name; } t; if (0) t.name.bogus; end",
+            "string method 'bogus'",
+        ),
+    ] {
+        let function = format!(
+            "typedef enum {{A, B}} e_t;\nlocalparam e_t E = B;\nlocalparam string P = \"abc\";\n\
+             function automatic int f(); int q[$]; int qq[$][$]; int d[]; int a[string]; \
+             string s; e_t e; int x; {body} return 1; endfunction"
+        );
+        let source = format!("module m;\n{function}\nlocalparam int R = f();\nendmodule\n");
+        let (_, diagnostics) = typing_common::module_reporting_sv(&source);
+        assert_eq!(diagnostics.errors().len(), 1, "{name}: {diagnostics:?}");
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{name}: {diagnostics:?}"
+        );
+
+        let runtime = format!(
+            "module m;\n{function}\ninitial begin $display(\"%0d\", f()); $finish; end\nendmodule\n"
+        );
+        let file = dir.path().join(format!("method_{name}.sv"));
+        std::fs::write(&file, runtime).unwrap();
+        let out = std::process::Command::new("verilator")
+            .args([
+                "--lint-only",
+                "-Wno-fatal",
+                "-Wno-lint",
+                "-Wno-style",
+                "--Mdir",
+            ])
+            .arg(dir.path().join(format!("method_{name}_obj")))
+            .arg(&file)
+            .current_dir(dir.path())
+            .output()
+            .expect("run verilator");
+        let output = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{name}: Verilator reads the function:\n{output}"
+        );
+        assert!(
+            output.contains(said),
+            "{name}: Verilator refuses the function for another reason:\n{output}"
+        );
+        refused += 1;
+    }
+    assert_eq!(refused, 27);
+}
+
+/// A constant system function called as a statement of a constant
+/// function, alone and under `void'` (IEEE 1800-2017 §13.4.1, Annex A.6.10,
+/// A.8.2): the call is read and its value done without. Both references read
+/// the same function bodies at run time.
+#[test]
+fn system_functions_as_statements_match_both_references_at_runtime() {
+    let task = "compare the system functions called as statements";
+    if !have_reference("iverilog", task) || !have_reference("verilator", task) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: SYSTEM_STATEMENTS,
+    };
+    let cases = cases_of(&["system_alone(5)", "system_void(5)", "system_branch(0)"]);
+    compare_at_runtime(
+        &["iverilog", "verilator"],
+        "system-statements",
+        task,
+        &fixture,
+        &cases,
+    );
+}
+
+/// The functions of
+/// [`system_functions_as_statements_match_both_references_at_runtime`].
+const SYSTEM_STATEMENTS: &str = r#"function automatic int system_alone(int x);
+                         $clog2(x);
+                         return x + 1;
+                       endfunction
+                       function automatic int system_void(int x);
+                         void'($clog2(x));
+                         void'($bits(x));
+                         void'($signed(x));
+                         void'($rtoi(1.5));
+                         return x + 2;
+                       endfunction
+                       function automatic int system_branch(int x);
+                         for (int i = 0; i < 3; i++)
+                           if (i == x) void'($clog2(i)); else x = x + 1;
+                         return x;
+                       endfunction"#;
+
+/// A method that gives a value, written as a statement without its
+/// parentheses in a constant function (IEEE 1800-2017 Annex A.8.2; §6.16,
+/// §6.19.5, §7.5, §7.8): the method is read and its value done without, on a
+/// local, an argument, a member of a struct and a constant of the scope, as
+/// a statement of its own and under `void'`, after a method call, in a
+/// branch and in a loop. Verilator 5.054 reads the same function bodies at
+/// run time; Icarus Verilog 13.0 reports `Enable of unknown task` for a
+/// method of a string or of an enum and for one of an associative array,
+/// so it is not asked. All results have the return type `int`.
+#[test]
+fn methods_that_give_a_value_without_parentheses_match_verilator_at_runtime() {
+    let task = "compare the methods that give a value, called without parentheses";
+    if !have_reference("verilator", task) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "localparam string P = \"abc\";",
+        functions: BARE_VALUE_METHODS,
+    };
+    let cases = cases_of(&BARE_VALUE_METHOD_CASES);
+    compare_at_runtime(&["verilator"], "bare-value-methods", task, &fixture, &cases);
+}
+
+/// The functions of [`BARE_VALUE_METHODS`] and the calls that read them.
+const BARE_VALUE_METHODS: &str = r#"function automatic int bare_len();
+                         string s = "hello";
+                         s.len;
+                         return 10 * s.len() + (s == "hello");
+                       endfunction
+                       function automatic int bare_toupper();
+                         string s = "hello";
+                         s.toupper;
+                         return 10 * s.len() + (s == "hello");
+                       endfunction
+                       function automatic int bare_atoi();
+                         string s = "42x";
+                         s.atoi;
+                         return s.atoi();
+                       endfunction
+                       function automatic int bare_enum_next();
+                         typedef enum {A, B} e_t;
+                         e_t e = A;
+                         e.next;
+                         return 10 * e.num() + (e == A);
+                       endfunction
+                       function automatic int bare_enum_name();
+                         typedef enum {A, B} e_t;
+                         e_t e = B;
+                         e.name;
+                         return (e == B) + (e.name() == "B");
+                       endfunction
+                       function automatic int bare_queue_size();
+                         int q[$];
+                         q = '{1, 2, 3};
+                         q.size;
+                         return 10 * q.size() + q[1];
+                       endfunction
+                       function automatic int bare_dynamic_size();
+                         int d[];
+                         d = new[2];
+                         d.size;
+                         return 10 * d.size() + d[1];
+                       endfunction
+                       function automatic int bare_assoc_num();
+                         int a[string];
+                         a["k"] = 7;
+                         a.num;
+                         a.size;
+                         return 10 * a.num() + a["k"];
+                       endfunction
+                       function automatic int bare_void_len();
+                         string s = "hello";
+                         void'(s.len);
+                         return 10 * s.len() + (s == "hello");
+                       endfunction
+                       function automatic int bare_constant_len();
+                         P.len;
+                         return P.len();
+                       endfunction
+                       function automatic int bare_member_len();
+                         struct { string name; } t;
+                         t.name = "abcd";
+                         t.name.len;
+                         return t.name.len();
+                       endfunction
+                       function automatic int bare_arg_len(string a);
+                         a.len;
+                         return a.len();
+                       endfunction
+                       function automatic int bare_branch_len();
+                         string s = "hello";
+                         if (s == "hello") s.len;
+                         for (int i = 0; i < 2; i++) s.len;
+                         return s.len();
+                       endfunction
+                       function automatic int bare_chain_len();
+                         string s = "hello";
+                         s.substr(0, 1).len;
+                         void'(s.substr(2, 3).len);
+                         return s.len();
+                       endfunction"#;
+
+const BARE_VALUE_METHOD_CASES: [&str; 14] = [
+    "bare_len()",
+    "bare_toupper()",
+    "bare_atoi()",
+    "bare_enum_next()",
+    "bare_enum_name()",
+    "bare_queue_size()",
+    "bare_dynamic_size()",
+    "bare_assoc_num()",
+    "bare_void_len()",
+    "bare_constant_len()",
+    "bare_member_len()",
+    "bare_arg_len(\"wxyz\")",
+    "bare_branch_len()",
+    "bare_chain_len()",
+];
+
+/// `size` of a queue and of a dynamic array written as a statement without
+/// its parentheses, as a statement of its own and under `void'`, in a
+/// function of the static lifetime, which both references run at run time
+/// (IEEE 1800-2017 Annex A.8.2, §7.5.3, §7.10.2). Icarus Verilog 13.0 warns
+/// that a method function is called as a task, and reads it. All results
+/// have the return type `int`.
+#[test]
+fn size_without_parentheses_matches_both_references_at_runtime() {
+    let task = "compare `size` called without parentheses";
+    if !have_reference("iverilog", task) || !have_reference("verilator", task) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: r#"function int bs_q_size();
+                       int q[$];
+                       q = '{1, 2, 3};
+                       q.size;
+                       return 10 * q.size() + q[1];
+                     endfunction
+                     function int bs_d_size();
+                       int d[];
+                       d = new[3];
+                       d.size;
+                       return 10 * d.size() + d[1];
+                     endfunction
+                     function int bs_void_q_size();
+                       int q[$];
+                       q = '{1, 2, 3};
+                       void'(q.size);
+                       return 10 * q.size() + q[1];
+                     endfunction"#,
+    };
+    let cases = cases_of(&["bs_q_size()", "bs_d_size()", "bs_void_q_size()"]);
+    compare_at_runtime(
+        &["iverilog", "verilator"],
+        "bare-size-both",
+        task,
+        &fixture,
+        &cases,
+    );
+}
+
+/// `$bits` of a pop reads the pop for its type, and reads its value only
+/// where the width depends on it (IEEE 1800-2017 §20.6, §7.10.2): of a queue
+/// of strings the element is read for its characters and removed, and of a
+/// queue of `int`, whose type has its width, nothing is read and the queue
+/// keeps its element, with the parentheses and without them. A string a
+/// function gives is read the same way. Verilator 5.054 reads the same
+/// function bodies at run time; Icarus Verilog 13.0 aborts in `vthread.cc`
+/// where it runs these automatic functions, so it is not asked. All results
+/// have the return type `int`. Measured on 2026-12-28.
+#[test]
+fn bits_of_a_pop_matches_verilator_at_runtime() {
+    let task = "compare `$bits` of a pop";
+    if !have_reference("verilator", task) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: r#"function automatic int bits_pop_string();
+                       string q[$];
+                       int width, left;
+                       q = '{"abcdefghijklmnopqrst", "bc"};
+                       width = $bits(q.pop_front());
+                       left = q.size();
+                       return 100 * width + left;
+                     endfunction
+                     function automatic int bits_pop_int();
+                       int q[$];
+                       int width, left;
+                       q = '{1, 2};
+                       width = $bits(q.pop_front());
+                       left = q.size();
+                       return 100 * width + left;
+                     endfunction
+                     function automatic int bits_pop_int_bare();
+                       int q[$];
+                       int width, left;
+                       q = '{1, 2};
+                       width = $bits(q.pop_front);
+                       left = q.size();
+                       return 100 * width + left;
+                     endfunction
+                     function automatic string give_string(); return "abc"; endfunction
+                     function automatic int bits_pop_function();
+                       int n;
+                       n = $bits(give_string());
+                       return n;
+                     endfunction
+                     function automatic int bits_pop_after_write();
+                       string q[$];
+                       int width, left, empty_width;
+                       q = '{"abc"};
+                       width = $bits(q.pop_back());
+                       left = q.size();
+                       empty_width = $bits(q.pop_back());
+                       return 1000 * width + 100 * left + (empty_width == 0);
+                     endfunction"#,
+    };
+    let cases = cases_of(&[
+        "bits_pop_string()",
+        "bits_pop_int()",
+        "bits_pop_int_bare()",
+        "bits_pop_function()",
+        "bits_pop_after_write()",
+    ]);
+    compare_at_runtime(&["verilator"], "bits-of-a-pop", task, &fixture, &cases);
+}
+
+/// A path that is a statement of its own and is one name alone, `x;`, is a
+/// call of a task or a function by its name (IEEE 1800-2017 Annex A.6.10,
+/// A.8.2) of a name that is none: Verilator 5.054 refuses it at compile time
+/// as a variable or an enum name where a task or a function is expected,
+/// where the statement runs and where it does not, and Icarus Verilog 13.0
+/// at elaboration as an unknown task, where the statement runs alone; it
+/// reads a statement that does not run. This crate reports one error at the
+/// name in each.
+#[test]
+fn the_references_refuse_a_name_alone_in_a_statement() {
+    let task = "compare a name alone in a statement";
+    if !have_reference("verilator", task) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "name-alone");
+    let mut refused = 0;
+    for (name, body, at, said, runs) in [
+        (
+            "local",
+            "x;",
+            "x",
+            "Found definition of 'x' as a VAR but expected a task/function",
+            true,
+        ),
+        (
+            "argument",
+            "arg;",
+            "arg",
+            "Found definition of 'arg' as a VAR but expected a task/function",
+            true,
+        ),
+        (
+            "block",
+            "begin int y; y; end",
+            "y",
+            "Found definition of 'y' as a VAR but expected a task/function",
+            true,
+        ),
+        (
+            "select",
+            "begin string s2 = \"q\"; s2[0]; end",
+            "s2[0]",
+            // A select is no task name the grammar of A.8.2 admits.
+            "syntax error",
+            true,
+        ),
+        (
+            "constant",
+            "P;",
+            "P",
+            "Found definition of 'P' as a VAR but expected a task/function",
+            true,
+        ),
+        (
+            "enum_name",
+            "A;",
+            "A",
+            "Found definition of 'A' as a ENUMITEM but expected a task/function",
+            true,
+        ),
+        (
+            "not_run",
+            "if (0) x;",
+            "x",
+            "Found definition of 'x' as a VAR but expected a task/function",
+            false,
+        ),
+        (
+            "not_run_constant",
+            "while (0) P;",
+            "P",
+            "Found definition of 'P' as a VAR but expected a task/function",
+            false,
+        ),
+        (
+            "not_run_enum_name",
+            "if (0) A;",
+            "A",
+            "Found definition of 'A' as a ENUMITEM but expected a task/function",
+            false,
+        ),
+    ] {
+        let function = format!(
+            "typedef enum {{A, B}} e_t;\nlocalparam string P = \"abc\";\n\
+             function automatic int f(string arg); int x; {body} return 1; endfunction"
+        );
+        let source = format!("module m;\n{function}\nlocalparam int R = f(\"a\");\nendmodule\n");
+        let (_, diagnostics) = typing_common::module_reporting_sv(&source);
+        assert_eq!(diagnostics.errors().len(), 1, "{name}: {diagnostics:?}");
+        let error = &diagnostics.errors()[0];
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{name}: {diagnostics:?}"
+        );
+        assert!(
+            error
+                .message
+                .ends_with("not a task or a function, and no statement can call it"),
+            "{name}: {}",
+            error.message
+        );
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{name}: {}", error.message);
+
+        let runtime = format!(
+            "module m;\n{function}\ninitial begin $display(\"%0d\", f(\"a\")); $finish; end\nendmodule\n"
+        );
+        let file = dir.path().join(format!("alone_{name}.sv"));
+        std::fs::write(&file, runtime).unwrap();
+        let out = std::process::Command::new("verilator")
+            .args([
+                "--lint-only",
+                "-Wno-fatal",
+                "-Wno-lint",
+                "-Wno-style",
+                "--Mdir",
+            ])
+            .arg(dir.path().join(format!("alone_{name}_obj")))
+            .arg(&file)
+            .current_dir(dir.path())
+            .output()
+            .expect("run verilator");
+        let output = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{name}: Verilator reads the function:\n{output}"
+        );
+        assert!(
+            output.contains(said),
+            "{name}: Verilator refuses the function for another reason:\n{output}"
+        );
+        if runs && have_reference("iverilog", task) {
+            let built = std::process::Command::new("iverilog")
+                .args(["-g2012", "-o", "alone"])
+                .arg(&file)
+                .current_dir(dir.path())
+                .output()
+                .expect("run iverilog");
+            assert!(
+                !built.status.success(),
+                "{name}: Icarus Verilog reads the function"
+            );
+            let said = String::from_utf8_lossy(&built.stderr);
+            assert!(
+                said.contains("Enable of unknown task"),
+                "{name}: Icarus Verilog refuses the function for another reason:\n{said}"
+            );
+        }
+        refused += 1;
+    }
+    assert_eq!(refused, 9);
+}
+
 /// A `disable` ends the statement its label names in a constant function as
 /// it does where Verilator calls the function at run time, for each kind of
 /// statement, with a call that reaches the `disable` and one that does not.
@@ -7397,6 +8252,296 @@ fn assignment_patterns_as_call_arguments_match_verilator_at_runtime() {
         &["verilator"],
         "pattern-arguments",
         "calls that pass an assignment pattern as an argument",
+        &fixture,
+        &cases,
+    );
+}
+
+/// Constant functions that call a method on the value of an expression
+/// (IEEE 1800-2017 Annex A.8.1; §6.16, §6.19.5, §6.24, §7.5, §7.8,
+/// §7.10.2): what stands before the `.` is the value of a method call,
+/// `s.substr(0, 1).len()`, of a parenthesized expression, `(s).len()`, of a
+/// cast, `e_t'(2).name()`, or of a member or a select of one of those. The
+/// methods are those of a string, of an enum value, of a queue, of a
+/// dynamic array and of an associative array. All results have the return
+/// type `int`.
+const EXPRESSION_METHODS: &str = "typedef enum { A, B, C } e_t; \
+    function automatic e_t em_ek(input int n); return e_t'(n); endfunction \
+    typedef struct packed { int a; } em_packed_t; \
+    function automatic em_packed_t em_mk(input int n); return em_packed_t'(n); endfunction \
+    function automatic int em_packed_member(); return em_mk(7).a; endfunction \
+    function automatic int em_enum_query(); e_t q[$] = '{A}; int n; \
+      n = q.pop_front().num(); return 10*n + q.size(); endfunction \
+    function automatic int em_iterator_select(); int q[$] = '{1, 2}; int a[int]; \
+      a[9] = 1; return q[(a).first(q[1])]; endfunction \
+    function automatic int em_iterator_argument(); int a[int]; int b[int]; \
+      a[3] = 1; return b.exists((a).first(b[1])); endfunction \
+    function automatic int em_iterator_grouped_receiver(); int a[int]; int b[int]; \
+      a[3] = 1; return (b).exists(a.first(b[1])); endfunction \
+    function automatic int em_chain(); string s = \"abcdef\"; return s.substr(0, 1).len(); endfunction \
+    function automatic int em_paren(); string s = \"abcdef\"; return (s).len(); endfunction \
+    function automatic int em_twice(); string s = \"abcdef\"; return ((s)).len(); endfunction \
+    function automatic int em_paren_call(); string s = \"abcdef\"; return (s.substr(0, 1)).len(); endfunction \
+    function automatic int em_three(); string s = \"abcdef\"; return s.toupper().tolower().len(); endfunction \
+    function automatic int em_chain_value(); string s = \"abcdef\"; return s.toupper().substr(1, 2).len() * 10 + s.substr(1, 3).tolower().compare(\"bcd\"); endfunction \
+    function automatic int em_byte(); string s = \"abcdef\"; return s.substr(0, 1)[0]; endfunction \
+    function automatic int em_byte_outside(); string s = \"abcdef\"; return s.substr(0, 1)[7]; endfunction \
+    function automatic int em_byte_of_chain(); string s = \"abcdef\"; return s.substr(4, 5).toupper()[0]; endfunction \
+    function automatic int em_enum_next(); return em_ek(0).next(); endfunction \
+    function automatic int em_enum_prev(); return em_ek(2).prev(); endfunction \
+    function automatic int em_enum_name(); return em_ek(1).name().len(); endfunction \
+    function automatic int em_enum_cast_name(); return e_t'(2).name().len(); endfunction \
+    function automatic int em_enum_cast_first(); return e_t'(B).first(); endfunction \
+    function automatic int em_enum_cast_chain(); return e_t'(A).next().next().last(); endfunction \
+    function automatic int em_queue_size(); int q[$] = '{1, 2, 3}; return (q).size(); endfunction \
+    function automatic int em_queue_written(); int q[$]; q.push_back(4); q.push_back(5); q.push_back(6); return (q).size(); endfunction \
+    function automatic int em_dynamic_size(); int d[]; d = new[2]; return (d).size(); endfunction \
+    function automatic int em_assoc_num(); int a[string]; a[\"x\"] = 1; a[\"y\"] = 2; return (a).num(); endfunction \
+    function automatic int em_assoc_exists(); int a[string]; a[\"x\"] = 1; return (a).exists(\"x\") * 10 + (a).exists(\"z\"); endfunction \
+    function automatic int em_assoc_iterator(); int a[string]; string k; a[\"x\"] = 1; a[\"y\"] = 2; \
+      if ((a).first(k)) begin if ((a).next(k)) return (k == \"y\") ? 1 : 2; return 3; end return 4; endfunction \
+    function automatic int em_statement(); string s = \"abcdef\"; s.substr(0, 1).len(); return 7; endfunction \
+    function automatic int em_void(); string s = \"abcdef\"; void'(s.substr(0, 1).len()); return 8; endfunction \
+    function automatic int em_step(); string s = \"abcdef\"; int n = 0; for (int i = 0; i < 2; i = s.substr(0, 1).len()) begin n = n + 1; end return n; endfunction \
+    function automatic int em_condition(); string s = \"abcdef\"; if (s.substr(0, 1) == \"ab\" && s.toupper().substr(0, 1) == \"A\") return 1; return 0; endfunction \
+    function automatic int em_compare(); string s = \"abcdef\"; return s.substr(0, 1).compare(\"ab\"); endfunction";
+
+/// A method called on the value of an expression (IEEE 1800-2017 Annex
+/// A.8.1), the functions of [`EXPRESSION_METHODS`] run by Verilator 5.054
+/// at run time: on the value of a method call, of a parenthesized
+/// expression and of a cast, with a chain of calls, a select of the value,
+/// a call as a statement, under `void'`, as a step of a `for` and in a
+/// condition; the methods of a string, of an enum value, of a queue, of a
+/// dynamic array and of an associative array, a key iterator included.
+/// This includes a packed-struct return value, a type-only enum query,
+/// and selectors or arguments that write through an associative iterator.
+/// Verilator's parser and receiver restrictions have their own cases in
+/// `verilator_refuses_receivers_of_a_method`.
+/// Icarus Verilog 13.0 does not parse a method called on the value of an
+/// expression, so it is not asked.
+#[test]
+fn methods_on_the_value_of_an_expression_match_verilator_at_runtime() {
+    if !have_reference(
+        "verilator",
+        "compare a method called on the value of an expression",
+    ) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: EXPRESSION_METHODS,
+    };
+    let cases = cases_of(&[
+        "em_packed_member()",
+        "em_enum_query()",
+        "em_iterator_select()",
+        "em_iterator_argument()",
+        "em_iterator_grouped_receiver()",
+        "em_chain()",
+        "em_paren()",
+        "em_twice()",
+        "em_paren_call()",
+        "em_three()",
+        "em_chain_value()",
+        "em_byte()",
+        "em_byte_outside()",
+        "em_byte_of_chain()",
+        "em_enum_next()",
+        "em_enum_prev()",
+        "em_enum_name()",
+        "em_enum_cast_name()",
+        "em_enum_cast_first()",
+        "em_enum_cast_chain()",
+        "em_queue_size()",
+        "em_queue_written()",
+        "em_dynamic_size()",
+        "em_assoc_num()",
+        "em_assoc_exists()",
+        "em_assoc_iterator()",
+        "em_statement()",
+        "em_void()",
+        "em_step()",
+        "em_condition()",
+        "em_compare()",
+    ]);
+    compare_at_runtime(
+        &["verilator"],
+        "expression-methods",
+        "calls of a method on the value of an expression",
+        &fixture,
+        &cases,
+    );
+}
+
+/// Receivers of a method that the grammar of a `primary` reads (IEEE
+/// 1800-2017 Annex A.8.1; §6.24) and Verilator 5.054 refuses: a string cast,
+/// a select after a parenthesized expression, a string literal, a
+/// concatenation and a system function call written before the `.` or the
+/// `[`. This crate reads the cast and refuses the others as the parser
+/// does, which Verilator shares.
+#[test]
+fn verilator_refuses_receivers_of_a_method() {
+    if !have_reference("verilator", "compare the receivers of a method") {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "method-receivers");
+    let mut refused = 0;
+    for (name, body, said) in [
+        (
+            "string_cast",
+            "return string'(s).toupper().len();",
+            "CVTPACKSTRING under a DOT",
+        ),
+        (
+            "select_after_paren",
+            "int q[$] = '{1}; return (q)[0];",
+            "syntax error, unexpected '['",
+        ),
+        ("literal", "return \"abc\".len();", "CONST under a DOT"),
+        (
+            "concatenation",
+            "return {s, \"g\"}.toupper().len();",
+            "under a DOT in dotted expression",
+        ),
+        (
+            "system_function",
+            "return $sformatf(\"%0d\", 1).len();",
+            "SFORMATF under a DOT",
+        ),
+    ] {
+        let function =
+            format!("function automatic int f(); string s = \"abc\"; {body} endfunction");
+        let runtime = format!(
+            "module m;\n{function}\ninitial begin $display(\"%0d\", f()); $finish; end\nendmodule\n"
+        );
+        let file = dir.path().join(format!("receiver_{name}.sv"));
+        std::fs::write(&file, runtime).unwrap();
+        let out = std::process::Command::new("verilator")
+            .args([
+                "--lint-only",
+                "-Wno-fatal",
+                "-Wno-lint",
+                "-Wno-style",
+                "--Mdir",
+            ])
+            .arg(dir.path().join(format!("receiver_{name}_obj")))
+            .arg(&file)
+            .current_dir(dir.path())
+            .output()
+            .expect("run verilator");
+        let output = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{name}: Verilator reads the function:\n{output}"
+        );
+        assert!(
+            output.contains(said),
+            "{name}: Verilator refuses the function for another reason:\n{output}"
+        );
+        refused += 1;
+    }
+    assert_eq!(refused, 5);
+}
+
+const AGGREGATE_RETURNS: &str = "typedef struct { int a; byte b; } ar_t; \
+    typedef struct { int a[2]; string s; } ar_n_t; \
+    typedef int ar_arr_t[3]; \
+    function automatic string ar_greet(input int n); string s; \
+      for (int i = 0; i < n; i++) s = {s, \"a\"}; return s; endfunction \
+    function automatic string ar_fall(); string s; s = \"x\"; endfunction \
+    function automatic string ar_name(); ar_name = \"a\"; ar_name = {ar_name, \"b\"}; endfunction \
+    function automatic string ar_rep(input int n); if (n == 0) return \"\"; return {ar_rep(n - 1), \"z\"}; endfunction \
+    function automatic string ar_pass(input string s); return s; endfunction \
+    function automatic int ar_len(input string s); return s.len(); endfunction \
+    function automatic ar_t ar_mk(input int a); ar_t v; v.a = a; v.b = 3; return v; endfunction \
+    function automatic int ar_geta(input ar_t v); return v.a; endfunction \
+    function automatic int ar_getb(input ar_t v); return v.b; endfunction \
+    function automatic ar_n_t ar_nested(input int a); ar_n_t v; v.a = '{a, a + 1}; v.s = \"hi\"; return v; endfunction \
+    function automatic ar_arr_t ar_arr(input int a); ar_arr_t v; \
+      for (int i = 0; i < 3; i++) v[i] = a + i; return v; endfunction \
+    function automatic int ar_total(input ar_arr_t v); int t = 0; \
+      foreach (v[i]) t += v[i]; return t; endfunction \
+    function automatic int ar_string_case(input int n); \
+      case (n) 1: return \"one\"; default: return \"other\"; endcase endfunction \
+    function automatic int ar_eq(input string s); return (ar_greet(3) == s) ? 1 : 0; endfunction \
+    function automatic int ar_getc(); return ar_greet(3).getc(1); endfunction \
+    function automatic int ar_byte(); return ar_greet(3)[0]; endfunction \
+    function automatic int ar_inside(); return (ar_greet(1) inside {\"a\"}) ? 1 : 0; endfunction \
+    function automatic int ar_concat(); return ({ar_greet(2), \"c\"} == \"aac\") ? 1 : 0; endfunction \
+    function automatic int ar_member_b(); return ar_mk(7).b; endfunction \
+    typedef int ar_q_t[$]; typedef int ar_d_t[]; typedef int ar_aa_t[string]; \
+    function automatic ar_q_t ar_queue(input int n); ar_q_t v; \
+      for (int i = 0; i < n; i++) v.push_back(i * 10); return v; endfunction \
+    function automatic ar_d_t ar_dynamic(input int n); ar_d_t v; v = new[n]; \
+      for (int i = 0; i < n; i++) v[i] = i + 1; return v; endfunction \
+    function automatic ar_aa_t ar_assoc(); ar_aa_t v; v[\"x\"] = 1; v[\"y\"] = 2; return v; endfunction";
+
+/// A constant function whose return type is a string, an unpacked struct, a
+/// fixed-size unpacked array, a queue, a dynamic array or an associative
+/// array (IEEE 1800-2017 §13.4, §13.4.1; §6.16, §6.8, §7.4, §7.5, §7.8,
+/// §7.10), the functions of [`AGGREGATE_RETURNS`] run by Verilator 5.054 at
+/// run time: the string built in a loop and read by its methods, compared,
+/// concatenated, passed on and returned by a function that falls off its
+/// end or assigns to its own name; a struct read by member and passed as an
+/// argument whole; an array read by element and passed to a `foreach`; a
+/// queue, a dynamic array and an associative array read by index and by
+/// key and by `size`, `num` and `exists`. Verilator 5.054 reads the last
+/// three where a variable is initialized and refuses them where a parameter
+/// is. Icarus Verilog 13.0 aborts on a constant function that returns a
+/// string and does not read unpacked structs, so it is not asked.
+#[test]
+fn functions_that_return_an_aggregate_match_verilator_at_runtime() {
+    if !have_reference("verilator", "compare a function that returns an aggregate") {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: AGGREGATE_RETURNS,
+    };
+    let cases = cases_of(&[
+        "ar_greet(3).len()",
+        "ar_greet(0).len()",
+        "ar_eq(\"aaa\")",
+        "ar_eq(\"aa\")",
+        "ar_greet(2).toupper().len()",
+        "ar_greet(3).compare(\"aaa\")",
+        "ar_getc()",
+        "ar_byte()",
+        "ar_greet(3).substr(1, 1).len()",
+        "$bits(ar_greet(2))",
+        "ar_inside()",
+        "ar_concat()",
+        "ar_fall().len()",
+        "ar_name().len()",
+        "ar_rep(4).len()",
+        "ar_pass(ar_greet(5)).len()",
+        "ar_len(ar_greet(6))",
+        "ar_mk(7).a",
+        "ar_member_b()",
+        "ar_mk(7).a * 10 + ar_mk(7).b",
+        "ar_geta(ar_mk(9)) * 10 + ar_getb(ar_mk(9))",
+        "ar_nested(4).a[1]",
+        "ar_nested(4).s.len()",
+        "ar_arr(10)[2]",
+        "ar_arr(10)[0]",
+        "ar_total(ar_arr(10))",
+        "ar_total(ar_arr(1))",
+        "ar_queue(3).size()",
+        "ar_queue(3)[2]",
+        "ar_queue(3)[7]",
+        "ar_queue(0).size()",
+        "ar_dynamic(4).size()",
+        "ar_dynamic(4)[3]",
+        "ar_dynamic(4)[7]",
+        "ar_assoc().num()",
+        "ar_assoc().exists(\"y\") * 10 + ar_assoc().exists(\"z\")",
+    ]);
+    compare_at_runtime(
+        &["verilator"],
+        "aggregate-returns",
+        "calls of a function that returns an aggregate",
         &fixture,
         &cases,
     );

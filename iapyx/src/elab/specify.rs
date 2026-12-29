@@ -335,6 +335,7 @@ impl Elaborator<'_> {
         } else if let Some(written) = item.condition() {
             let condition = self.lower_expr(ctx.in_specify_block(), &written);
             whole &= self.is_read(condition);
+            self.record_condition(condition, &written);
             PathCondition::If(condition)
         } else {
             // An `if` without its expression is the parser's to report.
@@ -620,6 +621,7 @@ impl Elaborator<'_> {
                 low: 0,
                 width,
             };
+            self.record_terminal(reference, bits);
             return Some((reference, bits));
         };
         let select_loc = self.loc(select);
@@ -658,7 +660,25 @@ impl Elaborator<'_> {
             },
             loc,
         });
+        self.record_terminal(expr, bits);
         Some((expr, bits))
+    }
+
+    fn record_terminal(&mut self, expr: ExprId, bits: Bits) {
+        let facts = self.builder.specify_facts();
+        facts.terminals.insert(expr, (bits.low, bits.width));
+    }
+
+    /// Keeps a condition as the source spells it, which an SDF `COND` is
+    /// matched against (SDF 3.0 §3-20).
+    pub(super) fn record_condition(&mut self, expr: ExprId, written: &SyntaxNode) {
+        let text: String = written
+            .descendant_tokens()
+            .filter(|token| !token.is_trivia())
+            .map(|token| token.text().to_owned())
+            .collect();
+        let facts = self.builder.specify_facts();
+        facts.conditions.insert(expr, text.into());
     }
 
     /// The bits of an object that can be the signal, or what the object is
@@ -751,7 +771,20 @@ impl Elaborator<'_> {
             }
         }
         let lowered = self.lower_expr(ctx, written);
-        self.is_read(lowered).then_some((lowered, values))
+        if !self.is_read(lowered) {
+            return None;
+        }
+        let selected = [0, 1, 2].map(|corner| super::constant(&values[corner]));
+        self.builder
+            .specify_facts()
+            .constants
+            .insert(lowered, selected);
+        if let Some(sites) = &mut self.specify_sites {
+            sites
+                .constants
+                .insert(lowered, (ctx.plan_scope, written.clone()));
+        }
+        Some((lowered, values))
     }
 
     /// Whether lowering read the whole of an expression: no part of it is

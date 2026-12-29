@@ -37,6 +37,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §3.12.1, §23.9 | done |
 | §6.5, §13.7, §23.8.1, §23.3.2 | done |
 | §3.12.1 | done |
+| §6.6.7 | partial |
 | §6.18, §8.27 | done |
 | §23.7, §6.20.5 | not started |
 | §26.3–§26.6 | done |
@@ -62,6 +63,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §17.2, §17.3 | partial |
 | §23.11 | partial |
 | §33.2, §33.2.1, §33.3.1, §33.4.1, §33.4.2, §33.4.3 | partial |
+| A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.6.11 | partial |
 | §19.3–§19.10 | partial |
 | §11.12, §16.8, §16.12 | partial |
 | IEEE 1364-2005 | partial |
@@ -73,6 +75,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A simple name is searched a scope at a time: what the scope declares, then its wildcard imports, then the enclosing scope;
 - an explicit import is a symbol of its scope;
 - a name declared twice in a scope is reported
+- An escaped simple identifier such as `\leaf ` names `leaf` (§5.6.1). For other escaped identifiers the resolver keeps the backslash in symbol keys and diagnostics, as elaboration does.
 
 **Read by**
 
@@ -84,7 +87,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_name_is_found_in_its_own_scope_before_an_enclosing_one`
 - `tests/name_resolution.rs::a_name_no_scope_declares_is_reported_with_its_position`
 - `tests/name_resolution.rs::a_declaration_is_found_whatever_the_file_it_is_declared_in`
-- `tests/name_resolution.rs::an_escaped_identifier_is_the_identifier_it_escapes`
+- `tests/name_resolution.rs::only_escaped_simple_identifiers_lose_the_backslash_in_symbol_keys`
 - `tests/name_resolution.rs::a_name_declared_twice_in_a_scope_is_reported`
 - `tests/name_resolution.rs::a_local_declaration_hides_a_wildcard_import`
 - `tests/name_resolution.rs::an_import_of_an_inner_scope_hides_a_declaration_of_an_outer_scope`
@@ -174,6 +177,42 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_parameter_and_a_type_of_the_compilation_unit_are_used_only_after_their_definition`
 - `tests/name_resolution.rs::a_name_of_the_compilation_unit_is_used_only_after_the_file_that_defines_it`
 
+### §6.6.7
+
+**Rules**
+
+- The name of a user-defined nettype is the type of a net declaration and of a net port (§A.2.1.3, §A.2.2.1): through another name of the nettype (`nettype nt other;`), a package or an import, with a declaration assignment and an unpacked dimension.
+- Such a net has the data type of its nettype, so its members are those of that type.
+- One delay may follow the name, `nt #5ns n;` or `nt #(1:2:3) n;`; more than one, a named value, a data type or `$` in its place, a packed dimension, and a delay after a name that is no net type are reported.
+- A virtual interface type that names a net type is reported (§25.9).
+- A non-ANSI port and its net declaration stand in either order.
+- A nettype name written where a data type stands (a variable, `var` included, a `typedef`, a net of a built-in net type, a member, a subprogram argument or result, a type given to a type parameter) is reported.
+- A nettype name written as a value, or as the operand of an array or bit query (`$bits`), of `type()` or of a cast, is reported, however the nettype is reached.
+- The name after `with` is a declared function, through a package or a class scope, a specialized one included; a method of a class is static. Another name for a nettype takes no `with`.
+- A component of a virtual interface is not read in the declaration assignment of such a net, or in a continuous assignment to it (§25.9).
+
+**What is not resolved**
+
+- Which data types a nettype may have, and the arguments and result of a resolution function, need the type system (§6.6.7).
+- Icarus Verilog 13.0 (`-g2012 -s top`, `syntax error`) and Verilator 5.054 (`--lint-only --timing -Wno-fatal --top-module top`, `Unsupported: nettype`) both reject `module top; nettype logic nt; nt n; endmodule`, so these rules rest on the standard alone, with no differential test.
+
+**Read by**
+
+- `declare_nettype`
+- `declare_of_nettype`
+- `check_nettype_name`
+- `resolution_function`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_net_of_a_user_defined_nettype_is_declared_with_its_name`
+- `tests/name_resolution.rs::a_member_of_a_net_is_read_from_the_data_type_of_its_nettype`
+- `tests/name_resolution.rs::a_nettype_name_is_not_a_data_type`
+- `tests/name_resolution.rs::a_nettype_name_is_not_a_value`
+- `tests/name_resolution.rs::a_net_of_a_nettype_takes_one_delay_and_no_packed_dimension`
+- `tests/name_resolution.rs::the_resolution_function_of_a_nettype_is_a_declared_function`
+- `tests/name_resolution.rs::a_component_of_a_virtual_interface_does_not_drive_a_nettype_net`
+
 ### §6.18, §8.27
 
 **Rules**
@@ -190,6 +229,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Each declaration is held to the definition once it is written and, until then, to the first forward declaration that names a basic data type;
 - a forward declaration by name alone conforms to any.
 - A name a variable declares is no type, so a forward typedef of it is a second declaration.
+- A forward type is incomplete before its definition: only a typedef declaration may select a type with `::` through it, so `C::T x;` is reported and `typedef C::T c_t;` is not (§6.18). Selecting a value or calling a method, `C::P` and `C::f()`, is not a selection of a type.
+- The same sentence of §6.18 restricts `::` through a type parameter and through an interface based typedef, which is not read: `P::T x;` is accepted.
 - See the forward typedef probes below.
 
 **Read by**
@@ -200,11 +241,13 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `declared_before`
 - `defined_as`
 - `check_forward_typedefs`
+- `incomplete_type_prefix`
 
 **Tests**
 
 - `tests/name_resolution.rs::a_forward_typedef_is_completed_by_the_definition_of_its_type`
 - `tests/name_resolution.rs::a_completed_forward_typedef_is_the_definition_of_its_type`
+- `tests/name_resolution.rs::an_incomplete_forward_type_is_a_scope_in_a_typedef_declaration_alone`
 - `tests/name_resolution.rs::a_forward_typedef_is_completed_by_a_definition_in_a_later_file`
 - `tests/name_resolution.rs::a_forward_typedef_of_an_escaped_identifier_is_the_identifier`
 - `tests/name_resolution.rs::a_forward_typedef_no_definition_completes_is_reported_at_its_declaration`
@@ -970,15 +1013,17 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A virtual interface shall not be used as a port, as an interface item or as a member of a union, which is reported at the declaration;
 - a member of a struct is allowed.
 - A virtual interface is not connected to an interface port, being a variable (§25.3).
+- The components reached through a virtual interface are used in procedural statements alone (§25.9): one read or written in a continuous assignment, a net declaration assignment, a port or gate terminal connection (§23.3.3) and a procedural `assign` or `force` (§10.6) included, or in the sensitivity list of an `always` procedure, the event control written before its statement, is reported at the member.
+- The list of `always @*` and `always @(*)` holds the nets and variables the statement reads: a component read only in a `wait` or an event expression, one that is only the target of an assignment, a parameter and a method are not in it (§9.4.2.2). An event control within a statement is a procedural one, and the actual of a checker instance is no continuous assignment (§17.3).
+- The inferred lists of `always_comb` and `always_latch` hold the nets and variables the procedure reads, without what it also writes, anywhere in it or in a function it calls, by longest static prefix (§9.2.2.2.1, §9.2.2.3, §11.5.3): a component read is reported unless the procedure writes all of what is read. Only an integer literal is read as the value of an index; any other index is taken as possibly selecting the same part, so it reports nothing against a write of a part. An `output` or `inout` actual is written; the body of a task is not read for writes (§9.2.2.2.1). A write counts when its first name is the declaration the read's first name is. Verilator 5.054 accepts a component read in these procedures, which §25.9 prohibits.
 - An instance the interface declares is reached through a virtual interface by its definition, as a virtual interface denotes no one instance of it.
 
 **What is not resolved**
 
 - Whether two virtual interface types are the same, the parameters of the interface included, and so whether one may be assigned to the other, needs the type system (§25.9, §6.22.3).
-- A member of a virtual interface in a continuous assignment or in a sensitivity list is not reported, and Verilator 5.054 accepts it;
-- which pass reads the rule is to be decided.
+- A component of a virtual interface is not reported when only the body of a function called in `always_comb` or `always_latch` reads it (§9.2.2.2.1), nor is one read under `@*` outside an `always` procedure, as in `initial @* x = vif.a;` (§9.4.2.2).
+- In `always_comb` and `always_latch`, a write by a function called through a hierarchical name, or by a method of an object, is not seen, nor is one a called function makes through a virtual interface argument of its own, so a component written only that way and read in the procedure is reported. So is one read in whole whose every bit is written by selects, or read as a member of a union another member of which is written, both of which need the types.
 - An instance array the interface declares is not indexed through a virtual interface: `vo.sub[0].x` is reported as an instance unavailable in the static instance tree.
-- A member of a clocking block is not read through a virtual interface, as it is not through an interface port.
 - A virtual interface of an interface that contains a hierarchical reference or a port that references another interface is not reported (§25.9), which needs elaboration.
 
 **Read by**
@@ -1000,6 +1045,11 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_virtual_interface_names_an_interface`
 - `tests/name_resolution.rs::an_instance_the_interface_declares_is_read_through_a_virtual_interface`
 - `tests/name_resolution.rs::a_virtual_interface_is_not_connected_to_an_interface_port`
+- `tests/name_resolution.rs::a_component_of_a_virtual_interface_is_not_continuously_assigned_in_a_procedure`
+- `tests/name_resolution.rs::a_component_of_a_virtual_interface_is_not_in_an_implicit_sensitivity_list`
+- `tests/name_resolution.rs::a_component_of_a_virtual_interface_is_not_in_an_inferred_sensitivity_list`
+- `tests/name_resolution.rs::what_an_always_comb_or_always_latch_writes_is_not_in_its_sensitivity_list`
+- `tests/name_resolution.rs::what_a_called_function_writes_is_not_in_the_inferred_sensitivity_list`
 
 ### §6.19, §6.20, §7
 
@@ -1008,6 +1058,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Struct and union members follow declared types through nested aggregates, including inline types, package-qualified types and typedef aliases.
 - Type parameters bind in type positions.
 - Nets, subprogram arguments and explicitly typed parameters retain their declared aggregate members.
+- A ranged enum name declares one literal for each numeric suffix (§6.19.2). `A[2]` declares `A0` and `A1`. An inclusive range such as `B[4:2]` declares `B4`, `B3` and `B2` in that order. A package that declares the enum exposes each literal for import.
+- The bounds must be known, nonnegative integral numbers (A.2.2.1). A zero count is reported at the range. A duplicate name is reported at the conflicting declaration.
 - Enum literals are declared in the scope of the enum type declaration, so selecting a literal through a value of an enum type declared outside a class produces a diagnostic at the literal.
 - The diagnostic suggests a visible bare literal, identifies its declaring scope when qualification is needed, or reports that the enum lacks the literal (§6.19).
 - A class lets an instance of it qualify the names of an enum the class declares (§8.5).
@@ -1039,6 +1091,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A signing cast, `signed'(y)` and `unsigned'(y)`, gives the value of its operand the signedness written and keeps its size, and the clause says no more of the result than its size and its signedness (§6.24.1), so it is read as a cast to a vector of `$bits(y)` bits: a member after it, `signed'(y).a` and `(unsigned'(y)).a`, is reported as one after a size is, naming the cast and the bits of its operand.
 - Verilator 5.054 gives the result that shape: for `V` an array of two 4-bit packed structs it reports `$dimensions(signed'(V))` 1, `$size` 8 and `$left` 7, where it reports the array 2, 2 and 3.
 - Neither reference reads a member after the cast, Icarus Verilog 13.0 refusing the form at syntax and Verilator 5.054 at parsing, and Icarus Verilog 13.0 misreads the array itself, `$size` 8 and `$dimensions` 0, so it does not say.
+- `$signed(y)` and `$unsigned(y)` return a one-dimensional packed array with the bits of `y` (§11.7). The resolver rejects member names on that result, including string and array method names, when the call supplies one positional value expression. A named argument (including one preceded by attributes), an explicit type reference or a name that declares a type, such as a type parameter or a typedef, supplies no vector for member lookup.
+- Verilator 5.054 refuses the form at parsing as it refuses the cast, and Icarus Verilog 13.0 at syntax.
 - Properties and methods of a returned module-local class keep those type arguments through a chain of selections, including when a class type parameter carries the returned type.
 - Each method call uses its receiver’s type arguments, and a parameterless method in a call-result chain reads the members of its return type with or without parentheses (A.8.1).
 - While an unpacked dimension remains, lookup recognizes array methods and reports a missing member at any other name.
@@ -1080,10 +1134,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 **What is not resolved**
 
+- An enum range that declares more than 65,536 names is reported at the range, the same limit that typing enforces.
 - Expression-derived types other than the type a function's header declares for the result of a call, the type of a name and the type a cast names are not computed: a member of a parenthesized operator expression, `(v + w).a`, of a modport alias expression, of the result of a call that names no function of the design, and of a result of an interface type.
 - For a receiver with no known member scope, type analysis must decide which built-ins apply. This includes values of built-in types, values whose type comes from a type parameter and has no known members, and results of calls that name no function of the design. For example, `s.first()` and `s.srandom(1)` on a string and `x.len()` on an `int` resolve by name. So do `x.strlen()` and `x.puts("x")` on a value whose type is not known: one written `type(v)` (§6.23), a type parameter that can be given another type, an unresolved name, an untyped formal argument of a `let`, a property, a sequence or a checker, an index variable of a `foreach`, and a net, an event, a genvar or a parameter written with no type keyword.
 - Lookup does not follow a class base that is a type parameter (§8.25), and an `extends` clause that names a type parameter of a scope around the class, or no class, is reported there. A call of a built-in method name on a class with a base bound to no class, itself or through an ancestor, adds no diagnostic. On `class D #(type T = A) extends T`, the resolver accepts calls such as `d.len()` even when `A` lacks the method. The call fallback also preserves `d.strlen()` and `d.puts("x")`, which can name user-defined methods of the base. Bare reads such as `d.len` and `d.size` still require a declared member.
-- Enum literal ranges report that expansion requires constant evaluation.
 
 **Read by**
 
@@ -1121,7 +1175,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::nested_aggregate_members_keep_their_declared_types`
 - `tests/name_resolution.rs::package_enum_literals_are_importable_with_their_declaration_identity`
 - `tests/name_resolution.rs::an_unknown_array_method_is_diagnosed_at_the_member`
-- `tests/name_resolution.rs::an_enum_range_reports_that_it_requires_constant_evaluation`
+- `tests/name_resolution.rs::enum_ranges_declare_each_literal_in_the_enclosing_scope`
+- `tests/name_resolution.rs::enum_range_errors_point_to_the_bound_or_conflicting_declaration`
 - `tests/name_resolution.rs::nets_arguments_and_parameters_keep_their_declared_aggregate_type`
 - `tests/name_resolution.rs::type_parameters_are_types_and_can_be_overridden_by_name`
 - `tests/name_resolution.rs::a_member_of_the_result_of_a_call_is_read_in_the_type_it_returns`
@@ -1178,6 +1233,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_member_after_a_cast_is_read_in_the_type_the_cast_names`
 - `tests/name_resolution.rs::a_member_the_type_of_a_cast_does_not_have_is_reported_at_the_name`
 - `tests/name_resolution.rs::a_member_after_a_signing_cast_is_reported_as_a_member_of_a_vector`
+- `tests/name_resolution.rs::a_member_after_a_signing_function_is_reported_as_a_member_of_a_vector`
+- `tests/name_resolution.rs::a_malformed_signing_function_call_supplies_no_vector_for_member_lookup`
 - `tests/name_resolution.rs::a_member_after_an_expression_whose_type_is_not_computed_is_not_read`
 - `tests/name_resolution.rs::a_member_after_a_constant_cast_is_read_in_the_type_of_its_operand`
 - `tests/name_resolution.rs::a_member_the_operand_of_a_constant_cast_does_not_have_is_reported_at_the_name`
@@ -1358,6 +1415,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - IEEE 1800-2017 Annex A requires expressions for return values and call arguments.
 - The parser reports a bare class `new` at its token in either position, including in a named argument.
 - A `new[...]` that allocates an array and a `new handle` that makes a shallow copy of an object (§8.12) call no constructor.
+- A concrete class must implement each pure virtual function or task from its abstract bases (§8.21). An override can inherit the `virtual` qualifier (§8.20). A pure prototype in the concrete class is reported at the method name, and an inherited prototype at the concrete class name. An interface implementation diagnostic for the same prototype covers both rules.
 - An object of a `virtual` class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21);
 - an object of an interface class shall not be constructed (§8.26.5).
 - A `new` or `new(...)` without a class name and a typed constructor call `C::new`, which constructs an object of the class its scope names (§8.8), are each reported at `new` where they construct one, wherever the class is named, by its name, through a typedef, a package, a nested class and a parameter assignment, and wherever the `new` is written;
@@ -1368,6 +1426,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A static method has no object of its class (§8.10), so a property or a method of the class that is not static is reported at the name when a static method reads or calls it by name, after `::`, after `this` or `super`, in a block of its body and in a method declared outside the class;
 - the methods built into every object are methods of an object, so a static method reports them too, by name and after `this` or `super`, and so do the initializer of a static property, which is part of no object (§8.9), and a constant expression in the body of a class, such as a dimension or the value of a parameter;
 - a static member, a local, an argument, a member of a handle and a constructor after `::` are not.
+- The initializer of a static property is part of no object (§8.9), so a property or a method of the class that is not static is reported there too, by name and after `this`, `super` or `::`.
+- Verilator 5.054 refuses such a method and accepts such a property, `static int y = x + 1;`, which the resolver refuses as there is no object to read it from.
 - A name is reported once, by the first rule it breaks: a nested class without an object of its outer class (§8.23), then a static method without an object (§8.10), then access.
 - A class handle of an instance of an element with a type parameter is the specialization that the instance gives its declared type (§8.25): its members and its methods are read there through a hierarchical name, a named argument of a method called on it names its formal, a member that is `local` is reported as read outside the class (§8.18), and a `new` assigning the handle, or a value whose type the type parameter gives, through the instance constructs the class that instance gives and calls its constructor under the same rule (§8.7, §8.18).
 - A `new` in the body of an element with a type parameter, initializing or assigning a value whose type the parameter gives, constructs the class of each instantiation and calls its constructor under the same rule: one that is `local` in the class an instantiation gives is reported at the `new`, and the default decides where an instantiation gives nothing.
@@ -1379,6 +1439,15 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - a class or a virtual class extends at most one other class, never an interface class, and implements interface classes only;
 - a type parameter is neither extended by an interface class nor implemented (§8.26.2, §8.26.4).
 - An interface class inherits the member types, pure virtual methods and parameters of every interface class it extends: through later bases at any level and unqualified in its body (§8.26, §8.26.3).
+- Each pure virtual method of an interface class has a virtual method implementation in a class that is not virtual and implements it, one declared in the class or inherited from a base class: an inherited method that is not virtual provides none, the keyword `virtual` is used unless the virtual method is inherited, and a method stays virtual in the classes that override it (§8.20, §8.26).
+- A virtual class that implements an interface class defines or inherits a pure virtual method prototype or a virtual method implementation of each of its methods, and a subclass implicitly implements the interface classes its base classes implement (§8.26, §8.26.7).
+- Each interface class a class implements requires each of its methods, the ones it inherits from the interface classes it extends included, once;
+- one method implements the method of that name of every interface class.
+- The report is at the interface class in the `implements` clause, and a class that implements one through a base class is reported at its own name unless a base class is reported for the same method.
+- A parameter or a type name an interface class inherits from two different interface classes, or from two specializations of one, is reported at the interface class unless it declares a parameter or a type of the name (§8.26.6.2, §8.26.6.3).
+- A name a type and a method share is reported alike; methods of one name alone are not, one method implementing them all (§8.26.6.1).
+- Two specializations are told apart where the resolver knows two actuals unequal: two built-in types, two constants, two typedefs of unequal types, two classes or two specializations of one, two declarations of a struct or an enum, and two types whose dimensions differ (§6.18, §8.25.1); one type written in different ways is one specialization.
+- A collision that arises in one specialization of a generic interface class alone is reported at that class once, wherever the design names a specialization that has it: a class that extends it, a handle, a typedef, a class type named inside `type(...)` (§6.23), a typed constructor call, a class whose `implements` clause names it, in each specialization of that class the design uses, and an instantiation of the module the interface class is declared in, with its type and value parameters forwarded through every base (§6.20.3). The report names neither the specialization nor the instantiation.
 
 **What is not resolved**
 
@@ -1392,8 +1461,6 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - In the initializer, both references accept `int y = this.x;`, and Verilator 5.054 accepts `int y = this.randomize();`.
 - In the arguments, both references accept `extends B(this.x)` and `extends B(super.bx)`, and Verilator 5.054 accepts `extends B(this.get_randstate())` and stops on an internal fault at `extends B(this.randomize())`, which is no refusal of `this`.
 - Icarus Verilog 13.0 has none of the methods built into every object, so it refuses `randomize()` and `get_randstate()` in both places.
-- A property or a method of the class that is not static is not reported in the initializer of a static property when it is named by name or after `this`, `static int y = this.f();` and `static int y = f();`, which Verilator 5.054 refuses, and Icarus Verilog 13.0 refuses the first and crashes on the second;
-- after `::` it is reported.
 - Verilator 5.054 faults on `extends C#(D)::Inner` (`Extended class is unresolved`), so that form has no differential probe and the standard decides.
 - A member read through a value whose declared type is a type parameter of the enclosing generic class, and a `new` constructing the class such a parameter gives, are read in each specialization of the class the design uses;
 - what is still read in the default specialization: the own type parameters of a generic class nested in a generic one when no specialization of the nested one is used, and a read in nested generic classes, which is read from the innermost that has a used specialization.
@@ -1404,14 +1471,17 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - see the class probes below.
 - Receiver specialization checks read class types and scope qualifiers inside and outside generic class bodies, and follow the specialization a generic class or a module instance forwards to `C#(Q)` through the parameters of each elaborated caller.
 - Specializations reached only through the unresolved chained member reads described above remain open.
-- Recursive class references that produce an unbounded sequence of specializations (`C#(P+1) h;` in `C #(int P)`, with a scoped read of a hidden member in the class) are checked up to 256 distinct revisits of a class from a starting use;
-- past that the check is reported as incomplete at the class declaration.
+- Recursive class references that produce an unbounded sequence of specializations (`C#(P+1) h;` in `C #(int P)`, with a scoped read of a hidden member in the class) are checked up to 256 distinct revisits of a class from a starting use. Where each revisit names a larger type (`C#(Wrap#(X)) next` in `C #(type X)`), they are checked until the type arguments grow past 64 types.
+- Past that limit, the resolver reports incomplete member-access or inherited-name checks at the recursive class declaration when the remaining specializations can affect those checks. Inherited-name checks follow the particular receiver with the changing arguments left open. A fixed diamond or an independently specialized handle adds no cutoff diagnostic.
 - A base named by a class header type parameter (`extends T`) resolves to the parameter.
-- Member lookup and cycle detection do not follow that base through individual specializations.
+- Member lookup, cycle detection and the check for inherited pure virtual methods do not follow that base through individual specializations.
 - A typedef of a type parameter (`extends B` for `typedef T B`) is still reported as no class.
 - A parameter assignment written on a typedef base, `extends B#(D)`, is not read, as one written on a typedef in a declaration is not.
 - A cycle of base classes is reached only where the base is bound: a class of the compilation unit cannot extend a class declared after it, which is reported as used before its declaration, and a forward declaration `typedef class B;` that `class B` follows is reported as a declaration made twice, so a cycle written through a forward reference is not reached as one.
-- A method or a parameter and a type inherited from two interface classes an interface class extends, or a class implements, is not compared with the others (§8.26.6), and an interface class is not reported when it is implemented or extended before it is declared (§8.26.4).
+- A specialization of a generic interface class that no handle, typedef, constructor call, base, `implements` clause or instantiation names is read for what every specialization inherits alone; a collision that arises in it alone is not reported.
+- An actual the resolver cannot read tells no specializations apart: a packed dimension written in the size form, `int [2]`, which the plan does not evaluate, and a value that is not constant. Nor does a type parameter of the generic class or of the element it is declared in, which no specialization of its own gives, so that collision is not reported.
+- Whether one method can implement the prototypes of one name of several interface classes, which compares their arguments and return values (§8.26.6.1), is not read.
+- Comparing the argument lists and return types of virtual overrides with their prototypes, including those of interface classes, requires the type system (§8.20).
 - Verilator 5.054 reads a `new` and a typed constructor call that construct an abstract class written in the abstract class itself and in a class derived from it, which the resolver refuses;
 - see the abstract class probes below.
 - A member after a typed call through a type parameter, `T::new().x` and `Box::T::new().x`, is not read, as one after `C::new()` is not, and Verilator 5.054 refuses the form at syntax.
@@ -1510,6 +1580,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `class_member`
 - `inherited_class_member`
 - `check_type_value`
+- `check_implementations`
+- `unimplemented_pure_methods`
 - `held_assignments`
 - `assigned_parameter`
 - `is_array_typedef`
@@ -1611,7 +1683,11 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::hidden_members_require_the_declaring_specialization`
 - `tests/name_resolution.rs::hidden_members_use_the_specialization_forwarded_by_each_caller`
 - `tests/name_resolution.rs::module_type_parameters_forward_the_elaborated_type`
+- `tests/name_resolution.rs::escaped_module_parameters_forward_the_instance_overrides`
 - `tests/name_resolution.rs::recursive_specializations_report_the_member_access_limit`
+- `tests/name_resolution.rs::unrelated_interface_names_do_not_require_recursive_member_checks`
+- `tests/name_resolution.rs::recursive_interface_checks_follow_the_arguments_that_can_change`
+- `tests/name_resolution.rs::a_recursive_caller_reports_a_limit_for_interface_names_that_depend_on_it`
 - `tests/name_resolution.rs::a_member_of_a_value_whose_type_parameter_is_given_an_aggregate_in_place_is_read`
 - `tests/name_resolution.rs::a_member_an_aggregate_given_to_a_type_parameter_does_not_declare_is_reported_at_the_member`
 - `tests/name_resolution.rs::the_names_inside_an_aggregate_given_to_a_type_parameter_are_read_where_it_is_written`
@@ -1684,6 +1760,26 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_value_read_through_a_type_parameter_is_not_a_type_actual`
 - `tests/name_resolution.rs::a_type_read_through_a_type_parameter_is_reported_where_no_instantiation_gives_it`
 - `tests/name_resolution.rs::an_interface_class_is_declared_before_it_is_implemented_or_extended`
+- `tests/name_resolution.rs::a_class_that_implements_an_interface_class_implements_its_pure_virtual_methods`
+- `tests/name_resolution.rs::concrete_classes_must_implement_pure_virtual_methods`
+- `tests/name_resolution.rs::pure_virtual_methods_are_reported_once_alongside_interface_requirements`
+- `tests/name_resolution.rs::a_parameter_inherited_from_two_interface_classes_is_overridden`
+- `tests/name_resolution.rs::an_interface_class_reached_twice_is_inherited_once`
+- `tests/name_resolution.rs::different_specializations_of_an_interface_class_collide`
+- `tests/name_resolution.rs::specializations_are_told_apart_through_a_typedef_a_class_and_a_dimensioned_type`
+- `tests/name_resolution.rs::a_collision_that_arises_in_one_specialization_of_a_generic_interface_class_is_reported_at_that_class`
+- `tests/name_resolution.rs::a_type_parameter_of_the_element_an_interface_class_is_declared_in_tells_nothing_apart`
+- `tests/name_resolution.rs::a_collision_in_a_specialization_of_an_interface_class_is_read_where_the_design_uses_it`
+- `tests/name_resolution.rs::a_specialization_an_implements_clause_names_is_read_in_each_specialization_of_its_class`
+- `tests/name_resolution.rs::instance_value_parameters_reach_every_path_to_an_interface_base`
+- `tests/name_resolution.rs::a_type_reference_discovers_its_class_operand_in_the_use_site_scope`
+- `tests/name_resolution.rs::every_implements_entry_selects_its_own_specialization`
+- `tests/name_resolution.rs::additional_bases_of_an_interface_keep_each_specialization`
+- `tests/name_resolution.rs::an_implemented_interface_discovers_specializations_in_its_actuals_and_body`
+- `tests/name_resolution.rs::implemented_interfaces_use_the_inherited_and_enclosing_class_arguments`
+- `tests/name_resolution.rs::a_virtual_class_that_implements_an_interface_class_defines_or_inherits_what_each_method_needs`
+- `tests/name_resolution.rs::a_subclass_implements_the_interface_classes_its_base_classes_implement`
+- `tests/name_resolution.rs::every_interface_class_a_class_implements_requires_each_of_its_methods_once`
 - `tests/name_resolution.rs::a_typedef_of_an_array_of_a_class_is_no_scope`
 - `tests/name_resolution.rs::a_typedef_of_an_array_is_no_scope_whatever_its_elements_and_its_qualifier`
 - `tests/name_resolution.rs::builtin_object_methods_resolve_in_a_method_of_the_class`
@@ -1955,6 +2051,43 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::an_override_only_use_clause_takes_the_configuration_suffix_of_the_cell_it_selects`
 - `tests/name_resolution.rs::the_label_of_endconfig_names_the_configuration`
 
+### A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.6.11
+
+**Rules**
+
+- The label after the keyword that closes a declaration is the name of what the construct declares: `endmodule : m`, `endinterface`, `endprogram`, `endpackage`, `endclass` and `endchecker` (A.1.2), `endfunction : f` and `endtask : t` (A.2.3, A.2.4), and the `end` of a generate block, of a conditional, a case, a loop, a region and one nested in another (A.4.2).
+- A label of another name is reported at the label and names nothing, whatever else the design declares of that name; an escaped name is compared without its backslash.
+- A label that names the declaration is a reference to it: the element, the subprogram, the block, and the alternatives of a conditional share one symbol (§27.5).
+- `endgroup : cg` (A.2.11), of an embedded covergroup too, `endsequence : s` and `endproperty : p` (A.2.10) and `endclocking : ck` (A.6.11) are compared in the same way.
+- Inside a clocking block, sequence and property end labels refer to declarations in the block's own scope (A.6.11).
+- A signal of a clocking block, and a sequence, property or `let` it declares, is read as `cb.name` (§14.2, §14.3), through an interface port or a virtual interface too.
+- The name in `default clocking name;` is that of a clocking block, declared before or after it (§14.11).
+- The label of a method whose body a declaration outside the class gives names the method (§8.24).
+- The label of `endconfig` is the name of the configuration it closes (A.1.5), and the label of a named procedural block is compared by the parser (A.6.3).
+- A generate block and a clocking block written without a name have none for a label to repeat: the parser reports `if (1) begin end : other` and `default clocking @(posedge c); endclocking : other` at the label, as it does the label of an unnamed procedural block. The label introduces no name.
+- Icarus Verilog 13.0 and Verilator 5.054 refuse a label after an unnamed generate block. Verilator 5.054 accepts one after an unnamed default or global clocking block, which Icarus Verilog 13.0 reports as a syntax error.
+- Icarus Verilog 13.0 and Verilator 5.054 refuse a label of another name after `endmodule`, `endprogram`, `endpackage`, `endclass`, `endfunction` and `endtask` and after the `end` of a generate block; Verilator 5.054 reads no label after `endinterface`, and Icarus Verilog 13.0 reads no checker and no method declared outside its class. Verilator 5.054 refuses a label of another name after `endgroup`, `endsequence` and `endproperty` and accepts one after `endclocking`; Icarus Verilog 13.0 reports a syntax error on all four constructs. See the end label probes below.
+
+**What is not resolved**
+
+- A member of a clocking signal, a field of the struct it samples, is reported: the resolver does not give a clocking signal the type of the signal it names.
+
+**Read by**
+
+- `check_end_labels`
+- `end_label`
+- `closed_label`
+- `out_of_block_label`
+
+**Tests**
+
+- `tests/name_resolution.rs::an_end_label_names_the_declaration_it_closes`
+- `tests/name_resolution.rs::the_end_label_of_a_verification_construct_names_the_declaration_it_closes`
+- `tests/name_resolution.rs::assertion_end_labels_in_a_clocking_block_name_its_local_declarations`
+- `tests/name_resolution.rs::an_unnamed_clocking_block_does_not_declare_its_end_label`
+- `tests/name_resolution.rs::a_clocking_signal_is_a_member_of_its_block`
+- `tests/name_resolution.rs::a_default_clocking_selection_names_a_clocking_block`
+
 ### §19.3–§19.10
 
 **Rules**
@@ -2073,7 +2206,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 ## Totals
 
-32 rows: 16 done, 15 partial, 1 not started.
+34 rows: 16 done, 17 partial, 1 not started.
 
 ## Package probes against the pinned simulators
 
@@ -3389,13 +3522,10 @@ in the three. Icarus Verilog 13.0 reads no class.
 | `struct packed {int z; int z;}` | Reject at 2:38, `Duplicate declaration of MEMBERDTYPE 'z'`, the original at 2:31 | One diagnostic at 2:38, the first declaration at 2:31 |
 | `union packed {int z; int z;}` | Reject at 2:37, `Duplicate declaration of MEMBERDTYPE 'z'`, the original at 2:30 | One diagnostic at 2:37, the first declaration at 2:30 |
 | `enum {Z, Z}` | Reject at 2:21, `Duplicate declaration of enum value: Z`, the original at 2:18 | One diagnostic at 2:21, the first declaration at 2:18 |
-| `enum {Z[2]}` | Accept | One diagnostic at 2:19, that expanding the range requires constant evaluation |
+| `enum {Z[2]}` | Accept | Accept |
 | `struct packed {int z; int w;}`, read as `d.f.z` | Accept | Accept |
 
-They disagree on `enum {Z[2]}`, which declares `Z0` and `Z1` (§6.19.2):
-Verilator 5.054 expands the range, and the resolver reports that it does
-not, the gap the row of §6.19, §6.20 and §7 records. A base named through
-the specialization itself,
+A base named through the specialization itself,
 `class D extends Outer#(struct packed {int z; int z;})::Base;`, has a
 resolver test alone, in
 `an_aggregate_a_base_typedef_gives_a_type_parameter_reports_its_declarations_once`:
@@ -3486,6 +3616,7 @@ class qualifier or a handle. A class extending `B#(1)` can read a
 of the same member through `B#(2)`. When a generic class or a module instance
 forwards its parameter `Q` to `C#(Q)::f()`, both tools permit a read of
 `C#(2)::s` inside `f` for `Q = 2` and report the local member for `Q = 1`.
+Both also report it when the module forwards `\W+ ` and the instance gives it 3.
 
 IEEE 1800-2017 Annex A supplies `class_new` in a class-variable initializer
 and on the right-hand side of a blocking assignment. The return value and
@@ -4096,15 +4227,19 @@ virtual interface used as a port was an interface port.
 | `typedef union { virtual bus v; int i; } u_t;` | A virtual interface shall not be used as a member of a union, reported at the declaration. | Accept |
 | `typedef virtual bus.m v1_t; v1_t v;` and `v.y` | A typedef names the type, the modport included (§6.18). | Accept |
 | `modport m(input .v(x));` and `vif.v` | An alias the modport declares is read through it (§25.5.4). | Reject, `Member 'v' not found in interface 'bus'` |
-| `virtual bus.m vif;` and `vif.cb.x` for a clocking block `cb` | A member of a clocking block is not read through a virtual interface, as it is not through an interface port. | Accept |
-| `assign y = vif.x;` and `always @(vif.x)` | A member in a continuous assignment or a sensitivity list is not reported. | Accept |
+| `virtual bus.m vif;` and `vif.cb.x` for a clocking block `cb` | A signal of a clocking block is a member of the block, through a virtual interface too (§14.3, §25.9). | Accept |
+| `assign w = vif.x;`, `wire w = vif.x;` and `always @(vif.x)` | A component of a virtual interface shall not be used in a continuous assignment or a sensitivity list, reported at the member. | Accept |
+| `initial assign y = vif.x;`, `initial force y = vif.x;` and `always @* y = vif.x;` | A procedural continuous assignment (§10.6) is a continuous assignment, and the list of `@*` is a sensitivity list (§9.4.2.2), so the component is reported. | Accept |
+| `sub s(.i(vif.a), .o(vif.b));`, `inv g(w, vif.a);` for a primitive `inv`, and `and g(w, vif.a, c);` | A port or gate terminal connection is a continuous assignment (§23.3.3), so the component is reported. | Accept |
 
 `virtual_interfaces_agree_with_verilator` holds Verilator 5.054 and the
 resolver to the verdicts of the first eight rows, and
 `virtual_interface_disagreements_with_verilator_follow_the_standard` holds
 each to its own verdict on the next four, where Verilator accepts what §25.9
-forbids and reads neither an alias nor the modport a typedef names. The last
-two rows have rule tests only.
+forbids and reads neither an alias nor the modport a typedef names, and on the
+last three rows, where Verilator accepts what §25.9 forbids. Icarus Verilog 13.0
+reports a syntax error for a `virtual` interface variable. The clocking block
+row has rule tests only.
 
 ## Interface class probes against the pinned simulators
 
@@ -4137,7 +4272,7 @@ interface class nor one of a class names.
 | `constraint c { 1; }` and `covergroup cg; endgroup` in `A` | A constraint block and a covergroup are reported at the declaration. | Refuse, `Interface class cannot contain non-parameter members (IEEE 1800-2023 8.26): 'constraint'`, `: 'cg'` |
 | `class F extends A;` for an interface class `A` | A class or a virtual class may not extend an interface class, reported at the base. | Refuse, `Attempting to extend from interface class 'A'` |
 | `class G implements D;` for a class `D` | A class or a virtual class implements interface classes only, reported at the name. | Refuse, `Attempting to implement from non-interface class 'D'` |
-| `class D implements A; function int a(); return 1; endfunction endclass` for `interface class A; pure virtual function int a(); endclass`, and the type of a method written `A::t1_t` | A class implements an interface class, whose types it reaches through the class (§8.26.3). | Accept |
+| `class D implements A; virtual function int a(); return 1; endfunction endclass` for `interface class A; pure virtual function int a(); endclass`, and the type of a method written `A::t1_t` | A class implements an interface class, whose types it reaches through the class (§8.26.3); its virtual method implements the prototype (§8.26). | Accept |
 | `class Derived extends Base implements Iface;` for `class Base; typedef I Iface; endclass` and `interface class I;` | An `implements` name is read through the types the base inherits before the enclosing scopes, as the reference at the name is. | Accept |
 | The same, with `typedef Plain Iface;` in `Base` and an outer `interface class Iface;` | The inherited typedef shadows the outer interface class, so the clause names the ordinary class `Plain`, reported at the name. | Refuse, `Attempting to implement from non-interface class 'Plain'` |
 | `interface class C extends B;` for `interface class B extends A;`, `v.a()` and `v.b()` | A member is read through the base of a base. | Accept |
@@ -4166,6 +4301,142 @@ virtual constructor, a net and a process as syntax errors, where the
 resolver, whose parser reads them, reports the rule of §8.26. An export
 declaration, the qualifiers `extern` and `protected` and the order `virtual
 pure` have rule tests only.
+
+## Pure virtual methods in concrete classes
+
+The differential test `concrete_classes_with_pure_virtual_methods_follow_section_8_21`
+runs these designs through the resolver and both pinned simulators. Icarus
+Verilog 13.0 rejects the pure virtual prototype at parse time in every case.
+
+| Design | Resolver (§8.20, §8.21) | Verilator 5.054 |
+|---|---|---|
+| Concrete class declares a pure virtual task | Reject at the task name | Reject |
+| Concrete class inherits a pure virtual function through an abstract intermediate class | Reject at the concrete class name | Reject |
+| Concrete class overrides the function, or inherits its implementation from an abstract intermediate class | Accept | Accept |
+| Concrete class declares a property or task with the name of the pure virtual function | Reject, the function still needs an implementation | Accept |
+| Concrete class declares a static function with that name | Reject, the override must be an instance method (§8.10) | Reject |
+| Concrete class extends `Base#(int)` and inherits its pure virtual function | Reject | Accept |
+
+## Implemented interface method probes against the pinned simulators
+
+Each probe has the one top `top` and was run with Verilator 5.054
+(`--lint-only --timing -Wno-fatal --top-module top`), Icarus Verilog 13.0
+reading no class. "Each pure virtual method from an interface class shall
+have a virtual method implementation in order to be implemented by a
+non-abstract class", which a base class may provide; "An inherited
+non-virtual method does not provide an implementation"; "The keyword
+virtual shall be used unless the virtual method is inherited"; a virtual
+class defines or inherits a pure virtual method prototype or a virtual
+method implementation of each; and a subclass implicitly implements the
+interface classes its superclass implements (§8.26, §8.26.2, §8.26.7).
+Before, the resolver read an `implements` clause as names alone. Verilator
+reports at the class; the resolver reports at the interface class in the
+clause, or at the name of a class that implements one through a base class.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
+|---|---|---|
+| `class C implements I; endclass` for `interface class I; pure virtual function bit f(); endclass`, and with `pure virtual task t(int a);` too | A class that is not virtual has no method `f`, or `t`: reported at `I`, once per method. | Refuse, `Class 'C' implements 'I' but is missing implementation for 'f' (IEEE 1800-2023 8.26)`, then `'t'` |
+| `class C implements I; int f; endclass` | A property of the name is no method implementation: reported at `I`. | Accept |
+| `class C implements I; function bit f(); return 1; endfunction endclass` | The keyword `virtual` is used unless the virtual method is inherited: reported at `I`. | Accept |
+| `class C implements I; pure virtual function bit f(); endclass` | A class that is not virtual holds a pure prototype, which is no implementation: reported at `I`. | Refuse, `Illegal to have 'pure virtual' in non-virtual class (IEEE 1800-2023 8.21)` |
+| `class ExtClass extends BaseClass implements IntfClass; endclass` for `function void f();` in `BaseClass` and `pure virtual function void f();` in `IntfClass` | An inherited method that is not virtual provides no implementation: reported at `IntfClass`. | Refuse, `Class 'ExtClass' implements 'IntfClass' but is missing implementation for 'f' (IEEE 1800-2023 8.26)` |
+| The clause's example, `class ExtClass extends BaseClass implements IntfClass;` with `virtual function bit funcBase();` in `BaseClass` and `virtual function bit funcExt();` in `ExtClass` | An inherited virtual method implements the prototype. | Accept |
+| `class C extends B implements I; function bit f(); return 0; endfunction endclass` for `virtual function bit f();` in `B` | A method stays virtual in the classes that override it (§8.20): the method written without the keyword implements the prototype. | Accept |
+| `class C implements I; extern virtual function bit f(); endclass` and `function bit C::f();` outside | An `extern` prototype declares the implementation (§8.24). | Accept |
+| `class C implements Alias; endclass` for `typedef I Alias;` | The interface class is the one the typedef names (§6.18): reported at `Alias`, naming `I`. | Refuse, `Class 'C' implements 'I' but is missing implementation for 'f'` |
+| `class C implements I2; virtual function bit f(); return 1; endfunction endclass` for `interface class I2 extends I1;` declaring `g`, `I1` declaring `f` | A method an interface class inherits from one it extends is required too (§8.26.3): `g` is reported at `I2`. | Refuse, `Class 'C' implements 'I2' but is missing implementation for 'g' (IEEE 1800-2023 8.26)` |
+| `class C implements I1, I2;` implementing `f` of `I1` only, `I2` declaring `g` | Each interface class of the clause requires its own methods: `g` is reported at `I2`. | Refuse, `Class 'C' implements 'I2' but is missing implementation for 'g' (IEEE 1800-2023 8.26)` |
+| `class Fifo #(type T = logic) implements PutImp #(T); endclass` for `pure virtual function void put(PUT_T a);` | A parameterized interface class requires its methods in any specialization (§8.25): `put` is reported at `PutImp`. | Accept |
+| `class ClassExt extends ClassBase implements IntfBase1, IntfBase2;` with one `virtual function bit funcBase();`, both interface classes and the base declaring `funcBase` | One method implements the method of that name of every interface class the class implements, and overrides the prototype of the base (§8.26.6.1). | Accept |
+| `virtual class ClassA implements IntfClass;` implementing `funcA` and re-declaring `pure virtual function bit funcB();`, and `class ClassB extends ClassA;` implementing `funcB` | The example of §8.26.7: a virtual class may implement an interface class in part. | Accept |
+| `virtual class V implements I; endclass`, with `int f;`, and with `function bit f(); return 1; endfunction endclass` | A virtual class neither implements `f` nor re-declares its prototype with the pure qualifier: reported at `I` (§8.26.7). | Accept |
+| `virtual class V implements I; endclass` and `class C extends V; virtual function bit f(); return 1; endfunction endclass` | The virtual class is reported; the class derived from it implements the method and is not. | Accept |
+| `virtual class B implements I; pure virtual function bit f(); endclass` and `class C extends B; endclass` | A subclass implicitly implements what its base implements: `C` is not virtual and holds the prototype, reported at the name `C`, naming `B`. | Refuse, `Class 'C' extends 'B' but is missing implementation for 'f' (IEEE 1800-2023 8.26)` |
+| `class B implements I; endclass` and `class C extends B; endclass` | `B` is reported at `I`; `C` is not, a base class being reported for the method. | Refuse, `Class 'B' implements 'I' but is missing implementation for 'f' (IEEE 1800-2023 8.26)` |
+| `class B implements I; endclass` and `class C extends B implements I; endclass` | A class that names the interface class again is reported at the name in its clause, whatever its base classes. | Refuse, `B` and `C`, each `implements 'I' but is missing implementation for 'f'` |
+| `virtual class B implements I; pure virtual function bit f(); endclass` and `class C extends B implements I; endclass` | `C` names the interface class and holds the prototype: reported at `I` in its clause. | Refuse, `C` for the prototype it extends, for the clause and for the collision of the name (§8.26.6.2) |
+| `virtual class V implements I1, I2; endclass` for two interface classes declaring `f` | Each interface class requires the method: two reports (§8.26.7). | Refuse, `Class 'V' implements 'I2' but missing inheritance conflict resolution for 'f' (IEEE 1800-2023 8.26.6.2)` |
+
+`implemented_interface_methods_agree_with_verilator` holds Verilator 5.054
+and the resolver to the same verdicts on nineteen of these programs, and
+`implemented_interface_methods_follow_the_standard_where_verilator_differs`
+holds the resolver to the standard on the seven Verilator reads: an
+implementation that is not virtual, one whose return type is a type of the
+interface class, a property of the name, a parameterized interface class,
+and a virtual class that neither implements a method nor re-declares its
+prototype, alone, with a method that is not virtual and completed by the
+class derived from it. Verilator reports a `pure virtual` method of a class
+that is not virtual under §8.21, where the resolver reports the class under
+§8.26.
+
+## Inherited interface class name probes against the pinned simulator
+
+Run with Verilator 5.054 (`--lint-only --timing -Wno-fatal --top-module
+top`). Icarus Verilog 13.0 reads no class. Verilator lints every one of these
+programs, so the clause decides.
+
+| Program | IEEE 1800-2017 and the resolver | Verilator 5.054 |
+|---|---|---|
+| `interface class PutGet #(type TYPE = logic) extends PutImp #(TYPE), GetImp #(TYPE); endclass`, both bases with a parameter `T` | `T` is inherited from two interface classes and not overridden: reported at `PutGet` (§8.26.6.2). | Accept |
+| The same with `typedef TYPE T;` in `PutGet` | The declaration overrides the collision. | Accept |
+| `E3 extends E1, E2`, both extending `B #(bit)` | A diamond: one copy of the names of `B` (§8.26.6.3). | Accept |
+| `E3 extends E1, E2`, extending `B #(bit)` and `B #(logic)` | Two specializations: `T` collides (§8.26.6.3). | Accept |
+| `C extends A, B` with `typedef int t;` in `A` and a method `t` in `B` | The type and the method name collide: reported at `C`. | Accept |
+
+`inherited_interface_class_names_that_collide_follow_the_standard_where_verilator_differs`
+holds each to its verdict.
+
+## Inherited interface class specialization probes against the pinned simulator
+
+Run with Verilator 5.054 (`--lint-only --timing -Wno-fatal --top-module
+top`). Icarus Verilog 13.0 reads no class. Verilator lints every one of these
+programs, so the clause decides. Each has `interface class Base #(type T =
+int); typedef int t; endclass` and `E3 extends E1, E2`, where `E1` and `E2`
+extend `Base` as the first two columns write.
+
+| `E1` extends | `E2` extends | IEEE 1800-2017 and the resolver | Verilator 5.054 |
+|---|---|---|---|
+| `Base#(TI)`, `typedef int TI;` | `Base#(TB)`, `typedef bit TB;` | Two specializations: `T` collides, reported at `E3` (§8.26.6.3, §6.18). | Accept |
+| `Base#(TI)`, `typedef int TI;` | `Base#(bit)` | A typedef is another name of its type: two specializations. | Accept |
+| `Base#(pk::TI)`, `pk` declaring `typedef int TI; typedef bit TB;` | `Base#(pk::TB)` | The same through a package. | Accept |
+| `Base#(CA)`, `class C; endclass class D; endclass typedef C CA; typedef D CB;` | `Base#(CB)` | Two classes are two types. | Accept |
+| `Base#(C #(bit))`, `class C #(type X = int); endclass` | `Base#(C #(logic))` | Two specializations of the class given: two specializations of `Base` (§8.25.1). | Accept |
+| `Base#(logic [1:0])` | `Base#(logic [3:0])`, `Base#(logic)` | A type with dimensions is not the vector and not one of another size. | Accept |
+| `Base#(L2)`, `typedef logic [1:0] L2; typedef logic [3:0] L4;` | `Base#(L4)` | Two packed arrays of another size. | Accept |
+| `Base#(IA2)`, `typedef int IA2 [2]; typedef int IA3 [3];` | `Base#(IA3)` | Two unpacked arrays of another size. | Accept |
+| `Base#(s1)`, two `typedef struct {int a;}` | `Base#(s2)` | Two declarations of a struct are two types (§7.2). | Accept |
+| `Base#(TI)`, `typedef int TI;` | `Base#(int)` | One type through a typedef: one specialization. | Accept |
+| `Base#(C)`, `package pk; class C; endclass typedef C CA; endpackage` and `import pk::C;` | `Base#(pk::CA)` | One class by two names: one specialization. | Accept |
+| `Base#(logic [1:0])` | `Base#(reg [1:0])` | `reg` is `logic` (§6.11.2): one specialization. | Accept |
+
+`B #(type U = int) extends Base#(U), Base#(bit)` is reported at `B` once
+where a class extends `B#(logic)`, since that specialization inherits `T` from
+two specializations of `Base`, and not where a class extends `B#(bit)`, which
+inherits it once. `inherited_interface_names_through_a_typedef_a_class_and_a_dimensioned_type_follow_the_standard_where_verilator_differs`
+holds each to its verdict.
+
+The same specialization is read wherever the design names it (§8.26.6.2,
+§8.26.6.3, §6.20.3), and each is reported at `B` once:
+
+| Program, with `Base` and `B` as above | IEEE 1800-2017 and the resolver | Verilator 5.054 |
+|---|---|---|
+| `module top; B#(logic) b; endmodule` | A handle names the specialization: `T` and `t` collide. | Accept |
+| `module top; B b; endmodule` | The default specialization is `U = int`, beside `U = bit`: they collide. | Accept |
+| `module top; B#(bit) b; endmodule` | The specialization inherits `T` once. | Accept |
+| `typedef B#(logic) BL;` | A typedef names it: they collide. | Accept |
+| `class D implements B#(logic); endclass` | An `implements` clause names it: they collide, at `B`. | Accept |
+| `class D implements B#(bit); endclass` | The specialization inherits `T` once. | Accept |
+| `class D implements B#(bit), B#(logic); endclass`, in either order | Both entries select specializations. `B#(logic)` reports both collisions once. | Accept both |
+| `class D implements W#(B#(logic)); endclass` with `interface class W #(type X=int)` | The type actual selects `B#(logic)`. | Accept |
+| `class D implements W#(logic); endclass` with `typedef B#(X) Alias;` in `W` | The typedef selects `B#(logic)` in the implemented specialization. | Accept |
+| `class D #(type V = int) implements B#(V); endclass` with `D#(logic) d;` | The clause names one specialization per its own; the one the design uses has the collision. | Accept |
+| `typedef type(B#(logic)) Alias; Alias h;` | The operand of the type reference selects the specialization and both names collide. | Accept |
+| `class D implements W#(type(B#(logic))); endclass` | The operand inside the type actual selects the same specialization. | Accept |
+| `E extends L, R` inside `m #(int P=0)`, with `L extends Base#(P)`, `R extends Base#(0)`, and `m #(1) u();` | The value argument reaches both paths. `E` inherits `V` and `t` from two specializations. | Accept |
+| `module m #(type P = int);` with `E1 extends Base#(P)`, `E2 extends Base#(bit)` and `E3 extends E1, E2`; `m #(.P(logic)) u();` | Each instantiation of `m` reads its classes with what it gives `P`; in this one `E3` inherits `T` from two specializations. | Accept |
+
+`a_collision_in_a_used_specialization_of_an_interface_class_follows_the_standard_where_verilator_differs`
+holds each to its verdict.
 
 ## Forward typedef probes against the pinned simulators
 
@@ -4196,6 +4467,9 @@ declaration names (§6.18, §8.27).
 | `typedef struct S; typedef T S;` for `typedef struct packed { int a; } T;`, and `typedef class S; typedef C S;` for a class `C` | The same: the named type is the basic data type the forward declaration names, so the definition conforms. | Accept | Accept |
 | `typedef struct S; typedef T S;` for `typedef enum { A, B } T;`, and for a class `T` | The same: the named type is another basic data type, reported at the definition. | Accept | Refuse, `It was forward declared as \`struct\`` |
 | `typedef enum S; typedef enum { A, B } S[2];` and `typedef struct S; typedef struct packed { int a; } [1:0] S;` | A definition with a dimension defines an array, which is not the basic data type of its element (§6.18). | Accept | Refuse, `It was forward declared as \`enum\`` and `\`struct\`` |
+| `typedef class C; C::T x;` in a module, with `class C;` declared after it | Only a typedef declaration may select a type through an incomplete forward type (§6.18). | Accept | Refuse, `syntax error` (no class is read) |
+| `typedef class A; module top; A::T x; endmodule typedef C A;` for a class `C` declared before | The typedef the path selects through is incomplete before its own definition, whatever it stands for (§6.18). | Accept | Refuse, `syntax error` |
+| `typedef class C; typedef C::T c_t; c_t y;` with the same class | A typedef declaration may (§6.18). | Accept | Refuse, `syntax error` |
 | `typedef S; typedef struct S; typedef enum { A } S;`, and the last two in the other order | The later of the two declarations that disagree is reported, naming the earlier where it is written: the second line. | Accept | Refuse, `It was forward declared as \`struct\``, naming line 1 |
 
 `forward_typedefs_match_the_references` runs each through name resolution,
@@ -4537,6 +4811,46 @@ probe, the scalar ones included, at the parameterized class or at the
 path, so it gives no verdict on the name before `::`.
 `a_typedef_of_an_array_of_a_class_before_the_scope_operator_follows_the_standard`
 holds the resolver and both references to these verdicts.
+
+## End label probes against the pinned simulators
+
+Each probe has the one top `top` and was run with Icarus Verilog 13.0
+(`-g2012 -s top`) and Verilator 5.054 (`--lint-only --timing -Wno-fatal
+--top-module top`). A label of another name after the keyword that closes a
+declaration is refused by the resolver at the label, and a label that names
+the declaration is a reference to it (A.1.2, A.2.3, A.2.4, A.2.10, A.2.11,
+A.4.2, A.6.11).
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `module top; endmodule : other` | `endmodule [ : module_identifier ]` (A.1.2). | Reject, `module end label other doesn't match module name top` | Reject, `End label 'other' does not match begin label 'top'` |
+| `module leaf; endmodule : other` with `module top; leaf u(); endmodule` | The same for an instantiated module. | Reject | Reject |
+| `program p; endprogram : other` | `endprogram [ : program_identifier ]` (A.1.2). | Reject, `program end label other doesn't match program name p` | Reject |
+| `package p; int x; endpackage : other` | `endpackage [ : package_identifier ]` (A.1.2). | Reject, `package end label other doesn't match package name p` | Reject |
+| `class c; endclass : other` | `endclass [ : class_identifier ]` (A.1.2). | Reject, `class end label other doesn't match class name c` | Reject |
+| `module top; function void f(); endfunction : other endmodule` | `endfunction [ : function_identifier ]` (A.2.3). | Reject, `function end label other doesn't match function name f` | Reject |
+| `module top; task t(); endtask : other endmodule` | `endtask [ : task_identifier ]` (A.2.4). | Reject, `task end label other doesn't match task name t` | Reject |
+| `class c; task t(); endtask : other endclass` | A method of a class is a task. | Reject | Reject |
+| `module top; if (1) begin : g end : other endmodule` | The `end` of a generate block takes the name of the block (A.4.2). | Reject, `block end label other doesn't match block name g` | Reject, `End label 'other' does not match begin label 'g'` |
+| The same in `case (1) default:`, in `for (genvar i = 0; i < 2; i++)` and around a nested block | Each construct's block is named by its own label. | Reject | Reject |
+| `module top; endmodule : top` | A label that names the declaration is a reference to it. | Accept | Accept |
+| `module top; function void f(); endfunction : f task t(); endtask : t endmodule` | The same. | Accept | Accept |
+| `module top; if (1) begin : g wire w; end : g else begin : g wire w; end : g endmodule` | The alternatives of a conditional share one symbol (§27.5). | Accept | Accept |
+| `interface i; endinterface : other` | `endinterface [ : interface_identifier ]` (A.1.2). | Reject, `interface end label other doesn't match interface name i` | Accept |
+| `checker c; endchecker : other` | `endchecker [ : checker_identifier ]` (A.1.2). | Reject, `syntax error`: it reads no checker | Reject, `End label 'other' does not match begin label 'c'` |
+| `class c; extern function void f(); endclass` and `function void c::f(); endfunction : other` | The label of a method whose body a declaration outside the class gives names the method (§8.24, A.2.3). | Reject, `sorry: External methods are not yet supported` | Reject, `End label 'other' does not match begin label 'f'` |
+| `module top; covergroup cg; endgroup : other endmodule`, and the same in a class | `endgroup [ : covergroup_identifier ]` (A.2.11). | Reject, `syntax error`: it reads no covergroup | Reject, `End label 'other' does not match begin label 'cg'` |
+| `module top; sequence s; 1; endsequence : other endmodule` | `endsequence [ : sequence_identifier ]` (A.2.10). | Reject, `syntax error` | Reject, `End label 'other' does not match begin label 's'` |
+| `module top; property p; 1; endproperty : other endmodule` | `endproperty [ : property_identifier ]` (A.2.10). | Reject, `syntax error` | Reject, `End label 'other' does not match begin label 'p'` |
+| `module top; logic c; clocking ck @(posedge c); endclocking : other endmodule` | `endclocking [ : clocking_identifier ]` (A.6.11). | Reject, `syntax error`, with `: ck` too | Accept |
+| A sequence and a property declared in `clocking ck @(posedge c)`, each with an end label | Each label must name its own declaration (A.2.10, A.6.11). | Reject, `syntax error` | Reject a mismatch with `ENDLABEL`. With matching labels, report unsupported assertion items in clocking blocks. |
+| `default clocking name;` naming a later clocking block, a variable, or nothing | The name is that of a clocking block (§14.11): accept the first, refuse the others. | Reject all three, `syntax error` | Accept the first; reject the others, `'c' is not a clocking identifier` and `Can't find definition of clocking` |
+
+`end_labels_match_the_references` holds all three to the verdicts they share,
+and `end_labels_a_reference_does_not_read_follow_the_standard` each to its
+own, as is `end_labels_of_verification_constructs_follow_the_standard` for the
+constructs above; `a_default_clocking_selection_follows_the_standard`
+holds the `default clocking name;` row.
 
 ## How the table is kept true
 

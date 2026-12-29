@@ -260,11 +260,16 @@ fn a_name_declared_twice_in_a_scope_is_reported() {
 }
 
 #[test]
-fn an_escaped_identifier_is_the_identifier_it_escapes() {
-    let design = resolve("module top; wire \\a+b ; assign \\a+b = 1; endmodule");
+fn only_escaped_simple_identifiers_lose_the_backslash_in_symbol_keys() {
+    let design = resolve(r"module \top+ ; wire \a+b , \w ; assign \a+b = w; endmodule");
     clean(&design);
-    let top = element(&design, "top");
-    assert_eq!(declared(&design, top, "a+b"), SymbolKind::Net);
+    let top = element(&design, r"\top+");
+    assert_eq!(declared(&design, top, r"\a+b"), SymbolKind::Net);
+    assert_eq!(declared(&design, top, "w"), SymbolKind::Net);
+    one_error(
+        &resolve(r"module top; wire w; assign w = \q+ ; endmodule"),
+        &[r"`\q+` is not declared"],
+    );
 }
 
 #[test]
@@ -5729,6 +5734,8 @@ fn a_static_initializer_and_a_constant_of_a_class_have_no_object() {
     };
     let property = "the initializer of the static property `y`";
     for (call, method) in BUILTIN_OBJECT_METHODS {
+        // `s` is a property that is not static, which is reported for itself.
+        let call = call.replace("(s)", "(\"\")");
         for (prefix, owner) in [("this.", "C"), ("super.", "B"), ("", "C")] {
             let written = format!("{prefix}{method}");
             for item in [
@@ -11666,6 +11673,471 @@ fn the_label_of_endconfig_names_the_configuration() {
     );
 }
 
+#[test]
+fn an_end_label_names_the_declaration_it_closes() {
+    // `endmodule [ : module_identifier ]`, `endinterface`, `endprogram`,
+    // `endpackage`, `endclass` and `endchecker` (A.1.2), `endfunction [ :
+    // function_identifier ]` and `endtask [ : task_identifier ]` (A.2.3,
+    // A.2.4), and the `end` of a generate block (A.4.2): the label is the
+    // name of what the construct declares. A label of another name is
+    // reported at the label and names nothing.
+    let closed = |what: &str, name: &str, rule: &str| {
+        format!("`other` does not name the {what} `{name}` it closes: {rule}")
+    };
+    let closed_element = |what: &str, name: &str| {
+        closed(
+            what,
+            name,
+            &format!("the label of `end{what}` is the name of the {what} (A.1.2)"),
+        )
+    };
+    let closed_subprogram = |what: &str, name: &str, clause: &str| {
+        closed(
+            what,
+            name,
+            &format!("the label of `end{what}` is the name of the {what} ({clause})"),
+        )
+    };
+    let closed_block = |name: &str| {
+        closed(
+            "generate block",
+            name,
+            "the label after `end` is the name of the generate block (A.4.2)",
+        )
+    };
+    let top = "module top; endmodule\n";
+    for (program, message) in [
+        (
+            format!("module m; endmodule : other\n{top}"),
+            closed_element("module", "m"),
+        ),
+        (
+            format!("macromodule m; endmodule : other\n{top}"),
+            closed_element("module", "m"),
+        ),
+        (
+            format!("interface i; endinterface : other\n{top}"),
+            closed_element("interface", "i"),
+        ),
+        (
+            format!("program p; endprogram : other\n{top}"),
+            closed_element("program", "p"),
+        ),
+        (
+            format!("package p; endpackage : other\n{top}"),
+            closed_element("package", "p"),
+        ),
+        (
+            format!("class c; endclass : other\n{top}"),
+            closed_element("class", "c"),
+        ),
+        (
+            format!("interface class c; endclass : other\n{top}"),
+            closed_element("class", "c"),
+        ),
+        (
+            "class outer; class inner; endclass : other endclass : outer\nmodule top; endmodule\n"
+                .to_owned(),
+            closed_element("class", "inner"),
+        ),
+        (
+            "module top; class c; endclass : other endmodule\n".to_owned(),
+            closed_element("class", "c"),
+        ),
+        (
+            format!("checker c; endchecker : other\n{top}"),
+            closed_element("checker", "c"),
+        ),
+        (
+            "module top; function void f(); endfunction : other endmodule\n".to_owned(),
+            closed_subprogram("function", "f", "A.2.3"),
+        ),
+        (
+            "module top; task t(); endtask : other endmodule\n".to_owned(),
+            closed_subprogram("task", "t", "A.2.4"),
+        ),
+        (
+            "module top; class c; function void f(); endfunction : other endclass endmodule\n"
+                .to_owned(),
+            closed_subprogram("function", "f", "A.2.3"),
+        ),
+        (
+            "class c; extern function void f(); endclass\nfunction void c::f(); endfunction : other\nmodule top; endmodule\n"
+                .to_owned(),
+            closed_subprogram("function", "f", "A.2.3"),
+        ),
+        (
+            "package pk; class c; extern task t(); endclass\n  task c::t(); endtask : other\nendpackage\nmodule top; endmodule\n"
+                .to_owned(),
+            closed_subprogram("task", "t", "A.2.4"),
+        ),
+        (
+            "module top; if (1) begin : g end : other endmodule\n".to_owned(),
+            closed_block("g"),
+        ),
+        (
+            "module top; case (1) default: begin : g end : other endcase endmodule\n".to_owned(),
+            closed_block("g"),
+        ),
+        (
+            "module top; for (genvar i = 0; i < 2; i++) begin : g end : other endmodule\n"
+                .to_owned(),
+            closed_block("g"),
+        ),
+        (
+            "module top; generate begin : g end : other endgenerate endmodule\n".to_owned(),
+            closed_block("g"),
+        ),
+        (
+            "module top; if (1) begin : outer if (1) begin : inner end end : other endmodule\n"
+                .to_owned(),
+            closed_block("outer"),
+        ),
+        (
+            "module top; if (1) begin : outer if (1) begin : inner end : other end endmodule\n"
+                .to_owned(),
+            closed_block("inner"),
+        ),
+    ] {
+        let parsed = iapyx_syntax::parse_systemverilog(&program);
+        assert!(parsed.is_ok(), "{program}\n{}", parsed.render("t.sv"));
+        let design = resolve(&program);
+        let rendered = rendered(&design);
+        assert_eq!(rendered.len(), 1, "{program}\n{}", design.render());
+        assert!(
+            rendered[0].contains(&message),
+            "{} does not contain {message:?}",
+            rendered[0]
+        );
+        let offset = program.rfind("other").expect("the label in the program");
+        let line = program[..offset].matches('\n').count() + 1;
+        let column = offset - program[..offset].rfind('\n').map_or(0, |index| index + 1) + 1;
+        assert!(
+            rendered[0].starts_with(&format!("t.sv:{line}:{column}: error:")),
+            "{}",
+            rendered[0]
+        );
+        assert!(
+            reference(&design, "other").target.is_none(),
+            "{program}\n{}",
+            design.render()
+        );
+    }
+    // Another declaration of the name does not make the label right.
+    let named_elsewhere =
+        "module m; endmodule : leaf\nmodule leaf; endmodule\nmodule top; endmodule\n";
+    error_at(
+        named_elsewhere,
+        1,
+        "leaf",
+        &["`leaf` does not name the module `m` it closes: the label of `endmodule` is the name of the module (A.1.2)"],
+    );
+    assert!(reference(&resolve(named_elsewhere), "leaf")
+        .target
+        .is_none());
+    // An escaped name is compared without its backslash.
+    one_error(
+        &resolve("module \\m ; endmodule : \\other \nmodule top; endmodule\n"),
+        &[
+            "t.sv:1:",
+            "`\\other` does not name the module `m` it closes",
+        ],
+    );
+    clean(&resolve(
+        "module \\m ; endmodule : \\m \nmodule top; \\m u(); endmodule\n",
+    ));
+
+    // A label that names the declaration is a reference to it.
+    let design = resolve(concat!(
+        "module m; endmodule : m\n",
+        "interface i; endinterface : i\n",
+        "program p; endprogram : p\n",
+        "package pk; endpackage : pk\n",
+        "class c; endclass : c\n",
+        "checker k; endchecker : k\n",
+        "module top; function void f(); endfunction : f endmodule\n",
+    ));
+    clean(&design);
+    for name in ["m", "i", "p", "pk", "c", "k"] {
+        assert_eq!(cell_of(&design, name), element(&design, name), "{name}");
+    }
+    assert_eq!(
+        target(&design, "f"),
+        Target::Symbol(
+            design
+                .symbols_of(body(&design, "top"))
+                .get("f")
+                .copied()
+                .expect("`f`")
+        )
+    );
+    // The label of a generate block names the block, and the alternatives
+    // of a conditional share one symbol (§27.5, §27.6).
+    let design = resolve(concat!(
+        "module top;\n",
+        "  if (1) begin : g wire w; end : g else begin : g wire w; end : g\n",
+        "  case (1) default: begin : k wire w; end : k endcase\n",
+        "  for (genvar i = 0; i < 2; i++) begin : l wire w; end : l\n",
+        "  generate begin : r wire w; end : r endgenerate\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let top_scope = body(&design, "top");
+    for name in ["g", "k", "l", "r"] {
+        let declared = design.symbols_of(top_scope).get(name).copied();
+        let labels: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == name)
+            .collect();
+        assert!(!labels.is_empty(), "{name}");
+        for label in labels {
+            assert_eq!(label.target, declared.map(Target::Symbol), "{name}");
+        }
+    }
+    // A method whose body a declaration outside the class gives: the label
+    // of each names the method.
+    let design = resolve(concat!(
+        "class c; extern function void f(); endclass : c\n",
+        "function void c::f(); endfunction : f\n",
+        "module top; endmodule\n",
+    ));
+    clean(&design);
+    assert!(matches!(target(&design, "f"), Target::Symbol(_)));
+}
+
+#[test]
+fn the_end_label_of_a_verification_construct_names_the_declaration_it_closes() {
+    // `endgroup [ : covergroup_identifier ]` (A.2.11), `endsequence` and
+    // `endproperty` (A.2.10) and `endclocking` (A.6.11).
+    let closed = |what: &str, name: &str, keyword: &str, clause: &str| {
+        format!("`other` does not name the {what} `{name}` it closes: the label of `{keyword}` is the name of the {what} ({clause})")
+    };
+    let covergroup = closed("covergroup", "cg", "endgroup", "A.2.11");
+    let sequence = closed("sequence", "s", "endsequence", "A.2.10");
+    let property = closed("property", "p", "endproperty", "A.2.10");
+    let clocking = closed("clocking block", "ck", "endclocking", "A.6.11");
+    let top = "module top; endmodule\n";
+    for (program, message) in [
+        (
+            "module top; covergroup cg; endgroup : other endmodule\n".to_owned(),
+            &covergroup,
+        ),
+        // An embedded covergroup is a variable of the class (§19.4).
+        (
+            format!("class c; covergroup cg; endgroup : other endclass\n{top}"),
+            &covergroup,
+        ),
+        (
+            "module top; sequence s; 1; endsequence : other endmodule\n".to_owned(),
+            &sequence,
+        ),
+        (
+            format!("package pk; sequence s; 1; endsequence : other endpackage\n{top}"),
+            &sequence,
+        ),
+        (
+            "module top; property p; 1; endproperty : other endmodule\n".to_owned(),
+            &property,
+        ),
+        (
+            format!("checker k; property p; 1; endproperty : other endchecker\n{top}"),
+            &property,
+        ),
+        (
+            "module top; logic c; clocking ck @(posedge c); endclocking : other endmodule\n"
+                .to_owned(),
+            &clocking,
+        ),
+        (
+            "module top; logic c; default clocking ck @(posedge c); endclocking : other endmodule\n"
+                .to_owned(),
+            &clocking,
+        ),
+        (
+            "module top; logic c; global clocking ck @(posedge c); endclocking : other endmodule\n"
+                .to_owned(),
+            &clocking,
+        ),
+    ] {
+        let parsed = iapyx_syntax::parse_systemverilog(&program);
+        assert!(parsed.is_ok(), "{program}\n{}", parsed.render("t.sv"));
+        let design = resolve(&program);
+        let rendered = rendered(&design);
+        assert_eq!(rendered.len(), 1, "{program}\n{}", design.render());
+        assert!(
+            rendered[0].contains(message.as_str()),
+            "{} does not contain {message:?}",
+            rendered[0]
+        );
+        assert!(
+            reference(&design, "other").target.is_none(),
+            "{program}\n{}",
+            design.render()
+        );
+    }
+    // A label that names the declaration is a reference to it, escaped or not.
+    let design = resolve(concat!(
+        "module top;\n",
+        "  logic c;\n",
+        "  covergroup cg; endgroup : cg\n",
+        "  sequence s; 1; endsequence : s\n",
+        "  property p; 1; endproperty : p\n",
+        "  clocking \\ck @(posedge c); endclocking : ck\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let symbols = design.symbols_of(body(&design, "top"));
+    for name in ["cg", "s", "p", "ck"] {
+        let declared = symbols.get(name).copied().map(Target::Symbol);
+        assert!(declared.is_some(), "{name}");
+        assert_eq!(Some(target(&design, name)), declared, "{name}");
+    }
+}
+
+#[test]
+fn assertion_end_labels_in_a_clocking_block_name_its_local_declarations() {
+    let program = concat!(
+        "module top; logic c, s, p;\n",
+        "  clocking ck @(posedge c);\n",
+        "    sequence s; c; endsequence : s\n",
+        "    property p; s; endproperty : p\n",
+        "    assert property (p);\n",
+        "  endclocking : ck\n",
+        "  default clocking ck;\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let module = design.symbols_of(body(&design, "top"));
+    let clocking = design.symbol(module["ck"]).members.unwrap();
+    for (name, kind) in [("s", SymbolKind::Sequence), ("p", SymbolKind::Property)] {
+        let local = design.symbols_of(clocking)[name];
+        assert_eq!(design.symbol(local).kind, kind);
+        assert_ne!(local, module[name]);
+        // Both the closing label and the use in the next item name the local.
+        let targets: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|r| r.node.text() == name)
+            .map(|r| r.target)
+            .collect();
+        assert_eq!(targets, [Some(Target::Symbol(local)); 2], "{name}");
+    }
+
+    let wrong = program
+        .replace("endsequence : s", "endsequence : p")
+        .replace("endproperty : p", "endproperty : s");
+    let design = resolve(&wrong);
+    reports(
+        &design,
+        &[
+            "`p` does not name the sequence `s` it closes",
+            "`s` does not name the property `p` it closes",
+        ],
+    );
+    for diagnostic in design.diagnostics() {
+        let label = design
+            .references()
+            .iter()
+            .find(|r| r.node.text_range() == diagnostic.range)
+            .unwrap();
+        assert_eq!(label.target, None);
+    }
+
+    // A clocking block's lexical scope is not a type or package scope for `::`.
+    let scoped = program.replace("property (p)", "property (ck::p)");
+    one_error(
+        &resolve(&scoped),
+        &["`::` needs a package, a type or a class (ck::p)"],
+    );
+}
+
+#[test]
+fn an_unnamed_clocking_block_does_not_declare_its_end_label() {
+    for qualifier in ["default", "global"] {
+        let program = format!(
+            "module top; logic c; {qualifier} clocking @(posedge c); endclocking : ghost endmodule"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert!(!design
+            .symbols_of(body(&design, "top"))
+            .contains_key("ghost"));
+        assert!(!design
+            .references()
+            .iter()
+            .any(|r| r.node.text() == "ghost" && r.target.is_some()));
+    }
+}
+
+#[test]
+fn a_clocking_signal_is_a_member_of_its_block() {
+    let program = concat!(
+        "module top; logic clk, sampled;\n",
+        "  clocking cb @(posedge clk);\n",
+        "    input sampled;\n",
+        "    sequence s; cb.sampled; endsequence : s\n",
+        "  endclocking : cb\n",
+        "  initial $display(cb.sampled);\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let module = design.symbols_of(body(&design, "top"));
+    let members = design.symbol(module["cb"]).members.unwrap();
+    let signal = design.symbols_of(members)["sampled"];
+    assert_eq!(design.symbol(signal).kind, SymbolKind::ClockingSignal);
+    let targets: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|r| r.node.text() == "cb.sampled")
+        .map(|r| r.target)
+        .collect();
+    assert_eq!(targets, [Some(Target::Member(signal)); 2]);
+    // The block's own event reads the module's signal, not the clocking one.
+    let clock = design.references().iter().find(|r| r.node.text() == "clk");
+    assert_eq!(clock.unwrap().target, Some(Target::Symbol(module["clk"])));
+    let s = design.symbols_of(members)["s"];
+    assert!(design
+        .references()
+        .iter()
+        .any(|r| r.node.text() == "s" && r.target == Some(Target::Symbol(s))));
+
+    one_error(
+        &resolve(&program.replace("$display(cb.sampled)", "$display(cb.other)")),
+        &["`cb` is a clocking block and has no member `other`"],
+    );
+}
+
+#[test]
+fn a_default_clocking_selection_names_a_clocking_block() {
+    let program = concat!(
+        "module top; logic c;\n",
+        "  default clocking cb;\n",
+        "  clocking cb @(posedge c); endclocking\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let module = design.symbols_of(body(&design, "top"));
+    let selected: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|r| r.node.text() == "cb")
+        .map(|r| r.target)
+        .collect();
+    assert_eq!(selected, [Some(Target::Symbol(module["cb"]))]);
+
+    for (name, message) in [
+        ("c", "`c` is a variable, not a clocking block (§14.11)"),
+        ("missing", "`missing` is not declared"),
+    ] {
+        let wrong = program.replace("default clocking cb", &format!("default clocking {name}"));
+        one_error_at(&wrong, 2, &format!("{name};"), &[message.to_owned()]);
+    }
+}
+
 // ---- covergroups (§19.3–§19.10)
 
 /// `one_error_at`, with the fragments of the diagnostic as literals.
@@ -12938,6 +13410,7 @@ fn a_wildcard_or_implicit_connection_binds_a_checker_instance_in_the_instantiati
 #[test]
 fn a_checker_is_named_through_its_package() {
     let design = resolve(concat!(
+        "module p(input logic a); endmodule\n",
         "package p; checker c(logic a); endchecker endpackage\n",
         "module top(input logic x); p::c ck(x); import p::c; c ck2(x); ",
         "import p::*; c ck3(x); endmodule\n",
@@ -14312,6 +14785,11 @@ fn a_non_ansi_output_can_have_a_separate_net_or_variable_declaration() {
         assert_eq!(target(&design, "y"), Target::Symbol(port));
     }
 
+    clean(&resolve(
+        r"module leaf(\y+ ); reg \y+ ; output \y+ ; endmodule
+module top; wire y; leaf u(.\y+ (y)); endmodule",
+    ));
+
     let design = resolve("module top(y); output y; wire y; wire y; endmodule");
     one_error(&design, &["`y` is already declared in this scope"]);
     let design = resolve("module top(output y); wire y; endmodule");
@@ -14337,16 +14815,42 @@ fn an_implicit_net_in_a_continuous_assignment_reports_the_limitation_at_the_lval
 }
 
 #[test]
-fn an_enum_range_reports_that_it_requires_constant_evaluation() {
-    let design = resolve("module top; typedef enum { BUSY[3] } state_t; endmodule");
-    one_error(
-        &design,
-        &[
-            "t.sv:1:",
-            "range of enum literal `BUSY` requires constant evaluation",
-        ],
-    );
-    assert!(design.lookup(body(&design, "top"), "BUSY").is_none());
+fn enum_ranges_declare_each_literal_in_the_enclosing_scope() {
+    let design = resolve(concat!(
+        "package p; typedef enum {A[2], B[2:4], C[4:3], D[2:2], Last=C3+5} E; endpackage\n",
+        "module top; import p::*; initial $display(A0, A1, B2, B3, B4, C4, p::C3, D2, Last); endmodule",
+    ));
+    clean(&design);
+    let package = design.symbols_of(body(&design, "p"));
+    let literals = design.symbols_of(design.symbol(package["E"]).members.unwrap());
+    for name in ["A0", "A1", "B2", "B3", "B4", "C4", "C3", "D2", "Last"] {
+        let id = package[name];
+        assert_eq!(literals[name], id);
+        assert_eq!(design.symbol(id).kind, SymbolKind::EnumLiteral);
+        assert_eq!(design.symbol(id).name, name);
+        assert_eq!(target(&design, name), Target::Symbol(id));
+    }
+    assert_eq!(target(&design, "p::C3"), Target::Symbol(package["C3"]));
+    for absent in ["A", "A2", "B1", "C2", "D0"] {
+        assert!(!package.contains_key(absent));
+        assert!(!literals.contains_key(absent));
+    }
+}
+
+#[test]
+fn enum_range_errors_point_to_the_bound_or_conflicting_declaration() {
+    for (members, at, message) in [
+        ("A[0]", "[0]", "names no name"),
+        ("A[1+1]", "1+1", "shall be written with integral numbers"),
+        ("A[1:1'bx]", "1'bx", "shall be known"),
+        ("A[65537]", "[65537]", "declares at most 65536 names"),
+        ("A[2], A1", "A1", "`A1` is already declared"),
+        ("A1, A[2]", "A[2]", "`A1` is already declared"),
+        ("A[2:1], A[2:3]", "A[2:3]", "`A2` is already declared"),
+    ] {
+        let program = format!("module top; typedef enum {{{members}, Last}} E; endmodule");
+        error_at(&program, 1, at, &[message]);
+    }
 }
 
 #[test]
@@ -21127,6 +21631,103 @@ module top; C#(1) c = new; initial $display(c.f()); endmodule",
 }
 
 #[test]
+fn unrelated_interface_names_do_not_require_recursive_member_checks() {
+    let recursive = "class C #(int N=0); C#((N+1)%300) next; endclass";
+    let top = "module top; C#(0) c; endmodule";
+    clean(&resolve(&format!(
+        "interface class Tag; endclass\n{recursive}\n{top}"
+    )));
+    // Multiple bases with no inherited names need no specialization check,
+    // even if the recursive class itself implements the interface.
+    clean(&resolve(&format!(
+        "interface class A; endclass\ninterface class B; endclass\n\
+         interface class Tag extends A, B; endclass\n\
+         class C #(int N=0) implements Tag; C#((N+1)%300) next; endclass\n{top}"
+    )));
+    // Even when a separate interface specialization needs checking, the
+    // recursive class supplies none of its arguments.
+    clean(&with_specialization_collision(&format!(
+        "{recursive}\nmodule top; C#(0) c; B#(bit) b; endmodule"
+    )));
+}
+
+#[test]
+fn recursive_interface_checks_follow_the_arguments_that_can_change() {
+    let wrap = "class Wrap #(type X=int); endclass";
+    clean(&with_specialization_collision(&format!(
+        "{wrap}
+         class C #(int N=0); C#((N+1)%300) next; Wrap#(int) w; endclass
+         module top; C#(0) c; Wrap#(B#(bit)) other; endmodule"
+    )));
+    for interface in ["B#(T)", "Fixed", "WithUnused#(N)", "Mixed#(T,N)"] {
+        clean(&with_specialization_collision(&format!(
+            "interface class L extends Base#(bit); endclass
+             interface class R extends Base#(bit); endclass
+             interface class Fixed extends L, R; endclass
+             interface class WithUnused #(int X) extends L, R; endclass
+             interface class Mixed #(type U=bit, int X=0) extends Base#(U), R; endclass
+             class C #(int N=0, type T=bit) implements {interface}; C#((N+1)%300,T) next; endclass
+             module top; C#(0) c; endmodule"
+        )));
+    }
+}
+
+/// Each revisit names a larger type, so following 256 of them would not finish.
+#[test]
+fn recursive_specializations_stop_following_a_growing_type_argument() {
+    let wrap = "class Wrap #(type X=int); endclass
+                class Pair #(type L=int, type R=int); endclass";
+    for actual in ["Wrap#(X)", "Wrap#(Wrap#(Wrap#(Wrap#(X))))", "Pair#(X, X)"] {
+        clean(&with_specialization_collision(&format!(
+            "{wrap}
+             class C #(type X=int); C#({actual}) next; endclass
+             module top; C#(int) c; B#(bit) b; endmodule"
+        )));
+    }
+    let design = resolve(&format!(
+        "{wrap}
+         class C #(type X=int); local static int s;
+           C#(Wrap#(Wrap#(Wrap#(X)))) next;
+           function int f(); return C#(X)::s; endfunction
+         endclass
+         module top; C#(int) c; endmodule"
+    ));
+    one_error(
+        &design,
+        &[
+            "cannot finish checking member access in class `C`",
+            "recursive class references give type arguments that grow past 64 types",
+        ],
+    );
+}
+
+#[test]
+fn a_recursive_caller_reports_a_limit_for_interface_names_that_depend_on_it() {
+    // The first unequal base arguments would be selected beyond the limit.
+    for implementation in [
+        "implements B#(N>=290)",
+        "extends Parent#(N>=290)",
+        "implements Wrap#(B#(N>=290))",
+    ] {
+        let design = resolve(&format!(
+            "interface class Base #(int P=0); typedef int t; endclass
+             interface class B #(int V=0) extends Base#(V), Base#(0); endclass
+             interface class Wrap #(type T=int); endclass
+             class Parent #(int X=0) implements B#(X); endclass
+             class C #(int N=0) {implementation}; C#((N+1)%300) next; endclass
+             module top; C#(0) c; endmodule"
+        ));
+        one_error(
+            &design,
+            &[
+                "cannot finish checking inherited interface names in class `C`",
+                "recursive class references exceed 256 distinct specializations",
+            ],
+        );
+    }
+}
+
+#[test]
 fn hidden_members_use_the_specialization_forwarded_by_each_caller() {
     let class = "class C #(int P); local static int s;
   static function int f(); return C#(2)::s; endfunction
@@ -21215,6 +21816,43 @@ module top; leaf #({argument}) u(); endmodule"
     );
 }
 
+#[test]
+fn escaped_module_parameters_forward_the_instance_overrides() {
+    let by_type = "class C #(type T); local static int s;
+  static function int f(); return C#(int)::s; endfunction
+endclass";
+    let by_value = "class C #(int W = 1); local static int s;
+  static function int f(); return C#(2)::s; endfunction
+endclass";
+    let hidden = ["`s` is `local`", "different specialization"];
+    for (q, w, other) in [
+        ("Q", "W", "B"),
+        (r"\Q", r"\W", "B"),
+        (r"\Q+", r"\W+", r"\\Q+"),
+    ] {
+        clean(&resolve(&format!(
+            "{by_type}
+module leaf #(type {q} = bit); initial $display(C#({q} )::f()); endmodule
+module top; leaf #(int) u(); endmodule"
+        )));
+        let value = format!(
+            "{by_value}
+module leaf #(int {w} = 1); initial $display(C#({w} )::f()); endmodule
+module top; leaf #(3) u(); endmodule"
+        );
+        error_at(&value, 2, "s;", &hidden);
+
+        // The override of the first parameter must leave the second at bit,
+        // even when stripping its first backslash would give the first key.
+        let distinct = format!(
+            "{by_type}
+module leaf #(type {q} = bit, type {other} = bit); initial $display(C#({other} )::f()); endmodule
+module top; leaf #(.{q} (int)) u(); endmodule"
+        );
+        error_at(&distinct, 2, "s;", &hidden);
+    }
+}
+
 // A static method has no object of its class, so a property or a method of
 // the class that is not static is read or called through an object only
 // (§8.10): by name, after `::`, after `this` and after `super`, the member
@@ -21228,7 +21866,7 @@ fn a_static_method_does_not_read_a_member_that_is_not_static_by_name() {
         "class B; int x = 1; static int w = 6; function int f(); return 2; endfunction endclass\n",
         "class C extends B;\n",
         "  int y = x + f();\n",
-        "  static int z = x + 1;\n",
+        "  static int z = w + 1;\n",
         "  static int s = 3;\n",
         "  static function int g();\n",
         "    int k = 4;\n",
@@ -21493,6 +22131,48 @@ fn a_static_method_does_not_read_a_member_that_is_not_static_by_name() {
             line,
             at,
             &[without(member, what, owner, method, verb, text).as_str()],
+        );
+    }
+}
+
+#[test]
+fn a_static_property_initializer_does_not_read_a_member_that_is_not_static() {
+    let design = resolve(concat!(
+        "class B; int bx = 1; static int bs = 2; endclass\n",
+        "class C extends B;\n",
+        "  static int s = 3;\n",
+        "  static function int g(); return 1; endfunction\n",
+        "  static int y = s + bs + g() + this.s + super.bs + C::g();\n",
+        "  int x = 1;\n",
+        "  int own = x + bx + this.x + s;\n",
+        "endclass\n",
+        "module top; C c = new; endmodule\n",
+    ));
+    clean(&design);
+    for (initializer, member, what, owner, verb, text) in [
+        ("x", "x", "property", "C", "read", "x"),
+        ("this.x", "x", "property", "C", "read", "this.x"),
+        ("bx + 1", "bx", "property", "B", "read", "bx"),
+        ("super.bx", "bx", "property", "B", "read", "super.bx"),
+        ("f()", "f", "method", "C", "call", "f"),
+        ("this.f()", "f", "method", "C", "call", "this.f"),
+    ] {
+        let program = format!(
+            "class B; int bx = 1; endclass\nclass C extends B;\n  int x; function int f(); return 1; endfunction\n  static int y = {initializer};\nendclass\nmodule top; endmodule\n"
+        );
+        let at = match initializer {
+            "bx + 1" => "bx +",
+            "super.bx" => "bx;",
+            "f()" | "this.f()" => "f();",
+            _ => "x;",
+        };
+        error_at(
+            &program,
+            4,
+            at,
+            &[&format!(
+                "`{member}` is a {what} of the class `{owner}` that is not static, so the initializer of the static property `y` does not {verb} it without an object ({text})"
+            )],
         );
     }
 }
@@ -21944,11 +22624,11 @@ fn an_aggregate_a_base_typedef_gives_a_type_parameter_reports_its_declarations_o
             "d.f",
             "t.sv:2:21: error: `Z` is already declared in this scope as an enum literal; the first declaration is at 2:18",
         ),
-        // The range of an enum name is not expanded, which is reported once.
+        // A ranged declaration that generates no names is reported once.
         (
-            "enum {Z[2]}",
+            "enum {Z[0]}",
             "d.f",
-            "t.sv:2:19: error: expanding the range of enum literal `Z` requires constant evaluation",
+            "t.sv:2:19: error: the range of an enum name names no name",
         ),
         // A struct written as the type of a field declares its own members.
         (
@@ -26770,6 +27450,151 @@ fn a_member_after_a_signing_cast_is_reported_as_a_member_of_a_vector() {
 }
 
 #[test]
+fn a_member_after_a_signing_function_is_reported_as_a_member_of_a_vector() {
+    // `$signed` and `$unsigned` return a one-dimensional packed array with
+    // the bits of their argument (IEEE 1800 §11.7), which has no member. A
+    // member after the call is reported at the member, whether the type of
+    // the argument declares it or not: by either function, in parentheses,
+    // within a constant cast, after a select of the result, as a call, and
+    // at the first member of a chain only.
+    let head = "typedef struct packed {int a; int b;} s_t;\n";
+    for (body, member, expected) in [
+        (
+            "s_t v; int a; initial $display($signed(v).a);",
+            "a)",
+            "`$signed(v)` casts to a vector of `$bits(v)` bits, which has no member `a` ($signed(v).a)",
+        ),
+        (
+            "s_t v; initial $display(($unsigned(v)).b);",
+            "b)",
+            "`$unsigned(v)` casts to a vector of `$bits(v)` bits, which has no member `b` (($unsigned(v)).b)",
+        ),
+        (
+            "s_t v; initial $display(const'($signed(v)).a);",
+            "a)",
+            "`$signed(v)` casts to a vector of `$bits(v)` bits, which has no member `a` (const'($signed(v)).a)",
+        ),
+        (
+            "s_t v; initial $display($signed(v)[0].a);",
+            "a)",
+            "`$signed(v)` casts to a vector of `$bits(v)` bits, which has no member `a` ($signed(v)[0].a)",
+        ),
+        (
+            "s_t v; initial $display($signed(v).a());",
+            "a()",
+            "`$signed(v)` casts to a vector of `$bits(v)` bits, which has no member `a` ($signed(v).a())",
+        ),
+        (
+            r#"initial $display($signed("a b").a);"#,
+            "a)",
+            r#"`$signed("a b")` casts to a vector of `$bits("a b")` bits, which has no member `a` ($signed("a b").a)"#,
+        ),
+        (
+            "int v; initial $display($unsigned(v + +v)[0].a);",
+            "a)",
+            "`$unsigned(v + +v)` casts to a vector of `$bits(v + +v)` bits, which has no member `a` ($unsigned(v + +v)[0].a)",
+        ),
+        (
+            r#"int v; initial $display(($signed(\v )).missing("x y"));"#,
+            "missing",
+            r#"`$signed(\v )` casts to a vector of `$bits(\v )` bits, which has no member `missing` (($signed(\v )).missing("x y"))"#,
+        ),
+        (
+            "int v; initial $display($signed(type(v)'(0)).a);",
+            "a)",
+            "`$signed(type(v)'(0))` casts to a vector of `$bits(type(v)'(0))` bits, which has no member `a` ($signed(type(v)'(0)).a)",
+        ),
+        (
+            "int v; initial $display($signed((* mark *) v).a);",
+            "a)",
+            "`$signed((* mark *) v)` casts to a vector of `$bits((* mark *) v)` bits, which has no member `a` ($signed((* mark *) v).a)",
+        ),
+        (
+            "int v; initial $display($signed(v).len);",
+            "len",
+            "`$signed(v)` casts to a vector of `$bits(v)` bits, which has no member `len` ($signed(v).len)",
+        ),
+        (
+            "int v; initial $display($unsigned(v).sum());",
+            "sum()",
+            "`$unsigned(v)` casts to a vector of `$bits(v)` bits, which has no member `sum` ($unsigned(v).sum())",
+        ),
+        (
+            "int v; initial $display($signed(v)[0].len());",
+            "len()",
+            "`$signed(v)` casts to a vector of `$bits(v)` bits, which has no member `len` ($signed(v)[0].len())",
+        ),
+        (
+            "s_t v; initial $display($unsigned(v).a.b);",
+            "a.",
+            "`$unsigned(v)` casts to a vector of `$bits(v)` bits, which has no member `a` ($unsigned(v).a)",
+        ),
+    ] {
+        one_error_at(
+            &format!("{head}module top; {body} endmodule\n"),
+            2,
+            member,
+            &[expected.to_owned()],
+        );
+    }
+    // The argument is read where it is written, and a call no member follows
+    // is read as before.
+    clean(&resolve(&format!(
+        "{head}module top; s_t v; int r; initial r = $signed(v) + $unsigned(v); endmodule\n"
+    )));
+}
+
+#[test]
+fn a_malformed_signing_function_call_supplies_no_vector_for_member_lookup() {
+    for call in [
+        "$signed(,)",
+        "$signed(v,)",
+        "$unsigned(.x(v))",
+        "$signed((* mark *) .x(3))",
+        "$unsigned(int)",
+        "$signed(type(v))",
+        "$unsigned((type(v)))",
+    ] {
+        clean(&resolve(&format!(
+            "module top; int v; initial $display({call}.a); endmodule\n"
+        )));
+    }
+}
+
+#[test]
+fn a_signing_function_operand_is_told_from_a_type_by_what_its_name_declares() {
+    // A type is no value of a signing function, so no member is read of the
+    // result; the same name declared as a value parameter is one (IEEE 1800
+    // §11.7). The type is named by a type parameter, a typedef or a class.
+    for (head, operand) in [
+        ("module top #(parameter type T = int);", "T"),
+        ("module top #(parameter type T = int);", "(T)"),
+        ("typedef logic [3:0] T; module top;", "T"),
+        ("typedef logic [3:0] T; module top;", "T[1:0]"),
+        ("package p; typedef int T; endpackage module top;", "p::T"),
+        ("class T; endclass module top;", "T"),
+    ] {
+        for function in ["$signed", "$unsigned"] {
+            clean(&resolve(&format!(
+                "{head} localparam X = {function}({operand}).missing; endmodule\n"
+            )));
+        }
+    }
+    for function in ["$signed", "$unsigned"] {
+        one_error_at(
+            &format!(
+                "module top #(parameter int T = 0); localparam X = {function}(T).missing; endmodule\n"
+            ),
+            1,
+            "missing",
+            &[format!(
+                "`{function}(T)` casts to a vector of `$bits(T)` bits, which has no member `missing` ({function}(T).missing)"
+            )],
+        );
+    }
+}
+
+#[test]
 fn a_member_after_an_expression_whose_type_is_not_computed_is_not_read() {
     // The type of a parenthesized expression that is neither a name nor a
     // call, and of a constant cast of an operand that is neither a name nor
@@ -29207,6 +30032,405 @@ fn last_line_member(program: &str, path: &str, member: &str, expected: &str) {
 }
 
 #[test]
+fn a_component_of_a_virtual_interface_is_used_in_a_procedural_statement_alone() {
+    // The components of the interface a virtual interface is of "can only be
+    // used in procedural statements; they cannot be used in continuous
+    // assignments or sensitivity lists" (§25.9).
+    let bus = "interface bus; logic a, b; logic [3:0] d; parameter W = 4; \
+               function logic f(); return a; endfunction endinterface\n";
+    let top =
+        |body: &str| format!("{bus}module top; virtual bus vif; logic x, c; {body} endmodule\n");
+    let assignment = "a continuous assignment";
+    let sensitivity = "a sensitivity list";
+    let refused = [
+        ("assign x = vif.a;", "vif.a", "a", assignment),
+        ("assign vif.a = c;", "vif.a", "a", assignment),
+        ("assign x = c ? vif.d[0] : c;", "vif.d[0]", "d", assignment),
+        ("assign x = vif.f();", "vif.f", "f", assignment),
+        ("assign x = c & vif.W;", "vif.W", "W", assignment),
+        ("wire w = vif.a;", "vif.a", "a", assignment),
+        ("wire u = c, w = vif.a;", "vif.a", "a", assignment),
+        (
+            "if (1) begin : g assign x = vif.a; end",
+            "vif.a",
+            "a",
+            assignment,
+        ),
+        (
+            "function virtual bus g(); return vif; endfunction assign x = g().a;",
+            "g().a",
+            "a",
+            assignment,
+        ),
+        (
+            "virtual bus arr[2]; assign x = arr[1].a;",
+            "arr[1].a",
+            "a",
+            assignment,
+        ),
+        ("always @(vif.a) x = c;", "vif.a", "a", sensitivity),
+        (
+            "always @* x = c; always @(posedge vif.b) x = c;",
+            "vif.b",
+            "b",
+            sensitivity,
+        ),
+        (
+            "always_ff @(posedge c or negedge vif.a) x <= c;",
+            "vif.a",
+            "a",
+            sensitivity,
+        ),
+    ];
+    for (body, path, member, used_in) in refused {
+        let program = top(body);
+        let design = resolve(&program);
+        let expected = format!(
+            "`{member}` is reached through a virtual interface, whose components shall not be used in {used_in} (§25.9) ({path})"
+        );
+        one_error(&design, &[&expected]);
+    }
+    // Two instances of the module report the name once.
+    let program = format!(
+        "{bus}module m; virtual bus vif; wire x; assign x = vif.a; endmodule\nmodule top; m u(); m v(); endmodule\n"
+    );
+    one_error(
+        &resolve(&program),
+        &["shall not be used in a continuous assignment"],
+    );
+    // A handle of a class holds the virtual interface alike.
+    let program = format!(
+        "{bus}class C; virtual bus vif; endclass\nmodule top; C c; wire x; assign x = c.vif.a; endmodule\n"
+    );
+    one_error(&resolve(&program), &["(§25.9) (c.vif.a)"]);
+    // Procedural statements, the event controls within them included, and
+    // the members of an instance.
+    for body in [
+        "initial begin x = vif.a; vif.a = c; @(posedge vif.a); wait (vif.b) x = vif.f(); end",
+        "initial forever @(vif.a) x = vif.W;",
+        "always begin @(vif.a); x = c; end",
+        "always @(posedge c) x <= vif.a;",
+        "bus u(); wire w = u.a; assign x = u.b; always @(u.a) c = u.b;",
+        "virtual bus arr[2]; wire [31:0] n; assign n = arr.size();",
+    ] {
+        clean(&resolve(&top(body)));
+    }
+}
+
+#[test]
+fn a_component_of_a_virtual_interface_is_not_continuously_assigned_in_a_procedure() {
+    // `assign` and `force` in a procedure are continuous assignments (§10.6),
+    // where a component of a virtual interface shall not be used (§25.9).
+    let bus = "interface bus; logic a; logic [3:0] d; endinterface\n";
+    let top = |body: &str| {
+        format!("{bus}module top; virtual bus vif; logic x, c; wire [3:0] w; {body} endmodule\n")
+    };
+    for (body, path, member) in [
+        ("initial assign x = vif.a;", "vif.a", "a"),
+        ("initial assign vif.a = c;", "vif.a", "a"),
+        ("initial force x = vif.a;", "vif.a", "a"),
+        ("initial force vif.a = c;", "vif.a", "a"),
+        ("initial force w[vif.d] = c;", "vif.d", "d"),
+    ] {
+        let expected = format!(
+            "`{member}` is reached through a virtual interface, whose components shall not be used in a procedural continuous assignment (§25.9) ({path})"
+        );
+        one_error(&resolve(&top(body)), &[&expected]);
+    }
+    // `deassign` and `release` assign no value.
+    for body in [
+        "initial deassign vif.a;",
+        "initial release vif.a;",
+        "bus u(); initial begin assign x = u.a; force u.a = c; end",
+    ] {
+        clean(&resolve(&top(body)));
+    }
+}
+
+#[test]
+fn a_component_of_a_virtual_interface_is_not_in_an_implicit_sensitivity_list() {
+    // The list of `@*` holds each net and variable the statement reads, save
+    // those read only in `wait` and event expressions and the targets of
+    // assignments (§9.4.2.2).
+    let bus = "interface bus; logic a; logic [3:0] d; parameter W = 4; \
+               function logic f(); return a; endfunction endinterface\n";
+    let top = |body: &str| {
+        format!("{bus}module top; virtual bus vif; logic x, c; logic [3:0] y; {body} endmodule\n")
+    };
+    for (body, path, member) in [
+        ("always @* x = vif.a;", "vif.a", "a"),
+        ("always @(*) if (vif.a) x = c;", "vif.a", "a"),
+        ("always @* begin x <= c & vif.a; end", "vif.a", "a"),
+        ("always @* y[vif.d] = c;", "vif.d", "d"),
+        ("always @* vif.d[vif.a] = c;", "vif.a", "a"),
+        ("always @* vif.d += y;", "vif.d", "d"),
+        ("always @* vif.d++;", "vif.d", "d"),
+        ("always @* $display(vif.a);", "vif.a", "a"),
+        ("always @* wait (c) x = vif.a;", "vif.a", "a"),
+    ] {
+        let expected = format!(
+            "`{member}` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) ({path})"
+        );
+        one_error(&resolve(&top(body)), &[&expected]);
+    }
+    for body in [
+        "always @* vif.a = c;",
+        "always @* vif.a <= c;",
+        "always @* vif.d[0] = c;",
+        "always @* {vif.a, x} = y;",
+        "always @* begin wait (vif.a) x = c; end",
+        "always @* begin @(vif.a); x = c; end",
+        "always @* y = vif.W;",
+        "always @* x = vif.f();",
+        // A known gap, not the standard's verdict: §9.4.2.2 gives this `@*`
+        // a list too.
+        "initial @* x = vif.a;",
+        "bus u(); always @* x = u.a;",
+    ] {
+        clean(&resolve(&top(body)));
+    }
+}
+
+/// A module with a virtual interface `vif` and `body`, for the inferred
+/// sensitivity lists of `always_comb` and `always_latch`.
+fn with_virtual_bus(body: &str) -> String {
+    format!(
+        "interface bus; logic a, b; logic [3:0] d; struct packed {{ logic f, g; }} s; \
+         parameter W = 4; function logic f(); return a; endfunction endinterface\n\
+         module top; virtual bus vif; virtual bus arr[2]; logic x, c, i; logic [3:0] y; \
+         {body} endmodule\n"
+    )
+}
+
+fn in_a_sensitivity_list(member: &str, path: &str) -> String {
+    format!(
+        "`{member}` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) ({path})"
+    )
+}
+
+#[test]
+fn a_component_of_a_virtual_interface_is_not_in_an_inferred_sensitivity_list() {
+    // The inferred list of `always_comb`, and of `always_latch`, holds what
+    // the procedure reads (§9.2.2.2.1, §9.2.2.3).
+    for (body, path, member) in [
+        ("x = vif.a;", "vif.a", "a"),
+        ("if (vif.a) x = c;", "vif.a", "a"),
+        ("if (c) y = vif.a;", "vif.a", "a"),
+        ("y[vif.d] = c;", "vif.d", "d"),
+        ("vif.d[vif.a] = c;", "vif.a", "a"),
+        ("$display(vif.a);", "vif.a", "a"),
+        ("x = arr[1].a;", "arr[1].a", "a"),
+        // A write to another component, or to another virtual interface.
+        ("begin vif.b = c; x = vif.a; end", "vif.a", "a"),
+        ("begin arr[0].a = c; x = arr[1].a; end", "arr[1].a", "a"),
+        // A write of the virtual interface writes no component of it.
+        ("begin vif = arr[0]; x = vif.a; end", "vif.a", "a"),
+        // The longest static prefix (§11.5.3): another part is written.
+        ("begin vif.d[0] = c; x = vif.d[1]; end", "vif.d[1]", "d"),
+        ("begin vif.d[1:0] = y; x = vif.d[2]; end", "vif.d[2]", "d"),
+        ("begin vif.d[0] = c; x = ^vif.d; end", "vif.d", "d"),
+        (
+            "begin vif.d[0] = c; x = ^vif.d[1:0]; end",
+            "vif.d[1:0]",
+            "d",
+        ),
+        (
+            "begin vif.d[0+:2] = y; x = vif.d[3-:2]; end",
+            "vif.d[3-:2]",
+            "d",
+        ),
+        ("begin vif.s.f = c; x = vif.s.g; end", "vif.s.g", "s"),
+    ] {
+        for kind in ["always_comb", "always_latch"] {
+            one_error(
+                &resolve(&with_virtual_bus(&format!("{kind} {body}"))),
+                &[&in_a_sensitivity_list(member, path)],
+            );
+        }
+    }
+}
+
+#[test]
+fn what_a_called_function_writes_is_not_in_the_inferred_sensitivity_list() {
+    // An expression written within any function called within the block is
+    // left out too (§9.2.2.2.1), however the call is written, and so is the
+    // actual of an `output` or `inout` argument.
+    for items in [
+        "function void s(); vif.a = c; endfunction \
+         always_comb begin s(); x = vif.a; end",
+        "function void s; vif.a = c; endfunction \
+         always_comb begin s; x = vif.a; end",
+        "always_comb begin x = vif.a; s(); end \
+         function void s(); vif.a = c; endfunction",
+        "function void s(); t(); endfunction function void t(); vif.a = c; s(); endfunction \
+         always_latch begin s(); x = vif.a; end",
+        "function int s(); vif.a = c; return 0; endfunction always_comb x = s() + vif.a;",
+        "if (1) begin : g function void s(); vif.a = c; endfunction \
+         always_comb begin s(); x = vif.a; end end",
+        "class C; static function void s(); vif.a = c; endfunction endclass \
+         always_comb begin C::s(); x = vif.a; end",
+        "function void s(output logic o); o = c; endfunction \
+         always_comb begin s(vif.a); x = vif.a; end",
+        "function void s(input int k, inout logic o); endfunction \
+         always_comb begin s(.o(vif.a), .k(1)); x = vif.a; end",
+        "function void s(output logic p, o); endfunction \
+         always_comb begin s(x, vif.a); x = vif.a; end",
+        "function void s(input int k = 0, output logic o); endfunction \
+         always_comb begin s(, vif.a); x = vif.a; end",
+        "task s; output logic o; o = c; endtask \
+         always_comb begin s(vif.a); x = vif.a; end",
+        "function void s(); t(vif.a); endfunction function void t(output logic o); endfunction \
+         always_comb begin s(); x = vif.a; end",
+    ] {
+        clean(&resolve(&with_virtual_bus(items)));
+    }
+    clean(&resolve(
+        "interface bus; logic a; endinterface\n\
+         package p; function void s(output logic o); o = 0; endfunction endpackage\n\
+         function void u(output logic o); o = 0; endfunction\n\
+         module top; import p::*; virtual bus vif; logic x, y, z;\n\
+         always_comb begin p::s(vif.a); x = vif.a; end\n\
+         always_comb begin s(vif.a); y = vif.a; end\n\
+         always_comb begin u(vif.a); z = vif.a; end\n\
+         endmodule\n",
+    ));
+    for items in [
+        // The contents of a task add nothing (§9.2.2.2.1).
+        "task s; vif.a = c; endtask always_comb begin s(); x = vif.a; end",
+        // A function no one calls.
+        "function void s(); vif.a = c; endfunction always_comb x = vif.a;",
+        // A local of the function, or of a block in it, is another variable.
+        "function void s(); virtual bus vif; vif.a = c; endfunction \
+         always_comb begin s(); x = vif.a; end",
+        "function void s(); begin virtual bus vif; vif.a = c; end endfunction \
+         always_comb begin s(); x = vif.a; end",
+        // An `input` or a `ref` argument is not written by the call.
+        "function void s(input logic o); endfunction \
+         always_comb begin s(vif.a); x = 0; end",
+        "function automatic void s(ref logic o); endfunction \
+         always_comb begin s(vif.a); x = 0; end",
+    ] {
+        one_error(
+            &resolve(&with_virtual_bus(items)),
+            &[&in_a_sensitivity_list("a", "vif.a")],
+        );
+    }
+}
+
+#[test]
+fn what_an_always_comb_or_always_latch_writes_is_not_in_its_sensitivity_list() {
+    // An expression the procedure also writes is not in the inferred list
+    // (§9.2.2.2.1, §9.2.2.3), wherever in the procedure it is written.
+    for body in [
+        "vif.a = c;",
+        "vif.a <= c;",
+        "vif.d[0] = c;",
+        "{vif.a, x} = y;",
+        "begin vif.a = c; x = vif.a; end",
+        "begin x = vif.a; vif.a = c; end",
+        "begin x = vif.a; if (c) vif.a <= x; end",
+        "vif.d += y;",
+        "vif.d++;",
+        "begin arr[0].a = c; x = arr[0].a; end",
+        "begin arr[i].a = c; x = arr[i].a; end",
+        "begin vif.d = y; x = vif.d[1]; end",
+        "begin vif.d[1] = c; x = vif.d[1]; end",
+        "begin x = vif.d[1]; vif.d[1:0] = y; end",
+        "begin vif.d[0] = c; vif.d[1] = c; x = ^vif.d[1:0]; end",
+        "begin vif.d[0+:2] = y; x = vif.d[1-:2]; end",
+        "begin vif.s = y; x = vif.s.f; end",
+        "begin vif.s.f = c; x = vif.s.f; end",
+        // An index that is not static ends the prefix written.
+        "begin vif.d[i] = c; x = ^vif.d; end",
+        // Nor is another index known to select another part.
+        "begin vif.d[0] = c; x = vif.d[i]; end",
+        // A method and a parameter are no net and no variable.
+        "x = vif.f();",
+        "x = vif.W;",
+    ] {
+        for kind in ["always_comb", "always_latch"] {
+            clean(&resolve(&with_virtual_bus(&format!("{kind} {body}"))));
+        }
+    }
+    for body in [
+        "bus u(); always_comb x = u.a;",
+        "bus u(); always_latch if (c) y = u.a;",
+        "initial x = vif.a;",
+        "always_ff @(posedge c) x <= vif.a;",
+    ] {
+        clean(&resolve(&with_virtual_bus(body)));
+    }
+    one_error(
+        &resolve(&with_virtual_bus("always_ff @(vif.a) x <= c;")),
+        &[&in_a_sensitivity_list("a", "vif.a")],
+    );
+}
+
+#[test]
+fn a_component_of_a_virtual_interface_is_not_connected_to_a_port_or_a_terminal() {
+    // A port connection is an implicit continuous assignment (§23.3.3), and
+    // a gate drives and reads its terminals continuously (§28), where the
+    // components of a virtual interface shall not be used (§25.9).
+    let others = "interface bus; logic a, b; endinterface\n\
+                  module sub(input logic i, output logic o); endmodule\n\
+                  interface ifc(input logic i); endinterface\n\
+                  program prg(input logic i); endprogram\n\
+                  primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive\n";
+    let top = |body: &str| {
+        format!("{others}module top; virtual bus vif; logic x, c; wire w; {body} endmodule\n")
+    };
+    let port = "a port connection";
+    let terminal = "a gate terminal connection";
+    let refused = [
+        ("sub s(.i(vif.a), .o(w));", "a", port),
+        ("sub s(.i(c), .o(vif.b));", "b", port),
+        ("sub s(vif.a, w);", "a", port),
+        ("sub s[1:0](.i(c & vif.a), .o());", "a", port),
+        ("ifc u(.i(vif.a));", "a", port),
+        ("prg p(vif.a);", "a", port),
+        ("inv g(w, vif.a);", "a", port),
+        ("and g(w, vif.a, c);", "a", terminal),
+        ("not (vif.b, c);", "b", terminal),
+        ("if (1) begin : g buf (w, vif.a); end", "a", terminal),
+    ];
+    for (body, member, used_in) in refused {
+        let expected = format!(
+            "`{member}` is reached through a virtual interface, whose components shall not be used in {used_in} (§25.9) (vif.{member})"
+        );
+        one_error(&resolve(&top(body)), &[&expected]);
+    }
+    // The members of an instance are no components of a virtual interface,
+    // and the actual of a checker instance is no continuous assignment
+    // (§17.3).
+    clean(&resolve(&top(
+        "bus u(); sub s(.i(u.a), .o(u.b)); and g(w, u.a, c);",
+    )));
+    let program = format!(
+        "{others}checker chk(logic i); endchecker\nmodule top; virtual bus vif; chk k(vif.a); endmodule\n"
+    );
+    clean(&resolve(&program));
+}
+
+#[test]
+fn a_virtual_component_is_allowed_in_a_qualified_checker_actual_despite_a_module_name_collision() {
+    // Packages and definitions have separate namespaces (§3.13). Only the
+    // module connection is an implicit continuous assignment (§23.3.3).
+    let program = "interface bus; logic a; endinterface\n\
+                   module p(input logic i); endmodule\n\
+                   package p; checker chk(logic i); endchecker endpackage\n\
+                   module top; virtual bus vif;\n\
+                     p::chk k(vif.a);\n\
+                     p m(vif.a);\n\
+                   endmodule\n";
+    one_error_at(
+        program,
+        6,
+        "a",
+        &["`a` is reached through a virtual interface, whose components shall not be used in a port connection (§25.9) (vif.a)".into()],
+    );
+}
+
+#[test]
 fn a_virtual_interface_is_a_variable_with_the_components_of_its_interface() {
     // A virtual interface is a variable that represents an interface
     // instance (§25.9): its declaration declares no instance, and the
@@ -29711,6 +30935,9 @@ fn an_interface_class_extends_interface_classes_and_a_class_implements_them() {
     // other class (§8.26.2). Verilator 5.054 refuses a class that extends an
     // interface class and one that implements a class, and reads an
     // interface class that extends a class and one that implements another.
+    // A virtual class that implements an interface class shall define or
+    // inherit a prototype or an implementation of each of its methods
+    // (§8.26.7); Verilator 5.054 reads one that does neither.
     let design = resolve(concat!(
         "class D; int d; endclass\n",
         "interface class A; pure virtual function int a(); endclass\n",
@@ -29726,12 +30953,13 @@ fn an_interface_class_extends_interface_classes_and_a_class_implements_them() {
     assert_eq!(
         rendered(&design),
         [
-            "t.sv:3:27: error: `D` is a class, not an interface class; an interface class may extend interface classes only (§8.26.2)",
-            "t.sv:4:17: error: `A` is an interface class; a class or a virtual class may not extend an interface class, and implements it (§8.26.2)",
-            "t.sv:5:20: error: `A` is a second base class of `G`; a class or a virtual class extends at most one other class (§8.26.2)",
-            "t.sv:5:20: error: `A` is an interface class; a class or a virtual class may not extend an interface class, and implements it (§8.26.2)",
-            "t.sv:6:20: error: `D` is a class, not an interface class; a class or a virtual class implements interface classes only (§8.26.2)",
-            "t.sv:7:30: error: interface class `I` implements `A`; an interface class may extend interface classes but may not implement one (§8.26.2)",
+            "t.sv:3:27: error: `D` is a class, not an interface class; an interface class may extend interface classes only (§8.26.2)".to_owned(),
+            "t.sv:4:17: error: `A` is an interface class; a class or a virtual class may not extend an interface class, and implements it (§8.26.2)".to_owned(),
+            "t.sv:5:20: error: `A` is a second base class of `G`; a class or a virtual class extends at most one other class (§8.26.2)".to_owned(),
+            "t.sv:5:20: error: `A` is an interface class; a class or a virtual class may not extend an interface class, and implements it (§8.26.2)".to_owned(),
+            "t.sv:6:20: error: `D` is a class, not an interface class; a class or a virtual class implements interface classes only (§8.26.2)".to_owned(),
+            "t.sv:7:30: error: interface class `I` implements `A`; an interface class may extend interface classes but may not implement one (§8.26.2)".to_owned(),
+            format!("t.sv:9:28: error: {}", neither("V", "A", "a")),
         ],
         "{design}"
     );
@@ -29764,12 +30992,19 @@ fn an_interface_class_inherits_what_every_interface_class_it_extends_declares() 
     let program = concat!(
         "interface class A #(parameter P = 1); typedef int TA; pure virtual function int a(); endclass\n",
         "interface class B #(type U = logic); parameter Q = 2; typedef logic TB; pure virtual function int b(); endclass\n",
-        "interface class M extends A; pure virtual function int m(); endclass\n",
+        "interface class M extends A #(3); pure virtual function int m(); endclass\n",
         "interface class C extends A #(3), B #(bit), M; pure virtual function int c(int x = b() + m()); endclass\n",
         "module top; C c; int y; initial begin y = c.a() + c.b() + c.m() + c.c(); end C::TB tb; C::TA ta; int p = C::P; int q = C::Q; endmodule\n",
     );
     let design = resolve(program);
     clean(&design);
+    // `A` reached through `M` in its default specialization is another
+    // interface class than `A #(3)`, so what they declare collides
+    // (§8.26.6.3).
+    reports(
+        &resolve(&program.replace("M extends A #(3)", "M extends A")),
+        &["`C` inherits `P`", "`C` inherits `TA`"],
+    );
     // A method read through a handle is a member of its value; the same
     // method read unqualified, or through its class, is its declaration.
     for (written, owner, name, handle) in [
@@ -30199,6 +31434,93 @@ fn a_completed_forward_typedef_is_the_definition_of_its_type() {
             )],
         );
     }
+}
+
+#[test]
+fn an_incomplete_forward_type_is_a_scope_in_a_typedef_declaration_alone() {
+    // Before the final definition, only a typedef declaration may select a
+    // type with `::` through a forward typedef (§6.18).
+    let class = concat!(
+        "class C; typedef logic [3:0] T;\n",
+        "  class D; typedef int U; endclass\n",
+        "  static int P = 1;\n",
+        "endclass\n",
+    );
+    for (before, path) in [
+        ("module top; C::T x; endmodule\n", "C::T"),
+        ("module top; C::D::U x; endmodule\n", "C::D::U"),
+        ("module top(input C::T a); endmodule\n", "C::T"),
+        ("module top; parameter C::T p = 1; endmodule\n", "C::T"),
+        (
+            "module top; int x; initial x = C::T'(3); endmodule\n",
+            "C::T",
+        ),
+        (
+            "module top; int x; initial x = $bits(C::T); endmodule\n",
+            "C::T",
+        ),
+        (
+            "class E extends C::D; endclass module top; endmodule\n",
+            "C::D",
+        ),
+        ("typedef C A; module top; A::T x; endmodule\n", "A::T"),
+        (
+            "class K #(type X = int); C::T m; endclass\n\
+             module top; K#(int) a; K#(byte) b; endmodule\n",
+            "C::T",
+        ),
+    ] {
+        let source = format!("typedef class C;\n{before}{class}");
+        let diagnostics = rendered(&resolve(&source));
+        assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+        let expected = format!(
+            "`C` is an incomplete forward type before its definition, so only a typedef declaration may select a type with `::` through it ({path}) (§6.18)"
+        );
+        assert!(diagnostics[0].contains(&expected), "{diagnostics:?}");
+    }
+    for before in [
+        "module top; typedef C::T c_t; c_t x; endmodule\n",
+        "typedef struct { C::T a; C::D::U b; } s_t; module top; s_t s; endmodule\n",
+        "module top; int x; initial x = C::P; endmodule\n",
+    ] {
+        clean(&resolve(&format!("typedef class C;\n{before}{class}")));
+    }
+    // After the definition the type is complete, and the class is complete
+    // in its own body.
+    clean(&resolve(&format!(
+        "typedef class C;\n{class}module top; C::T x; endmodule\n"
+    )));
+    clean(&resolve(
+        "typedef class C;\nclass C; typedef int T; C::T x; endclass\nmodule top; endmodule\n",
+    ));
+}
+
+#[test]
+fn a_typedef_used_as_a_qualifier_is_incomplete_until_its_own_definition() {
+    // The class is complete, but the forward typedef that stands for it is
+    // not before its definition (§6.18), directly or through another one.
+    let class = "class C; typedef int T; endclass\ntypedef class A;\n";
+    for (before, name, path) in [
+        ("module top; A::T x; endmodule\n", "A", "A::T"),
+        ("typedef A B; module top; B::T x; endmodule\n", "A", "B::T"),
+    ] {
+        let source = format!("{class}{before}typedef C A;\n");
+        let diagnostics = rendered(&resolve(&source));
+        assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+        let expected = format!(
+            "`{name}` is an incomplete forward type before its definition, so only a typedef declaration may select a type with `::` through it ({path}) (§6.18)"
+        );
+        assert!(diagnostics[0].contains(&expected), "{diagnostics:?}");
+    }
+    clean(&resolve(&format!(
+        "{class}module top; typedef A::T X; X x; endmodule\ntypedef C A;\n"
+    )));
+    clean(&resolve(&format!(
+        "{class}typedef C A;\nmodule top; A::T x; endmodule\n"
+    )));
+    clean(&resolve(&format!(
+        "{class}typedef A B;\ntypedef C A;\nmodule top; B::T x; endmodule\n"
+    )));
 }
 
 #[test]
@@ -30778,6 +32100,390 @@ fn an_interface_class_alias_must_be_complete_at_the_clause() {
             )));
         }
     }
+}
+
+// ---- a class implements the methods of the interface classes it implements (§8.26, §8.26.2, §8.26.7)
+
+/// The tail of the diagnostic of a class that has no method `name` for an
+/// interface class it implements: each pure virtual method shall have a
+/// virtual method implementation (IEEE 1800 §8.26).
+fn no_method(name: &str) -> String {
+    format!(
+        "has no method `{name}`; each pure virtual method of an interface class shall have a virtual method implementation in a class that implements it (§8.26)"
+    )
+}
+
+/// The tail of the diagnostic of a class that is not virtual and in which
+/// `name` is a pure virtual method prototype (IEEE 1800 §8.26).
+fn pure_prototype(name: &str) -> String {
+    format!(
+        "is not virtual, and `{name}` is a pure virtual method prototype in it; each pure virtual method of an interface class shall have a virtual method implementation in order to be implemented by a non-abstract class (§8.26)"
+    )
+}
+
+/// The diagnostic of the class `class` that implements the interface class
+/// `interface`, through the base class `through` when that is not empty,
+/// and of which `tail` is said (IEEE 1800 §8.26, §8.26.7).
+fn lacks(class: &str, interface: &str, through: &str, tail: &str) -> String {
+    let implements = if through.is_empty() {
+        format!("`{class}` implements `{interface}`")
+    } else {
+        format!("`{class}` implements `{interface}` through the base class `{through}`")
+    };
+    format!("{implements} and {tail}")
+}
+
+/// What is said of the virtual class that neither implements `name` nor
+/// re-declares its prototype pure virtual for an interface class it
+/// implements (IEEE 1800 §8.26.7).
+fn neither_tail(name: &str) -> String {
+    format!(
+        "has neither a virtual method implementation of `{name}` nor a pure virtual method prototype of it; a virtual class shall define or inherit a pure virtual method prototype or a virtual method implementation for each pure virtual method of each interface class it implements (§8.26, §8.26.7)"
+    )
+}
+
+/// The diagnostic of the virtual class `class` that neither implements
+/// `name` nor re-declares its prototype pure virtual for the interface
+/// class `interface` (IEEE 1800 §8.26.7).
+fn neither(class: &str, interface: &str, name: &str) -> String {
+    lacks(class, interface, "", &neither_tail(name))
+}
+
+#[test]
+fn concrete_classes_must_implement_pure_virtual_methods() {
+    for decl in [
+        "pure virtual function int run();",
+        "pure virtual task run();",
+    ] {
+        let program = format!("class Worker;\n  {decl}\nendclass\nmodule top; endmodule\n");
+        one_error_at(
+            &program,
+            2,
+            "run()",
+            &["concrete class `Worker` declares pure virtual method `run` (§8.21)".into()],
+        );
+    }
+
+    let base = "virtual class Base; pure virtual task run(); endclass\n";
+    for body in [
+        "",
+        "int run;",
+        "function void run(); endfunction",
+        "static task run(); endtask",
+    ] {
+        let program = format!(
+            "{base}virtual class Middle extends Base; endclass\nclass Worker extends Middle; {body} endclass\nmodule top; endmodule\n"
+        );
+        one_error_at(
+            &program, 3, "Worker", &["concrete class `Worker` does not implement pure virtual method `Base::run` (§8.21)".into()],
+        );
+    }
+
+    let program = concat!(
+        "virtual class Base #(type T = int); pure virtual function T read(); pure virtual task run(); endclass\n",
+        "virtual class Middle extends Base#(int); function int read(); return 1; endfunction endclass\n",
+        "class Worker extends Middle; extern task run(); endclass\n",
+        "task Worker::run(); endtask\n",
+        "class Child extends Worker; endclass\n",
+        "virtual class Again extends Child; pure virtual task run(); endclass\n",
+        "class Ready extends Again; task run(); endtask endclass\n",
+        "module top; Ready r; endmodule\n",
+    );
+    clean(&resolve(program));
+    let missing = program.replace(
+        "class Ready extends Again; task run(); endtask",
+        "class Ready extends Again;",
+    );
+    one_error_at(
+        &missing,
+        7,
+        "Ready",
+        &[
+            "concrete class `Ready` does not implement pure virtual method `Again::run` (§8.21)"
+                .into(),
+        ],
+    );
+}
+
+#[test]
+fn pure_virtual_methods_are_reported_once_alongside_interface_requirements() {
+    let program = concat!(
+        "interface class Runner; pure virtual task run(); endclass\n",
+        "virtual class Base implements Runner; pure virtual task run(); pure virtual task stop(); endclass\n",
+        "class Worker extends Base; endclass\n",
+        "class Child extends Worker; endclass\n",
+        "module top; endmodule\n",
+    );
+    let design = resolve(program);
+    let site = position_of(program, 3, "Worker");
+    let mut diagnostics = rendered(&design);
+    diagnostics.sort();
+    assert_eq!(
+        diagnostics,
+        [
+            format!("t.sv:{site}: error: {}", lacks("Worker", "Runner", "Base", &pure_prototype("run"))),
+            format!("t.sv:{site}: error: concrete class `Worker` does not implement pure virtual method `Base::stop` (§8.21)"),
+        ],
+    );
+}
+
+#[test]
+fn a_class_that_implements_an_interface_class_implements_its_pure_virtual_methods() {
+    // "Each pure virtual method from an interface class shall have a
+    // virtual method implementation in order to be implemented by a
+    // non-abstract class. When an interface class is implemented by a
+    // class, the required implementations of interface class methods may
+    // be provided by inherited virtual method implementations" (§8.26).
+    // "An inherited non-virtual method does not provide an implementation
+    // for a method of an implemented interface class" (§8.26.2), and "The
+    // keyword virtual shall be used unless the virtual method is
+    // inherited" (§8.26). A method stays virtual in the classes that
+    // override it (§8.20). Each report is at the interface class in the
+    // clause. Verilator 5.054 reports the class without the method and the
+    // one that inherits a method that is not virtual, and reads a class
+    // whose own method is not virtual, one with a property of the name and
+    // one that re-declares the prototype pure.
+    let interface = "interface class I; pure virtual function bit f(); endclass\n";
+    let not_virtual =
+        "`f` is not a virtual method in it; each pure virtual method of an interface class shall have a virtual method implementation in a class that implements it, and the keyword `virtual` shall be used unless the virtual method is inherited (§8.26)";
+    for (body, at, tail) in [
+        ("class C implements I; endclass", "I;", no_method("f")),
+        (
+            "class C implements I; int f; endclass",
+            "I;",
+            no_method("f"),
+        ),
+        (
+            "class C implements I; function bit f(); return 1; endfunction endclass",
+            "I;",
+            not_virtual.to_owned(),
+        ),
+        (
+            "class C implements I; pure virtual function bit f(); endclass",
+            "I;",
+            pure_prototype("f"),
+        ),
+        (
+            "class Base; function bit f(); return 1; endfunction endclass\nclass C extends Base implements I; endclass",
+            "I;",
+            not_virtual.to_owned(),
+        ),
+        (
+            "class Base; function bit f(); return 1; endfunction endclass\nvirtual class C extends Base implements I; endclass",
+            "I;",
+            neither_tail("f"),
+        ),
+    ] {
+        one_error_at(
+            &format!("{interface}{body}\nmodule top; endmodule\n"),
+            if body.contains('\n') { 3 } else { 2 },
+            at,
+            &[lacks("C", "I", "", &tail)],
+        );
+    }
+    // An implementation is declared in the class, virtual, as a function
+    // or a task, through an `extern` prototype whose body is declared
+    // outside the class (§8.24), and the interface class is named through
+    // a typedef (§6.18). It is inherited from a base class at any depth,
+    // and a class that names the interface class again inherits it too. A
+    // method written without the keyword in a class that overrides a
+    // virtual one stays virtual (§8.20).
+    let design = resolve(concat!(
+        "interface class I; pure virtual function bit f(); pure virtual task t(int a); endclass\n",
+        "class A implements I; virtual function bit f(); return 1; endfunction virtual task t(int a); endtask endclass\n",
+        "typedef I Alias;\n",
+        "class B implements Alias; extern virtual function bit f(); extern virtual task t(int a); endclass\n",
+        "function bit B::f(); return 1; endfunction\n",
+        "task B::t(int a); endtask\n",
+        "class Base; virtual function bit f(); return 1; endfunction virtual task t(int a); endtask endclass\n",
+        "class D extends Base implements I; endclass\n",
+        "class E extends D implements I; endclass\n",
+        "class Hide; virtual function bit f(); return 1; endfunction endclass\n",
+        "class F extends Hide implements I; function bit f(); return 0; endfunction virtual task t(int a); endtask endclass\n",
+        "module top; A a; B b; D d; E e; F f; initial $display(a.f(), b.f(), d.f(), e.f(), f.f()); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_virtual_class_that_implements_an_interface_class_defines_or_inherits_what_each_method_needs() {
+    // "A virtual class shall define or inherit a pure virtual method
+    // prototype or virtual method implementation for each pure virtual
+    // method prototype in each implemented interface class" (§8.26). "When
+    // an interface class is implemented by a virtual class, the virtual
+    // class must do one of the following for each interface class method
+    // prototype: Provide a method implementation; Re-declare the method
+    // prototype with the pure qualifier" (§8.26.7). Verilator 5.054 reads a
+    // virtual class that does neither.
+    let interface = "interface class I; pure virtual function bit f(); endclass\n";
+    for body in [
+        "virtual class V implements I; endclass",
+        "virtual class V implements I; int f; endclass",
+        "virtual class V implements I; function bit f(); return 1; endfunction endclass",
+    ] {
+        one_error_at(
+            &format!("{interface}{body}\nmodule top; endmodule\n"),
+            2,
+            "I;",
+            &[neither("V", "I", "f")],
+        );
+    }
+    // The example of §8.26.7: ClassA implements funcA and re-declares
+    // funcB pure virtual; ClassB completes it. A virtual class inherits a
+    // prototype and an implementation from a base class that is no
+    // interface class, and the class that completes it may lie further
+    // down.
+    let design = resolve(concat!(
+        "interface class IntfClass;\n",
+        "  pure virtual function bit funcA();\n",
+        "  pure virtual function bit funcB();\n",
+        "endclass\n",
+        "virtual class ClassA implements IntfClass;\n",
+        "  virtual function bit funcA();\n",
+        "    return (1);\n",
+        "  endfunction\n",
+        "  pure virtual function bit funcB();\n",
+        "endclass\n",
+        "class ClassB extends ClassA;\n",
+        "  virtual function bit funcB();\n",
+        "    return (1);\n",
+        "  endfunction\n",
+        "endclass\n",
+        "interface class I; pure virtual function bit f(); endclass\n",
+        "class Base; virtual function bit f(); return (1); endfunction endclass\n",
+        "virtual class V extends Base implements I; endclass\n",
+        "virtual class Proto; pure virtual function bit f(); endclass\n",
+        "virtual class W extends Proto implements I; endclass\n",
+        "class C extends W; virtual function bit f(); return (1); endfunction endclass\n",
+        "module top; ClassB b; V v; C c; initial $display(b.funcA(), b.funcB(), v.f(), c.f()); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_subclass_implements_the_interface_classes_its_base_classes_implement() {
+    // "A subclass implicitly implements all of the interface classes
+    // implemented by its superclass" (§8.26). A class that implements an
+    // interface class through a base class, without naming it, is reported
+    // at its own name, unless a base class is reported for the same
+    // method: the class whose clause names the interface class is, when it
+    // lacks the method. A class that names the interface class again is
+    // reported at the name in its clause, whatever its base classes.
+    // Verilator 5.054 reports the class that extends a virtual class
+    // holding the prototype, and the class whose clause names the
+    // interface class in each of them.
+    let program = concat!(
+        "interface class I; pure virtual function bit f(); endclass\n",
+        "virtual class V implements I; pure virtual function bit f(); endclass\n",
+        "class C extends V; endclass\n",
+        "class B implements I; endclass\n",
+        "class D extends B; endclass\n",
+        "class E extends D implements I; endclass\n",
+        "virtual class W implements I; endclass\n",
+        "class F extends W; endclass\n",
+        "module top; endmodule\n",
+    );
+    let design = resolve(program);
+    let error_at =
+        |line: usize, text: &str| format!("t.sv:{}: error: ", position_of(program, line, text));
+    assert_eq!(
+        rendered(&design),
+        [
+            format!(
+                "{}{}",
+                error_at(3, "C extends"),
+                lacks("C", "I", "V", &pure_prototype("f"))
+            ),
+            format!(
+                "{}{}",
+                error_at(4, "I;"),
+                lacks("B", "I", "", &no_method("f"))
+            ),
+            format!(
+                "{}{}",
+                error_at(6, "I;"),
+                lacks("E", "I", "", &no_method("f"))
+            ),
+            format!("{}{}", error_at(7, "I;"), neither("W", "I", "f")),
+        ],
+        "{design}"
+    );
+    // A subclass of a class that implements the methods implements them.
+    let design = resolve(concat!(
+        "interface class I; pure virtual function bit f(); endclass\n",
+        "class B implements I; virtual function bit f(); return 1; endfunction endclass\n",
+        "class C extends B; endclass\n",
+        "class D extends C implements I; endclass\n",
+        "module top; C c; D d; initial $display(c.f(), d.f()); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn every_interface_class_a_class_implements_requires_each_of_its_methods_once() {
+    // Each interface class a class implements requires each of its pure
+    // virtual methods, the ones it inherits from the interface classes it
+    // extends included (§8.26, §8.26.3), and each is reported once, at the
+    // interface class in the clause. A parameterized interface class
+    // requires them in any specialization (§8.25). One method implements
+    // the method of that name of every interface class the class
+    // implements (§8.26.6.1). Verilator 5.054 reports each method of each
+    // interface class and reads a parameterized interface class.
+    let program = concat!(
+        "interface class I1; pure virtual function bit f(); endclass\n",
+        "interface class I2 extends I1; pure virtual task t(); endclass\n",
+        "interface class PutImp #(type PUT_T = logic); pure virtual function void put(PUT_T a); endclass\n",
+        "class C implements I1, I2; endclass\n",
+        "class Fifo #(type T = logic) implements PutImp #(T); endclass\n",
+        "module top; endmodule\n",
+    );
+    let design = resolve(program);
+    let error_at =
+        |line: usize, text: &str| format!("t.sv:{}: error: ", position_of(program, line, text));
+    assert_eq!(
+        rendered(&design),
+        [
+            format!(
+                "{}{}",
+                error_at(4, "I1,"),
+                lacks("C", "I1", "", &no_method("f"))
+            ),
+            format!(
+                "{}{}",
+                error_at(4, "I2;"),
+                lacks("C", "I2", "", &no_method("f"))
+            ),
+            format!(
+                "{}{}",
+                error_at(4, "I2;"),
+                lacks("C", "I2", "", &no_method("t"))
+            ),
+            format!(
+                "{}{}",
+                error_at(5, "PutImp #(T);"),
+                lacks("Fifo", "PutImp", "", &no_method("put"))
+            ),
+        ],
+        "{design}"
+    );
+    // The example of §8.26.6.1: one method implements the method of that
+    // name of two interface classes and overrides the prototype of the
+    // base class.
+    let design = resolve(concat!(
+        "interface class IntfBase1; pure virtual function bit funcBase(); endclass\n",
+        "interface class IntfBase2; pure virtual function bit funcBase(); endclass\n",
+        "interface class I1; pure virtual function bit f(); endclass\n",
+        "interface class I2; pure virtual function bit f(); endclass\n",
+        "virtual class ClassBase; pure virtual function bit funcBase(); endclass\n",
+        "class ClassExt extends ClassBase implements IntfBase1, IntfBase2;\n",
+        "  virtual function bit funcBase();\n",
+        "    return (0);\n",
+        "  endfunction\n",
+        "endclass\n",
+        "class C implements I1, I2; virtual function bit f(); return (0); endfunction endclass\n",
+        "module top; ClassExt e; C c; initial $display(e.funcBase(), c.f()); endmodule\n",
+    ));
+    clean(&design);
 }
 
 // ---- abstract classes and interface classes constructed (§8.21, §8.26.5, §8.8)
@@ -32117,7 +33823,7 @@ fn a_dependent_class_override_reports_what_an_inline_argument_declares_once() {
     // class is named without the type parameter.
     let variable = "`z` is already declared in this scope as a variable";
     let literal = "`Z` is already declared in this scope as an enum literal";
-    let range = "expanding the range of enum literal `Z` requires constant evaluation";
+    let range = "the range of an enum name names no name";
     let program = |qualifier: &str, actual: &str, read: &str| {
         nested_type_actual::class_override(
             "type X",
@@ -32135,7 +33841,7 @@ fn a_dependent_class_override_reports_what_an_inline_argument_declares_once() {
         ),
         ("union packed {int z; int z;}", "a.u.h.f.z", "z;}", variable),
         ("enum {Z, Z}", "a.u.h.f", "Z}", literal),
-        ("enum {Z[2]}", "a.u.h.f", "[2]", range),
+        ("enum {Z[0]}", "a.u.h.f", "[0]", range),
         (
             ".X(struct packed {int z; int z;})",
             "a.u.h.f.z",
@@ -32161,6 +33867,7 @@ fn a_dependent_class_override_reports_what_an_inline_argument_declares_once() {
     }
     // A member declared once is the one a name read through the child names.
     for qualifier in ["T", "Outer"] {
+        clean(&resolve(&program(qualifier, "enum {Z[2]}", "a.Z0 + b.Z1")));
         let design = resolve(&program(
             qualifier,
             "struct packed {int z; int w;}",
@@ -34372,4 +36079,1132 @@ fn a_typedef_of_a_type_parameter_of_an_element_a_package_or_the_unit_qualifies_a
         "TD::P",
         &["`TD` is a typedef of the type parameter `T`, which names no type, which is not a scope; `::` needs a package, a type or a class (TD::P)"],
     );
+}
+
+/// A design of the interface classes `items`, one to a line.
+fn interface_classes(items: &[&str]) -> Design {
+    resolve(&format!("{}\nmodule top; endmodule\n", items.join("\n")))
+}
+
+#[test]
+fn a_parameter_inherited_from_two_interface_classes_is_overridden() {
+    // §8.26.6.2: the two `T` collide although they match and are not used.
+    let bases = [
+        "interface class PutImp#(type T = logic); pure virtual function void put(T a); endclass",
+        "interface class GetImp#(type T = logic); pure virtual function T get(); endclass",
+    ];
+    let program = format!(
+        "{}\ninterface class PutGet#(type TYPE = logic) extends PutImp#(TYPE), GetImp#(TYPE); endclass\nmodule top; endmodule\n",
+        bases.join("\n")
+    );
+    one_error_at(
+        &program,
+        3,
+        "PutGet",
+        &["interface class `PutGet` inherits `T` from interface class `PutImp` and from interface class `GetImp`, and declares no parameter or type `T` to override them (§8.26.6.2)".to_string()],
+    );
+    // A type or a parameter of the inheriting class overrides them.
+    for declaration in [
+        "typedef TYPE T;",
+        "parameter type T = TYPE;",
+        "localparam int T = 1;",
+    ] {
+        clean(&interface_classes(&[
+            bases[0],
+            bases[1],
+            &format!("interface class PutGet#(type TYPE = logic) extends PutImp#(TYPE), GetImp#(TYPE); {declaration} endclass"),
+        ]));
+    }
+}
+
+#[test]
+fn a_name_in_collision_is_reported_where_it_arises() {
+    let design = interface_classes(&[
+        "interface class A; typedef int t; endclass",
+        "interface class B; parameter int t = 1; endclass",
+        "interface class C extends A, B; endclass",
+        "interface class D extends C; endclass",
+        "interface class E extends D, A; endclass",
+    ]);
+    // `E` meets the `t` of `C` again beside the one of `A`, which `C`
+    // already handed on.
+    reports(&design, &["`C` inherits `t`"]);
+
+    // An enum literal of a type declaration collides as any name does.
+    reports(
+        &interface_classes(&[
+            "interface class A; typedef enum {X, Y} t; endclass",
+            "interface class B; parameter int X = 1; endclass",
+            "interface class C extends A, B; endclass",
+        ]),
+        &["`C` inherits `X`"],
+    );
+
+    // A base that overrides a name it inherits hands on its own, which is
+    // another declaration than the one it overrides.
+    reports(
+        &interface_classes(&[
+            "interface class A; typedef int t; endclass",
+            "interface class B extends A; typedef bit t; endclass",
+            "interface class C extends A, B; endclass",
+        ]),
+        &["`C` inherits `t` from interface class `A` and from interface class `B`"],
+    );
+}
+
+#[test]
+fn a_method_of_a_name_overrides_no_parameter_or_type() {
+    let bases = [
+        "interface class A; typedef int t; endclass",
+        "interface class B; pure virtual function void t(); endclass",
+    ];
+    reports(
+        &interface_classes(&[
+            bases[0],
+            bases[1],
+            "interface class C extends A, B; endclass",
+        ]),
+        &["`C` inherits `t`"],
+    );
+    reports(
+        &interface_classes(&[
+            bases[0],
+            "interface class B; typedef bit t; endclass",
+            "interface class C extends A, B; pure virtual function void t(); endclass",
+        ]),
+        &["`C` inherits `t`"],
+    );
+    // Methods of one name alone are one method to implement (§8.26.6.1).
+    clean(&interface_classes(&[
+        bases[1],
+        "interface class D; pure virtual function void t(); endclass",
+        "interface class C extends B, D; endclass",
+    ]));
+    // `implements` inherits no parameter or type (§8.26.3).
+    clean(&interface_classes(&[
+        "interface class A; typedef int t; endclass",
+        "interface class B; typedef int t; endclass",
+        "class C implements A, B; endclass",
+    ]));
+}
+
+#[test]
+fn an_interface_class_reached_twice_is_inherited_once() {
+    // §8.26.6.3, the diamond.
+    clean(&interface_classes(&[
+        "interface class Base; parameter SIZE = 64; endclass",
+        "interface class E1 extends Base; endclass",
+        "interface class E2 extends Base; endclass",
+        "interface class E3 extends E1, E2; endclass",
+    ]));
+    // One specialization written in different ways is one interface class.
+    // `int` is `bit signed [31:0]` (§6.11.2), and `#(0)` and `#(2)` are one
+    // for a parameter of type `bit` (§6.20.2).
+    for (parameter, first, second) in [
+        ("int W = 8", "", "#(8)"),
+        ("int W = 8", "#(8)", "#(4 + 4)"),
+        ("W = 8", "#(.W(8))", "#(8)"),
+        ("bit W = 0", "#(0)", "#(2)"),
+        ("bit V = 0, W = 0", "#(.W(0))", "#(.W(2))"),
+        ("type T = int", "", "#(int)"),
+        ("type T = logic", "#(reg)", "#(logic)"),
+        ("type T = int", "#(bit signed [31:0])", "#(int)"),
+    ] {
+        clean(&interface_classes(&[
+            &format!("interface class Base #({parameter}); typedef int t; endclass"),
+            &format!("interface class E1 extends Base{first}; endclass"),
+            &format!("interface class E2 extends Base{second}; endclass"),
+            "interface class E3 extends E1, E2; endclass",
+        ]));
+    }
+    // A generic class passes its own parameter on: which specialization
+    // that is, its declaration does not say.
+    clean(&interface_classes(&[
+        "interface class Base #(type T = int); typedef T t; endclass",
+        "interface class E1 #(type U = int) extends Base#(U); endclass",
+        "interface class E2 #(type U = bit) extends E1#(U), Base#(bit); endclass",
+    ]));
+    // A default is not the specialization: an override makes these one.
+    clean(&interface_classes(&[
+        "interface class Base #(type T = int); typedef T t; endclass",
+        "interface class E1 #(type U = int) extends Base#(U); endclass",
+        "interface class E2 #(type U = int) extends E1#(U), Base#(bit); endclass",
+    ]));
+}
+
+#[test]
+fn different_specializations_of_an_interface_class_collide() {
+    // §8.26.6.3: there is no diamond between different specializations.
+    // The parameter of the interface class collides as its type does.
+    for (parameter, name, first, second) in [
+        ("type T = int", "T", "#(bit)", "#(logic)"),
+        ("type T = int", "T", "", "#(bit)"),
+        ("int W = 8", "W", "#(4)", ""),
+        ("W = 8", "W", "#(.W(4))", "#(.W(5))"),
+        ("int W = 8", "W", "#(4 + 4)", "#(4 * 4)"),
+    ] {
+        reports(
+            &interface_classes(&[
+                &format!("interface class Base #({parameter}); typedef int t; endclass"),
+                &format!("interface class E1 extends Base{first}; endclass"),
+                &format!("interface class E2 extends Base{second}; endclass"),
+                "interface class E3 extends E1, E2; endclass",
+            ]),
+            &[
+                &format!("`E3` inherits `{name}` from two specializations"),
+                "`E3` inherits `t` from two specializations of interface class `Base`, and declares no parameter or type `t` to override them (§8.26.6.2, §8.26.6.3)",
+            ],
+        );
+    }
+    // What the inheriting class gives through a parameter is told apart.
+    reports(
+        &interface_classes(&[
+            "interface class Base #(type T = int); typedef T t; endclass",
+            "interface class E1 #(type U = int) extends Base#(U); endclass",
+            "interface class E2 extends E1#(bit), Base#(logic); endclass",
+        ]),
+        &["`E2` inherits `T`", "`E2` inherits `t`"],
+    );
+}
+
+/// A diamond of `Base` through `E1` and `E2`, after `declarations`, each way
+/// writing what it gives the parameter of the base. Fails with the program
+/// unless its diagnostics are one for each fragment of `expected`, each
+/// containing its fragment.
+fn specializations_apart(
+    declarations: &str,
+    parameter: &str,
+    first: &str,
+    second: &str,
+    expected: &[&str],
+) {
+    let program = format!(
+        "{declarations}\ninterface class Base #({parameter}); typedef int t; endclass\ninterface class E1 extends Base{first}; endclass\ninterface class E2 extends Base{second}; endclass\ninterface class E3 extends E1, E2; endclass\nmodule top; endmodule\n"
+    );
+    let design = resolve(&program);
+    let rendered = rendered(&design);
+    assert!(
+        rendered.len() == expected.len()
+            && rendered
+                .iter()
+                .zip(expected)
+                .all(|(line, fragment)| line.contains(fragment)),
+        "given {first} and {second}:\n{}",
+        design.render()
+    );
+}
+
+#[test]
+fn specializations_are_told_apart_through_a_typedef_a_class_and_a_dimensioned_type() {
+    // §8.26.6.3: there is no diamond between specializations that differ in
+    // what a parameter is given, by whichever way it is written: through a
+    // typedef, which is another name of its type (§6.18), a class with what
+    // it is given (§8.25.1), or a type with dimensions.
+    let apart = [
+        (
+            "typedef int TI; typedef bit TB;",
+            "type T = int",
+            "T",
+            "#(TI)",
+            "#(TB)",
+        ),
+        ("typedef int TI;", "type T = int", "T", "#(TI)", "#(bit)"),
+        (
+            "typedef int TI; typedef TI TA; typedef bit TB;",
+            "type T = int",
+            "T",
+            "#(TA)",
+            "#(TB)",
+        ),
+        (
+            "package pk; typedef int TI; typedef bit TB; endpackage",
+            "type T = int",
+            "T",
+            "#(pk::TI)",
+            "#(pk::TB)",
+        ),
+        (
+            "class C; endclass\nclass D; endclass",
+            "type T = int",
+            "T",
+            "#(C)",
+            "#(D)",
+        ),
+        ("class C; endclass", "type T = int", "T", "#(C)", "#(int)"),
+        (
+            "class C #(type X = int); endclass",
+            "type T = int",
+            "T",
+            "#(C #(bit))",
+            "#(C #(logic))",
+        ),
+        (
+            "class C #(type X = int); endclass\ntypedef C #(bit) CB; typedef C #(logic) CL;",
+            "type T = int",
+            "T",
+            "#(CB)",
+            "#(CL)",
+        ),
+        (
+            "class C; endclass\nclass D; endclass\ntypedef C CA; typedef D CB;",
+            "type T = int",
+            "T",
+            "#(CA)",
+            "#(CB)",
+        ),
+        ("", "type T = int", "T", "#(logic [1:0])", "#(logic)"),
+        ("", "type T = int", "T", "#(logic [1:0])", "#(logic [3:0])"),
+        ("", "type T = int", "T", "#(logic [1:0])", "#(bit [1:0])"),
+        // The bounds of a range are part of the type, which `$left` and
+        // `$right` read (§7.4, §7.5).
+        ("", "type T = int", "T", "#(logic [1:0])", "#(logic [0:1])"),
+        (
+            "typedef logic [1:0] L2; typedef logic [3:0] L4;",
+            "type T = int",
+            "T",
+            "#(L2)",
+            "#(L4)",
+        ),
+        (
+            "typedef int IA2 [2]; typedef int IA3 [3];",
+            "type T = int",
+            "T",
+            "#(IA2)",
+            "#(IA3)",
+        ),
+        (
+            "typedef int IA [1:0]; typedef int IB [0:1];",
+            "type T = int",
+            "T",
+            "#(IA)",
+            "#(IB)",
+        ),
+        (
+            "typedef int IA2 [2];",
+            "type T = int",
+            "T",
+            "#(IA2)",
+            "#(int)",
+        ),
+        (
+            "typedef struct {int a;} s1; typedef struct {int a;} s2;",
+            "type T = int",
+            "T",
+            "#(s1)",
+            "#(s2)",
+        ),
+        (
+            "typedef enum {A1, A2} e1; typedef enum {B1, B2} e2;",
+            "type T = int",
+            "T",
+            "#(e1)",
+            "#(e2)",
+        ),
+        // `int` is two-state and `integer` four-state (§6.11.2).
+        ("", "type T = int", "T", "#(int)", "#(integer)"),
+        ("", "real R = 1.0", "R", "#(1.5)", "#(2.5)"),
+        ("", "string S = \"a\"", "S", "#(\"a\")", "#(\"b\")"),
+        (
+            "parameter int P = 4;\npackage pk; parameter int Q = 5; endpackage",
+            "int W = 8",
+            "W",
+            "#(P)",
+            "#(pk::Q)",
+        ),
+    ];
+    for (declarations, parameter, name, first, second) in apart {
+        specializations_apart(
+            declarations,
+            parameter,
+            first,
+            second,
+            &[
+                &format!("`E3` inherits `{name}` from two specializations of interface class `Base`, and declares no parameter or type `{name}` to override them (§8.26.6.2, §8.26.6.3)"),
+                "`E3` inherits `t` from two specializations of interface class `Base`, and declares no parameter or type `t` to override them (§8.26.6.2, §8.26.6.3)",
+            ],
+        );
+    }
+
+    // One type written in different ways is one specialization.
+    let one = [
+        ("typedef int TI;", "type T = int", "#(TI)", "#(int)"),
+        (
+            "typedef int TI; typedef TI TA;",
+            "type T = int",
+            "#(TI)",
+            "#(TA)",
+        ),
+        (
+            "package pk; class C; endclass typedef C CA; endpackage\nimport pk::C;",
+            "type T = int",
+            "#(C)",
+            "#(pk::CA)",
+        ),
+        (
+            "class C #(type X = int); endclass",
+            "type T = int",
+            "#(C)",
+            "#(C #(int))",
+        ),
+        (
+            "class C #(type X = int); endclass",
+            "type T = int",
+            "#(C #(.X(bit)))",
+            "#(C #(bit))",
+        ),
+        ("", "type T = int", "#(logic [1:0])", "#(reg [1:0])"),
+        (
+            "typedef logic [1:0] L2; typedef logic [1:0] L2b;",
+            "type T = int",
+            "#(L2)",
+            "#(L2b)",
+        ),
+        (
+            "typedef int IA2 [2]; typedef int IA2b [2];",
+            "type T = int",
+            "#(IA2)",
+            "#(IA2b)",
+        ),
+        (
+            "typedef struct {int a;} s1; typedef s1 s2;",
+            "type T = int",
+            "#(s1)",
+            "#(s2)",
+        ),
+        (
+            "typedef enum {A1, A2} e1; typedef e1 e2;",
+            "type T = int",
+            "#(e1)",
+            "#(e2)",
+        ),
+    ];
+    for (declarations, parameter, first, second) in one {
+        specializations_apart(declarations, parameter, first, second, &[]);
+    }
+}
+
+#[test]
+fn a_type_parameter_of_the_element_an_interface_class_is_declared_in_tells_nothing_apart() {
+    // Each instantiation of the element gives its type parameter a type
+    // (§6.20.3), and the declaration is read before any does: a base given
+    // the parameter is not told from a base given a type, so no
+    // instantiation that makes the two one is refused. The instantiation is
+    // read after, so one that makes them two is reported in it.
+    let in_module = |first: &str, second: &str, given: &str| {
+        resolve(&format!(
+            "interface class Base #(type T = int); typedef int t; endclass\nmodule m #(type P = int);\n  interface class E1 extends Base{first}; endclass\n  interface class E2 extends Base{second}; endclass\n  interface class E3 extends E1, E2; endclass\nendmodule\nmodule top; m #(.P({given})) u(); endmodule\n"
+        ))
+    };
+    clean(&in_module("#(P)", "#(bit)", "bit"));
+    clean(&in_module("#(P)", "#(P)", "logic"));
+    // `P` given `logic` makes `Base#(P)` another specialization than
+    // `Base#(bit)`, and `E3` inherits `T` from both.
+    reports(
+        &in_module("#(P)", "#(bit)", "logic"),
+        &[
+            "5:19: error: interface class `E3` inherits `T` from two specializations of interface class `Base`, and declares no parameter or type `T` to override them (§8.26.6.2, §8.26.6.3)",
+            "5:19: error: interface class `E3` inherits `t` from two specializations of interface class `Base`, and declares no parameter or type `t` to override them (§8.26.6.2, §8.26.6.3)",
+        ],
+    );
+    // An interface's own parameter stays unbound when reading its enclosing
+    // module. Equal instance bindings share a reading; distinct ones still
+    // select distinct bases.
+    reports(
+        &resolve(
+            "interface class Base #(type T=int); endclass
+module m #(type P=int);
+  interface class B #(type U=int) extends Base#(P), Base#(bit); endclass
+endmodule
+module top; m #(bit) a(); m #(bit) b(); m #(logic) c(); m #(logic) d(); endmodule",
+        ),
+        &["3:19: error: interface class `B` inherits `T` from two specializations"],
+    );
+    // Two types written in the clause are told apart, whatever the
+    // instantiation gives the parameter.
+    reports(
+        &in_module("#(int)", "#(bit)", "bit"),
+        &[
+            "`E3` inherits `T` from two specializations of interface class `Base`, and declares no parameter or type `T` to override them (§8.26.6.2, §8.26.6.3)",
+            "`E3` inherits `t` from two specializations of interface class `Base`, and declares no parameter or type `t` to override them (§8.26.6.2, §8.26.6.3)",
+        ],
+    );
+}
+
+#[test]
+fn instance_value_parameters_reach_every_path_to_an_interface_base() {
+    for extra in ["", ", type Unused=bit"] {
+        for (intermediate, bases) in [
+            ("", "Base#(P), Base#(0)"),
+            (
+                "interface class L extends Base#(P); endclass
+              interface class R extends Base#(0); endclass",
+                "L, R",
+            ),
+        ] {
+            let program = |value| {
+                resolve(&format!(
+                    "interface class Base #(int V=0); typedef int t; endclass
+                 module m #(int P=7{extra});
+                   {intermediate}
+                   interface class E extends {bases}; endclass
+                 endmodule
+                 module top; m #({value}) u(); endmodule"
+                ))
+            };
+            clean(&program(0));
+            reports(
+                &program(1),
+                &[
+                    "interface class `E` inherits `V` from two specializations",
+                    "interface class `E` inherits `t` from two specializations",
+                ],
+            );
+        }
+    }
+}
+
+#[test]
+fn a_collision_that_arises_in_one_specialization_of_a_generic_interface_class_is_reported_at_that_class(
+) {
+    // §8.26.6.2, §8.26.6.3: `B#(logic)` extends two specializations of `Base`
+    // and inherits `T` from both, so `B` shall override `T`. `B#(bit)` extends
+    // one and inherits it once. The declaration of the generic class does not
+    // say which specializations the design uses, so the collision is read
+    // where a class extends one that has it, and reported at `B` once.
+    let bases = [
+        "interface class Base #(type T = int); typedef int t; endclass",
+        "interface class B #(type U = int) extends Base#(U), Base#(bit); endclass",
+    ];
+    let collision = [
+        "2:17: error: interface class `B` inherits `T` from two specializations of interface class `Base`, and declares no parameter or type `T` to override them (§8.26.6.2, §8.26.6.3)",
+        "2:17: error: interface class `B` inherits `t` from two specializations of interface class `Base`, and declares no parameter or type `t` to override them (§8.26.6.2, §8.26.6.3)",
+    ];
+    reports(
+        &interface_classes(&[
+            bases[0],
+            bases[1],
+            "interface class C extends B#(logic); endclass",
+        ]),
+        &collision,
+    );
+    // The specialization that extends one specialization of `Base` is legal,
+    // and so is the generic class before a class extends one that is not.
+    clean(&interface_classes(&[
+        bases[0],
+        bases[1],
+        "interface class C extends B#(bit); endclass",
+    ]));
+    clean(&interface_classes(&[bases[0], bases[1]]));
+    // A default is no specialization: `extends B` gives `U` the default.
+    reports(
+        &interface_classes(&[bases[0], bases[1], "interface class C extends B; endclass"]),
+        &[
+            "`B` inherits `T` from two specializations",
+            "`B` inherits `t` from two specializations",
+        ],
+    );
+    // Read through each generic class between.
+    reports(
+        &interface_classes(&[
+            bases[0],
+            bases[1],
+            "interface class C #(type V = int) extends B#(V); endclass",
+            "interface class D extends C#(logic); endclass",
+        ]),
+        &collision,
+    );
+    // Once, for two specializations the design uses; the class that extends
+    // both inherits the names from two specializations of each (§8.26.6.3).
+    reports(
+        &interface_classes(&[
+            bases[0],
+            bases[1],
+            "interface class C #(type V = int) extends B#(V); endclass",
+            "interface class D extends C#(logic), C#(int); endclass",
+        ]),
+        &[
+            "2:17: error: interface class `B` inherits `T` from two specializations",
+            "2:17: error: interface class `B` inherits `t` from two specializations",
+            "4:17: error: interface class `D` inherits `T` from two specializations of interface class `Base`",
+            "4:17: error: interface class `D` inherits `U` from two specializations of interface class `B`",
+            "4:17: error: interface class `D` inherits `V` from two specializations of interface class `C`",
+            "4:17: error: interface class `D` inherits `t` from two specializations of interface class `Base`",
+        ],
+    );
+    // What `B` declares of the name overrides the collision.
+    clean(&interface_classes(&[
+        bases[0],
+        "interface class B #(type U = int) extends Base#(U), Base#(bit); typedef U T; typedef int t; endclass",
+        "interface class C extends B#(logic); endclass",
+    ]));
+}
+
+/// The two reports of a collision in `B#(logic)`, a specialization of
+/// `interface class B #(type U = int) extends Base#(U), Base#(bit)`, at the
+/// name of `B` on line 2.
+const USED_SPECIALIZATION_COLLISION: [&str; 2] = [
+    "2:17: error: interface class `B` inherits `T` from two specializations of interface class `Base`, and declares no parameter or type `T` to override them (§8.26.6.2, §8.26.6.3)",
+    "2:17: error: interface class `B` inherits `t` from two specializations of interface class `Base`, and declares no parameter or type `t` to override them (§8.26.6.2, §8.26.6.3)",
+];
+
+/// A design of `Base` and `B`, the two interface classes of
+/// `USED_SPECIALIZATION_COLLISION`, followed by `items`.
+fn with_specialization_collision(items: &str) -> Design {
+    resolve(&format!(
+        "interface class Base #(type T = int); typedef int t; endclass\ninterface class B #(type U = int) extends Base#(U), Base#(bit); endclass\n{items}\n"
+    ))
+}
+
+#[test]
+fn a_collision_in_a_specialization_of_an_interface_class_is_read_where_the_design_uses_it() {
+    // §8.26.6.2, §8.26.6.3: `B#(logic)` inherits `T` from two
+    // specializations of `Base` and shall override it, whoever names that
+    // specialization. The declaration of the generic class does not say
+    // which specializations the design uses, so the collision is read
+    // where one is used, and reported at `B` once, as it is where a class
+    // extends it.
+    let in_top =
+        |body: &str| with_specialization_collision(&format!("module top; {body} endmodule"));
+    // A handle names the specialization, and a handle of the default one
+    // does, as `extends B` does. Two that have the collision report it once.
+    for body in ["B#(logic) b;", "B b;", "B#(logic) a; B#(reg) b;"] {
+        reports(&in_top(body), &USED_SPECIALIZATION_COLLISION);
+    }
+    clean(&in_top("B#(bit) b;"));
+    // A typedef, a handle declared in a class and one declared in a package
+    // name it.
+    reports(
+        &with_specialization_collision("typedef B#(logic) BL;"),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+    reports(
+        &with_specialization_collision("class C; B#(logic) b; endclass"),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+    reports(
+        &with_specialization_collision("package pk; B#(logic) b; endpackage"),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+    // A typed constructor call names it, beside its own refusal (§8.26.5).
+    reports(
+        &in_top("initial begin void'(B#(logic)::new()); end"),
+        &[
+            USED_SPECIALIZATION_COLLISION[0],
+            USED_SPECIALIZATION_COLLISION[1],
+            "`B#(logic)::new` constructs an object of the interface class `B`; an object of an interface class shall not be constructed (§8.26.5, §8.8)",
+        ],
+    );
+    // Once, where a class extends the specialization and a handle names it.
+    reports(
+        &with_specialization_collision(
+            "interface class C extends B#(logic); endclass\nmodule top; B#(logic) b; endmodule",
+        ),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+    // The specialization of a generic class names it: read in each one the
+    // design uses.
+    let generic = "class C #(type V = int); B#(V) b; endclass";
+    reports(
+        &with_specialization_collision(&format!("{generic}\nmodule top; C#(logic) c; endmodule")),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+    clean(&with_specialization_collision(&format!(
+        "{generic}\nmodule top; C#(bit) c; endmodule"
+    )));
+    // Once, where the design uses both.
+    reports(
+        &with_specialization_collision(&format!(
+            "{generic}\nmodule top; C#(logic) a; C#(bit) b; endmodule"
+        )),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+    // What `B` declares of the name overrides the collision.
+    clean(&resolve(
+        "interface class Base #(type T = int); typedef int t; endclass\ninterface class B #(type U = int) extends Base#(U), Base#(bit); typedef U T; typedef int t; endclass\nmodule top; B#(logic) b; endmodule\n",
+    ));
+}
+
+#[test]
+fn a_specialization_an_implements_clause_names_is_read_in_each_specialization_of_its_class() {
+    // §8.26.6.2, §8.26.6.3: what an `implements` clause names is a
+    // specialization of the interface class, whose collision is its own,
+    // read where the clause is. A generic class names one specialization
+    // per its own, so nothing is read until the design uses one, and a class
+    // in a module with a type parameter names one per instantiation
+    // (§6.20.3).
+    reports(
+        &with_specialization_collision(
+            "class D implements B#(logic); endclass\nmodule top; endmodule",
+        ),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+    clean(&with_specialization_collision(
+        "class D implements B#(bit); endclass\nmodule top; endmodule",
+    ));
+    // A virtual class implements it alike, and a subclass through its base.
+    reports(
+        &with_specialization_collision(
+            "virtual class D implements B#(logic); endclass\nmodule top; endmodule",
+        ),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+    reports(
+        &with_specialization_collision(
+            "class D implements B#(logic); endclass\nclass E extends D; endclass\nmodule top; E e; endmodule",
+        ),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+    let generic = "class D #(type V = int) implements B#(V); endclass";
+    clean(&with_specialization_collision(generic));
+    reports(
+        &with_specialization_collision(&format!("{generic}\nmodule top; D#(logic) d; endmodule")),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+    clean(&with_specialization_collision(&format!(
+        "{generic}\nmodule top; D#(bit) d; endmodule"
+    )));
+    let in_module = |given: &str| {
+        with_specialization_collision(&format!(
+            "module m #(type P = int); class D implements B#(P); endclass endmodule\nmodule top; m #(.P({given})) u(); endmodule"
+        ))
+    };
+    reports(&in_module("logic"), &USED_SPECIALIZATION_COLLISION);
+    clean(&in_module("bit"));
+}
+
+#[test]
+fn a_type_reference_discovers_its_class_operand_in_the_use_site_scope() {
+    for item in [
+        "typedef type(B#(T)) Alias; Alias h;",
+        "type(B#(T)) h;",
+        "class D implements W#(type(B#(T))); endclass",
+    ] {
+        let program = |ty| {
+            with_specialization_collision(&format!(
+                "interface class W #(type X=int); endclass
+             module m #(type T=bit); {item} endmodule
+             module top; m #({ty}) u(); endmodule"
+            ))
+        };
+        clean(&program("bit"));
+        reports(&program("logic"), &USED_SPECIALIZATION_COLLISION);
+    }
+    reports(
+        &with_specialization_collision("module top; type(B) h; endmodule"),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+    // The class operand is also the type supplied to the formal. Forwarding
+    // that formal can select a different interface specialization.
+    reports(
+        &with_specialization_collision(
+            "class Leaf #(type X=int); endclass
+             class D #(type X=bit) implements B#(X); endclass
+             module top; D#(type(Leaf#(bit))) d; endmodule",
+        ),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+}
+
+#[test]
+fn every_implements_entry_selects_its_own_specialization() {
+    for interfaces in ["B#(bit), B#(logic)", "B#(logic), B#(bit)"] {
+        reports(
+            &with_specialization_collision(&format!("class D implements {interfaces}; endclass")),
+            &USED_SPECIALIZATION_COLLISION,
+        );
+    }
+}
+
+#[test]
+fn additional_bases_of_an_interface_keep_each_specialization() {
+    for bases in ["Base#(bit), Base#(logic)", "Base#(logic), Base#(bit)"] {
+        let design = interface_classes(&[
+            "interface class Base #(type T=int); endclass",
+            "interface class Tag; endclass",
+            &format!("interface class B extends Tag, {bases}; endclass"),
+        ]);
+        reports(
+            &design,
+            &["3:17: error: interface class `B` inherits `T` from two specializations"],
+        );
+    }
+}
+
+#[test]
+fn an_implemented_interface_discovers_specializations_in_its_actuals_and_body() {
+    for (body, actual) in [("", "B#(V)"), ("typedef B#(X) Alias;", "V")] {
+        let classes = format!(
+            "interface class W #(type X=int); {body} endclass\n\
+             class D #(type V=int) implements W#({actual}); endclass"
+        );
+        clean(&with_specialization_collision(&classes));
+        clean(&with_specialization_collision(&format!(
+            "{classes}\nmodule top; D#(bit) d; endmodule"
+        )));
+        reports(
+            &with_specialization_collision(&format!(
+                "{classes}\nmodule top; D#(logic) d; endmodule"
+            )),
+            &USED_SPECIALIZATION_COLLISION,
+        );
+        let concrete = format!(
+            "interface class W #(type X=int); {body} endclass\n\
+             class D implements W#({}); endclass",
+            actual.replace('V', "logic"),
+        );
+        reports(
+            &with_specialization_collision(&concrete),
+            &USED_SPECIALIZATION_COLLISION,
+        );
+    }
+}
+
+#[test]
+fn implemented_interfaces_use_the_inherited_and_enclosing_class_arguments() {
+    for class in [
+        "class Parent #(type X=bit); endclass\nclass D extends Parent#(V) implements B#(X); endclass",
+        "class Outer #(type X=bit); class D implements B#(X); endclass endclass\nmodule top; Outer#(V) o; endmodule",
+    ] {
+        reports(&with_specialization_collision(&class.replace('V', "logic")), &USED_SPECIALIZATION_COLLISION);
+        clean(&with_specialization_collision(&class.replace('V', "bit")));
+    }
+}
+
+#[test]
+fn a_net_of_a_user_defined_nettype_is_declared_with_its_name() {
+    // §6.6.7: a nettype name declares a net, through another name of it,
+    // a package or an import, with a delay (§A.2.1.3) and as a port. Both
+    // references reject `nettype`, so the standard alone decides.
+    let program = "package p;\n\
+                   \x20 nettype logic pt;\n\
+                   endpackage\n\
+                   module top;\n\
+                   \x20 import p::*;\n\
+                   \x20 logic a, d;\n\
+                   \x20 nettype logic nt;\n\
+                   \x20 nettype nt alias_nt;\n\
+                   \x20 nt n, m = a, arr [2];\n\
+                   \x20 alias_nt k;\n\
+                   \x20 p::pt q;\n\
+                   \x20 pt r;\n\
+                   \x20 nt #5 d1, d2 = a;\n\
+                   \x20 nt #d d3;\n\
+                   \x20 nt #(d) d4;\n\
+                   \x20 p::pt #5 d5;\n\
+                   \x20 assign n = k;\n\
+                   \x20 assign arr[1] = d5;\n\
+                   endmodule\n\
+                   module ansi import p::*; (input pt i, output pt o, inout pt io);\n\
+                   \x20 assign o = i;\n\
+                   endmodule\n\
+                   module old(i, o, io);\n\
+                   \x20 import p::*;\n\
+                   \x20 input i; output o; inout io;\n\
+                   \x20 pt i; pt o; pt io;\n\
+                   endmodule\n";
+    let design = resolve(program);
+    clean(&design);
+    let top = element(&design, "top");
+    for name in ["n", "m", "arr", "k", "q", "r", "d1", "d2", "d3", "d5"] {
+        assert_eq!(declared(&design, top, name), SymbolKind::Net, "{name}");
+    }
+}
+
+#[test]
+fn a_member_of_a_net_is_read_from_the_data_type_of_its_nettype() {
+    let program = "module top;\n\
+                   \x20 typedef struct { logic f; } s_t;\n\
+                   \x20 nettype s_t st;\n\
+                   \x20 nettype struct { logic g; } at;\n\
+                   \x20 nettype st again;\n\
+                   \x20 st s, s2; at a; again b;\n\
+                   \x20 logic x;\n\
+                   \x20 assign x = s.f ^ s2.f ^ a.g ^ b.f;\n\
+                   endmodule\n";
+    clean(&resolve(program));
+    one_error(
+        &resolve(&program.replace("b.f;", "b.zz;")),
+        &["has no member `zz`"],
+    );
+    one_error(
+        &resolve(&program.replace("b.f;", "st.f;")),
+        &["names a net type and no object"],
+    );
+}
+
+#[test]
+fn a_nettype_name_is_not_a_data_type() {
+    // A net declaration and a net port alone take a nettype (§A.2.1.3,
+    // §A.2.2.1).
+    for written in [
+        "var nt v;",
+        "typedef nt t;",
+        "wire nt w;",
+        "const nt c = 0;",
+        "initial begin nt z; end",
+        "function nt f(); endfunction",
+        "function void f(nt a); endfunction",
+        "struct { nt m; } s;",
+        "class K; nt m; endclass",
+        "class C #(type T = nt); endclass",
+        "sub #(.T(nt)) u();",
+        "localparam type U = nt;",
+    ] {
+        let program = format!(
+            "module top;\n\
+             \x20 nettype logic nt;\n\
+             \x20 {written}\n\
+             endmodule\n\
+             module sub #(parameter type T = int) (); endmodule\n"
+        );
+        let design = resolve(&program);
+        one_error(&design, &["t.sv:3:", "`nt` is a net type, not a type"]);
+    }
+    one_error(
+        &resolve(
+            "package p; nettype logic nt; endpackage\n\
+             module top; var p::nt v; endmodule\n",
+        ),
+        &["`nt` is a net type, not a type"],
+    );
+}
+
+#[test]
+fn a_nettype_name_is_not_a_value() {
+    let program = |item: &str| {
+        format!(
+            "package p; nettype logic nt; nettype logic pt; endpackage\n\
+             module top;\n\
+             \x20 nettype logic nt;\n\
+             \x20 logic x;\n\
+             \x20 {item}\n\
+             endmodule\n\
+             module sub (input a); endmodule\n"
+        )
+    };
+    for written in [
+        "assign x = nt;",
+        "assign nt = x;",
+        "initial nt = 1;",
+        "initial force nt = 1;",
+        "initial nt++;",
+        "initial x = nt[0];",
+        "initial $display(nt);",
+        "initial @(nt);",
+        "initial -> nt;",
+        "initial nt();",
+        "sub u(.a(nt));",
+        "initial $display($bits(nt));",
+        "localparam int P = $bits(nt);",
+        "logic [$bits(nt)-1:0] v;",
+        "initial $display($dimensions(nt));",
+        "initial $display($left(nt));",
+        "initial x = nt'(x);",
+        "initial $display($bits(type(nt)));",
+        "var type(nt) v;",
+    ] {
+        let design = resolve(&program(written));
+        one_error(&design, &["t.sv:5:", "`nt` is a net type, not a value"]);
+    }
+    for (written, name) in [
+        ("nettype nt al; assign x = al;", "al"),
+        ("assign x = p::nt;", "nt"),
+        ("import p::*; assign x = pt;", "pt"),
+        ("import p::pt; assign x = pt;", "pt"),
+        ("assign x = top.nt;", "nt"),
+    ] {
+        let expected = format!("`{name}` is a net type, not a value");
+        one_error(&resolve(&program(written)), &[&expected]);
+    }
+    for written in [
+        "nettype nt other; other n;",
+        "import p::pt; export p::pt; pt n;",
+        "initial begin logic nt; nt = 1; x = nt; end",
+        "typedef logic t; var type(t) v; initial x = $bits(t) + t'(x) + $bits(type(x));",
+    ] {
+        let design = resolve(&program(written));
+        assert!(
+            design.diagnostics().is_empty(),
+            "{written}: {:?}",
+            design.diagnostics()
+        );
+    }
+}
+
+#[test]
+fn a_net_of_a_nettype_takes_one_delay_and_no_packed_dimension() {
+    let program = |item: &str| {
+        format!(
+            "module top;\n\
+             \x20 nettype logic nt;\n\
+             \x20 typedef logic t;\n\
+             \x20 {item}\n\
+             endmodule\n\
+             module sub; endmodule\n"
+        )
+    };
+    for (item, expected) in [
+        ("nt [3:0] n;", "takes no packed dimension"),
+        ("nt #(1, 2) n;", "takes one delay"),
+        ("nt #(.a(1)) n;", "takes one delay"),
+        ("nt #(absent) n;", "`absent` is not declared"),
+        ("nt #absent n;", "`absent` is not declared"),
+        ("t #5 n;", "`t` is not a net type"),
+        (
+            "sub #5 u;",
+            "instantiated without a list of port connections",
+        ),
+    ] {
+        one_error(&resolve(&program(item)), &[expected]);
+    }
+}
+
+#[test]
+fn the_resolution_function_of_a_nettype_is_a_declared_function() {
+    // §6.6.7: `with` names a function, a static one when it is a method.
+    let program = |item: &str| {
+        format!(
+            "package p;\n\
+             \x20 function automatic logic res(input logic d[]); return d[0]; endfunction\n\
+             \x20 class C;\n\
+             \x20   static function logic s(input logic d[]); return d[0]; endfunction\n\
+             \x20   function logic o(input logic d[]); return d[0]; endfunction\n\
+             \x20 endclass\n\
+             endpackage\n\
+             module top;\n\
+             \x20 function automatic logic mine(input logic d[]); return d[0]; endfunction\n\
+             \x20 task tk; endtask\n\
+             \x20 logic v;\n\
+             \x20 nettype logic base;\n\
+             \x20 {item}\n\
+             endmodule\n"
+        )
+    };
+    for item in [
+        "nettype logic nt with mine;",
+        "nettype logic nt with p::res;",
+        "nettype logic nt with p::C::s;",
+        "import p::*; nettype logic nt with res;",
+        "nettype logic nt with later; function automatic logic later(input logic d[]); return 0; endfunction",
+    ] {
+        clean(&resolve(&program(item)));
+    }
+    for (item, expected) in [
+        ("nettype logic nt with absent;", "`absent` is not declared"),
+        (
+            "nettype logic nt with p::absent;",
+            "`absent` is not exported by package `p`",
+        ),
+        ("nettype logic nt with tk;", "`tk` is a task"),
+        ("nettype logic nt with v;", "`v` is a variable"),
+        ("nettype logic nt with p::C::o;", "not static"),
+        ("nettype base nt with mine;", "takes no resolution function"),
+    ] {
+        one_error(&resolve(&program(item)), &[expected]);
+    }
+}
+
+#[test]
+fn a_component_of_a_virtual_interface_does_not_drive_a_nettype_net() {
+    // §25.9: in a net declaration assignment and a continuous assignment.
+    for item in [
+        "nt n = vif.a;",
+        "nt n; assign n = vif.a;",
+        "nt #5 n = vif.a;",
+    ] {
+        let program = format!(
+            "interface ifc; logic a; endinterface\n\
+             module top;\n\
+             \x20 virtual ifc vif;\n\
+             \x20 nettype logic nt;\n\
+             \x20 {item}\n\
+             endmodule\n"
+        );
+        one_error(
+            &resolve(&program),
+            &["`a`", "continuous assignment (§25.9)"],
+        );
+    }
+}
+
+#[test]
+fn the_delay_of_a_nettype_net_is_read_as_one_delay_value() {
+    let program = |item: &str| {
+        format!(
+            "package p; parameter d = 1; endpackage\n\
+             module top; timeunit 1ns; timeprecision 1ps;\n\
+             \x20 nettype logic nt;\n\
+             \x20 typedef logic t;\n\
+             \x20 {item}\n\
+             endmodule\n"
+        )
+    };
+    for item in [
+        "nt #5ns n;",
+        "nt #1.5ns n, m;",
+        "nt #p::d n;",
+        "nt #(1:2:3) n;",
+        "nt #(5ns) n;",
+    ] {
+        clean(&resolve(&program(item)));
+    }
+    for item in ["nt #(int) n;", "nt #($) n;", "nt #() n;", "nt #(1) #2 n;"] {
+        one_error(&resolve(&program(item)), &["takes one delay"]);
+    }
+}
+
+#[test]
+fn a_specialized_class_scope_is_read_for_a_resolution_function() {
+    let program = |function: &str| {
+        format!(
+            "class C #(type T = logic);\n\
+             \x20 static function T s(input T d[]); return d[0]; endfunction\n\
+             \x20 function T o(input T d[]); return d[0]; endfunction\n\
+             endclass\n\
+             module top; nettype logic nt with C#(logic)::{function}; endmodule\n"
+        )
+    };
+    clean(&resolve(&program("s")));
+    one_error(
+        &resolve(&program("missing")),
+        &["`missing` is not declared"],
+    );
+    one_error(&resolve(&program("o")), &["not static"]);
+}
+
+#[test]
+fn a_virtual_interface_does_not_name_a_net_type() {
+    for item in ["virtual interface nt v;", "virtual nt v;"] {
+        let program = format!("module top; nettype logic nt; {item} endmodule\n");
+        one_error(
+            &resolve(&program),
+            &["`nt` is a net type, not an interface"],
+        );
+    }
+}
+
+#[test]
+fn a_split_port_and_its_nettype_declaration_stand_in_either_order() {
+    for direction in ["input", "output", "inout"] {
+        for items in [
+            format!("{direction} i; nt i;"),
+            format!("nt i; {direction} i;"),
+        ] {
+            let program = format!("module top(i); nettype logic nt; {items} endmodule\n");
+            let design = resolve(&program);
+            clean(&design);
+        }
+    }
+    for items in ["output n; nt n = v.a;", "nt n = v.a; output n;"] {
+        let program = format!(
+            "interface ifc; logic a; endinterface\n\
+             module top(n); virtual ifc v; nettype logic nt; {items} endmodule\n"
+        );
+        one_error(&resolve(&program), &["continuous assignment (§25.9)"]);
+    }
+    // A type that is no net type does not declare the net of an input.
+    for items in ["input i; t i;", "t i; input i;"] {
+        let program = format!("module top(i); typedef logic t; {items} endmodule\n");
+        one_error(&resolve(&program), &["`i` is already declared"]);
+    }
 }

@@ -10,8 +10,178 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-29
+
+- **Issue #1262** (closed): Check the extended VCD writer against the text of IEEE 1800-2017 §21.7
+- **PR #1269**: evcd: check the extended VCD writer against IEEE 1800-2017 §21.7
+- **PR #1267**: typing: a method call on a type that has no methods is an error (#179)
+- **PR #1266**: names: leave what a called function writes out of the inferred sensitivity list (#180)
+- **Issue #1251** (closed): Name resolution refuses a net declared with a user-defined nettype (§6.6.7)
+- **PR #1260**: Resolve nets declared with a user-defined nettype (§6.6.7)
+- **PR #1265**: Resolve ranged enum literals in their declaring scope
+- **Issue #1257** (closed): Implement $urandom, $urandom_range and the seeding of process and object generators
+- **PR #1264**: random: add $urandom, $urandom_range and process/object generator seeding
+- **Issue #1259** (closed): Write extended VCD files for $dumpports
+- **PR #1263**: Write extended VCD files for $dumpports
+- **PR #1256**: names: report a type selected through an incomplete forward type
+- **Issue #1254** (closed): names: report virtual interface components in the implicit sensitivity list of always_comb and always_latch (§25.9)
+- **PR #1258**: feat(names): report virtual interface components in the inferred sensitivity lists of always_comb and always_latch (§25.9)
+- **Issue #1253** (closed): Use the shared reference build helper in the sformat differential test
+- **PR #1255**: Use the shared reference build helper in the sformat differential test
+- **Issue #1211** (closed): Evaluate negative timing check limits, timecheck conditions, the skew checks and $nochange
+- **PR #1250**: feat(timing): evaluate negative limits, timecheck conditions, skew checks and $nochange
+- **PR #1252**: names: report virtual interface components in procedural assign, force and always @* (#180)
+- **PR #1219**: typing: read string case equality; make mixed patterns and misplaced new errors (#179)
+- **Issue #1237** (closed): Implement $swrite, $sformat and $sformatf (including constant-expression $sformatf) with differential tests
+- **PR #1247**: format, typing: $swrite and $sformat destinations, and constant $sformatf
+- **Issue #1234** (closed): Share the saturating format number parser between scan and display
+- **PR #1246**: refactor(format): share decimal field parsing with scan
+- **PR #1244**: names: report virtual interface components in port and terminal connections (#180)
+- **Issue #1243** (closed): Confirm the §31.7 x-input rule for `!==` timing-check conditions against the standard
+- **PR #1249**: docs: quote the §31.7 x-input rule for timing-check conditions
+- **Issue #1224** (closed): Share one reference build-and-run helper among the display, scan, plusargs and memfile differential tests
+- **PR #1248**: test: share one reference build-and-run helper among six differential suites
+- **Issue #1240** (closed): Reuse the typing layer's value conversions in vpi_value
+- **PR #1245**: Reuse the typing layer's value conversions in vpi_value
+- **Issue #1203** (closed): Evaluate timing checks from event times, with the notifier toggle
+- **PR #1213**: Evaluate timing checks from event times, with the notifier toggle
+- **PR #1242**: chore(loom): resync installed Loom to v0.20.200
+- **PR #1241**: names: report virtual interface components outside procedural statements (#180)
+- **Issue #1197** (closed): Diagnose illegal tables of user-defined primitives (conflicting rows, all-x row with a known output)
+- **PR #1239**: Diagnose illegal tables of user-defined primitives (#1197)
+- **Issue #1232** (closed): Add a VPI handle table and a deterministic registry for cocotb's seven callback reasons
+- **PR #1238**: vpi: add a handle table and a deterministic callback registry
+- **Issue #1228** (closed): Convert simulation values to and from the VPI value formats
+- **PR #1233**: Convert simulation values to and from the VPI value formats
+- **PR #1236**: names: report non-static members in a static property initializer (#180)
+- **Issue #1206** (closed): Implement $random and the $dist_ functions with the algorithm of the standard
+- **PR #1217**: Implement explicitly seeded Verilog random distributions
+- **Issue #1198** (closed): Re-evaluate expressions that depend on a specparam an SDF LABEL annotates
+- **PR #1221**: Re-evaluate expressions that read a specparam an SDF LABEL annotates
+- **PR #1235**: chore(loom): resync installed Loom to v0.20.199
+- **Issue #1227** (closed): Add read-only object lookup over an elaborated design for the VPI layer
+- **PR #1230**: Add read-only VPI object lookup over an elaborated design
+- **Issue #1225** (closed): Resolve wand, wor, tri0, tri1, supply and trireg nets, not only plain wires
+- **PR #1229**: Resolve wand, wor, tri0, tri1, supply and trireg nets
+
+### 2026-12-28
+
+- **PR #1223**: syntax: report a closing label after an unnamed generate or clocking block
+- **Issue #1205** (closed): Evaluate the built-in gate and switch primitives on four-state inputs and strengths
+- **PR #1214**: Evaluate the built-in gate and switch primitives on four-state inputs and strengths
+- **Issue #1226** (closed): Add the file table behind $fopen, $fgets, $fread, $fseek and $fclose
+- **PR #1231**: Add the file table behind $fopen, $fgets, $fread, $fseek and $fclose
+- **Issue #1220** (closed): One delay-list expansion for module paths: the SDF annotator's copy misses the negative-delay clamp
+- **PR #1222**: sdf: share the module path delay expansion and clamp negative delays
+- **Issue #1190** (closed): Evaluate user-defined primitive tables on four-state inputs
+- **PR #1194**: Evaluate the tables of user-defined primitives on four-state inputs
+- **Issue #1209** (closed): SDF SETUPHOLD and RECREM do not annotate separately declared setup/hold and recovery/removal checks
+- **PR #1216**: fix(sdf): annotate the separate checks from SETUPHOLD and RECREM
+- **PR #1210**: names: the label after endgroup, endsequence, endproperty and endclocking names what it closes
+
+- **PR #1212**: Match $test$plusargs and $value$plusargs against a list of arguments
+- **PR #1215**: Read === and !== between two unpacked values (#179)
+- **PR #1208**: Select module path delays and apply pulse filtering as pure functions
+- **PR #1186**: A method that gives a value as a statement without its parentheses, and a name alone
+- **PR #1202**: fix(scan): preserve partial bytes in packed destinations
+- **PR #1193**: Annotate an elaborated design with the delays and timing checks of an SDF file
+- **PR #1199**: names: the label after endmodule, endfunction and the end of a generate block names what it closes
+- **PR #1196**: Read the formatted input of $sscanf and $fscanf into four-state values
+- **PR #1195**: chore(loom): resync installed Loom to v0.20.196
+- **PR #253**: refactor(elab): take the conformance test's inputs from the runner
+- **PR #1184**: feat(elab): a block variable inherits an automatic lifetime and initializes on each entry of the block
+- **PR #1192**: fix: check pure virtual methods in concrete classes
+- **PR #1188**: Reuse the resolved object and type when reading block constants
+- **PR #1182**: Read a colliding interface class name in each specialization the design uses (§8.26.6.2, §8.26.6.3)
+- **PR #1185**: One wording for a name that is no method, and a path as a statement where it does not run
+- **PR #1183**: Read a constant function that returns a string, a struct or an array
+- **PR #1179**: feat(elab): read a multidimensional packed name read whole as the actual of an instance array
+- **PR #1133**: Read a method called on the value of an expression
+- **PR #1181**: refactor(elab): reuse the borrowed simple-path check in parameter diagnostics
+- **PR #1132**: Tell interface class specializations apart through a typedef, a class and dimensions (§8.26.6.3)
+- **PR #1178**: fix(elab): walk long chains of selects without overflowing the stack
+- **PR #1177**: style(format): rewrite the e/f/g OR patterns as a range for clippy 1.101
+- **PR #1170**: fix(elab): refuse an over-indexed local assignment target
+- **PR #1175**: test(coverage): share the separator cell rule across coverage and disagreement checks
+- **PR #1172**: test(typing): pass header defaults directly to the scope fixture
+- **PR #1167**: Bump Repo Skills 0.29.29 -> 0.31.2
+- **Issue #1207** (closed): Match $test$plusargs and $value$plusargs against a list of arguments
+- **Issue #1204** (closed): Select module path delays and apply pulse filtering as a pure function
+- **Issue #1201** (closed): Replace the conversion copies in scan.rs with the shared helpers (%s and %c lose bits at odd widths)
+- **Issue #1189** (closed): Annotate an elaborated design with the delays and timing checks of an SDF file
+- **Issue #1191** (closed): Read formatted input text for $sscanf and $fscanf into four-state values
+- **Issue #249** (closed): Reuse the conformance runner’s resolved test inputs in the elaboration harness
+- **Issue #1187** (closed): Reuse the resolved object and type when reading block constants
+- **Issue #1180** (closed): Reuse the borrowed simple-path check in parameter diagnostics
+- **Issue #1176** (closed): elab: a long chain of selects overflows the stack
+- **Issue #1174** (closed): clippy 1.101 manual_range_patterns fails -D warnings in iapyx/src/format/mod.rs
+- **Issue #1168** (closed): Elaboration accepts an over-indexed local procedural assignment target
+- **Issue #1173** (closed): Share the separator cell rule across coverage and disagreement checks
+- **Issue #1171** (closed): Route the six typing scope helpers directly through fixture_with_header
+
+### 2026-12-27
+
+- **PR #1163**: feat(elab): read a call and a select of an array word as the actual of an instance array
+- **PR #1166**: chore(loom): resync installed Loom to v0.20.192
+- **PR #1165**: fix(typing): use less stack per level of constant-function evaluation
+- **PR #1162**: feat(elab): read an operator expression as the actual of an instance array
+- **PR #1161**: feat(elab): read the range of a PATHPULSE$ specparam
+- **PR #1160**: fix(elab): resolve chained defparam values to their final value
+- **PR #1152**: fix(elab): refuse a default value after a port of the body of a subroutine
+- **Issue #1164** (closed): ARM64 CI is red: the constant-function depth test overflows its 2 MiB stack
+
+### 2026-12-26
+
+- **PR #1158**: feat(status): report the parsing and elaboration stages
+- **PR #1156**: test(typing): return the scope from the typing fixtures directly
+- **PR #1154**: docs(roadmap): review the roadmap against the measured cocotb profile
+- **PR #1155**: chore(loom): resync installed Loom to v0.20.187
+- **PR #136**: feat(status): add the pass-rate report and regenerate it on main
+- **PR #1151**: fix(elab): reject unnamed generate block labels in defparam targets
+- **PR #1150**: refactor(elab): write the action block of an assertion and a wait_order in one place
+- **PR #1149**: feat(elab): read the default of an output, an inout or a ref argument
+- **PR #1147**: refactor(elab): report hierarchical lookup failures in one place
+- **PR #1144**: feat(elab): refuse a system timing check written as a statement
+- **PR #1146**: Walk grouping parentheses once for patterns and array `new`
+- **PR #1135**: fix(preproc): keep source after the macro name on an `elsif line
+- **PR #1143**: chore(loom): resync installed Loom to v0.20.186
+- **PR #1139**: Read and write the memory files of $readmemb, $readmemh, $writememb and $writememh
+- **PR #1140**: feat(elab): bind user-defined primitive arrays by bit
+- **PR #1137**: feat(vcd): write selected four-state signals at the end of each step
+- **PR #1138**: elab: share the scope setup across the hierarchy's constant readers (#1136)
+- **PR #1134**: fix(names): share escaped identifier keys with elaboration
+- **PR #1131**: Report an unknown method and a doubled condition error in a constant function
+- **PR #1129**: Count a method's arguments where its statement does not run
+- **PR #1130**: Report colliding names inherited by an interface class (§8.26.6.2)
+- **PR #1128**: Remove the one-off coverage-table layout converter
+- **PR #1126**: chore(loom): resync installed Loom to v0.20.184
+- **Issue #1157** (closed): Report the parsing and elaboration stages in the pass-rate report
+- **Issue #1142** (closed): Return MapScope directly from typing test fixtures and drop the unread language field
+- **Issue #7** (closed): Epic: Conformance and differential infrastructure — suites, corpus, comparator, dashboard
+- **Issue #1153** (closed): [Epic #7] Phase 2: Roadmap review against the measured cocotb profile
+- **Issue #11** (closed): [Epic #7] Pass-rate report published on every merge
+- **Issue #1148** (closed): Share action rendering for immediate assertions and wait_order
+- **Issue #1145** (closed): Report hierarchical lookup failures in one place
+- **Issue #1141** (closed): Walk grouping parentheses once for assignment patterns and array allocation
+- **Issue #868** (closed): Read a macro name after `elsif` and remove the preprocessor's expression evaluator, which silently drops legal code on the directive's line
+- **Issue #1103** (closed): Read and write $readmemh and $readmemb memory files
+- **Issue #1102** (closed): Write four-state VCD files and round-trip them through the result comparator's reader
+- **Issue #1136** (closed): Share scope setup across hierarchy constant readers
+- **Issue #760** (closed): Compare identifiers by one key in the iapyx crate: retire name resolution's own escaped-identifier rule in favour of identifier_key
+- **Issue #1106** (closed): Remove the one-off coverage-table layout converter once PRs #794 and #796 are merged or closed
+
 ### 2026-12-25
 
+- **PR #1124**: Format $display-family text from four-state values
+- **PR #1123**: elab: hold the delay of an instance of a primitive
+- **PR #794**: feat(typing): read array-writing methods called without parentheses
+- **PR #796**: feat(names): require the methods of an implemented interface class
+- **Issue #1101** (closed): Format $display-family text from four-state values
+- **Issue #1118** (closed): A primitive instance with a delay written `#(5)` is refused as a parameter override
+- **PR #1121**: SDF reader: read NETDELAY and LABEL from the editions that define them
+- **PR #1120**: elab: read a parameter override once, so #( ) accepts what a localparam does
+- **Issue #1112** (closed): SDF reader: read NETDELAY and LABEL from the editions that define them
+- **Issue #966** (closed): Remove the second reading of a parameter override in lowering: it refuses `$bits(int)`, `inside`, `type(...)` and `S.len` written in `#( )`
 - **PR #1117**: Read SDF 3.0 files into typed delay and timing-check tables
 - **PR #1115**: Take non-ANSI argument types from the typing layer and remove elaboration's look-ahead
 - **Issue #1100** (closed): Read SDF 3.0 files into typed delay and timing-check tables

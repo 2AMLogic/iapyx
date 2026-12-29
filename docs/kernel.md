@@ -371,7 +371,7 @@ Two rules make the loop terminate and stay observable:
 (IEEE 1800-2017 § 14.3, § 14.4, § 14.13), which the elaborated design
 records per clocking signal, with the block's default applying where the
 signal writes none. One preponed pass for every input would be wrong:
-with `q` at 0 and `q <= 1` on the clock edge, Verilator 5.050 reads 1
+with `q` at 0 and `q <= 1` on the clock edge, Verilator 5.054 reads 1
 through an `input #0` clockvar and 0 through an `input #1step` one.
 
 | Input skew | Value the clockvar takes at the clocking event | Kernel |

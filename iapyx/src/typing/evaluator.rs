@@ -45,7 +45,7 @@ use crate::typing::data_type::{DataType, Range};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::expr::ReadPath;
 use crate::typing::literal::MAX_WIDTH;
-use crate::typing::methods::ArrayMethod;
+use crate::typing::methods::{ArrayMethod, MethodCall};
 use crate::typing::scope::{FunctionReturnTypes, Resolver};
 use crate::typing::value::Value;
 
@@ -174,6 +174,8 @@ pub(crate) struct Evaluated {
     /// Whether the expression is a type used where the standard takes one,
     /// as the argument of `$bits`.
     pub is_type: bool,
+    /// Whether the value was obtained by a final packed bit select.
+    pub bit_selected: bool,
     /// How the state of the type reads where the expression stands as an
     /// operand.
     pub state: OperandState,
@@ -185,6 +187,7 @@ impl Evaluated {
             ty,
             value,
             is_type: false,
+            bit_selected: false,
             state: OperandState::Typed,
         }
     }
@@ -276,10 +279,17 @@ pub(crate) struct LookupSite {
 
 /// The pop of a queue a variable of a constant function holds, written as
 /// an operand of a larger expression (IEEE 1800-2017 §7.10.2): the element
-/// the method removes, in its type. `Ok(None)` when the call is no such
-/// pop; `Err` after its diagnostic.
-pub(super) type QueuePop<'a> =
-    &'a dyn Fn(&mut Evaluator<'_>, &ast::Call) -> Result<Option<Evaluated>, ()>;
+/// the method removes, in its type. The arguments are the path that names
+/// the method, its call when the method is written with parentheses, and
+/// whether a value is read: where none is, a pop written without
+/// parentheses is checked for the queue it writes and nothing is removed.
+/// `Ok(None)` when the path is no such pop; `Err` after its diagnostic.
+pub(super) type QueuePop<'a> = &'a dyn Fn(
+    &mut Evaluator<'_>,
+    &ast::PathExpr,
+    Option<&ast::Call>,
+    bool,
+) -> Result<Option<Evaluated>, ()>;
 
 /// A method that finds a key of an associative array a constant function's
 /// frame holds and writes it into the variable that is its argument (IEEE
@@ -289,7 +299,7 @@ pub(super) type QueuePop<'a> =
 pub(super) type ArrayIterate<'a> = &'a dyn Fn(
     &mut Evaluator<'_>,
     ArrayMethod,
-    &ast::Call,
+    &MethodCall<'_>,
     &SyntaxNode,
     &Evaluated,
     Option<&ReadPath<'_>>,
@@ -637,6 +647,12 @@ impl PatternOrigin {
     }
 }
 
+/// An assignment pattern or allocation that takes its type from the target.
+enum Top {
+    Pattern(ast::AssignPattern),
+    New(ast::NewExpr, SyntaxNode),
+}
+
 /// Types and evaluates expressions in a scope.
 pub struct Evaluator<'a> {
     pub(crate) scope: &'a dyn Resolver,
@@ -782,6 +798,14 @@ impl<'a> Evaluator<'a> {
         self.evaluate_assignment(expr, target, PatternOrigin::Expression)
     }
 
+    /// The type and the value of the constant expression `expr`, read once
+    /// on its own: what [`Self::evaluate`] reads with no target, keeping the
+    /// type. A reader that asks for both reports no error twice.
+    pub(crate) fn evaluate_whole(&mut self, expr: &SyntaxNode) -> Evaluated {
+        self.pattern_or_new(expr, None, true)
+            .unwrap_or_else(|| self.eval(expr, SELF, true))
+    }
+
     /// Read a parameter initializer against its resolved declaration. The
     /// target shape has already passed elaboration's parameter size checks.
     pub(crate) fn evaluate_parameter(
@@ -800,10 +824,7 @@ impl<'a> Evaluator<'a> {
         target: Option<&DataType>,
         origin: PatternOrigin,
     ) -> Option<Value> {
-        if let Some(evaluated) = self.assignment_pattern_in(expr, target, true, origin) {
-            return evaluated.value;
-        }
-        if let Some(evaluated) = self.new_array(expr, target, true) {
+        if let Some(evaluated) = self.recognized(expr, target, true, origin, true) {
             return evaluated.value;
         }
         let context = target.map_or(SELF, Context::of_target);
@@ -816,6 +837,19 @@ impl<'a> Evaluator<'a> {
             return None;
         }
         result.value.map(|value| value.convert_to(target))
+    }
+
+    /// An assignment pattern or a `new` with a size at the top of `expr`,
+    /// which takes `target` for its type (only patterns may be grouped)
+    /// (IEEE 1800-2017 §10.9, §7.5.1): typed, and evaluated when `want` is
+    /// set. `None` for any other expression.
+    pub(crate) fn pattern_or_new(
+        &mut self,
+        expr: &SyntaxNode,
+        target: Option<&DataType>,
+        want: bool,
+    ) -> Option<Evaluated> {
+        self.recognized(expr, target, want, PatternOrigin::Expression, true)
     }
 
     /// Keep elaboration's constant-read and function checks active while reading an operand.
@@ -833,10 +867,7 @@ impl<'a> Evaluator<'a> {
     /// the target declares for them, and a `new` with a size at its top
     /// has its size and its value in parentheses typed.
     pub fn check_assignment(&mut self, expr: &SyntaxNode, target: &DataType) {
-        if self.assignment_pattern(expr, Some(target), false).is_some() {
-            return;
-        }
-        if self.new_array(expr, Some(target), false).is_some() {
+        if self.pattern_or_new(expr, Some(target), false).is_some() {
             return;
         }
         let result = self.eval(expr, Context::of_target(target), false);
@@ -872,6 +903,7 @@ impl<'a> Evaluator<'a> {
         self.assignment_pattern_in(expr, target, want, PatternOrigin::Expression)
     }
 
+    /// [`Self::assignment_pattern`] under the conversion rules of `origin`.
     pub(super) fn assignment_pattern_in(
         &mut self,
         expr: &SyntaxNode,
@@ -879,6 +911,33 @@ impl<'a> Evaluator<'a> {
         want: bool,
         origin: PatternOrigin,
     ) -> Option<Evaluated> {
+        self.recognized(expr, target, want, origin, false)
+    }
+
+    /// The parser has already diagnosed this expression. Its target and
+    /// value cannot supply further information about the invalid syntax.
+    pub(super) fn recovered_expression(&mut self, node: &SyntaxNode) -> Option<Evaluated> {
+        node.contains_error_node().then(|| {
+            self.diags.encountered_syntax_error = true;
+            Self::poison()
+        })
+    }
+
+    /// Read a target-typed pattern or allocation. Only a pattern can be
+    /// enclosed in parentheses. Each pair of parentheses and the construct
+    /// itself consume one level of the depth budget. Ordinary evaluation
+    /// reports any depth error if this walk reaches the limit.
+    fn recognized(
+        &mut self,
+        expr: &SyntaxNode,
+        target: Option<&DataType>,
+        want: bool,
+        origin: PatternOrigin,
+        with_new: bool,
+    ) -> Option<Evaluated> {
+        if let Some(error) = self.recovered_expression(expr) {
+            return Some(error);
+        }
         let mut expr = expr.clone();
         let start_depth = self.spendings.depth.get();
         for depth in start_depth..self.options.max_depth {
@@ -889,11 +948,24 @@ impl<'a> Evaluator<'a> {
                 expr = ast::ParenExpr::from_syntax(node).inner()?;
                 continue;
             }
-            let pattern = ast::AssignPattern::cast(node)?;
+            let top = match node.kind() {
+                SyntaxKind::ASSIGN_PATTERN => ast::AssignPattern::cast(node).map(Top::Pattern),
+                SyntaxKind::NEW_EXPR if with_new && depth == start_depth => {
+                    ast::NewExpr::cast(node)
+                        .and_then(|new| new.size().map(|size| Top::New(new, size)))
+                }
+                _ => None,
+            }?;
             self.spendings.depth.set(depth + 1);
-            let previous = std::mem::replace(&mut self.pattern_origin, origin);
-            let evaluated = self.assign_pattern(&pattern, target, want);
-            self.pattern_origin = previous;
+            let evaluated = match top {
+                Top::Pattern(pattern) => {
+                    let previous = std::mem::replace(&mut self.pattern_origin, origin);
+                    let evaluated = self.assign_pattern(&pattern, target, want);
+                    self.pattern_origin = previous;
+                    evaluated
+                }
+                Top::New(new, size) => self.new_elements(&new, &size, target, want),
+            };
             self.spendings.depth.set(start_depth);
             return Some(evaluated);
         }
