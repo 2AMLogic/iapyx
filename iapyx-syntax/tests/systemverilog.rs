@@ -11246,3 +11246,16 @@ fn a_closing_label_of_an_unnamed_generate_or_clocking_block_is_reported() {
     ok("module m; if (1) g : begin end : g if (1) begin : h end : h endmodule");
     ok("module m; default clocking cb @(posedge c); endclocking : cb endmodule");
 }
+
+#[test]
+fn a_nettype_resolution_function_in_a_scope_and_a_delayed_net() {
+    ok(concat!(
+        "module m;\n",
+        "  nettype logic a with p::res;\n",
+        "  nettype logic b with p::C::res;\n",
+        "  nt #5 c, d = e;\n",
+        "  p::nt #D f [2];\n",
+        "endmodule\n",
+        "p::nt #5 g;\n",
+    ));
+}

@@ -36724,3 +36724,280 @@ fn implemented_interfaces_use_the_inherited_and_enclosing_class_arguments() {
         clean(&with_specialization_collision(&class.replace('V', "bit")));
     }
 }
+
+#[test]
+fn a_net_of_a_user_defined_nettype_is_declared_with_its_name() {
+    // §6.6.7: a nettype name declares a net, through another name of it,
+    // a package or an import, with a delay (§A.2.1.3) and as a port. Both
+    // references reject `nettype`, so the standard alone decides.
+    let program = "package p;\n\
+                   \x20 nettype logic pt;\n\
+                   endpackage\n\
+                   module top;\n\
+                   \x20 import p::*;\n\
+                   \x20 logic a, d;\n\
+                   \x20 nettype logic nt;\n\
+                   \x20 nettype nt alias_nt;\n\
+                   \x20 nt n, m = a, arr [2];\n\
+                   \x20 alias_nt k;\n\
+                   \x20 p::pt q;\n\
+                   \x20 pt r;\n\
+                   \x20 nt #5 d1, d2 = a;\n\
+                   \x20 nt #d d3;\n\
+                   \x20 nt #(d) d4;\n\
+                   \x20 p::pt #5 d5;\n\
+                   \x20 assign n = k;\n\
+                   \x20 assign arr[1] = d5;\n\
+                   endmodule\n\
+                   module ansi import p::*; (input pt i, output pt o, inout pt io);\n\
+                   \x20 assign o = i;\n\
+                   endmodule\n\
+                   module old(i, o, io);\n\
+                   \x20 import p::*;\n\
+                   \x20 input i; output o; inout io;\n\
+                   \x20 pt i; pt o; pt io;\n\
+                   endmodule\n";
+    let design = resolve(program);
+    clean(&design);
+    let top = element(&design, "top");
+    for name in ["n", "m", "arr", "k", "q", "r", "d1", "d2", "d3", "d5"] {
+        assert_eq!(declared(&design, top, name), SymbolKind::Net, "{name}");
+    }
+}
+
+#[test]
+fn a_member_of_a_net_is_read_from_the_data_type_of_its_nettype() {
+    let program = "module top;\n\
+                   \x20 typedef struct { logic f; } s_t;\n\
+                   \x20 nettype s_t st;\n\
+                   \x20 nettype struct { logic g; } at;\n\
+                   \x20 nettype st again;\n\
+                   \x20 st s, s2; at a; again b;\n\
+                   \x20 logic x;\n\
+                   \x20 assign x = s.f ^ s2.f ^ a.g ^ b.f;\n\
+                   endmodule\n";
+    clean(&resolve(program));
+    one_error(
+        &resolve(&program.replace("b.f;", "b.zz;")),
+        &["has no member `zz`"],
+    );
+    one_error(
+        &resolve(&program.replace("b.f;", "st.f;")),
+        &["names a net type and no object"],
+    );
+}
+
+#[test]
+fn a_nettype_name_is_not_a_data_type() {
+    // A net declaration and a net port alone take a nettype (§A.2.1.3,
+    // §A.2.2.1).
+    for written in [
+        "var nt v;",
+        "typedef nt t;",
+        "wire nt w;",
+        "const nt c = 0;",
+        "initial begin nt z; end",
+        "function nt f(); endfunction",
+        "function void f(nt a); endfunction",
+        "struct { nt m; } s;",
+        "class K; nt m; endclass",
+        "class C #(type T = nt); endclass",
+        "sub #(.T(nt)) u();",
+        "localparam type U = nt;",
+    ] {
+        let program = format!(
+            "module top;\n\
+             \x20 nettype logic nt;\n\
+             \x20 {written}\n\
+             endmodule\n\
+             module sub #(parameter type T = int) (); endmodule\n"
+        );
+        let design = resolve(&program);
+        one_error(&design, &["t.sv:3:", "`nt` is a net type, not a type"]);
+    }
+    one_error(
+        &resolve(
+            "package p; nettype logic nt; endpackage\n\
+             module top; var p::nt v; endmodule\n",
+        ),
+        &["`nt` is a net type, not a type"],
+    );
+}
+
+#[test]
+fn a_net_of_a_nettype_takes_one_delay_and_no_packed_dimension() {
+    let program = |item: &str| {
+        format!(
+            "module top;\n\
+             \x20 nettype logic nt;\n\
+             \x20 typedef logic t;\n\
+             \x20 {item}\n\
+             endmodule\n\
+             module sub; endmodule\n"
+        )
+    };
+    for (item, expected) in [
+        ("nt [3:0] n;", "takes no packed dimension"),
+        ("nt #(1, 2) n;", "takes one delay"),
+        ("nt #(.a(1)) n;", "takes one delay"),
+        ("nt #(absent) n;", "`absent` is not declared"),
+        ("nt #absent n;", "`absent` is not declared"),
+        ("t #5 n;", "`t` is not a net type"),
+        (
+            "sub #5 u;",
+            "instantiated without a list of port connections",
+        ),
+    ] {
+        one_error(&resolve(&program(item)), &[expected]);
+    }
+}
+
+#[test]
+fn the_resolution_function_of_a_nettype_is_a_declared_function() {
+    // §6.6.7: `with` names a function, a static one when it is a method.
+    let program = |item: &str| {
+        format!(
+            "package p;\n\
+             \x20 function automatic logic res(input logic d[]); return d[0]; endfunction\n\
+             \x20 class C;\n\
+             \x20   static function logic s(input logic d[]); return d[0]; endfunction\n\
+             \x20   function logic o(input logic d[]); return d[0]; endfunction\n\
+             \x20 endclass\n\
+             endpackage\n\
+             module top;\n\
+             \x20 function automatic logic mine(input logic d[]); return d[0]; endfunction\n\
+             \x20 task tk; endtask\n\
+             \x20 logic v;\n\
+             \x20 nettype logic base;\n\
+             \x20 {item}\n\
+             endmodule\n"
+        )
+    };
+    for item in [
+        "nettype logic nt with mine;",
+        "nettype logic nt with p::res;",
+        "nettype logic nt with p::C::s;",
+        "import p::*; nettype logic nt with res;",
+        "nettype logic nt with later; function automatic logic later(input logic d[]); return 0; endfunction",
+    ] {
+        clean(&resolve(&program(item)));
+    }
+    for (item, expected) in [
+        ("nettype logic nt with absent;", "`absent` is not declared"),
+        (
+            "nettype logic nt with p::absent;",
+            "`absent` is not exported by package `p`",
+        ),
+        ("nettype logic nt with tk;", "`tk` is a task"),
+        ("nettype logic nt with v;", "`v` is a variable"),
+        ("nettype logic nt with p::C::o;", "not static"),
+        ("nettype base nt with mine;", "takes no resolution function"),
+    ] {
+        one_error(&resolve(&program(item)), &[expected]);
+    }
+}
+
+#[test]
+fn a_component_of_a_virtual_interface_does_not_drive_a_nettype_net() {
+    // §25.9: in a net declaration assignment and a continuous assignment.
+    for item in [
+        "nt n = vif.a;",
+        "nt n; assign n = vif.a;",
+        "nt #5 n = vif.a;",
+    ] {
+        let program = format!(
+            "interface ifc; logic a; endinterface\n\
+             module top;\n\
+             \x20 virtual ifc vif;\n\
+             \x20 nettype logic nt;\n\
+             \x20 {item}\n\
+             endmodule\n"
+        );
+        one_error(
+            &resolve(&program),
+            &["`a`", "continuous assignment (§25.9)"],
+        );
+    }
+}
+
+#[test]
+fn the_delay_of_a_nettype_net_is_read_as_one_delay_value() {
+    let program = |item: &str| {
+        format!(
+            "package p; parameter d = 1; endpackage\n\
+             module top; timeunit 1ns; timeprecision 1ps;\n\
+             \x20 nettype logic nt;\n\
+             \x20 typedef logic t;\n\
+             \x20 {item}\n\
+             endmodule\n"
+        )
+    };
+    for item in [
+        "nt #5ns n;",
+        "nt #1.5ns n, m;",
+        "nt #p::d n;",
+        "nt #(1:2:3) n;",
+        "nt #(5ns) n;",
+    ] {
+        clean(&resolve(&program(item)));
+    }
+    for item in ["nt #(int) n;", "nt #($) n;", "nt #() n;", "nt #(1) #2 n;"] {
+        one_error(&resolve(&program(item)), &["takes one delay"]);
+    }
+}
+
+#[test]
+fn a_specialized_class_scope_is_read_for_a_resolution_function() {
+    let program = |function: &str| {
+        format!(
+            "class C #(type T = logic);\n\
+             \x20 static function T s(input T d[]); return d[0]; endfunction\n\
+             \x20 function T o(input T d[]); return d[0]; endfunction\n\
+             endclass\n\
+             module top; nettype logic nt with C#(logic)::{function}; endmodule\n"
+        )
+    };
+    clean(&resolve(&program("s")));
+    one_error(
+        &resolve(&program("missing")),
+        &["`missing` is not declared"],
+    );
+    one_error(&resolve(&program("o")), &["not static"]);
+}
+
+#[test]
+fn a_virtual_interface_does_not_name_a_net_type() {
+    for item in ["virtual interface nt v;", "virtual nt v;"] {
+        let program = format!("module top; nettype logic nt; {item} endmodule\n");
+        one_error(
+            &resolve(&program),
+            &["`nt` is a net type, not an interface"],
+        );
+    }
+}
+
+#[test]
+fn a_split_port_and_its_nettype_declaration_stand_in_either_order() {
+    for direction in ["input", "output", "inout"] {
+        for items in [
+            format!("{direction} i; nt i;"),
+            format!("nt i; {direction} i;"),
+        ] {
+            let program = format!("module top(i); nettype logic nt; {items} endmodule\n");
+            let design = resolve(&program);
+            clean(&design);
+        }
+    }
+    for items in ["output n; nt n = v.a;", "nt n = v.a; output n;"] {
+        let program = format!(
+            "interface ifc; logic a; endinterface\n\
+             module top(n); virtual ifc v; nettype logic nt; {items} endmodule\n"
+        );
+        one_error(&resolve(&program), &["continuous assignment (§25.9)"]);
+    }
+    // A type that is no net type does not declare the net of an input.
+    for items in ["input i; t i;", "t i; input i;"] {
+        let program = format!("module top(i); typedef logic t; {items} endmodule\n");
+        one_error(&resolve(&program), &["`i` is already declared"]);
+    }
+}

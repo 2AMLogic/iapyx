@@ -37,6 +37,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §3.12.1, §23.9 | done |
 | §6.5, §13.7, §23.8.1, §23.3.2 | done |
 | §3.12.1 | done |
+| §6.6.7 | partial |
 | §6.18, §8.27 | done |
 | §23.7, §6.20.5 | not started |
 | §26.3–§26.6 | done |
@@ -175,6 +176,40 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::unit_qualification_does_not_reach_a_name_defined_later`
 - `tests/name_resolution.rs::a_parameter_and_a_type_of_the_compilation_unit_are_used_only_after_their_definition`
 - `tests/name_resolution.rs::a_name_of_the_compilation_unit_is_used_only_after_the_file_that_defines_it`
+
+### §6.6.7
+
+**Rules**
+
+- The name of a user-defined nettype is the type of a net declaration and of a net port (§A.2.1.3, §A.2.2.1): through another name of the nettype (`nettype nt other;`), a package or an import, with a declaration assignment and an unpacked dimension.
+- Such a net has the data type of its nettype, so its members are those of that type.
+- One delay may follow the name, `nt #5ns n;` or `nt #(1:2:3) n;`; more than one, a named value, a data type or `$` in its place, a packed dimension, and a delay after a name that is no net type are reported.
+- A virtual interface type that names a net type is reported (§25.9).
+- A non-ANSI port and its net declaration stand in either order.
+- A nettype name written where a data type stands (a variable, `var` included, a `typedef`, a net of a built-in net type, a member, a subprogram argument or result, a type given to a type parameter) is reported.
+- The name after `with` is a declared function, through a package or a class scope, a specialized one included; a method of a class is static. Another name for a nettype takes no `with`.
+- A component of a virtual interface is not read in the declaration assignment of such a net, or in a continuous assignment to it (§25.9).
+
+**What is not resolved**
+
+- A nettype name written as a value, or as the operand of `$bits`, `type()` or a cast, is not reported.
+- Which data types a nettype may have, and the arguments and result of a resolution function, need the type system (§6.6.7).
+- Icarus Verilog 13.0 (`-g2012 -s top`, `syntax error`) and Verilator 5.054 (`--lint-only --timing -Wno-fatal --top-module top`, `Unsupported: nettype`) both reject `module top; nettype logic nt; nt n; endmodule`, so these rules rest on the standard alone, with no differential test.
+
+**Read by**
+
+- `declare_nettype`
+- `declare_of_nettype`
+- `resolution_function`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_net_of_a_user_defined_nettype_is_declared_with_its_name`
+- `tests/name_resolution.rs::a_member_of_a_net_is_read_from_the_data_type_of_its_nettype`
+- `tests/name_resolution.rs::a_nettype_name_is_not_a_data_type`
+- `tests/name_resolution.rs::a_net_of_a_nettype_takes_one_delay_and_no_packed_dimension`
+- `tests/name_resolution.rs::the_resolution_function_of_a_nettype_is_a_declared_function`
+- `tests/name_resolution.rs::a_component_of_a_virtual_interface_does_not_drive_a_nettype_net`
 
 ### §6.18, §8.27
 
@@ -986,7 +1021,6 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Whether two virtual interface types are the same, the parameters of the interface included, and so whether one may be assigned to the other, needs the type system (§25.9, §6.22.3).
 - A component of a virtual interface is not reported when only the body of a function called in `always_comb` or `always_latch` reads it (§9.2.2.2.1), nor is one read under `@*` outside an `always` procedure, as in `initial @* x = vif.a;` (§9.4.2.2).
 - In `always_comb` and `always_latch`, a write by a function called through a hierarchical name, or by a method of an object, is not seen, nor is one a called function makes through a virtual interface argument of its own, so a component written only that way and read in the procedure is reported. So is one read in whole whose every bit is written by selects, or read as a member of a union another member of which is written, both of which need the types.
-- A net of a user-defined nettype is not read: its declaration is reported as `is a net type, not a type` (§6.6.7), so a component of a virtual interface in its declaration assignment is not reported.
 - An instance array the interface declares is not indexed through a virtual interface: `vo.sub[0].x` is reported as an instance unavailable in the static instance tree.
 - A virtual interface of an interface that contains a hierarchical reference or a port that references another interface is not reported (§25.9), which needs elaboration.
 
@@ -2166,7 +2200,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 ## Totals
 
-33 rows: 16 done, 16 partial, 1 not started.
+34 rows: 16 done, 17 partial, 1 not started.
 
 ## Package probes against the pinned simulators
 
