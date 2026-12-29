@@ -1735,7 +1735,7 @@ impl<'s> Parser<'s> {
             self.expect(RBRACE);
         }
         if self.expect(KW_endclocking) {
-            self.end_label();
+            self.optional_name_end_label(named, "clocking block");
         }
         self.complete(mark);
     }

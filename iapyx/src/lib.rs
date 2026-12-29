@@ -8,7 +8,9 @@
 //! [`sdf::annotate`] matches them against an elaborated design. [`memfile`]
 //! reads and writes the memory files of `$readmemb`, `$readmemh`, `$writememb`
 //! and `$writememh`, and [`scan`] reads the formatted input of `$sscanf` and
-//! `$fscanf` into the values they assign. [`path_delay`] chooses the delay of
+//! `$fscanf` into the values they assign. [`files`] is the file table of one
+//! simulation instance, behind `$fopen`, `$fread` and the other file calls.
+//! [`path_delay`] chooses the delay of
 //! a module path and filters pulses. [`plusargs`] evaluates `$test$plusargs`
 //! and `$value$plusargs` over a list of arguments, and [`random`] computes
 //! explicitly seeded legacy random draws. These tasks and functions await
@@ -29,6 +31,7 @@ mod connections;
 
 pub mod design;
 pub mod elab;
+pub mod files;
 pub mod format;
 pub mod memfile;
 pub mod names;
