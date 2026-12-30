@@ -157,6 +157,11 @@ fn outside_class_name(declaration: &SyntaxNode) -> Option<SyntaxNode> {
 /// Operations whose lexical bindings depend on earlier source locations.
 pub(super) enum OrderedUse {
     Name(ScopeId, String),
+    Instantiation {
+        scope: ScopeId,
+        node: SyntaxNode,
+        bound: bool,
+    },
     Base {
         derived: ElementId,
         base: ast::ClassType,
@@ -1538,9 +1543,14 @@ fn declared_before(t: &Tables, scope: ScopeId, symbol: SymbolId, used: Option<Us
         SymbolKind::Element(element) if t.scopes[scope].kind == ScopeKind::Unit => {
             !global(*element)
         }
-        // A class declared in a module or package hides a wildcard name like
-        // a typedef does (§26.3, §8.2).
-        SymbolKind::Element(element) if t.elements[*element].kind == ElementKind::Class => {
+        // A local class or checker can hide a wildcard name only once it
+        // has been declared (§26.3).
+        SymbolKind::Element(element)
+            if matches!(
+                t.elements[*element].kind,
+                ElementKind::Class | ElementKind::Checker
+            ) =>
+        {
             t.scopes[scope].wildcard_imports.iter().any(|import| {
                 wildcard_candidate(t, import, &declaration.name, Some(used)).is_some()
             })
@@ -3313,6 +3323,20 @@ impl Builder {
                             self.record_wildcard(&name, Some((used, used)), symbol, binding);
                         }
                     }
+                    OrderedUse::Instantiation { scope, node, bound } => {
+                        let Some((element, _)) = self.instantiated(scope, used.file, &node) else {
+                            continue;
+                        };
+                        // The checker name binds where the directive is written.
+                        // A bound instance's connections are read in its target (§23.11).
+                        if !bound {
+                            for (at, name) in
+                                self.wildcard_connection_uses(element, scope, used.file, &node)
+                            {
+                                ordered.entry(at).or_default().push(name);
+                            }
+                        }
+                    }
                     OrderedUse::Base {
                         derived,
                         base,
@@ -4606,101 +4630,104 @@ impl Builder {
         self.definitions.get(&name.text).copied()
     }
 
+    /// A module item can name a definition in the global namespace. A
+    /// procedural statement names a lexical checker first (§3.13, §17.3).
+    fn instantiation_target(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        path: &Path,
+        procedural: bool,
+    ) -> Result<SymbolId, Miss> {
+        let definition = self.instance_definition(path);
+        if let Some(definition) = definition.filter(|_| !procedural) {
+            return Ok(definition);
+        }
+        match self.checker_named(scope, file, path) {
+            Err(Miss::NotFound) => definition.ok_or(Miss::NotFound),
+            checker => checker,
+        }
+    }
+
     /// What one instantiation instantiates: the element, or the element of
     /// the checker; `None` when that is reported where the name is written.
     fn resolve_target(&mut self, pending: PendingTarget) -> Option<ElementId> {
         let file = self.symbols[pending.symbol].file;
         let path = path::parse(&pending.node);
         let name = path.text();
-        let node = pending.node.clone();
-        let mut element = None;
-        // An instantiation that is a statement is a checker's (§17.3).
+        let node = pending.node;
         let procedural = pending.procedural;
-        // In procedural code only a checker can be meant, so one that is
-        // visible there comes before a definition of the same name.
-        let definition = self
-            .instance_definition(&path)
-            .filter(|_| procedural.is_none() || self.checker_named(pending.scope, &node).is_none());
-        if let Some(symbol) = definition {
-            let SymbolKind::Element(named) = self.symbols[symbol].kind else {
-                unreachable!("a definition is a design element")
-            };
-            if self.elements[named].kind.is_instantiated()
-                || self.elements[named].kind == ElementKind::Primitive
-            {
-                if procedural.is_some() {
-                    let what = self.elements[named].kind.with_article();
-                    self.error(
-                        file,
-                        node.text_range(),
-                        format!(
-                            "`{name}` is {what}; only a checker is instantiated in procedural code (§17.3)"
-                        ),
-                    );
-                } else if self.written_in_a_checker(pending.scope) {
-                    let what = self.elements[named].kind.with_article();
-                    self.error(
-                        file,
-                        node.text_range(),
-                        format!(
-                            "`{name}` is {what}; a module, an interface or a program shall not be instantiated in a checker"
-                        ),
-                    );
+        let target = self.instantiation_target(pending.scope, file, &path, procedural.is_some());
+        self.typed.push(node.clone());
+        let symbol = match target {
+            Ok(symbol) => symbol,
+            Err(Miss::NotFound) => {
+                let what = if procedural.is_some() || path.links.contains(&Link::Scope) {
+                    "checker"
                 } else {
-                    self.symbols[pending.symbol].kind = SymbolKind::Instance {
-                        target: Some(named),
-                        gate: false,
-                    };
-                    element = Some(named);
-                }
-                self.references.push(Reference {
-                    node: pending.node,
-                    scope: pending.scope,
-                    file,
-                    target: Some(Target::Symbol(symbol)),
-                    instance: None,
-                    sites: Vec::new(),
-                });
-            } else {
-                let what = self.elements[named].kind.with_article();
-                self.error(
-                    file,
-                    node.text_range(),
-                    format!("`{name}` is {what} and cannot be instantiated"),
-                );
+                    "module type"
+                };
+                self.error(file, node.text_range(), format!("unknown {what} `{name}`"));
+                return None;
             }
-        } else if let Some(declared) = self.checker_named(pending.scope, &pending.node) {
-            // A checker is named where the instance is written, as any
-            // other name is (§17.3), and its instance is not in the
-            // static instance tree (§23.6).
-            let SymbolKind::Element(target) = self.symbols[declared].kind else {
-                unreachable!("checker_named returns a design element")
-            };
-            self.symbols[pending.symbol].kind = SymbolKind::CheckerInstance { target };
-            element = Some(target);
+            Err(miss) => {
+                self.miss(file, &node, &name, miss);
+                return None;
+            }
+        };
+        let SymbolKind::Element(named) = self.symbols[symbol].kind else {
+            unreachable!("a definition or checker is a design element")
+        };
+        let kind = self.elements[named].kind;
+        let mut element = None;
+        if kind == ElementKind::Checker {
+            self.symbols[pending.symbol].kind = SymbolKind::CheckerInstance { target: named };
+            element = Some(named);
             if let Some(procedure) = procedural {
                 self.check_procedural_checker(procedure, pending.scope, file, &node, &name);
             }
-            self.references.push(Reference {
-                node: pending.node,
-                scope: pending.scope,
-                file,
-                target: Some(Target::Symbol(declared)),
-                instance: None,
-                sites: Vec::new(),
-            });
+        } else if kind.is_instantiated() || kind == ElementKind::Primitive {
+            let what = kind.with_article();
+            if procedural.is_some() {
+                self.error(
+                    file,
+                    node.text_range(),
+                    format!(
+                        "`{name}` is {what}; only a checker is instantiated in procedural code (§17.3)"
+                    ),
+                );
+            } else if self.written_in_a_checker(pending.scope) {
+                self.error(
+                    file,
+                    node.text_range(),
+                    format!(
+                        "`{name}` is {what}; a module, an interface or a program shall not be instantiated in a checker"
+                    ),
+                );
+            } else {
+                self.symbols[pending.symbol].kind = SymbolKind::Instance {
+                    target: Some(named),
+                    gate: false,
+                };
+                element = Some(named);
+            }
         } else {
+            let what = kind.with_article();
             self.error(
                 file,
                 node.text_range(),
-                if procedural.is_some() {
-                    format!("unknown checker `{name}`")
-                } else {
-                    format!("unknown module type `{name}`")
-                },
+                format!("`{name}` is {what} and cannot be instantiated"),
             );
+            return None;
         }
-        self.typed.push(node);
+        self.references.push(Reference {
+            node,
+            scope: pending.scope,
+            file,
+            target: Some(Target::Symbol(symbol)),
+            instance: None,
+            sites: Vec::new(),
+        });
         element
     }
 
@@ -4743,51 +4770,61 @@ impl Builder {
     /// (IEEE 1800 §17.3) is read where the instantiation is written, simply
     /// or through a package or a class, and is not in the definitions
     /// namespace a module name is.
-    fn checker_named(&self, scope: ScopeId, node: &SyntaxNode) -> Option<SymbolId> {
-        let parsed = path::parse(node);
-        if parsed.links.iter().any(|link| *link != Link::Scope)
-            || parsed
+    fn checker_named(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        path: &Path,
+    ) -> Result<SymbolId, Miss> {
+        if path.links.iter().any(|link| *link != Link::Scope)
+            || path
                 .segments
                 .iter()
                 .any(|segment| !segment.selects.is_empty())
         {
-            return None;
+            return Err(Miss::NotFound);
         }
-        let tables = self.tables();
-        let (first, rest) = parsed.segments.split_first()?;
-        // `$unit::c` is searched in the compilation-unit scope (§3.12.1).
-        // Another name before `::` that the scope rules do not resolve is a
-        // package (§23.7.1); a checker named simply is no package.
-        let (mut found, rest) = if first.system && first.text == "$unit" {
-            let (second, rest) = rest.split_first()?;
-            let symbol = *self.scopes[self.unit].symbols.get(&second.text)?;
-            (symbol, rest)
+        let (first, rest) = path.segments.split_first().ok_or(Miss::NotFound)?;
+        let qualified_unit = first.system && first.text == "$unit";
+        let (head, rest, scope) = if qualified_unit {
+            let (second, rest) = rest.split_first().ok_or(Miss::NotFound)?;
+            (second, rest, self.unit)
         } else {
-            let symbol = match lookup(&tables, scope, &first.text, None) {
-                Ok((symbol, _)) => symbol,
-                Err(Miss::NotFound | Miss::DeclaredLater(_)) if !rest.is_empty() => {
-                    *self.packages.get(&first.text)?
-                }
-                Err(_) => return None,
-            };
-            (symbol, rest)
+            (first, rest, scope)
         };
+        let used = Use::at(file, &head.node);
+        // Even for a bind, the checker name is lexical. Only its actuals
+        // use the target scope, which hides $unit (§23.11).
+        let tables = Tables {
+            hide_unit: false,
+            ..self.tables()
+        };
+        let (mut found, binding) = match lookup(&tables, scope, &head.text, Some(used)) {
+            Err(Miss::NotFound | Miss::DeclaredLater(_)) if !qualified_unit && !rest.is_empty() => {
+                (*self.packages.get(&head.text).ok_or(Miss::NotFound)?, None)
+            }
+            result => result?,
+        };
+        let prefix = found;
         for segment in rest {
             let SymbolKind::Element(owner) = self.symbols[found].kind else {
-                return None;
+                return Err(Miss::NotFound);
             };
             found = match self.elements[owner].kind {
-                ElementKind::Package => exported(&tables, owner, &segment.text)?,
-                ElementKind::Class => tables.class_member(owner, &segment.text)?,
-                _ => return None,
-            };
-        }
-        match self.symbols[found].kind {
-            SymbolKind::Element(element) if self.elements[element].kind == ElementKind::Checker => {
-                Some(found)
+                ElementKind::Package => exported(&tables, owner, &segment.text),
+                ElementKind::Class => tables.class_member(owner, &segment.text),
+                _ => None,
             }
-            _ => None,
+            .ok_or(Miss::NotFound)?;
         }
+        if !matches!(self.symbols[found].kind, SymbolKind::Element(element) if self.elements[element].kind == ElementKind::Checker)
+        {
+            return Err(Miss::NotFound);
+        }
+        if let Some(binding) = binding {
+            self.record_wildcard(&head.text, Some((used, used)), prefix, binding);
+        }
+        Ok(found)
     }
 
     /// The names a `bind` directive writes before its instantiation: the
@@ -8719,14 +8756,20 @@ impl Builder {
                 self.walk_net_assignment(scope, file, &child);
             }
             INSTANTIATION => {
-                self.check_connections(scope, file, &child);
-                if self.wildcard_uses.is_some() {
-                    // The instantiated module name is in the definition
-                    // namespace. Its parameters and connections are lexical.
+                if let Some(uses) = &mut self.wildcard_uses {
+                    uses.push((
+                        Use::at(file, &child),
+                        OrderedUse::Instantiation {
+                            scope,
+                            node: child.clone(),
+                            bound: false,
+                        },
+                    ));
                     for item in child.children().filter(|item| item.kind() != PATH_EXPR) {
                         self.walk(scope, file, &item);
                     }
                 } else {
+                    self.check_connections(scope, file, &child);
                     self.walk(scope, file, &child);
                 }
             }
@@ -11337,16 +11380,28 @@ impl Builder {
     /// binds into instances of several elements reads them once in each,
     /// and reports a name that fails the same way everywhere once.
     fn resolve_bind(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
-        if self.wildcard_uses.is_some() {
+        if !self.bind_allowed_in(scope) {
+            if self.wildcard_uses.is_none() {
+                self.error(
+                    file,
+                    node.text_range(),
+                    "a `bind` directive shall be in a module, an interface or the compilation unit (§23.11)"
+                        .to_owned(),
+                );
+            }
             return;
         }
-        if !self.bind_allowed_in(scope) {
-            self.error(
-                file,
-                node.text_range(),
-                "a `bind` directive shall be in a module, an interface or the compilation unit (§23.11)"
-                    .to_owned(),
-            );
+        if let Some(uses) = &mut self.wildcard_uses {
+            if let Some(inst) = node.child_node(INSTANTIATION) {
+                uses.push((
+                    Use::at(file, &inst),
+                    OrderedUse::Instantiation {
+                        scope,
+                        node: inst,
+                        bound: true,
+                    },
+                ));
+            }
             return;
         }
         let Some(bind) = self.binds.iter().position(|bind| {
@@ -11453,11 +11508,8 @@ impl Builder {
             let Some(instantiation) = self.binds[bind].node.child_node(INSTANTIATION) else {
                 continue;
             };
-            let Some(type_node) = instantiation.child_node(PATH_EXPR) else {
-                continue;
-            };
             self.read_bind(bind, |this, target| {
-                if let Some(element) = this.instantiated(target, &type_node, false) {
+                if let Some((element, _)) = this.instantiated(target, file, &instantiation) {
                     this.check_instance_parameters(target, file, element, &instantiation);
                 }
             });
@@ -11635,27 +11687,29 @@ impl Builder {
         symbol
     }
 
-    /// The element the instantiation written in `scope` instantiates, which
-    /// `type_node` names: a module is named in the definitions namespace; a
+    /// The element whose ports an instantiation connects and its written
+    /// name: a module is named in the definitions namespace; a
     /// checker where the instance is written (IEEE 1800 §17.3), and a
     /// statement instantiates nothing else.
     fn instantiated(
-        &self,
+        &mut self,
         scope: ScopeId,
-        type_node: &SyntaxNode,
-        procedural: bool,
-    ) -> Option<ElementId> {
-        let element = |symbol: SymbolId| match self.symbols[symbol].kind {
-            SymbolKind::Element(element) => element,
-            _ => unreachable!("a definition or a checker is a design element"),
+        file: FileId,
+        inst: &SyntaxNode,
+    ) -> Option<(ElementId, Path)> {
+        let path = path::parse(&inst.child_node(PATH_EXPR)?);
+        let procedural = self
+            .procedural_instantiations
+            .contains(&(file, inst.text_range().start));
+        let symbol = self
+            .instantiation_target(self.checker_scope.unwrap_or(scope), file, &path, procedural)
+            .ok()?;
+        let SymbolKind::Element(element) = self.symbols[symbol].kind else {
+            unreachable!("a definition or checker is a design element")
         };
-        self.instance_definition(&path::parse(type_node))
-            .map(element)
-            .filter(|&element| !procedural && self.elements[element].kind.is_instantiated())
-            .or_else(|| {
-                self.checker_named(self.checker_scope.unwrap_or(scope), type_node)
-                    .map(element)
-            })
+        let kind = self.elements[element].kind;
+        (kind == ElementKind::Checker || (!procedural && kind.is_instantiated()))
+            .then_some((element, path))
     }
 
     /// Checks the connections of an instantiation against the element it
@@ -11674,20 +11728,10 @@ impl Builder {
     /// checked, by name and by position; the compatibility of the other
     /// ports is not.
     fn check_connections(&mut self, scope: ScopeId, file: FileId, inst: &SyntaxNode) {
-        let Some(type_node) = inst.child_node(PATH_EXPR) else {
+        let Some((element, path)) = self.instantiated(scope, file, inst) else {
             return;
         };
-        let type_name = path::parse(&type_node).text();
-        let procedural = self
-            .procedural_instantiations
-            .contains(&(file, inst.text_range().start));
-        let Some(element) = self.instantiated(scope, &type_node, procedural) else {
-            return;
-        };
-        if self.wildcard_uses.is_some() {
-            self.add_wildcard_uses(element, scope, file, inst);
-            return;
-        }
+        let type_name = path.text();
         self.check_instance_parameters(scope, file, element, inst);
         for instance in inst.child_nodes(INSTANCE) {
             let Some(matches) = self.matched(element, file, &instance) else {
@@ -11833,13 +11877,13 @@ impl Builder {
     /// While the ordered uses of a scope are collected, the names a
     /// connecting `.*` of each instance of `inst` reads in `scope`: one
     /// use per port the wildcard connects, in the order of the header.
-    fn add_wildcard_uses(
+    fn wildcard_connection_uses(
         &mut self,
         element: ElementId,
         scope: ScopeId,
         file: FileId,
         inst: &SyntaxNode,
-    ) {
+    ) -> Vec<(Use, OrderedUse)> {
         let mut added = Vec::new();
         for instance in inst.child_nodes(INSTANCE) {
             let Some(matched) = self.matched(element, file, &instance) else {
@@ -11863,10 +11907,7 @@ impl Builder {
                     }),
             );
         }
-        self.wildcard_uses
-            .as_mut()
-            .expect("the ordered uses are being collected")
-            .extend(added);
+        added
     }
 
     /// The connections of an instantiation of `element` matched to the

@@ -80,7 +80,13 @@ impl Builder {
     /// definition, or a port connection of a module, an interface, a program
     /// or a primitive (§23.3.3). The actual of a checker instance is none
     /// (§17.3).
-    fn connected_in(&self, instantiation: &SyntaxNode) -> Option<&'static str> {
+    fn connected_in(&self, file: FileId, instantiation: &SyntaxNode) -> Option<&'static str> {
+        if self
+            .procedural_instantiations
+            .contains(&(file, instantiation.text_range().start))
+        {
+            return None;
+        }
         let Some(type_node) = instantiation.child_node(PATH_EXPR) else {
             return Some("a gate terminal connection");
         };
@@ -189,7 +195,10 @@ impl Builder {
                 path_expr = Some(node.clone());
             }
             if child.kind() == PORT_CONNECTION {
-                if let Some(used_in) = instantiation.as_ref().and_then(|i| self.connected_in(i)) {
+                if let Some(used_in) = instantiation
+                    .as_ref()
+                    .and_then(|i| self.connected_in(file, i))
+                {
                     return Some(used_in);
                 }
             }

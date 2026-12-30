@@ -11367,3 +11367,13 @@ fn a_statement_may_instantiate_a_checker_of_the_compilation_unit() {
     assert!(tree.contains("INSTANTIATION"), "{tree}");
     assert!(!tree.contains("TASK_ENABLE"), "{tree}");
 }
+
+#[test]
+fn a_checker_item_can_name_its_checker_through_the_compilation_unit() {
+    ok(concat!(
+        "checker ck(event e); endchecker\n",
+        "checker outer(event e); $unit::ck nested(e); endchecker\n",
+        "module top; logic clk; $unit::ck direct(posedge clk);\n",
+        "  if (1) begin : g $unit::ck instance_array[2](negedge clk); end endmodule\n",
+    ));
+}

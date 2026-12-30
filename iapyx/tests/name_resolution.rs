@@ -13603,9 +13603,9 @@ fn a_checker_visible_at_a_statement_comes_before_a_definition_of_its_name() {
     clean(&resolve(concat!(
         "package p; checker ck(input logic x); endchecker endpackage\n",
         "module ck(input logic other); endmodule\n",
-        "module top; import p::*;\n",
-        "  logic a;\n",
-        "  initial ck u(.x(a));\n",
+        "interface bus; logic a; endinterface\n",
+        "module top; import p::*; virtual bus vif;\n",
+        "  initial ck u(.x(vif.a));\n",
         "endmodule\n",
     )));
 }
@@ -13623,6 +13623,135 @@ fn a_procedural_checker_is_named_through_the_compilation_unit() {
     one_error(
         &resolve("module top;\n  initial $unit::nosuch u();\nendmodule\n"),
         &["t.sv:2:11:", "unknown checker `$unit::nosuch`"],
+    );
+}
+
+#[test]
+fn checker_instances_read_imports_at_the_instantiation() {
+    for import in ["import p::ck;", "import p::*;"] {
+        for procedure in ["", "initial "] {
+            let design = resolve(&format!(
+                "checker ck(input logic outer); endchecker\n\
+                 package p; checker ck(input logic inner); endchecker endpackage\n\
+                 module top; logic v; {procedure}ck a(.outer(v));\n\
+                 {import} {procedure}ck b(.inner(v)); endmodule"
+            ));
+            clean(&design);
+            assert_eq!(
+                nth_reference(&design, "ck", 0),
+                Some(Target::Symbol(design.symbols_of(design.unit())["ck"]))
+            );
+            assert_eq!(
+                nth_reference(&design, "ck", 1),
+                Some(Target::Symbol(design.symbols_of(body(&design, "p"))["ck"]))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_checker_instantiation_makes_its_wildcard_import_visible() {
+    let packages = concat!(
+        "package a; checker ck(input logic x); endchecker endpackage\n",
+        "package b; checker ck(input logic y); endchecker endpackage\n",
+        "package data_a; logic x; endpackage package data_b; logic x; endpackage\n",
+    );
+    for first in ["ck one(1);", "initial begin ck one(1); end"] {
+        let design = resolve(&format!(
+            "{packages}module top; import a::*; {first} import b::*;\n\
+             import data_a::*; ck two(.*); import data_b::*; wire w = x; endmodule"
+        ));
+        clean(&design);
+        let ck = Target::Symbol(design.symbols_of(body(&design, "a"))["ck"]);
+        assert_eq!(nth_reference(&design, "ck", 0), Some(ck));
+        assert_eq!(nth_reference(&design, "ck", 1), Some(ck));
+        let x = Target::Symbol(design.symbols_of(body(&design, "data_a"))["x"]);
+        assert_eq!(target(&design, ".*"), x);
+        assert_eq!(target(&design, "x"), x);
+    }
+
+    let design = resolve(&format!(
+        "{packages}module top; import a::*; import b::*; initial ck one(1); endmodule"
+    ));
+    one_error(&design, &["`ck` is ambiguous", "`a` and `b`"]);
+
+    let design = resolve(&format!(
+        "{packages}module top; import a::*; ck one(.x(1)); checker ck(input logic y); endchecker endmodule"
+    ));
+    one_error(
+        &design,
+        &[
+            "`ck` is declared after a reference",
+            "locally visible from package `a`",
+        ],
+    );
+}
+
+#[test]
+fn a_checker_in_the_compilation_unit_is_visible_in_source_order() {
+    for name in ["ck", "$unit::ck"] {
+        let design = Design::resolve(vec![
+            SourceFile::systemverilog("first.sv", format!("module m; {name} u(); endmodule")),
+            SourceFile::systemverilog("second.sv", "checker ck(); endchecker"),
+        ]);
+        one_error(
+            &design,
+            &[
+                "first.sv:1:11:",
+                "`ck` is used before its declaration",
+                "second.sv:1:",
+            ],
+        );
+    }
+    let design = resolve(concat!(
+        "package a; checker ck(input logic x); endchecker endpackage\n",
+        "package b; checker ck(input logic y); endchecker endpackage\n",
+        "import a::*; module one; $unit::ck u(.x(1)); endmodule\n",
+        "import b::*; module two; checker ck(input logic y); endchecker $unit::ck u(.x(1)); endmodule"
+    ));
+    clean(&design);
+    let ck = Target::Symbol(design.symbols_of(body(&design, "a"))["ck"]);
+    assert_eq!(nth_reference(&design, "$unit::ck", 0), Some(ck));
+    assert_eq!(nth_reference(&design, "$unit::ck", 1), Some(ck));
+
+    one_error(
+        &resolve("module top; $unit::missing u(); endmodule"),
+        &["t.sv:1:13:", "unknown checker `$unit::missing`"],
+    );
+}
+
+#[test]
+fn a_package_can_reexport_a_checker_used_by_a_nested_instance() {
+    let design = resolve(concat!(
+        "package p; checker ck(input logic x); endchecker endpackage\n",
+        "package forwarding; import p::*;\n",
+        "  checker wrapper(input logic x); ck inst(.x(x)); endchecker\n",
+        "  export p::*; endpackage\n",
+        "module top; forwarding::ck c(.x(1)); endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "forwarding::ck"),
+        Target::Symbol(design.symbols_of(body(&design, "p"))["ck"])
+    );
+}
+
+#[test]
+fn a_bind_reads_the_checker_at_the_directive_and_the_actuals_in_its_target() {
+    let design = resolve(concat!(
+        "package a; checker ck(input logic x); endchecker endpackage\n",
+        "package b; checker ck(input logic y); endchecker endpackage\n",
+        "module leaf; logic x; import b::*; endmodule\n",
+        "import a::*; module top; leaf inst(); bind leaf ck one(.*); endmodule\n",
+        "import b::*; module another; ck two(.x(1)); endmodule",
+    ));
+    clean(&design);
+    let ck = Target::Symbol(design.symbols_of(body(&design, "a"))["ck"]);
+    assert_eq!(nth_reference(&design, "ck", 0), Some(ck));
+    assert_eq!(nth_reference(&design, "ck", 1), Some(ck));
+    assert_eq!(
+        target(&design, ".*"),
+        Target::Symbol(design.symbols_of(body(&design, "leaf"))["x"])
     );
 }
 

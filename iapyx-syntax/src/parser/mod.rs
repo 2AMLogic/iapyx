@@ -550,8 +550,8 @@ impl<'s> Parser<'s> {
             {
                 true
             }
-            // A declaration whose type is named in `$unit`, `$unit::T x;`.
-            SYSTEM_IDENT if self.sv_at_declaration() => true,
+            // A type or a checker named through the compilation unit.
+            SYSTEM_IDENT if self.sv_at_declaration() || self.at_checker_instantiation() => true,
             kind => {
                 kind.is_port_direction()
                     || kind.is_net_type()
