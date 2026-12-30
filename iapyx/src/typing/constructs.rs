@@ -11,7 +11,7 @@ use crate::typing::data_type::{ArrayDimension, ArrayType, DataType, Range, Struc
 use crate::typing::evaluator::{
     checked_total, checked_width, Context, Evaluated, Evaluator, PatternOrigin, Unwrapped, SELF,
 };
-use crate::typing::expr::{integral_bits, signs_together, wildcard_eq, Index};
+use crate::typing::expr::{integral_bits, last_index, signs_together, wildcard_eq, Index};
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::operators::{can_order_strings, compare_strings, operands_of, string_of};
 use crate::typing::scope::Binding;
@@ -388,6 +388,18 @@ impl Evaluator<'_> {
                             self.error(range.text_range(), "a range of `inside` is `[low:high]`")
                         );
                     };
+                    // A bound that is `$` alone is the open end of the range
+                    // (§11.4.13), not the last element of a queue a select
+                    // around it counts from.
+                    let open = [&low, &high].into_iter().find_map(|bound| match bound {
+                        SyntaxElement::Node(node) => last_index(node),
+                        SyntaxElement::Token(token) => {
+                            (token.kind() == SyntaxKind::DOLLAR).then(|| token.text_range())
+                        }
+                    });
+                    if let Some(dollar) = open {
+                        return Err(self.unsupported(dollar, "`$` as a bound of `inside`"));
+                    }
                     let Some(low) = prepare(low, true) else {
                         return Err(Self::poison());
                     };

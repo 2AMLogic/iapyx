@@ -1087,6 +1087,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - the size is a constant, known, nonnegative integer read in the context of a `longint`, each element counts against the width limit, a queue and a fixed-size array take no `new`, and outside a constant function `new` is no constant expression;
 - `$` selects the last element of a queue and of no other array (§7.10.1): a read takes that element of a local, an argument, a constant of the scope, a member and a queue inside a queue, and a queue that holds none gives the default value of the element type;
 - on the left-hand side `$` names the last element when the write happens, so a pop on the right-hand side is read first, and a queue that holds none takes no element from the write, the right-hand side still read;
+- `$` is an operand too, in an index and in a slice bound, `q[$-1]`, `q[$+1] = x` and `q[1:$-1]`: it is the `int` index of the last element, -1 for a queue that holds none, a nested select counts from its own queue, and a write at the index that is then the size appends;
 - a slice `q[lo:hi]` of a queue gives a queue of the same type with the elements at the indices from `lo` to `hi`, `$` in a bound the index of the last element, a range that reaches past the first or the last element the elements the queue holds there, and a range that names none a queue that holds none (§7.10.1);
 - the bounds are constant integers read in order, the low one first, a bound that is not known is an error at the bound, the slice is a value of its own that shares nothing with its queue, and a select after it reads it;
 - on the left-hand side of an assignment a slice gives the elements at the indices from its low to its high bound, `$` in a bound naming the last element when the write happens, those of a right-hand side of as many elements, from a pattern, a queue, a slice, a fixed-size array or a dynamic array, each converted to the element type without truncating the outer source length, and charged together to the width limit by the net change in width, in a constant function on a local, an argument, a member of a struct, an element of an array and a queue inside a queue;
@@ -1097,7 +1098,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **What is not done**
 
-- a method that writes an array through `a select that appends` an element to a queue and `a slice on the left-hand side` of an assignment that reaches past the elements the queue holds, whose bounds are reversed or that takes a right-hand side of another number of elements than it names
+- a method that writes an array through `a select that appends` an element to a queue and `a slice on the left-hand side` of an assignment that reaches past the elements the queue holds, whose bounds are reversed or that takes a right-hand side of another number of elements than it names, and `a $ as an operand` in an index of a queue whose length changes before the element is used, by a pop on the right-hand side or in the index
 
 **Implemented by**
 
@@ -1135,6 +1136,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::methods_that_write_an_array_count_against_the_width_limit`
 - `tests/typing_sv.rs::a_pop_outside_a_constant_function_is_reported_as_unsupported`
 - `tests/typing_differential.rs::methods_that_write_an_array_match_verilator_at_runtime`
+- `tests/typing_sv.rs::dollar_as_an_operand_counts_from_the_last_element_of_a_queue`
+- `tests/typing_sv.rs::dollar_as_an_operand_reports_what_it_does_not_read`
+- `tests/typing_differential.rs::dollar_as_an_operand_of_a_queue_index_matches_verilator_at_runtime`
 - `tests/typing_sv.rs::a_pop_as_an_operand_of_a_larger_expression_is_read_where_it_is_written`
 - `tests/typing_sv.rs::a_pop_as_an_operand_is_typed_where_no_value_is_read`
 - `tests/typing_differential.rs::pops_as_operands_of_a_larger_expression_match_verilator_at_runtime`
@@ -4525,6 +4529,9 @@ before. Neither reference reads a constant of either type:
 | `d.delete(0)`, an index for the `delete` of a dynamic array | `The 1 arguments passed to .delete method does not match its requiring 0 arguments` | an error | an error at the call |
 | `q[$]` read and written: `int q[$] = '{3, 7, 9}; q[$] = 5;`, by `+=` and `++`, with a select inside the element, through a member and an argument, and of a queue of queues | a read compiles, and aborts in `vthread.cc` where the function runs; a write through `$` aborts on an assertion in `elab_lval.cc` where it is elaborated; a queue of queues is `not yet supported`, and a struct member `sorry: Unpacked structs not supported` | reads them at run time, as `the_last_element_of_a_queue_and_the_other_forms_of_new_match_verilator_at_runtime` compares | the same values |
 | `int q[$] = '{1, 2, 3}; q[$] = q.pop_back();`, the same with `pop_front`, and `q[$] += q.pop_back()` | aborts on an assertion in `elab_lval.cc` where it elaborates the write | `20013`, `20021` and `20016`: it reads the `$` of the left-hand side after the right-hand side | the same three values |
+| `q[$-1]`, `$` as an operand in an index of a queue | a syntax error | reads and writes it at run time, as `dollar_as_an_operand_of_a_queue_index_matches_verilator_at_runtime` compares | the same values |
+| `q[$+1]`, `q[$/2]` and `q[q[$-2] + $ - 1]`, `$` under another operator in a constant function | a syntax error | `Unsupported: Unbounded ('$') outside of queue or string operations` (measured on 2026-12-30 with 5.054) | read as §7.10.1 gives them, checked in `tests/typing_sv.rs` alone |
+| `q[$-1] = q.pop_back()` on `int q[$] = '{10, 20, 30}` | not measured | leaves `{30, 20}`: it counts from the length after the pop | unsupported at the left-hand side |
 | `int q[$] = '{1, 2, 3}; q[q.size() - 1] = q.pop_back();` | compiles, and aborts in `vthread.cc` where the function runs | `20013`: the queue is `{1, 3}`, the index being read after the right-hand side | `30123`: the queue is `{1, 2, 3}`; the index is read before the right-hand side, as every index of a left-hand side is but `$`, and one equal to the length after the pop appends |
 | `d[$]` of a dynamic array and `a[$]` of a fixed-size array | not measured | `Unsupported: Unbounded ('$') outside of queue or string operations` | an error at the `$` |
 | `d = new[3];` for a size of 0, 1, 7 and 1000 and a computed size, `int d[] = new[3];`, a second `new` after a write and after a `delete`, for `int`, `bit`, `byte` and `real` elements, and `d = new[5](a)` from a dynamic array, to a larger and a smaller array and from the array itself | runs them at run time, in the same 18 calls | runs them at run time, in the same 18 calls | the same values, in a constant function |
