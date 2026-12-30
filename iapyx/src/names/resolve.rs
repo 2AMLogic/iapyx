@@ -503,6 +503,19 @@ impl ResultReceiver {
     }
 }
 
+/// The diagnostic of `found` indices written after `name`, which takes
+/// `rank` of them.
+fn index_count(kind: &str, name: &str, rank: usize, found: usize, text: &str) -> String {
+    if rank == 0 {
+        format!("`{name}` is not an array and cannot be indexed ({text})")
+    } else if rank == 1 && found == 0 {
+        format!("{kind} `{name}` requires an index ({text})")
+    } else {
+        let unit = if rank == 1 { "index" } else { "indices" };
+        format!("{kind} `{name}` requires {rank} {unit}, found {found} ({text})")
+    }
+}
+
 /// The selects written on a receiver before a member of it is read.
 #[derive(Clone, Default)]
 struct ReceiverSelects {
@@ -741,6 +754,10 @@ enum Cursor {
     Member(SymbolId),
     Scope(ScopeId, Option<InstanceId>),
     Instance(InstanceId),
+    /// An instance array an interface declares, reached through a virtual
+    /// interface, which denotes no one instance of the interface (IEEE 1800
+    /// §25.9): the path indexes it and reads an element by its definition.
+    Elements(SymbolId),
     /// A port of an interface, with the interface and the modport it names.
     /// `site` is the instance of the declaring element the port is read in;
     /// `binding` holds the view when generic_port has already resolved it.
@@ -14473,7 +14490,9 @@ impl Builder {
             }
         }
         let target = cursor.as_ref().map(|cursor| match cursor {
-            Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) => Target::Symbol(*symbol),
+            Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) | Cursor::Elements(symbol) => {
+                Target::Symbol(*symbol)
+            }
             Cursor::Member(symbol) => Target::Member(*symbol),
             Cursor::Scope(scope, _) => Target::Scope(*scope),
             Cursor::Instance(instance) => Target::Instance(*instance),
@@ -15090,6 +15109,7 @@ impl Builder {
             }
             Cursor::Interface { port, .. } => ("interface port array", self.hierarchy_rank(*port)),
             Cursor::Modport(..) => ("modport", 0),
+            Cursor::Elements(id) => ("instance array", self.hierarchy_rank(*id)),
             Cursor::Symbol(id) if matches!(self.symbols[*id].kind, SymbolKind::Instance { .. }) => {
                 ("instance array", self.hierarchy_rank(*id))
             }
@@ -15112,17 +15132,7 @@ impl Builder {
                 return None;
             }
         }
-        let message = if rank == 0 {
-            format!("`{name}` is not an array and cannot be indexed ({text})")
-        } else if rank == 1 && selects.is_empty() {
-            format!("{kind} `{name}` requires an index ({text})")
-        } else {
-            let unit = if rank == 1 { "index" } else { "indices" };
-            format!(
-                "{kind} `{name}` requires {rank} {unit}, found {} ({text})",
-                selects.len()
-            )
-        };
+        let message = index_count(kind, name, rank, selects.len(), text);
         Some(match selects.get(rank) {
             Some(extra) => IndexProblem::Excess(extra.text_range(), message),
             None => IndexProblem::Missing(message),
@@ -18102,7 +18112,10 @@ impl Builder {
                 );
                 None
             }
-            Cursor::Instance(_) | Cursor::Builtin | Cursor::CoverageOption(..) => {
+            Cursor::Instance(_)
+            | Cursor::Elements(_)
+            | Cursor::Builtin
+            | Cursor::CoverageOption(..) => {
                 self.error(
                     file,
                     segment.node.text_range(),
@@ -18474,6 +18487,43 @@ impl Builder {
                 .member_of_value(
                     symbol, segment, file, text, is_call, selects, bindings, written_in,
                 ),
+            // Each element is an instance of the one definition, so a member
+            // is read there, as of a single instance (§25.9).
+            Cursor::Elements(symbol) => {
+                let SymbolKind::Instance {
+                    target: Some(target),
+                    ..
+                } = self.symbols[symbol].kind
+                else {
+                    unreachable!("made of an instance with a definition")
+                };
+                // A dotted path has its indices checked before it gets
+                // here; a path after a call has them checked only here.
+                let name = &self.symbols[symbol].name;
+                let rank = self.hierarchy_rank(symbol);
+                let problem = if !selects.ranges.is_empty() {
+                    Some(format!(
+                        "a range select cannot select one element of instance array `{name}` ({text})"
+                    ))
+                } else {
+                    (selects.indices != rank)
+                        .then(|| index_count("instance array", name, rank, selects.indices, text))
+                };
+                if let Some(message) = problem {
+                    self.error(file, segment.node.text_range(), message);
+                    return None;
+                }
+                self.step_member(
+                    Cursor::Scope(self.elements[target].scope, None),
+                    segment,
+                    file,
+                    text,
+                    is_call,
+                    selects,
+                    bindings,
+                    written_in,
+                )
+            }
             // The members of a built-in member, `option.weight`, are
             // built-in too (§19.10).
             Cursor::Builtin => Some(Cursor::Builtin),
@@ -19230,11 +19280,15 @@ impl Builder {
         let found = match &self.symbols[symbol].kind {
             // An instance the interface declares is read by its definition,
             // as a virtual interface denotes no one instance of it; an
-            // instance array has no instance to index.
+            // element of an instance array is once the path indexes it.
+            SymbolKind::Instance {
+                target: Some(_),
+                gate: false,
+            } if self.symbols[symbol].array => Cursor::Elements(symbol),
             SymbolKind::Instance {
                 target: Some(target),
                 gate: false,
-            } if !self.symbols[symbol].array => Cursor::Scope(self.elements[*target].scope, None),
+            } => Cursor::Scope(self.elements[*target].scope, None),
             _ => self.cursor_of(symbol, None)?,
         };
         Some(VirtualMember::Found(found))
