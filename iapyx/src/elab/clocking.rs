@@ -42,6 +42,7 @@ pub(super) enum DefaultClaim {
 pub(super) struct Binding {
     pub(super) expr: ExprId,
     pub(super) node: SyntaxNode,
+    pub(super) loc: Loc,
     pub(super) scope: ScopeId,
     plan_scope: plan::ScopeId,
 }
@@ -55,7 +56,7 @@ impl Elaborator<'_> {
         hierarchical: &[(SyntaxNode, DataType)],
     ) {
         let site = plan::Site {
-            reference: Some(self.loc(&binding.node)),
+            reference: Some(binding.loc),
             in_specparam: false,
             declaration: &|_| None,
         };
@@ -166,6 +167,7 @@ impl Elaborator<'_> {
                     let expr = self.lower_expr(ctx, &value);
                     let binding = Binding {
                         expr,
+                        loc: self.loc(&value),
                         node: value,
                         scope: ctx.scope,
                         plan_scope: ctx.plan_scope,

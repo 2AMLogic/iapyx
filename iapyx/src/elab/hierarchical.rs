@@ -150,6 +150,7 @@ struct Reference {
     expr: ExprId,
     /// The path as it is written, the callee of a call.
     node: SyntaxNode,
+    node_loc: Loc,
     /// The elaboration context of the name and its selectors.
     ctx: Ctx,
     /// Whether the name starts at `$root`.
@@ -191,6 +192,18 @@ struct Reference {
     /// search of a path (IEEE 1800 §23.8) is not what misses it.
     undeclared: Option<String>,
     kind: Referred,
+}
+
+impl Reference {
+    /// Select syntax carries offsets in the same source unit as the path.
+    fn select_loc(&self, select: &SyntaxNode) -> Loc {
+        let range = select.text_range();
+        Loc::new(
+            self.node_loc.unit,
+            range.start.as_usize(),
+            range.end.as_usize(),
+        )
+    }
 }
 
 /// The one select after the last name of an argument of a system task,
@@ -784,7 +797,8 @@ impl Elaborator<'_> {
         self.references.locs.insert(loc);
         // A call is written from its name to its last actual; what the
         // typing layer says of the name alone is of the hierarchical name.
-        self.references.locs.insert(self.loc(node));
+        let node_loc = self.loc(node);
+        self.references.locs.insert(node_loc);
         let held = self.deferring.is_some();
         let kind = match stands {
             StandsFor::Name { .. } => Referred::Name,
@@ -806,6 +820,7 @@ impl Elaborator<'_> {
         self.references.met.push(Reference {
             expr: base,
             node: node.clone(),
+            node_loc,
             ctx,
             root,
             segments,
@@ -1065,7 +1080,7 @@ impl Elaborator<'_> {
         let ty = self.design().object(object).ty;
         let unpacked = self.design().r#type(ty).unpacked.len();
         if let Some(select) = reference.selects.get(unpacked) {
-            self.refuse_select_of_vectored_net(reference.expr, self.loc(select));
+            self.refuse_select_of_vectored_net(reference.expr, reference.select_loc(select));
         }
         if reference.written {
             // A cycle delay inside the assignment is of the drive of a
@@ -1088,7 +1103,7 @@ impl Elaborator<'_> {
                 if !self.can_select_after(object, indices.len()) {
                     self.error(
                         Code::Assignment,
-                        self.loc(last),
+                        reference.select_loc(last),
                         "no dimension left to select in the destination".to_owned(),
                     );
                 }
@@ -1343,7 +1358,7 @@ impl Elaborator<'_> {
                 };
                 self.error(
                     Code::Undeclared,
-                    self.loc(select),
+                    reference.select_loc(select),
                     format!("`{name}` names {the}, and a select of it names no variable"),
                 );
                 return;
@@ -1398,7 +1413,7 @@ impl Elaborator<'_> {
         if let Some(select) = reference.selects.first() {
             self.error(
                 Code::Undeclared,
-                self.loc(select),
+                reference.select_loc(select),
                 format!("`{name}` names a clocking block, and a select of it names no variable"),
             );
             return;
@@ -1503,11 +1518,10 @@ impl Elaborator<'_> {
     /// A binding that holds a hierarchical name could not be typed before
     /// the name resolved: type it again with what each of its names holds.
     fn retype_binding(&mut self, binding: &Binding, met: &[Reference]) {
-        let written = self.loc(&binding.node);
         let hierarchical: Vec<_> = met
             .iter()
             .filter(|reference| {
-                reference.ctx.scope == binding.scope && written.contains(self.loc(&reference.node))
+                reference.ctx.scope == binding.scope && binding.loc.contains(reference.node_loc)
             })
             .filter_map(|reference| self.resolved_reference_type(reference))
             .collect();
@@ -1537,7 +1551,7 @@ impl Elaborator<'_> {
             return;
         };
         let ctx = reference.ctx;
-        let loc = self.loc(&reference.node);
+        let loc = reference.node_loc;
         let site = plan::Site {
             reference: Some(loc),
             in_specparam: true,
@@ -1584,7 +1598,7 @@ impl Elaborator<'_> {
             let name = reference_text(reference.root, &reference.segments);
             self.error(
                 Code::Clocking,
-                self.loc(excess),
+                reference.select_loc(excess),
                 format!(
                     "no dimension left to select in clockvar `{name}` (IEEE 1800 §11.5.1, §14.3)"
                 ),

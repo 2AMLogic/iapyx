@@ -211,10 +211,7 @@ fn clockvars_can_bind_to_a_bus_slice_through_an_indexed_instance() {
     let model = work.path().join("top.vvp");
     let references = references();
     for direction in ["input", "output"] {
-        for (select, excess) in [
-            ("[0]", None),
-            ("[leaves[1].index][0]", Some("[0]")),
-        ] {
+        for (select, excess) in [("[0]", None), ("[leaves[1].index][0]", Some("[0]"))] {
             let statement = if direction == "input" {
                 format!("x = cb.tap{select};")
             } else {
