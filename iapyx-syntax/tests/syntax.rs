@@ -1343,6 +1343,7 @@ endmodule";
             StmtKind::Blocking(_) => "blocking",
             StmtKind::Nonblocking(_) => "nonblocking",
             StmtKind::Task(_) => "task",
+            StmtKind::CheckerInstantiation(_) => "checker",
             StmtKind::Macro(_) => "macro",
             // The statements of IEEE 1800, which tests/systemverilog.rs
             // reads through this view; none is in this block.

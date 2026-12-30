@@ -2103,7 +2103,7 @@ impl<'s> Parser<'s> {
     }
 
     /// A named checker instance may have an array dimension (§A.4.1.4).
-    fn at_checker_instantiation(&self) -> bool {
+    pub(super) fn at_checker_instantiation(&self) -> bool {
         let mut name = 1;
         while self.nth(name) == COLON2 && matches!(self.nth(name + 1), IDENT | ESCAPED_IDENT) {
             name += 2;
@@ -2114,7 +2114,7 @@ impl<'s> Parser<'s> {
 
     /// `checker_instantiation` (§A.4.1.4) uses property actual arguments
     /// and a single named instance.
-    fn checker_instantiation(&mut self) {
+    pub(super) fn checker_instantiation(&mut self) {
         let mark = self.start(INSTANTIATION);
         self.instantiated_name();
         self.instance(Self::property_actual_arg, false);

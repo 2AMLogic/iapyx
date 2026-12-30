@@ -4614,6 +4614,8 @@ impl Builder {
         let name = path.text();
         let node = pending.node.clone();
         let mut element = None;
+        // An instantiation that is a statement is a checker's (§17.3).
+        let procedural = pending.procedural;
         if let Some(symbol) = self.instance_definition(&path) {
             let SymbolKind::Element(named) = self.symbols[symbol].kind else {
                 unreachable!("a definition is a design element")
@@ -4621,7 +4623,16 @@ impl Builder {
             if self.elements[named].kind.is_instantiated()
                 || self.elements[named].kind == ElementKind::Primitive
             {
-                if self.written_in_a_checker(pending.scope) {
+                if procedural.is_some() {
+                    let what = self.elements[named].kind.with_article();
+                    self.error(
+                        file,
+                        node.text_range(),
+                        format!(
+                            "`{name}` is {what}; only a checker is instantiated in procedural code (§17.3)"
+                        ),
+                    );
+                } else if self.written_in_a_checker(pending.scope) {
                     let what = self.elements[named].kind.with_article();
                     self.error(
                         file,
@@ -4653,7 +4664,9 @@ impl Builder {
                     format!("`{name}` is {what} and cannot be instantiated"),
                 );
             }
-        } else if let Some(declared) = self.checker_named(pending.scope, &pending.node) {
+        } else if let Some(declared) =
+            self.checker_named(procedural.unwrap_or(pending.scope), &pending.node)
+        {
             // A checker is named where the instance is written, as any
             // other name is (§17.3), and its instance is not in the
             // static instance tree (§23.6).
@@ -4662,6 +4675,9 @@ impl Builder {
             };
             self.symbols[pending.symbol].kind = SymbolKind::CheckerInstance { target };
             element = Some(target);
+            if let Some(statement) = procedural {
+                self.check_procedural_checker(statement, file, &node, &name);
+            }
             self.references.push(Reference {
                 node: pending.node,
                 scope: pending.scope,
@@ -4674,11 +4690,47 @@ impl Builder {
             self.error(
                 file,
                 node.text_range(),
-                format!("unknown module type `{name}`"),
+                if procedural.is_some() {
+                    format!("unknown checker `{name}`")
+                } else {
+                    format!("unknown module type `{name}`")
+                },
             );
         }
         self.typed.push(node);
         element
+    }
+
+    /// Where a checker shall not be instantiated in procedural code: in a
+    /// fork-join block of any kind, and in a procedure of a checker
+    /// (IEEE 1800 §17.3).
+    fn check_procedural_checker(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        name: &str,
+    ) {
+        // Every block has a scope of its own, with a name or without.
+        let forked =
+            std::iter::successors(Some(scope), |&scope| self.scopes[scope].parent).any(|scope| {
+                self.scopes[scope]
+                    .node
+                    .as_ref()
+                    .is_some_and(|block| block.kind() == PAR_BLOCK)
+            });
+        let place = if forked {
+            "a fork-join block"
+        } else if self.written_in_a_checker(scope) {
+            "a procedure of a checker"
+        } else {
+            return;
+        };
+        self.error(
+            file,
+            node.text_range(),
+            format!("checker `{name}` shall not be instantiated in {place} (§17.3)"),
+        );
     }
 
     /// The design element, by its symbol, that a checker instantiation
@@ -5166,6 +5218,7 @@ impl Builder {
                 symbol: id,
                 node,
                 parameterized_instantiation: None,
+                procedural: None,
             });
         }
         id

@@ -429,6 +429,7 @@ impl Reader<'_> {
             | StmtKind::Disable(_)
             | StmtKind::ProcdAssign(_)
             | StmtKind::Task(_)
+            | StmtKind::CheckerInstantiation(_)
             | StmtKind::Macro(_)
             | StmtKind::Expr(_)
             | StmtKind::IncDec(_)

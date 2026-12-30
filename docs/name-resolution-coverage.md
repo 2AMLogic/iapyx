@@ -1822,11 +1822,17 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - a formal the checker does not declare, an ordered connection past the last formal, positional and named connections in one instantiation and a formal connected twice are reported.
 - An upward name written in a checker declared in a module is searched from each instance of that module.
 - A module, an interface or a program is not instantiated in a checker, and a hierarchical name does not reach into a checker, through an instance of one or through the checker itself (§23.6).
+- A checker is instantiated in procedural code too (§17.3): a statement that writes two names before its connections is the instantiation of a checker, one instance, with event and property expressions for actuals. Its instance is named as the label of a statement is: in the nearest block that is a scope of the hierarchy. A module, an interface, a program or a primitive named there, and a name that is no checker, are reported.
+- A checker is not instantiated in a fork-join block of any kind, nor in a procedure of a checker (§17.3).
+- `tests/name_resolution.rs::a_checker_is_instantiated_in_procedural_code`
+- `tests/name_resolution.rs::a_procedural_checker_instance_is_named_as_a_block_label_is`
+- `tests/name_resolution.rs::a_procedural_instantiation_of_what_is_no_checker_is_reported`
+- `tests/name_resolution.rs::a_checker_is_not_instantiated_in_a_fork_or_in_a_procedure_of_a_checker`
 - See the checker probes below.
 
 **What is not resolved**
 
-- A checker instantiated in procedural code (§17.3) is not parsed as an instantiation.
+- A checker instantiated in procedural code is resolved and not elaborated; elaboration reports it at the statement. Whether one may stand in a subroutine is not checked.
 - The order of a checker's declaration and its instantiation in one scope is not checked.
 - A checker instance is not in the static instance tree, so a generate construct of a checker has no instance to search a hierarchical name from.
 - A member of an untyped formal is not read against the actual of its instance (§11.12, §16.8).
@@ -3789,12 +3795,12 @@ module, an interface, a program, a checker or a package has a rule test only. A 
 in a checker, `checker c(logic a); child u(); endchecker`, and a checker
 instantiated in procedural code, `initial begin c ck(x, y); end`, are a
 syntax error to it: the standard refuses the first (§17.2) and permits the
-second (§17.3), which the parser does not read as an instantiation yet. A
+second (§17.3), which the resolver reads, so it has a rule test only. A
 default on a formal is `Unsupported: checker port variable default value`
-to it. A connection by position whose actual is an event expression,
-`c ck(x, posedge clk)`, is a syntax error to it and to the parser, which
-reads an expression there; the standard takes a `property_actual_arg`
-(A.2.10).
+to it. A connection by position whose actual is an event
+expression, `c ck(x, posedge clk)`, is a syntax error to it. Among the items
+the parser reads an expression there and reports it too, where the standard
+takes a `property_actual_arg` (A.2.10); in procedural code it reads one.
 
 Verilator 5.054 and Icarus Verilog 13.0 each refuse a method of a class
 declared with a static lifetime (§6.21), and each accepts a static method, a

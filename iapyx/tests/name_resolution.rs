@@ -13539,6 +13539,97 @@ fn a_checker_instantiation_naming_no_checker_is_reported() {
 }
 
 #[test]
+fn a_checker_is_instantiated_in_procedural_code() {
+    // §17.3: among the statements of a procedure, with the label of the
+    // statement or without, through a package, and with an event
+    // expression for an actual (A.2.10).
+    let design = resolve(concat!(
+        "package p; checker pk(x); endchecker endpackage\n",
+        "checker ck(x, event e); endchecker\n",
+        "module top; logic a, clk;\n",
+        "  initial ck c0(a, posedge clk);\n",
+        "  always @(posedge clk) if (a) lbl: ck c1(.x(a), .e(negedge clk));\n",
+        "  initial begin p::pk c2(a); case (a) 1: p::pk c3[2](a); endcase end\n",
+        "  task t; p::pk c4(a); endtask\n",
+        "  initial begin : g p::pk c0(a); end\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_procedural_checker_instance_is_named_as_a_block_label_is() {
+    // A block that declares nothing and has no name is no scope of the
+    // hierarchy, so the two instances are declared in the module.
+    let program = concat!(
+        "checker ck(x); endchecker\n",
+        "module top; logic a;\n",
+        "  initial begin ck c(a); end\n",
+        "  initial begin ck c(a); end\n",
+        "endmodule\n",
+    );
+    one_error(
+        &resolve(program),
+        &["t.sv:4:20:", "`c` is already declared"],
+    );
+    let program = concat!(
+        "checker ck(x); endchecker\n",
+        "module top; logic a;\n",
+        "  initial begin ck c(a); $display(c.x); end\n",
+        "endmodule\n",
+    );
+    one_error(
+        &resolve(program),
+        &["a hierarchical name does not reach into a checker"],
+    );
+}
+
+#[test]
+fn a_procedural_instantiation_of_what_is_no_checker_is_reported() {
+    let program = concat!(
+        "module m; endmodule\n",
+        "module top;\n",
+        "  initial m u0();\n",
+        "  initial nosuch u1();\n",
+        "endmodule\n",
+    );
+    reports(
+        &resolve(program),
+        &[
+            "t.sv:3:11: error: `m` is a module; only a checker is instantiated in procedural code (§17.3)",
+            "t.sv:4:11: error: unknown checker `nosuch`",
+        ],
+    );
+}
+
+#[test]
+fn a_checker_is_not_instantiated_in_a_fork_or_in_a_procedure_of_a_checker() {
+    for join in ["join", "join_any", "join_none"] {
+        let program = format!(
+            "checker ck(x); endchecker\nmodule top; logic a;\n  initial fork begin ck c(a); end {join}\nendmodule\n"
+        );
+        one_error_at(
+            &program,
+            3,
+            "ck",
+            &["checker `ck` shall not be instantiated in a fork-join block (§17.3)".to_owned()],
+        );
+    }
+    one_error_at(
+        concat!(
+            "checker ck(x); endchecker\n",
+            "checker outer(y);\n",
+            "  initial ck c(y);\n",
+            "endchecker\n",
+            "module top; endmodule\n",
+        ),
+        3,
+        "ck",
+        &["shall not be instantiated in a procedure of a checker (§17.3)".to_owned()],
+    );
+}
+
+#[test]
 fn a_sequence_a_property_and_a_let_are_scopes_their_bodies_are_read_in() {
     let design = resolve(concat!(
         "module top(input logic x, clk);\n",

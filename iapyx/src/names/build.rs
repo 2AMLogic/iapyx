@@ -47,6 +47,9 @@ pub(super) struct PendingTarget {
     pub node: SyntaxNode,
     /// Shared by all instances of one declaration; collected once.
     pub parameterized_instantiation: Option<SyntaxNode>,
+    /// The scope of the statement, when the instantiation is one (§17.3):
+    /// the instance may be named in a scope around it.
+    pub procedural: Option<ScopeId>,
 }
 
 /// A declaration whose named type decides what it declares: a variable
@@ -1733,6 +1736,7 @@ impl Builder {
                             symbol,
                             node: target.clone(),
                             parameterized_instantiation: parameterized_instantiation.take(),
+                            procedural: None,
                         });
                     }
                 }
@@ -3421,6 +3425,20 @@ impl Builder {
                 }
                 STMT => {
                     let statement = ast::Stmt::from_syntax(child.clone());
+                    // A checker instantiated here (§17.3) is named in the
+                    // hierarchy the labels around it belong to.
+                    if let ast::StmtKind::CheckerInstantiation(instantiation) = statement.kind() {
+                        let declaration_scope = self.block_label_scope(scope);
+                        let pending = self.targets.len();
+                        self.declare_item(
+                            declaration_scope,
+                            file,
+                            Item::Instantiation(instantiation.clone()),
+                        );
+                        for target in &mut self.targets[pending..] {
+                            target.procedural = Some(scope);
+                        }
+                    }
                     match statement.block_scope() {
                         None => Some((scope, child)),
                         Some((block, label_node)) => {

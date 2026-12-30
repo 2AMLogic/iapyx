@@ -81,6 +81,7 @@ impl Named for StmtKind {
             StmtKind::Blocking(_) => "blocking",
             StmtKind::Nonblocking(_) => "nonblocking",
             StmtKind::Task(_) => "task",
+            StmtKind::CheckerInstantiation(_) => "checker",
             StmtKind::Macro(_) => "macro",
             StmtKind::DoWhile(_) => "do-while",
             StmtKind::Foreach(_) => "foreach",
