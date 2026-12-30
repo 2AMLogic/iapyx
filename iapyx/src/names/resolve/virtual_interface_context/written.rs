@@ -11,18 +11,22 @@
 //! first name is, so that a local of a function hides no write of the
 //! variable it shadows.
 //!
+//! The same calls decide what the list reads: a function the procedure
+//! calls adds what it reads, without what it declares itself.
+//!
 //! Names and selects are compared as written, by longest static prefix
 //! (§11.5.3). Only an integer literal is read as the value of an index: any
 //! other index may select the same part as another, so that no report rests
 //! on a value this pass does not know.
 
 use super::super::{lookup, method_arguments, Builder};
+use super::has_token;
 use crate::names::{path, FileId, ScopeId, SymbolId, SymbolKind};
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode};
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::SyntaxKind::{
-    ARG, ARG_LIST, CALL, COLON, COMMA, DASH_COLON, DOT, LBRACKET, LVALUE, NAME, PATH_EXPR,
-    PLUS_COLON, RBRACKET, SELECT, TASK_ENABLE,
+    KW_always_comb, KW_always_latch, ALWAYS, ARG, ARG_LIST, CALL, COLON, COMMA, DASH_COLON, DOT,
+    LBRACKET, LVALUE, NAME, PATH_EXPR, PLUS_COLON, RBRACKET, SELECT, TASK_ENABLE,
 };
 use std::collections::BTreeSet;
 
@@ -34,14 +38,83 @@ enum Step {
     Select(Option<(i128, i128)>),
 }
 
+/// An `always_comb` or `always_latch` procedure that calls a function, with
+/// what its calls reach.
+pub(in crate::names) struct InferredProcedure {
+    file: FileId,
+    node: SyntaxNode,
+    reach: Reach,
+}
+
+/// What a procedure and the functions it calls reach.
+struct Reach {
+    /// The `PATH_EXPR`s written, each with the file it is in.
+    written: Vec<(FileId, SyntaxNode)>,
+    functions: BTreeSet<SymbolId>,
+}
+
 impl Builder {
+    /// Whether `read`, a `PATH_EXPR` of the body of a function, is in the
+    /// inferred sensitivity list of an `always_comb` or `always_latch` that
+    /// calls the function, directly or not, and does not write all of it
+    /// (IEEE 1800 §9.2.2.2.1). What the function declares is in no list.
+    pub(super) fn read_by_called_function(
+        &self,
+        file: FileId,
+        read: &SyntaxNode,
+        component: TextRange,
+    ) -> bool {
+        let inside = |symbol: SymbolId| {
+            let symbol = &self.symbols[symbol];
+            let outer = symbol.node.text_range();
+            symbol.file == file && outer.start <= component.start && component.end <= outer.end
+        };
+        let procedures = self
+            .inferred_procedures
+            .get_or_init(|| self.inferred_procedures());
+        let declaration = self.first_declaration(file, read);
+        procedures.iter().any(|procedure| {
+            procedure.reach.functions.iter().any(|&function| {
+                inside(function)
+                    && !declaration.is_some_and(|declared| {
+                        let declared = &self.symbols[declared];
+                        let inner = declared.node.text_range();
+                        let outer = self.symbols[function].node.text_range();
+                        declared.file == file
+                            && outer.start <= inner.start
+                            && inner.end <= outer.end
+                    })
+            }) && !self.procedure_writes((procedure.file, &procedure.node), (file, read), component)
+        })
+    }
+
+    /// The `always_comb` and `always_latch` procedures that call a function.
+    fn inferred_procedures(&self) -> Vec<InferredProcedure> {
+        let mut found = Vec::new();
+        for (file, source) in self.files.iter().enumerate() {
+            let mut pending = vec![source.parse.syntax()];
+            while let Some(node) = pending.pop() {
+                if node.kind() == ALWAYS
+                    && (has_token(&node, KW_always_comb) || has_token(&node, KW_always_latch))
+                {
+                    let reach = self.reach(file, &node);
+                    if !reach.functions.is_empty() {
+                        found.push(InferredProcedure { file, node, reach });
+                    }
+                } else {
+                    pending.extend(node.children());
+                }
+            }
+        }
+        found
+    }
+
     /// Whether `procedure` writes all of what `read`, a `PATH_EXPR`, reads
     /// through the component named at `component`.
     pub(super) fn procedure_writes(
         &self,
-        file: FileId,
-        procedure: &SyntaxNode,
-        read: &SyntaxNode,
+        (procedure_file, procedure): (FileId, &SyntaxNode),
+        (file, read): (FileId, &SyntaxNode),
         component: TextRange,
     ) -> bool {
         let (read_steps, through) = steps(read, Some(component));
@@ -51,7 +124,11 @@ impl Builder {
             return false;
         };
         let writes: Vec<Vec<Step>> = self
-            .written_in(file, procedure, self.first_declaration(file, read))
+            .written_in(
+                procedure_file,
+                procedure,
+                self.first_declaration(file, read),
+            )
             .iter()
             .map(|target| {
                 let (mut written, _) = steps(target, None);
@@ -83,6 +160,17 @@ impl Builder {
         procedure: &SyntaxNode,
         declaration: Option<SymbolId>,
     ) -> Vec<SyntaxNode> {
+        self.reach(file, procedure)
+            .written
+            .into_iter()
+            .filter(|(file, target)| self.first_declaration(*file, target) == declaration)
+            .map(|(_, target)| target)
+            .collect()
+    }
+
+    /// What `procedure` writes, and the functions it calls, those one calls
+    /// in turn included, with what they write.
+    fn reach(&self, file: FileId, procedure: &SyntaxNode) -> Reach {
         let mut targets = Vec::new();
         let mut followed = BTreeSet::new();
         let mut bodies = vec![(file, procedure.clone())];
@@ -103,13 +191,12 @@ impl Builder {
                     bodies.push((symbol.file, symbol.node.clone()));
                 }
             }
-            targets.extend(
-                written
-                    .into_iter()
-                    .filter(|target| self.first_declaration(file, target) == declaration),
-            );
+            targets.extend(written.into_iter().map(|target| (file, target)));
         }
-        targets
+        Reach {
+            written: targets,
+            functions: followed,
+        }
     }
 
     /// The innermost scope whose construct holds `node`.

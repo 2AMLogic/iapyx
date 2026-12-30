@@ -30721,6 +30721,57 @@ fn a_component_of_a_virtual_interface_is_not_in_an_inferred_sensitivity_list() {
 }
 
 #[test]
+fn what_a_called_function_reads_is_in_the_inferred_sensitivity_list() {
+    // The implicit list holds what is read within any function called within
+    // the block (§9.2.2.2.1), and a component of a virtual interface is in no
+    // sensitivity list (§25.9).
+    for items in [
+        "function logic f(); return vif.a; endfunction always_comb x = f();",
+        "always_latch if (c) x = f(); function logic f(); return vif.a; endfunction",
+        "function logic f(); return g(); endfunction \
+         function logic g(); return vif.a; endfunction always_comb x = f();",
+        "function void f(); x = vif.a; endfunction always_comb f();",
+        "function void f(); x = vif.a; endfunction always_comb f;",
+        "class C; static function logic f(); return vif.a; endfunction endclass \
+         always_comb x = C::f();",
+        // Two callers report the read once.
+        "function logic f(); return vif.a; endfunction \
+         always_comb x = f(); always_comb y = f();",
+        // One caller writes the component and the other does not.
+        "function logic f(); return vif.a; endfunction \
+         always_comb begin vif.a = c; x = f(); end always_comb y = f();",
+    ] {
+        let design = resolve(&with_virtual_bus(items));
+        let reported: Vec<_> = design
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert_eq!(reported, [in_a_sensitivity_list("a", "vif.a")], "{items}");
+    }
+    for items in [
+        // No `always_comb` or `always_latch` calls the function.
+        "function logic f(); return vif.a; endfunction always @(c) x = f();",
+        "function logic f(); return vif.a; endfunction initial x = f();",
+        // The contents of a task add nothing.
+        "task t; x = vif.a; endtask always_comb t();",
+        // What the function declares is in no list.
+        "function logic f(); virtual bus v; v = vif; return v.a; endfunction \
+         always_comb x = f();",
+        "function logic f(virtual bus v); return v.a; endfunction \
+         always_comb x = f(vif);",
+        // What the procedure or a function it calls writes is left out.
+        "function logic f(); return vif.a; endfunction \
+         always_comb begin vif.a = c; x = f(); end",
+        "function logic f(); vif.a = c; return vif.a; endfunction always_comb x = f();",
+        // The target of an assignment is not read.
+        "function void f(); vif.a = c; endfunction always_comb f();",
+    ] {
+        clean(&resolve(&with_virtual_bus(items)));
+    }
+}
+
+#[test]
 fn what_a_called_function_writes_is_not_in_the_inferred_sensitivity_list() {
     // An expression written within any function called within the block is
     // left out too (§9.2.2.2.1), however the call is written, and so is the

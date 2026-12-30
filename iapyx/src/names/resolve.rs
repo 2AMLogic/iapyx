@@ -27,6 +27,7 @@ use specialization::{ConstructorTarget, HandlePath, MemberPrefix};
 pub(super) use specialization::{
     DependentBase, DependentMember, DependentNew, DependentScope, ScopedMember,
 };
+pub(super) use virtual_interface_context::InferredProcedure;
 
 use iapyx_syntax::ast::{self, AstNode, ClassDecl, DataType};
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode, SyntaxNodeChildren};

@@ -7,6 +7,8 @@
 
 mod written;
 
+pub(in crate::names) use written::InferredProcedure;
+
 use super::{Builder, Cursor, ValueMembers, VirtualMember};
 use crate::names::{path, ElementKind, FileId, SymbolKind};
 use iapyx_syntax::syntax::SyntaxNode;
@@ -131,8 +133,8 @@ impl Builder {
     /// are read (§9.4.2.2).
     ///
     /// The list of `always_comb` and `always_latch` is moreover without what
-    /// the procedure writes, anywhere in it or in a function it calls
-    /// (§9.2.2.2.1, §9.2.2.3).
+    /// the procedure writes, anywhere in it or in a function it calls, and
+    /// holds what such a function reads (§9.2.2.2.1, §9.2.2.3).
     fn non_procedural_context(
         &self,
         file: FileId,
@@ -206,10 +208,15 @@ impl Builder {
         }
         let listed = implicit
             && !target
-            && !inferred.zip(path_expr).is_some_and(|(procedure, read)| {
-                self.procedure_writes(file, &procedure, &read, range)
-            });
-        listed.then_some("a sensitivity list")
+            && !inferred
+                .zip(path_expr.clone())
+                .is_some_and(|(procedure, read)| {
+                    self.procedure_writes((file, &procedure), (file, &read), range)
+                });
+        let called = signal
+            && !target
+            && path_expr.is_some_and(|read| self.read_by_called_function(file, &read, range));
+        (listed || called).then_some("a sensitivity list")
     }
 }
 

@@ -1,0 +1,1 @@
+- Name resolution reports a component of a virtual interface that a function called from `always_comb` or `always_latch` reads (IEEE 1800 §9.2.2.2.1, §25.9).
