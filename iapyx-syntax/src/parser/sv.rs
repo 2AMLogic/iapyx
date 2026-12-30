@@ -1695,7 +1695,9 @@ impl<'s> Parser<'s> {
     pub(super) fn pattern(&mut self) {
         match self.kind() {
             KW_tagged => self.tagged_pattern(),
-            APOSTROPHE => self.assign_pattern(true),
+            APOSTROPHE => {
+                self.assign_pattern(true);
+            }
             STAR => {
                 let mark = self.start(PATTERN);
                 self.bump();
@@ -1893,7 +1895,9 @@ impl<'s> Parser<'s> {
     pub(super) fn sv_primary(&mut self) -> bool {
         match self.kind() {
             _ if self.at_pattern_type() => self.typed_assign_pattern(),
-            APOSTROPHE => self.assign_pattern(false),
+            APOSTROPHE => {
+                self.assign_pattern(false);
+            }
             KW_type if self.nth(1) == LPAREN => self.type_expr(),
             KW_new if self.nth(1) == LBRACKET => self.dynamic_array_new(ERROR),
             KW_new => self.new_expr(),
@@ -2030,18 +2034,22 @@ impl<'s> Parser<'s> {
         } else {
             self.sv_data_type();
         }
-        self.assign_pattern(false);
+        let closed = self.assign_pattern(false);
         self.complete(mark);
+        if closed {
+            self.primary_suffixes(mark);
+        }
     }
 
     /// `'{ element {, element} }`, an assignment pattern (§A.8.1, §5.10):
     /// each element an expression, or a key and its value: `default`,
     /// a data type, an index or a member's name. Under `pattern` the
-    /// values are patterns, and `.name` alone is one (§12.6).
-    fn assign_pattern(&mut self, pattern: bool) {
+    /// values are patterns, and `.name` alone is one (§12.6). Returns
+    /// whether the pattern closed on its `}`.
+    fn assign_pattern(&mut self, pattern: bool) -> bool {
         if !self.enter() {
             self.error("expression nested too deeply");
-            return;
+            return false;
         }
         let mark = self.start(ASSIGN_PATTERN);
         self.bump();
@@ -2095,9 +2103,10 @@ impl<'s> Parser<'s> {
                 break;
             }
         }
-        self.expect(RBRACE);
+        let closed = self.expect(RBRACE);
         self.complete(mark);
         self.leave();
+        closed
     }
 
     fn pattern_value(&mut self, pattern: bool) {

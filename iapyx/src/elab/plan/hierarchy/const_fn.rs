@@ -468,17 +468,16 @@ impl Scopes<'_, '_> {
         if let Some(builder) = self.building {
             let mut builder = builder.borrow_mut();
             let ty = builder.resolve_specparam_type(self.plan, id, index);
-            if !self.allow_specparam_values && !matches!(ty, ResolvedType::Inferred { .. }) {
+            if !self.allow_specparam_values && !matches!(ty, ResolvedType::Inferred(_)) {
                 return binding_of(&Value::Error, &ty);
             }
             builder.resolve_specparam(self.plan, id, index, self.read_at);
             let specparam = &builder.scopes[id].specparams[index];
-            binding_of(specparam.resolved.as_ref()?, &ty)
+            binding_of(specparam.resolved.as_ref()?, specparam.ty.as_ref()?)
         } else {
             let specparam = &self.plan.scopes[id].specparams[index];
             if let Some(delay) = self.path_delay {
-                if self.allow_specparam_values
-                    || matches!(specparam.ty, ResolvedType::Inferred { .. })
+                if self.allow_specparam_values || matches!(specparam.ty, ResolvedType::Inferred(_))
                 {
                     let found = delay.specparam(*self, id, index)?;
                     return if self.allow_specparam_values {
@@ -1151,7 +1150,7 @@ pub(in crate::elab::plan) fn declared_parameter_type(ty: &ResolvedType) -> Optio
             dims: vec![ArrayDimension::Fixed(Range::new(*left, *right))],
         }),
         ResolvedType::Signing(_)
-        | ResolvedType::Inferred { .. }
+        | ResolvedType::Inferred(_)
         | ResolvedType::Type
         | ResolvedType::Error => return None,
     })
@@ -1164,8 +1163,9 @@ fn parameter_type(value: &Value, ty: &ResolvedType) -> Option<DataType> {
             Value::Int(bits, _) => Some(DataType::vector(bits.width(), *sign)),
             _ => None,
         },
-        ResolvedType::Inferred { two_state } => match value {
-            Value::Int(bits, sign) => Some(DataType::vector_of(bits.width(), *sign, *two_state)),
+        ResolvedType::Inferred(Some(ty)) => Some(ty.clone()),
+        ResolvedType::Inferred(None) => match value {
+            Value::Int(bits, sign) => Some(DataType::vector(bits.width(), *sign)),
             Value::Real(_) => Some(DataType::real()),
             Value::Str(_) => Some(DataType::String),
             Value::Array { .. } | Value::Type(_) | Value::Error => None,
@@ -1472,10 +1472,9 @@ fn read_name(scopes: Scopes<'_, '_>, id: ScopeId, path: &SyntaxNode) -> Expressi
             reported.retain(|diagnostic| diagnostic.code == Code::Unsupported);
         }
     }
-    let two_state = !matches!(value, Value::Error) && two_state(&evaluated.ty);
     ExpressionResult {
         value,
-        two_state,
+        ty: evaluated.ty,
         diagnostics: reported,
         ran: evaluation.ran.into_inner(),
     }
@@ -1568,12 +1567,11 @@ fn reports(file: usize, evaluation: &Evaluation, diagnostics: &Diagnostics) -> V
 }
 
 /// An expression read through the typing layer over the elaboration scope:
-/// its value, whether a two-state type gives the expression (IEEE 1800-2017
-/// §6.11.2), or the target it was read in, and its diagnostics and the
-/// declarations it checked.
+/// its value, its type or the target it was read in, its diagnostics and
+/// the declarations it checked.
 pub(in crate::elab) struct ExpressionResult {
     pub value: Value,
-    pub two_state: bool,
+    pub ty: DataType,
     pub diagnostics: Vec<Diagnostic>,
     pub ran: HashSet<Loc>,
 }
@@ -1868,7 +1866,7 @@ fn unread_function(
     let file = scopes.with_scope(id, |scope| scope.file);
     ExpressionResult {
         value: Value::Error,
-        two_state: false,
+        ty: DataType::Error,
         diagnostics: vec![Diagnostic::error(
             Code::Unsupported,
             loc(file, node.text_range()),
@@ -2062,7 +2060,7 @@ fn finish(
         .unwrap_or(Value::Error);
     ExpressionResult {
         value,
-        two_state: ty.is_integral() && ty.is_two_state(),
+        ty,
         diagnostics: reported,
         ran: evaluation.ran.borrow().clone(),
     }
@@ -2119,15 +2117,5 @@ fn bare(node: &SyntaxNode) -> Bare {
         Bare::Name(node)
     } else {
         Bare::Expression(node)
-    }
-}
-
-/// Whether the element of a type is two-state, through the unpacked
-/// dimensions of an array: a select of it reads `0` where a four-state type
-/// reads `x` (IEEE 1800-2017 §11.5.1).
-fn two_state(ty: &DataType) -> bool {
-    match ty {
-        DataType::Array(array) => two_state(&array.element_type()),
-        ty => ty.is_integral() && ty.is_two_state(),
     }
 }

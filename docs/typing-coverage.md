@@ -1314,6 +1314,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 - `tests/typing_sv.rs::explicitly_typed_assignment_patterns_supply_their_own_context`
 - `tests/typing_sv.rs::explicitly_typed_assignment_pattern_errors_locate_the_type_or_value`
+- `tests/typing_sv.rs::typed_pattern_suffixes_read_the_constructed_value`
+- `tests/typing_sv.rs::untaken_statements_check_the_context_of_typed_patterns`
+- `tests/typing_sv.rs::untaken_typed_patterns_do_not_execute_their_entries`
 - `tests/typing_differential.rs::explicitly_typed_assignment_patterns_against_verilator`
 - `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`
 - `tests/typing_sv.rs::replicated_assignment_patterns_of_array_constants`
@@ -3179,6 +3182,25 @@ packed value of `P` and reads the fields through an explicitly declared
 sign-extends the signed byte to −1 (§6.11.3, §10.9). Verilator
 zero-extends the eight bits to 255. Module typedef elaboration is tracked
 separately in #178.
+
+An inferred parameter takes its packed bounds or fixed unpacked dimensions
+from the pattern type (§6.20.2). With `T` naming `logic [0:3]`,
+`localparam V = T'{1'b1, 1'b0, 1'b0, 1'b0};` gives `V[0] == 1` and
+`$left(V) == 0`. Verilator 5.054 also reads `V[0]` as 1 and reports
+`$left(V) == 3`. For `localparam byte A[2] = '{7, 8};`,
+`localparam B = type(A)'{2, 3};` gives `B[1] == 3`. Verilator accepts
+that declaration in lint mode. Its generated C++ fails to compile when
+the program prints `B[1]` because the initializer has too many braces
+for a scalar.
+
+A typed pattern can be a method receiver or take a select (Annex A.8.2,
+A.8.4). With `int q[$]`, `type(q)'{4, 5}.size()` gives 2.
+`byte'{default: 1'b1}[3:0]` gives 15. Verilator 5.054 rejects the dot
+and bracket in these forms. In a constant function, an untaken return
+still checks the assignment to the result and the operands of its operators
+without executing the entries (§13.4.3). Both iapyx and Verilator reject
+`if (0) return type(r)'{1, 2};` and `if (0) return 2 + type(r)'{1, 2};`
+for an `int` result and `int r[2]`.
 
 ### A pattern for a packed value
 

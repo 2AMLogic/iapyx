@@ -4597,7 +4597,7 @@ impl<'s> Parser<'s> {
             self.cast_from(start);
             if self.at(DOT) {
                 if let Some(open) = self.opened_at(start, CAST_EXPR) {
-                    self.call_suffixes(open);
+                    self.primary_suffixes(open);
                 }
             }
         }
@@ -4715,7 +4715,7 @@ impl<'s> Parser<'s> {
         let closed = self.expect(RPAREN);
         self.complete(mark);
         if self.is_sv() && value_receiver && closed && self.at(DOT) {
-            self.call_suffixes(mark);
+            self.primary_suffixes(mark);
             return true;
         }
         false
@@ -4771,7 +4771,7 @@ impl<'s> Parser<'s> {
     /// A hierarchical identifier with selects, or a call of it. An attribute
     /// instance before the argument list is read when `attribute` is set.
     /// In IEEE 1800 a member, a method call or a select may follow the
-    /// argument list of the call; `call_suffixes` reads them.
+    /// argument list of the call; `primary_suffixes` reads them.
     fn path_from(&mut self, path_start: PathStart, attribute: bool) {
         let call = self.start(CALL);
         let mark = self.start(PATH_EXPR);
@@ -4797,7 +4797,7 @@ impl<'s> Parser<'s> {
                 if constructs && (self.at(DOT) || self.at_select()) {
                     self.constructor_suffix_error();
                 }
-                self.call_suffixes(call);
+                self.primary_suffixes(call);
             }
         } else {
             self.events.remove(call);
@@ -4819,18 +4819,14 @@ impl<'s> Parser<'s> {
         ));
     }
 
-    /// The member, the method call and the select that may follow the
-    /// argument list of a call in IEEE 1800 (§A.8.1 `primary`): `make().x`,
-    /// `u.f(1).g()` and `f()[3:0]`, and the member or the method call that
-    /// may follow a parenthesized expression or a cast, `(v).a` and
-    /// `s_t'(y).a` (§6.24), where the first is a member: a select is read
-    /// only after one. Each wraps the expression it applies to, the call or
-    /// the suffix before it, so a chain nests to the left and the result of
-    /// `u.f(1)` is the receiver of `g()`.
-    fn call_suffixes(&mut self, call: Mark) {
+    /// A member, method call or select on a primary (IEEE 1800-2017
+    /// A.8.2, A.8.4). A call or an explicitly typed assignment pattern can
+    /// take any of these first. After parentheses or a cast the caller
+    /// requires a member first. Each suffix wraps the previous expression.
+    fn primary_suffixes(&mut self, primary: Mark) {
         // Each suffix closes as it is read, and the nodes are opened before
-        // the call once, the first suffix read the innermost: inserting a
-        // start before the call for each suffix would move the events of
+        // the primary once, the first suffix read the innermost: inserting a
+        // start before the primary for each suffix would move the events of
         // the chain once per suffix.
         let mut kinds = Vec::new();
         while self.at(DOT) || self.at_select() {
@@ -4842,17 +4838,17 @@ impl<'s> Parser<'s> {
                 self.select();
                 true
             };
-            self.complete(call);
+            self.complete(primary);
             if !closed {
                 break;
             }
         }
         let starts = kinds.iter().rev().map(|kind| Event::Start(*kind));
-        self.events.splice(call..call, starts);
+        self.events.splice(primary..primary, starts);
     }
 
     /// `.name`, with the argument list of a method call and its `with`
-    /// clause, after the result of a call: the member itself, or the method
+    /// clause, after a primary: the member itself, or the method
     /// called on that result. Returns whether the argument list, when there
     /// is one, closed on its `)`.
     fn member_suffix(&mut self) -> bool {

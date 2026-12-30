@@ -3914,6 +3914,63 @@ fn explicitly_typed_assignment_patterns_supply_their_own_context() {
 }
 
 #[test]
+fn typed_pattern_suffixes_read_the_constructed_value() {
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] hi, lo; } pair_t;
+         function automatic int count();
+           int q[$];
+           return type(q)'{4, 5}.size();
+         endfunction
+         localparam N = byte'{default: 1'b1}[3:0];
+         localparam M = pair_t'{4'ha, 4'h3}.hi[2:1];
+         localparam C = count();",
+    );
+    assert_eq!(eval_sv(&scope, "N").to_i128(), Some(15));
+    assert_eq!(eval_sv(&scope, "M").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "C").to_i128(), Some(2));
+}
+
+#[test]
+fn untaken_statements_check_the_context_of_typed_patterns() {
+    for (statement, message) in [
+        ("return type(r)'{1, 2};", "target has type"),
+        (
+            "return 2 + type(r)'{1, 2};",
+            "needs integral or real operands",
+        ),
+        ("x = type(r)'{1, 2};", "target has type"),
+        ("begin int y = type(r)'{1, 2}; end", "target has type"),
+    ] {
+        let body = format!(
+            "function automatic int f(); int r[2]; int x;
+               if (0) {statement}
+               return 7;
+             endfunction
+             localparam int P = f();"
+        );
+        let (actual, location) = one_diagnostic(&body);
+        assert!(actual.contains(message), "{statement}: {actual}");
+        assert!(
+            location.contains("type(r)'{1, 2}"),
+            "{statement}: {location}"
+        );
+    }
+}
+
+#[test]
+fn untaken_typed_patterns_do_not_execute_their_entries() {
+    let scope = scope_of_sv(
+        "function automatic int f();
+           int q[$] = '{3, 4};
+           if (0) return type(q)'{q.pop_front(), q.pop_front()}.size();
+           return q.size();
+         endfunction
+         localparam int P = f();",
+    );
+    assert_eq!(eval_sv(&scope, "P").to_i128(), Some(2));
+}
+
+#[test]
 fn explicitly_typed_assignment_pattern_errors_locate_the_type_or_value() {
     for (body, at, message) in [
         (

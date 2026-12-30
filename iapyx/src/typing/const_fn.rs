@@ -2022,7 +2022,9 @@ impl<'a> Evaluator<'a> {
                 frame.bind(declared_name, Local::Variable(binding, None));
                 if let Some(init) = declared.value() {
                     if mode != FrameMode::Execute {
-                        if mode == FrameMode::CheckDeclarations {
+                        if mode == FrameMode::CheckDeclarations
+                            && init.descendant(SyntaxKind::TYPED_ASSIGN_PATTERN).is_none()
+                        {
                             frame.check_bare_writes(self, &init);
                         } else {
                             frame.read_for_check(self, mode, |inner| {
@@ -2771,9 +2773,12 @@ impl Frame<'_> {
                     self.check_expression_type(evaluator, mode, &node, false);
                     continue;
                 }
-                // Walk through the statement to its calls without reading unrelated
-                // values, which can depend on the parameter currently being defined.
-                _ if mode == FrameMode::CheckDeclarations => {}
+                // A typed pattern has its own type, but its consumer still
+                // has to accept that type. Check the whole write or return
+                // without evaluating it, even in an untaken branch (§13.4.3).
+                BLOCKING_ASSIGN | INC_DEC_STMT | RETURN_STMT
+                    if mode == FrameMode::CheckDeclarations
+                        && node.descendant(TYPED_ASSIGN_PATTERN).is_none() => {}
                 BLOCKING_ASSIGN | INC_DEC_STMT => {
                     self.read_declarations(evaluator, |inner| inner.check_update(&node));
                     continue;
@@ -2826,8 +2831,8 @@ impl Frame<'_> {
         Ok(())
     }
 
-    /// An explicit type or a call's formal supplies a pattern's target even
-    /// when the enclosing expression cannot be typed on its own.
+    /// A call supplies its own formal types. Check its pattern arguments even
+    /// when another operand prevents typing the enclosing expression on its own.
     fn check_expression_type(
         &self,
         evaluator: &mut Evaluator<'_>,
@@ -2836,6 +2841,12 @@ impl Frame<'_> {
         statement: bool,
     ) {
         use SyntaxKind::*;
+        // A typed pattern is self-determined. Its enclosing operators and
+        // suffixes can be checked together with its entries.
+        if expression.descendant(TYPED_ASSIGN_PATTERN).is_some() {
+            self.read_for_check(evaluator, mode, |inner| inner.type_of(expression));
+            return;
+        }
         // The other modes type the expression, and each call with it. A
         // miscounted call is reported once, so nothing types it again.
         if mode == FrameMode::CheckDeclarations
@@ -2843,26 +2854,25 @@ impl Frame<'_> {
         {
             return;
         }
-        let mut check_parts_only = mode == FrameMode::CheckDeclarations;
-        let mut parts = Vec::new();
+        let mut check_calls_only = mode == FrameMode::CheckDeclarations;
+        let mut calls = Vec::new();
         let mut pending = vec![expression.clone()];
         while let Some(node) = pending.pop() {
-            // These expressions supply the types of their own pattern entries.
-            // Checking the outer call or typed pattern also checks its arguments.
-            if matches!(node.kind(), TYPED_ASSIGN_PATTERN | CALL) {
-                parts.push(node);
+            if let Some(call) = ast::Call::cast(node.clone()) {
+                calls.push(call);
                 continue;
             }
-            check_parts_only |= matches!(
+            check_calls_only |= matches!(
                 node.kind(),
                 ASSIGN_PATTERN | TYPE_EXPR | PATTERN_ITEM | NEW_EXPR
             );
             pending.extend(node.children());
         }
-        if check_parts_only {
-            for part in parts.into_iter().rev() {
-                if part.descendant(ASSIGN_PATTERN).is_some() {
-                    self.read_for_check(evaluator, mode, |inner| inner.eval(&part, SELF, false));
+        if check_calls_only {
+            // Calls within an argument are checked by the outer call.
+            for call in calls.into_iter().rev() {
+                if call.syntax().descendant(ASSIGN_PATTERN).is_some() {
+                    self.read_for_check(evaluator, mode, |inner| inner.call(&call, false));
                 }
             }
             self.check_bare_writes(evaluator, expression);
@@ -3121,7 +3131,10 @@ impl Frame<'_> {
             };
             let item_type = self.read(evaluator, |inner| inner.with_dimensions(&ty, &declared));
             let value = match declared.value() {
-                Some(init) if mode == FrameMode::CheckDeclarations => {
+                Some(init)
+                    if mode == FrameMode::CheckDeclarations
+                        && init.descendant(SyntaxKind::TYPED_ASSIGN_PATTERN).is_none() =>
+                {
                     self.check_expression_type(evaluator, mode, &init, false);
                     None
                 }

@@ -6637,18 +6637,85 @@ fn type_array_and_string_parameters_are_read_into_the_design() {
 /// instance (§6.20.3, §10.9), before generate selection.
 #[test]
 fn typed_pattern_defaults_follow_instance_type_overrides() {
+    use iapyx::design::{Dim, Type};
+
     let found = systemverilog(
-        "module leaf #(parameter type T = byte, parameter int P = T'{default: 1'b1}) ();
+        "module leaf #(parameter type T = byte, parameter P = T'{default: 1'b1}) ();
            if (P == -1) begin : negative wire v; end
            if (P == 15) begin : positive wire v; end
          endmodule
          module top; leaf a(); leaf #(.T(bit [3:0])) b(); endmodule",
     );
     assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let ty = |path: &str| {
+        found
+            .design
+            .r#type(found.design.object(object(&found, path)).ty)
+    };
+    assert_eq!(ty("top.a.P"), &Type::of(Element::Byte));
+    assert_eq!(ty("top.b.P").packed, [Dim::new(3, 0)]);
+    assert_eq!(ty("top.b.P").element, Element::Bit);
     object(&found, "top.a.negative.v");
     object(&found, "top.b.positive.v");
     assert!(found.design.find("top.a.positive.v").is_none());
     assert!(found.design.find("top.b.negative.v").is_none());
+}
+
+#[test]
+fn inferred_pattern_parameters_keep_their_packed_and_unpacked_bounds() {
+    use iapyx::design::Dim;
+
+    let found = systemverilog(
+        "module top #(parameter type T = logic [0:3]) ();
+           localparam P = T'{1'b1, 1'b0, 1'b0, 1'b0};
+           localparam byte A[2] = '{7, 8};
+           localparam B = type(A)'{2, 3};
+           if ($left(P) == 0 && P[0] == 1) begin : ascending wire v; end
+           if (B[1] == 3) begin : array_value wire v; end
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let ty = |path: &str| {
+        found
+            .design
+            .r#type(found.design.object(object(&found, path)).ty)
+    };
+    assert_eq!(ty("top.P").packed, [Dim::new(0, 3)]);
+    assert_eq!(ty("top.B"), ty("top.A"));
+    assert_eq!(
+        top_parameter(&found, "B"),
+        Some(Const::Array(vec![
+            Const::int(2, 8, true),
+            Const::int(3, 8, true)
+        ]))
+    );
+    object(&found, "top.ascending.v");
+    object(&found, "top.array_value.v");
+}
+
+#[test]
+fn typed_pattern_overrides_infer_the_type_in_the_source_scope() {
+    let found = systemverilog(
+        "module leaf #(parameter P = 0) ();
+           if ($left(P) == 3 && P[4] == -2) begin : selected wire v; end
+         endmodule
+         module top;
+           localparam byte A[3:4] = '{0, 0};
+           leaf #(.P((type(A)'{1, -2}))) direct();
+           leaf indirect();
+           defparam indirect.P = type(A)'{1, -2};
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let ty = |path: &str| {
+        found
+            .design
+            .r#type(found.design.object(object(&found, path)).ty)
+    };
+    for instance in ["direct", "indirect"] {
+        assert_eq!(ty(&format!("top.{instance}.P")), ty("top.A"));
+        object(&found, &format!("top.{instance}.selected.v"));
+    }
 }
 
 /// A data type in the parentheses of a named override, `.T(bit [3:0])`,

@@ -3449,6 +3449,30 @@ fn explicit_assignment_pattern_types_are_distinct_from_casts() {
 }
 
 #[test]
+fn typed_assignment_pattern_suffixes_wrap_the_pattern() {
+    let parsed = ok("module m; int q[$];
+        localparam N = type(q)'{4, 5}.size();
+        localparam L = byte'{default: 1'b1}[3:0];
+        localparam H = pair_t'{1, 2}.hi[2:1];
+        endmodule");
+    let member = node(&parsed, MEMBER_EXPR);
+    assert_eq!(member.text(), "type(q)'{4, 5}.size()");
+    assert!(member.child_node(TYPED_ASSIGN_PATTERN).is_some());
+    let mut selects = parsed
+        .syntax()
+        .descendants()
+        .filter(|n| n.kind() == SELECT_EXPR);
+    let low = selects.next().unwrap();
+    assert_eq!(low.text(), "byte'{default: 1'b1}[3:0]");
+    assert!(low.child_node(TYPED_ASSIGN_PATTERN).is_some());
+    let high = selects.next().unwrap();
+    assert_eq!(
+        high.child_node(MEMBER_EXPR).unwrap().text(),
+        "pair_t'{1, 2}.hi"
+    );
+}
+
+#[test]
 fn assignment_patterns_use_one_key_form_in_every_context() {
     for (declaration, entry) in [
         ("localparam P = '{1, default: 0};", "default: 0"),

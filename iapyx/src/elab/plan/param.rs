@@ -51,14 +51,12 @@ pub(crate) trait Expressions {
     fn unsupported_type(&mut self, node: &SyntaxNode, what: &str);
 }
 
-/// A constant expression as the scope it stands in read it: its value, and
-/// whether a two-state type gives the expression (IEEE 1800-2017 §6.11.2),
-/// what a parameter with no written type reads of its value (IEEE
-/// 1364-2005 §3.11; IEEE 1800-2017 §6.20.2).
+/// A constant expression's value and the type a parameter can infer from it
+/// (IEEE 1364-2005 §3.11; IEEE 1800-2017 §6.20.2).
 #[derive(Clone, Debug)]
 pub(crate) struct Read {
     pub value: Value,
-    pub two_state: bool,
+    pub ty: DataType,
 }
 
 /// The type a parameter declaration gives its values.
@@ -219,15 +217,9 @@ fn kind_of_declaration(list: &SyntaxNode) -> ParamType {
 /// The type a parameter takes in one scope, once its dimensions are read.
 #[derive(Clone, Debug)]
 pub(crate) enum ResolvedType {
-    /// The parameter has the type of its final value (IEEE 1364-2005
-    /// §3.11; IEEE 1800-2017 §6.20.2). Of an integral value, `two_state`
-    /// says whether that type has a two-state element: it has one when the
-    /// type of the value's expression has one, as the typing layer reads it,
-    /// and the value holds no unknown bit. It is false until the value is
-    /// read.
-    Inferred {
-        two_state: bool,
-    },
+    /// The type of the final value, once its initializer has been read.
+    /// Keep the declaration implicit so an override can infer a new type.
+    Inferred(Option<DataType>),
     Signing(Sign),
     Real(Element),
     String,
@@ -260,25 +252,10 @@ impl ResolvedType {
         }
     }
 
-    /// Whether the parameter's bits are two-state, and its element's for an
-    /// array: a select of it reads `0` where a four-state type reads `x`
-    /// (IEEE 1800-2017 §11.5.1).
-    pub(crate) fn two_state(&self) -> bool {
+    pub(crate) fn with_value(self, inferred: Option<DataType>) -> Self {
         match self {
-            Self::Integral { two_state, .. } | Self::Inferred { two_state } => *two_state,
-            Self::Array { element, .. } => element.two_state(),
-            _ => false,
-        }
-    }
-
-    /// The type once the parameter's value is read: an untyped parameter
-    /// takes the state of its value's type with the value (IEEE 1364-2005
-    /// §3.11; IEEE 1800-2017 §6.20.2). `two_state` is what `evaluate` read
-    /// of the value, `None` for any other parameter.
-    pub(crate) fn with_value(self, two_state: Option<bool>) -> Self {
-        match (self, two_state) {
-            (Self::Inferred { .. }, Some(two_state)) => Self::Inferred { two_state },
-            (ty, _) => ty,
+            Self::Inferred(_) => Self::Inferred(inferred),
+            ty => ty,
         }
     }
 
@@ -537,7 +514,7 @@ pub(crate) fn resolve_param_type(
     node: &SyntaxNode,
 ) -> ResolvedType {
     match ty {
-        ParamType::Inferred => ResolvedType::Inferred { two_state: false },
+        ParamType::Inferred => ResolvedType::Inferred(None),
         ParamType::Type => ResolvedType::Type,
         ParamType::Signing(sign) => ResolvedType::Signing(*sign),
         ParamType::Written(list) => resolve_written(cx, list, node),
@@ -595,16 +572,14 @@ fn is_a_name(node: &SyntaxNode) -> bool {
 }
 
 /// The value a default or an instance override gives a parameter, in the
-/// parameter's type. For a parameter with no written type, the second of
-/// the pair says whether the type it takes from its value is two-state, as
-/// the typing layer reads it (IEEE 1364-2005 §3.11; IEEE 1800-2017 §6.20.2,
-/// §6.11.2); it is `None` for any other parameter.
+/// parameter's type. Return the initializer's type alongside the value
+/// when the parameter has no written type (IEEE 1800-2017 §6.20.2).
 pub(crate) fn evaluate(
     cx: &mut impl Expressions,
     node: &SyntaxNode,
     ty: &ResolvedType,
     of: Subject,
-) -> (Value, Option<bool>) {
+) -> (Value, Option<DataType>) {
     evaluate_value(cx, node, ty, of, false)
 }
 
@@ -615,7 +590,7 @@ pub(super) fn evaluate_defparam(
     node: &SyntaxNode,
     ty: &ResolvedType,
     of: Subject,
-) -> (Value, Option<bool>) {
+) -> (Value, Option<DataType>) {
     evaluate_value(cx, node, ty, of, true)
 }
 
@@ -627,7 +602,7 @@ fn evaluate_value(
     ty: &ResolvedType,
     of: Subject,
     defer_integral_conversion: bool,
-) -> (Value, Option<bool>) {
+) -> (Value, Option<DataType>) {
     let plain = |value| (value, None);
     let (name, module) = of;
     let takes_a_type = format!("the type parameter `{name}` of `{module}` takes a data type");
@@ -688,13 +663,9 @@ fn evaluate_value(
                 return (Value::Error, None);
             }
             let width = ty.width();
-            // A parameter with no written type takes the type of its value.
-            // The state of that type is read as the typing layer reads it,
-            // and a value with an unknown bit gives it a four-state type,
-            // which keeps the unknown bit (IEEE 1800-2017 §6.11.2).
-            let (value, of_type) = if matches!(ty, ResolvedType::Inferred { .. }) {
+            let (value, inferred) = if matches!(ty, ResolvedType::Inferred(_)) {
                 let read = cx.expression(node, None);
-                (read.value, Some(read.two_state))
+                (read.value, Some(read.ty))
             } else {
                 (cx.expression_in_width(node, width).value, None)
             };
@@ -708,7 +679,9 @@ fn evaluate_value(
                     cx.report(node, report);
                     Value::Error
                 }
-                Value::Array { .. } => {
+                // An explicit pattern type supplies the dimensions and
+                // element type even when the declaration omits them (§10.9).
+                Value::Array { .. } if form != TYPED_ASSIGN_PATTERN || inferred.is_none() => {
                     let report = format!(
                         "the value parameter `{name}` of `{module}` takes an expression, not an array"
                     );
@@ -718,8 +691,13 @@ fn evaluate_value(
                 value if defer_integral_conversion && width.is_some() => value,
                 value => convert(cx, value, ty, node),
             };
-            let known = matches!(&value, Value::Int(bits, _) if bits.is_two_state());
-            (value, of_type.map(|of_type| of_type && known))
+            // Preserve unknown bits of a two-state expression in the
+            // corresponding four-state vector (§6.11.2).
+            let inferred = inferred.map(|ty| match &value {
+                Value::Int(bits, _) if !bits.is_two_state() => ty.four_state_vector().unwrap_or(ty),
+                _ => ty,
+            });
+            (value, inferred)
         }
     }
 }
@@ -771,13 +749,7 @@ pub(crate) fn convert(
     node: &SyntaxNode,
 ) -> Value {
     match ty {
-        ResolvedType::Inferred { .. } => match value {
-            Value::Array { .. } => {
-                cx.report(node, "an untyped parameter given an array".to_owned());
-                Value::Error
-            }
-            other => other,
-        },
+        ResolvedType::Inferred(_) => value,
         ResolvedType::Error => Value::Error,
         ResolvedType::Signing(sign) => match value {
             Value::Int(bits, _) => Value::Int(bits, *sign),
