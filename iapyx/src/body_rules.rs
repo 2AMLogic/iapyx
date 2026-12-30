@@ -17,9 +17,93 @@ use std::collections::HashMap;
 use iapyx_syntax::ast::{self, AstNode, StmtKind};
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::SyntaxKind::{CYCLE_DELAY, DELAY_CONTROL, EVENT_CONTROL};
-use iapyx_syntax::SyntaxNode;
+use iapyx_syntax::{Diagnostic, SyntaxKind, SyntaxNode};
 
 use crate::typing::scope::identifier_key;
+
+/// The operand of a statement casting a function or method call to `void`
+/// (IEEE 1800 A.6.10). Both readers check its syntax before resolving names.
+pub(crate) fn void_operand(statement: &ast::ExprStmt) -> Result<Option<ast::ExprKind>, Diagnostic> {
+    let Some(ast::Expr::Node(ast::ExprKind::Cast(cast))) = ast::first_expr(statement.syntax())
+    else {
+        return Ok(None);
+    };
+    if cast.type_text() != Some("void") {
+        return Ok(None);
+    }
+    let Some(operand) = cast
+        .expression()
+        .and_then(ast::ParenExpr::cast)
+        .and_then(|paren| paren.inner())
+        .and_then(ast::expr_of)
+    else {
+        return Ok(None);
+    };
+    let range = operand.text_range();
+    let no_call = || {
+        Diagnostic::error(
+            range,
+            "a cast to `void` as a statement takes a call of a function or of a method",
+        )
+    };
+    let ast::Expr::Node(kind) = operand else {
+        return Err(no_call());
+    };
+    let path = match &kind {
+        ast::ExprKind::Path(path) if path.trailing_select().is_none() => path.clone(),
+        ast::ExprKind::Call(call) => call.callee().ok_or_else(no_call)?,
+        ast::ExprKind::Member(_) => return Ok(Some(kind)),
+        _ => return Err(no_call()),
+    };
+    let call = ast::Call::cast(kind.syntax().clone());
+    check_call_syntax(&path, call.as_ref())?;
+    if let Some(message) = path.name().and_then(system_task_in_expression) {
+        return Err(Diagnostic::error(range, message));
+    }
+    Ok(Some(kind))
+}
+
+/// System tasks and timing checks cannot supply the value of an expression.
+pub(crate) fn system_task_in_expression(identifier: &str) -> Option<String> {
+    let name = identifier.strip_prefix('$')?;
+    let kind = if crate::typing::system::is_system_task(name) {
+        "system task"
+    } else if crate::design::TimingCheckKind::from_name(identifier).is_some() {
+        "system timing check"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "`{identifier}` is a {kind} and cannot be called in an expression"
+    ))
+}
+
+/// Checks syntax that would be lost by lowering a call to a name and its
+/// arguments (IEEE 1800 A.8.2). A qualified method can take a `with` clause.
+pub(crate) fn check_call_syntax(
+    path: &ast::PathExpr,
+    call: Option<&ast::Call>,
+) -> Result<(), Diagnostic> {
+    let name = path.name().unwrap_or_default();
+    if path.is_system() && !matches!(name, "$unit" | "$root") {
+        return crate::typing::system::check_system_call_syntax(path, call, name);
+    }
+    if let Some(select) = path.trailing_select() {
+        return Err(Diagnostic::error(
+            select.text_range(),
+            "a subroutine name cannot take a select",
+        ));
+    }
+    if let Some(clause) = call.and_then(|call| call.syntax().child_node(SyntaxKind::WITH_CLAUSE)) {
+        if path.segments().nth(1).is_none() && name != "randomize" {
+            return Err(Diagnostic::error(
+                clause.text_range(),
+                format!("`{name}` does not accept a `with` clause"),
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// What the statements belong to: what a `return` in them ends, and
 /// whether they may wait.

@@ -2267,6 +2267,27 @@ fn run_iverilog_as(
     work: &Path,
     index: usize,
 ) -> Result<String, String> {
+    let output = build_iverilog_as(generation, source, work, index)?;
+    let run = Command::new("vvp")
+        .arg(&output)
+        .output()
+        .map_err(|error| format!("vvp: {error}"))?;
+    if !run.status.success() {
+        return Err(format!(
+            "vvp did not end cleanly: {}",
+            String::from_utf8_lossy(&run.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&run.stdout).into_owned())
+}
+
+/// The build half of `run_iverilog_as`, returning the compiled vvp program.
+fn build_iverilog_as(
+    generation: &str,
+    source: &Path,
+    work: &Path,
+    index: usize,
+) -> Result<PathBuf, String> {
     let output = work.join(format!("case{index}.vvp"));
     let compiled = Command::new("iverilog")
         .args([generation, "-s", "top", "-o"])
@@ -2280,17 +2301,7 @@ fn run_iverilog_as(
             String::from_utf8_lossy(&compiled.stderr)
         ));
     }
-    let run = Command::new("vvp")
-        .arg(&output)
-        .output()
-        .map_err(|error| format!("vvp: {error}"))?;
-    if !run.status.success() {
-        return Err(format!(
-            "vvp did not end cleanly: {}",
-            String::from_utf8_lossy(&run.stderr)
-        ));
-    }
-    Ok(String::from_utf8_lossy(&run.stdout).into_owned())
+    Ok(output)
 }
 
 fn run_verilator(source: &Path, work: &Path, index: usize) -> Result<String, String> {

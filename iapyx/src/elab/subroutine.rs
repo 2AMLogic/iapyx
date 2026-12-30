@@ -45,12 +45,26 @@ pub(crate) struct Unreached {
     pub deferred: Vec<Diagnostic>,
 }
 
+/// Where a call is written, which decides what it may call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallSite {
+    /// In an expression, which takes the value of the call.
+    Value,
+    /// As a statement or a step of a `for` header, where nothing takes a
+    /// value and a task may stand.
+    Statement,
+    /// Under `void'` as a statement (IEEE 1800 §13.4.1, A.6.10): a
+    /// function, whose value the cast does without, and no task.
+    VoidCast,
+}
+
 /// Actuals and restrictions at a user call site. A hierarchical call retains
 /// them until its path resolves to a subroutine.
 #[derive(Clone, Debug)]
 pub(super) struct HeldCall {
     actuals: Vec<Actual>,
-    statement: bool,
+    with_clause: Option<Loc>,
+    site: CallSite,
     verilog_2005: bool,
     body: Body,
 }
@@ -1695,7 +1709,7 @@ impl Elaborator<'_> {
     /// returns its result through hides its own name in its body, and a
     /// call of it there still names the function. A name that declares
     /// something else, or nothing, is an error at the name.
-    fn callee(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<SubroutineId> {
+    fn callee(&self, ctx: Ctx, name: &str) -> Result<SubroutineId, String> {
         let key = identifier_key(name);
         let mut scope = Some(ctx.scope);
         while let Some(id) = scope {
@@ -1704,7 +1718,7 @@ impl Elaborator<'_> {
                 .get(&id)
                 .and_then(|names| names.get(key))
             {
-                return Some(*subroutine);
+                return Ok(*subroutine);
             }
             if let Some(object) = self.design().lookup(id, name) {
                 let returns = self.design().subroutines().iter().any(|subroutine| {
@@ -1715,9 +1729,7 @@ impl Elaborator<'_> {
                         )
                 });
                 if !returns {
-                    let message = self.object_not_callable(object, name);
-                    self.error(Code::Undeclared, loc, message);
-                    return None;
+                    return Err(self.object_not_callable(object, name));
                 }
             } else if let Some(kind) = self
                 .non_value_names
@@ -1742,13 +1754,11 @@ impl Elaborator<'_> {
                     }
                     NonValueName::Subroutine(_) => unreachable!(),
                 };
-                self.error(Code::Undeclared, loc, message);
-                return None;
+                return Err(message);
             }
             scope = self.design().scope(id).parent;
         }
-        self.error(Code::Undeclared, loc, format!("nothing declares `{name}`"));
-        None
+        Err(format!("nothing declares `{name}`"))
     }
 
     /// Why a name that is an object cannot be called; `called` is how the
@@ -1787,14 +1797,28 @@ impl Elaborator<'_> {
         name: &str,
         list: Option<ast::ArgList>,
         loc: Loc,
-        statement: bool,
+        site: CallSite,
         verilog_2005: bool,
     ) -> ExprId {
-        let Some(id) = self.callee(ctx, name, loc) else {
-            return self.unread_expr(loc);
+        let id = match self.callee(ctx, name) {
+            Ok(id) => id,
+            Err(message) => {
+                if site == CallSite::VoidCast {
+                    self.refused_calls.insert((loc.unit, loc.start));
+                }
+                self.error(Code::Undeclared, loc, message);
+                return self.unread_expr(loc);
+            }
         };
         self.called.insert(id);
-        let call = self.held_call(ctx, list, statement, verilog_2005);
+        // A `with` clause of a call by name is refused before it is lowered.
+        let call = HeldCall {
+            actuals: self.actuals(ctx, list),
+            with_clause: None,
+            site,
+            verilog_2005,
+            body: ctx.body,
+        };
         let called = self.design().subroutine(id).name.clone();
         let kind = self.checked_call(id, &called, call, loc);
         self.builder.add_expr(Expr { kind, loc })
@@ -1857,13 +1881,16 @@ impl Elaborator<'_> {
     pub(super) fn held_call(
         &mut self,
         ctx: Ctx,
-        list: Option<ast::ArgList>,
-        statement: bool,
+        call: Option<&ast::Call>,
+        site: CallSite,
         verilog_2005: bool,
     ) -> HeldCall {
         HeldCall {
-            actuals: self.actuals(ctx, list),
-            statement,
+            actuals: self.actuals(ctx, call.and_then(ast::Call::args)),
+            with_clause: call
+                .and_then(|call| call.syntax().child_node(WITH_CLAUSE))
+                .map(|clause| self.loc(&clause)),
+            site,
             verilog_2005,
             body: ctx.body,
         }
@@ -1882,6 +1909,13 @@ impl Elaborator<'_> {
         held: HeldCall,
         expr: ExprId,
     ) {
+        if let Some(clause) = held.with_clause {
+            self.refuse_call(
+                clause,
+                format!("`{called}` does not accept a `with` clause"),
+            );
+            return;
+        }
         let loc = self.design().expr(expr).loc;
         self.called.insert(id);
         let kind = self.checked_call(id, called, held, loc);
@@ -1903,7 +1937,8 @@ impl Elaborator<'_> {
     ) -> ExprKind {
         let HeldCall {
             actuals,
-            statement,
+            with_clause: _,
+            site,
             verilog_2005,
             body,
         } = call;
@@ -1913,8 +1948,17 @@ impl Elaborator<'_> {
             SubroutineKind::Function { returns: None } => ("function declared `void`", false, true),
             SubroutineKind::Function { .. } => ("function", false, false),
         };
-        let statement_function = statement && !task;
-        if !statement && (task || void) {
+        let statement_function = site == CallSite::Statement && !task;
+        if site == CallSite::VoidCast && task {
+            self.refuse_call(
+                loc,
+                format!(
+                    "`{called}` is a task, and a cast to `void` as a statement takes a call \
+                     of a function (IEEE 1800 §13.4.1, A.6.10)"
+                ),
+            );
+        }
+        if site == CallSite::Value && (task || void) {
             self.error(
                 Code::Call,
                 loc,
@@ -1939,7 +1983,7 @@ impl Elaborator<'_> {
                     .collect::<Vec<_>>()
             });
         // Argument errors at the call take precedence over the caller's restriction.
-        if statement && task && body.restricts_timing() {
+        if site == CallSite::Statement && task && body.restricts_timing() {
             let context = match body {
                 Body::Final => "a `final` procedure (IEEE 1800 §9.2.3, §13.4)",
                 _ => "a function (IEEE 1800 §13.4)",

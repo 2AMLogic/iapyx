@@ -47,7 +47,7 @@ pub use clocking::{
     ClockingBlock, ClockingDirection, ClockingSignal, ClockingSkew, ClockingVar, SkewDelay,
 };
 pub use diagnostic::{render_all, Code, Diagnostic, Note, Section, Severity};
-pub use expr::{BinaryOp, Callee, Const, Expr, ExprKind, Select, UnaryOp};
+pub use expr::{BinaryOp, Callee, CastForm, Const, Expr, ExprKind, Select, UnaryOp};
 pub use source::{Expansion, Loc, Place, Position, SourceUnit, Sources};
 pub use specify::{
     DataSource, EdgeTransition, ModulePath, PathCondition, PathConnection, Polarity, PulseLimits,
@@ -1968,26 +1968,25 @@ impl Design {
                     self.write_select(out, select);
                 }
             }
-            ExprKind::Call { callee, args } => match callee {
-                Callee::System(name) => {
-                    out.push('$');
-                    out.push_str(name);
-                    // Verilog-2005 has no empty list of arguments for a system
-                    // function (IEEE 1364-2005 A.8.2), and IEEE 1800 lets the
-                    // parentheses be left out.
-                    if !args.is_empty() {
-                        out.push('(');
-                        self.write_list(out, args, 1);
-                        out.push(')');
+            ExprKind::Call { callee, args } => {
+                match callee {
+                    Callee::System(name) => {
+                        out.push('$');
+                        out.push_str(name);
+                    }
+                    Callee::Cast(_) => out.push_str("$cast"),
+                    Callee::Function(id) => {
+                        Self::write_identifier(out, &self.subroutine(*id).name);
                     }
                 }
-                Callee::Function(id) => {
-                    Self::write_identifier(out, &self.subroutine(*id).name);
+                // System calls may omit an empty list (IEEE 1364-2005 A.8.2,
+                // IEEE 1800 A.8.2). A user call here is printed with one.
+                if !args.is_empty() || matches!(callee, Callee::Function(_)) {
                     out.push('(');
                     self.write_list(out, args, 1);
                     out.push(')');
                 }
-            },
+            }
             ExprKind::MinTypMax { min, typ, max } => {
                 self.write_expr(out, *min, 1);
                 out.push(':');
@@ -2371,7 +2370,20 @@ impl Design {
                 out.push(';');
             }
             StmtKind::Call { call } => {
-                out.push_str(&self.expr_text(*call));
+                let dynamic_cast_function = matches!(
+                    self.expr(*call).kind,
+                    ExprKind::Call {
+                        callee: Callee::Cast(CastForm::Function),
+                        ..
+                    }
+                );
+                if dynamic_cast_function {
+                    out.push_str("void'(");
+                }
+                self.write_expr(out, *call, 1);
+                if dynamic_cast_function {
+                    out.push(')');
+                }
                 out.push(';');
             }
             StmtKind::Return(value) => {

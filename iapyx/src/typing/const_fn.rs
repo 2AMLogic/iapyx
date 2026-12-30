@@ -28,7 +28,7 @@ use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, Vec
 use crate::typing::declaration::{bind_enum_names, bind_typedef, declares_enum, signing_only};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
-    checked_total, Context, Evaluated, Evaluator, Options, Spendings, Unwrapped, ValueProbe, SELF,
+    checked_total, Context, Evaluated, Evaluator, Options, Spendings, ValueProbe, SELF,
 };
 use crate::typing::expr::{
     counts_from_last, value_selections, variable_read, whole_expression, Bound, ReadPath, Selected,
@@ -2729,10 +2729,10 @@ impl Frame<'_> {
                 }
                 EXPR_STMT => {
                     let statement = ast::ExprStmt::from_syntax(node.clone());
-                    if void_of_no_call(evaluator, &statement) {
+                    let Ok(operand) = checked_void_operand(evaluator, &statement) else {
                         continue;
-                    }
-                    match void_operand(&statement).and_then(ast::expr_kind) {
+                    };
+                    match operand {
                         Some(ast::ExprKind::Path(callee)) => {
                             self.check_bare_method_receiver(evaluator, &callee)?;
                             // `void'(x);` names no function, and `void'(f);`
@@ -3415,10 +3415,7 @@ impl Frame<'_> {
                 // the function as a statement does (IEEE 1800-2017 §6.24,
                 // §13.4): the call runs and the value the cast does without
                 // is not read (A.6.10).
-                if void_of_no_call(evaluator, statement) {
-                    return Err(());
-                }
-                match void_operand(statement).and_then(ast::expr_kind) {
+                match checked_void_operand(evaluator, statement)? {
                     Some(ast::ExprKind::Call(call)) => {
                         if let Some(flow) = self.discarded_call(evaluator, &call)? {
                             return Ok(flow);
@@ -6275,28 +6272,12 @@ fn invalid_target(name: &str) -> String {
     format!("a constant function shall only assign its own variables, its arguments and its name, and `{name}` is none of them")
 }
 
-/// The operand of a cast to `void` used as a statement (IEEE 1800-2017
-/// §6.24, §13.4).
-fn void_operand(statement: &ast::ExprStmt) -> Option<SyntaxNode> {
-    match void_inner(statement)? {
-        Unwrapped::Node(inner) => Some(inner),
-        _ => None,
-    }
-}
-
-/// What the parentheses of such a cast hold, a literal token too.
-fn void_inner(statement: &ast::ExprStmt) -> Option<Unwrapped> {
-    let cast = ast::CastExpr::cast(
-        statement
-            .syntax()
-            .child_node(SyntaxKind::EXPR)?
-            .child_node(SyntaxKind::CAST_EXPR)?,
-    )?;
-    if cast.type_text() != Some("void") {
-        return None;
-    }
-    let paren = cast.expression()?;
-    Some(Evaluator::unwrap(&ast::ParenExpr::cast(paren)?.inner()?))
+fn checked_void_operand(
+    evaluator: &mut Evaluator<'_>,
+    statement: &ast::ExprStmt,
+) -> Result<Option<ast::ExprKind>, ()> {
+    body_rules::void_operand(statement)
+        .map_err(|error| evaluator.diags.error(error.range, error.message))
 }
 
 /// Whether `call` is of a constant system function, which a statement calls
@@ -6309,50 +6290,6 @@ fn is_constant_system_call(call: &ast::Call) -> bool {
                 name.starts_with('$') && !matches!(constant_function(name), Ok(None))
             })
         })
-}
-
-/// Reports a statement that casts to `void` what is no subroutine call,
-/// `void'(x + 1);` (IEEE 1800-2017 Annex A.6.10), and says whether it did. A
-/// name alone, which can be a call, is left to the caller.
-fn void_of_no_call(evaluator: &mut Evaluator<'_>, statement: &ast::ExprStmt) -> bool {
-    use ast::ExprKind as Kind;
-    let range = match void_inner(statement) {
-        // A literal that is a token alone, `"a"`.
-        Some(Unwrapped::Token(token)) => token.text_range(),
-        Some(Unwrapped::Node(operand)) => {
-            // A select of a name, `a[0]`, is no call; `a[0].len` is one.
-            let selected = operand.kind() == SyntaxKind::PATH_EXPR && operand.text().ends_with(']');
-            let other = matches!(
-                ast::expr_kind(operand.clone()),
-                Some(
-                    Kind::Binary(_)
-                        | Kind::Unary(_)
-                        | Kind::Conditional(_)
-                        | Kind::Number(_)
-                        | Kind::Concat(_)
-                        | Kind::Replication(_)
-                        | Kind::Select(_)
-                        | Kind::Paren(_)
-                        | Kind::Inside(_)
-                        | Kind::Pattern(_)
-                        | Kind::Streaming(_)
-                        | Kind::Cast(_)
-                        | Kind::New(_)
-                        | Kind::Postfix(_)
-                )
-            );
-            if !selected && !other {
-                return false;
-            }
-            operand.text_range()
-        }
-        _ => return false,
-    };
-    evaluator.diags.error(
-        range,
-        "a cast to `void` as a statement takes a call of a function or of a method",
-    );
-    true
 }
 
 /// The path `node` is when it ends in the name of a method that writes an

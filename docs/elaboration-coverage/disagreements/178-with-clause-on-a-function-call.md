@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| A `with` clause on an ordinary function under a cast to `void`, as in `void'(f() with (1));` or `void'(u[1].g() with (1));` | rejects the clause | calls the function | rejects the clause | IEEE 1800-2017 Annex A.8.2 permits a `with` clause on certain method calls. The `tf_call` production for a local or hierarchical function ends with its optional argument list. Measured on 2026-12-30 in `tests/elaboration_differential/void_casts_of_calls.rs::a_cast_to_void_calls_the_function_and_refuses_what_the_references_refuse`. |
