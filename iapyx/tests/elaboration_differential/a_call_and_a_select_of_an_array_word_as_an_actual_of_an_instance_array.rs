@@ -356,7 +356,7 @@ fn instance_array_inputs_with_a_single_word_slice_or_an_unpacked_argument() {
   end
 endmodule
 "#,
-            ["p[idx +: 1][2]", "p[idx +: 1][1]"],
+            ["p[idx +: 1][0][2]", "p[idx +: 1][0][1]"],
             &["y=01", "y=10"][..],
             "failed assertion prefix_indices.size()+1",
         ),

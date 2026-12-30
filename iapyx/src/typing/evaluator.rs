@@ -658,6 +658,12 @@ pub struct Evaluator<'a> {
     pub(crate) scope: &'a dyn Resolver,
     /// Fixed-size slice types supplied by the elaboration of this expression.
     pub(crate) fixed_slices: &'a [(SyntaxNode, DataType)],
+    /// The result types of hierarchical names and callees elaboration has
+    /// resolved, by the path of each. Read for a type alone, never a value.
+    pub(crate) hierarchical: &'a [(SyntaxNode, DataType)],
+    /// A query that keeps types alongside diagnostics can still use the
+    /// element type when a runtime index could not be typed (§7.4.6).
+    pub(crate) recover_index_types: bool,
     /// The types of the arguments of the functions this expression calls,
     /// where elaboration already holds them, by the key of each name.
     pub(crate) lowered_formals: &'a [(SyntaxNode, BTreeMap<String, DataType>)],
@@ -756,6 +762,8 @@ impl<'a> Evaluator<'a> {
         Self {
             scope,
             fixed_slices: &[],
+            hierarchical: &[],
+            recover_index_types: false,
             lowered_formals: &[],
             constant_scope: scope,
             value_probe: None,
@@ -1010,6 +1018,8 @@ impl<'a> Evaluator<'a> {
         Evaluator {
             scope,
             fixed_slices: &[],
+            hierarchical: &[],
+            recover_index_types: false,
             lowered_formals: &[],
             constant_scope: scope,
             value_probe: None,
@@ -1054,9 +1064,14 @@ impl<'a> Evaluator<'a> {
         let in_elaboration_constant = self.in_elaboration_constant;
         let in_type_reference = self.in_type_reference;
         let selector_reads = self.selector_reads.clone();
+        // The types elaboration resolved hold in a constant expression too,
+        // as in the `$bits(u.bus)` of a replication count (§20.6.2).
+        let (hierarchical, fixed_slices) = (self.hierarchical, self.fixed_slices);
         let queue_last = self.queue_last.filter(|_| self.queue_constant);
         let queue_constant = self.queue_constant;
         let mut inner = self.in_scope(self.constant_scope);
+        inner.hierarchical = hierarchical;
+        inner.fixed_slices = fixed_slices;
         inner.in_elaboration_constant = in_elaboration_constant;
         inner.selector_reads = selector_reads;
         inner.in_type_reference = in_type_reference;

@@ -5492,6 +5492,13 @@ impl Frame<'_> {
                     path.parts.push(Part::StringByte(index));
                     ty = DataType::Vector(VectorType::scalar(ElementType::Byte));
                 }
+                Selected::FixedSlice(_) => {
+                    return report(
+                        evaluator,
+                        step.text_range(),
+                        "a fixed unpacked array slice as an assignment target",
+                    );
+                }
                 // A slice is a value of its own, not part of a variable
                 // the function can write (§7.10.1), but as the last select
                 // of what an assignment writes it gives the queue's elements

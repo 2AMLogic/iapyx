@@ -417,8 +417,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   and end between the elements of a multidimensional value is a
   concatenation of selects of them. An indexed part select with a variable
   base keeps the written base and uses the packed dimensions of its result.
-  For `logic [4:3][2:1] p`, `p[idx +: 1]` has the word type `logic [2:1]`,
-  so the two bits are `p[idx +: 1][2]` and `p[idx +: 1][1]`.
+  For `logic [4:3][2:1] p`, `p[idx +: 1]` has type `logic [0:0][2:1]`.
+  The two bits are `p[idx +: 1][0][2]` and `p[idx +: 1][0][1]`.
   The elements of an array share one evaluation of an actual that
   calls a function: the actual is lowered once, and the connections of the
   elements are that one expression, or select from it, by its `ExprId`. A task, or a function declared `void`,

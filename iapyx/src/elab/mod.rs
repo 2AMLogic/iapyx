@@ -152,10 +152,9 @@ pub(crate) struct Ctx {
     initializer: Option<SubroutineId>,
     /// What a hierarchical name of the expression being lowered stands for.
     names: HierarchicalNames,
-    /// The statements are of the body of a function, outside a
-    /// `fork ... join_none` block, which may hold any statement a task may
-    /// (IEEE 1800 §13.4, §13.4.4).
-    in_function: bool,
+    /// The body whose call restrictions apply here. Detached fork branches
+    /// run as processes of their own (IEEE 1800 §13.4.4).
+    body: crate::body_rules::Body,
 }
 
 #[derive(Clone, Copy)]
@@ -291,6 +290,11 @@ pub(crate) struct Elaborator<'a> {
     /// The tasks and functions whose bodies are being lowered, innermost
     /// last: the subroutine a `return` stands in.
     bodies: Vec<SubroutineId>,
+    /// Result types of explicit clockvar bindings queried in their declaring scope.
+    clocking_types: HashMap<ExprId, crate::typing::DataType>,
+    /// The explicit clockvar bindings, queried again once the hierarchical
+    /// names they hold resolve.
+    clocking_bindings: Vec<clocking::Binding>,
     /// The claims to be the default clocking block of an instance (IEEE
     /// 1800 §14.11), in the order the bodies write them, resolved once
     /// every scope is lowered ([`Self::finish_clocking`]).
@@ -410,6 +414,8 @@ fn lower(
         plan_scopes: HashMap::new(),
         declared_twice: std::collections::HashSet::new(),
         held_duplicates: Vec::new(),
+        clocking_types: HashMap::new(),
+        clocking_bindings: Vec::new(),
         clocking_defaults: Vec::new(),
         cycle_delays: Vec::new(),
         references: References::default(),
@@ -1376,7 +1382,7 @@ impl Elaborator<'_> {
                         port_actual: false,
                         initializer: None,
                         names: HierarchicalNames::Read,
-                        in_function: false,
+                        body: crate::body_rules::Body::Process,
                     },
                     None,
                 )
@@ -1466,7 +1472,7 @@ impl Elaborator<'_> {
                     port_actual: false,
                     initializer: None,
                     names: HierarchicalNames::Read,
-                    in_function: false,
+                    body: crate::body_rules::Body::Process,
                 };
                 self.builder.set_scope(instance, own_scope);
                 self.builder.set_time_scale(instance, definition.time_scale);
@@ -2098,21 +2104,17 @@ impl Elaborator<'_> {
                 let ExprKind::Ref(id) = self.design().expr(object).kind else {
                     return;
                 };
-                let object = self.design().object(id);
-                let ty = self.design().r#type(object.ty);
-                if ty.is_error() {
+                let ty = self.design().r#type(self.design().object(id).ty);
+                let Some(selectable) = Self::value_select_dimensions(ty) else {
                     return;
-                }
-                // An assignment can write a string byte, or bits of that
-                // byte, beyond the dimensions the lvalue check counts.
-                let string_selects = if ty.element == Element::String { 2 } else { 0 };
-                let selectable = Self::selectable_dimensions(ty) + string_selects;
+                };
                 if indices <= selectable {
                     return;
                 }
                 // Quoted from the source, as written. A target written
                 // over several lines is joined into one.
                 let loc = self.design().expr(expr).loc;
+                let object = self.design().object(id);
                 let target = self.design().sources().text(loc).unwrap_or(&object.name);
                 let message = format!(
                     "`{}` selects {indices} dimension{} of `{}`, which allows {selectable}",
@@ -2200,6 +2202,15 @@ impl Elaborator<'_> {
         ty.unpacked.len()
             + ty.packed.len()
             + usize::from(ty.element.bits().is_some_and(|bits| bits > 1))
+    }
+
+    /// Value selects also reach the byte of a string and its bits (§6.16).
+    fn value_select_dimensions(ty: &Type) -> Option<usize> {
+        if ty.is_error() {
+            return None;
+        }
+        let string_selects = if ty.element == Element::String { 2 } else { 0 };
+        Some(Self::selectable_dimensions(ty) + string_selects)
     }
 
     /// Whether an expression is the name of an object, a hierarchical one

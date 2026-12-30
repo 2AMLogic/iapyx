@@ -1222,7 +1222,7 @@ fn refused(refusal: &Refusal, node: &SyntaxNode) -> BodyError {
         Rule::Timing(Timing::Wait | Timing::WaitOrder) => {
             "a wait in a constant function".to_owned()
         }
-        Rule::Timing(_) | Rule::TimingWithinStatement(_) | Rule::CycleInFinal => {
+        Rule::Timing(_) | Rule::TimingWithinStatement(_) | Rule::TimingInFinal(_) => {
             "a timing control in a constant function".to_owned()
         }
         // The rule of a function is met first, and says what a constant

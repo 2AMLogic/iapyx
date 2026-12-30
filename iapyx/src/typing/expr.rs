@@ -137,6 +137,18 @@ pub(crate) enum Index {
     Broken,
 }
 
+impl Index {
+    /// The position used by a single index. When only the element type is
+    /// needed, an operand error leaves the position unknown (§7.4.6).
+    fn position(self, recover_type: bool) -> Result<Option<i128>, Evaluated> {
+        match self {
+            Self::Known { number } => Ok(Some(number)),
+            Self::Broken if !recover_type => Err(Evaluated::error()),
+            Self::Unknown | Self::Broken => Ok(None),
+        }
+    }
+}
+
 /// The signed or unsigned index, or the nearest endpoint on overflow.
 pub(super) fn index_number(bits: &Vec4, sign: Sign) -> Result<Option<i128>, i128> {
     if !bits.is_two_state() {
@@ -185,6 +197,8 @@ pub(crate) enum Selected {
     /// The elements a slice `q[lo:hi]` of a queue takes, from its low to
     /// its high bound (IEEE 1800-2017 §7.10.1).
     Slice(Bound, Bound),
+    /// The result type of a fixed unpacked array slice (§7.4.6).
+    FixedSlice(DataType),
     /// The entry of an associative array its key names (IEEE 1800-2017
     /// §7.8), the key read in the index type; `None` for a key that is not
     /// known, which names no entry.
@@ -295,6 +309,7 @@ impl Selected {
                     _ => None,
                 },
             ),
+            Self::FixedSlice(ty) => Evaluated::new(ty.clone(), None),
             // A slice of a queue is a queue of the same type with the
             // elements at the indices from its low to its high bound, `$`
             // the last one; a range that names no element the queue holds
@@ -606,7 +621,14 @@ impl Evaluator<'_> {
         let kind = ast::expr_kind(node.clone());
         match &kind {
             Some(ExprKind::Number(number)) => self.number(number, ctx),
-            Some(ExprKind::Path(path)) if path.is_system() => {
+            // `$root.top.a` is a name, not a call of a system function.
+            Some(ExprKind::Path(path))
+                if path.is_system()
+                    && !self
+                        .hierarchical
+                        .iter()
+                        .any(|(node, _)| node == path.syntax()) =>
+            {
                 self.system_function(path, None, want)
             }
             Some(ExprKind::Path(path)) => self.path(path, ctx, want),
@@ -615,7 +637,13 @@ impl Evaluator<'_> {
             Some(ExprKind::Conditional(conditional)) => self.conditional(conditional, ctx, want),
             Some(ExprKind::Concat(concat)) => self.concat(concat.syntax(), ctx, want),
             Some(ExprKind::Replication(replication)) => self.replication(replication, ctx, want),
-            Some(ExprKind::Call(call)) => self.call(call, want),
+            Some(ExprKind::Call(call)) => match call
+                .callee()
+                .and_then(|callee| self.resolved_type(callee.syntax(), want))
+            {
+                Some(ty) => self.leaf(ty, None, ctx),
+                None => self.call(call, want),
+            },
             Some(ExprKind::Member(member)) => self.member_of_value(member, ctx, want, false),
             Some(ExprKind::Select(select)) => self.select_of_value(select, ctx, want),
             Some(ExprKind::Paren(paren)) => match paren.inner() {
@@ -1076,6 +1104,23 @@ impl Evaluator<'_> {
         )
     }
 
+    /// The type elaboration resolved for a hierarchical name. An optional
+    /// constant fold can fall back to that type when it needs a runtime value.
+    fn resolved_type(&mut self, path: &SyntaxNode, want: bool) -> Option<DataType> {
+        let (_, ty) = self.hierarchical.iter().find(|(node, _)| node == path)?;
+        if !want {
+            return Some(ty.clone());
+        }
+        if self.value_probe == Some(ValueProbe::DeclarationConstant) {
+            self.diags.runtime_value_error(
+                path.text_range(),
+                "a hierarchical name requires a runtime value".to_owned(),
+            );
+            return Some(DataType::Error);
+        }
+        None
+    }
+
     /// A path: a name with its scope, its member selects and its bit, part
     /// and index selects.
     fn path(&mut self, path: &ast::PathExpr, ctx: Context, want: bool) -> Evaluated {
@@ -1218,7 +1263,16 @@ impl Evaluator<'_> {
         write_target: bool,
     ) -> Evaluated {
         let node = path.syntax();
-        let names = self.path_binding_names(node, before);
+        let resolved = if !write_target && before.is_none() {
+            self.resolved_type(node, want)
+        } else {
+            None
+        };
+        let names = if resolved.is_none() {
+            self.path_binding_names(node, before)
+        } else {
+            Vec::new()
+        };
         if let Some((name, message)) = names.first().and_then(|name| {
             let message = self.scope.reference_error(name, node.text_range())?;
             Some((*name, message))
@@ -1238,8 +1292,10 @@ impl Evaluator<'_> {
             }
             return Self::poison();
         }
-        if let Some(error) = self.hierarchical_constant_reference(node) {
-            return error;
+        if resolved.is_none() {
+            if let Some(error) = self.hierarchical_constant_reference(node) {
+                return error;
+            }
         }
         let previous = self.lookup_site.and_then(|site| {
             site.replace(Some(LookupSite {
@@ -1247,14 +1303,25 @@ impl Evaluator<'_> {
                 diagnosed: false,
             }))
         });
-        let found = self.lookup_path_binding(&names, want);
+        // A resolved hierarchical name consumes the whole path prefix,
+        // including any instance indices. It has no lexical lookup key.
+        let found = match resolved {
+            Some(ty) => Some((
+                node.child_nodes(SyntaxKind::PATH_NAME).count(),
+                None,
+                Binding::Value { ty, value: None },
+            )),
+            None => self
+                .lookup_path_binding(&names, want)
+                .map(|(len, binding)| (len, Some(&names[..len]), binding)),
+        };
         if let Some(site) = self.lookup_site {
             let current = site.replace(previous);
             if found.is_none() && current.is_some_and(|lookup| lookup.diagnosed) {
                 return Self::poison();
             }
         }
-        let Some((len, binding)) = found else {
+        let Some((bound_names, scope_key, binding)) = found else {
             // A name in another scope, `top.u1.p` or `pkg::T`, is for name
             // resolution to find; the flat scopes here do not read it.
             return if let Some(error) = self.hierarchical_type_reference(node) {
@@ -1292,11 +1359,10 @@ impl Evaluator<'_> {
         };
         if write_target
             && (!matches!(&binding, Binding::Value { value: None, .. })
-                || (len == 1
-                    && matches!(
-                        self.scope.constant_name(names[0]),
-                        ConstantName::ConstantOrType | ConstantName::Specparam
-                    )))
+                || matches!(scope_key, Some([name]) if matches!(
+                    self.scope.constant_name(name),
+                    ConstantName::ConstantOrType | ConstantName::Specparam
+                )))
         {
             return self.error(
                 node.text_range(),
@@ -1305,9 +1371,9 @@ impl Evaluator<'_> {
         }
         let is_type_binding = matches!(binding, Binding::Type(_));
         let (mut ty, mut value) = match binding {
-            Binding::Type(ty) if len == names.len() => {
+            Binding::Type(ty) if bound_names == names.len() => {
                 let ty = if self.in_type_reference {
-                    if node.child_nodes(SyntaxKind::PATH_NAME).count() > len {
+                    if node.child_nodes(SyntaxKind::PATH_NAME).count() > bound_names {
                         return self.error(
                             node.text_range(),
                             "a member of a type must be qualified with `::`",
@@ -1323,7 +1389,7 @@ impl Evaluator<'_> {
                 };
             }
             Binding::Type(ty) => {
-                let [member] = &names[len..] else {
+                let [member] = &names[bound_names..] else {
                     return self.error(
                         node.text_range(),
                         format!("`{}` is a type and has no members", ty),
@@ -1350,8 +1416,8 @@ impl Evaluator<'_> {
                 (ty, Some(value))
             }
             Binding::Value { ty, value } => {
-                if value.is_none() && want {
-                    let name = names[..len].join(".");
+                if let Some(key) = scope_key.filter(|_| value.is_none() && want) {
+                    let name = key.join(".");
                     if self.scope.constant_name(&name) == ConstantName::Specparam {
                         return self.error(node.text_range(), specparam_read(&name));
                     }
@@ -1371,22 +1437,23 @@ impl Evaluator<'_> {
         };
         // A type's member, as `state_t::A`, was read above; what follows
         // selects from it.
-        let rest = if is_type_binding { len + 1 } else { len };
-        // A bit select leaves one bit, which no select reads again (IEEE
-        // 1364-2005 §5.2.1, Annex A.8.4; IEEE 1800-2017 §11.5.1): a second
-        // select follows an element of an unpacked array, and a part select
-        // leaves a vector.
+        let rest = bound_names + usize::from(is_type_binding);
+        // A packed select that leaves a scalar bit permits no further
+        // bracket. An unpacked element or a slice with dimensions can be
+        // selected again (IEEE 1364-2005 §5.2.1, Annex A.8.4; IEEE 1800-2017 §11.5.1).
         let mut bit = false;
         // A call in a selector or a subsequent method argument can change
         // the frame. Keep the resolved selectors to read its current value.
-        let mut holder = (want
-            && self.pops.is_some()
-            && !is_type_binding
-            && (saved.is_some() || path.selects().any(|select| contains_call(&select))))
-        .then(|| ReadPath {
-            names: names.iter().take(len).copied().collect(),
-            steps: Vec::new(),
-        });
+        let mut holder = scope_key
+            .filter(|_| {
+                want && self.pops.is_some()
+                    && !is_type_binding
+                    && (saved.is_some() || path.selects().any(|select| contains_call(&select)))
+            })
+            .map(|key| ReadPath {
+                names: key.to_vec(),
+                steps: Vec::new(),
+            });
         for step in value_selections(node, rest) {
             let child = match step {
                 Ok(child) => child,
@@ -1401,10 +1468,12 @@ impl Evaluator<'_> {
             let packed = ty.is_integral();
             // A constant of the scope: its `$` is constant too.
             let constant = !is_type_binding
-                && matches!(
-                    self.constant_scope.lookup(&names[..len]),
-                    Some(Binding::Value { value: Some(_), .. })
-                );
+                && scope_key.is_some_and(|key| {
+                    matches!(
+                        self.constant_scope.lookup(key),
+                        Some(Binding::Value { value: Some(_), .. })
+                    )
+                });
             let selected = self.select_of(
                 &ty,
                 value,
@@ -1609,7 +1678,8 @@ impl Evaluator<'_> {
             Ok(selected) => selected,
             Err(reported) => return reported,
         };
-        if let Some(at) = write_at.filter(|_| matches!(selected, Selected::Slice(..))) {
+        let is_slice = matches!(selected, Selected::Slice(..) | Selected::FixedSlice(_));
+        if let Some(at) = write_at.filter(|_| is_slice) {
             return self.error(at, "the assignment target shall be a variable");
         }
         let value = match holder {
@@ -1632,8 +1702,8 @@ impl Evaluator<'_> {
             _ => value,
         };
         let result = selected.read(self, ty, value, want, select.text_range());
-        if matches!(selected, Selected::Slice(..)) {
-            // A slice produces an independent queue.
+        if is_slice {
+            // A slice produces an independent array value.
             *holder = None;
         } else if let Some(path) = holder {
             let counted = len.filter(|_| {
@@ -1714,6 +1784,9 @@ impl Evaluator<'_> {
             return Err(Self::poison());
         }
         let exprs: Vec<SyntaxNode> = ast::exprs(select).collect();
+        // A single index affects the position, never the element type. The
+        // operand is still checked and its diagnostics stay with the query.
+        let recover_index = self.recover_index_types && !want;
         let operator = select
             .children_with_tokens()
             .filter_map(|element| element.into_token())
@@ -1750,13 +1823,24 @@ impl Evaluator<'_> {
                 return Ok(Selected::Last);
             }
             if exprs.len() != 1 || operator.is_some() {
-                // A queue also has a slice `q[lo:hi]` (§7.10.1), of no
-                // other array.
-                if let ([low, high], None) = (exprs.as_slice(), operator) {
-                    if matches!(array.dims.first(), Some(ArrayDimension::Queue { .. })) {
-                        let low = self.slice_bound(low, want)?;
-                        let high = self.slice_bound(high, want)?;
-                        return Ok(Selected::Slice(low, high));
+                if let [left, right] = exprs.as_slice() {
+                    match array.dims.first() {
+                        Some(ArrayDimension::Queue { .. }) if operator.is_none() => {
+                            let low = self.slice_bound(left, want)?;
+                            let high = self.slice_bound(right, want)?;
+                            return Ok(Selected::Slice(low, high));
+                        }
+                        Some(ArrayDimension::Fixed(declared)) if !want => {
+                            return self.fixed_slice_type(
+                                array,
+                                *declared,
+                                left,
+                                right,
+                                operator,
+                                select.text_range(),
+                            );
+                        }
+                        _ => {}
                     }
                 }
                 return Err(self.error(
@@ -1771,25 +1855,23 @@ impl Evaluator<'_> {
                 array.dims.first(),
                 Some(ArrayDimension::Any | ArrayDimension::Associative(_))
             ) {
-                return self
-                    .assoc_key(&exprs[0], array, want, false)
-                    .map(Selected::Key);
+                return match self.assoc_key(&exprs[0], array, want, false) {
+                    Err(_) if recover_index => Ok(Selected::Key(None)),
+                    key => key.map(Selected::Key),
+                };
             }
             // The position is in the declared range, from its left bound; a
             // dynamic array or a queue is indexed from 0, and whether it
             // holds an element there is read from its value (IEEE 1800-2017
             // §7.5.1, §7.10.1).
-            let position = match self.index_for(&exprs[0], want) {
-                Index::Known { number } => match array.dims.first() {
-                    Some(ArrayDimension::Fixed(range)) => range.position(number),
-                    Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
-                        usize::try_from(number).ok()
-                    }
-                    _ => None,
-                },
-                Index::Unknown => None,
-                Index::Broken => return Err(Self::poison()),
-            };
+            let index = self.index_for(&exprs[0], want).position(recover_index)?;
+            let position = index.and_then(|number| match array.dims.first() {
+                Some(ArrayDimension::Fixed(range)) => range.position(number),
+                Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
+                    usize::try_from(number).ok()
+                }
+                _ => None,
+            });
             return Ok(Selected::Element(position));
         }
         if *ty == DataType::String {
@@ -1799,11 +1881,9 @@ impl Evaluator<'_> {
             if exprs.len() != 1 || operator.is_some() {
                 return Err(self.error(select.text_range(), "`string` has no bits to select"));
             }
-            let index = match self.string_index_for(&exprs[0], want) {
-                Index::Known { number } => Some(number),
-                Index::Unknown => None,
-                Index::Broken => return Err(Self::poison()),
-            };
+            let index = self
+                .string_index_for(&exprs[0], want)
+                .position(recover_index)?;
             return Ok(Selected::StringByte(index));
         }
         if ty.bit_width().is_none() {
@@ -1814,11 +1894,10 @@ impl Evaluator<'_> {
         // (IEEE 1800-2017 §7.4.6), whatever its element type.
         let packed_array = !layout.bits;
         let (lsb, slice) = match (exprs.as_slice(), operator) {
-            ([index], None) => match self.index_for(index, want) {
-                Index::Known { number } => (Some(layout.offset(number)), None),
-                Index::Unknown => (None, None),
-                Index::Broken => return Err(Self::poison()),
-            },
+            ([index], None) => {
+                let index = self.index_for(index, want).position(recover_index)?;
+                (index.map(|number| layout.offset(number)), None)
+            }
             ([msb, lsb], None) => match (self.index(msb), self.index(lsb)) {
                 (Index::Known { number: msb, .. }, Index::Known { number: lsb, .. }) => {
                     // The bounds run in the direction the dimension was declared.
@@ -1914,6 +1993,64 @@ impl Evaluator<'_> {
             two_state: ty.is_two_state(),
         };
         Ok(Selected::Bits(selection, selected_type))
+    }
+
+    /// The selected range replaces the outer dimension of a fixed array.
+    /// An indexed slice with a variable base has a known width (§7.4.6).
+    fn fixed_slice_type(
+        &mut self,
+        array: &ArrayType,
+        declared: Range,
+        left: &SyntaxNode,
+        right: &SyntaxNode,
+        operator: Option<SyntaxKind>,
+        range: TextRange,
+    ) -> Result<Selected, Evaluated> {
+        let right = self.fixed_slice_bound(right)?;
+        let selected = if let Some(operator) = operator {
+            if right <= 0 {
+                return Err(self.error(range, "the width of an indexed slice shall be positive"));
+            }
+            let span = right - 1;
+            match self.constant_slice_base(left)? {
+                Some(base) => {
+                    declared.indexed_slice(base, span, operator == SyntaxKind::PLUS_COLON)
+                }
+                None => {
+                    if self.index_for(left, false) == Index::Broken {
+                        return Err(Self::poison());
+                    }
+                    Range::new(0, span)
+                }
+            }
+        } else {
+            let left = self.fixed_slice_bound(left)?;
+            let selected = Range::new(left, right);
+            if left != right
+                && declared.left != declared.right
+                && selected.is_ascending() != declared.is_ascending()
+            {
+                return Err(self.error(range, "the slice reverses the declared array direction"));
+            }
+            if i128::try_from(left.abs_diff(right)).is_err() {
+                return Err(self.error(range, "the slice is too wide"));
+            }
+            selected
+        };
+        let mut array = array.clone();
+        array.dims[0] = ArrayDimension::Fixed(selected);
+        Ok(Selected::FixedSlice(DataType::Array(array)))
+    }
+
+    fn fixed_slice_bound(&mut self, bound: &SyntaxNode) -> Result<i128, Evaluated> {
+        match self.index(bound) {
+            Index::Known { number } => Ok(number),
+            Index::Broken => Err(Self::poison()),
+            Index::Unknown => Err(self.error(
+                bound.text_range(),
+                "the bounds and the width of a slice shall be known constants",
+            )),
+        }
     }
 
     /// The key an index of the associative array `array` names, read where
@@ -2152,7 +2289,10 @@ impl PackedLayout {
         match self.element {
             DataType::Vector(mut vector) if self.bits => {
                 // Vector part-selects use the existing zero-based bit range.
-                if let Some(range) = slice.filter(|range| range.width() > 1) {
+                // A slice keeps the outer dimension even for a single row.
+                let has_inner_dimension = !dims.is_empty() || vector.element.width() > 1;
+                if let Some(range) = slice.filter(|range| range.width() > 1 || has_inner_dimension)
+                {
                     dims.insert(0, Range::new(i128::from(range.width()) - 1, 0));
                 }
                 vector.dims = dims;

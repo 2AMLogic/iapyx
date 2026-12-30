@@ -27,14 +27,19 @@ use crate::typing::scope::identifier_key;
 pub(crate) enum Body {
     /// The statement of a process, where a `return` ends no subroutine.
     Process,
-    /// The statement of a `final` procedure, a process that may not take a
-    /// cycle delay (IEEE 1800 §9.2.3).
+    /// A `final` procedure permits the statements of a function (IEEE 1800 §9.2.3).
     Final,
     Task,
     /// A function, `void` when it is declared `void` (IEEE 1800 §13.4.1).
     Function {
         void: bool,
     },
+}
+
+impl Body {
+    pub(crate) fn restricts_timing(self) -> bool {
+        matches!(self, Self::Function { .. } | Self::Final)
+    }
 }
 
 /// What waits.
@@ -79,13 +84,11 @@ pub(crate) enum Rule {
     /// assignment or an event trigger of a function (IEEE 1800 §13.4),
     /// outside a `fork ... join_none` block (IEEE 1800 §13.4.4).
     TimingWithinStatement(Timing),
-    /// A cycle delay of a `final` procedure, a statement or written inside
-    /// an assignment, a `fork ... join_none` block of the procedure
-    /// included (IEEE 1800 §9.2.3).
-    CycleInFinal,
+    /// A timing control or wait in a `final` procedure (IEEE 1800 §9.2.3).
+    TimingInFinal(Timing),
     /// A `fork ... join` or a `fork ... join_any` block that is a statement
-    /// of a function (IEEE 1800 §13.4), outside a `fork ... join_none`
-    /// block, which may hold any statement a task may (§13.4.4).
+    /// of a function or a final procedure (IEEE 1800 §9.2.3, §13.4), outside
+    /// a `fork ... join_none` block (§13.4.4).
     JoinedFork,
     /// A loop variable of a `foreach` with the name of its array, or with
     /// a name of the path that leads to it (IEEE 1800 §12.7.3).
@@ -226,17 +229,15 @@ impl Reader<'_> {
         self.found.push(Refusal { at, rule });
     }
 
-    /// A control or a `wait` that waits, in the body of a function alone. A
-    /// function returns without suspending the process that calls it (IEEE
-    /// 1800 §13.4), and what a `fork ... join_none` block of it holds
-    /// suspends the process of the block instead, so it may wait there
-    /// (§13.4.4).
+    /// A detached branch may wait (§13.4.4). Keep the cycle-delay check for
+    /// the whole `final` procedure, including its detached branches.
     fn timing(&mut self, at: TextRange, timing: Timing, rule: fn(Timing) -> Rule, site: Site) {
-        if matches!(self.body, Body::Function { .. }) && !site.in_background {
-            self.refuse(at, rule(timing));
-        }
-        if self.body == Body::Final && timing == Timing::Cycle {
-            self.refuse(at, Rule::CycleInFinal);
+        match self.body {
+            Body::Final if !site.in_background || timing == Timing::Cycle => {
+                self.refuse(at, Rule::TimingInFinal(timing));
+            }
+            Body::Function { .. } if !site.in_background => self.refuse(at, rule(timing)),
+            _ => {}
         }
     }
 
@@ -379,7 +380,7 @@ impl Reader<'_> {
                 // until its branches end, unless a `fork ... join_none`
                 // block encloses it, whose branches run in a process of
                 // their own (IEEE 1800 §13.4, §13.4.4).
-                if matches!(self.body, Body::Function { .. }) && !fork.in_background {
+                if self.body.restricts_timing() && !fork.in_background {
                     self.refuse(block.syntax().text_range(), Rule::JoinedFork);
                 }
                 for statement in block.statements() {

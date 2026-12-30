@@ -9,11 +9,13 @@
 //! object, whether it can be written and what type it has, wait with it.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use iapyx_syntax::ast::{self, AstNode, Item};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
 
+use super::clocking::Binding;
 use super::decl::ConstantSite;
 use super::stmt::{
     foreach_dimensions, foreach_no_dimension, foreach_past_dimensions, EventOperand,
@@ -139,13 +141,18 @@ pub(super) enum DriveControl {
 struct Reference {
     /// The expression that refers to the object once it is known.
     expr: ExprId,
-    /// The scope the name is written in.
-    scope: ScopeId,
+    /// The path as it is written, the callee of a call.
+    node: SyntaxNode,
+    node_loc: Loc,
+    /// The elaboration context of the name and its selectors.
+    ctx: Ctx,
     /// Whether the name starts at `$root`.
     root: bool,
     segments: Vec<Segment>,
     /// The selects written after the name.
-    selects: Vec<Loc>,
+    selects: Vec<SyntaxNode>,
+    /// The references lowered inside these selectors, by their indices in `met`.
+    select_references: Range<usize>,
     /// Whether an assignment or a driver writes the object.
     written: bool,
     /// Whether a nonblocking assignment writes it, `u.q <= 1;`, which is
@@ -178,6 +185,18 @@ struct Reference {
     /// search of a path (IEEE 1800 §23.8) is not what misses it.
     undeclared: Option<String>,
     kind: Referred,
+}
+
+impl Reference {
+    /// Select syntax carries offsets in the same source unit as the path.
+    fn select_loc(&self, select: &SyntaxNode) -> Loc {
+        let range = select.text_range();
+        Loc::new(
+            self.node_loc.unit,
+            range.start.as_usize(),
+            range.end.as_usize(),
+        )
+    }
 }
 
 /// The one select after the last name of an argument of a system task,
@@ -771,7 +790,8 @@ impl Elaborator<'_> {
         self.references.locs.insert(loc);
         // A call is written from its name to its last actual; what the
         // typing layer says of the name alone is of the hierarchical name.
-        self.references.locs.insert(self.loc(node));
+        let node_loc = self.loc(node);
+        self.references.locs.insert(node_loc);
         let held = self.deferring.is_some();
         let kind = match stands {
             StandsFor::Name { .. } => Referred::Name,
@@ -788,15 +808,17 @@ impl Elaborator<'_> {
             diagnostics,
         });
         // Its place is that after the references of the actuals of a call.
-        self.references
-            .by_expr
-            .insert(base, self.references.met.len());
+        let at = self.references.met.len();
+        self.references.by_expr.insert(base, at);
         self.references.met.push(Reference {
             expr: base,
-            scope: ctx.scope,
+            node: node.clone(),
+            node_loc,
+            ctx,
             root,
             segments,
-            selects: selects.iter().map(|select| self.loc(select)).collect(),
+            selects: selects.clone(),
+            select_references: at + 1..at + 1,
             written: false,
             drive: false,
             drive_control: None,
@@ -809,7 +831,9 @@ impl Elaborator<'_> {
             kind,
         });
         if named {
-            self.selects(ctx, selects.into_iter(), base, loc)
+            let selected = self.selects(ctx, selects.into_iter(), base, loc);
+            self.references.met[at].select_references.end = self.references.met.len();
+            selected
         } else {
             base
         }
@@ -915,10 +939,10 @@ impl Elaborator<'_> {
                 // it: its diagnostics were held back for the call.
                 let reached = !reference.held
                     || self
-                        .subroutine_around(tree, reference.scope)
+                        .subroutine_around(tree, reference.ctx.scope)
                         .is_none_or(|id| self.called.contains(&id));
                 if reached {
-                    self.in_scope_of(tree, reference.scope, reference.held, |elaborator| {
+                    self.in_scope_of(tree, reference.ctx.scope, reference.held, |elaborator| {
                         elaborator.resolve_reference(tree, &reference);
                     });
                     progressed = true;
@@ -941,6 +965,7 @@ impl Elaborator<'_> {
     /// reached is lowered by then.
     pub(super) fn resolve_references(&mut self) {
         let References { met, checks, .. } = std::mem::take(&mut self.references);
+        let bindings = std::mem::take(&mut self.clocking_bindings);
         if met.is_empty() && checks.is_empty() {
             return;
         }
@@ -950,9 +975,23 @@ impl Elaborator<'_> {
             .iter()
             .filter(|reference| !matches!(reference.kind, Referred::Call(_)))
         {
-            self.in_scope_of(&tree, reference.scope, reference.held, |elaborator| {
+            self.in_scope_of(&tree, reference.ctx.scope, reference.held, |elaborator| {
                 elaborator.resolve_reference(&tree, reference);
             });
+        }
+        // A binding is typed after each binding whose clockvar it reads.
+        for index in self.order_bindings(&bindings) {
+            self.retype_binding(&bindings[index], &met);
+        }
+        for reference in &met {
+            if reference.selects.is_empty() {
+                continue;
+            }
+            if let ExprKind::Clockvar(var) = self.design().expr(reference.expr).kind {
+                self.in_scope_of(&tree, reference.ctx.scope, reference.held, |elaborator| {
+                    elaborator.check_clockvar_selects(reference, var, &met);
+                });
+            }
         }
         for (scope, held, check) in checks {
             self.in_scope_of(&tree, scope, held, |elaborator| elaborator.check(check));
@@ -1033,8 +1072,8 @@ impl Elaborator<'_> {
         // The first select past the unpacked dimensions is a packed one.
         let ty = self.design().object(object).ty;
         let unpacked = self.design().r#type(ty).unpacked.len();
-        if let Some(&select) = reference.selects.get(unpacked) {
-            self.refuse_select_of_vectored_net(reference.expr, select);
+        if let Some(select) = reference.selects.get(unpacked) {
+            self.refuse_select_of_vectored_net(reference.expr, reference.select_loc(select));
         }
         if reference.written {
             // A cycle delay inside the assignment is of the drive of a
@@ -1057,7 +1096,7 @@ impl Elaborator<'_> {
                 if !self.can_select_after(object, indices.len()) {
                     self.error(
                         Code::Assignment,
-                        *last,
+                        reference.select_loc(last),
                         "no dimension left to select in the destination".to_owned(),
                     );
                 }
@@ -1301,7 +1340,7 @@ impl Elaborator<'_> {
                 return;
             }
             // The selects past the one index name no variable of a scope.
-            if let Some(&select) = reference
+            if let Some(select) = reference
                 .selects
                 .get(usize::from(reference.index.is_some()))
             {
@@ -1312,7 +1351,7 @@ impl Elaborator<'_> {
                 };
                 self.error(
                     Code::Undeclared,
-                    select,
+                    reference.select_loc(select),
                     format!("`{name}` names {the}, and a select of it names no variable"),
                 );
                 return;
@@ -1364,10 +1403,10 @@ impl Elaborator<'_> {
             );
             return;
         };
-        if let Some(&select) = reference.selects.first() {
+        if let Some(select) = reference.selects.first() {
             self.error(
                 Code::Undeclared,
-                select,
+                reference.select_loc(select),
                 format!("`{name}` names a clocking block, and a select of it names no variable"),
             );
             return;
@@ -1387,6 +1426,159 @@ impl Elaborator<'_> {
         self.builder.set_clocking_event(reference.expr, block);
     }
 
+    /// The order to type the explicit bindings in, each after those of the
+    /// clockvars it reads. A binding that reads its own clockvar, directly
+    /// or through others, is reported, and the read that closes the cycle is
+    /// cut so that no later walk of the types follows it.
+    fn order_bindings(&mut self, bindings: &[Binding]) -> Vec<usize> {
+        enum Step {
+            Enter(usize, Option<ExprId>),
+            Leave(usize),
+        }
+        let index: HashMap<ExprId, usize> = bindings
+            .iter()
+            .enumerate()
+            .map(|(index, binding)| (binding.expr, index))
+            .collect();
+        let mut order = Vec::with_capacity(bindings.len());
+        let mut entered = vec![false; bindings.len()];
+        // The bindings from the one the walk started at to the current one.
+        let mut path = Vec::new();
+        let mut on_path = vec![false; bindings.len()];
+        for start in 0..bindings.len() {
+            let mut steps = vec![Step::Enter(start, None)];
+            while let Some(step) = steps.pop() {
+                match step {
+                    Step::Enter(at, read) => {
+                        if let Some(read) = read.filter(|_| on_path[at]) {
+                            self.refuse_binding_cycle(read, &path, at);
+                            continue;
+                        }
+                        if std::mem::replace(&mut entered[at], true) {
+                            continue;
+                        }
+                        on_path[at] = true;
+                        path.push(at);
+                        steps.push(Step::Leave(at));
+                        let mut operands = vec![bindings[at].expr];
+                        while let Some(expr) = operands.pop() {
+                            let node = self.design().expr(expr);
+                            if let ExprKind::Clockvar(var) = node.kind {
+                                let bound = self.design().clocking_signal(var).bound();
+                                if let Some(&next) = bound.and_then(|bound| index.get(&bound)) {
+                                    steps.push(Step::Enter(next, Some(expr)));
+                                }
+                            }
+                            operands.extend(node.operands());
+                        }
+                    }
+                    Step::Leave(at) => {
+                        on_path[at] = false;
+                        path.pop();
+                        order.push(at);
+                    }
+                }
+            }
+        }
+        order
+    }
+
+    /// Reports the read of a clockvar that closes a cycle of bindings, the
+    /// bindings of `path` from `first` on, and cuts it.
+    fn refuse_binding_cycle(&mut self, read: ExprId, path: &[usize], first: usize) {
+        let ExprKind::Clockvar(var) = self.design().expr(read).kind else {
+            return;
+        };
+        let name = self.design().clocking_signal(var).name.clone();
+        let from = path.iter().position(|&at| at == first).unwrap_or(0);
+        let through = match path.len() - from {
+            1 => String::new(),
+            2 => " through another clockvar".to_owned(),
+            length => format!(" through {} other clockvars", length - 1),
+        };
+        let loc = self.design().expr(read).loc;
+        self.error(
+            Code::Clocking,
+            loc,
+            format!(
+                "the expression bound to clockvar `{name}` depends on `{name}` itself{through} \
+                 (IEEE 1800 §14.5)"
+            ),
+        );
+        self.builder.set_expr(read, ExprKind::Unsupported);
+    }
+
+    /// A binding that holds a hierarchical name could not be typed before
+    /// the name resolved: type it again with what each of its names holds.
+    fn retype_binding(&mut self, binding: &Binding, met: &[Reference]) {
+        let hierarchical: Vec<_> = met
+            .iter()
+            .filter(|reference| {
+                reference.ctx.scope == binding.scope && binding.loc.contains(reference.node_loc)
+            })
+            .filter_map(|reference| self.resolved_reference_type(reference))
+            .collect();
+        if !hierarchical.is_empty() {
+            self.type_binding(binding, &hierarchical);
+        }
+    }
+
+    fn resolved_reference_type(&self, reference: &Reference) -> Option<(SyntaxNode, DataType)> {
+        Some((reference.node.clone(), self.stored_type(reference.expr)?))
+    }
+
+    /// Check reads and drives once the clockvar's binding has resolved, even
+    /// when the use precedes the block that declares it.
+    fn check_clockvar_selects(
+        &mut self,
+        reference: &Reference,
+        var: ClockingVar,
+        met: &[Reference],
+    ) {
+        let Some(mut ty) = self
+            .design()
+            .clocking_signal(var)
+            .bound()
+            .and_then(|bound| self.bound_type(bound))
+        else {
+            return;
+        };
+        let ctx = reference.ctx;
+        let loc = reference.node_loc;
+        let site = plan::Site {
+            reference: Some(loc),
+            in_specparam: true,
+            declaration: &|name| self.procedural_declaration(ctx, name, loc),
+        };
+        let hierarchical: Vec<_> = met[reference.select_references.clone()]
+            .iter()
+            .filter_map(|reference| self.resolved_reference_type(reference))
+            .collect();
+        let (excess, found) =
+            self.clockvar_query(ctx.plan_scope, site, &hierarchical, |evaluator| {
+                for select in &reference.selects {
+                    let dimensions = plan::elaborated_type(&ty)
+                        .and_then(|shape| Self::value_select_dimensions(&shape))?;
+                    if dimensions == 0 {
+                        return Some(select);
+                    }
+                    ty = evaluator.select(&ty, None, select, false).ty;
+                }
+                None
+            });
+        self.report_clockvar_operands(loc, found);
+        if let Some(excess) = excess {
+            let name = reference_text(reference.root, &reference.segments);
+            self.error(
+                Code::Clocking,
+                reference.select_loc(excess),
+                format!(
+                    "no dimension left to select in clockvar `{name}` (IEEE 1800 §11.5.1, §14.3)"
+                ),
+            );
+        }
+    }
+
     /// A path that ends at a signal of a clocking block, `cb.q`, `u.cb.q`
     /// and `g.cb.q`: the clockvar, read where the expression stands or
     /// driven where a nonblocking assignment writes it (IEEE 1800 §14.3,
@@ -1394,7 +1586,8 @@ impl Elaborator<'_> {
     /// signal driven and not read, and an `inout` signal both; a clockvar is
     /// written by a nonblocking assignment alone.
     fn clocking_var_named(&mut self, reference: &Reference, var: ClockingVar) {
-        let direction = self.design().clocking_signal(var).direction;
+        let signal = self.design().clocking_signal(var);
+        let direction = signal.direction;
         let name = reference_text(reference.root, &reference.segments);
         let loc = self.design().expr(reference.expr).loc;
         if let Some(DriveControl::Other(control)) = reference.drive_control {
@@ -1503,8 +1696,8 @@ impl Elaborator<'_> {
             decided => Some(decided),
         };
         if !reference.root {
-            let mut instance = design.scope(reference.scope).instance;
-            for scope in self.scopes_around(reference.scope) {
+            let mut instance = design.scope(reference.ctx.scope).instance;
+            for scope in self.scopes_around(reference.ctx.scope) {
                 if let Some(child) = self.child(tree, scope, first) {
                     return child.and_then(|node| self.descend(tree, node, rest));
                 }
@@ -1558,7 +1751,7 @@ impl Elaborator<'_> {
         let name = &first.name;
         let message = if reference.root {
             format!("the design has no top-level module `{name}`")
-        } else if self.is_open(reference.scope, first) {
+        } else if self.is_open(reference.ctx.scope, first) {
             return Err(Miss::Unread);
         } else if let Some(undeclared) = &reference.undeclared {
             undeclared.clone()
