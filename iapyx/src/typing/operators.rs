@@ -357,8 +357,7 @@ impl Evaluator<'_> {
                 ctx,
                 want,
             ),
-            Some(Class::Power) => self.power(lhs, rhs, ctx, want),
-            Some(Class::Shift) => self.shift(
+            Some(Class::Power | Class::Shift) => self.sized_by_left(
                 kind,
                 Operand::Expression(lhs),
                 Operand::Expression(rhs),
@@ -384,7 +383,7 @@ impl Evaluator<'_> {
         let ctx = Context::of_target(target);
         let result = match class_of(kind) {
             Some(Class::Arithmetic | Class::Bitwise) => self.arithmetic(kind, lhs, rhs, ctx, want),
-            Some(Class::Shift) => self.shift(kind, lhs, rhs, ctx, want),
+            Some(Class::Shift) => self.sized_by_left(kind, lhs, rhs, ctx, want),
             _ => unreachable!("assignment operators use arithmetic, bitwise or shift operators"),
         };
         if result.ty == DataType::Error {
@@ -546,81 +545,11 @@ impl Evaluator<'_> {
         Evaluated::new(ty, value).computed(two_state)
     }
 
-    /// `i ** j`: the base is context-determined and the exponent is
-    /// self-determined (Table 5-22: `L(i)`). The result has a two-state type
-    /// when the base and the exponent are of two-state types.
-    fn power(
-        &mut self,
-        lhs: &SyntaxElement,
-        rhs: &SyntaxElement,
-        ctx: Context,
-        want: bool,
-    ) -> Evaluated {
-        let first_operand = self.value_of_element(lhs, SELF, false);
-        let second_operand = self.value_of_element(rhs, SELF, false);
-        let (first, second) = (&first_operand.ty, &second_operand.ty);
-        if first == &DataType::Error || second == &DataType::Error {
-            return Self::poison();
-        }
-        if !numeric(first) || !numeric(second) {
-            return self.error(
-                lhs.text_range().cover(rhs.text_range()),
-                format!("`**` needs integral or real operands, not `{first}` and `{second}`"),
-            );
-        }
-        if first.is_real() || second.is_real() {
-            if !want {
-                return Evaluated::new(real_result(first, second), None);
-            }
-            let left = self.eval_element(lhs, SELF, want);
-            let right = self.eval_element(rhs, SELF, want);
-            let value = match (real_number(&left.value), real_number(&right.value)) {
-                (Some(left), Some(right)) => Some(Value::Real(left.powf(right))),
-                _ => None,
-            };
-            return Evaluated::new(real_result(first, second), value);
-        }
-        let Some(width) = first.bit_width() else {
-            return self.no_bits(first, lhs.text_range());
-        };
-        let own_sign = first.sign().unwrap_or_default();
-        let exponent_sign = second.sign().unwrap_or_default();
-        let ty = result_vector(width, own_sign, [first, second]);
-        if !want {
-            return Evaluated::new(ty, None)
-                .computed(first_operand.operand_two_state() && second_operand.operand_two_state());
-        }
-        let sign = ctx.sign.unwrap_or(own_sign);
-        let at = Context {
-            width: Some(ctx.width.map_or(width, |context| context.max(width))),
-            sign: Some(sign),
-            zero_replication: false,
-        };
-        let left = self.eval_element(lhs, at, want);
-        let right = self.eval_element(rhs, SELF, want);
-        if left.ty == DataType::Error || right.ty == DataType::Error {
-            return Self::poison();
-        }
-        let value = match (bits_of(&left.value), bits_of(&right.value)) {
-            (Some(left), Some(right)) => {
-                // The base is taken to the width of the evaluation.
-                let at_width = at.width.unwrap_or(width);
-                Some(Value::Int(
-                    left.resized(at_width, sign)
-                        .pow(&right, at_width, sign, exponent_sign),
-                    sign,
-                ))
-            }
-            _ => None,
-        };
-        Evaluated::new(ty, value).computed(left.operand_two_state() && right.operand_two_state())
-    }
-
-    /// `i << j`, `i >> j`, `i <<< j` and `i >>> j`: the value is
-    /// context-determined and the amount self-determined (Table 5-22: `L(i)`).
-    /// The result has a two-state type when the value and the amount are of
-    /// two-state types.
-    fn shift(
+    /// `i ** j`, `i << j`, `i >> j`, `i <<< j` and `i >>> j`: the left operand
+    /// is context-determined and the right one self-determined (Table 5-22:
+    /// `L(i)`). An integral result has a two-state type when both operands
+    /// are of two-state types. `**` also takes real operands.
+    fn sized_by_left(
         &mut self,
         kind: SyntaxKind,
         lhs: Operand<'_>,
@@ -634,29 +563,51 @@ impl Evaluator<'_> {
         if first == &DataType::Error || second == &DataType::Error {
             return Self::poison();
         }
-        if !first.is_integral() || !second.is_integral() {
+        let power = class_of(kind) == Some(Class::Power);
+        let accepted = |ty: &DataType| if power { numeric(ty) } else { ty.is_integral() };
+        if !accepted(first) || !accepted(second) {
+            let needed = if power {
+                "integral or real"
+            } else {
+                "integral"
+            };
             return self.error(
                 lhs.range().cover(rhs.range()),
                 format!(
-                    "`{}` needs integral operands, not `{first}` and `{second}`",
+                    "`{}` needs {needed} operands, not `{first}` and `{second}`",
                     operator_name(kind)
                 ),
             );
+        }
+        // Only `**` gets this far with a real operand.
+        if first.is_real() || second.is_real() {
+            if !want {
+                return Evaluated::new(real_result(first, second), None);
+            }
+            let left = lhs.eval(self, SELF);
+            let right = rhs.eval(self, SELF);
+            let value = match (real_number(&left.value), real_number(&right.value)) {
+                (Some(left), Some(right)) => Some(Value::Real(left.powf(right))),
+                _ => None,
+            };
+            return Evaluated::new(real_result(first, second), value);
         }
         let Some(width) = first.bit_width() else {
             return self.no_bits(first, lhs.range());
         };
         let own_sign = first.sign().unwrap_or_default();
+        let right_sign = second.sign().unwrap_or_default();
         let ty = result_vector(width, own_sign, [first, second]);
         if !want {
             return Evaluated::new(ty, None)
                 .computed(first_operand.operand_two_state() && second_operand.operand_two_state());
         }
-        // `>>>` fills with the sign bit when the whole expression is signed;
-        // in an unsigned one it is a logical shift (§5.1.10).
+        // The signedness of the whole expression, which `>>>` reads too: in
+        // an unsigned one it is a logical shift (§5.1.10).
         let sign = ctx.sign.unwrap_or(own_sign);
+        let width = ctx.width.map_or(width, |context| context.max(width));
         let at = Context {
-            width: Some(ctx.width.map_or(width, |context| context.max(width))),
+            width: Some(width),
             sign: Some(sign),
             zero_replication: false,
         };
@@ -667,10 +618,11 @@ impl Evaluator<'_> {
         }
         let value = match (bits_of(&left.value), bits_of(&right.value)) {
             (Some(left), Some(right)) => {
-                let width = at.width.unwrap_or(width);
+                // The left operand is taken to the width of the evaluation.
                 let left = left.resized(width, sign);
                 Some(Value::Int(
                     match kind {
+                        _ if power => left.pow(&right, width, sign, right_sign),
                         SyntaxKind::SHL | SyntaxKind::ASHL => left.shl(&right, width, sign),
                         SyntaxKind::SHR => left.shr(&right, width, sign),
                         _ => left.shr_arithmetic(&right, width, sign),
@@ -1924,7 +1876,7 @@ pub(crate) fn compound_step(
         Some(Class::Arithmetic | Class::Bitwise) => {
             evaluator.arithmetic(kind, lhs, rhs, SELF, true)
         }
-        Some(Class::Shift) => evaluator.shift(kind, lhs, rhs, SELF, true),
+        Some(Class::Shift) => evaluator.sized_by_left(kind, lhs, rhs, SELF, true),
         _ => unreachable!("assignment operators use arithmetic, bitwise or shift operators"),
     }
     .value
