@@ -368,8 +368,16 @@ pub(crate) fn instance_path(instances: &[Instance], mut instance: InstanceId) ->
 
 /// Whether a node opens a scope of its own, so that the names inside it are
 /// resolved with that scope and not the enclosing one.
-pub(crate) fn opens_scope(kind: SyntaxKind) -> bool {
+pub(crate) fn opens_scope(node: &SyntaxNode) -> bool {
     use SyntaxKind::*;
+    let kind = node.kind();
+    // A `for` loop is a scope where its header declares a variable (IEEE
+    // 1800 §12.7.1). One that assigns an existing one is read where it is.
+    if kind == FOR_STMT {
+        return node
+            .child_node(FOR_SPEC)
+            .is_some_and(|spec| spec.child_node(VAR_DECL).is_some());
+    }
     matches!(
         kind,
         FUNCTION_DECL
@@ -389,7 +397,6 @@ pub(crate) fn opens_scope(kind: SyntaxKind) -> bool {
             | SEQUENCE_DECL
             | PROPERTY_DECL
             | LET_DECL
-            | FOR_STMT
             | FOREACH_STMT
     )
 }

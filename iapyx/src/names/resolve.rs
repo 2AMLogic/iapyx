@@ -16,7 +16,7 @@
 //! is read with the object on a stack, as the predicate of an array method
 //! is with its array (§7.12).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
@@ -2473,6 +2473,49 @@ impl Builder {
         self.check_specialized_receivers(&mut interface_checks);
         self.report_interface_conflicts(interface_checks);
         self.check_forward_typedefs();
+        self.check_genvar_references();
+    }
+
+    /// "A genvar shall not be referenced anywhere other than in a loop
+    /// generate scheme" (IEEE 1800 §27.4). In the header and the body of a
+    /// loop, the name is the genvar or the implicit localparam that the loop
+    /// declares in its own scope, as it is through a hierarchical name, so
+    /// a name that reaches a `genvar` declaration that no loop declares is
+    /// outside every scheme over it. A name another rule already reports
+    /// there is not reported again.
+    fn check_genvar_references(&mut self) {
+        let mut reported: HashSet<(FileId, TextRange)> = self
+            .diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.file, diagnostic.range))
+            .collect();
+        let mut reports = Vec::new();
+        for reference in &self.references {
+            let Some(Target::Symbol(symbol) | Target::Member(symbol)) = reference.target else {
+                continue;
+            };
+            let declared = &self.symbols[symbol];
+            if declared.kind != SymbolKind::Genvar
+                || self.loop_indices.get(&declared.scope) == Some(&declared.name)
+            {
+                continue;
+            }
+            let range = reference.node.text_range();
+            if reported.insert((reference.file, range)) {
+                let written = path::parse(&reference.node).text();
+                reports.push((
+                    reference.file,
+                    range,
+                    format!(
+                        "`{}` is a genvar, which shall not be referenced outside a loop generate scheme (§27.4) ({written})",
+                        declared.name
+                    ),
+                ));
+            }
+        }
+        for (file, range, message) in reports {
+            self.error(file, range, message);
+        }
     }
 
     /// An interface port declares unpacked dimensions (IEEE 1800 A.1.3),
@@ -8617,7 +8660,7 @@ impl Builder {
             // `default clocking cb;` declares nothing: it names a block,
             // which may be declared after it (§14.11).
             CLOCKING_DECL => self.default_clocking_reference(scope, file, &child),
-            kind if opens_scope(kind) => {}
+            _ if opens_scope(&child) => {}
             // The block of a constraint declared outside its class is read in
             // the class (§18.5.1), once the declaration is bound to it.
             CONSTRAINT_DECL if build::completes_constraint(&child) => {}
