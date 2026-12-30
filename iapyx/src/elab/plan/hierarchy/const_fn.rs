@@ -1764,6 +1764,23 @@ pub(in crate::elab) fn query_expression_resolved<T>(
     lowered: Lowered<'_>,
     read: impl FnOnce(&mut Evaluator<'_>) -> T,
 ) -> Result<T, Vec<Diagnostic>> {
+    let (result, diagnostics) = inspect_expression_resolved(plan, scope, site, lowered, read);
+    if diagnostics.is_empty() {
+        Ok(result)
+    } else {
+        Err(diagnostics)
+    }
+}
+
+/// Keep both results for callers that can use a known type even after an
+/// operand reports a diagnostic.
+pub(in crate::elab) fn inspect_expression_resolved<T>(
+    plan: &Plan,
+    scope: ScopeId,
+    site: Site<'_>,
+    lowered: Lowered<'_>,
+    read: impl FnOnce(&mut Evaluator<'_>) -> T,
+) -> (T, Vec<Diagnostic>) {
     let evaluation = Evaluation {
         lowered,
         ..Evaluation::default()
@@ -1771,11 +1788,12 @@ pub(in crate::elab) fn query_expression_resolved<T>(
     let mut diagnostics = Diagnostics::new();
     let result =
         Scopes::resolved(plan, &site).with_evaluator(scope, &evaluation, &mut diagnostics, read);
-    if diagnostics.has_errors() {
-        Err(reports(plan.scopes[scope].file, &evaluation, &diagnostics))
+    let found = if diagnostics.has_errors() {
+        reports(plan.scopes[scope].file, &evaluation, &diagnostics)
     } else {
-        Ok(result)
-    }
+        Vec::new()
+    };
+    (result, found)
 }
 
 /// A constant expression evaluated by the typing layer over the scope `id`

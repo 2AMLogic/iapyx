@@ -25,7 +25,7 @@ use crate::design::{
     Edge, Expr, ExprId, ExprKind, InstanceId, Loc, ObjectId, ScopeId, Section, SkewDelay,
 };
 use crate::typing::scope::identifier_key;
-use crate::typing::DataType;
+use crate::typing::{DataType, Evaluator};
 
 /// A claim to be the default clocking block of an instance (IEEE 1800
 /// §14.11), in the order the body writes them.
@@ -60,25 +60,35 @@ impl Elaborator<'_> {
             in_specparam: false,
             declaration: &|_| None,
         };
+        let (ty, found) =
+            self.clockvar_query(binding.plan_scope, site, hierarchical, |evaluator| {
+                evaluator.type_of(&binding.node)
+            });
+        if ty == DataType::Error {
+            self.clocking_types.remove(&binding.expr);
+        } else {
+            self.clocking_types.insert(binding.expr, ty);
+        }
+        self.report_clockvar_operands(binding.loc, found);
+    }
+
+    /// A clockvar and its uses need both the type left by a select and any
+    /// error in its operands, including a select nested inside a binding.
+    pub(super) fn clockvar_query<T>(
+        &self,
+        scope: plan::ScopeId,
+        site: plan::Site<'_>,
+        hierarchical: &[(SyntaxNode, DataType)],
+        read: impl FnOnce(&mut Evaluator<'_>) -> T,
+    ) -> (T, Vec<Diagnostic>) {
         let lowered = plan::Lowered {
             hierarchical,
             ..self.lowered()
         };
-        match plan::expression_type_resolved(
-            self.hierarchy,
-            binding.plan_scope,
-            &binding.node,
-            site,
-            lowered,
-        ) {
-            Ok(ty) => {
-                self.clocking_types.insert(binding.expr, ty);
-            }
-            Err(found) if !self.has_array_slice(binding.expr) => {
-                self.report_clockvar_operands(binding.loc, found);
-            }
-            Err(_) => {}
-        }
+        plan::inspect_expression_resolved(self.hierarchy, scope, site, lowered, |evaluator| {
+            evaluator.recover_index_types = true;
+            read(evaluator)
+        })
     }
 
     /// Report the invalid operands the typing layer found in a binding or in
@@ -86,15 +96,16 @@ impl Elaborator<'_> {
     /// What lowering reported there stands alone, and so does a name that
     /// waits to resolve.
     pub(super) fn report_clockvar_operands(&mut self, within: Loc, found: Vec<Diagnostic>) {
-        if self.reported_in_apart_from_selects(within) {
-            return;
-        }
         for diagnostic in found {
             if diagnostic.code == Code::Unsupported || self.reads_reference_at(diagnostic.loc) {
                 continue;
             }
             if let Some(at) = diagnostic.loc.filter(|at| within.contains(*at)) {
-                self.error(Code::Clocking, at, diagnostic.message);
+                if !self.reversed_part_selects.contains(&at)
+                    && !self.reported_in_apart_from_selects(at)
+                {
+                    self.error(Code::Clocking, at, diagnostic.message);
+                }
             }
         }
     }

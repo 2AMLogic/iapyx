@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| Clockvar reads and drives indexed by `$sampled(idx)` | Rejects the clocking block at parse time. | Accepts the selected row or bit and rejects the first excess bracket on direct reads, direct drives and input bindings. Rejects a valid output binding such as `output tap = q[$sampled(idx)]` as a write inside the sampled expression. | A single index takes one dimension from its base, including when the index is in an output binding. | IEEE 1800-2017 §7.4.6, §11.5.1, §14.5. See `tests/elaboration_differential/clockvar_selects.rs::a_sampled_index_keeps_the_element_type_of_a_clockvar`. |

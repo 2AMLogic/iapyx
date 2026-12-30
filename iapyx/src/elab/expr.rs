@@ -1169,7 +1169,7 @@ impl Elaborator<'_> {
 
     /// Whether the expression takes a slice of an unpacked array, which the
     /// typing evaluator does not read, or an operand of it does.
-    pub(super) fn has_array_slice(&self, expr: ExprId) -> bool {
+    fn has_array_slice(&self, expr: ExprId) -> bool {
         self.design().walk_expr(expr).any(|expr| match expr.kind {
             ExprKind::Select {
                 base,

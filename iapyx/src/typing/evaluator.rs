@@ -661,6 +661,9 @@ pub struct Evaluator<'a> {
     /// The result types of hierarchical names and callees elaboration has
     /// resolved, by the path of each. Read for a type alone, never a value.
     pub(crate) hierarchical: &'a [(SyntaxNode, DataType)],
+    /// A query that keeps types alongside diagnostics can still use the
+    /// element type when a runtime index could not be typed (§7.4.6).
+    pub(crate) recover_index_types: bool,
     /// The types of the arguments of the functions this expression calls,
     /// where elaboration already holds them, by the key of each name.
     pub(crate) lowered_formals: &'a [(SyntaxNode, BTreeMap<String, DataType>)],
@@ -760,6 +763,7 @@ impl<'a> Evaluator<'a> {
             scope,
             fixed_slices: &[],
             hierarchical: &[],
+            recover_index_types: false,
             lowered_formals: &[],
             constant_scope: scope,
             value_probe: None,
@@ -1015,6 +1019,7 @@ impl<'a> Evaluator<'a> {
             scope,
             fixed_slices: &[],
             hierarchical: &[],
+            recover_index_types: false,
             lowered_formals: &[],
             constant_scope: scope,
             value_probe: None,

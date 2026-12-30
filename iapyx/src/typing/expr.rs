@@ -136,6 +136,18 @@ pub(crate) enum Index {
     Broken,
 }
 
+impl Index {
+    /// The position used by a single index. When only the element type is
+    /// needed, an operand error leaves the position unknown (§7.4.6).
+    fn position(self, recover_type: bool) -> Result<Option<i128>, Evaluated> {
+        match self {
+            Self::Known { number } => Ok(Some(number)),
+            Self::Broken if !recover_type => Err(Evaluated::error()),
+            Self::Unknown | Self::Broken => Ok(None),
+        }
+    }
+}
+
 /// The signed or unsigned index, or the nearest endpoint on overflow.
 pub(super) fn index_number(bits: &Vec4, sign: Sign) -> Result<Option<i128>, i128> {
     if !bits.is_two_state() {
@@ -1767,6 +1779,9 @@ impl Evaluator<'_> {
             return Err(Self::poison());
         }
         let exprs: Vec<SyntaxNode> = ast::exprs(select).collect();
+        // A single index affects the position, never the element type. The
+        // operand is still checked and its diagnostics stay with the query.
+        let recover_index = self.recover_index_types && !want;
         let operator = select
             .children_with_tokens()
             .filter_map(|element| element.into_token())
@@ -1835,25 +1850,23 @@ impl Evaluator<'_> {
                 array.dims.first(),
                 Some(ArrayDimension::Any | ArrayDimension::Associative(_))
             ) {
-                return self
-                    .assoc_key(&exprs[0], array, want, false)
-                    .map(Selected::Key);
+                return match self.assoc_key(&exprs[0], array, want, false) {
+                    Err(_) if recover_index => Ok(Selected::Key(None)),
+                    key => key.map(Selected::Key),
+                };
             }
             // The position is in the declared range, from its left bound; a
             // dynamic array or a queue is indexed from 0, and whether it
             // holds an element there is read from its value (IEEE 1800-2017
             // §7.5.1, §7.10.1).
-            let position = match self.index_for(&exprs[0], want) {
-                Index::Known { number } => match array.dims.first() {
-                    Some(ArrayDimension::Fixed(range)) => range.position(number),
-                    Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
-                        usize::try_from(number).ok()
-                    }
-                    _ => None,
-                },
-                Index::Unknown => None,
-                Index::Broken => return Err(Self::poison()),
-            };
+            let index = self.index_for(&exprs[0], want).position(recover_index)?;
+            let position = index.and_then(|number| match array.dims.first() {
+                Some(ArrayDimension::Fixed(range)) => range.position(number),
+                Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
+                    usize::try_from(number).ok()
+                }
+                _ => None,
+            });
             return Ok(Selected::Element(position));
         }
         if *ty == DataType::String {
@@ -1863,11 +1876,9 @@ impl Evaluator<'_> {
             if exprs.len() != 1 || operator.is_some() {
                 return Err(self.error(select.text_range(), "`string` has no bits to select"));
             }
-            let index = match self.string_index_for(&exprs[0], want) {
-                Index::Known { number } => Some(number),
-                Index::Unknown => None,
-                Index::Broken => return Err(Self::poison()),
-            };
+            let index = self
+                .string_index_for(&exprs[0], want)
+                .position(recover_index)?;
             return Ok(Selected::StringByte(index));
         }
         if ty.bit_width().is_none() {
@@ -1878,11 +1889,10 @@ impl Evaluator<'_> {
         // (IEEE 1800-2017 §7.4.6), whatever its element type.
         let packed_array = !layout.bits;
         let (lsb, slice) = match (exprs.as_slice(), operator) {
-            ([index], None) => match self.index_for(index, want) {
-                Index::Known { number } => (Some(layout.offset(number)), None),
-                Index::Unknown => (None, None),
-                Index::Broken => return Err(Self::poison()),
-            },
+            ([index], None) => {
+                let index = self.index_for(index, want).position(recover_index)?;
+                (index.map(|number| layout.offset(number)), None)
+            }
             ([msb, lsb], None) => match (self.index(msb), self.index(lsb)) {
                 (Index::Known { number: msb, .. }, Index::Known { number: lsb, .. }) => {
                     // The bounds run in the direction the dimension was declared.
