@@ -199,6 +199,11 @@ impl Reference {
     }
 }
 
+/// Whether a select is `[index]`, not a range of elements.
+fn is_single_index(select: &SyntaxNode) -> bool {
+    ast::exprs(select).count() == 1
+}
+
 /// The one select after the last name of an argument of a system task,
 /// `top.u[1]`: an instance select where the name leads to a scope (IEEE
 /// 1800 §23.6), and a select of the object where it leads to one. Which it
@@ -1558,7 +1563,8 @@ impl Elaborator<'_> {
             hierarchical: &hierarchical,
             ..self.lowered()
         };
-        let excess = plan::query_expression_resolved(
+        let mut excess = None;
+        let queried = plan::query_expression_resolved(
             self.hierarchy,
             ctx.plan_scope,
             site,
@@ -1566,19 +1572,31 @@ impl Elaborator<'_> {
             |evaluator| {
                 let mut selects = reference.selects.iter().peekable();
                 while let Some(select) = selects.next() {
-                    let shape = plan::elaborated_type(&ty)?;
-                    if Self::value_select_dimensions(&shape)? == 0 {
-                        return Some(select);
-                    }
-                    if selects.peek().is_none() {
+                    let Some(dimensions) = plan::elaborated_type(&ty)
+                        .and_then(|shape| Self::value_select_dimensions(&shape))
+                    else {
+                        break;
+                    };
+                    if dimensions == 0 {
+                        excess = Some(select);
                         break;
                     }
                     ty = evaluator.select(&ty, None, select, false).ty;
+                    // An index that cannot be typed still takes the one
+                    // dimension left.
+                    if ty == DataType::Error {
+                        if dimensions == 1 && is_single_index(select) {
+                            excess = selects.next();
+                        }
+                        break;
+                    }
                 }
-                None
             },
         );
-        if let Ok(Some(excess)) = excess {
+        if let Err(found) = queried {
+            self.report_clockvar_operands(loc, found);
+        }
+        if let Some(excess) = excess {
             let name = reference_text(reference.root, &reference.segments);
             self.error(
                 Code::Clocking,

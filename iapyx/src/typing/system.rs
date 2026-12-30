@@ -918,10 +918,12 @@ impl Evaluator<'_> {
             "time" => Some(DataType::time()),
             "realtime" => Some(DataType::realtime()),
             "stime" | "urandom" | "urandom_range" => Some(DataType::vector(32, Sign::Unsigned)),
-            "random" | "fopen" | "feof" | "fgetc" | "ferror" | "fscanf" | "sscanf"
-            | "test$plusargs" | "value$plusargs" | "dist_uniform" | "dist_normal"
-            | "dist_exponential" | "dist_poisson" | "dist_chi_square" | "dist_t"
-            | "dist_erlang" => Some(DataType::int()),
+            "random" | "fopen" | "feof" | "fgetc" | "fgets" | "ungetc" | "fread" | "ferror"
+            | "fscanf" | "sscanf" | "fseek" | "ftell" | "rewind" | "system" | "test$plusargs"
+            | "value$plusargs" | "dist_uniform" | "dist_normal" | "dist_exponential"
+            | "dist_poisson" | "dist_chi_square" | "dist_t" | "dist_erlang" => {
+                Some(DataType::int())
+            }
             _ => None,
         };
         if want {

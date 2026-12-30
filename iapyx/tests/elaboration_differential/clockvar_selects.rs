@@ -497,6 +497,86 @@ endmodule
     }
 }
 
+/// A bit select leaves one bit whatever type its integer index has, a file
+/// position included (§11.5.1, §21.3.5), across a binding too.
+#[test]
+fn a_runtime_file_position_index_still_takes_one_dimension() {
+    let work = Scratch::new("iapyx-elab", "clockvar-file-position-index");
+    let source = work.path().join("top.sv");
+    let model = work.path().join("top.vvp");
+    let references = references();
+    for (item, statement, excess) in [
+        ("input q;", "x = cb.q[$ftell(fd)];", None),
+        ("input q;", "x = cb.q[$ftell(fd)][1];", Some("[1]")),
+        ("output q;", "cb.q[$ftell(fd)] <= x;", None),
+        ("output q;", "cb.q[$ftell(fd)][1] <= x;", Some("[1]")),
+        ("input tap = q[$ftell(fd)];", "x = cb.tap;", None),
+        ("input tap = q[$ftell(fd)];", "x = cb.tap[1];", Some("[1]")),
+        ("output tap = q[$ftell(fd)];", "cb.tap <= x;", None),
+        ("output tap = q[$ftell(fd)];", "cb.tap[1] <= x;", Some("[1]")),
+    ] {
+        let program = format!(
+            "
+module top;
+  logic clk, x, tap;
+  logic [3:0] q;
+  int fd;
+  clocking cb @(posedge clk); {item} endclocking
+  initial {statement}
+endmodule
+"
+        );
+        check_binding(
+            &program,
+            excess,
+            excess.is_none(),
+            &source,
+            &model,
+            &references,
+        );
+    }
+}
+
+/// An index that is not integral is an error where it stands, in a read, a
+/// drive and a binding (§11.5.1).
+#[test]
+fn a_real_index_of_a_clockvar_or_its_binding_is_reported_at_the_index() {
+    let work = Scratch::new("iapyx-elab", "clockvar-real-index");
+    let source = work.path().join("top.sv");
+    let model = work.path().join("top.vvp");
+    let references = references();
+    for (item, statement) in [
+        ("input q;", "x = cb.q[1.5];"),
+        ("output q;", "cb.q[1.5] <= x;"),
+        ("input tap = q[1.5];", "x = cb.tap;"),
+    ] {
+        let program = format!(
+            "
+module top;
+  logic clk, x, tap;
+  logic [3:0] q;
+  clocking cb @(posedge clk); {item} endclocking
+  initial {statement}
+endmodule
+"
+        );
+        let parsed = Language::SystemVerilog.parse(&program);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], Some("top"));
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{program}{}", found.render());
+        };
+        let location = error.loc.expect("located index");
+        assert_eq!(found.design.sources().text(location), Some("1.5"));
+        fs::write(&source, &program).unwrap();
+        for (simulator, _, version) in &references {
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+            assert!(!accepted, "{simulator} {version}, {program}{stderr}");
+        }
+    }
+}
+
 fn check_binding(
     program: &str,
     excess: Option<&str>,

@@ -21,8 +21,8 @@ use std::collections::HashMap;
 use super::subroutine::later_of;
 use super::{plan, Ctx, Elaborator, NonValueName};
 use crate::design::{
-    ClockingBlock, ClockingDirection, ClockingId, ClockingSignal, ClockingSkew, Code, Edge, Expr,
-    ExprId, ExprKind, InstanceId, Loc, ObjectId, ScopeId, Section, SkewDelay,
+    ClockingBlock, ClockingDirection, ClockingId, ClockingSignal, ClockingSkew, Code, Diagnostic,
+    Edge, Expr, ExprId, ExprKind, InstanceId, Loc, ObjectId, ScopeId, Section, SkewDelay,
 };
 use crate::typing::scope::identifier_key;
 use crate::typing::DataType;
@@ -64,14 +64,38 @@ impl Elaborator<'_> {
             hierarchical,
             ..self.lowered()
         };
-        if let Ok(ty) = plan::expression_type_resolved(
+        match plan::expression_type_resolved(
             self.hierarchy,
             binding.plan_scope,
             &binding.node,
             site,
             lowered,
         ) {
-            self.clocking_types.insert(binding.expr, ty);
+            Ok(ty) => {
+                self.clocking_types.insert(binding.expr, ty);
+            }
+            Err(found) if !self.has_array_slice(binding.expr) => {
+                self.report_clockvar_operands(binding.loc, found);
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Report the invalid operands the typing layer found in a binding or in
+    /// the selects of a clockvar, at `within`, which lowering does not check.
+    /// What lowering reported there stands alone, and so does a name that
+    /// waits to resolve.
+    pub(super) fn report_clockvar_operands(&mut self, within: Loc, found: Vec<Diagnostic>) {
+        if self.reported_in_apart_from_selects(within) {
+            return;
+        }
+        for diagnostic in found {
+            if diagnostic.code == Code::Unsupported || self.reads_reference_at(diagnostic.loc) {
+                continue;
+            }
+            if let Some(at) = diagnostic.loc.filter(|at| within.contains(*at)) {
+                self.error(Code::Clocking, at, diagnostic.message);
+            }
         }
     }
 
