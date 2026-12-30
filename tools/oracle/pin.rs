@@ -102,8 +102,14 @@ pub fn check_pin(name: &str, program: &OsStr) {
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let Some(reported) = reported_version(name, &stdout) else {
+    check_banner(name, &shown, &String::from_utf8_lossy(&output.stdout));
+}
+
+/// Fail unless `stdout`, what `shown` printed with its version flag, reports
+/// the version `pins.toml` pins for `name`.
+fn check_banner(name: &str, shown: &str, stdout: &str) {
+    let flag = version_flag(name);
+    let Some(reported) = reported_version(name, stdout) else {
         panic!("{shown} {flag} prints no version banner: {stdout:?}")
     };
     let pinned = pinned_version(name);
@@ -152,17 +158,14 @@ pub fn find_tool(command: &OsStr, path: Option<&OsStr>) -> Option<PathBuf> {
         })
 }
 
-fn simulator(name: &str) -> Option<(PathBuf, String)> {
+/// What the reference `name` on `PATH` prints with its version flag, or
+/// `None` when it cannot be run or the command fails.
+fn simulator(name: &str) -> Option<String> {
     let output = Command::new(name).arg(version_flag(name)).output().ok()?;
     if !output.status.success() {
         return None;
     }
-    let version = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .to_owned();
-    Some((PathBuf::from(name), version))
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// `true` when the reference simulator `name` is on `PATH`; otherwise the
@@ -194,9 +197,12 @@ pub fn references() -> Vec<(&'static str, PathBuf, String)> {
     ["iverilog", "verilator"]
         .into_iter()
         .filter_map(|name| match simulator(name) {
-            Some((path, version)) => {
-                require_pin(name);
-                Some((name, path, version))
+            Some(stdout) => {
+                if required {
+                    check_banner(name, name, &stdout);
+                }
+                let version = stdout.lines().next().unwrap_or_default().to_owned();
+                Some((name, PathBuf::from(name), version))
             }
             None => {
                 assert!(
