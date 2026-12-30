@@ -913,7 +913,7 @@ impl<'a> Engine<'a> {
     }
 
     fn default_text(&mut self, cursor: &mut Cursor) -> Traced {
-        let text = cursor.text.to_owned();
+        let text = cursor.text;
         let mut traced = Traced::default();
         let mut depth = 0usize;
         while let Some(byte) = cursor.peek() {
@@ -975,7 +975,7 @@ impl<'a> Engine<'a> {
     }
 
     fn body(&mut self, cursor: &mut Cursor, params: &[Param]) -> (Vec<crate::macros::Item>, u32) {
-        let text = cursor.text.to_owned();
+        let text = cursor.text;
         let mut traced = Traced::default();
         let mut lines = 0;
         cursor.skip_space();
@@ -989,11 +989,11 @@ impl<'a> Engine<'a> {
                     Some(length) => {
                         cursor.pos += length;
                         lines += 1;
-                        self.push_traced(&mut traced, &text, start, start, "\n");
+                        self.push_traced(&mut traced, text, start, start, "\n");
                     }
                     None => {
                         cursor.pos += 1;
-                        self.push_traced(&mut traced, &text, start, cursor.pos, "");
+                        self.push_traced(&mut traced, text, start, cursor.pos, "");
                     }
                 },
                 b'/' => match scan::comment_len(rest) {
@@ -1007,21 +1007,21 @@ impl<'a> Engine<'a> {
                         }
                         lines += scan::count_newlines(&rest[..length]);
                         cursor.pos += length;
-                        self.push_traced(&mut traced, &text, start, start, " ");
+                        self.push_traced(&mut traced, text, start, start, " ");
                     }
                     None => {
                         cursor.pos += 1;
-                        self.push_traced(&mut traced, &text, start, cursor.pos, "");
+                        self.push_traced(&mut traced, text, start, cursor.pos, "");
                     }
                 },
                 b'"' if start > 0 && text.as_bytes()[start - 1] == b'`' => {
                     cursor.pos += 1;
-                    self.push_traced(&mut traced, &text, start, cursor.pos, "");
+                    self.push_traced(&mut traced, text, start, cursor.pos, "");
                 }
                 b'"' => {
                     let (length, terminated) = scan::string_len(rest);
                     cursor.pos += length;
-                    self.push_traced(&mut traced, &text, start, cursor.pos, "");
+                    self.push_traced(&mut traced, text, start, cursor.pos, "");
                     if !terminated {
                         self.error(self.tick_origin(start), "a string in macro text must end on the same line; the text of a macro shall not be split across string literals");
                         break;
@@ -1030,7 +1030,7 @@ impl<'a> Engine<'a> {
                 _ => {
                     let length = body_plain_len(rest);
                     cursor.pos += length;
-                    self.push_traced(&mut traced, &text, start, cursor.pos, "");
+                    self.push_traced(&mut traced, text, start, cursor.pos, "");
                 }
             }
         }
@@ -1272,7 +1272,7 @@ impl<'a> Engine<'a> {
     /// The actual arguments of a use, after its `(`: each as written, with
     /// comments gone and line breaks folded into spaces.
     fn arguments(&mut self, cursor: &mut Cursor) -> Vec<Traced> {
-        let text = cursor.text.to_owned();
+        let text = cursor.text;
         let mut args = Vec::new();
         let mut current = Traced::default();
         let mut depth = 1usize;
@@ -1420,7 +1420,7 @@ impl<'a> Engine<'a> {
         cursor: &mut Cursor,
         tick: Origin,
     ) -> Option<(Traced, Origin, ExpansionId)> {
-        let text = cursor.text.to_owned();
+        let text = cursor.text;
         let after_name = cursor.pos;
         let Some(definition) = self.macros.get(name).cloned() else {
             self.error(tick, format!("text macro `{name}` is not defined"));
