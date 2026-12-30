@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 
-use common::{priority, DFF, LATCH, MUX, NOTIFIER};
+use common::{priority, read, DFF, LATCH, MUX, NOTIFIER};
 use iapyx::design::Udp;
 use iapyx::udp::{evaluate, Instance};
 use iapyx_value::Bit;
@@ -54,20 +54,6 @@ fn values(with_z: bool) -> Vec<Bit> {
     } else {
         vec![Bit::Zero, Bit::One, Bit::X]
     }
-}
-
-/// The value a table reads: `z` as `x`.
-fn read(bit: Bit) -> Bit {
-    if bit == Bit::Z {
-        Bit::X
-    } else {
-        bit
-    }
-}
-
-/// Whether a value is `0` or `1`.
-fn known(bit: Bit) -> bool {
-    bit.is_known()
 }
 
 /// The inputs and the output of an instance.
@@ -213,13 +199,13 @@ fn clause(fixture: usize, case: &Case) -> Bit {
         0 => match after[2] {
             Bit::Zero => after[0],
             Bit::One => after[1],
-            _ if after[0] == after[1] && known(after[0]) => after[0],
+            _ if after[0] == after[1] && after[0].is_known() => after[0],
             _ => Bit::X,
         },
         1 => match after[1] {
             Bit::Zero => state,
             Bit::One => after[0],
-            _ if after[0] == state && known(after[0]) => after[0],
+            _ if after[0] == state && after[0].is_known() => after[0],
             _ => Bit::X,
         },
         2 => {
@@ -227,12 +213,12 @@ fn clause(fixture: usize, case: &Case) -> Bit {
                 return Bit::Zero;
             }
             if before[0] != after[0] {
-                if (before[0], after[0]) == (Bit::Zero, Bit::One) && known(after[1]) {
+                if (before[0], after[0]) == (Bit::Zero, Bit::One) && after[1].is_known() {
                     return after[1];
                 }
                 return if after[2] == Bit::Zero { state } else { Bit::X };
             }
-            if after[2] != Bit::Zero || !known(after[0]) {
+            if after[2] != Bit::Zero || !after[0].is_known() {
                 Bit::X
             } else {
                 state
@@ -243,12 +229,12 @@ fn clause(fixture: usize, case: &Case) -> Bit {
                 return Bit::X;
             }
             if before[1] != after[1] {
-                if (before[1], after[1]) == (Bit::Zero, Bit::One) && known(after[0]) {
+                if (before[1], after[1]) == (Bit::Zero, Bit::One) && after[0].is_known() {
                     return after[0];
                 }
                 return state;
             }
-            if known(after[1]) {
+            if after[1].is_known() {
                 state
             } else {
                 Bit::X
