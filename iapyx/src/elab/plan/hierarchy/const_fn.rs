@@ -648,16 +648,10 @@ pub(in crate::elab::plan) fn probe_variable_type(
 
 impl Resolver for ScopeView<'_, '_> {
     fn scope_name(&self) -> Option<String> {
-        let mut segments = Vec::new();
-        let mut current = Some(self.id);
-        while let Some(id) = current {
-            current = self.scopes.with_scope(id, |scope| {
-                segments.push(scope.segment.clone());
-                scope.parent
-            });
-        }
-        segments.reverse();
-        Some(crate::elab::plan::render_path(&segments))
+        Some(match self.scopes.building {
+            Some(builder) => builder.borrow().path(self.id),
+            None => self.scopes.plan.path(self.id),
+        })
     }
 
     fn delay_corner(&self) -> DelayCorner {
