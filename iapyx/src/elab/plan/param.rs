@@ -228,8 +228,9 @@ pub(crate) enum ResolvedType {
     Integral {
         width: u32,
         sign: Sign,
-        /// The packed range as declared, when one was written.
-        range: Option<(i128, i128)>,
+        /// The packed ranges as declared, outermost first; none for a
+        /// type written without one.
+        dims: Vec<(i128, i128)>,
         two_state: bool,
         element: Element,
     },
@@ -274,7 +275,7 @@ impl ResolvedType {
                     Sign::Unsigned
                 }
             }),
-            range: None,
+            dims: Vec::new(),
             two_state: !element.is_four_state(),
             element,
         })
@@ -284,12 +285,15 @@ impl ResolvedType {
     /// its range, a real or a string.
     fn of_data_type(cx: &mut impl Expressions, node: &SyntaxNode, ty: &DataType) -> Self {
         let what = match ty {
-            DataType::Vector(vector) if vector.dims.len() <= 1 => {
-                let range = vector.dims.first();
+            DataType::Vector(vector) => {
                 return Self::Integral {
-                    width: range.map_or(vector.element.width(), |range| range.width()),
+                    width: vector.width(),
                     sign: vector.sign,
-                    range: range.map(|range| (range.left, range.right)),
+                    dims: vector
+                        .dims
+                        .iter()
+                        .map(|range| (range.left, range.right))
+                        .collect(),
                     two_state: vector.element.is_two_state(),
                     element: design_element(vector.element),
                 };
@@ -297,7 +301,9 @@ impl ResolvedType {
             DataType::Real(real) => return Self::Real(real_element(*real)),
             DataType::String => return Self::String,
             DataType::Error => return Self::Error,
-            DataType::Vector(_) | DataType::PackedArray(_) => "a multidimensional packed parameter",
+            // A named type with packed dimensions is reported where its
+            // name is read.
+            DataType::PackedArray(_) => "a parameter of a packed array of a named type",
             DataType::Struct(_) | DataType::Enum(_) => {
                 "a parameter of an inline struct, union or enum type"
             }

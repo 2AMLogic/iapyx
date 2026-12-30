@@ -1111,13 +1111,13 @@ pub(in crate::elab) fn declared_parameter_type(ty: &ResolvedType) -> Option<Data
     Some(match ty {
         ResolvedType::Integral {
             sign,
-            range,
+            dims,
             element,
             ..
         } => DataType::Vector(VectorType {
             element: element_of(*element),
             sign: *sign,
-            dims: range
+            dims: dims
                 .iter()
                 .map(|&(left, right)| Range::new(left, right))
                 .collect(),
