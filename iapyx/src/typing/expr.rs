@@ -203,7 +203,9 @@ pub(super) fn contains_call(node: &SyntaxNode) -> bool {
 /// The binding and already evaluated selections of a path into a function frame.
 pub(super) struct ReadPath<'a> {
     names: Vec<&'a str>,
-    steps: Vec<(Selected, TextRange)>,
+    /// Each select, and where its index counted from the last element of a
+    /// queue with `$` as an operand, the elements the queue held then.
+    steps: Vec<(Selected, TextRange, Option<usize>)>,
 }
 
 impl ReadPath<'_> {
@@ -212,7 +214,12 @@ impl ReadPath<'_> {
             return Evaluated::error();
         };
         let mut receiver = Evaluated::new(ty, value);
-        for (step, range) in &self.steps {
+        for (step, range, counted) in &self.steps {
+            if let (Some(len), Some(Value::Array(elements))) = (counted, &receiver.value) {
+                if elements.len() != *len {
+                    return evaluator.unsupported(*range, COUNT_CHANGED);
+                }
+            }
             receiver = step.read(evaluator, &receiver.ty, receiver.value, true, *range);
             if receiver.ty == DataType::Error {
                 break;
@@ -906,12 +913,9 @@ impl Evaluator<'_> {
             .queue_last
             .filter(|_| token.kind() == SyntaxKind::DOLLAR)
         {
-            let Some(last) = last else {
-                return Evaluated::new(DataType::int(), None);
-            };
             // A queue holds far fewer elements than an `int` counts.
-            let bits = Vec4::from_u64(32, last as u64);
-            return self.integral(bits, 32, Sign::Signed, ctx);
+            let value = last.map(|last| Value::Int(Vec4::from_u64(32, last as u64), Sign::Signed));
+            return self.leaf(DataType::int(), value, ctx);
         }
         self.unsupported(
             token.text_range(),
@@ -1375,7 +1379,7 @@ impl Evaluator<'_> {
             && !is_type_binding
             && (saved.is_some() || path.selects().any(|select| contains_call(&select))))
         .then(|| ReadPath {
-            names: names.into_iter().take(len).collect(),
+            names: names.iter().take(len).copied().collect(),
             steps: Vec::new(),
         });
         for step in value_selections(node, rest) {
@@ -1390,6 +1394,12 @@ impl Evaluator<'_> {
                 return self.repeated_bit_select(&child);
             }
             let packed = ty.is_integral();
+            // A constant of the scope: its `$` is constant too.
+            let constant = !is_type_binding
+                && matches!(
+                    self.constant_scope.lookup(&names[..len]),
+                    Some(Binding::Value { value: Some(_), .. })
+                );
             let selected = self.select_of(
                 &ty,
                 value,
@@ -1397,6 +1407,7 @@ impl Evaluator<'_> {
                 &child,
                 want,
                 write_target.then_some(node.text_range()),
+                constant,
             );
             if selected.ty == DataType::Error {
                 return selected;
@@ -1541,7 +1552,7 @@ impl Evaluator<'_> {
         select: &SyntaxNode,
         want: bool,
     ) -> Evaluated {
-        self.select_of(ty, value, &mut None, select, want, None)
+        self.select_of(ty, value, &mut None, select, want, None, false)
     }
 
     /// [`Self::select`] of the value a name holds. An index that pops the
@@ -1549,6 +1560,7 @@ impl Evaluator<'_> {
     /// element is chosen, so the element is chosen from what the queue holds
     /// after the pop, not from the value read before the index (IEEE
     /// 1800-2017 §7.10.2, §11.3.6). `holder` names the variable to read again.
+    #[allow(clippy::too_many_arguments)]
     fn select_of(
         &mut self,
         ty: &DataType,
@@ -1557,6 +1569,7 @@ impl Evaluator<'_> {
         select: &SyntaxNode,
         want: bool,
         write_at: Option<TextRange>,
+        constant: bool,
     ) -> Evaluated {
         // A name after a string, an enum value or an array is a method of
         // it, as `e.next` is (IEEE 1800-2017 §6.16, §6.19.5, §7.5.3, §7.10.2).
@@ -1578,14 +1591,14 @@ impl Evaluator<'_> {
                 return Evaluated::new(slice_type.clone(), None);
             }
         }
+        let len = match &value {
+            Some(Value::Array(elements)) => Some(elements.len()),
+            _ => None,
+        };
         let selected = if select.kind() == SyntaxKind::PATH_NAME {
             self.member_selection(ty, select)
         } else {
-            let len = match &value {
-                Some(Value::Array(elements)) => Some(elements.len()),
-                _ => None,
-            };
-            self.selection(ty, select, want, len)
+            self.selection(ty, select, want, len, constant)
         };
         let selected = match selected {
             Ok(selected) => selected,
@@ -1618,7 +1631,13 @@ impl Evaluator<'_> {
             // A slice produces an independent queue.
             *holder = None;
         } else if let Some(path) = holder {
-            path.steps.push((selected, select.text_range()));
+            let counted = len.filter(|_| {
+                matches!(
+                    ty.array().and_then(|array| array.dims.first()),
+                    Some(ArrayDimension::Queue { .. })
+                ) && counts_from_last(select)
+            });
+            path.steps.push((selected, select.text_range(), counted));
         }
         result
     }
@@ -1655,13 +1674,14 @@ impl Evaluator<'_> {
     /// a select reports; a type that is none stands for a read that
     /// reported already. Where `ty` is a queue, `len` is the number of
     /// elements it holds, if known, which `$` in the select counts from
-    /// (IEEE 1800-2017 §7.10.1).
+    /// (IEEE 1800-2017 §7.10.1); `constant` says that queue is a constant.
     pub(crate) fn selection(
         &mut self,
         ty: &DataType,
         select: &SyntaxNode,
         want: bool,
         len: Option<usize>,
+        constant: bool,
     ) -> Result<Selected, Evaluated> {
         let queue = ty
             .array()
@@ -1672,8 +1692,10 @@ impl Evaluator<'_> {
                 .map(|len| len - 1)
         });
         let enclosing = std::mem::replace(&mut self.queue_last, last);
+        let enclosing_constant = std::mem::replace(&mut self.queue_constant, constant);
         let selected = self.selection_of(ty, select, want);
         self.queue_last = enclosing;
+        self.queue_constant = enclosing_constant;
         selected
     }
 

@@ -26214,6 +26214,13 @@ fn dollar_as_an_operand_counts_from_the_last_element_of_a_queue() {
         ),
         ("if (0) q[$-1] = q[$+1]; return q[1];", 20),
         ("return $bits(q[$-1]);", 32),
+        ("return q[(type($) == type(int)) ? 0 : 1];", 10),
+        ("return q[$countones($)];", 20),
+        ("return q[$countbits($, '1) + 1];", 30),
+        (
+            "localparam int Q[$] = '{10, 20, 30}; return Q[{($){1'b1}}-1];",
+            30,
+        ),
     ] {
         let body = format!(
             "function automatic int f(); int q[$] = '{{10, 20, 30}}; int r[$]; int p[$][$]; \
@@ -26252,6 +26259,10 @@ fn dollar_as_an_operand_reports_what_it_does_not_read() {
         ("q[$-1] += q.pop_front(); return 0;", changed),
         ("return q[$ - q.pop_front()];", changed),
         ("p[$-0].push_back(p.pop_back()[0]); return 0;", changed),
+        ("return p[$-0][p.pop_front()[0]];", changed),
+        ("q[$-q.pop_back()]++; return 0;", changed),
+        ("q[$-q.pop_back()] += 1; return 0;", changed),
+        ("return q[{($){1'b1}}];", other),
     ] {
         let source = format!(
             "function automatic int f(); int q[$] = '{{3, 7, 9}}; int d[] = '{{3, 7, 9}}; \

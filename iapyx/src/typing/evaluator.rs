@@ -699,6 +699,9 @@ pub struct Evaluator<'a> {
     /// -1 for an empty one (IEEE 1800-2017 §7.10.1), and `None` inside
     /// where the queue's value is not known.
     pub(super) queue_last: Option<Option<i128>>,
+    /// Whether the queue `queue_last` counts from is a constant, so that a
+    /// constant expression written in the index reads its `$` too.
+    pub(super) queue_constant: bool,
     /// Functions called by a variable initializer or by one of its callees.
     pub(super) initializer_calls: Option<&'a RefCell<Vec<ast::FunctionDecl>>>,
     /// Type-checking the independent reads of an initializer that already
@@ -766,6 +769,7 @@ impl<'a> Evaluator<'a> {
             in_type_reference: false,
             untaken: None,
             queue_last: None,
+            queue_constant: false,
             initializer_calls: None,
             checking_parameter_reads: false,
             diags,
@@ -1020,6 +1024,7 @@ impl<'a> Evaluator<'a> {
             // A body is read as it stands, wherever a call of it is written.
             untaken: None,
             queue_last: None,
+            queue_constant: false,
             initializer_calls: self.initializer_calls,
             checking_parameter_reads: self.checking_parameter_reads,
             diags: self.diags,
@@ -1049,10 +1054,14 @@ impl<'a> Evaluator<'a> {
         let in_elaboration_constant = self.in_elaboration_constant;
         let in_type_reference = self.in_type_reference;
         let selector_reads = self.selector_reads.clone();
+        let queue_last = self.queue_last.filter(|_| self.queue_constant);
+        let queue_constant = self.queue_constant;
         let mut inner = self.in_scope(self.constant_scope);
         inner.in_elaboration_constant = in_elaboration_constant;
         inner.selector_reads = selector_reads;
         inner.in_type_reference = in_type_reference;
+        inner.queue_last = queue_last;
+        inner.queue_constant = queue_constant;
         inner
     }
 

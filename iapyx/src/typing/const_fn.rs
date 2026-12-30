@@ -5431,7 +5431,7 @@ impl Frame<'_> {
                     if member {
                         inner.member_selection(&ty, step)
                     } else {
-                        inner.selection(&ty, step, true, held)
+                        inner.selection(&ty, step, true, held, false)
                     }
                 })
                 .map_err(|_| ())?;
@@ -5517,6 +5517,11 @@ impl Frame<'_> {
                     }
                 }
             }
+        }
+        // A pop in an index may have shortened a queue counted from before
+        // it, so report that before a caller reads or skips the element.
+        if let Some(step) = steps.last() {
+            self.check_counted(evaluator, name, &path, step.text_range())?;
         }
         Ok((ty, path))
     }
