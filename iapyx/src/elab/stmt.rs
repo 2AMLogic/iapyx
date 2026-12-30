@@ -400,9 +400,22 @@ impl Elaborator<'_> {
     /// process may wait, and so may what a `fork ... join_none` block of a
     /// function holds (IEEE 1800 §13.4.4), where Icarus Verilog 13.0 refuses
     /// it and Verilator 5.054 reads it. The same rule applies to a cycle
-    /// delay inside an assignment.
+    /// delay inside an assignment. A `final` procedure takes no cycle delay
+    /// either (IEEE 1800 §9.2.3), as Verilator 5.054 refuses it.
     fn refuse_timing(&mut self, control: &SyntaxNode) {
         let loc = self.loc(control);
+        if self
+            .refused(loc)
+            .iter()
+            .any(|refusal| refusal.rule == Rule::CycleInFinal)
+        {
+            self.error(
+                Code::Timing,
+                loc,
+                "a `final` procedure shall not contain a cycle delay (IEEE 1800 §9.2.3)".to_owned(),
+            );
+            return;
+        }
         let Some(timing) = self
             .refused(loc)
             .iter()

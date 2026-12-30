@@ -48616,6 +48616,36 @@ fn a_cycle_delay_inside_any_other_assignment_is_an_error_at_the_cycle_delay() {
     assert_eq!(cycle_drives(&found), expected, "{}", found.render());
 }
 
+/// A `final` procedure takes no cycle delay (IEEE 1800 §9.2.3): not on a
+/// drive, of a count of zero or in a `fork ... join_none` block either, and
+/// not as a statement. The same drive of an `initial` procedure is read.
+#[test]
+fn a_cycle_delay_in_a_final_procedure_is_an_error_at_the_cycle_delay() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  logic clk, q;\n",
+        "  default clocking cb @(posedge clk);\n",
+        "    output q;\n",
+        "  endclocking\n",
+        "  initial cb.q <= ##2 1;\n",
+        "  final cb.q <= ##2 1;\n",
+        "  final begin if (q) cb.q <= ##0 1; end\n",
+        "  final fork cb.q <= ##2 1; join_none\n",
+        "  final ##1;\n",
+        "endmodule\n",
+    ));
+    let refused = "a `final` procedure shall not contain a cycle delay (IEEE 1800 §9.2.3)";
+    let mut held: Vec<String> = problems(&found, Severity::Error);
+    held.sort();
+    let mut expected = ["10:9", "7:17", "8:30", "9:22"].map(|at| format!("top.sv:{at}: {refused}"));
+    expected.sort();
+    assert_eq!(held, expected, "{}", found.render());
+    assert!(found
+        .diagnostics
+        .iter()
+        .all(|diagnostic| diagnostic.code == Code::Timing));
+}
+
 /// A function may schedule a cycle-delayed drive in a `fork ... join_none`
 /// branch (IEEE 1800 §13.4.4). A drive in the function itself is a timing
 /// error at the `##` (§13.4).
