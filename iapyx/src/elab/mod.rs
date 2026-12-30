@@ -135,10 +135,9 @@ pub(crate) struct Ctx {
     initializer: Option<SubroutineId>,
     /// What a hierarchical name of the expression being lowered stands for.
     names: HierarchicalNames,
-    /// The statements are of the body of a function, outside a
-    /// `fork ... join_none` block, which may hold any statement a task may
-    /// (IEEE 1800 §13.4, §13.4.4).
-    in_function: bool,
+    /// The body whose call restrictions apply here. Detached fork branches
+    /// run as processes of their own (IEEE 1800 §13.4.4).
+    body: crate::body_rules::Body,
 }
 
 #[derive(Clone, Copy)]
@@ -1365,7 +1364,7 @@ impl Elaborator<'_> {
                         port_actual: false,
                         initializer: None,
                         names: HierarchicalNames::Read,
-                        in_function: false,
+                        body: crate::body_rules::Body::Process,
                     },
                     None,
                 )
@@ -1455,7 +1454,7 @@ impl Elaborator<'_> {
                     port_actual: false,
                     initializer: None,
                     names: HierarchicalNames::Read,
-                    in_function: false,
+                    body: crate::body_rules::Body::Process,
                 };
                 self.builder.set_scope(instance, own_scope);
                 self.builder.set_time_scale(instance, definition.time_scale);
@@ -2124,21 +2123,16 @@ impl Elaborator<'_> {
                 let ExprKind::Ref(id) = self.design().expr(object).kind else {
                     return;
                 };
-                let object = self.design().object(id);
-                let ty = self.design().r#type(object.ty);
-                if ty.is_error() {
+                let Some(selectable) = self.value_select_dimensions(id) else {
                     return;
-                }
-                // An assignment can write a string byte, or bits of that
-                // byte, beyond the dimensions the lvalue check counts.
-                let string_selects = if ty.element == Element::String { 2 } else { 0 };
-                let selectable = Self::selectable_dimensions(ty) + string_selects;
+                };
                 if indices <= selectable {
                     return;
                 }
                 // Quoted from the source, as written. A target written
                 // over several lines is joined into one.
                 let loc = self.design().expr(expr).loc;
+                let object = self.design().object(id);
                 let target = self.design().sources().text(loc).unwrap_or(&object.name);
                 let message = format!(
                     "`{}` selects {indices} dimension{} of `{}`, which allows {selectable}",
@@ -2226,6 +2220,16 @@ impl Elaborator<'_> {
         ty.unpacked.len()
             + ty.packed.len()
             + usize::from(ty.element.bits().is_some_and(|bits| bits > 1))
+    }
+
+    /// Value selects also reach the byte of a string and its bits (§6.16).
+    fn value_select_dimensions(&self, object: ObjectId) -> Option<usize> {
+        let ty = self.design().r#type(self.design().object(object).ty);
+        if ty.is_error() {
+            return None;
+        }
+        let string_selects = if ty.element == Element::String { 2 } else { 0 };
+        Some(Self::selectable_dimensions(ty) + string_selects)
     }
 
     /// Whether an expression is the name of an object, a hierarchical one

@@ -45,15 +45,14 @@ pub(crate) struct Unreached {
     pub deferred: Vec<Diagnostic>,
 }
 
-/// A call through a hierarchy, held until its path names the task or the
-/// function it calls: the actuals as they are written, lowered in the scope
-/// of the call, and what the call has to satisfy there.
+/// Actuals and restrictions at a user call site. A hierarchical call retains
+/// them until its path resolves to a subroutine.
 #[derive(Clone, Debug)]
 pub(super) struct HeldCall {
     actuals: Vec<Actual>,
     statement: bool,
     verilog_2005: bool,
-    in_function: bool,
+    body: Body,
 }
 
 /// A declared subroutine whose initializers are not lowered yet.
@@ -1653,16 +1652,16 @@ impl Elaborator<'_> {
         let Some(node) = self.subroutine_node(id) else {
             return;
         };
-        let inner = Ctx {
-            scope: own,
-            in_process: true,
-            in_function: self.design().subroutine(id).kind != SubroutineKind::Task,
-            ..ctx
-        };
         let body_kind = match self.design().subroutine(id).kind {
             SubroutineKind::Task => Body::Task,
             SubroutineKind::Function { returns: None } => Body::Function { void: true },
             SubroutineKind::Function { returns: Some(_) } => Body::Function { void: false },
+        };
+        let inner = Ctx {
+            scope: own,
+            in_process: true,
+            body: body_kind,
+            ..ctx
         };
         let statements: Vec<ast::Stmt> = node.children().filter_map(ast::Stmt::cast).collect();
         let enclosing = self
@@ -1810,9 +1809,9 @@ impl Elaborator<'_> {
             return self.unread_expr(loc);
         };
         self.called.insert(id);
-        let actuals = self.actuals(ctx, list);
+        let call = self.held_call(ctx, list, statement, verilog_2005);
         let called = self.design().subroutine(id).name.clone();
-        let kind = self.checked_call(id, &called, actuals, loc, statement, verilog_2005);
+        let kind = self.checked_call(id, &called, call, loc);
         self.builder.add_expr(Expr { kind, loc })
     }
 
@@ -1869,10 +1868,7 @@ impl Elaborator<'_> {
         actuals
     }
 
-    /// A call through a hierarchy as it is written, `u.t(1, r)`, held until
-    /// its path names the task or the function it calls
-    /// ([`Self::bind_held_call`]): the actuals are lowered here, in the
-    /// scope of the call, as the actuals of any call are.
+    /// Lower the actuals in the caller's scope and retain its rules for binding.
     pub(super) fn held_call(
         &mut self,
         ctx: Ctx,
@@ -1884,7 +1880,7 @@ impl Elaborator<'_> {
             actuals: self.actuals(ctx, list),
             statement,
             verilog_2005,
-            in_function: ctx.in_function,
+            body: ctx.body,
         }
     }
 
@@ -1901,26 +1897,10 @@ impl Elaborator<'_> {
         held: HeldCall,
         expr: ExprId,
     ) {
-        let HeldCall {
-            actuals,
-            statement,
-            verilog_2005,
-            in_function,
-        } = held;
         let loc = self.design().expr(expr).loc;
         self.called.insert(id);
-        let kind = self.checked_call(id, called, actuals, loc, statement, verilog_2005);
+        let kind = self.checked_call(id, called, held, loc);
         self.builder.set_expr(expr, kind);
-        // A function calls no task (IEEE 1800 §13.4), as a statement.
-        let task = self.design().subroutine(id).kind == SubroutineKind::Task;
-        if in_function && task && statement {
-            self.refuse_call(
-                loc,
-                format!(
-                    "`{called}` is a task and cannot be called in a function (IEEE 1800 §13.4)"
-                ),
-            );
-        }
     }
 
     /// What a call of the task or the function `id` becomes once its actuals
@@ -1933,11 +1913,15 @@ impl Elaborator<'_> {
         &mut self,
         id: SubroutineId,
         called: &str,
-        actuals: Vec<Actual>,
+        call: HeldCall,
         loc: Loc,
-        statement: bool,
-        verilog_2005: bool,
     ) -> ExprKind {
+        let HeldCall {
+            actuals,
+            statement,
+            verilog_2005,
+            body,
+        } = call;
         let subroutine = self.design().subroutine(id);
         let (what, task, void) = match subroutine.kind {
             SubroutineKind::Task => ("task", true, false),
@@ -1969,6 +1953,17 @@ impl Elaborator<'_> {
                     .filter_map(|actual| actual.expr)
                     .collect::<Vec<_>>()
             });
+        // Argument errors at the call take precedence over the caller's restriction.
+        if statement && task && body.restricts_timing() {
+            let context = match body {
+                Body::Final => "a `final` procedure (IEEE 1800 §9.2.3, §13.4)",
+                _ => "a function (IEEE 1800 §13.4)",
+            };
+            self.refuse_call(
+                loc,
+                format!("`{called}` is a task and cannot be called in {context}"),
+            );
+        }
         ExprKind::Call {
             callee: Callee::Function(id),
             args: args.into_boxed_slice(),

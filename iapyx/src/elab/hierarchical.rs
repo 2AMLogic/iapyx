@@ -1394,8 +1394,23 @@ impl Elaborator<'_> {
     /// signal driven and not read, and an `inout` signal both; a clockvar is
     /// written by a nonblocking assignment alone.
     fn clocking_var_named(&mut self, reference: &Reference, var: ClockingVar) {
-        let direction = self.design().clocking_signal(var).direction;
+        let signal = self.design().clocking_signal(var);
+        let direction = signal.direction;
         let name = reference_text(reference.root, &reference.segments);
+        // Reads and drives select the dimensions of the sampled or driven object.
+        let dimensions = signal
+            .signal
+            .and_then(|expr| self.design().root_object(expr))
+            .and_then(|object| self.value_select_dimensions(object));
+        if let Some(&excess) = dimensions.and_then(|count| reference.selects.get(count)) {
+            self.error(
+                Code::Clocking,
+                excess,
+                format!(
+                    "no dimension left to select in clockvar `{name}` (IEEE 1800 §11.5.1, §14.3)"
+                ),
+            );
+        }
         let loc = self.design().expr(reference.expr).loc;
         if let Some(DriveControl::Other(control)) = reference.drive_control {
             self.error(

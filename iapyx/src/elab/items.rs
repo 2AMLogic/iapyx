@@ -10,6 +10,7 @@ use iapyx_syntax::SyntaxNode;
 use super::array::{self, whole};
 use super::plan::ArrayElement;
 use super::{Ctx, DefId, Elaborator, PortExpression};
+use crate::body_rules::{self, Body};
 use crate::connections::{match_connections, Matched, Reached, Refusal};
 use crate::design::{
     Assign, Charge, Code, Connection, Construct, DefKind, Delay, Diagnostic, Direction, Drive,
@@ -189,13 +190,15 @@ impl Elaborator<'_> {
         };
         let ctx = Ctx {
             in_process: true,
+            body: if construct == Construct::Final {
+                Body::Final
+            } else {
+                Body::Process
+            },
             ..ctx
         };
-        let enclosing = self.refusals.replace(crate::body_rules::refusals(
-            match construct {
-                Construct::Final => crate::body_rules::Body::Final,
-                _ => crate::body_rules::Body::Process,
-            },
+        let enclosing = self.refusals.replace(body_rules::refusals(
+            ctx.body,
             std::iter::once(ast::Stmt::from_syntax(statement.clone())),
         ));
         let body = match node
