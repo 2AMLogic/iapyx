@@ -14607,6 +14607,48 @@ fn a_statement_that_casts_no_call_to_void_is_an_error_wherever_it_stands() {
     }
 }
 
+/// A path under `void'` that names no method and no function stands as the
+/// path alone does (IEEE 1800-2017 Annex A.6.10): a name after its dot is no
+/// method of a value of its type, one error at the name, where the statement
+/// runs and where it does not.
+#[test]
+fn a_path_cast_to_void_that_names_no_method_is_an_error_wherever_it_stands() {
+    for (path, name, ty) in [
+        ("x.len", "len", "int"),
+        ("x.bogus", "bogus", "int"),
+        ("r.len", "len", "real"),
+        ("a[0].len", "len", "int"),
+        ("t.a", "a", "struct { int a }"),
+        ("t.a.len", "len", "int"),
+        ("P.len", "len", "int"),
+        ("f.len", "len", "int"),
+    ] {
+        for guard in ["", "if (0) "] {
+            let source = format!(
+                "module m; localparam int P = 3; function automatic int f(); int x; real r; \
+                 int a[2]; struct {{ int a; }} t; {guard}void'({path}); return 1; endfunction \
+                 localparam int R = f(); endmodule"
+            );
+            let (scope, diagnostics) = common::module_reporting_sv(&source);
+            assert!(
+                scope.get("R").and_then(Binding::value).is_none(),
+                "{source}"
+            );
+            assert!(diagnostics.unsupported_constructs().is_empty(), "{source}");
+            let [error] = diagnostics.errors() else {
+                panic!("{source}: {diagnostics:?}");
+            };
+            assert_eq!(
+                error.message,
+                format!("`{name}` is not a method of a value of type `{ty}`"),
+                "{source}"
+            );
+            let (start, end) = error.range.as_usize();
+            assert_eq!(&source[start..end], name, "{source}");
+        }
+    }
+}
+
 /// A call of a function as a statement of a constant function is typed
 /// where no value is read (IEEE 1800-2017 §13.4): in the untaken arm of a
 /// branch of a constant call, with its arguments checked in the types of
