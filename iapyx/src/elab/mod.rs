@@ -1626,21 +1626,30 @@ impl Elaborator<'_> {
         }
         let bodies = self.lower_subroutine_bodies(ctx, subroutines);
         if !scope.processes.is_empty() || bodies > 0 {
-            // Port connections and continuous assignments can have introduced
-            // implicit nets. Reserve their names along with explicit declarations.
-            let design = self.design();
-            let objects = design
-                .scope(ctx.scope)
-                .objects
-                .iter()
-                .map(|&id| design.object(id).name.as_str());
-            let segments = hierarchy.block_segments(id, objects);
-            for (range, n) in segments {
-                let block = self.procedural_blocks.entry((id, range)).or_default();
-                block.segment = Some(n);
-                if let Some(scope) = block.scope {
-                    self.builder.set_block_segment(scope, n);
-                }
+            self.assign_block_segments(ctx);
+        }
+    }
+
+    /// Number the anonymous procedural blocks lowered so far in a design
+    /// scope, for its paths and for the display probes.
+    fn assign_block_segments(&mut self, ctx: Ctx) {
+        // Port connections and continuous assignments can have introduced
+        // implicit nets. Reserve their names along with explicit declarations.
+        let design = self.design();
+        let objects = design
+            .scope(ctx.scope)
+            .objects
+            .iter()
+            .map(|&id| design.object(id).name.as_str());
+        let segments = self.hierarchy.block_segments(ctx.plan_scope, objects);
+        for (range, n) in segments {
+            let block = self
+                .procedural_blocks
+                .entry((ctx.plan_scope, range))
+                .or_default();
+            block.segment = Some(n);
+            if let Some(scope) = block.scope {
+                self.builder.set_block_segment(scope, n);
             }
         }
     }
