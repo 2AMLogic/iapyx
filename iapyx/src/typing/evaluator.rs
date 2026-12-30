@@ -1052,7 +1052,12 @@ impl<'a> Evaluator<'a> {
         let in_elaboration_constant = self.in_elaboration_constant;
         let in_type_reference = self.in_type_reference;
         let selector_reads = self.selector_reads.clone();
+        // The types elaboration resolved hold in a constant expression too,
+        // as in the `$bits(u.bus)` of a replication count (§20.6.2).
+        let (hierarchical, fixed_slices) = (self.hierarchical, self.fixed_slices);
         let mut inner = self.in_scope(self.constant_scope);
+        inner.hierarchical = hierarchical;
+        inner.fixed_slices = fixed_slices;
         inner.in_elaboration_constant = in_elaboration_constant;
         inner.selector_reads = selector_reads;
         inner.in_type_reference = in_type_reference;

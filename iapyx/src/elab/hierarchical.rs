@@ -82,6 +82,13 @@ impl Ctx {
     }
 }
 
+/// Whether a select is `[msb:lsb]`, `[base+:width]` or `[base-:width]`.
+fn is_part_select(select: &SyntaxNode) -> bool {
+    select
+        .children_with_tokens()
+        .any(|element| matches!(element.kind(), COLON | PLUS_COLON | DASH_COLON))
+}
+
 /// One name of a path, with the index that selects an element of an array of
 /// instances or a block of a loop generate construct.
 #[derive(Clone, Debug)]
@@ -149,6 +156,9 @@ struct Reference {
     segments: Vec<Segment>,
     /// The selects written after the name.
     selects: Vec<Loc>,
+    /// Which of `selects` are part-selects, which keep the dimension they
+    /// select from.
+    part_selects: Vec<bool>,
     /// Whether an assignment or a driver writes the object.
     written: bool,
     /// Whether a nonblocking assignment writes it, `u.q <= 1;`, which is
@@ -801,6 +811,7 @@ impl Elaborator<'_> {
             root,
             segments,
             selects: selects.iter().map(|select| self.loc(select)).collect(),
+            part_selects: selects.iter().map(is_part_select).collect(),
             written: false,
             drive: false,
             drive_control: None,
@@ -1516,10 +1527,24 @@ impl Elaborator<'_> {
     /// Check reads and drives once the clockvar's binding has resolved, even
     /// when the use precedes the block that declares it.
     fn check_clockvar_selects(&mut self, reference: &Reference, var: ClockingVar) {
-        let Some(count) = self.clockvar_dimensions(var) else {
+        let Some(mut remaining) = self.clockvar_dimensions(var) else {
             return;
         };
-        if let Some(&excess) = reference.selects.get(count) {
+        // Each select applies to the result of those before it: an index
+        // takes a dimension and a part-select keeps it (§7.4.6, §11.5.1).
+        let excess =
+            reference
+                .selects
+                .iter()
+                .zip(&reference.part_selects)
+                .find(|&(_, &part_select)| {
+                    let excess = remaining == 0;
+                    if !part_select {
+                        remaining = remaining.saturating_sub(1);
+                    }
+                    excess
+                });
+        if let Some((&excess, _)) = excess {
             let name = reference_text(reference.root, &reference.segments);
             self.error(
                 Code::Clocking,

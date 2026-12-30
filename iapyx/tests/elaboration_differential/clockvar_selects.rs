@@ -335,6 +335,71 @@ fn a_clockvar_binding_that_reads_itself_stops_both_references() {
     }
 }
 
+/// An index takes a dimension of the result before it and a part-select
+/// keeps it (§7.4.6, §11.5.1).
+#[test]
+fn a_part_select_of_a_clockvar_keeps_the_dimension_it_selects_from() {
+    let work = Scratch::new("iapyx-elab", "clockvar-part-selects");
+    let source = work.path().join("top.sv");
+    let model = work.path().join("top.vvp");
+    let references = references();
+    for statement in ["x = cb.d", "cb.q"] {
+        for (select, excess) in [
+            ("[3:1][1]", None),
+            ("[3:1][2:1][1]", None),
+            ("[1+:2][1]", None),
+            ("[3:1][1][1]", Some("[1]")),
+        ] {
+            let assignment = if statement.starts_with('x') {
+                format!("{statement}{select};")
+            } else {
+                format!("{statement}{select} <= 1;")
+            };
+            let program =
+                format!("module top;{DECLARATIONS}\n  logic x;\n  initial {assignment}\nendmodule\n");
+            check_binding(
+                &program,
+                excess,
+                excess.is_none(),
+                &source,
+                &model,
+                &references,
+            );
+        }
+    }
+}
+
+/// The type of a hierarchical name holds where a replication count reads it
+/// with `$bits` (§11.4.12.1, §20.6.2).
+#[test]
+fn a_replication_count_of_a_binding_reads_a_hierarchical_type() {
+    let work = Scratch::new("iapyx-elab", "clockvar-replication-count");
+    let source = work.path().join("top.sv");
+    let model = work.path().join("top.vvp");
+    let references = references();
+    for (select, excess) in [("[2]", None), ("[2][1]", Some("[1]"))] {
+        let program = format!(
+            "
+module leaf; logic [3:0] bus; endmodule
+module top;
+  leaf u();
+  logic clk, tap, x;
+  clocking cb @(posedge clk); input tap = {{$bits(u.bus){{1'b1}}}}; endclocking
+  initial x = cb.tap{select};
+endmodule
+"
+        );
+        check_binding(
+            &program,
+            excess,
+            excess.is_none(),
+            &source,
+            &model,
+            &references,
+        );
+    }
+}
+
 fn check_binding(
     program: &str,
     excess: Option<&str>,
