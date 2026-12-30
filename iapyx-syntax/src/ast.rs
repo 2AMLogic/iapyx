@@ -622,6 +622,11 @@ pub fn all_exprs(node: SyntaxNode) -> impl Iterator<Item = Expr> + use<> {
     node.children_with_tokens().filter_map(expr_from_element)
 }
 
+fn exactly_one<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
+    let first = items.next()?;
+    items.next().is_none().then_some(first)
+}
+
 /// The child nodes of a node other than its attribute instances: the
 /// operands of an operator node beside the attribute that follows its
 /// operator.
@@ -4153,8 +4158,10 @@ impl UnpackedDimension {
 
     /// The size of the dimension, when it is one expression: `[n]`.
     pub fn size(&self) -> Option<SyntaxNode> {
-        let values: Vec<SyntaxNode> = exprs(&self.0).collect();
-        (values.len() == 1 && !self.is_unbounded() && !self.is_queue()).then(|| values[0].clone())
+        if self.is_unbounded() || self.is_queue() {
+            return None;
+        }
+        exactly_one(self.range())
     }
 
     /// The low and the high bound of a range, `[msb:lsb]`.
@@ -5076,8 +5083,7 @@ impl CycleDelay {
         if has_direct_token(&self.0, COLON) {
             return None;
         }
-        let values: Vec<Expr> = all_exprs(self.0.clone()).collect();
-        (values.len() == 1).then(|| values[0].clone())
+        exactly_one(self.range())
     }
 
     /// The low and the high bound of a range, `## [1:3]`.
@@ -5108,8 +5114,7 @@ impl SequenceRepeat {
         if has_direct_token(&self.0, COLON) {
             return None;
         }
-        let values: Vec<Expr> = all_exprs(self.0.clone()).collect();
-        (values.len() == 1).then(|| values[0].clone())
+        exactly_one(self.range())
     }
 
     /// The low and the high bound of a range, `[*2:10]`.
