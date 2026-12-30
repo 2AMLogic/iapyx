@@ -109,27 +109,29 @@ pub(in crate::elab) fn recursive_reference(name: &str) -> String {
 /// Every parameter of one `parameter` or `localparam` declaration.
 pub fn collect(decl: &iapyx_syntax::ast::ParamDecl, header: bool) -> Vec<Declared> {
     let mut declared = Vec::new();
-    let node = decl.syntax();
     let lists = if header {
-        node.child_nodes(PARAM_DECL).collect::<Vec<_>>()
+        decl.declarations().collect::<Vec<_>>()
     } else {
-        vec![node.clone()]
+        vec![decl.clone()]
     };
     let mut local = false;
     let mut ty = ParamType::Inferred;
     for list in lists {
+        let node = list.syntax();
+        // A new data type alone inherits the preceding parameter keyword
+        // in a parameter port list (IEEE 1800-2017 §6.20.1).
+        if let Some(keyword) = list.keyword() {
+            local = keyword == "localparam";
+        }
         // The parser gives each header entry its own PARAM_DECL. An entry
         // with only an assignment continues the preceding declaration.
-        let starts_declaration = list.children_with_tokens().any(|element| {
+        let starts_declaration = node.children_with_tokens().any(|element| {
             !element.is_trivia() && !matches!(element.kind(), ATTRIBUTE | PARAM_ASSIGN)
         });
         if !header || starts_declaration {
-            local = list
-                .children_with_tokens()
-                .any(|element| element.kind() == KW_localparam);
-            ty = kind_of_declaration(&list);
+            ty = kind_of_declaration(node);
         }
-        for assign in list.child_nodes(PARAM_ASSIGN) {
+        for assign in node.child_nodes(PARAM_ASSIGN) {
             declared.push(from_assign(assign, local, header, &ty));
         }
     }
