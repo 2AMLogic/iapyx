@@ -2331,6 +2331,7 @@ impl Design {
                     match control {
                         TimingControl::Delay(delay) => self.write_delay(out, delay),
                         TimingControl::Event(event) => self.write_event(out, event),
+                        TimingControl::Cycle(count) => self.write_cycle_delay(out, *count),
                     }
                     out.push(' ');
                 }
@@ -2359,6 +2360,7 @@ impl Design {
                     match control {
                         TimingControl::Delay(delay) => self.write_delay(out, delay),
                         TimingControl::Event(event) => self.write_event(out, event),
+                        TimingControl::Cycle(count) => self.write_cycle_delay(out, *count),
                     }
                     out.push(' ');
                 }
@@ -2419,19 +2421,27 @@ impl Design {
                 self.write_actions(out, *pass, *fail);
             }
             StmtKind::CycleDelay { count, body } => {
-                out.push_str("##");
-                // A number or a name stands alone after `##`; any other
-                // count is written in parentheses (IEEE 1800 A.6.2).
-                if self.is_delay_value(*count) {
-                    out.push(' ');
-                    out.push_str(&self.expr_text(*count));
-                } else {
-                    out.push_str(" (");
-                    out.push_str(&self.expr_text(*count));
-                    out.push(')');
-                }
+                self.write_cycle_delay(out, *count);
                 self.write_body(out, *body);
             }
+        }
+    }
+
+    /// A cycle delay (IEEE 1800 A.6.2). Print plain integer literals and
+    /// simple names bare, and wrap other counts as expressions.
+    fn write_cycle_delay(&self, out: &mut String, count: ExprId) {
+        let bare = match &self.expr(count).kind {
+            ExprKind::Ref(_) => !self.reference_names.contains_key(&count),
+            ExprKind::Const(Const::Int { value, signed }) => Self::is_plain_decimal(value, *signed),
+            _ => false,
+        };
+        out.push_str("## ");
+        if !bare {
+            out.push('(');
+        }
+        self.write_expr(out, count, 1);
+        if !bare {
+            out.push(')');
         }
     }
 

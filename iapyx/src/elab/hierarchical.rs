@@ -122,6 +122,18 @@ enum Referred {
     Disable(StmtId),
 }
 
+/// The timing control written inside a nonblocking assignment that drives
+/// a hierarchical name, and where it stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DriveControl {
+    /// A delay or an event control, `#5` or `@(posedge clk)`, which the
+    /// drive of a clocking block signal does not take (IEEE 1800 §14.16).
+    Other(Loc),
+    /// A cycle delay, `##2`, which the drive of a clocking block signal
+    /// takes alone and which is of such a drive alone (IEEE 1800 §14.16).
+    Cycle(Loc),
+}
+
 /// A hierarchical name lowering met, and what waits for its object.
 #[derive(Clone, Debug)]
 struct Reference {
@@ -140,9 +152,11 @@ struct Reference {
     /// the one way a signal of a clocking block is written (IEEE 1800
     /// §14.16).
     drive: bool,
-    /// The delay or the event control written inside that nonblocking
-    /// assignment, `u.q <= #5 1;`, which a clocking drive does not take.
-    drive_control: Option<Loc>,
+    /// The control written inside the nonblocking assignment that drives
+    /// it, `u.q <= #5 1;` and `cb.q <= ##2 1;`: a clocking drive takes a
+    /// cycle delay alone, and a cycle delay is of a clocking drive alone
+    /// (IEEE 1800 §14.16).
+    drive_control: Option<DriveControl>,
     /// Whether the name is the actual of a `ref` argument that is not
     /// `const`, which lets the subroutine write it by any assignment.
     by_ref: bool,
@@ -400,9 +414,9 @@ impl Elaborator<'_> {
     /// Notes that a nonblocking assignment writes the object of a
     /// reference, `u.q <= 1;`, or of a reference among the parts of the
     /// concatenation it writes: a clockvar is written so alone (IEEE 1800
-    /// §14.16). `control` is where the delay or the event control of the
-    /// assignment stands.
-    pub(super) fn drive_reference(&mut self, expr: ExprId, control: Option<Loc>) {
+    /// §14.16). `control` is the delay, the event control or the cycle
+    /// delay written inside the assignment, and where it stands.
+    pub(super) fn drive_reference(&mut self, expr: ExprId, control: Option<DriveControl>) {
         let mut pending = vec![expr];
         while let Some(expr) = pending.pop() {
             match &self.design().expr(expr).kind {
@@ -1023,6 +1037,21 @@ impl Elaborator<'_> {
             self.refuse_select_of_vectored_net(reference.expr, select);
         }
         if reference.written {
+            // A cycle delay inside the assignment is of the drive of a
+            // clocking block signal alone (IEEE 1800 §14.16): where the
+            // path leads to any other object, it is an error at the `##`.
+            if let Some(DriveControl::Cycle(cycle)) = reference.drive_control {
+                self.error(
+                    Code::Clocking,
+                    cycle,
+                    format!(
+                        "`{}` is no signal of a clocking block, and its drive takes no cycle \
+                         delay: a cycle delay inside an assignment is of the drive of a signal \
+                         of a clocking block alone, `cb.q <= ##2 y;` (IEEE 1800 §14.16)",
+                        reference_text(reference.root, &reference.segments)
+                    ),
+                );
+            }
             // A hierarchical destination's dimensions become known here.
             if let Some((last, indices)) = reference.selects.split_last() {
                 if !self.can_select_after(object, indices.len()) {
@@ -1368,7 +1397,7 @@ impl Elaborator<'_> {
         let direction = self.design().clocking_signal(var).direction;
         let name = reference_text(reference.root, &reference.segments);
         let loc = self.design().expr(reference.expr).loc;
-        if let Some(control) = reference.drive_control {
+        if let Some(DriveControl::Other(control)) = reference.drive_control {
             self.error(
                 Code::Clocking,
                 control,

@@ -27,6 +27,9 @@ use crate::typing::scope::identifier_key;
 pub(crate) enum Body {
     /// The statement of a process, where a `return` ends no subroutine.
     Process,
+    /// The statement of a `final` procedure, a process that may not take a
+    /// cycle delay (IEEE 1800 §9.2.3).
+    Final,
     Task,
     /// A function, `void` when it is declared `void` (IEEE 1800 §13.4.1).
     Function {
@@ -76,6 +79,10 @@ pub(crate) enum Rule {
     /// assignment or an event trigger of a function (IEEE 1800 §13.4),
     /// outside a `fork ... join_none` block (IEEE 1800 §13.4.4).
     TimingWithinStatement(Timing),
+    /// A cycle delay of a `final` procedure, a statement or written inside
+    /// an assignment, a `fork ... join_none` block of the procedure
+    /// included (IEEE 1800 §9.2.3).
+    CycleInFinal,
     /// A `fork ... join` or a `fork ... join_any` block that is a statement
     /// of a function (IEEE 1800 §13.4), outside a `fork ... join_none`
     /// block, which may hold any statement a task may (§13.4.4).
@@ -228,6 +235,9 @@ impl Reader<'_> {
         if matches!(self.body, Body::Function { .. }) && !site.in_background {
             self.refuse(at, rule(timing));
         }
+        if self.body == Body::Final && timing == Timing::Cycle {
+            self.refuse(at, Rule::CycleInFinal);
+        }
     }
 
     /// A control written inside an assignment or an event trigger.
@@ -282,7 +292,9 @@ impl Reader<'_> {
             StmtKind::Return(written) => {
                 let at = written.syntax().text_range();
                 match self.body {
-                    Body::Process => self.refuse(at, Rule::ReturnOutsideBody),
+                    Body::Process | Body::Final => {
+                        self.refuse(at, Rule::ReturnOutsideBody);
+                    }
                     body => {
                         if site.in_fork {
                             self.refuse(at, Rule::ReturnInFork);
