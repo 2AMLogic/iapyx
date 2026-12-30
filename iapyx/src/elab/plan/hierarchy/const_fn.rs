@@ -42,12 +42,12 @@ use crate::elab::interface_port;
 use crate::elab::plan::param::{
     design_element, real_element, recursive_reference, Declared, ResolvedType,
 };
-use crate::elab::plan::{block_names, loc, simple_name, Parameter, Plan, Value};
+use crate::elab::plan::{block_names, loc, Parameter, Plan, Value};
 use crate::typing::const_fn::ArgumentType;
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, Range, VectorType,
 };
-use crate::typing::scope::{Binding, ConstantName, DelayCorner, Resolver};
+use crate::typing::scope::{identifier_key, Binding, ConstantName, DelayCorner, Resolver};
 use crate::typing::{
     Diagnostics, EvaluationContext, Evaluator, Index, LookupSite, Value as Typed, SELF,
 };
@@ -114,11 +114,11 @@ fn definition(plan: &Plan, scope: &Scope) -> Option<usize> {
 fn named_declarator(node: &SyntaxNode, name: &str) -> Option<ast::DeclItem> {
     node.child_nodes(SyntaxKind::DECL_ITEM)
         .filter_map(ast::DeclItem::cast)
-        .find(|item| item.name().is_some_and(|text| simple_name(text) == name))
+        .find(|item| item.name().is_some_and(|text| identifier_key(text) == name))
 }
 
 fn item_declaration(item: &Item, name: &str, in_generate: bool) -> Option<Declaration> {
-    let named = |declared: &str| simple_name(declared) == name;
+    let named = |declared: &str| identifier_key(declared) == name;
     let node = item.syntax();
     // A specparam the hierarchy pass did not read, one inside a generate
     // block, names nothing a constant expression may read.
@@ -148,10 +148,7 @@ fn item_declaration(item: &Item, name: &str, in_generate: bool) -> Option<Declar
             _ => Declaration::Other,
         });
     }
-    let is_named = node
-        .child_node(SyntaxKind::NAME)
-        .and_then(|node| node.first_token_text().map(simple_name))
-        .is_some_and(|declared| declared == name)
+    let is_named = node.child_text(SyntaxKind::NAME).is_some_and(named)
         || matches!(item, Item::Process(process) if block_names(process).iter().any(|node| node.first_token_text().is_some_and(named)))
         || matches!(item, Item::Instantiation(inst) if inst.instances().any(|i| i.name().is_some_and(named)));
     is_named.then_some(Declaration::Other)
@@ -189,7 +186,7 @@ fn generate_item_declaration(
 ) -> Option<Declaration> {
     if let Some(node) = super::generate_construct(item) {
         let mut found = false;
-        super::visit_generate_names(node, &mut |block, _| found |= simple_name(block) == name);
+        super::visit_generate_names(node, &mut |block, _| found |= identifier_key(block) == name);
         return found.then_some(Declaration::Other);
     }
     match item {
@@ -399,11 +396,9 @@ impl Scopes<'_, '_> {
     /// functions the declared type of a net or a variable calls are recorded
     /// in `evaluation`.
     fn resolve(self, id: ScopeId, name: &str, evaluation: &Evaluation) -> Option<Value> {
-        let name = simple_name(name);
-        let declared = self.declaration(id, &name);
-        let binding = self
-            .alone(id, evaluation)
-            .lookup(std::slice::from_ref(&name.as_str()));
+        let name = identifier_key(name);
+        let declared = self.declaration(id, name);
+        let binding = self.alone(id, evaluation).lookup(&[name]);
         let value = match binding? {
             Binding::Type(_) => {
                 self.named_type(declared.as_ref().map(|(id, declared)| (*id, declared)))
@@ -572,12 +567,12 @@ impl ScopeView<'_, '_> {
     /// In call position the enclosing function is visible through its
     /// return variable. Other procedural declarations still shadow it.
     fn callable_declaration(&self, name: &str) -> Option<Declaration> {
-        let name = simple_name(name);
-        match self.scopes.declaration(self.id, &name)? {
+        let name = identifier_key(name);
+        match self.scopes.declaration(self.id, name)? {
             (_, Declaration::FunctionResult(_)) => self
                 .scopes
                 .plan
-                .declaration_at(self.id, &name, self.scopes.reference)
+                .declaration_at(self.id, name, self.scopes.reference)
                 .map(|(_, declaration)| declaration),
             (_, declared) => Some(declared),
         }
@@ -661,11 +656,11 @@ impl Resolver for ScopeView<'_, '_> {
     }
 
     fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
-        let name = simple_name(name);
-        match self.scopes.declaration(self.id, &name)?.1 {
-            Declaration::DefiningParameter => Some(recursive_reference(&name)),
+        let name = identifier_key(name);
+        match self.scopes.declaration(self.id, name)?.1 {
+            Declaration::DefiningParameter => Some(recursive_reference(name)),
             Declaration::Specparam { declared, .. } => {
-                crate::elab::plan::specparam_order_error(&name, declared, loc(self.file, at))
+                crate::elab::plan::specparam_order_error(name, declared, loc(self.file, at))
             }
             Declaration::NoValue(error) => Some(error),
             _ => None,
@@ -676,17 +671,16 @@ impl Resolver for ScopeView<'_, '_> {
     /// The constant-function readers refuse it as what it is, where a
     /// parameter initializer is reported by [`read_name`].
     fn non_value_error(&self, name: &str) -> Option<String> {
-        let name = simple_name(name);
+        let name = identifier_key(name);
         let declared = self
             .scopes
-            .declaration(self.id, &name)
+            .declaration(self.id, name)
             .map(|(_, declared)| declared);
-        matches!(declared, Some(Declaration::Genvar))
-            .then(|| crate::elab::genvar_value_error(&name))
+        matches!(declared, Some(Declaration::Genvar)).then(|| crate::elab::genvar_value_error(name))
     }
 
     fn constant_name(&self, name: &str) -> ConstantName {
-        match self.scopes.declaration(self.id, &simple_name(name)) {
+        match self.scopes.declaration(self.id, identifier_key(name)) {
             Some((
                 _,
                 Declaration::Parameter(_)
@@ -713,7 +707,7 @@ impl Resolver for ScopeView<'_, '_> {
     /// as a value, a type or a function.
     fn declares(&self, name: &str) -> bool {
         self.scopes
-            .declaration(self.id, &simple_name(name))
+            .declaration(self.id, identifier_key(name))
             .is_some()
     }
 
@@ -723,7 +717,7 @@ impl Resolver for ScopeView<'_, '_> {
     /// block, or one the scope does not know, is read through the hierarchy.
     fn is_hierarchical_receiver(&self, name: &str) -> bool {
         self.scopes
-            .declaration(self.id, &simple_name(name))
+            .declaration(self.id, identifier_key(name))
             .is_none_or(|(_, declared)| !declared.is_value_name())
     }
 
@@ -742,8 +736,8 @@ impl Resolver for ScopeView<'_, '_> {
         let [name] = path else {
             return None;
         };
-        let name = simple_name(name);
-        let (id, declared) = self.scopes.declaration(self.id, &name)?;
+        let name = identifier_key(name);
+        let (id, declared) = self.scopes.declaration(self.id, name)?;
         let site = self
             .evaluation
             .lookup_site
@@ -767,7 +761,7 @@ impl Resolver for ScopeView<'_, '_> {
                 value => typed_value(&value).map(|value| Binding::constant(ty, value)),
             },
             Declaration::Object { base, declarator } => {
-                let ty = self.object_type(id, name, &base, &declarator);
+                let ty = self.object_type(id, name.to_owned(), &base, &declarator);
                 Some(Binding::variable(ty))
             }
             Declaration::DefiningParameter | Declaration::NoValue(_) => {
@@ -1360,12 +1354,6 @@ impl<'a, 'b> Scopes<'a, 'b> {
     }
 }
 
-/// The first name of a path, as a simple identifier.
-fn first_name(path: &SyntaxNode) -> Option<String> {
-    let name = path.child_nodes(PATH_NAME).next()?;
-    Some(simple_name(name.first_token_text()?))
-}
-
 impl Scopes<'_, '_> {
     /// The data type a name denotes, as elaboration holds it: what the type
     /// parameter or the lowered constant it names resolved to.
@@ -1402,10 +1390,8 @@ impl Scopes<'_, '_> {
 /// type.
 fn read_name(scopes: Scopes<'_, '_>, id: ScopeId, path: &SyntaxNode) -> ExpressionResult {
     let file = scopes.with_scope(id, |scope| scope.file);
-    let name = first_name(path);
-    let declared = name
-        .as_deref()
-        .and_then(|name| scopes.declaration(id, name));
+    let name = path.child_text(PATH_NAME).map(identifier_key);
+    let declared = name.and_then(|name| scopes.declaration(id, name));
     let evaluation = Evaluation::default();
     let mut diagnostics = Diagnostics::new();
     let evaluated = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {

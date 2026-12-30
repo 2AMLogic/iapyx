@@ -7,6 +7,7 @@ use iapyx_syntax::SyntaxKind::{BLOCK_ITEM, DECL_ITEM, NAME, PARAM_ASSIGN};
 use iapyx_syntax::{SyntaxNode, TextRange};
 
 use super::{simple_name, Plan, ScopeId};
+use crate::typing::scope::identifier_key;
 
 /// The names of the blocks the scope of `container` declares, in source
 /// order ([`ast::block_names`]). A control statement or a plain begin/end
@@ -30,16 +31,16 @@ impl super::Scope {
     /// A same-scope declaration that is not lowered to a design object.
     /// Explicit generate labels reserve names even in unselected branches.
     pub(in crate::elab) fn other_declaration(&self, name: &str) -> Option<SyntaxNode> {
-        let key = simple_name(name);
+        let key = identifier_key(name);
         let named = |node: &SyntaxNode| {
             node.first_token_text()
-                .is_some_and(|name| simple_name(name) == key)
+                .is_some_and(|name| identifier_key(name) == key)
         };
         for item in &self.items {
             if let Some(node) = super::hierarchy::generate_construct(item) {
                 let mut found = None;
                 super::hierarchy::visit_generate_names(node, &mut |name, block| {
-                    if simple_name(name) == key && found.is_none() {
+                    if identifier_key(name) == key && found.is_none() {
                         found = block.child_node(NAME);
                     }
                 });
