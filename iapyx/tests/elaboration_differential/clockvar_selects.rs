@@ -241,6 +241,52 @@ endmodule
 }
 
 #[test]
+fn clockvar_selects_use_the_types_of_fixed_unpacked_slices() {
+    let work = Scratch::new("iapyx-elab", "clockvar-unpacked-slices");
+    let source = work.path().join("top.sv");
+    let model = work.path().join("top.vvp");
+    let references = references();
+    for direction in ["input", "output"] {
+        for (binding, name, selects, extra) in [
+            ("q", "q", "[$size(words[0:1])]", "[1]"),
+            ("q", "q", "[2+:$size(words[1+:2])-1]", "[0]"),
+            ("q", "q", "[$size(u.words[2-:2])]", "[1]"),
+            ("tap = words[0:1][0][2]", "tap", "", "[0]"),
+            ("tap = u.words[0:1][0][2]", "tap", "", "[0]"),
+        ] {
+            for excess in [None, Some(extra)] {
+                let clockvar = format!("cb.{name}{selects}{}", excess.unwrap_or_default());
+                let statement = if direction == "input" {
+                    format!("x = {clockvar};")
+                } else {
+                    format!("{clockvar} <= 1'b1;")
+                };
+                let program = format!(
+                    "
+module leaf; logic [3:0] words [0:3]; endmodule
+module top;
+  leaf u();
+  logic clk, x, tap;
+  logic [3:0] q, words [0:3];
+  clocking cb @(posedge clk); {direction} {binding}; endclocking
+  initial {statement}
+endmodule
+"
+                );
+                check_binding(
+                    &program,
+                    excess,
+                    excess.is_none(),
+                    &source,
+                    &model,
+                    &references,
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn clockvars_computed_from_hierarchical_names_have_their_result_type() {
     let work = Scratch::new("iapyx-elab", "clockvar-hierarchical-result");
     let source = work.path().join("top.sv");

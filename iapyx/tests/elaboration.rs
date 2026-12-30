@@ -50212,6 +50212,40 @@ fn a_chain_of_clocking_bindings_is_typed_from_its_source() {
     }
 }
 
+#[test]
+fn a_clockvar_index_can_query_a_fixed_slice_with_a_hierarchical_base() {
+    let program = "
+module leaf;
+  int base;
+  function automatic int index(); return base; endfunction
+endmodule
+module top;
+  leaf u();
+  logic clk, x;
+  logic [3:0] q;
+  logic words [0:3];
+  clocking cb @(posedge clk); input q; endclocking
+  initial x = cb.q[$size(words[BASE+:2])]EXTRA;
+endmodule
+";
+    for base in ["u.base", "$root.top.u.base", "u.index()"] {
+        let program = program.replace("BASE", base);
+        let accepted = systemverilog(&program.replace("EXTRA", ""));
+        assert!(
+            accepted.design.is_complete(),
+            "{base}: {}",
+            accepted.render()
+        );
+        let refused = systemverilog(&program.replace("EXTRA", "[1]"));
+        let [error] = refused.diagnostics.as_slice() else {
+            panic!("{base}: {}", refused.render());
+        };
+        assert_eq!(error.code, Code::Clocking, "{base}: {}", refused.render());
+        let location = error.loc.expect("located select");
+        assert_eq!(refused.design.sources().text(location), Some("[1]"));
+    }
+}
+
 /// A clocking block is reached through the hierarchy as any name is:
 /// `u[0].cb.q <= 7;` drives the signal of the block of that element of the
 /// instance array, and `@(top.u[0].cb)` waits for its clocking event. A

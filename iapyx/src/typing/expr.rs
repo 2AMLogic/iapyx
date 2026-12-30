@@ -184,6 +184,8 @@ pub(crate) enum Selected {
     /// The elements a slice `q[lo:hi]` of a queue takes, from its low to
     /// its high bound (IEEE 1800-2017 §7.10.1).
     Slice(Bound, Bound),
+    /// The result type of a fixed unpacked array slice (§7.4.6).
+    FixedSlice(DataType),
     /// The entry of an associative array its key names (IEEE 1800-2017
     /// §7.8), the key read in the index type; `None` for a key that is not
     /// known, which names no entry.
@@ -294,6 +296,7 @@ impl Selected {
                     _ => None,
                 },
             ),
+            Self::FixedSlice(ty) => Evaluated::new(ty.clone(), None),
             // A slice of a queue is a queue of the same type with the
             // elements at the indices from its low to its high bound, `$`
             // the last one; a range that names no element the queue holds
@@ -603,7 +606,11 @@ impl Evaluator<'_> {
             Some(ExprKind::Number(number)) => self.number(number, ctx),
             // `$root.top.a` is a name, not a call of a system function.
             Some(ExprKind::Path(path))
-                if path.is_system() && self.resolved_type(path.syntax(), want).is_none() =>
+                if path.is_system()
+                    && !self
+                        .hierarchical
+                        .iter()
+                        .any(|(node, _)| node == path.syntax()) =>
             {
                 self.system_function(path, None, want)
             }
@@ -1080,11 +1087,21 @@ impl Evaluator<'_> {
         )
     }
 
-    /// The type elaboration resolved for the hierarchical name `path`,
-    /// where only a type is read.
-    fn resolved_type(&self, path: &SyntaxNode, want: bool) -> Option<DataType> {
+    /// The type elaboration resolved for a hierarchical name. An optional
+    /// constant fold can fall back to that type when it needs a runtime value.
+    fn resolved_type(&mut self, path: &SyntaxNode, want: bool) -> Option<DataType> {
         let (_, ty) = self.hierarchical.iter().find(|(node, _)| node == path)?;
-        (!want).then(|| ty.clone())
+        if !want {
+            return Some(ty.clone());
+        }
+        if self.value_probe == Some(ValueProbe::DeclarationConstant) {
+            self.diags.runtime_value_error(
+                path.text_range(),
+                "a hierarchical name requires a runtime value".to_owned(),
+            );
+            return Some(DataType::Error);
+        }
+        None
     }
 
     /// A path: a name with its scope, its member selects and its bit, part
@@ -1229,9 +1246,11 @@ impl Evaluator<'_> {
         write_target: bool,
     ) -> Evaluated {
         let node = path.syntax();
-        let resolved = self
-            .resolved_type(node, want)
-            .filter(|_| !write_target && before.is_none());
+        let resolved = if !write_target && before.is_none() {
+            self.resolved_type(node, want)
+        } else {
+            None
+        };
         let names = if resolved.is_none() {
             self.path_binding_names(node, before)
         } else {
@@ -1642,7 +1661,8 @@ impl Evaluator<'_> {
             Ok(selected) => selected,
             Err(reported) => return reported,
         };
-        if let Some(at) = write_at.filter(|_| matches!(selected, Selected::Slice(..))) {
+        let is_slice = matches!(selected, Selected::Slice(..) | Selected::FixedSlice(_));
+        if let Some(at) = write_at.filter(|_| is_slice) {
             return self.error(at, "the assignment target shall be a variable");
         }
         let value = match holder {
@@ -1665,8 +1685,8 @@ impl Evaluator<'_> {
             _ => value,
         };
         let result = selected.read(self, ty, value, want, select.text_range());
-        if matches!(selected, Selected::Slice(..)) {
-            // A slice produces an independent queue.
+        if is_slice {
+            // A slice produces an independent array value.
             *holder = None;
         } else if let Some(path) = holder {
             let counted = len.filter(|_| {
@@ -1783,13 +1803,24 @@ impl Evaluator<'_> {
                 return Ok(Selected::Last);
             }
             if exprs.len() != 1 || operator.is_some() {
-                // A queue also has a slice `q[lo:hi]` (§7.10.1), of no
-                // other array.
-                if let ([low, high], None) = (exprs.as_slice(), operator) {
-                    if matches!(array.dims.first(), Some(ArrayDimension::Queue { .. })) {
-                        let low = self.slice_bound(low, want)?;
-                        let high = self.slice_bound(high, want)?;
-                        return Ok(Selected::Slice(low, high));
+                if let [left, right] = exprs.as_slice() {
+                    match array.dims.first() {
+                        Some(ArrayDimension::Queue { .. }) if operator.is_none() => {
+                            let low = self.slice_bound(left, want)?;
+                            let high = self.slice_bound(right, want)?;
+                            return Ok(Selected::Slice(low, high));
+                        }
+                        Some(ArrayDimension::Fixed(declared)) if !want => {
+                            return self.fixed_slice_type(
+                                array,
+                                *declared,
+                                left,
+                                right,
+                                operator,
+                                select.text_range(),
+                            );
+                        }
+                        _ => {}
                     }
                 }
                 return Err(self.error(
@@ -1947,6 +1978,64 @@ impl Evaluator<'_> {
             two_state: ty.is_two_state(),
         };
         Ok(Selected::Bits(selection, selected_type))
+    }
+
+    /// The selected range replaces the outer dimension of a fixed array.
+    /// An indexed slice with a variable base has a known width (§7.4.6).
+    fn fixed_slice_type(
+        &mut self,
+        array: &ArrayType,
+        declared: Range,
+        left: &SyntaxNode,
+        right: &SyntaxNode,
+        operator: Option<SyntaxKind>,
+        range: TextRange,
+    ) -> Result<Selected, Evaluated> {
+        let right = self.fixed_slice_bound(right)?;
+        let selected = if let Some(operator) = operator {
+            if right <= 0 {
+                return Err(self.error(range, "the width of an indexed slice shall be positive"));
+            }
+            let span = right - 1;
+            match self.constant_slice_base(left)? {
+                Some(base) => {
+                    declared.indexed_slice(base, span, operator == SyntaxKind::PLUS_COLON)
+                }
+                None => {
+                    if self.index_for(left, false) == Index::Broken {
+                        return Err(Self::poison());
+                    }
+                    Range::new(0, span)
+                }
+            }
+        } else {
+            let left = self.fixed_slice_bound(left)?;
+            let selected = Range::new(left, right);
+            if left != right
+                && declared.left != declared.right
+                && selected.is_ascending() != declared.is_ascending()
+            {
+                return Err(self.error(range, "the slice reverses the declared array direction"));
+            }
+            if i128::try_from(left.abs_diff(right)).is_err() {
+                return Err(self.error(range, "the slice is too wide"));
+            }
+            selected
+        };
+        let mut array = array.clone();
+        array.dims[0] = ArrayDimension::Fixed(selected);
+        Ok(Selected::FixedSlice(DataType::Array(array)))
+    }
+
+    fn fixed_slice_bound(&mut self, bound: &SyntaxNode) -> Result<i128, Evaluated> {
+        match self.index(bound) {
+            Index::Known { number } => Ok(number),
+            Index::Broken => Err(Self::poison()),
+            Index::Unknown => Err(self.error(
+                bound.text_range(),
+                "the bounds and the width of a slice shall be known constants",
+            )),
+        }
     }
 
     /// The key an index of the associative array `array` names, read where

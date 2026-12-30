@@ -27,7 +27,7 @@ use crate::design::{
     Edge, Element, ExprId, ExprKind, Found, InstanceId, Loc, LoopDimension, LoopVariable, ObjKind,
     ObjectId, ScopeId, Section, StmtId, StmtKind, SubroutineId, SubroutineKind,
 };
-use crate::typing::data_type::{ArrayDimension, DataType};
+use crate::typing::data_type::DataType;
 use crate::typing::scope::{hierarchical_name_error, identifier_key};
 
 /// What lowering makes of a hierarchical name where an expression stands.
@@ -81,13 +81,6 @@ impl Ctx {
             ..self
         }
     }
-}
-
-/// Whether a select is `[msb:lsb]`, `[base+:width]` or `[base-:width]`.
-fn is_part_select(select: &SyntaxNode) -> bool {
-    select
-        .children_with_tokens()
-        .any(|element| matches!(element.kind(), COLON | PLUS_COLON | DASH_COLON))
 }
 
 /// One name of a path, with the index that selects an element of an array of
@@ -1579,15 +1572,6 @@ impl Elaborator<'_> {
                     }
                     if selects.peek().is_none() {
                         break;
-                    }
-                    // A fixed unpacked slice retains its outer dimension.
-                    // Its bounds do not affect how many selects can follow.
-                    if is_part_select(select)
-                        && ty.array().is_some_and(|array| {
-                            matches!(array.dims.first(), Some(ArrayDimension::Fixed(_)))
-                        })
-                    {
-                        continue;
                     }
                     ty = evaluator.select(&ty, None, select, false).ty;
                 }
