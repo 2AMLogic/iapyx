@@ -1841,7 +1841,7 @@ pub(super) fn operator_name(kind: SyntaxKind) -> &'static str {
 
 /// The operation of the step of a loop generate (IEEE 1800-2017 §27.4),
 /// `i += 1` or `i <<= 2`, over two integral or real values: as
-/// [`Evaluator::arithmetic`] and [`Evaluator::shift`] read the operands of
+/// [`Evaluator::arithmetic`] and [`Evaluator::sized_by_left`] read the operands of
 /// the operator, each in its own type, with the result in the width of the
 /// wider one and the signedness of both (Table 11-21), converted to no
 /// type. `None` for a value of another kind, and after a diagnostic at
