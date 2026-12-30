@@ -2166,12 +2166,13 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - An instance of a named sequence, and a formal argument of type `sequence`, have the methods `triggered` and `matched` (§16.9.11, §16.13.5).
 - The state they read is one bit: a member after it is reported.
 - A whole array or subarray of events has no `triggered`, and an event has no `matched`.
+- The state a method reads is not a variable, so it is reported as the target of an assignment: blocking, nonblocking, compound, `++` and `--`, continuous, `force` and `release`, alone or in a concatenation (§15.5.3, §16.13.6, A.8.5). Icarus Verilog 13.0 refuses such an assignment to an event's `triggered`, and Verilator 5.054 accepts it, so the standard decides (`an_assignment_to_a_triggered_state_is_refused_as_icarus_refuses_it`).
 - An `event` declared in a class is a property of the class, under the rules of one that is not static (§8.10) and of `local` and `protected` (§8.18).
 
 **What is not resolved**
 
 - `matched` is not restricted to sequence expressions (§16.13.5);
-- an assignment to `triggered` is not reported;
+- the state connected to an `output` argument or port, where the callee writes it, is not reported;
 - neither reference reads a method of a sequence: Verilator 5.054 refuses `s.triggered` (`Can't find definition`) and reports `s(a).triggered` as unsupported, so the standard decides (`the_triggered_state_of_events_and_sequences_matches_verilator`).
 
 **Read by**
@@ -2179,11 +2180,14 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `trigger_state`
 - `is_event`
 - `is_sequence_formal`
+- `check_state_write`
+- `assigned_names`
 
 **Tests**
 
 - `tests/name_resolution.rs::the_triggered_state_of_an_event_or_a_sequence_is_read`
 - `tests/name_resolution.rs::what_has_no_triggered_state_is_reported`
+- `tests/name_resolution.rs::an_assignment_to_a_triggered_state_is_reported`
 
 ### §11.12, §16.8, §16.12
 

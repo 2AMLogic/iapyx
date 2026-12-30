@@ -37409,3 +37409,52 @@ fn what_has_no_triggered_state_is_reported() {
         one_error(&resolve(program), &[expected]);
     }
 }
+
+/// The state `triggered` and `matched` read is what a method gives and not a
+/// variable, so no assignment names it as a target, whatever the form of the
+/// assignment (IEEE 1800 §15.5.3, §16.13.6). An index written inside a
+/// target is read.
+#[test]
+fn an_assignment_to_a_triggered_state_is_reported() {
+    let module = |item: &str| {
+        format!(
+            "module top; event e, ev[2]; logic clk, x; logic [1:0] a;\n\
+             sequence s; @(posedge clk) x; endsequence\n\
+             {item}\nendmodule\n"
+        )
+    };
+    for item in [
+        "initial e.triggered = 1;",
+        "initial e.triggered <= 1;",
+        "initial e.triggered += 1;",
+        "initial e.triggered++;",
+        "initial --e.triggered;",
+        "initial {x, {e.triggered}} = 2'b0;",
+        "initial {<<{e.triggered, x}} = 2'b0;",
+        "initial ev[0].triggered = 1;",
+        "initial top.e.triggered = 1;",
+        "initial s.triggered = 1;",
+        "initial s.matched = 1;",
+        "initial force e.triggered = 1;",
+        "initial for (e.triggered = 0; x; ) ;",
+        "assign e.triggered = x;",
+    ] {
+        one_error(
+            &resolve(&module(item)),
+            &["is not a variable, so it shall not be assigned"],
+        );
+    }
+    one_error(
+        &resolve(
+            "class C; event e; function void f(); this.e.triggered = 1; endfunction endclass\n",
+        ),
+        &["shall not be assigned (§15.5.3, §16.13.6) (this.e.triggered)"],
+    );
+    for item in [
+        "initial x = e.triggered;",
+        "initial a[e.triggered] = 1;",
+        "initial {a[ev[1].triggered], x} <= s.triggered;",
+    ] {
+        clean(&resolve(&module(item)));
+    }
+}

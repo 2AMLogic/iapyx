@@ -735,6 +735,32 @@ fn writes_built_in_type(node: &SyntaxNode) -> Option<bool> {
     written
 }
 
+/// Where the last name of each path that is a target under `root` is
+/// written: of a left-hand side, or of a part of one that is a
+/// concatenation. A name written in a select of a target is not one.
+fn assigned_names(root: &SyntaxNode) -> HashSet<TextRange> {
+    let mut names = HashSet::new();
+    let mut targets: Vec<SyntaxNode> = root
+        .descendants()
+        .filter(|node| node.kind() == LVALUE)
+        .collect();
+    while let Some(node) = targets.pop() {
+        for child in node.children() {
+            match child.kind() {
+                PATH_EXPR => names.extend(
+                    child
+                        .child_nodes(PATH_NAME)
+                        .last()
+                        .map(|last| last.text_range()),
+                ),
+                EXPR | PAREN_EXPR | CONCAT | STREAM_CONCAT => targets.push(child),
+                _ => {}
+            }
+        }
+    }
+    names
+}
+
 fn result_target(cursor: &Cursor) -> Option<Target> {
     match cursor {
         Cursor::Member(id) => Some(Target::Member(*id)),
@@ -10320,6 +10346,7 @@ impl Builder {
         let members = match self.value_member(&ty, name, is_call, selects.indices) {
             Ok(cursor) => {
                 self.check_virtual_component(&ty, name, selects.indices, file, &segment.node, text);
+                self.check_state_write(&cursor, file, &segment.node, text);
                 self.note_randomized(&cursor, segment, file, ty.scope, false);
                 return Some(cursor);
             }
@@ -10400,6 +10427,7 @@ impl Builder {
         let members = match self.value_member(ty, name, step.call, receiver_indices) {
             Ok(cursor) => {
                 self.check_virtual_component(ty, name, receiver_indices, file, &segment.node, text);
+                self.check_state_write(&cursor, file, &segment.node, text);
                 return Some(cursor);
             }
             Err(members) => members,
@@ -19126,6 +19154,7 @@ impl Builder {
                     &segment.node,
                     text,
                 );
+                self.check_state_write(&cursor, file, &segment.node, text);
                 self.note_randomized(&cursor, segment, file, ty.scope, held);
                 return Some(cursor);
             }
@@ -19154,6 +19183,37 @@ impl Builder {
         };
         self.error(file, segment.node.text_range(), message);
         None
+    }
+
+    /// The state `triggered` or `matched` reads is what a method gives, not
+    /// a variable, so no assignment names it as a target (IEEE 1800
+    /// §15.5.3, §16.13.6). An index or an argument written inside a target
+    /// is read, not assigned.
+    fn check_state_write(
+        &mut self,
+        cursor: &Cursor,
+        file: FileId,
+        segment: &SyntaxNode,
+        text: &str,
+    ) {
+        if !matches!(cursor, Cursor::TriggerState) {
+            return;
+        }
+        let files = &self.files;
+        let target = self
+            .assigned_names
+            .entry(file)
+            .or_insert_with(|| assigned_names(&files[file].parse.syntax()))
+            .contains(&segment.text_range());
+        if target {
+            self.error(
+                file,
+                segment.text_range(),
+                format!(
+                    "the state of an event or a sequence is read by a method and is not a variable, so it shall not be assigned (§15.5.3, §16.13.6) ({text})"
+                ),
+            );
+        }
     }
 
     /// A failed member lookup on a virtual interface names the interface or
