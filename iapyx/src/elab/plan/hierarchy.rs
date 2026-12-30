@@ -74,10 +74,10 @@ impl ParamState {
     /// `defparam_scopes` holds the scope each defparam stands in.
     fn source(&self, id: ScopeId, defparam_scopes: &[Option<ScopeId>]) -> Option<ValueSource> {
         let (expr, scope, defparam) = match &self.given {
-            Some(Given::Instance {
-                value: GivenValue::Expr(node),
-                scope,
-            }) => (node, *scope, false),
+            // A written data type has no timing expression.
+            Some(Given::Instance { value, scope }) if value.kind() != DATA_TYPE => {
+                (value, *scope, false)
+            }
             Some(Given::Instance { .. }) => return None,
             Some(Given::Defparam { index, .. }) => {
                 let (expr, _) = self.origin_node.as_ref()?;
@@ -135,10 +135,10 @@ fn defparam_assignment(
 
 #[derive(Clone)]
 enum Given {
-    Instance {
-        value: GivenValue,
-        scope: ScopeId,
-    },
+    /// What an instantiation writes for a parameter, read where the
+    /// instantiation is: an expression, or the data type a type parameter
+    /// takes (IEEE 1800 §23.10.2).
+    Instance { value: SyntaxNode, scope: ScopeId },
     /// A `defparam`'s value and the type an untyped parameter takes from it.
     Defparam {
         /// Its index in [`Builder::defparams`].
@@ -148,25 +148,8 @@ enum Given {
         /// The instantiation's override of the same parameter, which the
         /// `defparam` displaces, and where it is read. It gives no value
         /// but still has to be a legal constant expression.
-        displaced: Option<(GivenValue, ScopeId)>,
+        displaced: Option<(SyntaxNode, ScopeId)>,
     },
-}
-
-/// What an instantiation writes for a parameter: an expression, evaluated
-/// where the instantiation is, or the data type a type parameter takes
-/// (IEEE 1800 §23.10.2).
-#[derive(Clone)]
-enum GivenValue {
-    Expr(SyntaxNode),
-    Type(SyntaxNode),
-}
-
-impl GivenValue {
-    fn node(&self) -> &SyntaxNode {
-        match self {
-            GivenValue::Expr(node) | GivenValue::Type(node) => node,
-        }
-    }
 }
 
 /// A scope while it is elaborated.
@@ -255,7 +238,7 @@ struct Block {
 /// A parameter override of an instantiation, `#( ... )`.
 struct Override {
     name: Option<String>,
-    value: GivenValue,
+    value: SyntaxNode,
     node: SyntaxNode,
 }
 
@@ -1065,7 +1048,7 @@ impl Builder {
                         scope,
                         in_specparam: false,
                     };
-                    param::evaluate(&mut cx, displaced.node(), &ty, of);
+                    param::evaluate(&mut cx, &displaced, &ty, of);
                 }
                 let value = param::convert(&mut cx, value, &ty, &decl);
                 Some((value, inferred))
@@ -1077,11 +1060,7 @@ impl Builder {
                     scope,
                     in_specparam: false,
                 };
-                Some(match value {
-                    GivenValue::Type(node) | GivenValue::Expr(node) => {
-                        param::evaluate(&mut cx, &node, &ty, of)
-                    }
-                })
+                Some(param::evaluate(&mut cx, &value, &ty, of))
             }
             None => default.map(|node| {
                 if matches!(ty, ResolvedType::Error) {
@@ -1420,7 +1399,7 @@ impl Builder {
                 } else {
                     Origin::Positional
                 };
-                param.origin_node = Some((override_value.value.node().clone(), file));
+                param.origin_node = Some((override_value.value.clone(), file));
             }
             if override_value.name.is_none() {
                 positional += 1;
@@ -2417,10 +2396,7 @@ impl Builder {
                 let data_type = argument.child_node(DATA_TYPE)?;
                 ast::exprs(&argument).next().is_none().then_some(data_type)
             });
-            let found = match data_type {
-                Some(node) => Some(GivenValue::Type(node)),
-                None => value.descendants().find(ast::is_expr).map(GivenValue::Expr),
-            };
+            let found = data_type.or_else(|| value.descendants().find(ast::is_expr));
             match found {
                 Some(found) => overrides.push(Override {
                     name,
