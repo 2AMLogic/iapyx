@@ -3460,7 +3460,8 @@ impl Frame<'_> {
             | ast::StmtKind::Immediate(_)
             | ast::StmtKind::Randcase(_)
             | ast::StmtKind::Randsequence(_)
-            | ast::StmtKind::ClockingBlock(_) => fail(
+            | ast::StmtKind::ClockingBlock(_)
+            | ast::StmtKind::CheckerInstantiation(_) => fail(
                 evaluator,
                 range,
                 "a verification statement in a constant function",

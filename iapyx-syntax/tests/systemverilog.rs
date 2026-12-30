@@ -81,6 +81,7 @@ impl Named for StmtKind {
             StmtKind::Blocking(_) => "blocking",
             StmtKind::Nonblocking(_) => "nonblocking",
             StmtKind::Task(_) => "task",
+            StmtKind::CheckerInstantiation(_) => "checker",
             StmtKind::Macro(_) => "macro",
             StmtKind::DoWhile(_) => "do-while",
             StmtKind::Foreach(_) => "foreach",
@@ -11357,4 +11358,12 @@ fn a_nettype_resolution_function_in_a_scope_and_a_delayed_net() {
         "endmodule\n",
         "p::nt #5 g;\n",
     ));
+}
+
+#[test]
+fn a_statement_may_instantiate_a_checker_of_the_compilation_unit() {
+    let parsed = ok("module m; initial $unit::ck u(); endmodule\n");
+    let tree = format!("{:#?}", parsed.syntax());
+    assert!(tree.contains("INSTANTIATION"), "{tree}");
+    assert!(!tree.contains("TASK_ENABLE"), "{tree}");
 }

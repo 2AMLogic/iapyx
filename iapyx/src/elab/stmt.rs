@@ -2126,6 +2126,10 @@ fn unread_statement(kind: &WrittenKind) -> (Section, &'static str) {
         WrittenKind::ClockingBlock(_) => (Section::SvStatements, "a clocking block statement"),
         WrittenKind::Expr(_) => (Section::SvStatements, "an expression statement"),
         WrittenKind::Assertion(_) => (Section::Assertions, "a concurrent assertion"),
+        WrittenKind::CheckerInstantiation(_) => (
+            Section::Checkers,
+            "a checker instantiation in procedural code",
+        ),
         WrittenKind::Randsequence(_) => (Section::SvStatements, "a `randsequence` statement"),
         _ => (Section::SvStatements, "a statement of IEEE 1800"),
     }

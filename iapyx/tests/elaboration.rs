@@ -50405,6 +50405,25 @@ fn what_is_no_delay_of_an_instance_of_a_primitive_is_refused_once() {
     }
 }
 
+#[test]
+fn a_checker_instantiated_in_procedural_code_is_reported_as_not_elaborated() {
+    let design = systemverilog(concat!(
+        "checker ck(x); endchecker\n",
+        "module top; logic a; initial ck c(a); endmodule\n",
+    ));
+    let messages: Vec<String> = design
+        .diagnostics
+        .iter()
+        .map(|diagnostic| format!("{diagnostic:?}"))
+        .collect();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.contains("a checker instantiation in procedural code")),
+        "{messages:#?}"
+    );
+}
+
 /// The comma that ends the list of a constant `$sformatf` leaves one more
 /// argument out, which writes a space, as it does at run time.
 #[test]

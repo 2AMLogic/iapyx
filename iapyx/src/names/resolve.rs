@@ -4614,14 +4614,30 @@ impl Builder {
         let name = path.text();
         let node = pending.node.clone();
         let mut element = None;
-        if let Some(symbol) = self.instance_definition(&path) {
+        // An instantiation that is a statement is a checker's (§17.3).
+        let procedural = pending.procedural;
+        // In procedural code only a checker can be meant, so one that is
+        // visible there comes before a definition of the same name.
+        let definition = self
+            .instance_definition(&path)
+            .filter(|_| procedural.is_none() || self.checker_named(pending.scope, &node).is_none());
+        if let Some(symbol) = definition {
             let SymbolKind::Element(named) = self.symbols[symbol].kind else {
                 unreachable!("a definition is a design element")
             };
             if self.elements[named].kind.is_instantiated()
                 || self.elements[named].kind == ElementKind::Primitive
             {
-                if self.written_in_a_checker(pending.scope) {
+                if procedural.is_some() {
+                    let what = self.elements[named].kind.with_article();
+                    self.error(
+                        file,
+                        node.text_range(),
+                        format!(
+                            "`{name}` is {what}; only a checker is instantiated in procedural code (§17.3)"
+                        ),
+                    );
+                } else if self.written_in_a_checker(pending.scope) {
                     let what = self.elements[named].kind.with_article();
                     self.error(
                         file,
@@ -4662,6 +4678,9 @@ impl Builder {
             };
             self.symbols[pending.symbol].kind = SymbolKind::CheckerInstance { target };
             element = Some(target);
+            if let Some(procedure) = procedural {
+                self.check_procedural_checker(procedure, pending.scope, file, &node, &name);
+            }
             self.references.push(Reference {
                 node: pending.node,
                 scope: pending.scope,
@@ -4674,11 +4693,49 @@ impl Builder {
             self.error(
                 file,
                 node.text_range(),
-                format!("unknown module type `{name}`"),
+                if procedural.is_some() {
+                    format!("unknown checker `{name}`")
+                } else {
+                    format!("unknown module type `{name}`")
+                },
             );
         }
         self.typed.push(node);
         element
+    }
+
+    /// Where a checker shall not be instantiated in procedural code: outside
+    /// an initial or an always procedure, in a fork-join block of any kind,
+    /// and in a procedure of a checker (IEEE 1800 §17.3).
+    fn check_procedural_checker(
+        &mut self,
+        procedure: iapyx_syntax::SyntaxKind,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        name: &str,
+    ) {
+        // Every block has a scope of its own, with a name or without.
+        let forked =
+            std::iter::successors(Some(scope), |&scope| self.scopes[scope].parent).any(|scope| {
+                self.scopes[scope]
+                    .node
+                    .as_ref()
+                    .is_some_and(|block| block.kind() == PAR_BLOCK)
+            });
+        let place = match procedure {
+            FINAL => "a final procedure",
+            TASK_DECL => "a task",
+            FUNCTION_DECL => "a function",
+            _ if forked => "a fork-join block",
+            _ if self.written_in_a_checker(scope) => "a procedure of a checker",
+            _ => return,
+        };
+        self.error(
+            file,
+            node.text_range(),
+            format!("checker `{name}` shall not be instantiated in {place} (§17.3)"),
+        );
     }
 
     /// The design element, by its symbol, that a checker instantiation
@@ -4698,14 +4755,22 @@ impl Builder {
         }
         let tables = self.tables();
         let (first, rest) = parsed.segments.split_first()?;
-        // A name before `::` that the scope rules do not resolve is a
+        // `$unit::c` is searched in the compilation-unit scope (§3.12.1).
+        // Another name before `::` that the scope rules do not resolve is a
         // package (§23.7.1); a checker named simply is no package.
-        let mut found = match lookup(&tables, scope, &first.text, None) {
-            Ok((symbol, _)) => symbol,
-            Err(Miss::NotFound | Miss::DeclaredLater(_)) if !rest.is_empty() => {
-                *self.packages.get(&first.text)?
-            }
-            Err(_) => return None,
+        let (mut found, rest) = if first.system && first.text == "$unit" {
+            let (second, rest) = rest.split_first()?;
+            let symbol = *self.scopes[self.unit].symbols.get(&second.text)?;
+            (symbol, rest)
+        } else {
+            let symbol = match lookup(&tables, scope, &first.text, None) {
+                Ok((symbol, _)) => symbol,
+                Err(Miss::NotFound | Miss::DeclaredLater(_)) if !rest.is_empty() => {
+                    *self.packages.get(&first.text)?
+                }
+                Err(_) => return None,
+            };
+            (symbol, rest)
         };
         for segment in rest {
             let SymbolKind::Element(owner) = self.symbols[found].kind else {
@@ -5166,6 +5231,7 @@ impl Builder {
                 symbol: id,
                 node,
                 parameterized_instantiation: None,
+                procedural: None,
             });
         }
         id
@@ -11391,7 +11457,7 @@ impl Builder {
                 continue;
             };
             self.read_bind(bind, |this, target| {
-                if let Some(element) = this.instantiated(target, &type_node) {
+                if let Some(element) = this.instantiated(target, &type_node, false) {
                     this.check_instance_parameters(target, file, element, &instantiation);
                 }
             });
@@ -11571,15 +11637,21 @@ impl Builder {
 
     /// The element the instantiation written in `scope` instantiates, which
     /// `type_node` names: a module is named in the definitions namespace; a
-    /// checker where the instance is written (IEEE 1800 §17.3).
-    fn instantiated(&self, scope: ScopeId, type_node: &SyntaxNode) -> Option<ElementId> {
+    /// checker where the instance is written (IEEE 1800 §17.3), and a
+    /// statement instantiates nothing else.
+    fn instantiated(
+        &self,
+        scope: ScopeId,
+        type_node: &SyntaxNode,
+        procedural: bool,
+    ) -> Option<ElementId> {
         let element = |symbol: SymbolId| match self.symbols[symbol].kind {
             SymbolKind::Element(element) => element,
             _ => unreachable!("a definition or a checker is a design element"),
         };
         self.instance_definition(&path::parse(type_node))
             .map(element)
-            .filter(|&element| self.elements[element].kind.is_instantiated())
+            .filter(|&element| !procedural && self.elements[element].kind.is_instantiated())
             .or_else(|| {
                 self.checker_named(self.checker_scope.unwrap_or(scope), type_node)
                     .map(element)
@@ -11606,7 +11678,10 @@ impl Builder {
             return;
         };
         let type_name = path::parse(&type_node).text();
-        let Some(element) = self.instantiated(scope, &type_node) else {
+        let procedural = self
+            .procedural_instantiations
+            .contains(&(file, inst.text_range().start));
+        let Some(element) = self.instantiated(scope, &type_node, procedural) else {
             return;
         };
         if self.wildcard_uses.is_some() {

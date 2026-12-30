@@ -1006,6 +1006,8 @@ pub enum StmtKind {
     Blocking(BlockingAssign),
     Nonblocking(NonblockingAssign),
     Task(TaskEnable),
+    /// A checker instantiated in procedural code (§17.3).
+    CheckerInstantiation(Instantiation),
     Macro(MacroItem),
     /// `do statement while ( expression ) ;`.
     DoWhile(DoWhileStmt),
@@ -1073,6 +1075,7 @@ impl AstNode for Stmt {
                 BLOCKING_ASSIGN => StmtKind::Blocking(BlockingAssign::from_syntax(child)),
                 NONBLOCKING_ASSIGN => StmtKind::Nonblocking(NonblockingAssign::from_syntax(child)),
                 TASK_ENABLE => StmtKind::Task(TaskEnable::from_syntax(child)),
+                INSTANTIATION => StmtKind::CheckerInstantiation(Instantiation::from_syntax(child)),
                 MACRO_ITEM => StmtKind::Macro(MacroItem::from_syntax(child)),
                 DO_WHILE_STMT => StmtKind::DoWhile(DoWhileStmt::from_syntax(child)),
                 FOREACH_STMT => StmtKind::Foreach(ForeachStmt::from_syntax(child)),
