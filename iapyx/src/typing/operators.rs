@@ -1763,6 +1763,18 @@ fn unparenthesized(node: &SyntaxNode) -> Option<ast::Expr> {
     Some(expr)
 }
 
+/// A `$` that constitutes a whole range endpoint, through grouping parentheses
+/// (IEEE 1800-2017 §11.4.13).
+pub(super) fn is_unbounded_endpoint(bound: &SyntaxElement) -> bool {
+    match bound {
+        SyntaxElement::Token(token) => token.kind() == SyntaxKind::DOLLAR,
+        SyntaxElement::Node(node) => matches!(
+            unparenthesized(node),
+            Some(ast::Expr::Token(token)) if token.kind() == SyntaxKind::DOLLAR
+        ),
+    }
+}
+
 /// A string literal, including one surrounded by grouping parentheses.
 fn is_string_literal(operand: &SyntaxElement) -> bool {
     match operand {
