@@ -83,7 +83,7 @@ impl Builder {
     fn connected_in(&self, file: FileId, instantiation: &SyntaxNode) -> Option<&'static str> {
         if self
             .procedural_instantiations
-            .contains(&(file, instantiation.text_range().start))
+            .contains_key(&(file, instantiation.text_range().start))
         {
             return None;
         }

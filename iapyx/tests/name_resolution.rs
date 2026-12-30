@@ -343,6 +343,8 @@ fn the_names_in_an_action_block_of_an_assertion_item_are_resolved() {
         "cover property (@(posedge c) a)",
         "assert #0 (a)",
         "assert final (a)",
+        "p: assert property (@(posedge c) a)",
+        "p: assert #0 (a)",
     ] {
         for action in [
             "begin b = zz; end",
@@ -366,6 +368,14 @@ fn the_names_in_an_action_block_of_an_assertion_item_are_resolved() {
         ),
         &["`zz` is not declared"],
     );
+    reports(
+        &resolve(
+            "module top; bit b;\n\
+             p: assert #0 (condition) b = value;\n\
+             endmodule\n",
+        ),
+        &["`condition` is not declared", "`value` is not declared"],
+    );
 }
 
 /// A block in an action block of an assertion item is a name of the scope
@@ -387,6 +397,33 @@ fn a_block_in_an_action_block_of_an_assertion_item_is_a_scope_and_a_name() {
         ),
         &["`n` is already declared in this scope"],
     );
+}
+
+#[test]
+fn a_labelled_assertion_item_owns_the_scopes_of_its_actions() {
+    for assertion in ["assert property (@(posedge c) a)", "assert #0 (a)"] {
+        let program = |read| {
+            resolve(&format!(
+                "module top; logic c, a, b;\n\
+                 first: {assertion} begin : n int v; v = 1; end else fail: b = 0;\n\
+                 second: {assertion} begin : n int v; v = 2; end\n\
+                 initial begin {read} end\n\
+                 endmodule\n",
+            ))
+        };
+        clean(&program(
+            "b = top.first.n.v + top.second.n.v; disable top.first.fail;",
+        ));
+        one_error(&program("b = top.n.v;"), &["`n` is not declared"]);
+    }
+    clean(&resolve(concat!(
+        "module top(input logic c, a);\n",
+        "  if (1) begin : g\n",
+        "    p: assert property (@(posedge c) a) begin : n int v; v = 1; end\n",
+        "  end\n",
+        "  initial $display(top.g.p.n.v);\n",
+        "endmodule\n",
+    )));
 }
 
 #[test]
@@ -13319,6 +13356,7 @@ fn what_a_checker_declares_in_its_items_is_resolved() {
     let sequence = named("s", ScopeKind::Block);
     let block = named("g", ScopeKind::GenerateBlock);
     let loop_ = named("h", ScopeKind::GenerateLoop);
+    let assertion = named("a1", ScopeKind::Block);
     for (scope, name) in [
         (function, "x"),
         (property, "sig"),
@@ -13333,7 +13371,7 @@ fn what_a_checker_declares_in_its_items_is_resolved() {
         );
     }
     assert_eq!(
-        read_in(&design, checker, "clock"),
+        read_in(&design, assertion, "clock"),
         Some(Target::Symbol(design.symbols_of(checker)["clock"]))
     );
 }
@@ -13850,6 +13888,30 @@ fn a_checker_is_instantiated_only_in_an_initial_or_an_always_procedure() {
                 "checker `ck` shall not be instantiated in {place} (§17.3)"
             )],
         );
+    }
+}
+
+#[test]
+fn an_assertion_item_action_does_not_declare_a_procedural_checker_instance() {
+    for assertion in ["assert property (@(posedge c) a)", "p: assert #0 (a)"] {
+        let program = format!(
+            "checker ck(input logic x); endchecker\n\
+             module top(input logic c, a);\n\
+             {assertion} ck u(a);\n\
+             initial ck ok(a);\n\
+             endmodule\n",
+        );
+        let design = resolve(&program);
+        one_error(
+            &design,
+            &["checker `ck` shall not be instantiated in an assertion action outside an initial or always procedure (§17.3)"],
+        );
+        let top = body(&design, "top");
+        assert!(design.symbols().iter().all(|symbol| symbol.name != "u"));
+        assert!(matches!(
+            design.symbol(design.symbols_of(top)["ok"]).kind,
+            SymbolKind::CheckerInstance { .. }
+        ));
     }
 }
 

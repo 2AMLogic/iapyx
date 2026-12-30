@@ -16,8 +16,8 @@ use iapyx_syntax::ast::{
 };
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode};
 use iapyx_syntax::text::TextSize;
-use iapyx_syntax::Parse;
 use iapyx_syntax::SyntaxKind::*;
+use iapyx_syntax::{Parse, SyntaxKind};
 
 use super::symbol::{
     Direction, Element, ElementKind, Export, Instance, Modport, Scope, ScopeKind, Symbol,
@@ -49,7 +49,7 @@ pub(super) struct PendingTarget {
     pub parameterized_instantiation: Option<SyntaxNode>,
     /// The kind of the procedure, when the instantiation is a statement of
     /// one (§17.3).
-    pub procedural: Option<iapyx_syntax::SyntaxKind>,
+    pub procedural: Option<SyntaxKind>,
 }
 
 /// A declaration whose named type decides what it declares: a variable
@@ -501,8 +501,9 @@ pub(crate) struct Builder {
     /// Where the nets of a user-defined nettype, and the other names of one,
     /// are declared (IEEE 1800 §6.6.7).
     pub(super) nettype_declarations: BTreeSet<(FileId, iapyx_syntax::text::TextSize)>,
-    /// Where the instantiations that are statements start (§17.3).
-    pub(super) procedural_instantiations: BTreeSet<(FileId, iapyx_syntax::text::TextSize)>,
+    /// Where the instantiations that are statements start, and their
+    /// enclosing procedures. An assertion item provides no procedure (§17.3).
+    pub(super) procedural_instantiations: BTreeMap<(FileId, TextSize), Option<SyntaxKind>>,
     /// Type actuals of module parameters, kept in the scope where they are
     /// written because the constant elaborator cannot represent class types.
     /// The instantiation of a `bind` directive is read in the scope of each
@@ -763,7 +764,7 @@ impl Builder {
             member_bindings: BTreeMap::new(),
             class_type_uses: BTreeMap::new(),
             nettype_declarations: BTreeSet::new(),
-            procedural_instantiations: BTreeSet::new(),
+            procedural_instantiations: BTreeMap::new(),
             module_type_actuals: BTreeMap::new(),
             bound_arguments: HashMap::new(),
             bound_held_types: HashMap::new(),
@@ -1834,9 +1835,15 @@ impl Builder {
                     }
                 }
             }
-            // The action blocks of an assertion item hold statements as a
-            // procedure does (§16.3, §16.14).
-            Item::Process(node) | Item::Assertion(node) => self.walk_statements(scope, file, &node),
+            Item::Process(node) => self.walk_statements(scope, file, &node, Some(node.kind())),
+            Item::Assertion(node) => {
+                // The assertion item's label names the block around the
+                // assertion and its actions (§9.3.5, §16.3, §16.14).
+                let inner = node.child_node(NAME).map_or(scope, |label| {
+                    self.declare_statement_block(scope, file, &node, Some(label))
+                });
+                self.walk_statements(inner, file, &node, None);
+            }
             Item::Bind(node) => self.binds.push(PendingBind {
                 scope,
                 file,
@@ -2918,7 +2925,7 @@ impl Builder {
         for item in node.child_nodes(BLOCK_ITEM) {
             self.declare_item(inner, file, Item::from_node(item));
         }
-        self.walk_statements(inner, file, node);
+        self.walk_statements(inner, file, node, Some(node.kind()));
         Some(symbol)
     }
 
@@ -3389,13 +3396,20 @@ impl Builder {
     /// Declares the blocks of the statements under `node`, each in a scope
     /// of its own: a named block is reached by hierarchical name, and what
     /// a block declares is not visible outside it.
+    /// `procedure` is the enclosing procedure's kind, absent for an
+    /// assertion item.
     ///
     /// The nodes still to read sit in a work list, one level of the tree
     /// per entry, and not in a stack frame per level: every node under a
     /// statement is read down to its operands, and a chain of operators is
     /// as deep as it is long.
-    pub(super) fn walk_statements(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
-        let procedure = node.kind();
+    pub(super) fn walk_statements(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        procedure: Option<SyntaxKind>,
+    ) {
         let mut levels = vec![(scope, node.children())];
         while let Some((scope, children)) = levels.last_mut() {
             let Some(child) = children.next() else {
@@ -3429,53 +3443,20 @@ impl Builder {
                 }
                 STMT => {
                     let statement = ast::Stmt::from_syntax(child.clone());
-                    let next = match statement.block_scope() {
-                        None => Some((scope, child)),
-                        Some((block, label_node)) => {
-                            let label = label_node.as_ref().and_then(path::identifier);
-                            let inner = self.new_scope(
-                                ScopeKind::Block,
-                                label.clone(),
-                                Some(scope),
-                                Some(block.clone()),
-                                file,
-                            );
-                            if let Some((label, label_node)) = label.as_ref().zip(label_node) {
-                                let declaration_scope = self.block_label_scope(scope);
-                                if let Some(symbol) = self.declare(
-                                    declaration_scope,
-                                    label,
-                                    SymbolKind::Scope,
-                                    label_node,
-                                    file,
-                                ) {
-                                    self.symbols[symbol].members = Some(inner);
-                                }
-                            }
-                            for item in block.child_nodes(BLOCK_ITEM) {
-                                self.declare_item(inner, file, Item::from_node(item));
-                            }
-                            Some((inner, block.clone()))
-                        }
+                    let (inner, node) = match statement.block_scope() {
+                        None => (scope, child),
+                        Some((block, label)) => (
+                            self.declare_statement_block(scope, file, block, label),
+                            block.clone(),
+                        ),
                     };
                     // A checker instantiated here (§17.3) is declared in
                     // the block it is written in: that of its label (§9.3.5)
                     // or else the block around it, with a name or without.
                     if let ast::StmtKind::CheckerInstantiation(instantiation) = statement.kind() {
-                        let declaration_scope = next.as_ref().map_or(scope, |(inner, _)| *inner);
-                        self.procedural_instantiations
-                            .insert((file, instantiation.syntax().text_range().start));
-                        let pending = self.targets.len();
-                        self.declare_item(
-                            declaration_scope,
-                            file,
-                            Item::Instantiation(instantiation.clone()),
-                        );
-                        for target in &mut self.targets[pending..] {
-                            target.procedural = Some(procedure);
-                        }
+                        self.declare_statement_checker(inner, file, instantiation, procedure);
                     }
-                    next
+                    Some((inner, node))
                 }
                 FUNCTION_DECL | TASK_DECL | CLASS_DECL => None,
                 _ => Some((scope, child)),
@@ -3483,6 +3464,67 @@ impl Builder {
             if let Some((scope, node)) = next {
                 levels.push((scope, node.children()));
             }
+        }
+    }
+
+    fn declare_statement_block(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        block: &SyntaxNode,
+        label_node: Option<SyntaxNode>,
+    ) -> ScopeId {
+        let label = label_node.as_ref().and_then(path::identifier);
+        let inner = self.new_scope(
+            ScopeKind::Block,
+            label.clone(),
+            Some(scope),
+            Some(block.clone()),
+            file,
+        );
+        if let Some((label, label_node)) = label.as_ref().zip(label_node) {
+            let declaration_scope = self.block_label_scope(scope);
+            if let Some(symbol) = self.declare(
+                declaration_scope,
+                label,
+                SymbolKind::Scope,
+                label_node,
+                file,
+            ) {
+                self.symbols[symbol].members = Some(inner);
+            }
+        }
+        for item in block.child_nodes(BLOCK_ITEM) {
+            self.declare_item(inner, file, Item::from_node(item));
+        }
+        inner
+    }
+
+    fn declare_statement_checker(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        instantiation: &ast::Instantiation,
+        procedure: Option<SyntaxKind>,
+    ) {
+        let node = instantiation.syntax();
+        self.procedural_instantiations
+            .insert((file, node.text_range().start), procedure);
+        let Some(procedure) = procedure else {
+            if let Some(target) = node.child_node(PATH_EXPR) {
+                let name = path::parse(&target).text();
+                self.error(
+                    file,
+                    target.text_range(),
+                    format!("checker `{name}` shall not be instantiated in an assertion action outside an initial or always procedure (§17.3)"),
+                );
+            }
+            return;
+        };
+        let pending = self.targets.len();
+        self.declare_item(scope, file, Item::Instantiation(instantiation.clone()));
+        for target in &mut self.targets[pending..] {
+            target.procedural = Some(procedure);
         }
     }
 
