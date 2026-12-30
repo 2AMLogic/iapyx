@@ -77,8 +77,8 @@ pub enum RegisterError {
     ReadOnlyPhase,
     /// The handle of a value change does not resolve.
     Handle(HandleError),
-    /// The handle of a value change is of a scope or a range, which holds no
-    /// value.
+    /// The handle of a value change is of a scope, a range or a selection
+    /// with unpacked dimensions, which holds no value.
     NoValue,
 }
 
@@ -216,7 +216,11 @@ impl<T: Clone> Registry<T> {
                     .resolve(object)
                     .map_err(RegisterError::Handle)?
                 {
-                    object @ Handle::Object(_) => Wait::Value(object),
+                    object @ (Handle::Object(_)
+                    | Handle::Select {
+                        packed_depth: 0.., ..
+                    }
+                    | Handle::Part { .. }) => Wait::Value(object),
                     _ => return Err(RegisterError::NoValue),
                 }
             }
@@ -339,7 +343,9 @@ impl<T: Clone> Registry<T> {
     }
 
     /// Makes due the value-change callbacks of `object`, after those already
-    /// due. They stay registered.
+    /// due. They stay registered. Only those of this very handle are taken:
+    /// an element or a bit of an object is a handle of its own, and the
+    /// caller names each one that changed.
     pub fn value_changed(&mut self, object: Handle) {
         if let Some(callbacks) = self.values.get(&object) {
             self.due.extend(callbacks);

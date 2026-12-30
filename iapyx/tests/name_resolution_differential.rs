@@ -9021,6 +9021,73 @@ fn a_new_as_a_return_value_or_an_argument_is_refused_at_syntax_by_the_references
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A typed constructor call is a `class_new` (IEEE 1800-2017 A.2.4), which
+/// is no `primary` (A.8.4) and no `method_call_root` (A.8.2), so no member,
+/// method or select follows it. Both references agree.
+#[test]
+fn a_suffix_after_a_class_new_is_refused_at_syntax_by_the_references() {
+    let work = Scratch::new("iapyx-names", "new-suffix");
+    let references = references();
+    let classes = "class B; function new(); endfunction endclass\n\
+         class C extends B; int a; int q[4]; function int f(); return 1; endfunction endclass\n";
+    let programs = [
+        ("property", "int i; initial i = C::new().a;", Some('.')),
+        ("method", "int i; initial i = C::new().f();", Some('.')),
+        ("method_statement", "initial C::new().f();", Some('.')),
+        ("write", "initial C::new().a = 1;", Some('.')),
+        ("select", "int i; initial i = C::new()[0];", Some('[')),
+        (
+            "base_constructor",
+            "class D extends C; function new(); super.new().a = 1; endfunction endclass",
+            Some('.'),
+        ),
+        (
+            "type_parameter",
+            "class G #(type T = C); function int g(); return T::new().a; endfunction endclass G g;",
+            Some('.'),
+        ),
+        (
+            "no_suffix",
+            "C c; initial begin c = C::new; c = C::new(); end",
+            None,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (index, (name, body, suffix)) in programs.into_iter().enumerate() {
+        let program = format!("{classes}module top; {body} endmodule\n");
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &program).expect("the source");
+        let parsed = Language::SystemVerilog.parse(&program);
+        let agrees = match suffix {
+            Some(token) => matches!(parsed.diagnostics(), [error]
+                if parsed.syntax().text_at(error.range) == token.to_string()
+                    && error.message.contains("cannot follow a class `new`")),
+            None => parsed.is_ok(),
+        };
+        if !agrees {
+            failures.push(format!("{name}: iapyx {}", parsed.render("top.sv")));
+        }
+        let expected: &[&str] = if suffix.is_some() {
+            &["syntax error"]
+        } else {
+            &[]
+        };
+        for (simulator, _path, version) in &references {
+            // Icarus Verilog 13.0 aborts in code generation on the class
+            // handle of the accepted program, so Verilator judges it alone.
+            let reference = match *simulator {
+                "iverilog" if suffix.is_none() => continue,
+                "iverilog" => iverilog(&source, work.path(), index),
+                _ => verilator(&source),
+            };
+            if !verdict_as_expected(&reference, expected) {
+                failures.push(format!("{name}: {simulator} {version} {reference:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A member is read through `.` after an instance or a value (IEEE 1800
 /// §6.18, §6.19, §7.2, §8.7, §23.6), never after a name that denotes a
 /// type or a class. Verilator 5.054 is the one reference: Icarus Verilog

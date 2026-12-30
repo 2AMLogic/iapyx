@@ -476,3 +476,58 @@ fn the_probe_replays_as_icarus_records_it_but_for_the_ties() {
     }
     assert_eq!(replay(), expected);
 }
+
+#[test]
+fn words_parts_and_bits_have_handles_and_value_changes() {
+    let text = read("tools/vpi-index/top.v");
+    let tree = iapyx_syntax::Language::SystemVerilog.parse(&text);
+    let source = SourceFile::with_source(tree, SourceUnit::file("top.v", Arc::from(text)));
+    let elaborated = elaborate(vec![source], None);
+    let lookup = Lookup::new(&elaborated.design);
+    let top = lookup.find(None, "top");
+    let relative = |name| lookup.find(top, name).unwrap();
+    let grid = relative("grid");
+    let word = lookup.multi_index(grid, &[1, 0]).unwrap();
+    let bit = lookup.index(word, 0).unwrap();
+
+    // Register by full name and deliver through another lookup route. The
+    // grid slice, word and bit have the same flat offset at different depths.
+    let selections = [
+        ("top.grid[1][0]", lookup.parent(bit).unwrap()),
+        ("top.grid[1][0][1:0]", relative("grid[1][0][1:0]")),
+        ("top.grid[1][0][0]", bit),
+        (
+            "top.packed2[0]",
+            lookup.index(relative("packed2"), 0).unwrap(),
+        ),
+        ("top.wbus[5:2]", relative("wbus[5:2]")),
+        ("top.wbus[0]", lookup.index(relative("wbus"), 0).unwrap()),
+    ];
+    let mut registry = Reg::new();
+    let held = selections.map(|(name, changed)| {
+        let (_, token) = object(&mut registry, &lookup, name);
+        assert_eq!(registry.handles().resolve(token), Ok(changed), "{name}");
+        assert_eq!(registry.handles_mut().object(changed), token, "{name}");
+        let callback = add(&mut registry, Trigger::ValueChange(token), name);
+        (name, changed, callback)
+    });
+    for (name, changed, callback) in held {
+        registry.value_changed(changed);
+        assert_eq!(drain(&mut registry), [name]);
+        assert_eq!(registry.remove(callback), Ok(Removal::Removed));
+        registry.value_changed(changed);
+        assert!(drain(&mut registry).is_empty());
+    }
+
+    // A slice of an array and a range hold no value.
+    let slice = lookup.index(grid, 1).unwrap();
+    let range = lookup.iterate(Some(word), Relation::Range).next().unwrap();
+    for handle in [slice, range] {
+        let token = registry.handles_mut().object(handle);
+        assert_eq!(registry.handles().resolve(token), Ok(handle));
+        assert_eq!(
+            registry.register(Trigger::ValueChange(token), "v"),
+            Err(RegisterError::NoValue)
+        );
+    }
+}

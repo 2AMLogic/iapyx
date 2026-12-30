@@ -4775,7 +4775,7 @@ impl<'s> Parser<'s> {
     fn path_from(&mut self, path_start: PathStart, attribute: bool) {
         let call = self.start(CALL);
         let mark = self.start(PATH_EXPR);
-        self.path_segments(path_start != PathStart::Name);
+        let constructs = self.path_segments(path_start != PathStart::Name);
         self.complete(mark);
         if attribute {
             self.attributes_before_args();
@@ -4794,11 +4794,29 @@ impl<'s> Parser<'s> {
             // A suffix is read after a list that closed: the `[` an argument
             // left open is not a select of the result.
             if self.is_sv() && closed {
+                if constructs && (self.at(DOT) || self.at_select()) {
+                    self.constructor_suffix_error();
+                }
                 self.call_suffixes(call);
             }
         } else {
             self.events.remove(call);
         }
+    }
+
+    /// A typed constructor call is a `class_new` (§A.2.4), which is no
+    /// `primary` (§A.8.4) and no `method_call_root` (§A.8.2): no member,
+    /// method or select follows it. The suffix is still read, so the parser
+    /// goes on to the rest of the file.
+    fn constructor_suffix_error(&mut self) {
+        let what = if self.at(DOT) { "member" } else { "select" };
+        self.diagnostics.push(Diagnostic::error(
+            self.range(),
+            format!(
+                "a {what} cannot follow a class `new`: assign the object to a variable and \
+                 read the {what} from it"
+            ),
+        ));
     }
 
     /// The member, the method call and the select that may follow the
@@ -4878,7 +4896,10 @@ impl<'s> Parser<'s> {
     /// Verilog-2005 a `.` continues a hierarchy alone, whose names but the
     /// last take one index (IEEE 1364-2005 A.9.3): a part-select is
     /// reported at its `[` and kept in the tree.
-    fn path_segments(&mut self, system: bool) {
+    ///
+    /// Returns whether the path ends in the `new` of a constructor, `C::new`
+    /// or `super.new`.
+    fn path_segments(&mut self, system: bool) -> bool {
         let mut special = system
             || self.at_any(&[KW_this, KW_super])
             || (self.is_sv() && self.at(KW_local) && self.nth(1) == COLON2);
@@ -4920,12 +4941,14 @@ impl<'s> Parser<'s> {
                 && ((dot && is_array_method_keyword(self.kind()))
                     || (self.at(KW_new) && (!dot || segment == KW_super)))
             {
+                let constructs = self.at(KW_new);
                 self.path_name(true);
-                break;
+                return constructs;
             }
             special = (dot && segment == KW_this && self.at(KW_super))
                 || (!dot && segment == KW_local && self.at_any(&[KW_this, KW_super]));
         }
+        false
     }
 
     /// `{a, b}` or `{n{a}}`: a concatenation or a replication (§5.1.10,

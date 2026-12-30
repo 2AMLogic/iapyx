@@ -1,0 +1,127 @@
+make_value_change: sorry: I cannot callback values on type code=49
+make_value_change: sorry: I cannot callback values on type code=37
+? mem[3]
+mem[3]: vpiMemoryWord size=8 vector=0 signed=0 name=mem[3] full=top.mem[3] parent=top.mem left=7 right=0 ranges=
+? mem[0]
+mem[0]: vpiMemoryWord size=8 vector=0 signed=0 name=mem[0] full=top.mem[0] parent=top.mem left=7 right=0 ranges=
+? mem[4]
+mem[4]: null
+? mem[-1]
+mem[-1]: null
+? mem[3][7]
+mem[3][7]: null
+? mem[3][8]
+mem[3][8]: null
+? mem[3][7][0]
+mem[3][7][0]: null
+? grid[1]
+grid[1]: null
+? grid[1][2]
+grid[1][2]: null
+? grid[2][3][1]
+grid[2][3][1]: null
+? grid[0][0]
+grid[0][0]: null
+? grid[1][4]
+grid[1][4]: null
+? flags[3]
+flags[3]: null
+? flags[4]
+flags[4]: null
+? cells[1]
+cells[1]: null
+? cells[1][0]
+cells[1][0]: null
+? mixed[-2]
+mixed[-2]: null
+? mixed[2][7]
+mixed[2][7]: null
+? mixed[3]
+mixed[3]: null
+? mixed[-3]
+mixed[-3]: null
+? bus[7]
+bus[7]: null
+? bus[0]
+bus[0]: null
+? bus[8]
+bus[8]: null
+? bus[-1]
+bus[-1]: null
+? asc[0]
+asc[0]: null
+? asc[7]
+asc[7]: null
+? asc[8]
+asc[8]: null
+? asc[-1]
+asc[-1]: null
+? neg[-2]
+neg[-2]: null
+? neg[2]
+neg[2]: null
+? neg[-3]
+neg[-3]: null
+? neg[3]
+neg[3]: null
+? packed2[1]
+packed2[1]: null
+? packed2[1][3]
+packed2[1][3]: null
+? packed2[4]
+packed2[4]: null
+? scalar[0]
+scalar[0]: null
+? words[1]
+words[1]: null
+? words[1][31]
+words[1][31]: null
+? wbus[7]
+wbus[7]: null
+? wmem[1]
+wmem[1]: vpiNet size=4 vector=1 signed=0 name=wmem[1] full=top.wmem[1] parent=top.wmem left=7 right=4 ranges=
+? wmem[1][4]
+wmem[1][4]: null
+? bus[5:2]
+bus[5:2]: null
+? bus[2:5]
+bus[2:5]: null
+? bus[9:6]
+bus[9:6]: null
+? bus[1:-1]
+bus[1:-1]: null
+? asc[2:5]
+asc[2:5]: null
+? asc[5:2]
+asc[5:2]: null
+? asc[6:9]
+asc[6:9]: null
+? wbus[5:2]
+wbus[5:2]: null
+? mem[3][5:2]
+mem[3][5:2]: null
+? packed2[2:1]
+packed2[2:1]: null
+by_index mem 3: vpiMemoryWord size=8 vector=0 signed=0 name=mem[3] full=top.mem[3] parent=top.mem left=7 right=0 ranges=
+by_index mem 4: null
+by_index grid 1: null
+by_index grid 1 2: null
+by_index grid 1 2 0: null
+by_index bus 7: vpiRegBit size=1 vector=0 signed=0 name=bus[7] full=top.bus[7] parent=top.bus left=- right=- ranges=
+by_index bus 8: null
+by_index scalar 0: null
+by_index wbus 7: vpiNetBit size=1 vector=0 signed=0 name=wbus[7] full=top.wbus[7] parent=top.wbus left=- right=- ranges=
+by_index wmem 1 4: vpiNetBit size=1 vector=0 signed=0 name=wmem[1][4] full=top.wmem[1][4] parent=top.wmem[1] left=- right=- ranges=
+by_multi_index grid 1 2: unsupported
+by_multi_index grid 1 2 0: unsupported
+watch mem[3]: registered
+watch bus[7]: refused
+watch bus[2]: refused
+watch bus[5:2]: refused
+watch wbus[5]: refused
+watch bus 7 by index: refused
+watch wbus 5 by index: refused
+changed mem[3]
+changed mem[3]
+./top.v:27: $finish called at 2 (1s)
+exit 0
