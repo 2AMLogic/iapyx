@@ -231,8 +231,7 @@ fn a_cycle_delayed_drive_in_a_final_procedure_is_refused_as_the_references_refus
         .diagnostics
         .iter()
         .find(|diagnostic| {
-            diagnostic.code == Code::Timing
-                && diagnostic.message.contains("a `final` procedure")
+            diagnostic.code == Code::Timing && diagnostic.message.contains("a `final` procedure")
         })
         .unwrap_or_else(|| panic!("the cycle delay is not refused: {}", found.render()));
     assert_eq!(
