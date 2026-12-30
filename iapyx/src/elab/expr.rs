@@ -351,10 +351,7 @@ impl Elaborator<'_> {
                 self.unsupported(Section::SystemCalls, loc, "a select of a system name");
                 return self.unread_expr(loc);
             }
-            let name = segments
-                .first()
-                .map_or("", |name| name.strip_prefix('$').unwrap_or(name));
-            return self.system_call(ctx, name, Vec::new(), loc, false);
+            return self.call(ctx, node, CallSite::Value);
         }
         let Some(name) = segments.first() else {
             self.unsupported(Section::Expressions, loc, "an empty name");
@@ -631,74 +628,35 @@ impl Elaborator<'_> {
     /// hierarchy, `u.f(1)`, is held until its path names the task or the
     /// function it calls, and is the expression that waits. `site` is where
     /// the call is written.
-    fn call(&mut self, ctx: Ctx, node: &SyntaxNode, site: CallSite) -> ExprId {
-        let call = ast::Call::from_syntax(node.clone());
+    pub(super) fn call(&mut self, ctx: Ctx, node: &SyntaxNode, site: CallSite) -> ExprId {
+        let call = ast::Call::cast(node.clone());
         let loc = self.loc(node);
-        let Some(callee) = call.callee() else {
+        let Some(callee) = call
+            .as_ref()
+            .and_then(ast::Call::callee)
+            .or_else(|| ast::PathExpr::cast(node.clone()))
+        else {
             self.unsupported(Section::Expressions, loc, "a call");
             return self.unread_expr(loc);
         };
-        let path: String = callee.segments().collect::<Vec<String>>().join(".");
-        if callee.is_system() && !matches!(callee.name(), Some("$unit" | "$root")) {
-            let name = path.strip_prefix('$').unwrap_or(&path);
-            let mut args = Vec::new();
-            let list = call.args();
-            // Only a callee written as a bare identifier can be a system
-            // task or function that reads a slot left empty.
-            let bare = callee
-                .syntax()
-                .descendant_tokens()
-                .filter(|token| !token.is_trivia())
-                .nth(1)
-                .is_none();
-            let omits = list.as_ref().is_some_and(|list| {
-                list.trailing_comma().is_some() || list.args().any(|arg| arg.is_empty())
-            });
-            if !bare && omits {
-                self.error(
-                    Code::Call,
-                    loc,
-                    format!(
-                        "an argument of a call of `{path}`, which is not a bare system \
-                         identifier, cannot be left out"
-                    ),
-                );
-                return self.unread_expr(loc);
-            }
-            for arg in list.iter().flat_map(|list| list.args()) {
-                let arg_loc = self.loc(arg.syntax());
-                if arg.is_empty() {
-                    args.push(self.omitted_argument(arg_loc));
-                    continue;
-                }
-                if arg.name().is_some() {
-                    self.unsupported(Section::SvExpressions, arg_loc, "a named argument");
-                }
-                match arg.expr() {
-                    Some(written) => {
-                        let position = args.len();
-                        args.push(self.system_call_argument(ctx, name, &written, position));
-                    }
-                    None => {
-                        self.unsupported(Section::SvExpressions, arg_loc, "an argument");
-                        args.push(self.unread_expr(arg_loc));
-                    }
-                }
-            }
-            // A comma that ends the list leaves one more argument out.
-            if let Some(comma) = list.and_then(|list| list.trailing_comma()) {
-                let comma_loc = self.token_loc(&comma);
-                args.push(self.omitted_argument(comma_loc));
-            }
-            // A system call under `void'` is read for its value, which a
-            // system task does not give.
-            return self.system_call(ctx, name, args, loc, site == CallSite::Statement);
+        let list = call.as_ref().and_then(ast::Call::args);
+        let name = callee.name().unwrap_or_default();
+        let system = callee.is_system() && !matches!(name, "$unit" | "$root");
+        if let Err(error) = crate::body_rules::check_call_syntax(&callee, call.as_ref()) {
+            self.refuse_call(self.range(error.range), error.message);
+            return self.unread_expr(loc);
         }
-        // A name a scope qualifies: `$unit` or a `::` scope is not read. A
-        // name through the hierarchy names the task or the function it
-        // calls once every scope is lowered (IEEE 1364-2005 §10.2.2, §12.5;
-        // IEEE 1800-2017 §13.5, §23.6).
-        if path.starts_with("$unit") || path.contains("::") {
+        if system {
+            return self.system_call(ctx, name, list, loc, site);
+        }
+        let verilog_2005 = !node.language().is_systemverilog();
+        if name == "$unit"
+            || callee
+                .syntax()
+                .children_with_tokens()
+                .any(|child| child.kind() == COLON2)
+        {
+            let path = callee.segments().collect::<Vec<_>>().join(".");
             self.unsupported(
                 Section::TasksFunctions,
                 loc,
@@ -706,20 +664,49 @@ impl Elaborator<'_> {
             );
             return self.unread_expr(loc);
         }
-        if path.contains('.') || path.starts_with("$root") {
-            let verilog_2005 = !node.language().is_systemverilog();
-            let id = self.call_through_hierarchy(
-                ctx,
-                callee.syntax(),
-                call.args(),
-                loc,
-                site,
-                verilog_2005,
-            );
-            return id;
+        if callee.segments().nth(1).is_some() || name == "$root" {
+            return self.call_through_hierarchy(ctx, callee.syntax(), call, loc, site);
         }
-        let verilog_2005 = !node.language().is_systemverilog();
-        self.user_call(ctx, &path, call.args(), loc, site, verilog_2005)
+        if node.child_node(WITH_CLAUSE).is_some() {
+            self.unsupported(
+                Section::TasksFunctions,
+                loc,
+                "a method call with a `with` clause",
+            );
+            return self.unread_expr(loc);
+        }
+        self.user_call(ctx, name, list, loc, site, verilog_2005)
+    }
+
+    /// Lower each actual in its written slot, including a final empty slot.
+    fn system_actuals(&mut self, ctx: Ctx, name: &str, list: Option<ast::ArgList>) -> Vec<ExprId> {
+        let mut args = Vec::new();
+        for arg in list.iter().flat_map(|list| list.args()) {
+            let arg_loc = self.loc(arg.syntax());
+            if arg.is_empty() {
+                args.push(self.omitted_argument(arg_loc));
+                continue;
+            }
+            if arg.name().is_some() {
+                self.unsupported(Section::SvExpressions, arg_loc, "a named argument");
+            }
+            match arg.expr() {
+                Some(written) => {
+                    let position = args.len();
+                    args.push(self.system_call_argument(ctx, name, &written, position));
+                }
+                None => {
+                    self.unsupported(Section::SvExpressions, arg_loc, "an argument");
+                    args.push(self.unread_expr(arg_loc));
+                }
+            }
+        }
+        // A comma that ends the list leaves one more argument out.
+        if let Some(comma) = list.and_then(|list| list.trailing_comma()) {
+            let comma_loc = self.token_loc(&comma);
+            args.push(self.omitted_argument(comma_loc));
+        }
+        args
     }
 
     /// An argument a call of a system task or function leaves out,
@@ -733,15 +720,21 @@ impl Elaborator<'_> {
 
     /// Lower a system call with or without parentheses. An invalid call
     /// context gets a single diagnostic before its signature is checked.
-    pub(super) fn system_call(
+    fn system_call(
         &mut self,
         ctx: Ctx,
-        name: &str,
-        args: Vec<ExprId>,
+        identifier: &str,
+        list: Option<ast::ArgList>,
         loc: Loc,
-        statement: bool,
+        site: CallSite,
     ) -> ExprId {
-        if statement && is_timing_check(name) {
+        let name = identifier.strip_prefix('$').expect("a system identifier");
+        let args = self.system_actuals(ctx, name, list);
+        let task_error = match site {
+            CallSite::Statement => None,
+            _ => crate::body_rules::system_task_in_expression(identifier),
+        };
+        if site == CallSite::Statement && is_timing_check(name) {
             self.error(
                 Code::TimingCheck,
                 loc,
@@ -750,16 +743,8 @@ impl Elaborator<'_> {
                      not as a statement (IEEE 1364-2005 clause 15; IEEE 1800 §31.2, A.7.5.1)"
                 ),
             );
-        } else if !statement && returns_no_value(name) {
-            let what = if is_system_task(name) {
-                "system task"
-            } else {
-                "system timing check"
-            };
-            self.refuse_call(
-                loc,
-                format!("`${name}` is a {what} and cannot be called in an expression"),
-            );
+        } else if let Some(message) = task_error {
+            self.refuse_call(loc, message);
         } else {
             self.check_bit_query_operand(ctx, name, &args);
             self.check_system_arguments(name, &args, loc);
@@ -827,19 +812,6 @@ impl Elaborator<'_> {
                 return;
             }
         }
-    }
-
-    /// A call whose value nothing reads: a subroutine called as a statement
-    /// (IEEE 1364-2005 §10.2.2; IEEE 1800 A.6.9) or the step of a `for`
-    /// header (IEEE 1800 A.6.8), where a task stands.
-    pub(super) fn call_statement(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
-        self.call(ctx, node, CallSite::Statement)
-    }
-
-    /// The call a cast to `void` holds as a statement (IEEE 1800 §13.4.1,
-    /// A.6.10): `void'(f(x));`.
-    pub(super) fn void_call(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
-        self.call(ctx, node, CallSite::VoidCast)
     }
 
     /// Whether an expression holds a call of a system task, or of a system

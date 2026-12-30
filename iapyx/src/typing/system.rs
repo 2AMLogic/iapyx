@@ -409,43 +409,65 @@ pub(crate) fn is_size_query(name: &str) -> bool {
     matches!(name, "bits" | "clog2") || is_array_query(name)
 }
 
-/// Whether `$bits`, `$clog2` and the array query functions are called with
-/// the arguments they take (IEEE 1800-2017 Annex A.8.2): positional, none
-/// named and none omitted; `$size` and the like take one or two, the others
-/// one. Icarus Verilog 13.0 and Verilator 5.054 refuse another form, at the
-/// call or at the named argument. `name` is the function's without its `$`.
-fn size_query_arguments(
-    name: &str,
+/// Check a system callee before lowering it to a name and a list of actuals.
+/// A system identifier is a single token (Annex A.8.2). A size query takes
+/// positional operands (§20.6–20.8); `$value$plusargs` takes both the format
+/// and the destination (§21.6).
+pub(crate) fn check_system_call_syntax(
+    callee: &ast::PathExpr,
     call: Option<&ast::Call>,
+    identifier: &str,
+) -> Result<(), Diagnostic> {
+    let list = call.and_then(ast::Call::args);
+    let omitted = list.as_ref().and_then(|list| {
+        list.args()
+            .find(|arg| arg.is_empty())
+            .map(|arg| arg.syntax().text_range())
+            .or_else(|| list.trailing_comma().map(|comma| comma.text_range()))
+    });
+    let range = call.map_or_else(
+        || callee.syntax().text_range(),
+        |call| call.syntax().text_range(),
+    );
+    if let Err(error) = BitQuery::validate_bare(callee, call, identifier) {
+        if callee.syntax().children().nth(1).is_some() && omitted.is_some() {
+            let path = callee.segments().collect::<Vec<_>>().join(".");
+            return Err(Diagnostic::error(range, format!(
+                "an argument of a call of `{path}`, which is not a bare system identifier, cannot be left out"
+            )));
+        }
+        return Err(error);
+    }
+    let name = identifier.strip_prefix('$').unwrap_or(identifier);
+    if !is_size_query(name) && name != "value$plusargs" {
+        return Ok(());
+    }
+    if let Some(slot) = omitted {
+        return Err(Diagnostic::error(
+            slot,
+            format!("an argument of the system function `{identifier}` cannot be left out"),
+        ));
+    }
+    let args: Vec<_> = list.iter().flat_map(ast::ArgList::args).collect();
+    query_arguments(name, &args, false, range)
+}
+
+/// The required positional arguments of a size query or `$value$plusargs`.
+fn query_arguments(
+    name: &str,
     args: &[ast::Arg],
+    omitted: bool,
     range: TextRange,
 ) -> Result<(), Diagnostic> {
-    // The comma of `(v,)` is an omitted argument the parser holds as a
-    // token alone, without an `ARG` node.
-    let omitted = call
-        .and_then(ast::Call::args)
-        .is_some_and(|list| list.has_trailing_comma())
-        || args.iter().any(ast::Arg::is_empty);
-    let two = matches!(
-        name,
-        "size" | "left" | "right" | "high" | "low" | "increment"
-    );
-    let count = if two {
-        args.is_empty() || args.len() > 2
-    } else {
-        args.len() != 1
+    let (arity, required) = match name {
+        "size" | "left" | "right" | "high" | "low" | "increment" => (1..=2, "one or two arguments"),
+        "value$plusargs" => (2..=2, "a format string and a destination variable"),
+        _ => (1..=1, "one argument"),
     };
-    if omitted || count {
+    if omitted || !arity.contains(&args.len()) {
         return Err(Diagnostic::error(
             range,
-            format!(
-                "`${name}` takes {}",
-                if two {
-                    "one or two arguments"
-                } else {
-                    "one argument"
-                }
-            ),
+            format!("`${name}` takes {required}"),
         ));
     }
     if let Some(named) = args.iter().find(|arg| arg.name().is_some()) {
@@ -589,9 +611,14 @@ impl BitQuery {
             .nth(1)
             .is_some()
         {
+            let kind = if name.strip_prefix('$').is_some_and(is_system_task) {
+                "task"
+            } else {
+                "function"
+            };
             return Err(Diagnostic::error(
                 node.text_range(),
-                format!("`{name}` requires a bare system function identifier"),
+                format!("`{name}` requires a bare system {kind} identifier"),
             ));
         }
         if let Some(clause) =
@@ -963,9 +990,13 @@ impl Evaluator<'_> {
             } else {
                 BitQuery::validate_bare(callee, call, written_name)
             };
-            if let Err(diagnostic) =
-                form.and_then(|()| size_query_arguments(name, call, args, range))
-            {
+            if let Err(diagnostic) = form.and_then(|()| {
+                let omitted = call
+                    .and_then(ast::Call::args)
+                    .is_some_and(|list| list.has_trailing_comma())
+                    || args.iter().any(ast::Arg::is_empty);
+                query_arguments(name, args, omitted, range)
+            }) {
                 return self.error(diagnostic.range, diagnostic.message);
             }
         }

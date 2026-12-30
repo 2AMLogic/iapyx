@@ -50429,16 +50429,20 @@ fn a_cast_to_void_as_a_statement_is_held_as_the_call() {
     let found = systemverilog(concat!(
         "module m; function int g(); return 1; endfunction endmodule\n",
         "module top;\n",
-        "  m u();\n",
+        "  m u[0:1](); int n;\n",
+        "  function int \\read] (); return 3; endfunction\n",
+        "  function automatic int run(); void'(\\read] ); return 7; endfunction\n",
+        "  localparam int HELD = run();\n",
         "  function int f(int a = 1); return a; endfunction\n",
         "  function void v(); endfunction\n",
         "  initial begin\n",
-        "    void'(f(2)); void'(f); void'(v()); void'(u.g()); void'(u.g);\n",
-        "    void'($urandom); void'($value$plusargs(\"A\"));\n",
+        "    void'(f(2)); void'(f); void'(v()); void'(u[1].g()); void'(u[0].g);\n",
+        "    void'(\\read] ); void'(\\read] ()); void'($urandom); void'($value$plusargs(\"A=%d\", n));\n",
         "  end\n",
         "endmodule\n",
     ));
     assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(parameter_value(&found, "top.HELD"), int_const(7));
     let StmtKind::Block { stmts, .. } = &stmt(&found, initial_body(&found, "top")).kind else {
         panic!("the process is a block");
     };
@@ -50457,10 +50461,12 @@ fn a_cast_to_void_as_a_statement_is_held_as_the_call() {
             "f(2)",
             "f(1)",
             "v()",
-            "u.g()",
-            "u.g()",
+            "u[1].g()",
+            "u[0].g()",
+            "\\read] ()",
+            "\\read] ()",
             "$urandom",
-            "$value$plusargs(\"A\")"
+            "$value$plusargs(\"A=%d\", n)"
         ]
     );
 }
@@ -50501,4 +50507,92 @@ fn a_cast_to_void_of_a_task_or_of_no_call_is_an_error() {
         assert_eq!(errors.len(), 1, "{statement}: {errors:?}");
         assert!(errors[0].ends_with(&message), "{statement}: {errors:?}");
     }
+}
+
+#[test]
+fn a_cast_to_void_checks_the_entire_call_and_its_required_arguments() {
+    for operand in [
+        "f[0]()",
+        "f() with (1)",
+        "u[1].g[0]()",
+        "u[1].g() with (1)",
+        "$urandom[0]()",
+        "$clog2(2) with (1)",
+        "$display.foo()",
+        "$display.foo",
+        "$value$plusargs(\"A\")",
+        "$value$plusargs(\"A=%d\",)",
+        "$clog2()",
+        "$clog2",
+        "$value$plusargs(\"A=%d\", n, n)",
+    ] {
+        let program = format!(
+            "module m; function int g(); return 1; endfunction endmodule\n\
+             module top; m u[0:1](); int n; function int f(); return 2; endfunction\n\
+             initial void'({operand}); endmodule"
+        );
+        let found = systemverilog(&program);
+        let [error] = &found.diagnostics[..] else {
+            panic!(
+                "{operand}: expected one diagnostic, got {:?}",
+                found.diagnostics
+            );
+        };
+        assert_eq!(error.code, Code::Call, "{operand}: {}", found.render());
+        assert_eq!(error.severity, Severity::Error);
+    }
+}
+
+#[test]
+fn a_cast_to_void_in_a_function_reports_the_same_error_at_each_kind_of_call_site() {
+    for (operand, message) in [
+        (
+            "$display(1)",
+            "`$display` is a system task and cannot be called in an expression",
+        ),
+        (
+            "$display",
+            "`$display` is a system task and cannot be called in an expression",
+        ),
+        (
+            "$setup(1)",
+            "`$setup` is a system timing check and cannot be called in an expression",
+        ),
+        ("$clog2", "`$clog2` takes one argument"),
+        (
+            "$value$plusargs(\"A\")",
+            "`$value$plusargs` takes a format string and a destination variable",
+        ),
+        (
+            "x + 1",
+            "a cast to `void` as a statement takes a call of a function or of a method",
+        ),
+    ] {
+        for calls in [
+            "initial void'(g(2));",
+            "localparam P = g(1);",
+            "localparam P = g(1); initial void'(g(2));",
+        ] {
+            let program = format!(
+                "module top;\nfunction automatic int g(int x);\nvoid'({operand});\n\
+                 return x; endfunction\n{calls}\nendmodule"
+            );
+            let found = systemverilog(&program);
+            assert_eq!(
+                errors_of(&found),
+                [format!("top.sv:3:7: {message}")],
+                "{calls}: {}",
+                found.render()
+            );
+            assert_ne!(found.diagnostics[0].code, Code::Unsupported);
+        }
+    }
+    // Only name resolution can tell whether a bare identifier calls a function.
+    let found = systemverilog(
+        "module top; function automatic int g(int x); void'(x); return x; endfunction\n\
+         localparam P = g(1); initial void'(g(2)); endmodule",
+    );
+    let errors = errors_of(&found);
+    assert_eq!(errors.len(), 1, "{}", found.render());
+    assert!(errors[0].contains("`x`"), "{}", found.render());
 }

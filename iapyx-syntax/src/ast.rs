@@ -2615,6 +2615,15 @@ impl PathExpr {
         self.0.child_nodes(SELECT)
     }
 
+    /// The final segment's last select, if there is one. Selects on earlier
+    /// segments can index instance arrays in a hierarchical callee.
+    pub fn trailing_select(&self) -> Option<SyntaxNode> {
+        self.0
+            .children()
+            .last()
+            .filter(|child| child.kind() == SELECT)
+    }
+
     /// Whether the identifier is a system identifier.
     pub fn is_system(&self) -> bool {
         self.0

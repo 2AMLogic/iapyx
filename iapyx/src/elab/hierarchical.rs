@@ -100,9 +100,8 @@ enum StandsFor {
     /// §13.5, §23.6; A.9.3), with the list of its arguments where it writes
     /// one.
     Call {
-        list: Option<ast::ArgList>,
+        call: Option<ast::Call>,
         site: CallSite,
-        verilog_2005: bool,
     },
     /// A `disable` of the block or the task its path leads to (IEEE
     /// 1800-2017 §9.6.2; A.6.5): the statement, which waits for its target.
@@ -588,21 +587,11 @@ impl Elaborator<'_> {
         &mut self,
         ctx: Ctx,
         node: &SyntaxNode,
-        list: Option<ast::ArgList>,
+        call: Option<ast::Call>,
         loc: Loc,
         site: CallSite,
-        verilog_2005: bool,
     ) -> ExprId {
-        self.path_reference(
-            ctx,
-            node,
-            loc,
-            StandsFor::Call {
-                list,
-                site,
-                verilog_2005,
-            },
-        )
+        self.path_reference(ctx, node, loc, StandsFor::Call { call, site })
     }
 
     /// A `disable` whose target is a name of several parts, `disable u.b;`,
@@ -775,11 +764,12 @@ impl Elaborator<'_> {
         let held = self.deferring.is_some();
         let kind = match stands {
             StandsFor::Name { .. } => Referred::Name,
-            StandsFor::Call {
-                list,
+            StandsFor::Call { call, site } => Referred::Call(self.held_call(
+                ctx,
+                call.as_ref(),
                 site,
-                verilog_2005,
-            } => Referred::Call(self.held_call(ctx, list, site, verilog_2005)),
+                !node.language().is_systemverilog(),
+            )),
             StandsFor::Disable(stmt) => Referred::Disable(stmt),
         };
         let index = read.map(|(value, diagnostics)| IndexSelect {

@@ -23,7 +23,6 @@ use crate::design::{
     ScopeKind, Section, Sensitivity, Severity, Stmt, StmtId, StmtKind, SubroutineKind,
     TimingControl, Type,
 };
-use crate::typing::const_fn::{cast_of_no_call, void_operand, VOID_OF_NO_CALL};
 use crate::typing::data_type::DataType;
 
 impl Elaborator<'_> {
@@ -922,7 +921,7 @@ impl Elaborator<'_> {
                             assignments.push(self.assignment(ctx, &child, true));
                         } else if clause == 2 && matches!(child.kind(), CALL | MEMBER_EXPR) {
                             let call = if child.kind() == CALL {
-                                self.call_statement(ctx, &child)
+                                self.call(ctx, &child, CallSite::Statement)
                             } else {
                                 self.lower_expr(ctx, &child)
                             };
@@ -1650,86 +1649,13 @@ impl Elaborator<'_> {
     /// task or the function it calls, as a call in an expression is.
     fn task(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
         let loc = self.loc(node);
-        let statement = ast::TaskEnable::from_syntax(node.clone());
-        let verilog_2005 = !node.language().is_systemverilog();
-        let call = match statement.call() {
-            Some(call) => {
-                let system = call.callee().is_some_and(|path| path.is_system());
-                match system {
-                    true => self.call_statement(ctx, call.syntax()),
-                    false => {
-                        let name = call
-                            .callee()
-                            .map(|path| path.segments().collect::<Vec<String>>().join("."))
-                            .unwrap_or_default();
-                        if through_scope(&name) {
-                            return StmtKind::Call {
-                                call: self.call_statement(ctx, call.syntax()),
-                            };
-                        }
-                        self.user_call(
-                            ctx,
-                            &name,
-                            call.args(),
-                            loc,
-                            CallSite::Statement,
-                            verilog_2005,
-                        )
-                    }
-                }
-            }
-            // Without parentheses the whole path is read, not its first name.
-            None => match node
-                .descendant(PATH_EXPR)
-                .map(|path| {
-                    let path = ast::PathExpr::from_syntax(path);
-                    path.segments().collect::<Vec<String>>().join(".")
-                })
-                .filter(|name| !name.is_empty())
-                .as_deref()
-            {
-                Some(name) if through_scope(name) => {
-                    let path = node.descendant(PATH_EXPR).expect("the path of the name");
-                    return StmtKind::Call {
-                        call: self.scoped_call(ctx, &path, name, loc, CallSite::Statement),
-                    };
-                }
-                Some(name) => match name.strip_prefix('$') {
-                    Some(system) => self.system_call(ctx, system, Vec::new(), loc, true),
-                    None => self.user_call(ctx, name, None, loc, CallSite::Statement, verilog_2005),
-                },
-                None => {
-                    self.unsupported(Section::TasksFunctions, loc, "a call of a task");
-                    return StmtKind::Unsupported;
-                }
-            },
+        let Some(operand) = node.child_node(CALL).or_else(|| node.child_node(PATH_EXPR)) else {
+            self.unsupported(Section::TasksFunctions, loc, "a call of a task");
+            return StmtKind::Unsupported;
         };
+        let call = self.call(ctx, &operand, CallSite::Statement);
         self.refuse_task_in_function(ctx, call);
         StmtKind::Call { call }
-    }
-
-    /// A call statement written without its parentheses whose name reaches
-    /// through a scope or the hierarchy, `u.t;`. One through `$unit` or a
-    /// `::` scope is not read; one through a hierarchy is held as a call in
-    /// an expression is.
-    fn scoped_call(
-        &mut self,
-        ctx: Ctx,
-        path: &SyntaxNode,
-        name: &str,
-        loc: Loc,
-        site: CallSite,
-    ) -> ExprId {
-        if name.starts_with("$unit") || name.contains("::") {
-            self.unsupported(
-                Section::TasksFunctions,
-                loc,
-                &format!("a call of a task or a function through a scope, `{name}`"),
-            );
-            return self.unread_expr(loc);
-        }
-        let verilog_2005 = !path.language().is_systemverilog();
-        self.call_through_hierarchy(ctx, path, None, loc, site, verilog_2005)
     }
 
     /// An expression written as a statement. The one held is a cast to
@@ -1737,34 +1663,21 @@ impl Elaborator<'_> {
     /// is the call, its value done without: `void'(f(x));`, `void'(f);`
     /// and `void'($urandom);`.
     fn expr_statement(&mut self, ctx: Ctx, statement: &ast::ExprStmt, loc: Loc) -> StmtKind {
-        if let Some(range) = cast_of_no_call(statement) {
-            let loc = self.range(range);
-            self.error(Code::Call, loc, VOID_OF_NO_CALL.to_owned());
-            return StmtKind::Unsupported;
-        }
-        let Some(operand) = void_operand(statement) else {
-            self.unsupported(Section::SvStatements, loc, "an expression statement");
-            return StmtKind::Unsupported;
-        };
-        let call = match ast::expr_kind(operand.clone()) {
-            Some(ast::ExprKind::Call(call)) => self.void_call(ctx, call.syntax()),
-            Some(ast::ExprKind::Path(path)) => {
-                let name = path.segments().collect::<Vec<String>>().join(".");
-                let loc = self.loc(&operand);
-                if through_scope(&name) {
-                    self.scoped_call(ctx, &operand, &name, loc, CallSite::VoidCast)
-                } else if let Some(system) = name.strip_prefix('$') {
-                    self.system_call(ctx, system, Vec::new(), loc, false)
-                } else {
-                    self.user_call(ctx, &name, None, loc, CallSite::VoidCast, false)
+        match crate::body_rules::void_operand(statement) {
+            Ok(Some(operand @ (ast::ExprKind::Call(_) | ast::ExprKind::Path(_)))) => {
+                StmtKind::Call {
+                    call: self.call(ctx, operand.syntax(), CallSite::VoidCast),
                 }
+            }
+            Err(error) => {
+                self.refuse_call(self.range(error.range), error.message);
+                StmtKind::Unsupported
             }
             _ => {
                 self.unsupported(Section::SvStatements, loc, "an expression statement");
-                return StmtKind::Unsupported;
+                StmtKind::Unsupported
             }
-        };
-        StmtKind::Call { call }
+        }
     }
 
     // ---- parts of statements --------------------------------------------
@@ -2196,10 +2109,4 @@ fn assignment_operator(node: &SyntaxNode) -> Option<SyntaxToken> {
                     }
                 })
         })
-}
-
-/// Whether a called name is qualified by a scope or reaches through the
-/// hierarchy, so that no declaration of the calling scope gives it.
-fn through_scope(path: &str) -> bool {
-    path.starts_with("$unit") || path.starts_with("$root") || path.contains('.')
 }

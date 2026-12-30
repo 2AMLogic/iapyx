@@ -283,7 +283,7 @@ pub(crate) struct Elaborator<'a> {
     /// typing query neither as one to report again nor as one to hold back
     /// the rest of what the layer found.
     reversed_part_selects: std::collections::HashSet<Loc>,
-    /// Where each call of a task that stands where a task cannot begins
+    /// Where lowering refused a call or the operand of a void cast
     /// ([`Self::refuse_call`]): it is one error, from the constant
     /// evaluator, which can report the name alone, or from the lowering,
     /// whichever reads the call first.
@@ -563,7 +563,7 @@ impl Elaborator<'_> {
         self.report(Diagnostic::error(code, loc, message));
     }
 
-    /// Reports a call of a task that stands where a task cannot, once: a
+    /// Reports an invalid call or operand of a void cast once. A
     /// constant expression that reads the same call, in a parameter or in
     /// the body of a function both a parameter and a process call, can
     /// report it as well, before or after.

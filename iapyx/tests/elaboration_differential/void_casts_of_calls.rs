@@ -9,10 +9,11 @@ use super::*;
 /// refuse a system task and an operator expression.
 #[test]
 fn a_cast_to_void_calls_the_function_and_refuses_what_the_references_refuse() {
-    const HEAD: &str = "module m; function void g(); $display(\"%m\"); endfunction endmodule\n\
-        module top; m u(); int n;\n\
+    const HEAD: &str = "module m; int calls; function int g(); calls = calls + 1; return calls; endfunction endmodule\n\
+        module top; m u[0:1](); int n;\n\
         function int f(int a); n = a; return a; endfunction\n\
         function void v(); n = 9; endfunction\n\
+        function int \\read] (); n = n + 1; return n; endfunction\n\
         function int k(); n = 7; return 1; endfunction\n";
     let work = Scratch::new("iapyx-elab", "void-casts");
     let path = work.path().join("top.sv");
@@ -22,7 +23,10 @@ fn a_cast_to_void_calls_the_function_and_refuses_what_the_references_refuse() {
     };
 
     let program = format!(
-        "{HEAD}initial begin void'(f(3)); $display(n); void'(k); $display(n); end\nendmodule\n"
+        "{HEAD}initial begin void'(f(3)); $display(n); void'(k); $display(n);\n\
+         void'(\\read] ); void'(\\read] ());\n\
+         void'(u[1].g); void'(u[1].g()); $display(\"%0d %0d\", n, u[1].calls);\n\
+         void'($value$plusargs(\"A=%d\", n)); end\nendmodule\n"
     );
     assert!(errors_without_notes(&program, Language::SystemVerilog)
         .unwrap()
@@ -30,8 +34,7 @@ fn a_cast_to_void_calls_the_function_and_refuses_what_the_references_refuse() {
     fs::write(&path, &program).unwrap();
     for (simulator, _, version) in references() {
         let output = run(simulator).unwrap_or_else(|error| panic!("{version}: {error}"));
-        let values: Vec<_> = lines(&output).iter().map(|l| l.trim().to_owned()).collect();
-        assert_eq!(values, ["3", "7"], "{version}: {output}");
+        assert_eq!(lines(&output), ["3", "7", "9 2"], "{version}: {output}");
     }
 
     let program = format!("{HEAD}initial begin void'(v()); $display(n); end\nendmodule\n");
@@ -63,7 +66,31 @@ fn a_cast_to_void_calls_the_function_and_refuses_what_the_references_refuse() {
         assert_eq!(lines(&output), ["ran"], "{version}: {output}");
     }
 
-    for statement in ["void'($display(1));", "void'(n + 1);"] {
+    let program = format!(
+        "{HEAD}initial begin void'(k() with (1)); void'(u[1].g() with (1)); \
+         $display(\"%0d %0d\", n, u[1].calls); end\nendmodule\n"
+    );
+    assert_eq!(errors_without_notes(&program, Language::SystemVerilog).unwrap().len(), 2);
+    fs::write(&path, &program).unwrap();
+    for (simulator, _, version) in references() {
+        let result = run(simulator);
+        if simulator == "iverilog" {
+            assert!(result.is_err(), "{version}: {result:?}");
+        } else {
+            assert_eq!(lines(&result.unwrap()), ["7 1"], "{version}");
+        }
+    }
+
+    for statement in [
+        "void'($display(1));",
+        "void'(n + 1);",
+        "void'(k[0]());",
+        "void'($urandom[0]());",
+        "void'($clog2(2) with (1));",
+        "void'($display.foo());",
+        "void'($value$plusargs(\"A\"));",
+        "void'($clog2());",
+    ] {
         let program = format!("{HEAD}initial {statement}\nendmodule\n");
         assert_eq!(
             errors_without_notes(&program, Language::SystemVerilog)

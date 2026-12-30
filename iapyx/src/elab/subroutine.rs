@@ -64,6 +64,7 @@ pub(crate) enum CallSite {
 #[derive(Clone, Debug)]
 pub(super) struct HeldCall {
     actuals: Vec<Actual>,
+    with_clause: Option<Loc>,
     site: CallSite,
     verilog_2005: bool,
     in_function: bool,
@@ -1708,7 +1709,7 @@ impl Elaborator<'_> {
     /// returns its result through hides its own name in its body, and a
     /// call of it there still names the function. A name that declares
     /// something else, or nothing, is an error at the name.
-    fn callee(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<SubroutineId> {
+    fn callee(&self, ctx: Ctx, name: &str) -> Result<SubroutineId, String> {
         let key = identifier_key(name);
         let mut scope = Some(ctx.scope);
         while let Some(id) = scope {
@@ -1717,7 +1718,7 @@ impl Elaborator<'_> {
                 .get(&id)
                 .and_then(|names| names.get(key))
             {
-                return Some(*subroutine);
+                return Ok(*subroutine);
             }
             if let Some(object) = self.design().lookup(id, name) {
                 let returns = self.design().subroutines().iter().any(|subroutine| {
@@ -1728,9 +1729,7 @@ impl Elaborator<'_> {
                         )
                 });
                 if !returns {
-                    let message = self.object_not_callable(object, name);
-                    self.error(Code::Undeclared, loc, message);
-                    return None;
+                    return Err(self.object_not_callable(object, name));
                 }
             } else if let Some(kind) = self
                 .non_value_names
@@ -1755,13 +1754,11 @@ impl Elaborator<'_> {
                     }
                     NonValueName::Subroutine(_) => unreachable!(),
                 };
-                self.error(Code::Undeclared, loc, message);
-                return None;
+                return Err(message);
             }
             scope = self.design().scope(id).parent;
         }
-        self.error(Code::Undeclared, loc, format!("nothing declares `{name}`"));
-        None
+        Err(format!("nothing declares `{name}`"))
     }
 
     /// Why a name that is an object cannot be called; `called` is how the
@@ -1803,8 +1800,15 @@ impl Elaborator<'_> {
         site: CallSite,
         verilog_2005: bool,
     ) -> ExprId {
-        let Some(id) = self.callee(ctx, name, loc) else {
-            return self.unread_expr(loc);
+        let id = match self.callee(ctx, name) {
+            Ok(id) => id,
+            Err(message) => {
+                if site == CallSite::VoidCast {
+                    self.refused_calls.insert((loc.unit, loc.start));
+                }
+                self.error(Code::Undeclared, loc, message);
+                return self.unread_expr(loc);
+            }
         };
         self.called.insert(id);
         let actuals = self.actuals(ctx, list);
@@ -1873,12 +1877,15 @@ impl Elaborator<'_> {
     pub(super) fn held_call(
         &mut self,
         ctx: Ctx,
-        list: Option<ast::ArgList>,
+        call: Option<&ast::Call>,
         site: CallSite,
         verilog_2005: bool,
     ) -> HeldCall {
         HeldCall {
-            actuals: self.actuals(ctx, list),
+            actuals: self.actuals(ctx, call.and_then(ast::Call::args)),
+            with_clause: call
+                .and_then(|call| call.syntax().child_node(WITH_CLAUSE))
+                .map(|clause| self.loc(&clause)),
             site,
             verilog_2005,
             in_function: ctx.in_function,
@@ -1900,10 +1907,18 @@ impl Elaborator<'_> {
     ) {
         let HeldCall {
             actuals,
+            with_clause,
             site,
             verilog_2005,
             in_function,
         } = held;
+        if let Some(clause) = with_clause {
+            self.refuse_call(
+                clause,
+                format!("`{called}` does not accept a `with` clause"),
+            );
+            return;
+        }
         let loc = self.design().expr(expr).loc;
         self.called.insert(id);
         let kind = self.checked_call(id, called, actuals, loc, site, verilog_2005);
