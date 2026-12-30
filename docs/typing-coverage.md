@@ -4038,8 +4038,8 @@ in a case item. `[$:hi]` compares only against `hi` and `[lo:$]` only
 against `lo`. An unknown comparison against a finite bound still gives X.
 §11.4.13 allows `$` at one end of a range beside a finite bound at the
 other, so this crate reports `[$:$]` as an error, as slang 12.3.0 in
-IEEE 1800-2017 mode does. Verilator 5.050 instead accepts it, warning
-`INSIDETRUE`, that it is always true.
+IEEE 1800-2017 mode does. Verilator 5.054 instead warns `INSIDETRUE`,
+that it is always true, and under `-Wno-fatal` builds it and returns 1.
 
 Measured on 2026-12-30 with Icarus Verilog 13.0 and Verilator 5.054.
 Icarus reports a syntax error for the open-ended expression ranges.
@@ -4049,7 +4049,7 @@ Icarus reports a syntax error for the open-ended expression ranges.
 | `-2` and `0` in `[$:-1]`, and `3` and `2` in `[3:$]` | 1, 0, 1, 0 | Same four parameter comparisons in `known_expressions_match_both_references` |
 | `(4'd15 + 4'd1) inside {[$:4'd0]}` | 0, with a warning that the addition is widened to 32 bits | 1. The selector and finite bound both have width four, so the sum wraps to zero |
 | A `string` parameter in `[$:"bb"]` or `["bb":$]` | Rejects the unbounded endpoint | Compares the string to the finite bound in character order (§6.16) |
-| A run-time `case (x) inside` with arms `[$:-1]`, `[3:$]`, then `default`, returning 1, 2, 3 respectively | Verilator 5.050 returns 1 for −2, 0 and 3, although its stand-alone one-sided expressions distinguish these inputs | Returns 1, 3 and 2, selecting the first matching arm |
+| A run-time `case (x) inside` with arms `[$:-1]`, `[3:$]`, then `default`, returning 1, 2, 3 respectively | Returns 1 for −2, 0 and 3, although its stand-alone one-sided expressions distinguish these inputs | Returns 1, 3 and 2, selecting the first matching arm |
 
 ### An index of a string
 
