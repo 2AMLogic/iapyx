@@ -574,6 +574,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A block that declares its loop index by name declares it twice, and the declaration of the block is reported in both forms of the loop. Icarus Verilog 13.0 accepts both programs and Verilator 5.054 refuses each for a reason of its own.
 - Conditional alternatives may share a label, including directly nested conditional branches.
 - Each branch has a distinct scope, including a single unlabelled item in an `if` or `case`.
+- "A genvar shall not be referenced anywhere other than in a loop generate scheme" (§27.4): a name that reaches a `genvar` declaration from outside a loop over it is reported, in a procedure, a continuous assignment, a parameter value, a dimension or an event control, simply or through a hierarchical name. In the header and the blocks of a loop the name is the loop's own genvar or localparam. `genvar_references_and_for_loop_names_match_the_references` in `tests/name_resolution_differential.rs` holds the references to it.
 - A string-literal condition is true unless every byte is zero, so it selects an arm as a vector condition does (§5.9, §11.4.7, §27.5).
 - A block that is not elaborated is in no instance, so a hierarchical name written in it is read in none and nothing of its path is checked; the same holds in an element instantiated only in such blocks (§23.8, §27.5).
 
@@ -584,7 +585,6 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Downward lookup by an implicit name is not implemented.
 - A generate control whose constant expression cannot be evaluated reports its source location.
 - A loop index written as the target of an assignment, `initial g[1].i = 0;`, is not reported, in either form of the loop: the resolver judges no target of an assignment, `initial P = 0;` for a parameter included. Icarus Verilog 13.0 and Verilator 5.054 refuse each of the three programs.
-- A genvar referenced outside a loop generate scheme, `genvar i; initial $display(i);`, is not reported, where §27.4 says "A genvar shall not be referenced anywhere other than in a loop generate scheme". Icarus Verilog 13.0 and Verilator 5.054 refuse it.
 
 **Read by**
 
@@ -592,10 +592,12 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `declare_generate_item`
 - `loop_scope`
 - `enclosing_loop`
+- `check_genvar_references`
 
 **Tests**
 
 - `tests/name_resolution.rs::a_loop_generate_block_is_named_with_its_index`
+- `tests/name_resolution.rs::a_genvar_referenced_outside_a_loop_generate_scheme_is_reported`
 - `tests/name_resolution.rs::a_generate_block_without_iterations_cannot_be_indexed`
 - `tests/name_resolution.rs::a_name_inside_a_generate_block_is_reached_through_the_block`
 - `tests/name_resolution.rs::single_item_conditional_branches_have_distinct_scopes`
@@ -771,7 +773,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - Named blocks are scopes and names;
 - the label of a statement is a name;
-- the header of a `for` and a `foreach` declare their variables for the body
+- the header of a `for` and a `foreach` declare their variables for the body;
+- a `for` that declares no variable opens no scope, and the names of its header and of its statement are resolved where it is written (§12.7.1, §23.9).
 
 **Read by**
 
@@ -782,6 +785,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_named_block_is_a_scope_and_a_name`
 - `tests/name_resolution.rs::a_label_of_a_statement_is_a_name_a_disable_uses`
 - `tests/name_resolution.rs::a_for_loop_header_declares_its_variables_for_its_body`
+- `tests/name_resolution.rs::the_names_of_a_for_loop_that_declares_no_variable_are_resolved`
 
 ### §13
 

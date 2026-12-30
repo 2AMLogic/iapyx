@@ -24,8 +24,8 @@ use super::symbol::{
     SymbolKind, WildcardImport,
 };
 use super::{
-    builtin, path, resolve, Design, Diagnostic, ElementId, FileId, InstanceId, Reference, ScopeId,
-    SourceFile, SymbolId, TextRange,
+    builtin, opens_scope, path, resolve, Design, Diagnostic, ElementId, FileId, InstanceId,
+    Reference, ScopeId, SourceFile, SymbolId, TextRange,
 };
 use crate::connections::Matches;
 use crate::elab::plan;
@@ -3347,13 +3347,7 @@ impl Builder {
             let scope = *scope;
             // The scope the children of `child` are read in, with `child`.
             let next = match child.kind() {
-                FOR_STMT
-                    if !child
-                        .child_node(FOR_SPEC)
-                        .is_some_and(|spec| spec.child_node(VAR_DECL).is_some()) =>
-                {
-                    Some((scope, child))
-                }
+                FOR_STMT if !opens_scope(&child) => Some((scope, child)),
                 FOR_STMT | FOREACH_STMT => {
                     let inner = self.new_scope(
                         ScopeKind::Block,

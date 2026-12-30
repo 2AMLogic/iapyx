@@ -20286,3 +20286,65 @@ fn randomize_disagreements_with_verilator_follow_the_standard() {
         ],
     );
 }
+
+/// "A genvar shall not be referenced anywhere other than in a loop generate
+/// scheme" (IEEE 1800 §27.4), and the names of a `for` statement that
+/// declares no variable are resolved (§12.7.1, §23.9). These are programs
+/// all three refuse and programs all three elaborate.
+#[test]
+fn genvar_references_and_for_loop_names_match_the_references() {
+    let outside = "`i` is a genvar, which shall not be referenced outside";
+    let outside_message: &[&str] = &[outside];
+    let refused = |name, program| Typed {
+        name,
+        program,
+        iverilog: "Unable to",
+        verilator: "Genvar 'i' used outside generate for loop",
+        ours: outside_message,
+    };
+    check_typed(
+        "genvar-references",
+        &[
+            refused(
+                "a_system_task_argument",
+                "module top; genvar i; initial $display(i); endmodule\n",
+            ),
+            refused(
+                "a_continuous_assignment",
+                "module top; genvar i; wire [31:0] x; assign x = i; endmodule\n",
+            ),
+            refused(
+                "a_parameter_value",
+                "module top; genvar i; localparam P = i; endmodule\n",
+            ),
+            Typed {
+                name: "the_scheme",
+                program: "module top; genvar i; for (i = 0; i < 2; i++) begin : g wire [i:0] w; initial $display(i); end endmodule\n",
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "an_undeclared_for_variable",
+                program: "module top; initial for (nope = 0; 0; ) ; endmodule\n",
+                iverilog: "nope",
+                verilator: "nope",
+                ours: &["`nope` is not declared"],
+            },
+            Typed {
+                name: "an_undeclared_name_in_a_for_statement",
+                program: "module top; integer k, s; initial for (k = 0; k < 2; k = k + 1) s = nope; endmodule\n",
+                iverilog: "nope",
+                verilator: "nope",
+                ours: &["`nope` is not declared"],
+            },
+            Typed {
+                name: "a_for_loop_over_a_declared_variable",
+                program: "module top; integer k, s; initial for (k = 0; k < 2; k = k + 1) s = k; endmodule\n",
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+        ],
+    );
+}

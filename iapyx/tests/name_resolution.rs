@@ -37266,3 +37266,81 @@ fn a_split_port_and_its_nettype_declaration_stand_in_either_order() {
         one_error(&resolve(&program), &["`i` is already declared"]);
     }
 }
+
+/// "A genvar shall not be referenced anywhere other than in a loop generate
+/// scheme" (IEEE 1800 §27.4).
+#[test]
+fn a_genvar_referenced_outside_a_loop_generate_scheme_is_reported() {
+    let report = "`i` is a genvar, which shall not be referenced outside a loop generate scheme";
+    for item in [
+        "initial $display(i);",
+        "int x; assign x = i;",
+        "localparam int P = i;",
+        "logic [i:0] x;",
+        "int x; initial x = top.i;",
+        "initial i = 0;",
+        "initial for (i = 0; 0; ) ;",
+        "int x; always @(i) x = 0;",
+        "if (1) begin : b initial $display(i); end",
+    ] {
+        let program = format!("module top;\ngenvar i;\n{item}\nendmodule\n");
+        let found = rendered(&resolve(&program));
+        assert!(
+            !found.is_empty()
+                && found
+                    .iter()
+                    .all(|line| line.starts_with("t.sv:3:") && line.contains(report)),
+            "{item}: {found:?}"
+        );
+    }
+    one_error_at(
+        "module top;\ngenvar i;\ninitial $display(i);\nendmodule\n",
+        3,
+        "i);",
+        &[report.to_owned()],
+    );
+    // In a scheme the name is the genvar, or the localparam of its block,
+    // which a hierarchical name reads too.
+    clean(&resolve(
+        "module top;\ngenvar i, j;\n\
+         for (i = 0; i < 2; i++) begin : g\n\
+           localparam int P = i;\n\
+           logic [i:0] x;\n\
+           for (j = i; j < 2; j++) begin : h initial $display(i, j); end\n\
+           if (i == 0) begin : c initial $display(i); end\n\
+         end\n\
+         initial $display(g[1].i);\n\
+         endmodule\n",
+    ));
+}
+
+/// A `for` statement that declares no variable opens no scope, and the names
+/// in its header and its statement are resolved where it is written (IEEE
+/// 1800 §12.7.1, §23.9).
+#[test]
+fn the_names_of_a_for_loop_that_declares_no_variable_are_resolved() {
+    let missing = |name: &str| format!("`{name}` is not declared");
+    for (statement, name) in [
+        ("for (nope = 0; k < 2; k++) ;", "nope"),
+        ("for (k = nope; k < 2; k++) ;", "nope"),
+        ("for (k = 0; nope < 2; k++) ;", "nope"),
+        ("for (k = 0; k < 2; nope++) ;", "nope"),
+        ("for (k = 0; k < 2; k++) k = nope;", "nope"),
+        ("for (;;) nope = 0;", "nope"),
+        ("for (k = 0; k < 2; k++) if (k) k = nope;", "nope"),
+    ] {
+        for wrapper in [
+            format!("initial {statement}"),
+            format!("initial begin {statement} end"),
+            format!("task t; {statement} endtask"),
+        ] {
+            let program = format!("module top; int k; {wrapper} endmodule\n");
+            one_error(&resolve(&program), &[&missing(name)]);
+        }
+    }
+    clean(&resolve(
+        "module top; int k, s; initial for (k = 0; k < 2; k++) s += k;\n\
+         class c; int i, s; function void f(); for (this.i = 0; i < 2; this.i++) s += i; endfunction endclass\n\
+         endmodule\n",
+    ));
+}
