@@ -9175,6 +9175,223 @@ fn type_keys_and_defaults_reach_into_unnamed_struct_members() {
 }
 
 #[test]
+fn defaults_reach_into_dynamic_arrays_and_queues() {
+    let scope = scope_of_sv(
+        "typedef struct { int d[]; int q[$]; int x; } s_t;
+         localparam int B[2][] = '{default: 3};
+         localparam int Q[2][$] = '{default: 3};
+         localparam s_t S = '{default: 5};
+         function automatic int unread();
+           int q[$] = '{1, 2};
+           int d[2][] = '{default: q.pop_back()};
+           return q.size() * 10 + d[1].size();
+         endfunction",
+    );
+    for (expression, expected) in [
+        ("B[1].size()", 0),
+        ("Q[0].size()", 0),
+        ("S.d.size()", 0),
+        ("S.q.size()", 0),
+        ("S.x", 5),
+        ("unread()", 20),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn empty_array_members_do_not_charge_a_cached_pattern_default() {
+    // One stored member fits. A second copy would exceed MAX_WIDTH.
+    for dimension in ["[$]", "[]"] {
+        for fields in [
+            format!("W saved[1]; W spare{dimension};"),
+            format!("W spare{dimension}; W saved[1];"),
+        ] {
+            let scope = scope_of_sv(&format!(
+                "typedef bit [524288:0] W;
+                 typedef struct {{ {fields} }} S;
+                 localparam S P = '{{default: 1}};"
+            ));
+            assert_eq!(eval_sv(&scope, "P.spare.size()").to_i128(), Some(0));
+            assert_eq!(eval_sv(&scope, "P.saved[0][0]").to_i128(), Some(1));
+        }
+    }
+    // Two stored members each take a copy, even on a cache hit.
+    one_error_at(
+        "typedef bit [524288:0] W;
+         typedef struct { W a[1]; W b[1]; } S;
+         localparam S P = '{default: 1};",
+        "'{default: 1}",
+        "the constant would be 1048578 bits wide",
+    );
+}
+
+#[test]
+fn defaults_through_an_empty_dimension_check_one_element() {
+    for dimension in ["[]", "[$]"] {
+        // No row is stored, so its size is no limit.
+        let scope = scope_of_sv(&format!(
+            "function automatic int count();
+               bit rows[1]{dimension}[1048577] = '{{default: 0}};
+               return rows[0].size();
+             endfunction
+             localparam bit P{dimension}[1048576][1048576] = '{{default: 0}};"
+        ));
+        assert_eq!(eval_sv(&scope, "count()").to_i128(), Some(0));
+        assert_eq!(eval_sv(&scope, "P.size()").to_i128(), Some(0));
+        one_error_at(
+            &format!(
+                "localparam string Z = \"no\";
+                 localparam int A{dimension}[1048577] = '{{default: Z}};"
+            ),
+            "Z",
+            "is a value of type `string`",
+        );
+    }
+}
+
+#[test]
+fn shared_pattern_values_keep_each_destination_queue_bound() {
+    // Matching types may differ in queue bounds (IEEE 1800-2017 §7.10).
+    let pattern_of = |fields: &str, pattern: &str| {
+        format!(
+            "typedef int Q[$];
+             function automatic int widths();
+               int src[$] = '{{10, 20, 30}};
+               struct {{ {fields} }} s = '{pattern};
+               return 10 * s.a[0].size() + s.b[0].size();
+             endfunction"
+        )
+    };
+    for fields in [
+        "int spare[][$]; int a[1][$:0]; int b[1][$:2];",
+        "int spare[][$]; int b[1][$:2]; int a[1][$:0];",
+    ] {
+        // Recursive default and type key, then copies of a replication.
+        for pattern in ["{default: src}", "{Q: src}"] {
+            let scope = scope_of_sv(&pattern_of(fields, pattern));
+            assert_eq!(
+                eval_sv(&scope, "widths()").to_i128(),
+                Some(13),
+                "{fields} {pattern}"
+            );
+        }
+    }
+    let scope = scope_of_sv(
+        "typedef int Q[$];
+         function automatic int matched(input int which);
+           int src[$] = '{10, 20, 30};
+           struct { int a[$:0]; int b[$:2]; } d = '{default: src};
+           struct { int a[$:0]; int b[$:2]; } t = '{Q: src};
+           struct { int a[$:0]; int b[$:2]; } r = '{2{src}};
+           int e[2][$:0] = '{Q: src};
+           if (which == 0) return 10 * d.a.size() + d.b.size();
+           if (which == 1) return 10 * t.a.size() + t.b.size();
+           if (which == 2) return 10 * r.a.size() + r.b.size();
+           return e[1].size();
+         endfunction
+         function automatic int once_queue();
+           int q[$][$] = '{'{1, 2, 3}, '{4}};
+           struct { int a[$:0]; int b[$:2]; } s = '{default: q.pop_front()};
+           return 100 * q.size() + 10 * s.a.size() + s.b.size();
+         endfunction",
+    );
+    for (expression, expected) in [
+        ("matched(0)", 13),
+        ("matched(1)", 13),
+        ("matched(2)", 13),
+        ("matched(3)", 1),
+        ("once_queue()", 113),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn given_and_defaulted_empty_arrays_are_bounded_together() {
+    for dimension in ["[]", "[$]"] {
+        // Two rows of 600000 empty arrays are too many, however given.
+        for pattern in ["{0: row, default: 0}", "{R: row}"] {
+            one_error_at(
+                &format!(
+                    "typedef bit R[600000]{dimension};
+                     function automatic int f();
+                       R row = '{{default: 0}};
+                       bit a[2][600000]{dimension} = '{pattern};
+                       return a[1][0].size();
+                     endfunction
+                     localparam int N = f();"
+                ),
+                &format!("'{pattern}"),
+                "the array has too many elements",
+            );
+        }
+    }
+}
+
+#[test]
+fn an_untaken_declaration_stores_no_row_of_a_default() {
+    for dimension in ["[]", "[$]"] {
+        let scope = scope_of_sv(&format!(
+            "function automatic int f();
+               if (0) begin
+                 bit a[1][1048577]{dimension} = '{{default: 0}};
+                 bit b[1048576][1048576]{dimension} = '{{default: 0}};
+               end
+               return 7;
+             endfunction"
+        ));
+        assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(7));
+    }
+}
+
+#[test]
+fn empty_arrays_a_default_would_store_are_bounded() {
+    for dimension in ["[]", "[$]"] {
+        for declaration in [
+            format!("localparam int A[1048576][1048576]{dimension} = '{{default: 0}};"),
+            format!("localparam int A[2][600000]{dimension} = '{{default: 0}};"),
+            format!(
+                "typedef struct {{ int a[600000]{dimension}; int b[600000]{dimension}; }} S;
+                 localparam S A = '{{default: 0}};"
+            ),
+        ] {
+            one_error_at(
+                &declaration,
+                "'{default: 0}",
+                "the array has too many elements",
+            );
+        }
+    }
+}
+
+#[test]
+fn defaults_through_variable_size_dimensions_are_checked() {
+    for (declaration, at, message) in [
+        (
+            "localparam string Z = \"no\"; localparam int A[2][] = '{default: Z};",
+            "Z",
+            "is a value of type `string`",
+        ),
+        (
+            "typedef struct { string s[2]; int x[]; } s_t; localparam s_t S = '{int: 1};",
+            "'{int: 1}",
+            "gives no value to member `s[0]`",
+        ),
+    ] {
+        one_error_at(declaration, at, message);
+    }
+}
+
+#[test]
 fn recursive_pattern_defaults_check_distinct_enum_declarations_in_either_order() {
     for fields in ["first_t a; second_t b;", "second_t b; first_t a;"] {
         let source = format!(

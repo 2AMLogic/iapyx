@@ -1284,7 +1284,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - a `default: value` entry of such a pattern gives no key an entry, and its value, in the element type, is what a read of a key without an entry takes;
 - each assignment-compatible value is converted to its destination type.
 - An incompatible value, including a `string` default for an integral element or member, is diagnosed at the value;
-- a type key and a `default` that match no element or member of aggregate type as a whole reach into it part by part, at every depth, and the parts of a packed value are assembled into it;
+- a type key and a `default` reach recursively into unmatched structures, fixed-size arrays, dynamic arrays and queues, and the parts of a packed value are assembled into it; a dynamic array or queue reached this way has no elements, its element type is checked once whatever the sizes inside it, and the empty arrays a value would hold are bounded in number;
 - diagnostics locate invalid counts, indices or member names, repeated names, indices or defaults, and missing values, in a nested pattern as at the top of an initializer;
 - a pattern written as an actual argument of a call, as the default value of an omitted argument, or as an argument of a method, has the type of the formal argument it is passed to (§13.5), as an initializer has the type of what it initializes
 
@@ -1320,11 +1320,15 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 **Tests**
 
 - `tests/typing_differential.rs::keyed_dynamic_patterns_against_the_pinned_references`
+- `tests/typing_differential.rs::defaults_through_variable_size_dimensions_against_the_pinned_references`
 - `tests/typing_sv.rs::indexed_dynamic_patterns_are_checked_in_untaken_statements`
 - `tests/typing_sv.rs::indexed_dynamic_patterns_resolve_a_scoped_index_and_a_scoped_type_key`
 - `tests/typing_sv.rs::indexed_patterns_size_dynamic_arrays_and_queues`
 - `tests/typing_sv.rs::indexed_dynamic_patterns_check_keys_values_and_the_final_size`
 - `tests/typing_sv.rs::indexed_dynamic_patterns_check_discarded_values_and_evaluate_defaults_once`
+- `tests/typing_sv.rs::empty_array_members_do_not_charge_a_cached_pattern_default`
+- `tests/typing_sv.rs::defaults_through_an_empty_dimension_check_one_element`
+- `tests/typing_sv.rs::empty_arrays_a_default_would_store_are_bounded`
 - `tests/typing_sv.rs::explicitly_typed_assignment_patterns_supply_their_own_context`
 - `tests/typing_sv.rs::explicitly_typed_assignment_pattern_errors_locate_the_type_or_value`
 - `tests/typing_sv.rs::typed_pattern_suffixes_read_the_constructed_value`
@@ -4435,6 +4439,13 @@ diagnostics on the same functions that iapyx evaluates. In a separate
 measurement, slang 12.3.0 in IEEE 1800-2017 mode evaluated the four
 functions to 226, 455, 0 and 239, matching iapyx.
 
+For a function local `int a[2][] = '{default: 3}`, or `[$]` in place of
+`[]`, iapyx reads `a[1].size()` as 0. Icarus Verilog 13.0 reports a syntax
+error, and Verilator 5.054 passes lint and fails to build a model. The
+differential test
+`defaults_through_variable_size_dimensions_against_the_pinned_references`
+checks all three outcomes.
+
 A dynamic array and a queue hold the elements a positional assignment
 pattern or an assignment of another array gives them (IEEE 1800-2017
 §7.5.1, §7.6, §7.10.1, §10.9), indexed from 0. `size` gives the number of
@@ -4817,8 +4828,9 @@ the value 7. A whole-entry write charges the key and the assigned value.
 A partial write or array method charges the width of the completed entry.
 
 A `default` that reaches into the elements of an associative array it does
-not take as a whole, `'{default: 3}` for `int a[2][string]`, is reported as unsupported
-at the pattern, as one that reaches into a dynamic array or a queue is;
+not take as a whole, `'{default: 3}` for `int a[2][string]`, is reported as
+unsupported at the pattern (#179). The rule that would turn the outer key
+into the inner array's missing-key value (§7.9.11) is not established.
 `'{default: '{default: 3}}` gives each array of the two its `default`.
 
 `first`, `last`, `next` and `prev` find a key in the order of the index

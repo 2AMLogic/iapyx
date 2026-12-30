@@ -1101,7 +1101,7 @@ impl Evaluator<'_> {
             } else {
                 match keyed
                     .cache
-                    .read(self, item, element, want && !missing.is_empty())
+                    .read(self, item, element, element, want && !missing.is_empty())
                 {
                     Ok(value) => value,
                     Err(reported) => return reported,
@@ -1310,6 +1310,9 @@ impl Evaluator<'_> {
             bits: *bits,
             declared: false,
             cache: &mut EntryCache::default(),
+            // A value that is not asked for stores no element.
+            unstored: !want,
+            parts: 0,
         };
         match self.filled_from_keys(node, element, &mut keys, accepts_array_default, want)? {
             Filled::Given(value) => {
@@ -1495,18 +1498,24 @@ impl Evaluator<'_> {
             let mut groups: Vec<(&DataType, Vec<usize>)> = Vec::new();
             for index in &missing {
                 let ty = &record.members[*index].ty;
-                match groups.iter_mut().find(|(seen, _)| seen.matches_type(ty)) {
+                // Members whose queue bounds differ keep their own.
+                match groups.iter_mut().find(|(seen, _)| {
+                    seen.matches_type(ty)
+                        && (*seen == ty
+                            || seen.without_queue_bounds().is_none()
+                                && ty.without_queue_bounds().is_none())
+                }) {
                     Some((_, indices)) => indices.push(*index),
                     None => groups.push((ty, vec![*index])),
                 }
             }
             let mut given = Vec::new();
             for (ty, indices) in &groups {
-                match keyed.cache.read(self, item, ty, want) {
+                match keyed.cache.read(self, item, ty, ty, want) {
                     Ok(Some(value)) => {
                         bits +=
                             value.unaccounted_bits_of(ty, keyed.declared) * indices.len() as u128;
-                        given.push((indices, value.clone()));
+                        given.push((indices, value));
                     }
                     Ok(None) => {}
                     Err(reported) => return reported,
@@ -1656,18 +1665,29 @@ impl Evaluator<'_> {
             if of_type.is_empty() {
                 continue;
             }
-            let value = keyed.cache.read(self, item, ty, want)?;
-            for &slot in &of_type {
+            keyed.cache.read(self, item, ty, ty, want)?;
+            // Copies of an empty array take no bits, so they are counted
+            // apart from the width.
+            let mut parts = 0;
+            for slot in of_type {
                 keyed.named[slot] = true;
-            }
-            if let Some(value) = value {
-                keyed.bits += value.unaccounted_bits_of(ty, keyed.declared) * of_type.len() as u128;
+                let destination = slot_type(slot);
+                let Some(value) = keyed.cache.read(self, item, ty, destination, want)? else {
+                    continue;
+                };
+                if destination.variable_size_slots() > 0 {
+                    parts += value.allocated_parts();
+                    if parts > u128::from(MAX_WIDTH) {
+                        return Err(
+                            self.error(node.text_range(), "the array has too many elements")
+                        );
+                    }
+                }
+                keyed.bits += value.unaccounted_bits_of(destination, keyed.declared);
                 if let Err(message) = checked_total(keyed.bits, "the constant") {
                     return Err(self.error(node.text_range(), message));
                 }
-                for slot in of_type {
-                    keyed.values[slot] = Some(value.clone());
-                }
+                keyed.values[slot] = Some(value);
             }
         }
         Ok(())
@@ -1732,7 +1752,20 @@ impl Evaluator<'_> {
             bits: keyed.bits,
             declared: keyed.declared,
             cache: &mut keyed.cache,
+            // A value that is not asked for stores no element.
+            unstored: !want,
+            parts: 0,
         };
+        // What the slots already given hold counts toward the same limit as
+        // what is filled here.
+        keys.parts = keyed
+            .values
+            .iter()
+            .enumerate()
+            .filter(|&(slot, _)| of_slot(slot).0.variable_size_slots() > 0)
+            .filter_map(|(_, value)| value.as_ref())
+            .map(Value::allocated_parts)
+            .sum();
         let mut rest = Vec::new();
         let mut filled = Vec::new();
         for &slot in &missing {
@@ -1791,15 +1824,17 @@ impl Evaluator<'_> {
             .rev()
             .find(|(key, _)| ty.matches_type(key))
         {
-            return Ok(Filled::Given(self.read_entry(node, item, key, keys, want)?));
+            return Ok(Filled::Given(
+                self.read_entry(node, item, key, ty, keys, want)?,
+            ));
         }
         if ty.has_pattern_subparts() && !keys.takes_whole(ty, accepts_default) {
             return self.fill_parts(node, ty, keys, want);
         }
         match keys.default {
-            Fallback::Whole(item) | Fallback::Typed(item, _) => {
-                Ok(Filled::Given(self.read_entry(node, item, ty, keys, want)?))
-            }
+            Fallback::Whole(item) | Fallback::Typed(item, _) => Ok(Filled::Given(
+                self.read_entry(node, item, ty, ty, keys, want)?,
+            )),
             Fallback::None => Ok(Filled::Missing),
         }
     }
@@ -1824,6 +1859,9 @@ impl Evaluator<'_> {
                     Filled::Missing => return Ok(Filled::Missing),
                 }
             }
+            if want && ty.variable_size_slots() > 0 {
+                self.retain(node, keys, 1)?;
+            }
             let value = if record.packed {
                 want.then(|| packed_parts(parts, record.sign, record.width()))
             } else {
@@ -1835,28 +1873,41 @@ impl Evaluator<'_> {
             DataType::Array(array) => match array.dims.first() {
                 Some(ArrayDimension::Fixed(range)) => {
                     // Every element is held, so the count is bounded as the
-                    // bits of a constant are.
-                    let Some(count) = range
-                        .checked_len()
-                        .and_then(|count| usize::try_from(count).ok())
-                        .filter(|count| *count <= MAX_WIDTH as usize)
-                    else {
+                    // bits of a constant are. Where none is stored, the
+                    // elements share one type, and one stands for all.
+                    let Some(count) = (if keys.unstored {
+                        Some(1)
+                    } else {
+                        range
+                            .checked_len()
+                            .and_then(|count| usize::try_from(count).ok())
+                            .filter(|count| *count <= MAX_WIDTH as usize)
+                    }) else {
                         return Err(
                             self.error(node.text_range(), "the array has too many elements")
                         );
                     };
                     (array.element_type(), count)
                 }
-                Some(ArrayDimension::Dynamic) => {
-                    return Err(self.unsupported(
-                        node.text_range(),
-                        "an assignment pattern for a dynamic array",
-                    ));
-                }
-                Some(ArrayDimension::Queue { .. }) => {
-                    return Err(
-                        self.unsupported(node.text_range(), "an assignment pattern for a queue")
-                    );
+                Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
+                    // The result is empty. Check the element type without
+                    // evaluating the entry or charging a copy to the constant.
+                    let unstored = std::mem::replace(&mut keys.unstored, true);
+                    let checked = self.filled_from_keys(
+                        node,
+                        &array.element_type(),
+                        keys,
+                        accepts_array_default,
+                        false,
+                    )?;
+                    keys.unstored = unstored;
+                    if want && matches!(checked, Filled::Given(_)) {
+                        self.retain(node, keys, 1)?;
+                    }
+                    return Ok(match checked {
+                        Filled::Given(_) => Filled::Given(want.then(|| Value::Array(Vec::new()))),
+                        Filled::Missing => Filled::Missing,
+                    });
                 }
                 Some(ArrayDimension::Any | ArrayDimension::Associative(_)) | None => {
                     return Err(self.unsupported(
@@ -1877,6 +1928,9 @@ impl Evaluator<'_> {
                 Filled::Missing => return Ok(Filled::Missing),
             }
         }
+        if want && ty.variable_size_slots() > 0 {
+            self.retain(node, keys, 1)?;
+        }
         let value = match ty {
             DataType::Array(_) => want.then(|| Value::Array(parts.into_iter().flatten().collect())),
             DataType::Vector(vector) => {
@@ -1892,25 +1946,45 @@ impl Evaluator<'_> {
         Ok(Filled::Given(value))
     }
 
-    /// An entry read for a destination of type `ty`: once for that
-    /// destination, and each copy of its value is charged. `Err` is what
-    /// was reported.
+    /// An entry read in the type `ty` for a destination of type
+    /// `destination`: once for all the types that match `ty`, and each copy
+    /// of its value is charged. `Err` is what was reported.
     fn read_entry<'i>(
         &mut self,
         node: &SyntaxNode,
         item: &'i ast::PatternItem,
         ty: &DataType,
+        destination: &DataType,
         keys: &mut Keys<'_, 'i>,
         want: bool,
     ) -> Result<Option<Value>, Evaluated> {
-        let value = keys.cache.read(self, item, ty, want)?;
-        if let Some(value) = value {
-            keys.bits += value.unaccounted_bits_of(ty, keys.declared);
+        let value = keys.cache.read(self, item, ty, destination, want)?;
+        if let Some(value) = &value {
+            if destination.variable_size_slots() > 0 {
+                self.retain(node, keys, value.allocated_parts())?;
+            }
+            keys.bits += value.unaccounted_bits_of(destination, keys.declared);
             if let Err(message) = checked_total(keys.bits, "the constant") {
                 return Err(self.error(node.text_range(), message));
             }
         }
-        Ok(value.cloned())
+        Ok(value)
+    }
+
+    /// Counts `parts` more values held by a result with dynamic arrays or
+    /// queues in it. An empty one takes no bits, so the width of the
+    /// constant does not bound how many are held.
+    fn retain(
+        &mut self,
+        node: &SyntaxNode,
+        keys: &mut Keys<'_, '_>,
+        parts: u128,
+    ) -> Result<(), Evaluated> {
+        keys.parts = keys.parts.saturating_add(parts);
+        if keys.parts > u128::from(MAX_WIDTH) {
+            return Err(self.error(node.text_range(), "the array has too many elements"));
+        }
+        Ok(())
     }
 
     /// The error of a pattern without a `default` for the slot `slot`, of
@@ -2322,6 +2396,8 @@ enum ResolvedKey<'a> {
 
 /// Converted values of winning entries, shared by all slots of one pattern,
 /// and of the values of the lists of replications, shared by their copies.
+/// A value is held without queue bounds, and each destination applies its
+/// own.
 #[derive(Default)]
 struct EntryCache<'i> {
     entries: Vec<(&'i ast::PatternItem, Evaluated)>,
@@ -2349,7 +2425,8 @@ impl<'i> EntryCache<'i> {
         let index = match index {
             Some(index) => index,
             None => {
-                let evaluated = evaluator.value_for(value, ty, want);
+                let unbounded = ty.without_queue_bounds();
+                let evaluated = evaluator.value_for(value, unbounded.as_ref().unwrap_or(ty), want);
                 if evaluated.ty == DataType::Error {
                     return Err(evaluated);
                 }
@@ -2358,23 +2435,36 @@ impl<'i> EntryCache<'i> {
                 index
             }
         };
-        Ok(self.copies[index].1.clone())
+        let mut evaluated = self.copies[index].1.clone();
+        if ty.without_queue_bounds().is_some() {
+            evaluated.value = evaluated.value.map(|value| value.convert_to(ty));
+        }
+        Ok(evaluated)
     }
 
+    /// The value of the entry `item`, read in the type `ty` once for all
+    /// the types that match it, for a destination of type `destination`.
     fn read(
         &mut self,
         evaluator: &mut Evaluator<'_>,
         item: &'i ast::PatternItem,
         ty: &DataType,
+        destination: &DataType,
         want: bool,
-    ) -> Result<Option<&Value>, Evaluated> {
+    ) -> Result<Option<Value>, Evaluated> {
+        // A converted value also proves the entry type-checks. A type check
+        // alone cannot supply a value when a later slot needs one.
         let index = self.entries.iter().position(|(entry, evaluated)| {
-            std::ptr::eq(*entry, item) && evaluated.ty.matches_type(ty)
+            std::ptr::eq(*entry, item)
+                && evaluated.ty.matches_type(ty)
+                && (!want || evaluated.value.is_some())
         });
         let index = match index {
             Some(index) => index,
             None => {
-                let evaluated = evaluator.pattern_value(item, ty, want);
+                let unbounded = ty.without_queue_bounds();
+                let evaluated =
+                    evaluator.pattern_value(item, unbounded.as_ref().unwrap_or(ty), want);
                 if evaluated.ty == DataType::Error {
                     return Err(evaluated);
                 }
@@ -2383,7 +2473,14 @@ impl<'i> EntryCache<'i> {
                 index
             }
         };
-        Ok(self.entries[index].1.value.as_ref())
+        let value = self.entries[index].1.value.as_ref().filter(|_| want);
+        Ok(value.map(|value| {
+            if destination.without_queue_bounds().is_some() {
+                value.convert_to(destination)
+            } else {
+                value.clone()
+            }
+        }))
     }
 }
 
@@ -2556,6 +2653,11 @@ struct Keys<'k, 'i> {
     /// Whether the declared width was reserved before reading the entries.
     declared: bool,
     cache: &'k mut EntryCache<'i>,
+    /// Whether the parts being filled are checked and not stored, as those
+    /// of an empty dimension are.
+    unstored: bool,
+    /// The values held by the slots with dynamic arrays or queues in them.
+    parts: u128,
 }
 
 impl Keys<'_, '_> {
