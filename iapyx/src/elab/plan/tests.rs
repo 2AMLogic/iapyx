@@ -50,7 +50,7 @@ fn specparam_range(design: &Plan, path: &str, name: &str) -> Option<(i128, i128)
         .unwrap_or_else(|| panic!("no specparam `{name}` in `{path}`"))
         .ty
     {
-        super::param::ResolvedType::Integral { range, .. } => *range,
+        super::param::ResolvedType::Integral { dims, .. } => dims.first().copied(),
         _ => None,
     }
 }
@@ -487,11 +487,7 @@ fn a_signed_packed_range_bound_is_read_with_its_sign() {
     let scope = design.find("top").unwrap();
     for name in ["Q", "P"] {
         match &design.parameter(scope, name).unwrap().ty {
-            ResolvedType::Integral {
-                range: Some((-1, 0)),
-                width: 2,
-                ..
-            } => {}
+            ResolvedType::Integral { dims, width: 2, .. } if dims == &[(-1, 0)] => {}
             other => panic!("{name}: {other:?}"),
         }
     }
@@ -2168,28 +2164,31 @@ fn an_indexed_part_select_keeps_its_width_at_overflowing_endpoints() {
 }
 
 #[test]
-fn multidimensional_packed_parameters_report_their_source_location() {
+fn multidimensional_packed_parameters_keep_their_dimensions_and_state() {
     let design = design(concat!(
         "module top;\n",
         "  localparam logic [1:0][3:0] P = 8'ha5;\n",
-        "  localparam logic [1:0][3:0] Q = '{4'ha, 4'h5};\n",
+        "  localparam bit [0:1][3:0] Q = 8'bx1z0_0011;\n",
         "endmodule\n",
     ));
-    let diagnostics = design.render_diagnostics();
     assert!(
-        diagnostics
-            .contains("top.sv:2:31: error: not supported yet: a multidimensional packed parameter"),
-        "{diagnostics}"
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
     );
-    assert!(
-        diagnostics
-            .contains("top.sv:3:31: error: not supported yet: a multidimensional packed parameter"),
-        "{diagnostics}"
-    );
-    assert_eq!(
-        design.parameter(design.roots[0], "P").unwrap().value,
-        Value::Error
-    );
+    assert_eq!(binary(&design, "top", "P"), "10100101");
+    assert_eq!(binary(&design, "top", "Q"), "01000011");
+    let top = design.find("top").unwrap();
+    for (name, dims) in [("P", [(1, 0), (3, 0)]), ("Q", [(0, 1), (3, 0)])] {
+        match &design.parameter(top, name).unwrap().ty {
+            super::param::ResolvedType::Integral {
+                dims: found,
+                width: 8,
+                ..
+            } if found == &dims => {}
+            other => panic!("{name}: {other:?}"),
+        }
+    }
 }
 
 #[test]
@@ -2445,10 +2444,10 @@ fn integral(
         super::param::ResolvedType::Integral {
             width,
             sign,
-            range: None,
+            dims,
             two_state,
             element,
-        } => (*element, *width, *sign, *two_state),
+        } if dims.is_empty() => (*element, *width, *sign, *two_state),
         other => panic!("not an integral type without a range: {other:?}"),
     }
 }
