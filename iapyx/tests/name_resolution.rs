@@ -37344,3 +37344,68 @@ fn the_names_of_a_for_loop_that_declares_no_variable_are_resolved() {
          endmodule\n",
     ));
 }
+
+/// The `triggered` method of a named event is read wherever the event is
+/// named: an element of an array, an argument, a type declared through a
+/// typedef, a member and a class property (IEEE 1800 §15.5.3). The methods
+/// `triggered` and `matched` of a sequence are read of an instance of it and
+/// of a formal argument of type `sequence` (§16.9.11, §16.13.5).
+#[test]
+fn the_triggered_state_of_an_event_or_a_sequence_is_read() {
+    for program in [
+        "module top; event e; initial begin wait (e.triggered); if (e.triggered()) ; end endmodule\n",
+        "module top; event a[2], g[2][2]; initial begin wait (a[1].triggered); wait (g[0][1].triggered); end endmodule\n",
+        "module top; typedef event ev_t; ev_t e, a[2]; initial begin wait (e.triggered); wait (a[0].triggered); end endmodule\n",
+        "module top; task t(event a, b, ref event c); wait (a.triggered); wait (b.triggered); wait (c.triggered); endtask endmodule\n",
+        "module top; typedef struct { event x; } s_t; s_t s; initial wait (s.x.triggered); endmodule\n",
+        "module leaf; event e; endmodule module top; leaf u(); initial wait (u.e.triggered); endmodule\n",
+        "class C; event e, a[2]; static event s; local event l;\n\
+         task t(); -> e; wait (e.triggered); wait (this.a[0].triggered); wait (l.triggered); endtask endclass\n\
+         module top; C c; initial begin wait (c.e.triggered); wait (C::s.triggered); end endmodule\n",
+        "module top; logic clk, a; sequence s(x); @(posedge clk) x; endsequence\n\
+         initial begin wait (s(a).triggered); if (s(a).matched) ; end endmodule\n",
+        "module top; logic clk; sequence t(sequence x, y); @(posedge clk) x.triggered ##1 y.matched; endsequence endmodule\n",
+    ] {
+        clean(&resolve(program));
+    }
+}
+
+/// An array of events and a variable of another type have no `triggered`, an
+/// event has no `matched`, the state is one bit with no member, and an event
+/// of a class is a property under the rules of one that is not static (IEEE
+/// 1800 §15.5.3, §16.13.6, §8.10, §8.18).
+#[test]
+fn what_has_no_triggered_state_is_reported() {
+    for (program, expected) in [
+        (
+            "module top; event a[2]; initial wait (a.triggered); endmodule\n",
+            "`a` is an event and has no member `triggered`",
+        ),
+        (
+            "module top; event g[2][2]; initial wait (g[0].triggered); endmodule\n",
+            "`g` is an event and has no member `triggered`",
+        ),
+        (
+            "module top; logic v; initial wait (v.triggered); endmodule\n",
+            "`v` is a variable and has no member `triggered`",
+        ),
+        (
+            "module top; event e; initial wait (e.matched); endmodule\n",
+            "`e` is an event and has no member `matched`",
+        ),
+        (
+            "module top; event e; initial $display(e.triggered.zz); endmodule\n",
+            "is one bit and has no member `zz`",
+        ),
+        (
+            "class C; event e; static task t(); -> e; endtask endclass\n",
+            "that is not static",
+        ),
+        (
+            "class C; local event e; endclass module top; C c; initial wait (c.e.triggered); endmodule\n",
+            "`e` is `local` in the class `C`",
+        ),
+    ] {
+        one_error(&resolve(program), &[expected]);
+    }
+}

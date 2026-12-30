@@ -65,6 +65,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §33.2, §33.2.1, §33.3.1, §33.4.1, §33.4.2, §33.4.3 | partial |
 | A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.6.11 | partial |
 | §19.3–§19.10 | partial |
+| §15.5.3, §16.9.11, §16.13.5 | partial |
 | §11.12, §16.8, §16.12 | partial |
 | IEEE 1364-2005 | partial |
 
@@ -2157,6 +2158,33 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::the_covergroup_of_the_standard_crosses_coverpoints_and_selects_bins`
 - `tests/name_resolution.rs::the_covergroup_of_the_standard_with_arguments_and_implicit_coverpoints`
 
+### §15.5.3, §16.9.11, §16.13.5
+
+**Rules**
+
+- A named event has the built-in method `triggered`, with or without parentheses (§15.5.3): an event declaration, an element of an array of events, and a variable, an argument, a struct member or a class property whose type is `event`, directly or through typedefs.
+- An instance of a named sequence, and a formal argument of type `sequence`, have the methods `triggered` and `matched` (§16.9.11, §16.13.5).
+- The state they read is one bit: a member after it is reported.
+- A whole array or subarray of events has no `triggered`, and an event has no `matched`.
+- An `event` declared in a class is a property of the class, under the rules of one that is not static (§8.10) and of `local` and `protected` (§8.18).
+
+**What is not resolved**
+
+- `matched` is not restricted to sequence expressions (§16.13.5);
+- an assignment to `triggered` is not reported;
+- neither reference reads a method of a sequence: Verilator 5.054 refuses `s.triggered` (`Can't find definition`) and reports `s(a).triggered` as unsupported, so the standard decides (`the_triggered_state_of_events_and_sequences_matches_verilator`).
+
+**Read by**
+
+- `trigger_state`
+- `is_event`
+- `is_sequence_formal`
+
+**Tests**
+
+- `tests/name_resolution.rs::the_triggered_state_of_an_event_or_a_sequence_is_read`
+- `tests/name_resolution.rs::what_has_no_triggered_state_is_reported`
+
 ### §11.12, §16.8, §16.12
 
 **Rules**
@@ -2210,7 +2238,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 ## Totals
 
-34 rows: 16 done, 17 partial, 1 not started.
+35 rows: 16 done, 18 partial, 1 not started.
 
 ## Package probes against the pinned simulators
 

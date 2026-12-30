@@ -20348,3 +20348,75 @@ fn genvar_references_and_for_loop_names_match_the_references() {
         ],
     );
 }
+/// `triggered` of an event and of a sequence (IEEE 1800 §15.5.3, §16.9.11).
+/// Icarus Verilog 13.0 reads no event method and no sequence, so Verilator
+/// 5.054 is the reference that agrees on events. It reads no method of a
+/// sequence either, where the resolver follows the standard.
+#[test]
+fn the_triggered_state_of_events_and_sequences_matches_verilator() {
+    let read = |name, iverilog, program| Typed {
+        name,
+        program,
+        iverilog,
+        verilator: "",
+        ours: &[],
+    };
+    check_typed(
+        "triggered-state",
+        &[
+            read(
+                "a_named_event",
+                "member names",
+                "module top; event e; initial wait (e.triggered); endmodule\n",
+            ),
+            read(
+                "an_element_of_an_array_of_events",
+                "event arrays",
+                "module top; event a[2]; initial wait (a[1].triggered); endmodule\n",
+            ),
+            read(
+                "an_event_argument",
+                "syntax error",
+                "module top; task t(event a); wait (a.triggered); endtask endmodule\n",
+            ),
+            read(
+                "a_typedef_of_event",
+                "error",
+                "module top; typedef event ev_t; ev_t e; initial wait (e.triggered); endmodule\n",
+            ),
+            read(
+                "a_class_property",
+                "error",
+                "class C; event e; endclass module top; C c; initial begin c = new; wait (c.e.triggered); end endmodule\n",
+            ),
+            Typed {
+                name: "a_sequence",
+                program: "module top; logic clk, a; sequence s; @(posedge clk) a; endsequence initial wait (s.triggered); endmodule\n",
+                iverilog: "error",
+                verilator: "Can't find definition of variable/method: 'triggered'",
+                ours: &[],
+            },
+            Typed {
+                name: "a_sequence_with_an_argument",
+                program: "module top; logic clk, a; sequence s(x); @(posedge clk) x; endsequence initial wait (s(a).triggered); endmodule\n",
+                iverilog: "error",
+                verilator: "Unsupported: Member call",
+                ours: &[],
+            },
+            Typed {
+                name: "matched_of_an_event",
+                program: "module top; event e; initial wait (e.matched); endmodule\n",
+                iverilog: "member names",
+                verilator: "Unknown built-in event method 'matched'",
+                ours: &["`e` is an event and has no member `matched`"],
+            },
+            Typed {
+                name: "a_whole_array_of_events",
+                program: "module top; event a[2]; initial wait (a.triggered); endmodule\n",
+                iverilog: "event arrays",
+                verilator: "Unknown built-in array method 'triggered'",
+                ours: &["`a` is an event and has no member `triggered`"],
+            },
+        ],
+    );
+}

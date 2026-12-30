@@ -738,7 +738,9 @@ fn writes_built_in_type(node: &SyntaxNode) -> Option<bool> {
 fn result_target(cursor: &Cursor) -> Option<Target> {
     match cursor {
         Cursor::Member(id) => Some(Target::Member(*id)),
-        Cursor::CoverageOption(..) | Cursor::Builtin => Some(Target::Builtin),
+        Cursor::CoverageOption(..) | Cursor::Builtin | Cursor::TriggerState => {
+            Some(Target::Builtin)
+        }
         _ => None,
     }
 }
@@ -758,6 +760,9 @@ enum Cursor {
     /// interface, which denotes no one instance of the interface (IEEE 1800
     /// §25.9): the path indexes it and reads an element by its definition.
     Elements(SymbolId),
+    /// The state `triggered` or `matched` reads of an event or a sequence:
+    /// one bit, which has no member (IEEE 1800 §15.5.3, §16.13.5).
+    TriggerState,
     /// A port of an interface, with the interface and the modport it names.
     /// `site` is the instance of the declaring element the port is read in;
     /// `binding` holds the view when generic_port has already resolved it.
@@ -14541,7 +14546,7 @@ impl Builder {
             Cursor::Instance(instance) => Target::Instance(*instance),
             Cursor::Interface { port, .. } => Target::Symbol(*port),
             Cursor::Package(package) => Target::Scope(self.elements[*package].scope),
-            Cursor::Builtin | Cursor::CoverageOption(..) => Target::Builtin,
+            Cursor::Builtin | Cursor::TriggerState | Cursor::CoverageOption(..) => Target::Builtin,
         });
         // The last name can be the array itself, as in `.p(a[0])`.
         if let Some(found) = cursor
@@ -18158,6 +18163,7 @@ impl Builder {
             Cursor::Instance(_)
             | Cursor::Elements(_)
             | Cursor::Builtin
+            | Cursor::TriggerState
             | Cursor::CoverageOption(..) => {
                 self.error(
                     file,
@@ -18570,6 +18576,17 @@ impl Builder {
             // The members of a built-in member, `option.weight`, are
             // built-in too (§19.10).
             Cursor::Builtin => Some(Cursor::Builtin),
+            Cursor::TriggerState => {
+                self.error(
+                    file,
+                    segment.node.text_range(),
+                    format!(
+                        "the state of an event or a sequence is one bit and has no member `{}` ({text})",
+                        segment.text
+                    ),
+                );
+                None
+            }
             Cursor::CoverageOption(type_option, level) => {
                 let option = if type_option { "type_option" } else { "option" };
                 let levels = option_levels(option, &segment.text);
@@ -19379,6 +19396,9 @@ impl Builder {
         receiver_indices: usize,
     ) -> Result<Cursor, Option<ScopeId>> {
         let members = ty.scope;
+        if let Some(cursor) = self.trigger_state(ty, name, receiver_indices) {
+            return Ok(cursor);
+        }
         // The mode belongs to the random property, including a whole array.
         if name == "rand_mode"
             && receiver_indices <= ty.unpacked_rank
@@ -19629,6 +19649,62 @@ impl Builder {
             }
         }
         true
+    }
+
+    /// The property `triggered` of an event (IEEE 1800 §15.5.3), and the
+    /// methods `triggered` and `matched` of a named sequence (§16.13.5,
+    /// §16.13.6). An element of an array of events has the property; the
+    /// array has not.
+    fn trigger_state(&self, ty: &ValueMembers, name: &str, indices: usize) -> Option<Cursor> {
+        if !matches!(name, "triggered" | "matched") {
+            return None;
+        }
+        let declaration = ty.declaration?;
+        if self.symbols[declaration].kind == SymbolKind::Sequence
+            || self.is_sequence_formal(declaration)
+        {
+            return (indices == 0).then_some(Cursor::TriggerState);
+        }
+        (name == "triggered" && indices == ty.unpacked_rank && self.is_event(declaration))
+            .then_some(Cursor::TriggerState)
+    }
+
+    /// Whether `symbol` is a formal argument of type `sequence`, which it
+    /// writes or takes from a formal before it (§16.8.1).
+    fn is_sequence_formal(&self, symbol: SymbolId) -> bool {
+        if self.symbols[symbol].node.kind() != TF_PORT {
+            return false;
+        }
+        let Some(entries) = self.list_entries(symbol) else {
+            return false;
+        };
+        entries
+            .iter()
+            .rev()
+            .filter_map(|entry| ast::TfPort::cast(entry.clone()))
+            .find(|port| port.writes_type())
+            .is_some_and(|port| {
+                port.syntax()
+                    .descendant_tokens()
+                    .any(|token| token.kind() == KW_sequence)
+            })
+    }
+
+    /// Whether the value `symbol` declares is an event (§6.17): it is
+    /// declared by `event`, or its type names one through typedefs.
+    fn is_event(&self, symbol: SymbolId) -> bool {
+        let mut symbol = symbol;
+        for _ in 0..32 {
+            if self.symbols[symbol].kind == SymbolKind::Event || self.event_typed.contains(&symbol)
+            {
+                return true;
+            }
+            match self.named_types.get(&symbol).and_then(TypeRef::symbol) {
+                Some(next) if next != symbol => symbol = next,
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// The cursor of a member every value at a coverage `level` has, when
