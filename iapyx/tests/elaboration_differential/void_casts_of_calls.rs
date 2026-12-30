@@ -26,6 +26,7 @@ fn a_cast_to_void_calls_the_function_and_refuses_what_the_references_refuse() {
         "{HEAD}initial begin void'(f(3)); $display(n); void'(k); $display(n);\n\
          void'(\\read] ); void'(\\read] ());\n\
          void'(u[1].g); void'(u[1].g()); $display(\"%0d %0d\", n, u[1].calls);\n\
+         void'($urandom()); void'($urandom(n));\n\
          void'($value$plusargs(\"A=%d\", n)); end\nendmodule\n"
     );
     assert!(errors_without_notes(&program, Language::SystemVerilog)
@@ -91,6 +92,7 @@ fn a_cast_to_void_calls_the_function_and_refuses_what_the_references_refuse() {
         "void'(n + 1);",
         "void'(k[0]());",
         "void'($urandom[0]());",
+        "void'($urandom(n, n));",
         "void'($clog2(2) with (1));",
         "void'($display.foo());",
         "void'($value$plusargs(\"A\"));",
@@ -111,6 +113,56 @@ fn a_cast_to_void_calls_the_function_and_refuses_what_the_references_refuse() {
         for (simulator, _, version) in references() {
             let result = run(simulator);
             assert!(result.is_err(), "{statement}: {version}: {result:?}");
+        }
+    }
+}
+
+#[test]
+fn a_cast_to_void_of_value_plusargs_keeps_a_part_select_destination() {
+    let source = "module top;
+        int n = 'hf0;
+        initial begin
+            void'($value$plusargs(\"X=%d\", n[3:0]));
+            $display(\"%08h\", n);
+        end
+    endmodule";
+    let (errors, found) = errors(source, Language::SystemVerilog).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    let destination = found.design.exprs().iter().find_map(|expr| {
+        let ExprKind::Call {
+            callee: Callee::System(name),
+            args,
+        } = &expr.kind
+        else {
+            return None;
+        };
+        (name == "value$plusargs").then(|| found.design.expr_text(args[1]))
+    });
+    assert_eq!(destination.as_deref(), Some("n[3:0]"));
+
+    let work = Scratch::new("iapyx-elab", "void-cast-plusargs-part-select");
+    let path = work.path().join("top.sv");
+    fs::write(&path, source).unwrap();
+    for (simulator, _, version) in references() {
+        if simulator == "iverilog" {
+            let program = build_iverilog_as("-g2012", &path, work.path(), 0).unwrap();
+            let output = Command::new("vvp")
+                .arg(program)
+                .arg("+X=6")
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{version}: {output:?}");
+            let error = String::from_utf8_lossy(&output.stdout);
+            assert!(error.contains("vpiPartSelect"), "{version}: {error}");
+        } else {
+            let model = build_verilator_as(None, &path, work.path(), 0).unwrap();
+            let output = Command::new(model).arg("+X=6").output().unwrap();
+            assert!(output.status.success(), "{version}: {output:?}");
+            assert_eq!(
+                lines(&String::from_utf8_lossy(&output.stdout)),
+                ["00000006"],
+                "{version}"
+            );
         }
     }
 }

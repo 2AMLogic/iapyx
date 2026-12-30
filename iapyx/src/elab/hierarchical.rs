@@ -252,8 +252,11 @@ enum Check {
     },
     /// The operand of a bit-vector query is no string.
     BitQuery { name: String, operand: ExprId },
-    /// The output of `$value$plusargs` is a writable variable.
-    PlusargsDestination(ExprId),
+    /// The destination of a system call is a writable variable.
+    SystemDestination {
+        destination: ExprId,
+        message: &'static str,
+    },
     /// A `foreach` over an array named through a hierarchy: its loop
     /// variables take the dimensions of the array its path names.
     Foreach {
@@ -395,8 +398,8 @@ impl Tree {
 }
 
 impl Elaborator<'_> {
-    /// Whether an expression is a hierarchical name whose object is not
-    /// known yet.
+    /// Whether an expression is a hierarchical name or call that still
+    /// needs to be resolved.
     pub(super) fn is_reference(&self, expr: ExprId) -> bool {
         self.references.by_expr.contains_key(&expr)
     }
@@ -410,8 +413,8 @@ impl Elaborator<'_> {
             .is_some_and(|&index| matches!(self.references.met[index].kind, Referred::Name))
     }
 
-    /// Whether the type of an expression is that of a hierarchical name or
-    /// of a select of one.
+    /// Whether the expression, or the base of a select, is a hierarchical
+    /// name or call that still needs to be resolved.
     pub(super) fn awaits_type(&self, expr: ExprId) -> bool {
         self.is_reference(self.select_base(expr))
     }
@@ -552,8 +555,19 @@ impl Elaborator<'_> {
         );
     }
 
-    pub(super) fn check_plusargs_destination_later(&mut self, ctx: Ctx, destination: ExprId) {
-        self.check_later(ctx, Check::PlusargsDestination(destination));
+    pub(super) fn check_system_destination_later(
+        &mut self,
+        ctx: Ctx,
+        destination: ExprId,
+        message: &'static str,
+    ) {
+        self.check_later(
+            ctx,
+            Check::SystemDestination {
+                destination,
+                message,
+            },
+        );
     }
 
     pub(super) fn check_foreach_later(
@@ -2107,7 +2121,12 @@ impl Elaborator<'_> {
                 }
             }
             Check::BitQuery { name, operand } => self.check_string_operand(&name, operand),
-            Check::PlusargsDestination(destination) => self.check_plusargs_destination(destination),
+            Check::SystemDestination {
+                destination,
+                message,
+            } => {
+                self.check_system_destination(destination, message);
+            }
             Check::Foreach {
                 stmt,
                 array,

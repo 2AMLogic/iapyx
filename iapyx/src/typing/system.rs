@@ -404,17 +404,17 @@ pub(crate) fn check_system_call_syntax(
         return Err(error);
     }
     let name = identifier.strip_prefix('$').unwrap_or(identifier);
-    if let Some(slot) =
-        omitted.filter(|_| name != "sformatf" && argument_count_rule(name).is_some())
+    if let Some(slot) = omitted
+        .filter(|_| !matches!(name, "cast" | "sformatf") && argument_count_rule(name).is_some())
     {
         return Err(Diagnostic::error(
             slot,
             format!("an argument of the system function `{identifier}` cannot be left out"),
         ));
     }
-    if is_size_query(name) || name == "value$plusargs" {
+    if is_size_query(name) || matches!(name, "cast" | "urandom" | "value$plusargs") {
         let args: Vec<_> = list.iter().flat_map(ast::ArgList::args).collect();
-        return query_arguments(name, &args, false, range);
+        return query_arguments(name, &args, omitted.is_some(), range);
     }
     if is_number_function(name) {
         let args: Vec<_> = list.iter().flat_map(ast::ArgList::args).collect();
@@ -424,11 +424,14 @@ pub(crate) fn check_system_call_syntax(
     check_argument_count(name, count, false, range)
 }
 
-/// Arity of the system functions checked by both the constant evaluator
-/// and the elaborator (IEEE 1800 §11.7, §20.4, §20.6–20.9, §21.3.3, §21.6).
+/// Arity rules for system calls shared by constant evaluation and
+/// elaboration (IEEE 1800 §6.24.2, §11.7, §18.13.1, §20.4,
+/// §20.6–20.9, §21.3.3, §21.6).
 fn argument_count_rule(name: &str) -> Option<(RangeInclusive<usize>, &'static str)> {
     Some(match name {
         "size" | "left" | "right" | "high" | "low" | "increment" => (1..=2, "one or two arguments"),
+        "cast" => (2..=2, "a destination variable and a source expression"),
+        "urandom" => (0..=1, "at most one argument"),
         "value$plusargs" => (2..=2, "a format string and a destination variable"),
         "countbits" => (2..=usize::MAX, "a value and one or more control bits"),
         "sformatf" => (1..=usize::MAX, "a format argument"),
@@ -475,7 +478,7 @@ fn omits_argument(call: Option<&ast::Call>, args: &[ast::Arg]) -> bool {
         || args.iter().any(ast::Arg::is_empty)
 }
 
-/// The required positional arguments of a size query or `$value$plusargs`.
+/// Check the arity of a call that accepts only positional arguments.
 fn query_arguments(
     name: &str,
     args: &[ast::Arg],

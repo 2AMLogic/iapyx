@@ -857,19 +857,24 @@ impl Elaborator<'_> {
             }
         }
         let expr = self.written(ctx, written);
-        if name == "value$plusargs" && position == 1 {
-            if self.is_name_reference(self.select_base(expr)) {
-                self.check_plusargs_destination_later(ctx, expr);
-            } else {
-                self.check_plusargs_destination(expr);
+        let message = match (name, position) {
+            ("cast", 0) => "the first argument of `$cast` must be a writable variable",
+            ("value$plusargs", 1) => {
+                "the second argument of `$value$plusargs` must be a writable variable"
             }
+            _ => return expr,
+        };
+        if self.awaits_type(expr) {
+            self.check_system_destination_later(ctx, expr, message);
+        } else {
+            self.check_system_destination(expr, message);
         }
         expr
     }
 
-    /// `$value$plusargs` writes the parsed value to a variable (IEEE 1800
+    /// `$cast` and `$value$plusargs` write to a variable (IEEE 1800 §6.24.2,
     /// §21.6). A select writes its base; its indices are only read.
-    pub(super) fn check_plusargs_destination(&mut self, destination: ExprId) {
+    pub(super) fn check_system_destination(&mut self, destination: ExprId, message: &str) {
         match self.design().expr(self.select_base(destination)).kind {
             ExprKind::Unsupported => return,
             ExprKind::Ref(id)
@@ -882,10 +887,7 @@ impl Elaborator<'_> {
             }
             _ => {}
         }
-        self.refuse_call(
-            self.design().expr(destination).loc,
-            "the second argument of `$value$plusargs` must be a writable variable".to_owned(),
-        );
+        self.refuse_call(self.design().expr(destination).loc, message.to_owned());
     }
 
     /// The name an argument that can name a scope is. A name of several

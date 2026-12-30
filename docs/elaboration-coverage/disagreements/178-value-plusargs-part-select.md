@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| A variable part-select as the destination, as in `void'($value$plusargs("X=%d", n[3:0]));` with `int n = 'hf0` and `+X=6` | rejects the `vpiPartSelect` destination when the program starts | prints `00000006` after overwriting the whole variable | elaborates the part-select as the destination. Writing the selected bits would leave `n` at `000000f6` | IEEE 1800-2017 §21.6 writes the parsed value to the destination, and §11.5.1 defines the bits that a part-select denotes. Measured on 2026-12-30 in `tests/elaboration_differential/void_casts_of_calls.rs::a_cast_to_void_of_value_plusargs_keeps_a_part_select_destination`. |

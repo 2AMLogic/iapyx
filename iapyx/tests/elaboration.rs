@@ -50584,7 +50584,8 @@ fn a_cast_to_void_as_a_statement_is_held_as_the_call() {
         "  initial begin\n",
         "    void'(f(2)); void'(f); void'(v()); void'(u[1].g()); void'(u[0].g);\n",
         "    void'($root.top.u[1].g()); void'($sqrt(4)); void'($countones(n));\n",
-        "    void'(\\read] ); void'(\\read] ()); void'($urandom); void'($value$plusargs(\"A=%d\", n));\n",
+        "    void'(\\read] ); void'(\\read] ()); void'($urandom); void'($urandom(n));\n",
+        "    void'($value$plusargs(\"A=%d\", n));\n",
         "  end\n",
         "endmodule\n",
     ));
@@ -50616,6 +50617,7 @@ fn a_cast_to_void_as_a_statement_is_held_as_the_call() {
             "\\read] ()",
             "\\read] ()",
             "$urandom",
+            "$urandom(n)",
             "$value$plusargs(\"A=%d\", n)"
         ]
     );
@@ -50651,17 +50653,58 @@ fn a_cast_to_void_preserves_the_function_form_of_dynamic_cast() {
 }
 
 #[test]
+fn dynamic_cast_requires_two_arguments_and_a_writable_destination() {
+    const ARITY: &str = "`$cast` takes a destination variable and a source expression";
+    const DESTINATION: &str = "the first argument of `$cast` must be a writable variable";
+    for (call, message, site) in [
+        ("$cast()", ARITY, "$cast()"),
+        ("$cast(n)", ARITY, "$cast(n)"),
+        ("$cast(n,)", ARITY, "$cast(n,)"),
+        ("$cast(n, 1, 2)", ARITY, "$cast(n, 1, 2)"),
+        ("$cast(w, 1)", DESTINATION, "w"),
+        ("$cast(u.w, 1)", DESTINATION, "u.w"),
+        ("$cast(n + 1, 1)", DESTINATION, "n + 1"),
+        ("$cast(u.g(), 1)", DESTINATION, "u.g()"),
+    ] {
+        for statement in [format!("{call};"), format!("void'({call});")] {
+            let found = systemverilog(&format!(
+                "module child; wire w; function int g(); return 3; endfunction endmodule
+                 module top; child u(); int n; wire w; initial {statement} endmodule"
+            ));
+            let [error] = &found.diagnostics[..] else {
+                panic!("{statement}: {}", found.render());
+            };
+            assert_eq!(error.code, Code::Call, "{statement}");
+            assert_eq!(error.message, message, "{statement}");
+            assert_eq!(
+                error.loc.and_then(|loc| found.design.sources().text(loc)),
+                Some(site),
+                "{statement}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_cast_to_void_of_value_plusargs_requires_a_writable_variable() {
-    const DECLARATIONS: &str =
-        "module child; int values[2]; wire net_value; localparam P = 0; endmodule
+    const DECLARATIONS: &str = "module child; int n, values[2]; wire net_value; localparam P = 0;
+         function int g(); return 3; endfunction endmodule
          module top; child u(); int n; wire net_value; localparam P = 0;";
-    for destination in ["n", "n[3:0]", "u.values[n]"] {
+    for destination in ["n", "n[3:0]", "u.n", "u.values[n]"] {
         let found = systemverilog(&format!(
             "{DECLARATIONS} initial void'($value$plusargs(\"X=%d\", {destination})); endmodule"
         ));
         assert!(found.diagnostics.is_empty(), "{}", found.render());
     }
-    for destination in ["42", "n + 1", "P", "net_value", "u.P", "u.net_value"] {
+    for destination in [
+        "42",
+        "n + 1",
+        "P",
+        "net_value",
+        "u.P",
+        "u.net_value",
+        "u.g()",
+    ] {
         let found = systemverilog(&format!(
             "{DECLARATIONS} initial void'($value$plusargs(\"X=%d\", {destination})); endmodule"
         ));
@@ -50776,6 +50819,7 @@ fn a_cast_to_void_in_a_function_reports_the_same_error_at_each_kind_of_call_site
         ("$rtoi(2, 3)", "`$rtoi` takes one argument"),
         ("$countones()", "`$countones` takes one argument"),
         ("$onehot(x, x)", "`$onehot` takes one argument"),
+        ("$urandom(x, x)", "`$urandom` takes at most one argument"),
         (
             "$countbits(x)",
             "`$countbits` takes a value and one or more control bits",
