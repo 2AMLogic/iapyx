@@ -40,7 +40,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{code_tables, coverage_table, Table};
+use common::{code_tables, coverage_table, crate_dir, Table};
 use iapyx::design::{Code, Diagnostic, Severity};
 use iapyx::elab::{elaborate, SourceFile};
 use iapyx_syntax::Language;
@@ -261,10 +261,6 @@ struct Row {
     diagnostic: String,
     /// The words of the coverage table for the construct not elaborated.
     coverage: String,
-}
-
-fn crate_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
 fn read(relative: &str) -> String {
