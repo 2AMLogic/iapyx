@@ -30721,6 +30721,57 @@ fn a_component_of_a_virtual_interface_is_not_in_an_inferred_sensitivity_list() {
 }
 
 #[test]
+fn what_a_called_function_reads_is_in_the_inferred_sensitivity_list() {
+    // The implicit list holds what is read within any function called within
+    // the block (§9.2.2.2.1), and a component of a virtual interface is in no
+    // sensitivity list (§25.9).
+    for items in [
+        "function logic f(); return vif.a; endfunction always_comb x = f();",
+        "always_latch if (c) x = f(); function logic f(); return vif.a; endfunction",
+        "function logic f(); return g(); endfunction \
+         function logic g(); return vif.a; endfunction always_comb x = f();",
+        "function void f(); x = vif.a; endfunction always_comb f();",
+        "function void f(); x = vif.a; endfunction always_comb f;",
+        "class C; static function logic f(); return vif.a; endfunction endclass \
+         always_comb x = C::f();",
+        // Two callers report the read once.
+        "function logic f(); return vif.a; endfunction \
+         always_comb x = f(); always_comb y = f();",
+        // One caller writes the component and the other does not.
+        "function logic f(); return vif.a; endfunction \
+         always_comb begin vif.a = c; x = f(); end always_comb y = f();",
+    ] {
+        let design = resolve(&with_virtual_bus(items));
+        let reported: Vec<_> = design
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert_eq!(reported, [in_a_sensitivity_list("a", "vif.a")], "{items}");
+    }
+    for items in [
+        // No `always_comb` or `always_latch` calls the function.
+        "function logic f(); return vif.a; endfunction always @(c) x = f();",
+        "function logic f(); return vif.a; endfunction initial x = f();",
+        // The contents of a task add nothing.
+        "task t; x = vif.a; endtask always_comb t();",
+        // What the function declares is in no list.
+        "function logic f(); virtual bus v; v = vif; return v.a; endfunction \
+         always_comb x = f();",
+        "function logic f(virtual bus v); return v.a; endfunction \
+         always_comb x = f(vif);",
+        // What the procedure or a function it calls writes is left out.
+        "function logic f(); return vif.a; endfunction \
+         always_comb begin vif.a = c; x = f(); end",
+        "function logic f(); vif.a = c; return vif.a; endfunction always_comb x = f();",
+        // The target of an assignment is not read.
+        "function void f(); vif.a = c; endfunction always_comb f();",
+    ] {
+        clean(&resolve(&with_virtual_bus(items)));
+    }
+}
+
+#[test]
 fn what_a_called_function_writes_is_not_in_the_inferred_sensitivity_list() {
     // An expression written within any function called within the block is
     // left out too (§9.2.2.2.1), however the call is written, and so is the
@@ -37927,4 +37978,149 @@ fn an_assignment_to_a_triggered_state_is_reported() {
     ] {
         clean(&resolve(&module(item)));
     }
+}
+
+#[test]
+fn a_called_function_is_read_however_it_and_its_writes_are_spelled() {
+    let resolved = |items: &str| {
+        resolve(&format!(
+            "interface bus; logic a, b; endinterface\n\
+             package p; virtual bus vif; function logic f(); return vif.a; endfunction endpackage\n\
+             module top; import p::*; virtual bus v; logic x, c; {items} endmodule\n"
+        ))
+    };
+    let method = "class C; static function logic f(); return v.a; endfunction endclass ";
+    let external = "class C; extern static function logic f(); endclass \
+                    function logic C::f(); return v.a; endfunction ";
+    let default = "function logic f(input logic q = v.a); return q; endfunction ";
+    let second = "function logic f(logic k, logic q = v.a); return q; endfunction ";
+    for (items, path) in [
+        ("always_comb x = p::f();", "vif.a"),
+        ("always_comb begin p::vif.b = c; x = p::f(); end", "vif.a"),
+        (&format!("{default} always_comb x = f();"), "v.a"),
+        (&format!("{default} always_comb x = f(.q());"), "v.a"),
+        (&format!("{second} always_comb x = f(c);"), "v.a"),
+        (&format!("{second} always_comb x = f(.k(c));"), "v.a"),
+        (&format!("{method} always_comb x = C::f;"), "v.a"),
+        (&format!("{external} always_comb x = C::f();"), "v.a"),
+        (&format!("{external} always_comb x = C::f;"), "v.a"),
+        (&format!("always_comb x = C::f(); {external}"), "v.a"),
+        // Called without parentheses from a method of the same class.
+        (
+            "class C; static function logic g(); return f; endfunction \
+             static function logic f(); return v.a; endfunction endclass \
+             always_comb x = C::g();",
+            "v.a",
+        ),
+        // A call in the body declared outside the class is followed.
+        (
+            "function logic g(); return v.a; endfunction \
+             class C; extern static function logic f(); endclass \
+             function logic C::f(); return g(); endfunction always_comb x = C::f();",
+            "v.a",
+        ),
+    ] {
+        let design = resolved(items);
+        let reported: Vec<_> = design
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert_eq!(reported, [in_a_sensitivity_list("a", path)], "{items}");
+    }
+    for items in [
+        "always_comb begin p::vif.a = c; x = p::f(); end",
+        "always_comb begin vif.a = c; x = p::f(); end",
+        "import p::vif; always_comb begin vif.a = c; x = p::f(); end",
+        &format!("{default} always_comb x = f(c);"),
+        &format!("{default} always_comb x = f(.q(c));"),
+        &format!("{second} always_comb x = f(c, c);"),
+        &format!("{method} always_comb begin v.a = c; x = C::f; end"),
+        &format!("{external} always_comb begin v.a = c; x = C::f; end"),
+        "class C; extern static function logic f(); endclass \
+         function logic C::f(); virtual bus w; w = v; return w.a; endfunction \
+         always_comb x = C::f();",
+        // The name of a function is the variable of its result within it.
+        "function logic f(input logic q = v.a); f = q; x = f; endfunction \
+         always_comb x = f(c);",
+    ] {
+        clean(&resolved(items));
+    }
+}
+
+#[test]
+fn a_called_function_is_the_one_the_call_resolved_to() {
+    let resolved = |items: &str| {
+        resolve(&format!(
+            "interface bus; logic a; endinterface\n\
+             package p; function logic f(); return 0; endfunction endpackage\n\
+             virtual bus u; function logic f(); return u.a; endfunction\n\
+             module top; virtual bus v; logic x, c; {items} endmodule\n"
+        ))
+    };
+    let class = "class C; static function logic g(); return v.a; endfunction endclass ";
+    let returns_v = "function logic h(); return v.a; endfunction ";
+    let writes_v = "function int h(); v.a = c; return 0; endfunction ";
+    let objects = "class D; function logic g(); return 0; endfunction endclass D d[2]; ";
+    for (items, path) in [
+        // An import after the call does not change what it names.
+        ("always_comb x = f(); import p::f;", "u.a"),
+        ("import p::f; always_comb x = $unit::f();", "u.a"),
+        (
+            &format!("{class} typedef C E; always_comb x = E::g();"),
+            "v.a",
+        ),
+        (&format!("{returns_v} always_comb x = (v).a;"), "(v).a"),
+        (
+            "function logic h(); return (v).a; endfunction always_comb x = h();",
+            "(v).a",
+        ),
+        (
+            "function logic h(); return ((v)).a; endfunction always_comb x = h();",
+            "((v)).a",
+        ),
+        (
+            &format!("{returns_v} {objects} always_comb x = d[h()].g();"),
+            "v.a",
+        ),
+    ] {
+        let design = resolved(items);
+        let reported: Vec<_> = design
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert_eq!(reported, [in_a_sensitivity_list("a", path)], "{items}");
+    }
+    for items in [
+        "import p::f; always_comb x = f();",
+        "function logic h(); return (v).a; endfunction \
+         always_comb begin v.a = c; x = h(); end",
+        "function logic h(); virtual bus w; w = v; return (w).a; endfunction \
+         always_comb x = h();",
+        "always_comb begin v.a = c; x = (v).a; end",
+        &format!("{writes_v} {objects} always_comb x = d[h()].g() ^ v.a;"),
+    ] {
+        clean(&resolved(items));
+    }
+}
+
+#[test]
+fn a_prototype_default_hides_no_read_of_a_body_in_another_file() {
+    // The default in the first file spans the offset of `a` in the second.
+    let first = "interface bus; logic a; endinterface virtual bus v;\n\
+                 class C; extern static function logic f(input logic q = 123); endclass\n";
+    let body = "function logic C::f(input logic q); return v.a; endfunction\n\
+                module top; logic x; always_comb x = C::f(0); endmodule\n";
+    let pad = first.find("123").unwrap() + 1 - body.find("v.a").unwrap() - 2;
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", first),
+        SourceFile::systemverilog("b.sv", format!("{}{body}", " ".repeat(pad))),
+    ]);
+    let reported: Vec<_> = design
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    assert_eq!(reported, [in_a_sensitivity_list("a", "v.a")]);
 }

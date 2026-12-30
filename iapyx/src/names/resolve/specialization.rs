@@ -1518,7 +1518,7 @@ impl Builder {
                 (Some(super::Cursor::Member(symbol)), given, problem, class)
             }
             Ok(cursor) => {
-                let problem = self.virtual_component_problem(
+                self.check_virtual_component(
                     &ty,
                     &member.name,
                     member.selects.indices,
@@ -1526,7 +1526,7 @@ impl Builder {
                     &member.node,
                     &member.text,
                 );
-                (Some(cursor), Vec::new(), problem, class)
+                (Some(cursor), Vec::new(), None, class)
             }
             Err(members) => (
                 None,

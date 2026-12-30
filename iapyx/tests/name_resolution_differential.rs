@@ -15977,7 +15977,7 @@ fn virtual_interface_disagreements_with_verilator_follow_the_standard() {
     // continuous assignment, a procedural one (§10.6) included, in a
     // sensitivity list, the implicit one of `always @*` and the inferred one
     // of `always_comb` and `always_latch` (§9.2.2.2.1, §9.2.2.3) included,
-    // and in a port or gate terminal connection (§23.3.3). An element of an
+    // what a function they call reads with it, and in a port or gate terminal connection (§23.3.3). An element of an
     // instance array the interface declares is reached through it as an
     // instance the interface declares is (§23.6), and Verilator finds no
     // such member.
@@ -16033,6 +16033,12 @@ fn virtual_interface_disagreements_with_verilator_follow_the_standard() {
         (
             "a_component_a_called_task_writes_and_always_comb_reads",
             "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic y; task s; vif.x = 0; endtask always_comb begin s(); y = vif.x; end endmodule\n",
+            &[],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.x)"],
+        ),
+        (
+            "a_component_a_called_function_reads_for_always_comb",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic y; function logic f(); return vif.x; endfunction always_comb y = f(); endmodule\n",
             &[],
             &["`x` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.x)"],
         ),
