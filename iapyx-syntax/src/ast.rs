@@ -1170,6 +1170,12 @@ pub fn block_names(container: &SyntaxNode) -> Vec<(SyntaxNode, SyntaxNode)> {
     while let Some(node) = pending.pop() {
         if let Some((block, label)) = opened_scope(&node) {
             names.extend(label.map(|label| (block, label)));
+        } else if let Some(case) = CaseStmt::cast(node.clone()).filter(CaseStmt::is_matches) {
+            // Each pattern scopes its guard and statement (§12.6.1). Only
+            // a default arm can declare a block name in the enclosing scope.
+            // Elaboration reports these statements as unsupported; when it
+            // lowers them, it must scope each arm's block names itself.
+            pending.extend(case.syntax().child_nodes(CASE_DEFAULT));
         } else if !matches!(node.kind(), EXPR | LVALUE | ATTRIBUTE) {
             pending.extend(node.children());
         }

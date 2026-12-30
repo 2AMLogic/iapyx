@@ -673,6 +673,16 @@ decides whether two values match:
 
 A real beside a string and an unpacked array compare with nothing, and are
 reported before any arm is chosen.
+
+A pattern-matching case in a constant function (§12.6.1) evaluates its
+selector once. Integral constant patterns compare as the items of a `case`,
+`casez` or `casex` do (§12.5): the selector and the constant patterns are
+read at the width of the longest, and as unsigned when one is unsigned. A wildcard (`.*`)
+accepts any value. A variable pattern (`.v`) also accepts any value and
+binds a local copy of the selector, in its own type, for the guard and statement of that arm.
+A false or unknown `&&&` guard continues the search. With no eligible arm,
+the default runs if present.
+
 A statement that calls a method of a string that writes it, `s.putc(i, c);`
 or `void'(s.itoa(n));` (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15),
 gives the string it names, a variable of the function, an argument it
@@ -709,7 +719,7 @@ compound assignment or increment, a select after the slice on the
 left-hand side or a slice on which a writing method is called, a
 `foreach` over a dynamic array, a queue or an associative array in a
 dimension that follows an empty loop variable,
-a `case ... matches` statement in a constant function, classes, interfaces, tagged unions, randomize,
+structure and tagged union patterns in a pattern-matching case, classes, interfaces, tagged unions, randomize,
 and any name or type in another scope. A packed struct can be returned and
 selected from directly, as in `mk(7).a`, and so can a string, an unpacked
 struct or an array.

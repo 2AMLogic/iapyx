@@ -85,6 +85,7 @@ enum Local {
 
 enum Visit {
     Node(SyntaxNode, Access),
+    MatchArm(ast::CaseItem, Access),
     Declare(String, Local, TextRange),
     LeaveScope(usize),
     LeaveEnum,
@@ -703,6 +704,31 @@ fn walk_on(
     while let Some(visit) = pending.pop() {
         let (node, mut access) = match visit {
             Visit::Node(node, access) => (node, access),
+            Visit::MatchArm(item, access) => {
+                use super::case_matches::Pattern;
+                let start = locals.len();
+                blocks.push(start);
+                pending.push(Visit::LeaveScope(start));
+                declare_block_names(&mut locals, start, item.syntax())?;
+                if let Some(body) = item.statement() {
+                    pending.push(Visit::Node(body.syntax().clone(), access));
+                }
+                if let Some(guard) = item.guard() {
+                    pending.push(Visit::Node(guard, access));
+                }
+                match Pattern::of(&item)? {
+                    Pattern::Variable(name) => {
+                        pending.push(Visit::Declare(
+                            name.text().into(),
+                            Local::Variable,
+                            name.text_range(),
+                        ));
+                    }
+                    Pattern::Constant(expr) => pending.push(Visit::Node(expr, access)),
+                    Pattern::Wildcard => {}
+                }
+                continue;
+            }
             Visit::Declare(name, kind, at) => {
                 // An internal repeat is diagnosed by enum typing. Only compare
                 // members with declarations that precede this enum.
@@ -878,6 +904,16 @@ fn walk_on(
                 };
                 Visit::Node(child, access)
             })),
+            CASE_STMT if ast::CaseStmt::from_syntax(node.clone()).is_matches() => {
+                let case = ast::CaseStmt::from_syntax(node);
+                pending.extend(case.selector().map(|expr| Visit::Node(expr, access)));
+                for arm in case.arms() {
+                    pending.push(match ast::CaseItem::cast(arm.clone()) {
+                        Some(item) => Visit::MatchArm(item, access),
+                        None => Visit::Node(arm, access),
+                    });
+                }
+            }
             FOREACH_STMT => {
                 // The loop variables are variables of the body alone. Visits
                 // pushed here run in the order pushed, all before the body

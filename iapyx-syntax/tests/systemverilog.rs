@@ -5111,6 +5111,22 @@ fn a_pattern_binds_a_name_or_a_wildcard_under_tagged_and_in_a_case_arm() {
 }
 
 #[test]
+fn a_matching_case_item_has_one_pattern_followed_by_its_own_optional_guard() {
+    let parsed = parse_systemverilog(
+        "module m; int x; initial case (x) matches 1 ? 2 : 3 | 4 &&& x ? 1 : 0: ; endcase endmodule",
+    );
+    assert!(parsed.is_ok(), "{}", parsed.render("case.sv"));
+    let item = ast::CaseItem::cast(node(&parsed, CASE_ITEM)).unwrap();
+    assert_eq!(item.patterns().next().unwrap().text(), "1 ? 2 : 3 | 4");
+    assert_eq!(item.guard().unwrap().text(), "x ? 1 : 0");
+    ok("module m; initial case (0) 0, 1: ; endcase endmodule");
+    assert!(
+        !parse_systemverilog("module m; initial case (0) matches 0, 1: ; endcase endmodule")
+            .is_ok()
+    );
+}
+
+#[test]
 fn tag_and_pattern_identifiers_are_unqualified() {
     for qualifier in ["", "$unit::", "pkg::"] {
         for item in [

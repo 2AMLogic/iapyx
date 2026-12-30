@@ -22501,21 +22501,194 @@ fn a_case_inside_reports_what_cannot_compare() {
 }
 
 #[test]
-fn case_matches_in_a_constant_function_is_reported_at_the_keyword() {
-    for (ty, arg, pattern) in [
-        ("string", r#""ab""#, r#""ab" &&& 0"#),
-        ("string", r#""ab""#, ".*"),
-        ("int", "1", "1 &&& 0"),
+fn case_matches_selects_the_first_matching_pattern_with_a_true_guard() {
+    let scope = scope_of_sv(
+        r#"function automatic int choose(input logic [3:0] x, input logic guard_bit);
+               localparam int C = 4;
+               case (x) matches
+                 default: return 9;
+                 C + 1 &&& guard_bit: return 1;
+                 4'd5: return 2;
+                 4'bxz10: return 3;
+                 4'hf: return 4;
+                 .* &&& x == 0: return 5;
+               endcase
+           endfunction
+           function automatic int z(input logic [3:0] v);
+               casez (v) matches 4'b10?1: return 1; endcase
+               return 0;
+           endfunction
+           function automatic int xz(input logic [3:0] v);
+               casex (v) matches 4'b1101: return 1; endcase
+               return 0;
+           endfunction
+           function automatic int once_only();
+               int q[$] = '{5, 8, 13};
+               case (q.pop_front()) matches
+                 99 &&& q.pop_front(): return 0;
+                 5 &&& q.pop_front(): ;
+                 .* &&& q.pop_front(): return 0;
+               endcase
+               return 100 * q.size() + q[0];
+           endfunction"#,
+    );
+    for (call, expected) in [
+        ("choose(5, 1)", 1),
+        ("choose(5, 0)", 2),
+        ("choose(5, 1'bx)", 2),
+        ("choose(4'bxz10, 0)", 3),
+        ("choose(4'bxx10, 0)", 9),
+        ("choose(15, 0)", 4),
+        ("choose(0, 0)", 5),
+        ("z(4'b1011)", 1),
+        ("z(4'b1z01)", 1),
+        ("z(4'b1x01)", 0),
+        ("xz(4'b1xz1)", 1),
+        ("xz(4'b1xz0)", 0),
+        ("once_only()", 113),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+/// The selector and the constant patterns are read at the width of the
+/// longest, and as unsigned when one is unsigned, so a pattern-matching
+/// case answers as the same `case` without `matches` does (IEEE 1800-2017
+/// §12.6.1, §12.5).
+#[test]
+fn case_pattern_constants_compare_as_case_items_do() {
+    let scope = scope_of_sv(
+        r#"function automatic int longer(input logic [3:0] x);
+               case (x) matches 5'b10011: return 1; endcase
+               return 0;
+           endfunction
+           function automatic int plain(input logic [3:0] x);
+               case (x) 5'b10011: return 1; endcase
+               return 0;
+           endfunction
+           function automatic int mixed(input logic [7:0] x);
+               case (x) matches -1: return 1; endcase
+               return 0;
+           endfunction
+           function automatic int filled(input logic [3:0] x);
+               case (x) matches '1: return 1; 32'd99: return 2; endcase
+               return 0;
+           endfunction
+           function automatic int signed_both(input int x);
+               case (x) matches 4'sb1111: return 1; endcase
+               return 0;
+           endfunction
+           function automatic int carried(input logic [3:0] a, input logic [3:0] b);
+               case (a + b) matches
+                 5'd17: return 100;
+                 .v: return v;
+               endcase
+           endfunction"#,
+    );
+    for (call, expected) in [
+        ("longer(3)", 0),
+        ("plain(3)", 0),
+        ("mixed(255)", 0),
+        ("filled(15)", 0),
+        ("signed_both(-1)", 1),
+        ("carried(9, 8)", 100),
+        ("carried(9, 9)", 2),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+#[test]
+fn case_pattern_variables_have_the_selectors_type_and_live_in_one_arm() {
+    let scope = scope_of_sv(
+        r#"function automatic int f(input string s);
+               int n = 11;
+               case (s) matches
+                 .n &&& n.len() == 3: begin n = "q"; if (n.len() != 1) return -1; end
+                 .n &&& n.len() == 1: return n.getc(0);
+                 .*: return s.len();
+               endcase
+               return n;
+           endfunction
+           function automatic int nested(input int x);
+               case (x) matches .v: begin
+                 case (v + 1) matches .v &&& v > 2: return v; endcase
+                 return v;
+               end endcase
+           endfunction
+           function automatic int block_names(int x);
+               case (x) matches
+                 0: begin : chosen return 5; end
+                 .v: begin : chosen return v; end
+               endcase
+           endfunction"#,
+    );
+    for (call, expected) in [
+        (r#"f("abc")"#, 11),
+        (r#"f("a")"#, 97),
+        (r#"f("ab")"#, 2),
+        ("nested(1)", 1),
+        ("nested(2)", 3),
+        ("block_names(0)", 5),
+        ("block_names(8)", 8),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+#[test]
+fn case_pattern_types_and_constants_are_checked_even_in_untaken_arms() {
+    for (pattern, at, message) in [
+        ("1.5", "1.5", "constant case pattern must be integral"),
+        ("x", "x", "constant"),
+        (".n &&& arr", "arr", "case pattern guard"),
+    ] {
+        one_error_at(
+            &format!(
+                "function automatic int f(input int x); int arr[2]; \
+                if (0) case (x) matches .*: return 1; {pattern}: return 2; endcase \
+                return 0; endfunction localparam P = f(1);"
+            ),
+            at,
+            message,
+        );
+    }
+    one_error_at(
+        "function automatic int f(string s); case (s) matches 7: return 1; \
+         endcase return 0; endfunction localparam P = f(\"abc\");",
+        "7",
+        "integral selector",
+    );
+    one_error_at(
+        "function automatic void g(); endfunction function automatic int f(); \
+         case (g()) matches .*: return 1; endcase endfunction localparam P = f();",
+        "g()",
+        "value",
+    );
+    one_error_at(
+        "function automatic int f(int x); case (x) matches .found &&& 0: ; \
+         default: return found; endcase return 0; endfunction localparam P = f(1);",
+        "found",
+        "not a name this scope knows",
+    );
+}
+
+#[test]
+fn unsupported_case_patterns_are_reported_at_the_pattern() {
+    for (pattern, message) in [
+        ("'{.*, .*}", "a structure pattern"),
+        ("tagged Word .v", "a tagged union pattern"),
     ] {
         let source = format!(
-            "module m; function automatic int f(input {ty} s); \
-             case (s) matches {pattern}: return 1; default: return 0; endcase \
-             endfunction localparam P = f({arg}); endmodule"
+            "module m; typedef struct packed {{int a; int b;}} pair_t; \
+             function automatic int f(input pair_t s); \
+             case (s) matches .*: return 1; {pattern}: return 0; endcase \
+             endfunction localparam P = f('0); endmodule"
         );
         one_unsupported_at(
             &source,
-            "matches",
-            "`case ... matches` in a constant function is not supported yet",
+            pattern,
+            &format!("{message} in a pattern-matching case is not supported yet"),
         );
     }
 }
@@ -32486,4 +32659,64 @@ fn repeated_calls_report_a_read_in_a_formal_range_once() {
     assert_eq!(errors[0].range.len(), 1);
     assert!(errors[0].message.starts_with("`U` is a parameter port"));
     assert!(scope.get("A").is_none() && scope.get("W").is_none());
+}
+
+/// A `return` delivers its value to the caller where a pattern variable or a
+/// block variable takes the function's name (IEEE 1800-2017 §12.6, §13.4.1).
+#[test]
+fn an_explicit_return_is_not_captured_by_a_variable_of_the_functions_name() {
+    let scope = scope_of_sv(
+        "function automatic int f(int x);
+           f = 99;
+           case (x) matches
+             .f: return f + 1;
+           endcase
+         endfunction
+         function automatic byte g(int x);
+           begin
+             int g;
+             g = x;
+             begin
+               int g;
+               g = x + 256;
+               return g;
+             end
+           end
+         endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "f(7)"), Value::int(8, 32, Sign::Signed));
+    assert_eq!(
+        eval_sv(&scope, "g(7)"),
+        Value::int(7, 8, Sign::Signed),
+        "the value converts to the return type"
+    );
+}
+
+/// A constant pattern is a constant expression, so an operand that is
+/// skipped may not read a variable; a type query may name one (IEEE
+/// 1800-2017 §11.4.7, §12.6.1, §20.6.2).
+#[test]
+fn a_skipped_operand_of_a_case_pattern_shall_be_constant() {
+    let scope = scope_of_sv(
+        "function automatic int f(int x);
+           case (x) matches
+             (0 && x): return 7;
+             default: return 9;
+           endcase
+         endfunction
+         function automatic int g(int x);
+           case (x) matches
+             (0 && $bits(x)): return 7;
+             default: return 9;
+           endcase
+         endfunction",
+    );
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(&scope, "f(0)", &mut diagnostics), None);
+    assert!(
+        diagnostics.messages()[0].contains("`x`"),
+        "{:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(eval_sv(&scope, "g(0)"), Value::int(7, 32, Sign::Signed));
 }
