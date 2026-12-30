@@ -1962,26 +1962,31 @@ fn a_diagnostic_inside_a_macro_expansion_names_the_use_and_the_definition() {
 #[test]
 fn timescale_and_default_nettype_apply_from_where_they_stand() {
     let found = plain(concat!(
-        "`default_nettype wire\n",
         "module a; assign x = 1; endmodule\n",
         "`default_nettype none\n",
         "module b; assign y = 1; endmodule\n",
         "`default_nettype tri\n",
         "module c; assign z = 1; endmodule\n",
         "`timescale 1us / 1ns\n",
-        "module d; wire w; endmodule\n",
+        "module d; assign w = 1; endmodule\n",
         "`timescale 100ns\n",
-        "module e; wire w; endmodule\n",
+        "`default_nettype wire\n",
+        "module e; assign w = 1; endmodule\n",
     ));
     let design = &found.design;
     assert_eq!(
         problems(&found, Severity::Error),
         [
-            "top.v:4:18: `y` is not declared, and `default_nettype none` forbids an implicit net"
+            "top.v:3:18: `y` is not declared, and `default_nettype none` forbids an implicit net"
                 .to_owned()
         ]
     );
-    for (path, net) in [("a.x", NetType::Wire), ("c.z", NetType::Tri)] {
+    for (path, net) in [
+        ("a.x", NetType::Wire),
+        ("c.z", NetType::Tri),
+        ("d.w", NetType::Tri),
+        ("e.w", NetType::Wire),
+    ] {
         let x = design.object(object(&found, path));
         assert_eq!((&x.kind, x.implicit), (&ObjKind::Net(net), true), "{path}");
     }
@@ -1997,6 +2002,46 @@ fn timescale_and_default_nettype_apply_from_where_they_stand() {
         scale("e").map(|scale| scale.to_string()),
         Some("100ns/100ns".to_owned())
     );
+}
+
+#[test]
+fn default_nettype_starts_at_wire_in_each_compilation_unit() {
+    let found = elaborate(
+        vec![
+            SourceFile::new("a.v", parse("`default_nettype none\nmodule a; endmodule")),
+            SourceFile::new("b.v", parse("module b; assign x = 1; endmodule")),
+        ],
+        None,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        found.design.object(object(&found, "b.x")).kind,
+        ObjKind::Net(NetType::Wire)
+    );
+}
+
+#[test]
+fn invalid_default_nettypes_leave_the_previous_type_in_force() {
+    let found = plain(concat!(
+        "`default_nettype tri /* default until changed */\n",
+        "`default_nettype bogus\n",
+        "module a; assign x = 1; endmodule\n",
+        "`default_nettype // missing operand\n",
+        "module b; assign y = 1; endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:2:1: `default_nettype bogus` names no net type",
+            "top.v:4:1: `default_nettype` names no net type",
+        ]
+    );
+    for path in ["a.x", "b.y"] {
+        assert_eq!(
+            found.design.object(object(&found, path)).kind,
+            ObjKind::Net(NetType::Tri)
+        );
+    }
 }
 
 #[test]

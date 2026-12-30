@@ -187,27 +187,9 @@ pub(crate) fn genvar_value_error(name: &str) -> String {
     format!("`{name}` names a genvar outside its generate loop and cannot be used as a value")
 }
 
-/// The state of the directives that apply where a construct stands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Directives {
-    /// What an implicit net is declared as; `None` after
-    /// `` `default_nettype none ``.
-    default_nettype: Option<NetType>,
-}
-
-impl Default for Directives {
-    /// Before any directive: an implicit net is a `wire`.
-    fn default() -> Self {
-        Directives {
-            default_nettype: Some(NetType::Wire),
-        }
-    }
-}
-
-#[derive(Default)]
-struct UnitDirectives {
-    changes: Vec<(u32, Directives)>,
-}
+/// Default net types by source offset in one compilation unit. `None`
+/// records an explicit `` `default_nettype none ``.
+type NetTypeHistory = Vec<(u32, Option<NetType>)>;
 
 pub(crate) struct Elaborator<'a> {
     hierarchy: &'a plan::Plan,
@@ -220,8 +202,7 @@ pub(crate) struct Elaborator<'a> {
     defs: HashMap<String, DefId>,
     /// The module declaration of each definition, by definition index.
     modules: Vec<Option<ModuleDecl>>,
-    unit_directives: UnitDirectives,
-    units: Vec<UnitDirectives>,
+    default_nettypes: Vec<NetTypeHistory>,
     /// What an `input`, `output` or `inout` declaration of a body says
     /// about a port, by instance and name.
     port_views: HashMap<(InstanceId, String), decl::View>,
@@ -379,8 +360,7 @@ fn lower(
         diagnostics: Vec::new(),
         defs: HashMap::new(),
         modules: Vec::new(),
-        unit_directives: UnitDirectives::default(),
-        units: Vec::new(),
+        default_nettypes: Vec::new(),
         port_views: HashMap::new(),
         port_data: HashMap::new(),
         port_conflicts: std::collections::HashSet::new(),
@@ -469,10 +449,10 @@ impl Elaborator<'_> {
                 };
                 self.report(diagnostic);
             }
-            self.collect_directives(&root);
+            let nettypes = self.collect_default_nettypes(&root);
+            self.default_nettypes.push(nettypes);
             self.check_design_declarations(&root);
             self.collect_definitions(&root);
-            self.units.push(std::mem::take(&mut self.unit_directives));
         }
         for diagnostic in &hierarchy.diagnostics {
             self.hierarchy_diagnostic(diagnostic);
@@ -702,52 +682,53 @@ impl Elaborator<'_> {
 
     // ---- the directives -------------------------------------------------
 
-    /// Records the `` `default_nettype `` directive by position (IEEE 1364-2005 clause 19).
-    fn collect_directives(&mut self, root: &SyntaxNode) {
-        let mut state = Directives::default();
-        for token in root.descendant_tokens() {
-            if token.kind() != DIRECTIVE {
-                continue;
-            }
+    /// Records `` `default_nettype `` and `` `resetall `` by position (IEEE 1364-2005 clause 19).
+    fn collect_default_nettypes(&mut self, root: &SyntaxNode) -> NetTypeHistory {
+        let mut changes = Vec::new();
+        for token in root
+            .descendant_tokens()
+            .filter(|token| token.kind() == DIRECTIVE)
+        {
             // A comment after the operands is not part of the directive.
             let text = strip_comments(token.text());
-            let words: Vec<&str> = text.split_whitespace().collect();
+            let mut words = text.split_whitespace();
             let loc = self.token_loc(&token);
-            match words.first().copied() {
-                Some("`resetall") => state = Directives::default(),
-                Some("`default_nettype") => match words.get(1).copied() {
-                    Some("none") => state.default_nettype = None,
-                    Some(name) => match net_type(name) {
-                        Some(kind) => state.default_nettype = Some(kind),
-                        None => self.error(
-                            Code::TimeScale,
-                            loc,
-                            format!("`default_nettype {name}` names no net type"),
-                        ),
-                    },
-                    None => {
+            let net = match (words.next(), words.next()) {
+                (Some("`resetall"), _) => Some(NetType::Wire),
+                (Some("`default_nettype"), Some("none")) => None,
+                (Some("`default_nettype"), Some(name)) => {
+                    let Some(kind) = net_type(name) else {
                         self.error(
                             Code::TimeScale,
                             loc,
-                            "`default_nettype` names no net type".to_owned(),
+                            format!("`default_nettype {name}` names no net type"),
                         );
-                    }
-                },
-                _ => {}
-            }
-            self.unit_directives
-                .changes
-                .push((token.text_range().start.as_u32(), state));
+                        continue;
+                    };
+                    Some(kind)
+                }
+                (Some("`default_nettype"), None) => {
+                    self.error(
+                        Code::TimeScale,
+                        loc,
+                        "`default_nettype` names no net type".to_owned(),
+                    );
+                    continue;
+                }
+                _ => continue,
+            };
+            changes.push((loc.start, net));
         }
+        changes
     }
 
-    /// The directives in force at an offset.
-    fn directives_at(&self, offset: u32) -> Directives {
-        let directives = &self.units[self.unit as usize].changes;
-        let index = directives.partition_point(|(at, _)| *at <= offset);
-        index
-            .checked_sub(1)
-            .map_or(Directives::default(), |index| directives[index].1)
+    /// The default net type at an offset, initially `wire` in each unit.
+    fn default_nettype_at(&self, offset: u32) -> Option<NetType> {
+        let changes = &self.default_nettypes[self.unit as usize];
+        let end = changes.partition_point(|(at, _)| *at <= offset);
+        changes[..end]
+            .last()
+            .map_or(Some(NetType::Wire), |&(_, net)| net)
     }
 
     // ---- definitions ----------------------------------------------------
@@ -2055,7 +2036,7 @@ impl Elaborator<'_> {
     /// on the left of a continuous assignment: an implicit net (IEEE
     /// 1364-2005 clause 3; IEEE 1800 §6.10).
     fn implicit_net(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
-        let Some(net) = self.directives_at(loc.start).default_nettype else {
+        let Some(net) = self.default_nettype_at(loc.start) else {
             self.error(
                 Code::Undeclared,
                 loc,
