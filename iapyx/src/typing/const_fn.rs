@@ -2744,6 +2744,13 @@ impl Frame<'_> {
                             {
                                 continue;
                             }
+                            // Any other path under `void'` stands as a
+                            // statement does, and names a method as `x.len;`
+                            // does (Annex A.6.10).
+                            if mode == FrameMode::CheckDeclarations {
+                                self.check_expression_type(evaluator, mode, callee.syntax(), true);
+                                continue;
+                            }
                         }
                         Some(ast::ExprKind::Call(call)) if mode == FrameMode::CheckDeclarations => {
                             self.read_declarations(evaluator, |inner| inner.call(&call, false));

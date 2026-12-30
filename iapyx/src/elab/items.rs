@@ -192,7 +192,10 @@ impl Elaborator<'_> {
             ..ctx
         };
         let enclosing = self.refusals.replace(crate::body_rules::refusals(
-            crate::body_rules::Body::Process,
+            match construct {
+                Construct::Final => crate::body_rules::Body::Final,
+                _ => crate::body_rules::Body::Process,
+            },
             std::iter::once(ast::Stmt::from_syntax(statement.clone())),
         ));
         let body = match node

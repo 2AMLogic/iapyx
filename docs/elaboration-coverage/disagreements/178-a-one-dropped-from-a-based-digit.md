@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| A one dropped from a digit the size keeps in part: `r = 3'hF;` | warns `Numeric constant truncated to 3 bits` and holds 7 | holds 7 with no warning about the literal | warns `the literal has more digits than its size keeps` and holds 7 | IEEE 1364-2005 §2.5.1 truncates the number on the left and asks for no warning. Elaboration reports the lost one, as Icarus Verilog 13.0 does. The regression is `tests/elaboration.rs::a_literal_warns_of_dropped_digits_when_its_size_loses_one` and `tests/elaboration_differential/a_one_dropped_from_a_based_digit.rs::a_one_dropped_from_a_based_digit_is_reported_by_icarus`. Measured on 2026-12-30 with the pinned references |
