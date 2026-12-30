@@ -9,6 +9,7 @@
 //! object, whether it can be written and what type it has, wait with it.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use iapyx_syntax::ast::{self, AstNode, Item};
 use iapyx_syntax::SyntaxKind::*;
@@ -26,7 +27,7 @@ use crate::design::{
     Edge, Element, ExprId, ExprKind, Found, InstanceId, Loc, LoopDimension, LoopVariable, ObjKind,
     ObjectId, ScopeId, Section, StmtId, StmtKind, SubroutineId, SubroutineKind,
 };
-use crate::typing::data_type::DataType;
+use crate::typing::data_type::{ArrayDimension, DataType};
 use crate::typing::scope::{hierarchical_name_error, identifier_key};
 
 /// What lowering makes of a hierarchical name where an expression stands.
@@ -149,16 +150,15 @@ struct Reference {
     expr: ExprId,
     /// The path as it is written, the callee of a call.
     node: SyntaxNode,
-    /// The scope the name is written in.
-    scope: ScopeId,
+    /// The elaboration context of the name and its selectors.
+    ctx: Ctx,
     /// Whether the name starts at `$root`.
     root: bool,
     segments: Vec<Segment>,
     /// The selects written after the name.
-    selects: Vec<Loc>,
-    /// Which of `selects` are part-selects, which keep the dimension they
-    /// select from.
-    part_selects: Vec<bool>,
+    selects: Vec<SyntaxNode>,
+    /// The references lowered inside these selectors, by their indices in `met`.
+    select_references: Range<usize>,
     /// Whether an assignment or a driver writes the object.
     written: bool,
     /// Whether a nonblocking assignment writes it, `u.q <= 1;`, which is
@@ -801,17 +801,16 @@ impl Elaborator<'_> {
             diagnostics,
         });
         // Its place is that after the references of the actuals of a call.
-        self.references
-            .by_expr
-            .insert(base, self.references.met.len());
+        let at = self.references.met.len();
+        self.references.by_expr.insert(base, at);
         self.references.met.push(Reference {
             expr: base,
             node: node.clone(),
-            scope: ctx.scope,
+            ctx,
             root,
             segments,
-            selects: selects.iter().map(|select| self.loc(select)).collect(),
-            part_selects: selects.iter().map(is_part_select).collect(),
+            selects: selects.clone(),
+            select_references: at + 1..at + 1,
             written: false,
             drive: false,
             drive_control: None,
@@ -824,7 +823,9 @@ impl Elaborator<'_> {
             kind,
         });
         if named {
-            self.selects(ctx, selects.into_iter(), base, loc)
+            let selected = self.selects(ctx, selects.into_iter(), base, loc);
+            self.references.met[at].select_references.end = self.references.met.len();
+            selected
         } else {
             base
         }
@@ -930,10 +931,10 @@ impl Elaborator<'_> {
                 // it: its diagnostics were held back for the call.
                 let reached = !reference.held
                     || self
-                        .subroutine_around(tree, reference.scope)
+                        .subroutine_around(tree, reference.ctx.scope)
                         .is_none_or(|id| self.called.contains(&id));
                 if reached {
-                    self.in_scope_of(tree, reference.scope, reference.held, |elaborator| {
+                    self.in_scope_of(tree, reference.ctx.scope, reference.held, |elaborator| {
                         elaborator.resolve_reference(tree, &reference);
                     });
                     progressed = true;
@@ -966,7 +967,7 @@ impl Elaborator<'_> {
             .iter()
             .filter(|reference| !matches!(reference.kind, Referred::Call(_)))
         {
-            self.in_scope_of(&tree, reference.scope, reference.held, |elaborator| {
+            self.in_scope_of(&tree, reference.ctx.scope, reference.held, |elaborator| {
                 elaborator.resolve_reference(&tree, reference);
             });
         }
@@ -979,8 +980,8 @@ impl Elaborator<'_> {
                 continue;
             }
             if let ExprKind::Clockvar(var) = self.design().expr(reference.expr).kind {
-                self.in_scope_of(&tree, reference.scope, reference.held, |elaborator| {
-                    elaborator.check_clockvar_selects(reference, var);
+                self.in_scope_of(&tree, reference.ctx.scope, reference.held, |elaborator| {
+                    elaborator.check_clockvar_selects(reference, var, &met);
                 });
             }
         }
@@ -1063,8 +1064,8 @@ impl Elaborator<'_> {
         // The first select past the unpacked dimensions is a packed one.
         let ty = self.design().object(object).ty;
         let unpacked = self.design().r#type(ty).unpacked.len();
-        if let Some(&select) = reference.selects.get(unpacked) {
-            self.refuse_select_of_vectored_net(reference.expr, select);
+        if let Some(select) = reference.selects.get(unpacked) {
+            self.refuse_select_of_vectored_net(reference.expr, self.loc(select));
         }
         if reference.written {
             // A cycle delay inside the assignment is of the drive of a
@@ -1087,7 +1088,7 @@ impl Elaborator<'_> {
                 if !self.can_select_after(object, indices.len()) {
                     self.error(
                         Code::Assignment,
-                        *last,
+                        self.loc(last),
                         "no dimension left to select in the destination".to_owned(),
                     );
                 }
@@ -1331,7 +1332,7 @@ impl Elaborator<'_> {
                 return;
             }
             // The selects past the one index name no variable of a scope.
-            if let Some(&select) = reference
+            if let Some(select) = reference
                 .selects
                 .get(usize::from(reference.index.is_some()))
             {
@@ -1342,7 +1343,7 @@ impl Elaborator<'_> {
                 };
                 self.error(
                     Code::Undeclared,
-                    select,
+                    self.loc(select),
                     format!("`{name}` names {the}, and a select of it names no variable"),
                 );
                 return;
@@ -1394,10 +1395,10 @@ impl Elaborator<'_> {
             );
             return;
         };
-        if let Some(&select) = reference.selects.first() {
+        if let Some(select) = reference.selects.first() {
             self.error(
                 Code::Undeclared,
-                select,
+                self.loc(select),
                 format!("`{name}` names a clocking block, and a select of it names no variable"),
             );
             return;
@@ -1506,49 +1507,84 @@ impl Elaborator<'_> {
         let hierarchical: Vec<_> = met
             .iter()
             .filter(|reference| {
-                reference.scope == binding.scope && written.contains(self.loc(&reference.node))
+                reference.ctx.scope == binding.scope && written.contains(self.loc(&reference.node))
             })
-            .filter_map(|reference| {
-                let ty = self.stored_type(reference.expr)?;
-                Some((reference.node.clone(), ty))
-            })
+            .filter_map(|reference| self.resolved_reference_type(reference))
             .collect();
         if !hierarchical.is_empty() {
             self.type_binding(binding, &hierarchical);
         }
     }
 
-    fn clockvar_dimensions(&self, var: ClockingVar) -> Option<usize> {
-        let bound = self.design().clocking_signal(var).bound()?;
-        let ty = plan::elaborated_type(&self.bound_type(bound)?)?;
-        Self::value_select_dimensions(&ty)
+    fn resolved_reference_type(&self, reference: &Reference) -> Option<(SyntaxNode, DataType)> {
+        Some((reference.node.clone(), self.stored_type(reference.expr)?))
     }
 
     /// Check reads and drives once the clockvar's binding has resolved, even
     /// when the use precedes the block that declares it.
-    fn check_clockvar_selects(&mut self, reference: &Reference, var: ClockingVar) {
-        let Some(mut remaining) = self.clockvar_dimensions(var) else {
+    fn check_clockvar_selects(
+        &mut self,
+        reference: &Reference,
+        var: ClockingVar,
+        met: &[Reference],
+    ) {
+        let Some(mut ty) = self
+            .design()
+            .clocking_signal(var)
+            .bound()
+            .and_then(|bound| self.bound_type(bound))
+        else {
             return;
         };
-        // Each select applies to the result of those before it: an index
-        // takes a dimension and a part-select keeps it (§7.4.6, §11.5.1).
-        let excess =
-            reference
-                .selects
-                .iter()
-                .zip(&reference.part_selects)
-                .find(|&(_, &part_select)| {
-                    let excess = remaining == 0;
-                    if !part_select {
-                        remaining = remaining.saturating_sub(1);
+        let ctx = reference.ctx;
+        let loc = self.loc(&reference.node);
+        let site = plan::Site {
+            reference: Some(loc),
+            in_specparam: true,
+            declaration: &|name| self.procedural_declaration(ctx, name, loc),
+        };
+        let hierarchical: Vec<_> = met[reference.select_references.clone()]
+            .iter()
+            .filter_map(|reference| self.resolved_reference_type(reference))
+            .collect();
+        let lowered = plan::Lowered {
+            hierarchical: &hierarchical,
+            ..self.lowered()
+        };
+        let excess = plan::query_expression_resolved(
+            self.hierarchy,
+            ctx.plan_scope,
+            site,
+            lowered,
+            |evaluator| {
+                let mut selects = reference.selects.iter().peekable();
+                while let Some(select) = selects.next() {
+                    let shape = plan::elaborated_type(&ty)?;
+                    if Self::value_select_dimensions(&shape)? == 0 {
+                        return Some(select);
                     }
-                    excess
-                });
-        if let Some((&excess, _)) = excess {
+                    if selects.peek().is_none() {
+                        break;
+                    }
+                    // A fixed unpacked slice retains its outer dimension.
+                    // Its bounds do not affect how many selects can follow.
+                    if is_part_select(select)
+                        && ty.array().is_some_and(|array| {
+                            matches!(array.dims.first(), Some(ArrayDimension::Fixed(_)))
+                        })
+                    {
+                        continue;
+                    }
+                    ty = evaluator.select(&ty, None, select, false).ty;
+                }
+                None
+            },
+        );
+        if let Ok(Some(excess)) = excess {
             let name = reference_text(reference.root, &reference.segments);
             self.error(
                 Code::Clocking,
-                excess,
+                self.loc(excess),
                 format!(
                     "no dimension left to select in clockvar `{name}` (IEEE 1800 §11.5.1, §14.3)"
                 ),
@@ -1673,8 +1709,8 @@ impl Elaborator<'_> {
             decided => Some(decided),
         };
         if !reference.root {
-            let mut instance = design.scope(reference.scope).instance;
-            for scope in self.scopes_around(reference.scope) {
+            let mut instance = design.scope(reference.ctx.scope).instance;
+            for scope in self.scopes_around(reference.ctx.scope) {
                 if let Some(child) = self.child(tree, scope, first) {
                     return child.and_then(|node| self.descend(tree, node, rest));
                 }
@@ -1728,7 +1764,7 @@ impl Elaborator<'_> {
         let name = &first.name;
         let message = if reference.root {
             format!("the design has no top-level module `{name}`")
-        } else if self.is_open(reference.scope, first) {
+        } else if self.is_open(reference.ctx.scope, first) {
             return Err(Miss::Unread);
         } else if let Some(undeclared) = &reference.undeclared {
             undeclared.clone()

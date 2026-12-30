@@ -102,6 +102,13 @@ fn explicitly_bound_clockvars_have_the_dimensions_of_their_expression() {
             for (tap, bound, select, excess, verilator_accepts) in [
                 ("", "bus", "[2]", None, true),
                 ("", "bus[3:2]", "[0]", None, true),
+                ("", "bus[2+:1]", "[0]", Some("[0]"), false),
+                ("", "matrix", "[0:0][0][2]", None, true),
+                ("", "matrix", "[0:0][0][2][1]", Some("[1]"), false),
+                // The indexed form keeps the same two dimensions in iapyx.
+                ("", "matrix", "[0+:1][0][2]", None, false),
+                ("", "words", "[1:0][0][2]", None, true),
+                ("", "words", "[1:0][0][2][1]", Some("[1]"), false),
                 ("", "matrix[1]", "[2]", None, true),
                 ("", "matrix[0:0]", "[0][2]", None, true),
                 ("", "matrix[0:0]", "[0][2][1]", Some("[1]"), false),
@@ -118,7 +125,8 @@ fn explicitly_bound_clockvars_have_the_dimensions_of_their_expression() {
                 }
                 let declarations = format!(
                     "\n  logic clk;\n  logic {tap} tap;\n  logic [3:0] bus;\n  \
-                     logic [1:0][3:0] matrix;\n  clocking cb @(posedge clk);\n    \
+                     logic [1:0][3:0] matrix;\n  logic [3:0] words [1:0];\n  \
+                     clocking cb @(posedge clk);\n    \
                      {direction} tap = {bound};\n  endclocking\n"
                 );
                 let (module, path) = if hierarchy {
@@ -192,6 +200,45 @@ endmodule
                     &references,
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn clockvars_can_bind_to_a_bus_slice_through_an_indexed_instance() {
+    let work = Scratch::new("iapyx-elab", "clockvar-indexed-instance");
+    let source = work.path().join("top.sv");
+    let model = work.path().join("top.vvp");
+    let references = references();
+    for direction in ["input", "output"] {
+        for (select, excess) in [
+            ("[0]", None),
+            ("[leaves[1].index][0]", Some("[0]")),
+        ] {
+            let statement = if direction == "input" {
+                format!("x = cb.tap{select};")
+            } else {
+                format!("cb.tap{select} <= 1;")
+            };
+            let program = format!(
+                "
+module leaf; logic [3:0] bus; logic index; endmodule
+module top;
+  leaf leaves[1:0]();
+  logic clk, x, tap;
+  clocking cb @(posedge clk); {direction} tap = leaves[0].bus[2+:2]; endclocking
+  initial {statement}
+endmodule
+"
+            );
+            check_binding(
+                &program,
+                excess,
+                excess.is_none(),
+                &source,
+                &model,
+                &references,
+            );
         }
     }
 }
@@ -335,10 +382,10 @@ fn a_clockvar_binding_that_reads_itself_stops_both_references() {
     }
 }
 
-/// An index takes a dimension of the result before it and a part-select
-/// keeps it (§7.4.6, §11.5.1).
+/// Each bracket selects from the preceding result. A one-bit result of a
+/// vector slice has no further dimension (§7.4.6, §11.5.1).
 #[test]
-fn a_part_select_of_a_clockvar_keeps_the_dimension_it_selects_from() {
+fn a_clockvar_part_select_has_the_dimensions_of_its_result() {
     let work = Scratch::new("iapyx-elab", "clockvar-part-selects");
     let source = work.path().join("top.sv");
     let model = work.path().join("top.vvp");
@@ -348,6 +395,11 @@ fn a_part_select_of_a_clockvar_keeps_the_dimension_it_selects_from() {
             ("[3:1][1]", None),
             ("[3:1][2:1][1]", None),
             ("[1+:2][1]", None),
+            ("[2+:1]", None),
+            ("[2+:1][0]", Some("[0]")),
+            ("[2+:WIDTH][0]", Some("[0]")),
+            ("[2-:1][0]", Some("[0]")),
+            ("[2:2][0]", Some("[0]")),
             ("[3:1][1][1]", Some("[1]")),
         ] {
             let assignment = if statement.starts_with('x') {
@@ -356,7 +408,8 @@ fn a_part_select_of_a_clockvar_keeps_the_dimension_it_selects_from() {
                 format!("{statement}{select} <= 1;")
             };
             let program = format!(
-                "module top;{DECLARATIONS}\n  logic x;\n  initial {assignment}\nendmodule\n"
+                "module top;{DECLARATIONS}\n  logic x;\n  initial begin\n    \
+                 localparam int WIDTH = 1;\n    {assignment}\n  end\nendmodule\n"
             );
             check_binding(
                 &program,

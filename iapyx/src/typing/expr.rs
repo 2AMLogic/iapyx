@@ -1229,7 +1229,14 @@ impl Evaluator<'_> {
         write_target: bool,
     ) -> Evaluated {
         let node = path.syntax();
-        let names = self.path_binding_names(node, before);
+        let resolved = self
+            .resolved_type(node, want)
+            .filter(|_| !write_target && before.is_none());
+        let names = if resolved.is_none() {
+            self.path_binding_names(node, before)
+        } else {
+            Vec::new()
+        };
         if let Some((name, message)) = names.first().and_then(|name| {
             let message = self.scope.reference_error(name, node.text_range())?;
             Some((*name, message))
@@ -1249,9 +1256,6 @@ impl Evaluator<'_> {
             }
             return Self::poison();
         }
-        let resolved = self
-            .resolved_type(node, want)
-            .filter(|_| !write_target && before.is_none());
         if resolved.is_none() {
             if let Some(error) = self.hierarchical_constant_reference(node) {
                 return error;
@@ -1263,14 +1267,17 @@ impl Evaluator<'_> {
                 diagnosed: false,
             }))
         });
-        // A resolved hierarchical name binds every name of its path, so
-        // only the selects after the last one are left to read.
+        // A resolved hierarchical name consumes the whole path prefix,
+        // including any instance indices. It has no lexical lookup key.
         let found = match resolved {
             Some(ty) => Some((
                 node.child_nodes(SyntaxKind::PATH_NAME).count(),
+                None,
                 Binding::Value { ty, value: None },
             )),
-            None => self.lookup_path_binding(&names, want),
+            None => self
+                .lookup_path_binding(&names, want)
+                .map(|(len, binding)| (len, Some(&names[..len]), binding)),
         };
         if let Some(site) = self.lookup_site {
             let current = site.replace(previous);
@@ -1278,7 +1285,7 @@ impl Evaluator<'_> {
                 return Self::poison();
             }
         }
-        let Some((len, binding)) = found else {
+        let Some((bound_names, scope_key, binding)) = found else {
             // A name in another scope, `top.u1.p` or `pkg::T`, is for name
             // resolution to find; the flat scopes here do not read it.
             return if let Some(error) = self.hierarchical_type_reference(node) {
@@ -1316,11 +1323,10 @@ impl Evaluator<'_> {
         };
         if write_target
             && (!matches!(&binding, Binding::Value { value: None, .. })
-                || (len == 1
-                    && matches!(
-                        self.scope.constant_name(names[0]),
-                        ConstantName::ConstantOrType | ConstantName::Specparam
-                    )))
+                || matches!(scope_key, Some([name]) if matches!(
+                    self.scope.constant_name(name),
+                    ConstantName::ConstantOrType | ConstantName::Specparam
+                )))
         {
             return self.error(
                 node.text_range(),
@@ -1329,9 +1335,9 @@ impl Evaluator<'_> {
         }
         let is_type_binding = matches!(binding, Binding::Type(_));
         let (mut ty, mut value) = match binding {
-            Binding::Type(ty) if len == names.len() => {
+            Binding::Type(ty) if bound_names == names.len() => {
                 let ty = if self.in_type_reference {
-                    if node.child_nodes(SyntaxKind::PATH_NAME).count() > len {
+                    if node.child_nodes(SyntaxKind::PATH_NAME).count() > bound_names {
                         return self.error(
                             node.text_range(),
                             "a member of a type must be qualified with `::`",
@@ -1347,7 +1353,7 @@ impl Evaluator<'_> {
                 };
             }
             Binding::Type(ty) => {
-                let [member] = &names[len..] else {
+                let [member] = &names[bound_names..] else {
                     return self.error(
                         node.text_range(),
                         format!("`{}` is a type and has no members", ty),
@@ -1374,8 +1380,8 @@ impl Evaluator<'_> {
                 (ty, Some(value))
             }
             Binding::Value { ty, value } => {
-                if value.is_none() && want {
-                    let name = names[..len].join(".");
+                if let Some(key) = scope_key.filter(|_| value.is_none() && want) {
+                    let name = key.join(".");
                     if self.scope.constant_name(&name) == ConstantName::Specparam {
                         return self.error(node.text_range(), specparam_read(&name));
                     }
@@ -1395,22 +1401,23 @@ impl Evaluator<'_> {
         };
         // A type's member, as `state_t::A`, was read above; what follows
         // selects from it.
-        let rest = if is_type_binding { len + 1 } else { len };
-        // A bit select leaves one bit, which no select reads again (IEEE
-        // 1364-2005 §5.2.1, Annex A.8.4; IEEE 1800-2017 §11.5.1): a second
-        // select follows an element of an unpacked array, and a part select
-        // leaves a vector.
+        let rest = bound_names + usize::from(is_type_binding);
+        // A packed select that leaves a scalar bit permits no further
+        // bracket. An unpacked element or a slice with dimensions can be
+        // selected again (IEEE 1364-2005 §5.2.1, Annex A.8.4; IEEE 1800-2017 §11.5.1).
         let mut bit = false;
         // A call in a selector or a subsequent method argument can change
         // the frame. Keep the resolved selectors to read its current value.
-        let mut holder = (want
-            && self.pops.is_some()
-            && !is_type_binding
-            && (saved.is_some() || path.selects().any(|select| contains_call(&select))))
-        .then(|| ReadPath {
-            names: names.iter().take(len).copied().collect(),
-            steps: Vec::new(),
-        });
+        let mut holder = scope_key
+            .filter(|_| {
+                want && self.pops.is_some()
+                    && !is_type_binding
+                    && (saved.is_some() || path.selects().any(|select| contains_call(&select)))
+            })
+            .map(|key| ReadPath {
+                names: key.to_vec(),
+                steps: Vec::new(),
+            });
         for step in value_selections(node, rest) {
             let child = match step {
                 Ok(child) => child,
@@ -1425,10 +1432,12 @@ impl Evaluator<'_> {
             let packed = ty.is_integral();
             // A constant of the scope: its `$` is constant too.
             let constant = !is_type_binding
-                && matches!(
-                    self.constant_scope.lookup(&names[..len]),
-                    Some(Binding::Value { value: Some(_), .. })
-                );
+                && scope_key.is_some_and(|key| {
+                    matches!(
+                        self.constant_scope.lookup(key),
+                        Some(Binding::Value { value: Some(_), .. })
+                    )
+                });
             let selected = self.select_of(
                 &ty,
                 value,
