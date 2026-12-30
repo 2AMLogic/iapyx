@@ -152,7 +152,7 @@ impl DontCares {
 
     /// Whether every bit of two vectors is the same or a do-not-care, the
     /// shorter vector extended by `sign`.
-    pub(super) fn equal(self, first: &Vec4, second: &Vec4, sign: Sign) -> bool {
+    fn equal(self, first: &Vec4, second: &Vec4, sign: Sign) -> bool {
         let width = first.width().max(second.width());
         let (first, second) = (first.resized(width, sign), second.resized(width, sign));
         (0..width).all(|index| {

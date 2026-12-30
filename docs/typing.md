@@ -675,10 +675,11 @@ A real beside a string and an unpacked array compare with nothing, and are
 reported before any arm is chosen.
 
 A pattern-matching case in a constant function (§12.6.1) evaluates its
-selector once. An integral constant pattern compares bits at the selector's
-width under the rules of `case`, `casez` or `casex`. A wildcard (`.*`)
+selector once. Integral constant patterns compare as the items of a `case`,
+`casez` or `casex` do (§12.5): the selector and the constant patterns are
+read at the width of the longest, and as unsigned when one is unsigned. A wildcard (`.*`)
 accepts any value. A variable pattern (`.v`) also accepts any value and
-binds a local copy of the selector for the guard and statement of that arm.
+binds a local copy of the selector, in its own type, for the guard and statement of that arm.
 A false or unknown `&&&` guard continues the search. With no eligible arm,
 the default runs if present.
 

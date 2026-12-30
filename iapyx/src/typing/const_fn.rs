@@ -95,7 +95,9 @@ enum FrameMode {
 #[derive(Clone, Default)]
 pub(super) struct BodyDeclarations {
     parameters: HashMap<TextRange, Vec<(String, Binding)>>,
-    case_patterns: HashMap<TextRange, case_matches::Pattern<iapyx_value::Vec4>>,
+    case_patterns: HashMap<TextRange, case_matches::Pattern<Value>>,
+    /// The comparison of each pattern-matching case with a constant pattern.
+    case_comparisons: HashMap<TextRange, CaseComparison>,
 }
 
 type ResolvedDeclarations = Rc<BodyDeclarations>;
@@ -2678,6 +2680,7 @@ impl Frame<'_> {
                             "a pattern-matching case needs a selector with a value",
                         );
                     }
+                    self.check_case_patterns(evaluator, mode, &case, &ty)?;
                     let start = pending.len();
                     for arm in case.arms() {
                         if let Some(item) = ast::CaseItem::cast(arm.clone()) {

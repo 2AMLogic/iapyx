@@ -22510,8 +22510,7 @@ fn case_matches_selects_the_first_matching_pattern_with_a_true_guard() {
                  C + 1 &&& guard_bit: return 1;
                  4'd5: return 2;
                  4'bxz10: return 3;
-                 5'b10011: return 6;
-                 '1: return 4;
+                 4'hf: return 4;
                  .* &&& x == 0: return 5;
                endcase
            endfunction
@@ -22541,13 +22540,59 @@ fn case_matches_selects_the_first_matching_pattern_with_a_true_guard() {
         ("choose(4'bxx10, 0)", 9),
         ("choose(15, 0)", 4),
         ("choose(0, 0)", 5),
-        ("choose(3, 0)", 6),
         ("z(4'b1011)", 1),
         ("z(4'b1z01)", 1),
         ("z(4'b1x01)", 0),
         ("xz(4'b1xz1)", 1),
         ("xz(4'b1xz0)", 0),
         ("once_only()", 113),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+/// The selector and the constant patterns are read at the width of the
+/// longest, and as unsigned when one is unsigned, so a pattern-matching
+/// case answers as the same `case` without `matches` does (IEEE 1800-2017
+/// §12.6.1, §12.5).
+#[test]
+fn case_pattern_constants_compare_as_case_items_do() {
+    let scope = scope_of_sv(
+        r#"function automatic int longer(input logic [3:0] x);
+               case (x) matches 5'b10011: return 1; endcase
+               return 0;
+           endfunction
+           function automatic int plain(input logic [3:0] x);
+               case (x) 5'b10011: return 1; endcase
+               return 0;
+           endfunction
+           function automatic int mixed(input logic [7:0] x);
+               case (x) matches -1: return 1; endcase
+               return 0;
+           endfunction
+           function automatic int filled(input logic [3:0] x);
+               case (x) matches '1: return 1; 32'd99: return 2; endcase
+               return 0;
+           endfunction
+           function automatic int signed_both(input int x);
+               case (x) matches 4'sb1111: return 1; endcase
+               return 0;
+           endfunction
+           function automatic int carried(input logic [3:0] a, input logic [3:0] b);
+               case (a + b) matches
+                 5'd17: return 100;
+                 .v: return v;
+               endcase
+           endfunction"#,
+    );
+    for (call, expected) in [
+        ("longer(3)", 0),
+        ("plain(3)", 0),
+        ("mixed(255)", 0),
+        ("filled(15)", 0),
+        ("signed_both(-1)", 1),
+        ("carried(9, 8)", 100),
+        ("carried(9, 9)", 2),
     ] {
         assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
     }
