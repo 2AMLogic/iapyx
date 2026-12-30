@@ -4,7 +4,7 @@
 #[path = "udp_common/mod.rs"]
 mod common;
 
-use common::{elaborated, primitive, DFF, EDGES_ONLY, LATCH, MUX, NOTIFIER};
+use common::{elaborated, primitive, read, DFF, EDGES_ONLY, LATCH, MUX, NOTIFIER};
 use iapyx::design::{Const, DefId, Loc, Udp, UdpEdge, UdpEntry, UdpLevel, UdpNext, UdpSymbol};
 use iapyx::udp::{evaluate, initial, Error, Instance, Problem};
 use iapyx_value::{Bit, Vec4};
@@ -42,15 +42,6 @@ fn hand(
             })
             .collect(),
         loc: Loc::new(0, 0, 0),
-    }
-}
-
-/// The value a table reads: `z` as `x`.
-fn read(bit: Bit) -> Bit {
-    if bit == Bit::Z {
-        Bit::X
-    } else {
-        bit
     }
 }
 
