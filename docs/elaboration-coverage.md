@@ -566,6 +566,7 @@ table, under a heading that names the row: `What is not elaborated` and
 **What is not elaborated**
 
 - Value, type, unpacked array and `string` parameters, localparams, instance overrides and defparam are evaluated per instance.
+- An empty named assignment such as `.P()` selects the parameter's per-instance default. Its name must identify an overridable parameter and may appear only once in the assignment list. An unknown name, a localparam or a repeated assignment is reported at the offending assignment. [Reference results](elaboration-coverage/disagreements/178-empty-named-parameters.md).
 - In a SystemVerilog parameter port list, a new data type inherits the current `parameter` or `localparam` keyword. In `#(localparam int A=1, byte B=2, parameter int C=3)`, the first positional override sets `C`. A named override of `B` and a `defparam` targeting `B` both report an error at the override. The same rule applies to a type parameter declared with `type`.
 - A parameter declared `real`, `shortreal` or `realtime` keeps its element (IEEE 1800 §6.3.3, §6.20.2): a `shortreal` parameter, a scalar, an element of an array or one typed by a type parameter, by default and from an override, is listed as `shortreal`, matches `type(shortreal)` and holds its value rounded to single precision as a `shortreal` variable does, once from the value it is given, as the cast `shortreal'(...)` rounds it: an integral value or a string is not rounded to a `real` on the way, and an `x` or a `z` bit reads 0, and a `realtime` parameter is listed as `realtime` and matches `type(real)` and `type(realtime)` (§6.22.1);
 - no reference separates the two types, as `docs/typing-coverage.md` records.
@@ -601,6 +602,8 @@ table, under a heading that names the row: `What is not elaborated` and
 **Tests**
 
 - `tests/elaboration_coverage.rs::parameters`
+- `tests/elaboration_differential/empty_named_parameters.rs::empty_named_assignments_check_the_parameter_and_its_uniqueness`
+- `tests/elaboration_differential/empty_named_parameters.rs::empty_assignments_keep_value_and_type_defaults_per_instance`
 - `tests/elaboration_differential/header_localparams.rs::positional_overrides_skip_inherited_localparams`
 - `tests/elaboration_differential/header_localparams.rs::inherited_localparams_reject_named_overrides_and_defparam`
 - `tests/elaboration.rs::a_hierarchical_name_in_a_constant_expression_is_rejected_where_it_stands`
