@@ -30652,10 +30652,41 @@ fn a_component_of_a_virtual_interface_is_not_in_an_implicit_sensitivity_list() {
         "always @* begin @(vif.a); x = c; end",
         "always @* y = vif.W;",
         "always @* x = vif.f();",
-        // A known gap, not the standard's verdict: §9.4.2.2 gives this `@*`
-        // a list too.
-        "initial @* x = vif.a;",
         "bus u(); always @* x = u.a;",
+    ] {
+        clean(&resolve(&top(body)));
+    }
+}
+
+#[test]
+fn an_implicit_event_control_checks_only_its_controlled_statement() {
+    // The implicit list belongs to the controlled statement (§9.4.2.2),
+    // wherever the control appears. Report the member at the read (§25.9).
+    let top = |body: &str| {
+        format!(
+            "interface bus; logic ready, b; endinterface\n\
+             module top; virtual bus vif; logic x, c; logic [3:0] y;\n{body}\nendmodule\n"
+        )
+    };
+    for body in [
+        "initial @* x = vif.ready;",
+        "initial begin x = vif.b; @(*) x = vif.ready; x = vif.b; end",
+        "always @(c) if (c) @* x = vif.ready; else x = vif.b;",
+        "task t; repeat (2) @(*) y[vif.ready] = c; endtask",
+        "initial @* begin @(vif.b); wait (vif.b) x = vif.ready; end",
+        "initial @* @(vif.b) x = vif.ready;",
+    ] {
+        one_error_at(
+            &top(body),
+            3,
+            "ready",
+            &[in_a_sensitivity_list("ready", "vif.ready")],
+        );
+    }
+    for body in [
+        "initial begin @* vif.ready <= c; x = vif.b; end",
+        "initial forever @(*) begin wait (vif.ready) x = c; @(vif.b); end",
+        "function logic f(); return vif.ready; endfunction initial @* x = f() & c;",
     ] {
         clean(&resolve(&top(body)));
     }

@@ -16024,6 +16024,20 @@ fn virtual_interface_disagreements_with_verilator_follow_the_standard() {
             &[],
             &["`x` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.x)"],
         ),
+        // Verilator rejects the event control itself, including when its
+        // controlled statement only writes the virtual interface component.
+        (
+            "an_initial_implicit_list_reads_a_virtual_interface",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic y; initial @* y = vif.x; endmodule\n",
+            &["Unsupported: Event control with implicit sensitivity (@*) in this context"],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.x)"],
+        ),
+        (
+            "a_nested_implicit_list_only_writes_a_virtual_interface",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic c, y; initial begin @(*) vif.x = c; y = vif.x; end endmodule\n",
+            &["Unsupported: Event control with implicit sensitivity (@*) in this context"],
+            &[],
+        ),
         (
             "a_component_read_in_always_comb",
             "interface bus; logic x; logic [3:0] d; endinterface\nmodule top; bus b(); virtual bus vif = b; logic c, y; logic [3:0] z; always_comb y = vif.x; endmodule\n",

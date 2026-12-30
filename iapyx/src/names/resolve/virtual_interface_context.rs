@@ -2,7 +2,7 @@
 //! in a procedural statement alone, not in a continuous assignment, the
 //! implicit one of a port or gate terminal connection and the procedural one
 //! of §10.6 included, and not in a sensitivity list, the implicit one of
-//! `always @*` and the inferred one of `always_comb` and `always_latch`
+//! an `@*` statement and the inferred one of `always_comb` and `always_latch`
 //! included.
 
 mod written;
@@ -21,13 +21,14 @@ pub(in crate::names) struct VirtualComponent {
 
 use super::{Builder, Cursor, ValueMembers, VirtualMember};
 use crate::names::{path, ElementKind, FileId, SymbolKind};
+use iapyx_syntax::ast::{AstNode, EventControl};
 use iapyx_syntax::syntax::SyntaxNode;
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::SyntaxKind;
 use iapyx_syntax::SyntaxKind::{
     KW_always_comb, KW_always_latch, KW_assign, KW_force, ALWAYS, BLOCKING_ASSIGN, CONT_ASSIGN,
-    DECL_ITEM, EQ, EVENT_CONTROL, EVENT_EXPR, EXPR, INSTANTIATION, LVALUE, NET_DECL,
-    NONBLOCKING_ASSIGN, PATH_EXPR, PORT_CONNECTION, PROCD_ASSIGN, SELECT, STAR, VAR_DECL,
+    DECL_ITEM, EQ, EVENT_CONTROL, EXPR, INITIAL, INSTANTIATION, LVALUE, NET_DECL,
+    NONBLOCKING_ASSIGN, PATH_EXPR, PORT_CONNECTION, PROCD_ASSIGN, SELECT, STMT, VAR_DECL,
     WAIT_STMT,
 };
 
@@ -140,9 +141,8 @@ impl Builder {
     /// What the text at `range` is part of, when that is a continuous
     /// assignment, a net declaration assignment (§10.3) and a port or gate
     /// terminal connection included, a procedural continuous assignment
-    /// (§10.6), or the sensitivity list of an `always` procedure: the event
-    /// control written before its statement. An event control within a
-    /// statement is a procedural one.
+    /// (§10.6), or a sensitivity list. An explicit event control is checked
+    /// here when it introduces an `always` procedure.
     ///
     /// The list of `@*` is what the statement reads, when `signal` says the
     /// text names a net or a variable: not what is read only in a `wait` or
@@ -165,8 +165,8 @@ impl Builder {
         let mut node = self.files[file].parse.syntax();
         // The innermost instantiation around the text.
         let mut instantiation = None;
-        // Whether the text is in the statement of `always @*`, and whether
-        // it is the target an assignment writes without reading it.
+        // Whether an implicit list includes reads here, and whether this is
+        // the target an assignment writes without reading it.
         let mut implicit = false;
         let mut target = false;
         // The `always_comb` or `always_latch` around the text, and the nodes
@@ -177,12 +177,15 @@ impl Builder {
             match (node.kind(), child.kind()) {
                 (_, CONT_ASSIGN) => return Some("a continuous assignment"),
                 (ALWAYS, EVENT_CONTROL) => return Some("a sensitivity list"),
-                (ALWAYS, _) => {
-                    if has_token(&node, KW_always_comb) || has_token(&node, KW_always_latch) {
-                        inferred = Some(node.clone());
-                    }
-                    implicit = signal && (inferred.is_some() || has_implicit_list(&node));
+                (ALWAYS, STMT)
+                    if has_token(&node, KW_always_comb) || has_token(&node, KW_always_latch) =>
+                {
+                    inferred = Some(node.clone());
+                    implicit = signal;
                 }
+                // A leading control is a child of the process. A nested
+                // timing statement holds the control beside its body.
+                (ALWAYS | INITIAL | STMT, STMT) if has_implicit_list(&node) => implicit = signal,
                 (_, EVENT_CONTROL) => implicit = false,
                 (WAIT_STMT, EXPR) => implicit = false,
                 (_, PROCD_ASSIGN) if is_continuous(&child) => {
@@ -241,12 +244,10 @@ fn has_token(node: &SyntaxNode, kind: SyntaxKind) -> bool {
         .any(|element| element.kind() == kind)
 }
 
-/// Whether the `always` procedure `node` is written `always @*` or
-/// `always @(*)`.
+/// Whether `@*` or `@(*)` controls the statement directly inside `node`.
 fn has_implicit_list(node: &SyntaxNode) -> bool {
-    node.child_node(EVENT_CONTROL).is_some_and(|control| {
-        has_token(&control, STAR) && control.child_node(EVENT_EXPR).is_none()
-    })
+    node.child_node(EVENT_CONTROL)
+        .is_some_and(|control| EventControl::from_syntax(control).is_implicit())
 }
 
 /// Whether a procedural assignment is `assign` or `force`, which drive their
