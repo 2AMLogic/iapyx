@@ -406,7 +406,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - A non-integral selector is reported once at its operand and the actual is left unconnected on every element (IEEE 1364-2005 §5.2.1; IEEE 1800 §11.5.1).
 - Icarus Verilog 13.0 and Verilator 5.054 both reject real-valued bit indices and indexed part-select bases in Verilog-2005 and SystemVerilog-2012.
 - Splitting an indexed part select preserves the base expression in each share.
-- A one-element indexed slice of a multidimensional packed value keeps its word's indices. A call with a fixed unpacked slice argument uses the function's declared result width and checks the slice against its formal. [The record](elaboration-coverage/disagreements/178-indexed-slices-and-unpacked-arguments.md) gives the two cases Verilator runs and Icarus cannot elaborate.
+- A one-element indexed slice of a multidimensional packed value keeps the outer dimension and the indices within the selected word. A call with a fixed unpacked slice argument uses the function's declared result width and checks the slice against its formal. [The record](elaboration-coverage/disagreements/178-indexed-slices-and-unpacked-arguments.md) gives the two cases Verilator runs and Icarus cannot elaborate.
 - For a gate output or a module output or inout, iapyx follows Icarus Verilog 13.0 and requires a known constant bit index or indexed part-select base (IEEE 1800 Annex A.8.3, `net_lvalue`). The same check applies to a UDP output.
 - It reports the select once and leaves that connection unbound for every element.
 - Verilator 5.054 accepts both variable forms.

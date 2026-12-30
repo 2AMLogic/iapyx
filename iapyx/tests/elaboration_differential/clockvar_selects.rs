@@ -99,13 +99,17 @@ fn explicitly_bound_clockvars_have_the_dimensions_of_their_expression() {
     let references = references();
     for hierarchy in [false, true] {
         for direction in ["input", "output"] {
-            for (tap, bound, select, excess) in [
-                ("", "bus", "[2]", None),
-                ("", "bus[3:2]", "[0]", None),
-                ("", "matrix[1]", "[2]", None),
-                ("", "{bus[1], bus[0]}", "[1]", None),
-                ("[3:0]", "bus[0]", "[0]", Some("[0]")),
-                ("[3:0]", "matrix[1]", "[2][0]", Some("[0]")),
+            for (tap, bound, select, excess, verilator_accepts) in [
+                ("", "bus", "[2]", None, true),
+                ("", "bus[3:2]", "[0]", None, true),
+                ("", "matrix[1]", "[2]", None, true),
+                ("", "matrix[0:0]", "[0][2]", None, true),
+                ("", "matrix[0:0]", "[0][2][1]", Some("[1]"), false),
+                // Verilator refuses the second index on this indexed slice.
+                ("", "matrix[0+:1]", "[0][2]", None, false),
+                ("", "{bus[1], bus[0]}", "[1]", None, true),
+                ("[3:0]", "bus[0]", "[0]", Some("[0]"), false),
+                ("[3:0]", "matrix[1]", "[2][0]", Some("[0]"), false),
             ] {
                 // A concatenation of nets or variables is driven as well,
                 // and is sampled alone here.
@@ -131,7 +135,14 @@ fn explicitly_bound_clockvars_have_the_dimensions_of_their_expression() {
                     format!("{path}.tap{select} <= 1;")
                 };
                 let program = format!("{module}\n  logic x;\n  initial {statement}\nendmodule\n");
-                check_binding(&program, excess, &source, &model, &references);
+                check_binding(
+                    &program,
+                    excess,
+                    verilator_accepts,
+                    &source,
+                    &model,
+                    &references,
+                );
             }
         }
     }
@@ -172,7 +183,14 @@ module top;
 endmodule
 "
                 );
-                check_binding(&program, excess, &source, &model, &references);
+                check_binding(
+                    &program,
+                    excess,
+                    excess.is_none(),
+                    &source,
+                    &model,
+                    &references,
+                );
             }
         }
     }
@@ -211,7 +229,14 @@ module top;
 endmodule
 "
             );
-            check_binding(&program, excess, &source, &model, &references);
+            check_binding(
+                &program,
+                excess,
+                excess.is_none(),
+                &source,
+                &model,
+                &references,
+            );
         }
     }
 }
@@ -313,6 +338,7 @@ fn a_clockvar_binding_that_reads_itself_stops_both_references() {
 fn check_binding(
     program: &str,
     excess: Option<&str>,
+    verilator_accepts: bool,
     source: &std::path::Path,
     model: &std::path::Path,
     references: &[(&str, std::path::PathBuf, String)],
@@ -332,6 +358,7 @@ fn check_binding(
             "{program}{}",
             found.render()
         );
+        assert_eq!(found.design.sources().text(location), Some(excess));
     } else {
         assert!(
             found.design.is_complete() && found.diagnostics.is_empty(),
@@ -341,16 +368,18 @@ fn check_binding(
     }
     fs::write(source, program).unwrap();
     for (simulator, _, version) in references {
-        // Icarus Verilog refuses every clocking block.
-        if *simulator == "iverilog" {
-            continue;
-        }
         let flags = reference_flags(simulator, Language::SystemVerilog);
         let (accepted, stderr) = reference_stderr(simulator, &flags, source, model);
-        assert_eq!(
-            accepted,
-            excess.is_none(),
-            "{simulator} {version}, {program}{stderr}"
-        );
+        if *simulator == "iverilog" {
+            assert!(
+                !accepted && stderr.contains("syntax error"),
+                "{simulator} {version}, {program}{stderr}"
+            );
+        } else {
+            assert_eq!(
+                accepted, verilator_accepts,
+                "{simulator} {version}, {program}{stderr}"
+            );
+        }
     }
 }

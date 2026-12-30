@@ -2103,7 +2103,10 @@ impl PackedLayout {
         match self.element {
             DataType::Vector(mut vector) if self.bits => {
                 // Vector part-selects use the existing zero-based bit range.
-                if let Some(range) = slice.filter(|range| range.width() > 1) {
+                // A slice keeps the outer dimension even for a single row.
+                let has_inner_dimension = !dims.is_empty() || vector.element.width() > 1;
+                if let Some(range) = slice.filter(|range| range.width() > 1 || has_inner_dimension)
+                {
                     dims.insert(0, Range::new(i128::from(range.width()) - 1, 0));
                 }
                 vector.dims = dims;

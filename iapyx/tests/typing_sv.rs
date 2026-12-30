@@ -2498,7 +2498,7 @@ fn two_state_selects_read_zero_outside_the_declared_range() {
 fn a_bit_select_leaves_one_bit_which_no_select_reads_again() {
     let scope = scope_of_sv(
         "localparam [7:0] V = 8'hA5; localparam P = 1; localparam int A[2] = '{1, 2}; \
-         localparam logic [1:0][3:0] K = 8'hA5;",
+         localparam logic [1:0][3:0] K = 8'hA5; localparam logic [1:0][0:0] N = 2'b01;",
     );
     for (expression, expected) in [
         ("A[1][5]", "1'b0"),
@@ -2509,6 +2509,10 @@ fn a_bit_select_leaves_one_bit_which_no_select_reads_again() {
         ("V[3:1][1:0]", "2'b10"),
         ("K[1][2]", "1'b0"),
         ("K[1][1:0]", "2'b10"),
+        ("K[0:0][0][2]", "1'b1"),
+        ("K[0+:1][0][2]", "1'b1"),
+        ("K[0-:1][0][2]", "1'b1"),
+        ("N[0:0][0][0]", "1'b1"),
     ] {
         assert_eq!(
             eval_sv(&scope, expression).to_string(),
