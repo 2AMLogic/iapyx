@@ -6269,7 +6269,7 @@ fn invalid_target(name: &str) -> String {
 
 /// The operand of a cast to `void` used as a statement (IEEE 1800-2017
 /// §6.24, §13.4).
-fn void_operand(statement: &ast::ExprStmt) -> Option<SyntaxNode> {
+pub(crate) fn void_operand(statement: &ast::ExprStmt) -> Option<SyntaxNode> {
     match void_inner(statement)? {
         Unwrapped::Node(inner) => Some(inner),
         _ => None,
@@ -6303,12 +6303,26 @@ fn is_constant_system_call(call: &ast::Call) -> bool {
         })
 }
 
+/// What a statement that casts to `void` what is no subroutine call is
+/// reported with.
+pub(crate) const VOID_OF_NO_CALL: &str =
+    "a cast to `void` as a statement takes a call of a function or of a method";
+
 /// Reports a statement that casts to `void` what is no subroutine call,
 /// `void'(x + 1);` (IEEE 1800-2017 Annex A.6.10), and says whether it did. A
 /// name alone, which can be a call, is left to the caller.
 fn void_of_no_call(evaluator: &mut Evaluator<'_>, statement: &ast::ExprStmt) -> bool {
+    let Some(range) = cast_of_no_call(statement) else {
+        return false;
+    };
+    evaluator.diags.error(range, VOID_OF_NO_CALL);
+    true
+}
+
+/// Where a cast to `void` holds what is no subroutine call, when it does.
+pub(crate) fn cast_of_no_call(statement: &ast::ExprStmt) -> Option<TextRange> {
     use ast::ExprKind as Kind;
-    let range = match void_inner(statement) {
+    Some(match void_inner(statement) {
         // A literal that is a token alone, `"a"`.
         Some(Unwrapped::Token(token)) => token.text_range(),
         Some(Unwrapped::Node(operand)) => {
@@ -6334,17 +6348,12 @@ fn void_of_no_call(evaluator: &mut Evaluator<'_>, statement: &ast::ExprStmt) -> 
                 )
             );
             if !selected && !other {
-                return false;
+                return None;
             }
             operand.text_range()
         }
-        _ => return false,
-    };
-    evaluator.diags.error(
-        range,
-        "a cast to `void` as a statement takes a call of a function or of a method",
-    );
-    true
+        _ => return None,
+    })
 }
 
 /// The path `node` is when it ends in the name of a method that writes an

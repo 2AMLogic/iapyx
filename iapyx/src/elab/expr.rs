@@ -11,6 +11,7 @@ use iapyx_syntax::{SyntaxNode, SyntaxToken};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use super::hierarchical::{HierarchicalNames, Typed};
+use super::subroutine::CallSite;
 use super::{plan, Ctx, Elaborator};
 use crate::design::{
     BinaryOp, Callee, Code, Const, Diagnostic, Element, Expr, ExprId, ExprKind, Loc, ObjectId,
@@ -118,7 +119,7 @@ impl Elaborator<'_> {
             }
             REPLICATION => self.replication(ctx, node),
             CALL => {
-                let expr = self.call(ctx, node, false);
+                let expr = self.call(ctx, node, CallSite::Value);
                 self.array_operand_type(ctx, node, expr);
                 expr
             }
@@ -628,10 +629,9 @@ impl Elaborator<'_> {
     /// A call: a system task or function by name, or a task or a function
     /// of the design by the name it is declared under. A call through a
     /// hierarchy, `u.f(1)`, is held until its path names the task or the
-    /// function it calls, and is the expression that waits. `statement`
-    /// reads the call where nothing takes its value, so a task may stand
-    /// there.
-    fn call(&mut self, ctx: Ctx, node: &SyntaxNode, statement: bool) -> ExprId {
+    /// function it calls, and is the expression that waits. `site` is where
+    /// the call is written.
+    fn call(&mut self, ctx: Ctx, node: &SyntaxNode, site: CallSite) -> ExprId {
         let call = ast::Call::from_syntax(node.clone());
         let loc = self.loc(node);
         let Some(callee) = call.callee() else {
@@ -690,7 +690,9 @@ impl Elaborator<'_> {
                 let comma_loc = self.token_loc(&comma);
                 args.push(self.omitted_argument(comma_loc));
             }
-            return self.system_call(ctx, name, args, loc, statement);
+            // A system call under `void'` is read for its value, which a
+            // system task does not give.
+            return self.system_call(ctx, name, args, loc, site == CallSite::Statement);
         }
         // A name a scope qualifies: `$unit` or a `::` scope is not read. A
         // name through the hierarchy names the task or the function it
@@ -711,13 +713,13 @@ impl Elaborator<'_> {
                 callee.syntax(),
                 call.args(),
                 loc,
-                statement,
+                site,
                 verilog_2005,
             );
             return id;
         }
         let verilog_2005 = !node.language().is_systemverilog();
-        self.user_call(ctx, &path, call.args(), loc, statement, verilog_2005)
+        self.user_call(ctx, &path, call.args(), loc, site, verilog_2005)
     }
 
     /// An argument a call of a system task or function leaves out,
@@ -831,7 +833,13 @@ impl Elaborator<'_> {
     /// (IEEE 1364-2005 §10.2.2; IEEE 1800 A.6.9) or the step of a `for`
     /// header (IEEE 1800 A.6.8), where a task stands.
     pub(super) fn call_statement(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
-        self.call(ctx, node, true)
+        self.call(ctx, node, CallSite::Statement)
+    }
+
+    /// The call a cast to `void` holds as a statement (IEEE 1800 §13.4.1,
+    /// A.6.10): `void'(f(x));`.
+    pub(super) fn void_call(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        self.call(ctx, node, CallSite::VoidCast)
     }
 
     /// Whether an expression holds a call of a system task, or of a system

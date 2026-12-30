@@ -1113,6 +1113,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - A subroutine nothing calls is held without its body, so a name nothing declares in that body is not reported, where both references refuse the program;
 - a row of the table of disagreements below records it.
 - Execution is the kernel's.
+- Elaborated: a cast to `void` as a statement, `void'(f(x));`, `void'(f);`, `void'(u.f(x));` and `void'($urandom);` (IEEE 1800-2017 §13.4.1, A.6.10), is held as the call it makes, `StmtKind::Call`, where it was reported as not elaborated yet. A `void` function is cast as any function is; a task, a system task and what is no call are errors. A method called on an object stays not elaborated under the cast as it is without it. Where the references disagree is in [the record of a `void` function](elaboration-coverage/disagreements/178-a-cast-to-void-of-a-void-function.md) and [the record of a task](elaboration-coverage/disagreements/178-a-cast-to-void-of-a-task.md).
 
 **Tests**
 
@@ -1221,6 +1222,9 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential.rs::verilog_2005_defaults_and_initializers_are_refused_wherever_icarus_refuses_them`
 - `tests/elaboration.rs::a_declaration_in_a_block_without_a_name_is_reported_wherever_it_is_written`
 - `tests/elaboration_differential.rs::a_declaration_in_a_block_without_a_name_is_refused_wherever_icarus_refuses_it`
+- `tests/elaboration.rs::a_cast_to_void_as_a_statement_is_held_as_the_call`
+- `tests/elaboration.rs::a_cast_to_void_of_a_task_or_of_no_call_is_an_error`
+- `tests/elaboration_differential/void_casts_of_calls.rs::a_cast_to_void_calls_the_function_and_refuses_what_the_references_refuse`
 
 ### Gate and switch instantiation
 

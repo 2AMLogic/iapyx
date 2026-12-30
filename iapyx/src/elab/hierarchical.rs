@@ -18,7 +18,7 @@ use super::decl::ConstantSite;
 use super::stmt::{
     foreach_dimensions, foreach_no_dimension, foreach_past_dimensions, EventOperand,
 };
-use super::subroutine::HeldCall;
+use super::subroutine::{CallSite, HeldCall};
 use super::{plan, Ctx, Elaborator, LexicalDeclaration, NonValueName};
 use crate::design::{
     path_segments, ClockingDirection, ClockingId, ClockingVar, Code, DefKind, Design, Diagnostic,
@@ -101,7 +101,7 @@ enum StandsFor {
     /// one.
     Call {
         list: Option<ast::ArgList>,
-        statement: bool,
+        site: CallSite,
         verilog_2005: bool,
     },
     /// A `disable` of the block or the task its path leads to (IEEE
@@ -590,7 +590,7 @@ impl Elaborator<'_> {
         node: &SyntaxNode,
         list: Option<ast::ArgList>,
         loc: Loc,
-        statement: bool,
+        site: CallSite,
         verilog_2005: bool,
     ) -> ExprId {
         self.path_reference(
@@ -599,7 +599,7 @@ impl Elaborator<'_> {
             loc,
             StandsFor::Call {
                 list,
-                statement,
+                site,
                 verilog_2005,
             },
         )
@@ -777,9 +777,9 @@ impl Elaborator<'_> {
             StandsFor::Name { .. } => Referred::Name,
             StandsFor::Call {
                 list,
-                statement,
+                site,
                 verilog_2005,
-            } => Referred::Call(self.held_call(ctx, list, statement, verilog_2005)),
+            } => Referred::Call(self.held_call(ctx, list, site, verilog_2005)),
             StandsFor::Disable(stmt) => Referred::Disable(stmt),
         };
         let index = read.map(|(value, diagnostics)| IndexSelect {

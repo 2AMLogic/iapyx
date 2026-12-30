@@ -13,6 +13,7 @@ use iapyx_value::Vec4;
 use super::expr::binary_op;
 use super::hierarchical::{AwaitedVariable, DriveControl};
 use super::plan;
+use super::subroutine::CallSite;
 use super::{Ctx, Elaborator};
 use crate::body_rules::{Rule, Timing};
 use crate::design::{
@@ -22,6 +23,7 @@ use crate::design::{
     ScopeKind, Section, Sensitivity, Severity, Stmt, StmtId, StmtKind, SubroutineKind,
     TimingControl, Type,
 };
+use crate::typing::const_fn::{cast_of_no_call, void_operand, VOID_OF_NO_CALL};
 use crate::typing::data_type::DataType;
 
 impl Elaborator<'_> {
@@ -133,6 +135,7 @@ impl Elaborator<'_> {
             WrittenKind::Break => self.jump(true, loc),
             WrittenKind::Continue => self.jump(false, loc),
             WrittenKind::Task(statement) => self.task(ctx, statement.syntax()),
+            WrittenKind::Expr(statement) => self.expr_statement(ctx, statement, loc),
             WrittenKind::Return(statement) => self.return_stmt(ctx, statement.syntax()),
             WrittenKind::Null => StmtKind::Null,
             WrittenKind::Macro(_) => {
@@ -1664,7 +1667,14 @@ impl Elaborator<'_> {
                                 call: self.call_statement(ctx, call.syntax()),
                             };
                         }
-                        self.user_call(ctx, &name, call.args(), loc, true, verilog_2005)
+                        self.user_call(
+                            ctx,
+                            &name,
+                            call.args(),
+                            loc,
+                            CallSite::Statement,
+                            verilog_2005,
+                        )
                     }
                 }
             }
@@ -1681,12 +1691,12 @@ impl Elaborator<'_> {
                 Some(name) if through_scope(name) => {
                     let path = node.descendant(PATH_EXPR).expect("the path of the name");
                     return StmtKind::Call {
-                        call: self.scoped_call(ctx, &path, name, loc, verilog_2005),
+                        call: self.scoped_call(ctx, &path, name, loc, CallSite::Statement),
                     };
                 }
                 Some(name) => match name.strip_prefix('$') {
                     Some(system) => self.system_call(ctx, system, Vec::new(), loc, true),
-                    None => self.user_call(ctx, name, None, loc, true, verilog_2005),
+                    None => self.user_call(ctx, name, None, loc, CallSite::Statement, verilog_2005),
                 },
                 None => {
                     self.unsupported(Section::TasksFunctions, loc, "a call of a task");
@@ -1708,7 +1718,7 @@ impl Elaborator<'_> {
         path: &SyntaxNode,
         name: &str,
         loc: Loc,
-        verilog_2005: bool,
+        site: CallSite,
     ) -> ExprId {
         if name.starts_with("$unit") || name.contains("::") {
             self.unsupported(
@@ -1718,7 +1728,43 @@ impl Elaborator<'_> {
             );
             return self.unread_expr(loc);
         }
-        self.call_through_hierarchy(ctx, path, None, loc, true, verilog_2005)
+        let verilog_2005 = !path.language().is_systemverilog();
+        self.call_through_hierarchy(ctx, path, None, loc, site, verilog_2005)
+    }
+
+    /// An expression written as a statement. The one held is a cast to
+    /// `void` of a call of a function (IEEE 1800 §13.4.1, A.6.10), which
+    /// is the call, its value done without: `void'(f(x));`, `void'(f);`
+    /// and `void'($urandom);`.
+    fn expr_statement(&mut self, ctx: Ctx, statement: &ast::ExprStmt, loc: Loc) -> StmtKind {
+        if let Some(range) = cast_of_no_call(statement) {
+            let loc = self.range(range);
+            self.error(Code::Call, loc, VOID_OF_NO_CALL.to_owned());
+            return StmtKind::Unsupported;
+        }
+        let Some(operand) = void_operand(statement) else {
+            self.unsupported(Section::SvStatements, loc, "an expression statement");
+            return StmtKind::Unsupported;
+        };
+        let call = match ast::expr_kind(operand.clone()) {
+            Some(ast::ExprKind::Call(call)) => self.void_call(ctx, call.syntax()),
+            Some(ast::ExprKind::Path(path)) => {
+                let name = path.segments().collect::<Vec<String>>().join(".");
+                let loc = self.loc(&operand);
+                if through_scope(&name) {
+                    self.scoped_call(ctx, &operand, &name, loc, CallSite::VoidCast)
+                } else if let Some(system) = name.strip_prefix('$') {
+                    self.system_call(ctx, system, Vec::new(), loc, false)
+                } else {
+                    self.user_call(ctx, &name, None, loc, CallSite::VoidCast, false)
+                }
+            }
+            _ => {
+                self.unsupported(Section::SvStatements, loc, "an expression statement");
+                return StmtKind::Unsupported;
+            }
+        };
+        StmtKind::Call { call }
     }
 
     // ---- parts of statements --------------------------------------------
@@ -2124,7 +2170,6 @@ fn unread_statement(kind: &WrittenKind) -> (Section, &'static str) {
     match kind {
         WrittenKind::Unclassified => (Section::Statements, "a statement with unrecognized syntax"),
         WrittenKind::ClockingBlock(_) => (Section::SvStatements, "a clocking block statement"),
-        WrittenKind::Expr(_) => (Section::SvStatements, "an expression statement"),
         WrittenKind::Assertion(_) => (Section::Assertions, "a concurrent assertion"),
         WrittenKind::Randsequence(_) => (Section::SvStatements, "a `randsequence` statement"),
         _ => (Section::SvStatements, "a statement of IEEE 1800"),

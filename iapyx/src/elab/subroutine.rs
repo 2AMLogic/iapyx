@@ -45,13 +45,26 @@ pub(crate) struct Unreached {
     pub deferred: Vec<Diagnostic>,
 }
 
+/// Where a call is written, which decides what it may call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallSite {
+    /// In an expression, which takes the value of the call.
+    Value,
+    /// As a statement or a step of a `for` header, where nothing takes a
+    /// value and a task may stand.
+    Statement,
+    /// Under `void'` as a statement (IEEE 1800 §13.4.1, A.6.10): a
+    /// function, whose value the cast does without, and no task.
+    VoidCast,
+}
+
 /// A call through a hierarchy, held until its path names the task or the
 /// function it calls: the actuals as they are written, lowered in the scope
 /// of the call, and what the call has to satisfy there.
 #[derive(Clone, Debug)]
 pub(super) struct HeldCall {
     actuals: Vec<Actual>,
-    statement: bool,
+    site: CallSite,
     verilog_2005: bool,
     in_function: bool,
 }
@@ -1787,7 +1800,7 @@ impl Elaborator<'_> {
         name: &str,
         list: Option<ast::ArgList>,
         loc: Loc,
-        statement: bool,
+        site: CallSite,
         verilog_2005: bool,
     ) -> ExprId {
         let Some(id) = self.callee(ctx, name, loc) else {
@@ -1796,7 +1809,7 @@ impl Elaborator<'_> {
         self.called.insert(id);
         let actuals = self.actuals(ctx, list);
         let called = self.design().subroutine(id).name.clone();
-        let kind = self.checked_call(id, &called, actuals, loc, statement, verilog_2005);
+        let kind = self.checked_call(id, &called, actuals, loc, site, verilog_2005);
         self.builder.add_expr(Expr { kind, loc })
     }
 
@@ -1861,12 +1874,12 @@ impl Elaborator<'_> {
         &mut self,
         ctx: Ctx,
         list: Option<ast::ArgList>,
-        statement: bool,
+        site: CallSite,
         verilog_2005: bool,
     ) -> HeldCall {
         HeldCall {
             actuals: self.actuals(ctx, list),
-            statement,
+            site,
             verilog_2005,
             in_function: ctx.in_function,
         }
@@ -1887,17 +1900,17 @@ impl Elaborator<'_> {
     ) {
         let HeldCall {
             actuals,
-            statement,
+            site,
             verilog_2005,
             in_function,
         } = held;
         let loc = self.design().expr(expr).loc;
         self.called.insert(id);
-        let kind = self.checked_call(id, called, actuals, loc, statement, verilog_2005);
+        let kind = self.checked_call(id, called, actuals, loc, site, verilog_2005);
         self.builder.set_expr(expr, kind);
         // A function calls no task (IEEE 1800 §13.4), as a statement.
         let task = self.design().subroutine(id).kind == SubroutineKind::Task;
-        if in_function && task && statement {
+        if in_function && task && site == CallSite::Statement {
             self.refuse_call(
                 loc,
                 format!(
@@ -1919,7 +1932,7 @@ impl Elaborator<'_> {
         called: &str,
         actuals: Vec<Actual>,
         loc: Loc,
-        statement: bool,
+        site: CallSite,
         verilog_2005: bool,
     ) -> ExprKind {
         let subroutine = self.design().subroutine(id);
@@ -1928,8 +1941,17 @@ impl Elaborator<'_> {
             SubroutineKind::Function { returns: None } => ("function declared `void`", false, true),
             SubroutineKind::Function { .. } => ("function", false, false),
         };
-        let statement_function = statement && !task;
-        if !statement && (task || void) {
+        let statement_function = site == CallSite::Statement && !task;
+        if site == CallSite::VoidCast && task {
+            self.refuse_call(
+                loc,
+                format!(
+                    "`{called}` is a task, and a cast to `void` as a statement takes a call \
+                     of a function (IEEE 1800 §13.4.1, A.6.10)"
+                ),
+            );
+        }
+        if site == CallSite::Value && (task || void) {
             self.error(
                 Code::Call,
                 loc,

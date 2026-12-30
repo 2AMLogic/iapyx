@@ -50420,3 +50420,85 @@ fn a_constant_sformatf_writes_the_argument_after_a_trailing_comma() {
     );
     assert_eq!(parameter_value(&found, "top.HELD"), constant(1, 1, false));
 }
+
+/// A cast to `void` as a statement is the call it holds (IEEE 1800 §13.4.1,
+/// A.6.10): of a function, a `void` one among them, by name, with or
+/// without parentheses and through a hierarchy, and of a system function.
+#[test]
+fn a_cast_to_void_as_a_statement_is_held_as_the_call() {
+    let found = systemverilog(concat!(
+        "module m; function int g(); return 1; endfunction endmodule\n",
+        "module top;\n",
+        "  m u();\n",
+        "  function int f(int a = 1); return a; endfunction\n",
+        "  function void v(); endfunction\n",
+        "  initial begin\n",
+        "    void'(f(2)); void'(f); void'(v()); void'(u.g()); void'(u.g);\n",
+        "    void'($urandom); void'($value$plusargs(\"A\"));\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let StmtKind::Block { stmts, .. } = &stmt(&found, initial_body(&found, "top")).kind else {
+        panic!("the process is a block");
+    };
+    let calls: Vec<_> = stmts
+        .iter()
+        .map(|&id| {
+            let StmtKind::Call { call } = stmt(&found, id).kind else {
+                panic!("the statement is a call");
+            };
+            found.design.expr_text(call)
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            "f(2)",
+            "f(1)",
+            "v()",
+            "u.g()",
+            "u.g()",
+            "$urandom",
+            "$value$plusargs(\"A\")"
+        ]
+    );
+}
+
+/// What a cast to `void` as a statement does not take is an error at it: a
+/// task, a system task and what is no call (IEEE 1800 §13.4.1, A.6.10).
+#[test]
+fn a_cast_to_void_of_a_task_or_of_no_call_is_an_error() {
+    const NO_CALL: &str =
+        "a cast to `void` as a statement takes a call of a function or of a method";
+    let task = |name: &str| {
+        format!(
+            "`{name}` is a task, and a cast to `void` as a statement takes a call of a function \
+             (IEEE 1800 §13.4.1, A.6.10)"
+        )
+    };
+    for (statement, message) in [
+        ("void'(t());", task("t")),
+        ("void'(t);", task("t")),
+        ("void'(u.s());", task("u.s")),
+        (
+            "void'($display(1));",
+            "`$display` is a system task and cannot be called in an expression".to_owned(),
+        ),
+        ("void'(x + 1);", NO_CALL.to_owned()),
+        ("void'(3);", NO_CALL.to_owned()),
+        (
+            "void'(x);",
+            "`x` names a variable and cannot be called".to_owned(),
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module m; task s; endtask endmodule\n\
+             module top; m u(); int x; task t; endtask\n\
+             initial {statement}\nendmodule\n"
+        ));
+        let errors = errors_of(&found);
+        assert_eq!(errors.len(), 1, "{statement}: {errors:?}");
+        assert!(errors[0].ends_with(&message), "{statement}: {errors:?}");
+    }
+}
