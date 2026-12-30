@@ -730,6 +730,8 @@ pub enum SyntaxKind {
     POSTFIX_EXPR,
     /// `'{ element, key: element, ... }` (§A.8.1, §5.10, §10.9).
     ASSIGN_PATTERN,
+    /// An assignment pattern expression with its own type (§10.9, A.6.7.1).
+    TYPED_ASSIGN_PATTERN,
     /// One element of an assignment pattern, with its optional key.
     PATTERN_ITEM,
     /// A pattern of `matches` or a case pattern: `tagged name [pattern]`,

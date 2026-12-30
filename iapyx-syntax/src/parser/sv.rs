@@ -1695,7 +1695,9 @@ impl<'s> Parser<'s> {
     pub(super) fn pattern(&mut self) {
         match self.kind() {
             KW_tagged => self.tagged_pattern(),
-            APOSTROPHE => self.assign_pattern(true),
+            APOSTROPHE => {
+                self.assign_pattern(true);
+            }
             STAR => {
                 let mark = self.start(PATTERN);
                 self.bump();
@@ -1892,7 +1894,10 @@ impl<'s> Parser<'s> {
     /// token opens one.
     pub(super) fn sv_primary(&mut self) -> bool {
         match self.kind() {
-            APOSTROPHE => self.assign_pattern(false),
+            _ if self.at_pattern_type() => self.typed_assign_pattern(),
+            APOSTROPHE => {
+                self.assign_pattern(false);
+            }
             KW_type if self.nth(1) == LPAREN => self.type_expr(),
             KW_new if self.nth(1) == LBRACKET => self.dynamic_array_new(ERROR),
             KW_new => self.new_expr(),
@@ -2001,14 +2006,50 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
+    /// The optional type of an assignment pattern (IEEE 1800-2017 A.6.7.1).
+    /// Only a type name, integer atom or type reference can precede the brace
+    /// form. A parenthesis after the apostrophe belongs to a cast.
+    fn at_pattern_type(&self) -> bool {
+        let end = match self.kind() {
+            kind if kind.is_integer_atom_type() => 1,
+            KW_type if self.nth(1) == LPAREN => self.after_balanced_parens(1),
+            IDENT | ESCAPED_IDENT | SYSTEM_IDENT if matches!(self.nth(1), COLON2 | HASH) => {
+                let Some((end, false)) = self.after_type_path() else {
+                    return false;
+                };
+                end
+            }
+            IDENT | ESCAPED_IDENT => 1,
+            _ => return false,
+        };
+        self.nth(end) == APOSTROPHE && self.nth(end + 1) == LBRACE
+    }
+
+    fn typed_assign_pattern(&mut self) {
+        let mark = self.start(TYPED_ASSIGN_PATTERN);
+        if self.kind().is_integer_atom_type() {
+            let ty = self.start(DATA_TYPE);
+            self.bump();
+            self.complete(ty);
+        } else {
+            self.sv_data_type();
+        }
+        let closed = self.assign_pattern(false);
+        self.complete(mark);
+        if closed {
+            self.primary_suffixes(mark);
+        }
+    }
+
     /// `'{ element {, element} }`, an assignment pattern (§A.8.1, §5.10):
     /// each element an expression, or a key and its value: `default`,
     /// a data type, an index or a member's name. Under `pattern` the
-    /// values are patterns, and `.name` alone is one (§12.6).
-    fn assign_pattern(&mut self, pattern: bool) {
+    /// values are patterns, and `.name` alone is one (§12.6). Returns
+    /// whether the pattern closed on its `}`.
+    fn assign_pattern(&mut self, pattern: bool) -> bool {
         if !self.enter() {
             self.error("expression nested too deeply");
-            return;
+            return false;
         }
         let mark = self.start(ASSIGN_PATTERN);
         self.bump();
@@ -2062,9 +2103,10 @@ impl<'s> Parser<'s> {
                 break;
             }
         }
-        self.expect(RBRACE);
+        let closed = self.expect(RBRACE);
         self.complete(mark);
         self.leave();
+        closed
     }
 
     fn pattern_value(&mut self, pattern: bool) {

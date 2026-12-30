@@ -974,12 +974,7 @@ impl<'a> Evaluator<'a> {
             }?;
             self.spendings.depth.set(depth + 1);
             let evaluated = match top {
-                Top::Pattern(pattern) => {
-                    let previous = std::mem::replace(&mut self.pattern_origin, origin);
-                    let evaluated = self.assign_pattern(&pattern, target, want);
-                    self.pattern_origin = previous;
-                    evaluated
-                }
+                Top::Pattern(pattern) => self.evaluate_pattern(&pattern, target, want, origin),
                 Top::New(new, size) => self.new_elements(&new, &size, target, want),
             };
             self.spendings.depth.set(start_depth);

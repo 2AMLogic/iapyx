@@ -143,12 +143,17 @@ otherwise. `===` and `!==` compare the same operands, each bit of a part, an
 `x` or a `z` included, matching the same bit alone (§11.4.5). The relational
 and wildcard operators take no unpacked operand.
 
-An assignment pattern has the type of its target (IEEE 1800-2017 §10.9),
-so it is read where a target is known: at the top of an initializer, in
-[`Evaluator::evaluate`] and [`Evaluator::check_assignment`], and as an
-actual argument of a call, in `Evaluator::argument_typed`, where the formal
-argument it is passed to gives it its type, as does the default value of an
-omitted argument and the argument of a method. A positional
+An assignment pattern can name its own type (IEEE 1800-2017 §10.9).
+For example, `localparam P = pair_t'{1, 2};` constructs a `pair_t` and
+gives `P` that type. An integer atom such as `byte` or a type reference
+such as `type(row)` can also supply the type. An enclosing assignment or
+call converts the resulting value after the pattern's entries are read.
+
+A pattern without a type prefix takes its type from its target.
+[`Evaluator::evaluate`] and [`Evaluator::check_assignment`] use the
+initializer's destination type. For a function or method argument,
+`Evaluator::argument_typed` uses the formal's type. The formal also supplies
+the type for a pattern in a default argument. A positional
 pattern gives a fixed-size unpacked array or an unpacked struct one value
 per element or member, with a replication `N { value, ... }` giving the
 values of its list `N` times over where it is written. A packed struct

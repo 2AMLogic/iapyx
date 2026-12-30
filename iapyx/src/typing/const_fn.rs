@@ -2022,7 +2022,9 @@ impl<'a> Evaluator<'a> {
                 frame.bind(declared_name, Local::Variable(binding, None));
                 if let Some(init) = declared.value() {
                     if mode != FrameMode::Execute {
-                        if mode == FrameMode::CheckDeclarations {
+                        if mode == FrameMode::CheckDeclarations
+                            && init.descendant(SyntaxKind::TYPED_ASSIGN_PATTERN).is_none()
+                        {
                             frame.check_bare_writes(self, &init);
                         } else {
                             frame.read_for_check(self, mode, |inner| {
@@ -2771,9 +2773,12 @@ impl Frame<'_> {
                     self.check_expression_type(evaluator, mode, &node, false);
                     continue;
                 }
-                // Walk through the statement to its calls without reading unrelated
-                // values, which can depend on the parameter currently being defined.
-                _ if mode == FrameMode::CheckDeclarations => {}
+                // A typed pattern has its own type, but its consumer still
+                // has to accept that type. Check the whole write or return
+                // without evaluating it, even in an untaken branch (§13.4.3).
+                BLOCKING_ASSIGN | INC_DEC_STMT | RETURN_STMT
+                    if mode == FrameMode::CheckDeclarations
+                        && node.descendant(TYPED_ASSIGN_PATTERN).is_none() => {}
                 BLOCKING_ASSIGN | INC_DEC_STMT => {
                     self.read_declarations(evaluator, |inner| inner.check_update(&node));
                     continue;
@@ -2836,6 +2841,12 @@ impl Frame<'_> {
         statement: bool,
     ) {
         use SyntaxKind::*;
+        // A typed pattern is self-determined. Its enclosing operators and
+        // suffixes can be checked together with its entries.
+        if expression.descendant(TYPED_ASSIGN_PATTERN).is_some() {
+            self.read_for_check(evaluator, mode, |inner| inner.type_of(expression));
+            return;
+        }
         // The other modes type the expression, and each call with it. A
         // miscounted call is reported once, so nothing types it again.
         if mode == FrameMode::CheckDeclarations
@@ -3120,7 +3131,10 @@ impl Frame<'_> {
             };
             let item_type = self.read(evaluator, |inner| inner.with_dimensions(&ty, &declared));
             let value = match declared.value() {
-                Some(init) if mode == FrameMode::CheckDeclarations => {
+                Some(init)
+                    if mode == FrameMode::CheckDeclarations
+                        && init.descendant(SyntaxKind::TYPED_ASSIGN_PATTERN).is_none() =>
+                {
                     self.check_expression_type(evaluator, mode, &init, false);
                     None
                 }

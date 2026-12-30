@@ -71,18 +71,18 @@ impl<'v> PathDelay<'v> {
         self.once(Constant::Parameter(id, index), || {
             let mut cx = self.initializer(scopes, source.scope, false);
             let of = (param.name.as_str(), module_name(scopes, id));
-            let (value, two_state) = if source.defparam {
+            let (value, inferred) = if source.defparam {
                 match param::evaluate_defparam(&mut cx, &source.expr, &param.ty, of) {
                     (Value::Error, _) => return None,
-                    (value, two_state) => (
+                    (value, inferred) => (
                         param::convert(&mut cx, value, &param.ty, &source.expr),
-                        two_state,
+                        inferred,
                     ),
                 }
             } else {
                 param::evaluate(&mut cx, &source.expr, &param.ty, of)
             };
-            binding(&value, &param.ty.clone().with_value(two_state))
+            binding(&value, &param.ty.clone().with_value(inferred))
         })
     }
 
@@ -98,7 +98,7 @@ impl<'v> PathDelay<'v> {
             return self.once(Constant::Specparam(id, index), || {
                 let mut cx = self.initializer(scopes, id, true);
                 let value = param::convert(&mut cx, value.clone(), &specparam.ty, initializer);
-                binding(&value, &specparam.ty.clone().with_value(Some(false)))
+                binding(&value, &specparam.ty.clone().with_value(None))
             });
         }
         if matches!(specparam.value, Value::Error) {
@@ -107,8 +107,8 @@ impl<'v> PathDelay<'v> {
         self.once(Constant::Specparam(id, index), || {
             let mut cx = self.initializer(scopes, id, true);
             let of = (specparam.name.as_str(), module_name(scopes, id));
-            let (value, two_state) = param::evaluate(&mut cx, initializer, &specparam.ty, of);
-            binding(&value, &specparam.ty.clone().with_value(two_state))
+            let (value, inferred) = param::evaluate(&mut cx, initializer, &specparam.ty, of);
+            binding(&value, &specparam.ty.clone().with_value(inferred))
         })
     }
 
@@ -166,7 +166,7 @@ impl Initializer<'_, '_> {
         self.diagnostics.borrow_mut().extend(result.diagnostics);
         Read {
             value: result.value,
-            two_state: result.two_state,
+            ty: result.ty,
         }
     }
 }
