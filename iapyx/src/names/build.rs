@@ -1761,8 +1761,7 @@ impl Builder {
             Item::Import(import) => self.declare_import(scope, file, &import),
             Item::Export(node) => self.scopes[scope].exports.push(node),
             Item::Modport(modport) => {
-                let element = element_of(self, scope);
-                if let Some(element) = element {
+                if let Some(element) = self.element_of(scope) {
                     for item in modport.items().collect::<Vec<_>>() {
                         if let Some(owner) = item.name().and_then(|name| {
                             self.declare(
@@ -3490,18 +3489,7 @@ impl Builder {
     /// [`Self::index_scopes`] for one scope, for a scope the third pass
     /// declares after the builder has indexed the others.
     pub(super) fn index_scope(&mut self, scope: ScopeId) {
-        let mut owner = self.scopes[scope].element;
-        let mut parent = self.scopes[scope].parent;
-        while owner.is_none() {
-            match parent {
-                Some(next) => {
-                    owner = self.scopes[next].element;
-                    parent = self.scopes[next].parent;
-                }
-                None => break,
-            }
-        }
-        if let Some(element) = owner {
+        if let Some(element) = self.element_of(scope) {
             self.elements[element].scopes.push(scope);
             // The scopes of a checker exist in each instance of the
             // element it is declared in too: its names are resolved from
@@ -3512,7 +3500,7 @@ impl Builder {
             {
                 let around = self.scopes[self.elements[declared].scope]
                     .parent
-                    .and_then(|parent| element_of(self, parent));
+                    .and_then(|parent| self.element_of(parent));
                 let Some(around) = around else {
                     break;
                 };
@@ -3522,9 +3510,15 @@ impl Builder {
         }
     }
 
-    /// The element a scope is written in.
-    pub(super) fn element_of(&self, scope: ScopeId) -> Option<ElementId> {
-        element_of(self, scope)
+    /// Finds the first element on the lexical parent chain, starting at `scope`.
+    pub(super) fn element_of(&self, mut scope: ScopeId) -> Option<ElementId> {
+        loop {
+            let current = &self.scopes[scope];
+            if let Some(element) = current.element {
+                return Some(element);
+            }
+            scope = current.parent?;
+        }
     }
 }
 
@@ -3607,18 +3601,6 @@ pub(super) fn cross_items(node: &SyntaxNode) -> Vec<SyntaxNode> {
 fn split_port_type(direction: Direction, kind: &SymbolKind) -> bool {
     matches!(kind, SymbolKind::Net)
         || (direction == Direction::Output && matches!(kind, SymbolKind::Var))
-}
-
-/// The element a scope is the body of, or is written in.
-fn element_of(builder: &Builder, scope: ScopeId) -> Option<ElementId> {
-    let mut scope = Some(scope);
-    while let Some(current) = scope {
-        if let Some(element) = builder.scopes[current].element {
-            return Some(element);
-        }
-        scope = builder.scopes[current].parent;
-    }
-    None
 }
 
 impl Export {
