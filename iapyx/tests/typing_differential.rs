@@ -5831,15 +5831,27 @@ fn case_patterns_against_the_pinned_references() {
     let file = dir.path().join("top.sv");
     let icarus = have_reference("iverilog", task);
     let verilator = have_reference("verilator", task);
-    for (arm, expected, verilator_message) in [
-        ("3'd5: return 2;", 2, "Unsupported: case matches"),
-        (".n: return n + 1;", 6, "Unsupported: case matches"),
-        (".*: return 3;", 3, "Unsupported: case matches"),
-        ("3'd5 &&& x[0]: return 4;", 4, "Unsupported: &&& expression"),
+    for (selector, arm, expected, verilator_message) in [
+        ("x", "3'd5: return 2;", 2, "Unsupported: case matches"),
+        ("x", ".n: return n + 1;", 6, "Unsupported: case matches"),
+        ("x", ".*: return 3;", 3, "Unsupported: case matches"),
+        (
+            "x",
+            "3'd5 &&& x[0]: return 4;",
+            4,
+            "Unsupported: &&& expression",
+        ),
+        (
+            "s",
+            "'{a: 3'd5, b: .n}: return n;",
+            5,
+            "Unsupported: case matches",
+        ),
     ] {
         let function = format!(
             "function automatic int f(input logic [2:0] x); \
-            case (x) matches {arm} default: return 0; endcase endfunction"
+            struct packed {{ logic [2:0] a; logic [2:0] b; }} s = {{x, x}}; \
+            case ({selector}) matches {arm} default: return 0; endcase endfunction"
         );
         let scope = typing_common::scope_of_sv(&function);
         assert_eq!(

@@ -1,0 +1,1 @@
+- Constant functions read structure patterns in `case ... matches`, by position or by member name and nested, over packed and unpacked structs (IEEE 1800-2017 §12.6, §12.6.1).

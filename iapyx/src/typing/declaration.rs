@@ -1093,9 +1093,11 @@ impl Evaluator<'_> {
             .filter(|kind| !kind.is_trivia())
             .collect();
         let packed = keywords.contains(&SyntaxKind::KW_packed);
-        let signed = node.descendants().any(|child| {
-            child.kind() == SyntaxKind::SIGNING && child.first_token_text() == Some("signed")
-        }) || keywords.contains(&SyntaxKind::KW_signed);
+        // The signing of the record itself, not of a member (§7.2.1).
+        let signed = node
+            .child_nodes(SyntaxKind::SIGNING)
+            .any(|child| child.first_token_text() == Some("signed"))
+            || keywords.contains(&SyntaxKind::KW_signed);
         let sign = if signed { Sign::Signed } else { Sign::Unsigned };
         if keywords.contains(&SyntaxKind::KW_tagged) {
             return self.unsupported(node.text_range(), "a tagged union").ty;
