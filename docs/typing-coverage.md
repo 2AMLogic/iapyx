@@ -1420,7 +1420,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `array_query`
 - `query_dimensions`
 - `read_dimension`
-- `size_query_arguments`
+- `query_arguments`
 - `type_or_expression`
 
 **Tests**
@@ -1681,7 +1681,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `stream_parts`
 - `is_bit_stream`
 - `countbits`
-- `size_query_arguments`
+- `query_arguments`
 - `type_or_expression`
 
 **Tests**

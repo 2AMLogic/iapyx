@@ -70,7 +70,12 @@ fn a_cast_to_void_calls_the_function_and_refuses_what_the_references_refuse() {
         "{HEAD}initial begin void'(k() with (1)); void'(u[1].g() with (1)); \
          $display(\"%0d %0d\", n, u[1].calls); end\nendmodule\n"
     );
-    assert_eq!(errors_without_notes(&program, Language::SystemVerilog).unwrap().len(), 2);
+    assert_eq!(
+        errors_without_notes(&program, Language::SystemVerilog)
+            .unwrap()
+            .len(),
+        2
+    );
     fs::write(&path, &program).unwrap();
     for (simulator, _, version) in references() {
         let result = run(simulator);
