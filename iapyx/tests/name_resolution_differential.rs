@@ -20496,3 +20496,102 @@ fn an_assignment_to_a_triggered_state_is_refused_as_icarus_refuses_it() {
         ],
     );
 }
+
+/// The action blocks of an assertion item are read as procedural statements
+/// are (IEEE 1800 §16.3, §16.14). Their blocks belong to the assertion's
+/// label scope when present, or to the surrounding scope (§9.3.5).
+/// Icarus Verilog 13.0 marks concurrent and deferred assertions unsupported
+/// and reports a duplicate block even under separate assertion labels.
+/// Verilator 5.054 checks the lookup. Both tools refuse procedural
+/// checker syntax. The resolver checks the placement under §17.3.
+#[test]
+fn an_action_block_of_an_assertion_item_is_read_as_verilator_reads_it() {
+    check_typed(
+        "assertion-action-blocks",
+        &[
+            Typed {
+                name: "an_undeclared_name_in_a_block",
+                program: "module top; logic c, a, b; \
+                          assert property (@(posedge c) a) begin b = zz; end endmodule\n",
+                iverilog: "concurrent_assertion_item not supported",
+                verilator: "Can't find definition of variable: 'zz'",
+                ours: &["`zz` is not declared"],
+            },
+            Typed {
+                name: "an_undeclared_name_in_a_deferred_action",
+                program: "module top(input bit a); \
+                          assert #0 (a) $display(zz); endmodule\n",
+                iverilog: "Deferred assertions are not supported",
+                verilator: "Can't find definition of variable: 'zz'",
+                ours: &["`zz` is not declared"],
+            },
+            Typed {
+                name: "a_labelled_deferred_assertion",
+                program: "module top(input bit a); \
+                          p: assert #0 (a) $display(a); \
+                          initial $assertoff(0, top.p); endmodule\n",
+                iverilog: "Deferred assertions are not supported",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "separate_productions_reuse_a_block_label",
+                program: "module top(input bit c); \
+                          assert property (@(posedge c) 1'b1) randsequence () \
+                          first : { begin : n $display(1); end }; \
+                          second : { begin : n $display(2); end }; \
+                          endsequence endmodule\n",
+                iverilog: "concurrent_assertion_item not supported",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_block_inside_a_production_is_local",
+                program: "module top(input bit c); \
+                          ap: assert property (@(posedge c) 1'b1) randsequence () \
+                          first : { begin : n int v; v = 1; end }; \
+                          endsequence initial $display(top.ap.n.v); endmodule\n",
+                iverilog: "concurrent_assertion_item not supported",
+                verilator: "Can't find definition of 'n'",
+                ours: &["`n` is not declared in block `ap` (top.ap.n.v)"],
+            },
+            Typed {
+                name: "two_blocks_of_one_name",
+                program: "module top; logic c, a, b; \
+                          assert property (@(posedge c) a) begin : n b = 0; end \
+                          assert property (@(posedge c) a) begin : n b = 1; end endmodule\n",
+                iverilog: "'n' has already been declared",
+                verilator: "Duplicate declaration of block: 'n'",
+                ours: &["`n` is already declared in this scope"],
+            },
+            Typed {
+                name: "two_labelled_assertions_qualify_blocks_of_one_name",
+                program: "module top(input logic c, a); \
+                          first: assert property (@(posedge c) a) begin : n int v; v = 1; end \
+                          second: assert property (@(posedge c) a) begin : n int v; v = 2; end \
+                          initial $display(top.first.n.v, top.second.n.v); endmodule\n",
+                iverilog: "'n' has already been declared",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_labelled_assertion_requires_a_qualified_block_path",
+                program: "module top(input logic c, a); \
+                          first: assert property (@(posedge c) a) begin : n int v; v = 1; end \
+                          initial $display(top.n.v); endmodule\n",
+                iverilog: "concurrent_assertion_item not supported",
+                verilator: "Can't find definition of 'n'",
+                ours: &["`n` is not declared in `top` (top.n.v)"],
+            },
+            Typed {
+                name: "a_checker_outside_a_procedure",
+                program: "checker ck(input logic x); endchecker \
+                          module top(input logic c, a); \
+                          assert property (@(posedge c) a) ck u(a); endmodule\n",
+                iverilog: "syntax error",
+                verilator: "syntax error",
+                ours: &["checker `ck` shall not be instantiated in an assertion action outside an initial or always procedure (§17.3)"],
+            },
+        ],
+    );
+}

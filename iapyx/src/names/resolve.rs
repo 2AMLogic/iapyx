@@ -2982,7 +2982,7 @@ impl Builder {
         for item in node.child_nodes(BLOCK_ITEM) {
             self.declare_item(inner, file, ast::Item::from_node(item));
         }
-        self.walk_statements(inner, file, &node);
+        self.walk_statements(inner, file, &node, Some(node.kind()));
         // The name of the class is a reference to the class the method
         // is declared in.
         self.references.push(Reference {
@@ -11698,9 +11698,14 @@ impl Builder {
         inst: &SyntaxNode,
     ) -> Option<(ElementId, Path)> {
         let path = path::parse(&inst.child_node(PATH_EXPR)?);
-        let procedural = self
+        let procedural = match self
             .procedural_instantiations
-            .contains(&(file, inst.text_range().start));
+            .get(&(file, inst.text_range().start))
+        {
+            Some(None) => return None, // The builder reported the assertion action.
+            Some(Some(_)) => true,
+            None => false,
+        };
         let symbol = self
             .instantiation_target(self.checker_scope.unwrap_or(scope), file, &path, procedural)
             .ok()?;

@@ -773,7 +773,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 **Rules**
 
 - Named blocks are scopes and names;
-- the label of a statement is a name;
+- the label of a statement is a name, and a statement with a label is read once, in the block the label names (§9.3.5);
+- a labelled assertion item opens a scope for the assertion and its actions. A hierarchical name reaches a concurrent assertion's named action block through the assertion label. In an unlabelled item, the action blocks and labels belong to the surrounding scope (§9.3.5, §16.3, §16.14). For a deferred assertion, the resolver reads the arguments of the action's subroutine call (§16.4). Icarus Verilog 13.0 reads no concurrent or deferred assertion item;
+- each `randsequence` production code block keeps its labels local, including in an assertion action (§18.17). Separate productions can reuse a label, and a hierarchical name from outside the code block cannot reach it;
 - the header of a `for` and a `foreach` declare their variables for the body;
 - a `for` that declares no variable opens no scope, and the names of its header and of its statement are resolved where it is written (§12.7.1, §23.9).
 
@@ -785,6 +787,11 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - `tests/name_resolution.rs::a_named_block_is_a_scope_and_a_name`
 - `tests/name_resolution.rs::a_label_of_a_statement_is_a_name_a_disable_uses`
+- `tests/name_resolution.rs::a_name_in_a_labelled_statement_is_reported_once`
+- `tests/name_resolution.rs::the_names_in_an_action_block_of_an_assertion_item_are_resolved`
+- `tests/name_resolution.rs::a_block_in_an_action_block_of_an_assertion_item_is_a_scope_and_a_name`
+- `tests/name_resolution.rs::a_labelled_assertion_item_owns_the_scopes_of_its_actions`
+- `tests/name_resolution.rs::randsequence_code_blocks_keep_their_labels_local`
 - `tests/name_resolution.rs::a_for_loop_header_declares_its_variables_for_its_body`
 - `tests/name_resolution.rs::the_names_of_a_for_loop_that_declares_no_variable_are_resolved`
 
@@ -1826,11 +1833,13 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A module, an interface or a program is not instantiated in a checker, and a hierarchical name does not reach into a checker, through an instance of one or through the checker itself (§23.6).
 - A checker is instantiated in procedural code too (§17.3): a statement that writes two names before its connections is the instantiation of a checker, one instance, with event and property expressions for actuals. `$unit::` may name the checker (§3.12.1), and a checker visible at the statement comes before a module of its name. The instance is declared in the block it is written in, with a name or without, the label of its statement naming one (§9.3.5). A module, an interface, a program or a primitive named there, and a name that is no checker, are reported.
 - A checker is instantiated in procedural code only in an initial or an always procedure, not in a task, a function or a final procedure, not in a fork-join block of any kind, and not in a procedure of a checker (§16.14, §17.3).
+- A checker instantiation in an assertion item's action reports an error at the checker name because the item is outside a procedure (§17.3).
 - `tests/name_resolution.rs::a_checker_is_instantiated_in_procedural_code`
 - `tests/name_resolution.rs::a_procedural_checker_instance_is_declared_in_the_block_it_is_written_in`
 - `tests/name_resolution.rs::a_checker_visible_at_a_statement_comes_before_a_definition_of_its_name`
 - `tests/name_resolution.rs::a_procedural_checker_is_named_through_the_compilation_unit`
 - `tests/name_resolution.rs::a_checker_is_instantiated_only_in_an_initial_or_an_always_procedure`
+- `tests/name_resolution.rs::an_assertion_item_action_does_not_declare_a_procedural_checker_instance`
 - `tests/name_resolution.rs::a_procedural_instantiation_of_what_is_no_checker_is_reported`
 - `tests/name_resolution.rs::a_checker_is_not_instantiated_in_a_fork_or_in_a_procedure_of_a_checker`
 - See the checker probes below.

@@ -56,6 +56,7 @@ mod symbol;
 use std::collections::BTreeMap;
 use std::fmt;
 
+use iapyx_syntax::ast;
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{Language, SyntaxKind, SyntaxNode};
 
@@ -370,33 +371,35 @@ pub(crate) fn instance_path(instances: &[Instance], mut instance: InstanceId) ->
 /// resolved with that scope and not the enclosing one.
 pub(crate) fn opens_scope(node: &SyntaxNode) -> bool {
     use SyntaxKind::*;
-    let kind = node.kind();
-    // A `for` loop is a scope where its header declares a variable (IEEE
-    // 1800 §12.7.1). One that assigns an existing one is read where it is.
-    if kind == FOR_STMT {
-        return node
-            .child_node(FOR_SPEC)
-            .is_some_and(|spec| spec.child_node(VAR_DECL).is_some());
+    match node.kind() {
+        // A statement can open a scope on the STMT itself or on its
+        // explicit block. Skip only the node that owns the scope.
+        STMT | FOR_STMT | PRODUCTION_ITEM => {
+            ast::opened_scope(node).is_some_and(|(block, _)| block == *node)
+        }
+        // The parser keeps an assertion item's label on the assertion
+        // node itself. A procedural assertion has its label on the STMT.
+        CONCURRENT_ASSERTION | IMMEDIATE_ASSERTION => node.child_node(NAME).is_some(),
+        kind => matches!(
+            kind,
+            FUNCTION_DECL
+                | TASK_DECL
+                | SEQ_BLOCK
+                | PAR_BLOCK
+                | GENERATE_BLOCK
+                | CLASS_DECL
+                | PACKAGE_DECL
+                | MODULE_DECL
+                | INTERFACE_DECL
+                | PROGRAM_DECL
+                | CHECKER_DECL
+                | CLOCKING_DECL
+                | COVERGROUP_DECL
+                | CONFIG_DECL
+                | SEQUENCE_DECL
+                | PROPERTY_DECL
+                | LET_DECL
+                | FOREACH_STMT
+        ),
     }
-    matches!(
-        kind,
-        FUNCTION_DECL
-            | TASK_DECL
-            | SEQ_BLOCK
-            | PAR_BLOCK
-            | GENERATE_BLOCK
-            | CLASS_DECL
-            | PACKAGE_DECL
-            | MODULE_DECL
-            | INTERFACE_DECL
-            | PROGRAM_DECL
-            | CHECKER_DECL
-            | CLOCKING_DECL
-            | COVERGROUP_DECL
-            | CONFIG_DECL
-            | SEQUENCE_DECL
-            | PROPERTY_DECL
-            | LET_DECL
-            | FOREACH_STMT
-    )
 }

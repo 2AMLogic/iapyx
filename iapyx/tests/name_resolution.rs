@@ -310,6 +310,170 @@ fn a_label_of_a_statement_is_a_name_a_disable_uses() {
     assert!(matches!(target(&design, "step"), Target::Symbol(_)));
 }
 
+/// A statement with a label is read in the block its label names (IEEE 1800
+/// §9.3.5) and not also in the block around it.
+#[test]
+fn a_name_in_a_labelled_statement_is_reported_once() {
+    for item in [
+        "initial l: a = zz;",
+        "initial begin l: if (a) a = zz; end",
+        "initial l: assert (a) m: a = zz;",
+        "initial l: repeat (2) m: while (a) n: a = zz;",
+        "initial l: for (a = 0; a < 2; a++) a = zz;",
+        "always l: @(a) a <= zz;",
+        "task t; l: a = zz; endtask",
+        "function void f(); l: a = zz; endfunction",
+        "if (1) begin : g initial l: a = zz; end",
+    ] {
+        one_error(
+            &resolve(&format!("module top; int a; {item} endmodule\n")),
+            &["`zz` is not declared"],
+        );
+    }
+}
+
+/// The action blocks of an assertion item hold statements (IEEE 1800 §16.3,
+/// §16.14), whose names are read as those of a procedure are, in blocks and
+/// after labels.
+#[test]
+fn the_names_in_an_action_block_of_an_assertion_item_are_resolved() {
+    for assertion in [
+        "assert property (@(posedge c) a)",
+        "assume property (@(posedge c) a)",
+        "cover property (@(posedge c) a)",
+        "p: assert property (@(posedge c) a)",
+    ] {
+        for action in [
+            "begin b = zz; end",
+            "begin : n b = zz; end",
+            "if (a) begin b = zz; end",
+            "l: b = zz;",
+        ] {
+            one_error(
+                &resolve(&format!(
+                    "module top; logic c, a, b; {assertion} {action} endmodule\n"
+                )),
+                &["`zz` is not declared"],
+            );
+        }
+    }
+    one_error(
+        &resolve(
+            "module top; logic c, a, b;\n\
+             assert property (@(posedge c) a) b = 1; else begin b = zz; end\n\
+             endmodule\n",
+        ),
+        &["`zz` is not declared"],
+    );
+    // A nonempty deferred action is a subroutine call (IEEE 1800 §16.4).
+    for delay in ["#0", "final"] {
+        one_error(
+            &resolve(&format!(
+                "module top(input bit a); assert {delay} (a) $display(zz); endmodule\n"
+            )),
+            &["`zz` is not declared"],
+        );
+        reports(
+            &resolve(&format!(
+                "module top; p: assert {delay} (condition) $display(value); endmodule\n"
+            )),
+            &["`condition` is not declared", "`value` is not declared"],
+        );
+    }
+}
+
+/// An unlabelled assertion item declares its action blocks in the surrounding
+/// scope (IEEE 1800 §9.3.4, §9.3.5, §23.6).
+#[test]
+fn a_block_in_an_action_block_of_an_assertion_item_is_a_scope_and_a_name() {
+    clean(&resolve(
+        "module top; logic c, a, b;\n\
+         assert property (@(posedge c) a) begin : n int v; v = 1; end else m: b = 0;\n\
+         initial begin b = top.n.v; disable top.m; end\n\
+         endmodule\n",
+    ));
+    one_error(
+        &resolve(
+            "module top; logic c, a, b;\n\
+             assert property (@(posedge c) a) begin : n b = 0; end\n\
+             assert property (@(posedge c) a) begin : n b = 1; end\n\
+             endmodule\n",
+        ),
+        &["`n` is already declared in this scope"],
+    );
+}
+
+#[test]
+fn a_labelled_assertion_item_owns_the_scopes_of_its_actions() {
+    let program = |read| {
+        resolve(&format!(
+            "module top; logic c, a, b;\n\
+             first: assert property (@(posedge c) a) begin : n int v; v = 1; end else fail: b = 0;\n\
+             second: assert property (@(posedge c) a) begin : n int v; v = 2; end\n\
+             initial begin {read} end\n\
+             endmodule\n",
+        ))
+    };
+    clean(&program(
+        "b = top.first.n.v + top.second.n.v; disable top.first.fail;",
+    ));
+    one_error(&program("b = top.n.v;"), &["`n` is not declared"]);
+    for delay in ["#0", "final"] {
+        clean(&resolve(&format!(
+            "module top(input bit a);\n\
+             p: assert {delay} (a) $display(a);\n\
+             initial $assertoff(0, top.p);\n\
+             endmodule\n",
+        )));
+    }
+    clean(&resolve(concat!(
+        "module top(input logic c, a);\n",
+        "  if (1) begin : g\n",
+        "    p: assert property (@(posedge c) a) begin : n int v; v = 1; end\n",
+        "  end\n",
+        "  initial $display(top.g.p.n.v);\n",
+        "endmodule\n",
+    )));
+}
+
+/// The braces of a randsequence production enclose a code block (IEEE 1800
+/// §18.17). Its labels are local even in an assertion action.
+#[test]
+fn randsequence_code_blocks_keep_their_labels_local() {
+    clean(&resolve(concat!(
+        "module top(input bit c);\n",
+        "  assert property (@(posedge c) 1'b1)\n",
+        "    randsequence ()\n",
+        "      first  : { begin : n $display(1); end };\n",
+        "      second : { begin : n $display(2); end };\n",
+        "    endsequence\n",
+        "endmodule\n",
+    )));
+    one_error(
+        &resolve(concat!(
+            "module top(input bit c);\n",
+            "  ap: assert property (@(posedge c) 1'b1)\n",
+            "    randsequence ()\n",
+            "      first : { begin : n int v; v = 1; end };\n",
+            "    endsequence\n",
+            "  initial $display(top.ap.n.v);\n",
+            "endmodule\n",
+        )),
+        &["`n` is not declared", "top.ap.n.v"],
+    );
+    one_error(
+        &resolve(concat!(
+            "module top(input bit c);\n",
+            "  ap: assert property (@(posedge c) 1'b1)\n",
+            "    randsequence ()\n",
+            "      first : { begin : n $display(zz); end };\n",
+            "    endsequence\n",
+            "endmodule\n",
+        )),
+        &["`zz` is not declared"],
+    );
+}
+
 #[test]
 fn a_prefix_block_label_exposes_the_variables_of_the_block() {
     for (open, close) in [("begin", "end"), ("fork", "join")] {
@@ -13240,6 +13404,7 @@ fn what_a_checker_declares_in_its_items_is_resolved() {
     let sequence = named("s", ScopeKind::Block);
     let block = named("g", ScopeKind::GenerateBlock);
     let loop_ = named("h", ScopeKind::GenerateLoop);
+    let assertion = named("a1", ScopeKind::Block);
     for (scope, name) in [
         (function, "x"),
         (property, "sig"),
@@ -13254,7 +13419,7 @@ fn what_a_checker_declares_in_its_items_is_resolved() {
         );
     }
     assert_eq!(
-        read_in(&design, checker, "clock"),
+        read_in(&design, assertion, "clock"),
         Some(Target::Symbol(design.symbols_of(checker)["clock"]))
     );
 }
@@ -13771,6 +13936,30 @@ fn a_checker_is_instantiated_only_in_an_initial_or_an_always_procedure() {
                 "checker `ck` shall not be instantiated in {place} (§17.3)"
             )],
         );
+    }
+}
+
+#[test]
+fn an_assertion_item_action_does_not_declare_a_procedural_checker_instance() {
+    for assertion in ["assert property (@(posedge c) a)", "p: assert #0 (a)"] {
+        let program = format!(
+            "checker ck(input logic x); endchecker\n\
+             module top(input logic c, a);\n\
+             {assertion} ck u(a);\n\
+             initial ck ok(a);\n\
+             endmodule\n",
+        );
+        let design = resolve(&program);
+        one_error(
+            &design,
+            &["checker `ck` shall not be instantiated in an assertion action outside an initial or always procedure (§17.3)"],
+        );
+        let top = body(&design, "top");
+        assert!(design.symbols().iter().all(|symbol| symbol.name != "u"));
+        assert!(matches!(
+            design.symbol(design.symbols_of(top)["ok"]).kind,
+            SymbolKind::CheckerInstance { .. }
+        ));
     }
 }
 
