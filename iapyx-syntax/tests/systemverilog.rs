@@ -794,9 +794,11 @@ fn declarations_and_their_types() {
         |name: &str| -> ast::UnpackedDimension { declared(name).dimensions().next().unwrap() };
     let arr = dimension("arr");
     assert!(arr.is_unbounded() && !arr.is_queue() && !arr.is_associative());
+    assert!(arr.size().is_none());
     assert!(dimension("q").is_queue());
     let bounded = dimension("bounded");
     assert!(bounded.is_queue() && !bounded.is_unbounded());
+    assert!(bounded.size().is_none());
     assert_eq!(bounded.queue_bound().unwrap().text(), "7");
     assert!(dimension("any").is_associative() && dimension("any").is_wildcard());
     assert!(dimension("by_string").is_associative());
@@ -806,6 +808,7 @@ fn declarations_and_their_types() {
     assert_eq!(declared("y").name(), Some("y"));
     let y = declared("y").dimensions().next().unwrap();
     assert_eq!(y.range().count(), 2);
+    assert!(y.size().is_none());
     assert_eq!(declared("x").dimensions().count(), 0);
     let grid = by_name("grid");
     assert_eq!(grid.ranges().count(), 2);
