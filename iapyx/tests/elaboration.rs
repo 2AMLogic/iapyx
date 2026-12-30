@@ -50437,6 +50437,7 @@ fn a_cast_to_void_as_a_statement_is_held_as_the_call() {
         "  function void v(); endfunction\n",
         "  initial begin\n",
         "    void'(f(2)); void'(f); void'(v()); void'(u[1].g()); void'(u[0].g);\n",
+        "    void'($root.top.u[1].g()); void'($sqrt(4)); void'($countones(n));\n",
         "    void'(\\read] ); void'(\\read] ()); void'($urandom); void'($value$plusargs(\"A=%d\", n));\n",
         "  end\n",
         "endmodule\n",
@@ -50463,12 +50464,74 @@ fn a_cast_to_void_as_a_statement_is_held_as_the_call() {
             "v()",
             "u[1].g()",
             "u[0].g()",
+            "$root.top.u[1].g()",
+            "$sqrt(4)",
+            "$countones(n)",
             "\\read] ()",
             "\\read] ()",
             "$urandom",
             "$value$plusargs(\"A=%d\", n)"
         ]
     );
+}
+
+#[test]
+fn a_cast_to_void_preserves_the_function_form_of_dynamic_cast() {
+    use iapyx::design::{Callee, CastForm};
+
+    let found = systemverilog(
+        "module top; int dst, src;
+         initial begin void'($cast(dst, src)); $cast(dst, src); end
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let StmtKind::Block { stmts, .. } = &stmt(&found, initial_body(&found, "top")).kind else {
+        panic!("the process is a block");
+    };
+    assert_eq!(stmts.len(), 2);
+    for (&id, (form, text)) in stmts.iter().zip([
+        (CastForm::Function, "void'($cast(dst, src));"),
+        (CastForm::Task, "$cast(dst, src);"),
+    ]) {
+        let StmtKind::Call { call } = stmt(&found, id).kind else {
+            panic!("the statement is a call");
+        };
+        let ExprKind::Call { callee, .. } = &found.design.expr(call).kind else {
+            panic!("the expression is a call");
+        };
+        assert_eq!(*callee, Callee::Cast(form));
+        assert_eq!(found.design.stmt_text(id), text);
+    }
+}
+
+#[test]
+fn a_cast_to_void_of_value_plusargs_requires_a_writable_variable() {
+    const DECLARATIONS: &str =
+        "module child; int values[2]; wire net_value; localparam P = 0; endmodule
+         module top; child u(); int n; wire net_value; localparam P = 0;";
+    for destination in ["n", "n[3:0]", "u.values[n]"] {
+        let found = systemverilog(&format!(
+            "{DECLARATIONS} initial void'($value$plusargs(\"X=%d\", {destination})); endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+    }
+    for destination in ["42", "n + 1", "P", "net_value", "u.P", "u.net_value"] {
+        let found = systemverilog(&format!(
+            "{DECLARATIONS} initial void'($value$plusargs(\"X=%d\", {destination})); endmodule"
+        ));
+        let [error] = &found.diagnostics[..] else {
+            panic!("{destination}: {}", found.render());
+        };
+        assert_eq!(error.code, Code::Call);
+        assert_eq!(
+            error.message,
+            "the second argument of `$value$plusargs` must be a writable variable"
+        );
+        assert_eq!(
+            error.loc.and_then(|loc| found.design.sources().text(loc)),
+            Some(destination)
+        );
+    }
 }
 
 /// What a cast to `void` as a statement does not take is an error at it: a
@@ -50516,6 +50579,8 @@ fn a_cast_to_void_checks_the_entire_call_and_its_required_arguments() {
         "f() with (1)",
         "u[1].g[0]()",
         "u[1].g() with (1)",
+        "$root[2].top.f()",
+        "$root[2].top.f",
         "$urandom[0]()",
         "$clog2(2) with (1)",
         "$display.foo()",
@@ -50559,6 +50624,18 @@ fn a_cast_to_void_in_a_function_reports_the_same_error_at_each_kind_of_call_site
             "`$setup` is a system timing check and cannot be called in an expression",
         ),
         ("$clog2", "`$clog2` takes one argument"),
+        ("$sqrt()", "`$sqrt` takes one argument"),
+        ("$sqrt", "`$sqrt` takes one argument"),
+        ("$pow(2)", "`$pow` takes two arguments"),
+        ("$rtoi(2, 3)", "`$rtoi` takes one argument"),
+        ("$countones()", "`$countones` takes one argument"),
+        ("$onehot(x, x)", "`$onehot` takes one argument"),
+        (
+            "$countbits(x)",
+            "`$countbits` takes a value and one or more control bits",
+        ),
+        ("$sformatf()", "`$sformatf` takes a format argument"),
+        ("$signed()", "`$signed` takes one argument"),
         (
             "$value$plusargs(\"A\")",
             "`$value$plusargs` takes a format string and a destination variable",

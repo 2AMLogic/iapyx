@@ -233,6 +233,8 @@ enum Check {
     },
     /// The operand of a bit-vector query is no string.
     BitQuery { name: String, operand: ExprId },
+    /// The output of `$value$plusargs` is a writable variable.
+    PlusargsDestination(ExprId),
     /// A `foreach` over an array named through a hierarchy: its loop
     /// variables take the dimensions of the array its path names.
     Foreach {
@@ -531,6 +533,10 @@ impl Elaborator<'_> {
         );
     }
 
+    pub(super) fn check_plusargs_destination_later(&mut self, ctx: Ctx, destination: ExprId) {
+        self.check_later(ctx, Check::PlusargsDestination(destination));
+    }
+
     pub(super) fn check_foreach_later(
         &mut self,
         ctx: Ctx,
@@ -660,6 +666,16 @@ impl Elaborator<'_> {
                     }
                 }
                 SELECT => {
+                    if root && parts.is_empty() {
+                        let message = "the `$root` qualifier cannot take a select".to_owned();
+                        let at = self.loc(&child);
+                        if matches!(stands, StandsFor::Call { .. }) {
+                            self.refuse_call(at, message);
+                        } else {
+                            self.error(Code::Syntax, at, message);
+                        }
+                        return self.unread_expr(loc);
+                    }
                     if let Some((_, _, selects)) = parts.last_mut() {
                         selects.push(child);
                     }
@@ -1898,6 +1914,7 @@ impl Elaborator<'_> {
                 }
             }
             Check::BitQuery { name, operand } => self.check_string_operand(&name, operand),
+            Check::PlusargsDestination(destination) => self.check_plusargs_destination(destination),
             Check::Foreach {
                 stmt,
                 array,

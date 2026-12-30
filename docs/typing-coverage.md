@@ -488,7 +488,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 **Implemented by**
 
 - `number_function`
-- `number_function_call`
+- `number_function_arguments`
+- `check_argument_count`
 - `math_value`
 - `clog2`
 - `clog2_of_real`
@@ -513,7 +514,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 **Implemented by**
 
 - `number_function`
-- `number_function_call`
+- `number_function_arguments`
+- `check_argument_count`
 - `conversion_function`
 
 **Tests**

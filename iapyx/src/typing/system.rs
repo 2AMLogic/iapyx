@@ -8,6 +8,8 @@
 //! 1800-2017 §20.9). Any other system function is not a constant one and is
 //! reported so.
 
+use std::ops::RangeInclusive;
+
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{Diagnostic, SyntaxKind, SyntaxNode};
@@ -98,52 +100,21 @@ pub(crate) fn is_number_function(name: &str) -> bool {
 pub(crate) const NUMERIC: &str = "needs an integral or a real argument";
 pub(crate) const INTEGRAL: &str = "needs an integral argument";
 
-/// A system function of a number called as it may not be: a longer callee
-/// or a `with` clause, a named argument, an empty or an omitted one, or
-/// another count than it takes (IEEE 1800-2017 Annex A.8.2). Icarus Verilog
-/// 13.0 and Verilator 5.054 refuse each. `name` is the function's without its `$`.
-fn number_function_call(
-    callee: &ast::PathExpr,
-    call: Option<&ast::Call>,
+/// A numeric function takes positional arguments, with no empty slot
+/// (IEEE 1800-2017 Annex A.8.2).
+fn number_function_arguments(
     name: &str,
     args: &[ast::Arg],
+    omitted: bool,
+    range: TextRange,
 ) -> Result<(), Diagnostic> {
-    let written_name = callee.name().unwrap_or_default();
-    BitQuery::validate_bare(callee, call, written_name)?;
     if let Some(named) = args.iter().find(|arg| arg.name().is_some()) {
         return Err(Diagnostic::error(
             named.syntax().text_range(),
             format!("`${name}` takes no named argument"),
         ));
     }
-    let expected = match math_arguments(name) {
-        Some(count) => count,
-        None if is_conversion(name) => 1,
-        None => {
-            return Err(Diagnostic::error(
-                callee.syntax().text_range(),
-                format!("`{written_name}` is not a numeric system function"),
-            ))
-        }
-    };
-    let malformed = call
-        .and_then(ast::Call::args)
-        .is_some_and(|list| list.has_trailing_comma())
-        || args.iter().any(ast::Arg::is_empty);
-    if args.len() == expected && !malformed {
-        return Ok(());
-    }
-    let count = match expected {
-        1 => "one argument",
-        _ => "two arguments",
-    };
-    Err(Diagnostic::error(
-        call.map_or_else(
-            || callee.syntax().text_range(),
-            |call| call.syntax().text_range(),
-        ),
-        format!("`${name}` takes {count}"),
-    ))
+    check_argument_count(name, args.len(), omitted, range)
 }
 
 /// The real a mathematical function gives of its arguments as reals (IEEE
@@ -201,10 +172,6 @@ pub(crate) fn bitstoreal(bits: &Vec4) -> f64 {
         .to_u128()
         .map_or(f64::NAN, |raw| f64::from_bits(raw as u64))
 }
-
-/// What `$countbits` is called with (IEEE 1800-2017 §20.9).
-pub(crate) const COUNTBITS_ARGUMENTS: &str =
-    "`$countbits` takes a value and one or more control bits";
 
 /// What a control argument of `$countbits` shall be (IEEE 1800-2017 §20.9).
 const CONTROL_BIT: &str = "`$countbits` requires a control bit: '0, '1, 'x or 'z";
@@ -409,10 +376,8 @@ pub(crate) fn is_size_query(name: &str) -> bool {
     matches!(name, "bits" | "clog2") || is_array_query(name)
 }
 
-/// Check a system callee before lowering it to a name and a list of actuals.
-/// A system identifier is a single token (Annex A.8.2). A size query takes
-/// positional operands (§20.6–20.8); `$value$plusargs` takes both the format
-/// and the destination (§21.6).
+/// Check a system callee and its known signature before lowering its actuals.
+/// A system identifier is a single token (Annex A.8.2).
 pub(crate) fn check_system_call_syntax(
     callee: &ast::PathExpr,
     call: Option<&ast::Call>,
@@ -439,17 +404,75 @@ pub(crate) fn check_system_call_syntax(
         return Err(error);
     }
     let name = identifier.strip_prefix('$').unwrap_or(identifier);
-    if !is_size_query(name) && name != "value$plusargs" {
-        return Ok(());
-    }
-    if let Some(slot) = omitted {
+    if let Some(slot) =
+        omitted.filter(|_| name != "sformatf" && argument_count_rule(name).is_some())
+    {
         return Err(Diagnostic::error(
             slot,
             format!("an argument of the system function `{identifier}` cannot be left out"),
         ));
     }
-    let args: Vec<_> = list.iter().flat_map(ast::ArgList::args).collect();
-    query_arguments(name, &args, false, range)
+    if is_size_query(name) || name == "value$plusargs" {
+        let args: Vec<_> = list.iter().flat_map(ast::ArgList::args).collect();
+        return query_arguments(name, &args, false, range);
+    }
+    if is_number_function(name) {
+        let args: Vec<_> = list.iter().flat_map(ast::ArgList::args).collect();
+        return number_function_arguments(name, &args, false, range);
+    }
+    let count = list.iter().flat_map(ast::ArgList::args).count();
+    check_argument_count(name, count, false, range)
+}
+
+/// Arity of the system functions checked by both the constant evaluator
+/// and the elaborator (IEEE 1800 §11.7, §20.4, §20.6–20.9, §21.3.3, §21.6).
+fn argument_count_rule(name: &str) -> Option<(RangeInclusive<usize>, &'static str)> {
+    Some(match name {
+        "size" | "left" | "right" | "high" | "low" | "increment" => (1..=2, "one or two arguments"),
+        "value$plusargs" => (2..=2, "a format string and a destination variable"),
+        "countbits" => (2..=usize::MAX, "a value and one or more control bits"),
+        "sformatf" => (1..=usize::MAX, "a format argument"),
+        _ if math_arguments(name) == Some(2) => (2..=2, "two arguments"),
+        "signed" | "unsigned" => (1..=1, "one argument"),
+        _ if is_size_query(name)
+            || is_number_function(name)
+            || BitQuery::from_name(name).is_some() =>
+        {
+            (1..=1, "one argument")
+        }
+        _ => return None,
+    })
+}
+
+fn check_argument_count(
+    name: &str,
+    count: usize,
+    omitted: bool,
+    range: TextRange,
+) -> Result<(), Diagnostic> {
+    let Some((arity, required)) = argument_count_rule(name) else {
+        return Ok(());
+    };
+    if !arity.contains(&count) || (omitted && !matches!(name, "countbits" | "sformatf")) {
+        return Err(Diagnostic::error(
+            range,
+            format!("`${name}` takes {required}"),
+        ));
+    }
+    if name == "countbits" && omitted {
+        return Err(Diagnostic::error(
+            range,
+            "`$countbits` takes no empty argument",
+        ));
+    }
+    Ok(())
+}
+
+/// The parser holds a trailing comma as a token, not a separate argument.
+fn omits_argument(call: Option<&ast::Call>, args: &[ast::Arg]) -> bool {
+    call.and_then(ast::Call::args)
+        .is_some_and(|list| list.has_trailing_comma())
+        || args.iter().any(ast::Arg::is_empty)
 }
 
 /// The required positional arguments of a size query or `$value$plusargs`.
@@ -459,17 +482,7 @@ fn query_arguments(
     omitted: bool,
     range: TextRange,
 ) -> Result<(), Diagnostic> {
-    let (arity, required) = match name {
-        "size" | "left" | "right" | "high" | "low" | "increment" => (1..=2, "one or two arguments"),
-        "value$plusargs" => (2..=2, "a format string and a destination variable"),
-        _ => (1..=1, "one argument"),
-    };
-    if omitted || !arity.contains(&args.len()) {
-        return Err(Diagnostic::error(
-            range,
-            format!("`${name}` takes {required}"),
-        ));
-    }
+    check_argument_count(name, args.len(), omitted, range)?;
     if let Some(named) = args.iter().find(|arg| arg.name().is_some()) {
         return Err(Diagnostic::error(
             named.syntax().text_range(),
@@ -904,11 +917,10 @@ impl Evaluator<'_> {
             if let Err(diagnostic) = BitQuery::validate_bare(callee, call, written_name) {
                 return self.error(diagnostic.range, diagnostic.message);
             }
-            if call
-                .and_then(ast::Call::args)
-                .is_some_and(|list| list.has_trailing_comma())
+            if let Err(error) =
+                check_argument_count(name, args.len(), omits_argument(call, &args), range)
             {
-                return self.error(range, format!("`${name}` takes one argument"));
+                return self.error(error.range, error.message);
             }
             self.sign_function(name, &args, range, want)
         } else if is_number_function(name) {
@@ -990,13 +1002,9 @@ impl Evaluator<'_> {
             } else {
                 BitQuery::validate_bare(callee, call, written_name)
             };
-            if let Err(diagnostic) = form.and_then(|()| {
-                let omitted = call
-                    .and_then(ast::Call::args)
-                    .is_some_and(|list| list.has_trailing_comma())
-                    || args.iter().any(ast::Arg::is_empty);
-                query_arguments(name, args, omitted, range)
-            }) {
+            if let Err(diagnostic) =
+                form.and_then(|()| query_arguments(name, args, omits_argument(call, args), range))
+            {
                 return self.error(diagnostic.range, diagnostic.message);
             }
         }
@@ -1027,8 +1035,8 @@ impl Evaluator<'_> {
         if let Err(diagnostic) = BitQuery::validate_call(callee, call, written_name) {
             return self.error(diagnostic.range, diagnostic.message);
         }
-        if args.is_empty() {
-            return self.error(range, "`$sformatf` takes a format argument");
+        if let Err(error) = check_argument_count("sformatf", args.len(), false, range) {
+            return self.error(error.range, error.message);
         }
         let mut arguments = Vec::with_capacity(args.len());
         // Every argument is read, so that each one that is wrong is reported.
@@ -1714,7 +1722,13 @@ impl Evaluator<'_> {
         args: &[ast::Arg],
         mut read: impl FnMut(&ast::Arg) -> Result<Evaluated, &'static str>,
     ) -> Result<Evaluated, Diagnostic> {
-        number_function_call(callee, call, name, args)?;
+        let written_name = callee.name().unwrap_or_default();
+        BitQuery::validate_bare(callee, call, written_name)?;
+        let range = call.map_or_else(
+            || callee.syntax().text_range(),
+            |call| call.syntax().text_range(),
+        );
+        number_function_arguments(name, args, omits_argument(call, args), range)?;
         let integral_only = matches!(name, "itor" | "bitstoreal" | "bitstoshortreal");
         let need = if integral_only { INTEGRAL } else { NUMERIC };
         let mut values = Vec::with_capacity(args.len());
@@ -1754,7 +1768,7 @@ impl Evaluator<'_> {
                     .zip(real(second))
                     .map(|(first, second)| Value::Real(math_value(name, first, second))),
             ),
-            _ => unreachable!("number_function_call checked the argument count"),
+            _ => unreachable!("number_function_arguments checked the argument count"),
         })
     }
 
@@ -1860,34 +1874,28 @@ impl Evaluator<'_> {
         range: TextRange,
         want: bool,
     ) -> Evaluated {
-        if let [arg] = args {
-            // A system function has no argument of a name (IEEE 1800-2017
-            // Annex A.8.2): a named argument is not read; Icarus Verilog
-            // 13.0 and Verilator refuse the call.
-            if arg.name().is_some() {
-                return self.unsupported(
-                    arg.syntax().text_range(),
-                    format!("a named argument to `${name}`"),
-                );
-            }
-            // The comma of `(v,)` is an omitted argument beside `v` (IEEE
-            // 1800-2017 Annex A.8.2), and the query takes one: Icarus
-            // Verilog 13.0 and Verilator refuse the call.
-            if call
-                .and_then(ast::Call::args)
-                .is_some_and(|list| list.has_trailing_comma())
-            {
-                return self.error(range, format!("`${name}` takes one argument"));
-            }
-            if !self.written_expression(arg, &format!("`${name}` requires a bit-stream expression"))
-            {
-                return Evaluated::error();
-            }
+        // A system function has no argument of a name (IEEE 1800-2017
+        // Annex A.8.2): Icarus Verilog 13.0 and Verilator refuse it.
+        if let Some(named) = args
+            .first()
+            .filter(|arg| args.len() == 1 && arg.name().is_some())
+        {
+            return self.unsupported(
+                named.syntax().text_range(),
+                format!("a named argument to `${name}`"),
+            );
         }
-        let Some(evaluated) = self.one_argument(name, args, range, want) else {
+        if let Err(error) =
+            check_argument_count(name, args.len(), omits_argument(call, args), range)
+        {
+            return self.error(error.range, error.message);
+        }
+        let arg = &args[0];
+        if !self.written_expression(arg, &format!("`${name}` requires a bit-stream expression")) {
             return Evaluated::error();
-        };
-        let Some(parts) = self.bit_stream_parts(name, &args[0], &evaluated) else {
+        }
+        let evaluated = self.argument(arg, SELF, want);
+        let Some(parts) = self.bit_stream_parts(name, arg, &evaluated) else {
             return Evaluated::error();
         };
         let result_type = constant_result_type(name).expect("the type of a bit-vector query");
@@ -1911,21 +1919,12 @@ impl Evaluator<'_> {
         range: TextRange,
         want: bool,
     ) -> Evaluated {
-        let Some((value, controls)) = args.split_first() else {
-            return self.error(range, COUNTBITS_ARGUMENTS);
-        };
-        if controls.is_empty() {
-            return self.error(range, COUNTBITS_ARGUMENTS);
-        }
-        // The comma of `(v, '1,)` is an omitted argument the parser holds as
-        // a token alone.
-        if call
-            .and_then(ast::Call::args)
-            .is_some_and(|list| list.has_trailing_comma())
-            || args.iter().any(ast::Arg::is_empty)
+        if let Err(error) =
+            check_argument_count("countbits", args.len(), omits_argument(call, args), range)
         {
-            return self.error(range, "`$countbits` takes no empty argument");
+            return self.error(error.range, error.message);
         }
+        let (value, controls) = args.split_first().expect("the argument count was checked");
         for arg in args {
             if arg.name().is_some() {
                 return self.unsupported(

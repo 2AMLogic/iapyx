@@ -18,9 +18,10 @@ use super::plan::Value;
 use super::specify::{End, SpecifyConstant, Written};
 use super::{expr, Ctx, Elaborator};
 use crate::design::{
-    BinaryOp, Callee, Code, Edge, EdgeTransition, Element, ExprId, ExprKind, Loc, ObjKind,
-    ObjectId, Section, Select, SubroutineKind, TimingCheck, TimingCheckArgument as Argument,
-    TimingCheckCondition, TimingCheckEdge, TimingCheckEvent, TimingCheckKind, UnaryOp,
+    BinaryOp, Callee, CastForm, Code, Edge, EdgeTransition, Element, ExprId, ExprKind, Loc,
+    ObjKind, ObjectId, Section, Select, SubroutineKind, TimingCheck,
+    TimingCheckArgument as Argument, TimingCheckCondition, TimingCheckEdge, TimingCheckEvent,
+    TimingCheckKind, UnaryOp,
 };
 use crate::typing::system::takes_value;
 
@@ -750,6 +751,13 @@ impl Elaborator<'_> {
                     } else {
                         self.gives(*arg, systemverilog)?;
                     }
+                }
+                Ok(Gives::Value)
+            }
+            Callee::Cast(CastForm::Task) => Err(NoValue::SystemTask),
+            Callee::Cast(CastForm::Function) => {
+                for arg in args {
+                    self.gives(*arg, systemverilog)?;
                 }
                 Ok(Gives::Value)
             }

@@ -95,6 +95,9 @@ fn a_cast_to_void_calls_the_function_and_refuses_what_the_references_refuse() {
         "void'($display.foo());",
         "void'($value$plusargs(\"A\"));",
         "void'($clog2());",
+        "void'($sqrt());",
+        "void'($countones());",
+        "void'($root[2].top.k());",
     ] {
         let program = format!("{HEAD}initial {statement}\nendmodule\n");
         assert_eq!(
@@ -108,6 +111,33 @@ fn a_cast_to_void_calls_the_function_and_refuses_what_the_references_refuse() {
         for (simulator, _, version) in references() {
             let result = run(simulator);
             assert!(result.is_err(), "{statement}: {version}: {result:?}");
+        }
+    }
+}
+
+#[test]
+fn a_cast_to_void_of_value_plusargs_rejects_a_nonvariable_destination() {
+    let work = Scratch::new("iapyx-elab", "void-cast-plusargs-destination");
+    let path = work.path().join("top.sv");
+    for (index, destination) in ["42", "n + 1"].into_iter().enumerate() {
+        let program = format!(
+            "module top; int n;
+             initial void'($value$plusargs(\"X=%d\", {destination}));
+             endmodule"
+        );
+        let errors = errors_without_notes(&program, Language::SystemVerilog).unwrap();
+        assert_eq!(errors.len(), 1, "{destination}: {errors:?}");
+        fs::write(&path, &program).unwrap();
+        for (simulator, _, version) in references() {
+            let result = match simulator {
+                "iverilog" => run_iverilog(&path, work.path(), index),
+                _ => run_verilator(&path, work.path(), index),
+            };
+            assert_eq!(
+                result.is_ok(),
+                simulator == "verilator",
+                "{version}: {result:?}"
+            );
         }
     }
 }

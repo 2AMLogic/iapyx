@@ -1223,6 +1223,9 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_declaration_in_a_block_without_a_name_is_reported_wherever_it_is_written`
 - `tests/elaboration_differential.rs::a_declaration_in_a_block_without_a_name_is_refused_wherever_icarus_refuses_it`
 - `tests/elaboration.rs::a_cast_to_void_as_a_statement_is_held_as_the_call`
+- `tests/elaboration.rs::a_cast_to_void_preserves_the_function_form_of_dynamic_cast`
+- `tests/elaboration.rs::a_cast_to_void_of_value_plusargs_requires_a_writable_variable`
+- `tests/elaboration_differential/void_casts_of_calls.rs::a_cast_to_void_of_value_plusargs_rejects_a_nonvariable_destination`
 - `tests/elaboration.rs::a_cast_to_void_of_a_task_or_of_no_call_is_an_error`
 - `tests/elaboration.rs::a_cast_to_void_checks_the_entire_call_and_its_required_arguments`
 - `tests/elaboration.rs::a_cast_to_void_in_a_function_reports_the_same_error_at_each_kind_of_call_site`

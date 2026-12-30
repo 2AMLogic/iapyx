@@ -14,9 +14,9 @@ use super::hierarchical::{HierarchicalNames, Typed};
 use super::subroutine::CallSite;
 use super::{plan, Ctx, Elaborator};
 use crate::design::{
-    BinaryOp, Callee, Code, Const, Diagnostic, Element, Expr, ExprId, ExprKind, Loc, ObjectId,
-    Section, Select, Severity, SubroutineId, SubroutineKind, TimeUnit, TimingCheckKind, UnaryOp,
-    VectorKind,
+    BinaryOp, Callee, CastForm, Code, Const, Diagnostic, Element, Expr, ExprId, ExprKind, Loc,
+    ObjKind, ObjectId, Section, Select, Severity, SubroutineId, SubroutineKind, TimeUnit,
+    TimingCheckKind, UnaryOp, VectorKind,
 };
 use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::literal::{self, LiteralError, MAX_WIDTH};
@@ -281,7 +281,7 @@ impl Elaborator<'_> {
             | ExprKind::Binary { .. }
             | ExprKind::Conditional { .. }
             | ExprKind::Call {
-                callee: Callee::System(_),
+                callee: Callee::System(_) | Callee::Cast(_),
                 ..
             } => {}
             _ => return,
@@ -749,9 +749,14 @@ impl Elaborator<'_> {
             self.check_bit_query_operand(ctx, name, &args);
             self.check_system_arguments(name, &args, loc);
         }
+        let callee = match (name, site) {
+            ("cast", CallSite::Statement) => Callee::Cast(CastForm::Task),
+            ("cast", _) => Callee::Cast(CastForm::Function),
+            _ => Callee::System(name.to_owned()),
+        };
         self.builder.add_expr(Expr {
             kind: ExprKind::Call {
-                callee: Callee::System(name.to_owned()),
+                callee,
                 args: args.into_boxed_slice(),
             },
             loc,
@@ -851,7 +856,36 @@ impl Elaborator<'_> {
                 return expr;
             }
         }
-        self.written(ctx, written)
+        let expr = self.written(ctx, written);
+        if name == "value$plusargs" && position == 1 {
+            if self.is_name_reference(self.select_base(expr)) {
+                self.check_plusargs_destination_later(ctx, expr);
+            } else {
+                self.check_plusargs_destination(expr);
+            }
+        }
+        expr
+    }
+
+    /// `$value$plusargs` writes the parsed value to a variable (IEEE 1800
+    /// §21.6). A select writes its base; its indices are only read.
+    pub(super) fn check_plusargs_destination(&mut self, destination: ExprId) {
+        match self.design().expr(self.select_base(destination)).kind {
+            ExprKind::Unsupported => return,
+            ExprKind::Ref(id)
+                if self.design().object(id).kind == ObjKind::Var
+                    && !self.loop_variables.contains(&id)
+                    && !self.const_ref_formals.contains(&id) =>
+            {
+                self.check_target_selects(destination);
+                return;
+            }
+            _ => {}
+        }
+        self.refuse_call(
+            self.design().expr(destination).loc,
+            "the second argument of `$value$plusargs` must be a writable variable".to_owned(),
+        );
     }
 
     /// The name an argument that can name a scope is. A name of several
