@@ -18,9 +18,10 @@ pub struct Literal {
     pub value: Vec4,
     pub width: u32,
     pub sign: Sign,
-    /// Whether the number writes more digits than its size keeps, so the
-    /// leftmost are dropped (IEEE 1364-2005 §2.5.1). A number without a
-    /// size has none to fall short of.
+    /// Whether the number loses something to its size as the leftmost bits
+    /// are dropped (IEEE 1364-2005 §2.5.1): a whole digit, or a one of the
+    /// leftmost digit kept in part. `3'h3` loses nothing. A number without
+    /// a size has none to fall short of.
     pub truncated: bool,
 }
 
@@ -102,11 +103,19 @@ pub fn based(
     if width > MAX_WIDTH {
         return Err(LiteralError::TooWide(width));
     }
+    // A binary, octal or hexadecimal digit is written as all of its bits,
+    // the leading zeros of a `3` among them, so those alone are no loss.
+    let dropped = needed.saturating_sub(width);
+    let truncated = if base == 10 {
+        dropped > 0
+    } else {
+        dropped >= base.ilog2() || bits[..dropped as usize].contains(&Bit::One)
+    };
     Ok(Literal {
         value: digits::fit(&bits, width),
         width,
         sign,
-        truncated: needed > width,
+        truncated,
     })
 }
 
@@ -286,6 +295,18 @@ mod tests {
         assert!(truncated(Some(3), 10, "9"));
         assert!(truncated(Some(8), 10, "0300"));
         assert!(!truncated(Some(4), 10, "9"));
+        // The leading zero bits of a digit are no digit of their own, and
+        // neither are the `x` and `z` bits the size keeps a part of.
+        assert!(!truncated(Some(3), 16, "3"));
+        assert!(!truncated(Some(3), 16, "_3"));
+        assert!(!truncated(Some(1), 8, "1"));
+        assert!(!truncated(Some(5), 16, "xx"));
+        assert!(!truncated(Some(3), 16, "z"));
+        // A one that is dropped is a loss, and so is a whole digit.
+        assert!(truncated(Some(3), 16, "F"));
+        assert!(truncated(Some(5), 16, "3F"));
+        assert!(truncated(Some(4), 16, "0F"));
+        assert!(truncated(Some(3), 2, "zzzz"));
         assert!(!truncated(Some(8), 10, "0255"));
         assert!(!truncated(Some(8), 16, "FF"));
         assert!(!truncated(Some(8), 2, "x"));

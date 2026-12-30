@@ -86,6 +86,7 @@ table, under a heading that names the row: `What is not elaborated` and
 
 - `tests/elaboration_coverage.rs::literals`
 - `tests/elaboration.rs::integer_literals_take_the_size_the_base_and_the_digits_give`
+- `tests/elaboration.rs::a_literal_warns_of_dropped_digits_when_its_size_loses_one`
 - `tests/elaboration.rs::an_unsized_decimal_past_32_bits_gives_one_value_in_a_parameter_a_net_assignment_and_a_process_expression`
 - `tests/elaboration.rs::real_string_and_time_literals_take_their_values`
 - `tests/elaboration.rs::literal_values_and_sizing_survive_a_diagnostic_round_trip`
