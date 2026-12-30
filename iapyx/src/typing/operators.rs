@@ -1305,6 +1305,11 @@ impl Evaluator<'_> {
         for (i, operand) in operands.iter().enumerate() {
             let evaluated = self.concat_operand(operand, at, want);
             if evaluated.ty == DataType::Error {
+                if self.checking_parameter_reads {
+                    for remaining in &operands[i + 1..] {
+                        self.concat_operand(remaining, at, false);
+                    }
+                }
                 return Self::poison();
             }
             if evaluated.state == OperandState::Ignored {
@@ -1419,14 +1424,19 @@ impl Evaluator<'_> {
     ) -> Evaluated {
         let mut bytes = Vec::new();
         let mut known = true;
+        let checking_reads = self.checking_parameter_reads;
+        let mut failed = false;
         let rest = remaining
             .iter()
             .map(|operand| self.concat_operand(operand, at, want));
         for evaluated in prefix.into_iter().chain(rest) {
             if evaluated.ty == DataType::Error {
-                return Self::poison();
+                if !checking_reads {
+                    return Self::poison();
+                }
+                failed = true;
             }
-            if evaluated.state == OperandState::Ignored {
+            if failed || evaluated.state == OperandState::Ignored {
                 continue;
             }
             let Some(value) = evaluated.value else {
@@ -1441,6 +1451,9 @@ impl Evaluator<'_> {
                 return self.error(node.text_range(), message);
             }
             bytes.extend_from_slice(&part);
+        }
+        if failed {
+            return Self::poison();
         }
         Evaluated::new(DataType::String, known.then_some(Value::Str(bytes)))
     }

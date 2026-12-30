@@ -546,9 +546,12 @@ precision (§3.14.2, §5.8), including on retries. An overridable parameter
 with no default has the type it writes and no value. Unpacked dimensions
 give an otherwise untyped parameter an implicit logic element type even
 without a default. A value parameter with no written type, unpacked
-dimensions or default is reported as unsupported at its name, since an
-instance gives it both type and value. A localparam with no default reports
-an error at its name (§6.20.1). A value parameter requires a constant
+dimensions or default, `#(parameter U)`, has neither a type nor a value
+until an instance overrides it (§6.20.1): its name is the scope's, bound to
+the error type, and each read of it, of its value as of its type, reports
+at the name that an instance gives it both. The elaborator gives it the type
+and the value of the override, and reports the instance that gives it none.
+A localparam with no default reports an error at its name (§6.20.1). A value parameter requires a constant
 expression as its default, and a type parameter requires a data type
 (§6.20.2, §6.20.3). A type parameter takes no unpacked dimensions after
 its name (§A.2.4): one is reported where it is written, in a header, in a

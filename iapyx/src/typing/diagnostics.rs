@@ -25,6 +25,11 @@ pub struct Diagnostics {
     /// The errors that report a name declared twice in one scope, each one
     /// of `errors` as well.
     declared_twice: Vec<Diagnostic>,
+    /// The errors that report a read of a parameter port with neither a type
+    /// nor a default value, each one of `errors` as well.
+    undetermined: Vec<Diagnostic>,
+    /// How often such a read was met, a repeated one included.
+    undetermined_met: usize,
     unsupported: Vec<Diagnostic>,
 }
 
@@ -54,6 +59,27 @@ impl Diagnostics {
         self.declared_twice.contains(error)
     }
 
+    /// Reports a read of a parameter port with neither a type nor a default
+    /// value. One read is one error however often it is evaluated.
+    pub(super) fn undetermined_read(&mut self, range: TextRange, message: String) {
+        self.undetermined_met += 1;
+        let diagnostic = Diagnostic::error(range, message);
+        if !self.undetermined.contains(&diagnostic) {
+            self.errors.push(diagnostic.clone());
+            self.undetermined.push(diagnostic);
+        }
+    }
+
+    /// Whether `error` was reported by [`Self::undetermined_read`].
+    pub(super) fn is_undetermined_read(&self, error: &Diagnostic) -> bool {
+        self.undetermined.contains(error)
+    }
+
+    /// How often such a read has been met so far.
+    pub(super) fn undetermined_met(&self) -> usize {
+        self.undetermined_met
+    }
+
     pub(super) fn runtime_value_error(&mut self, range: TextRange, message: String) {
         self.error(range, message);
         self.runtime_value_errors += 1;
@@ -81,9 +107,11 @@ impl Diagnostics {
         !(self.errors.is_empty() && self.unsupported.is_empty())
     }
 
-    /// How many diagnostics of either kind are held.
+    /// How many errors evaluation has encountered, including repeated reads.
     pub(crate) fn error_count(&self) -> usize {
-        self.errors.len() + self.unsupported.len()
+        self.errors.len()
+            + self.unsupported.len()
+            + (self.undetermined_met - self.undetermined.len())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -128,13 +156,30 @@ impl Diagnostics {
         render_all(&ordered, file, source, lines)
     }
 
+    /// Keep only the resolved parameter reads from a diagnostic type check.
+    pub(super) fn extend_undetermined(&mut self, other: Diagnostics) {
+        for read in other.undetermined {
+            self.undetermined_read(read.range, read.message);
+        }
+    }
+
     /// Adds every diagnostic of `other` to this list.
     pub fn extend(&mut self, mut other: Diagnostics) {
         self.evaluation_limited |= other.evaluation_limited;
         self.encountered_syntax_error |= other.encountered_syntax_error;
         self.runtime_value_errors += other.runtime_value_errors;
+        // Each evaluation fails independently, but two evaluations of the
+        // same source read share a diagnostic in the combined list.
+        other
+            .errors
+            .retain(|error| !self.is_undetermined_read(error));
+        other
+            .undetermined
+            .retain(|error| !self.is_undetermined_read(error));
         self.errors.append(&mut other.errors);
         self.declared_twice.append(&mut other.declared_twice);
+        self.undetermined.append(&mut other.undetermined);
+        self.undetermined_met += other.undetermined_met;
         self.unsupported.append(&mut other.unsupported);
     }
 }

@@ -991,6 +991,9 @@ impl Evaluator<'_> {
                         ),
                     ));
                 }
+                Index::Broken if this.checking_parameter_reads => {
+                    return Ok(ResolvedKey::UnknownIndex(element));
+                }
                 Index::Broken => return Err(Self::poison()),
             };
             let Some(position) = range.position(number) else {
@@ -1174,6 +1177,10 @@ impl Evaluator<'_> {
             }
             let stored = match self.assoc_key(&key, array, true, true) {
                 Ok(key) => key,
+                Err(_) if self.checking_parameter_reads => {
+                    self.pattern_value(item, element, false);
+                    continue;
+                }
                 Err(reported) => return reported,
             };
             let Some(stored) = stored else {
@@ -1377,6 +1384,10 @@ impl Evaluator<'_> {
                 Key::Expression(key) => {
                     let (slot, ty) = match resolve(self, &key, &keyed.named)? {
                         ResolvedKey::Slot(slot, ty) => (slot, ty),
+                        ResolvedKey::UnknownIndex(element) => {
+                            self.pattern_value(item, element, false);
+                            continue;
+                        }
                         ResolvedKey::Type(ty) => {
                             keyed.typed.push((ty, item));
                             continue;
@@ -1975,6 +1986,16 @@ impl Evaluator<'_> {
     /// element or member and gives it a value part by part (IEEE 1800-2017
     /// §10.9.2).
     fn value_for(&mut self, value: &ast::Expr, ty: &DataType, want: bool) -> Evaluated {
+        // When checking an already failed initializer, the destination still
+        // supplies this entry's type. Its siblings can be checked in theirs.
+        let evaluated = self.pattern_entry(value, ty, want);
+        if self.checking_parameter_reads && !want && evaluated.ty == DataType::Error {
+            return Evaluated::new(ty.clone(), None);
+        }
+        evaluated
+    }
+
+    fn pattern_entry(&mut self, value: &ast::Expr, ty: &DataType, want: bool) -> Evaluated {
         if let Some(inner) = value.node() {
             if let Some(evaluated) =
                 self.assignment_pattern_in(inner, Some(ty), want, self.pattern_origin)
@@ -2094,6 +2115,8 @@ fn type_key_range(item: &ast::PatternItem) -> TextRange {
 
 enum ResolvedKey<'a> {
     Slot(usize, &'a DataType),
+    /// An unreadable array index still has an element type for its value.
+    UnknownIndex(&'a DataType),
     Type(DataType),
 }
 

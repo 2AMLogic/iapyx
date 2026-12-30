@@ -208,12 +208,9 @@ const PROBES: [Probe; 19] = [
 
 /// A construct a row lists as not done that stands in the header of a
 /// module (IEEE 1364-2005 §12.2.1; IEEE 1800-2017 §A.1.3.1): `source` is
-/// the `#( ... )` and the `( ... )` of a module whose body is empty.
-const HEADER_PROBES: [Probe; 1] = [Probe {
-    section: "§12.2.1, §3.11; §A.1.3.1, §6.20.2, §6.20.3",
-    construct: "a parameter port with neither a type nor a default value",
-    source: "#(parameter U)",
-}];
+/// the `#( ... )` and the `( ... )` of a module whose body is empty. No row
+/// lists one at present.
+const HEADER_PROBES: [Probe; 0] = [];
 
 #[test]
 fn every_row_of_the_coverage_table_names_what_reads_it_and_a_test_that_shows_it() {
@@ -338,10 +335,16 @@ fn every_construct_a_row_lists_as_not_done_is_reported_where_it_is_written() {
                 unsupported_of(probe.source)
             };
             let Some(place) = reported else {
+                // A header probe is read by `unsupported_of_header` alone:
+                // the reader of a body does not parse a `#( ... )` list.
+                let messages = if in_header {
+                    "the header reports no unsupported construct".to_owned()
+                } else {
+                    format!("{:?}", diagnostics_of(probe.source).messages())
+                };
                 problems.push(format!(
-                    "{section}: `{construct}` is not reported as unsupported: `{}{:?}`",
-                    probe.source,
-                    diagnostics_of(probe.source).messages()
+                    "{section}: `{construct}` is not reported as unsupported: `{}` {messages}",
+                    probe.source
                 ));
                 continue;
             };

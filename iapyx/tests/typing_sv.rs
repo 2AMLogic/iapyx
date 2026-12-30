@@ -18758,12 +18758,10 @@ fn parameter_ports_report_what_breaks_a_rule_where_it_is_written() {
     // A parameter of a header without a default has the type it writes and
     // no value: a default that reads it is not a constant expression, and
     // the type still answers a query. A type parameter without a default
-    // is bound by its name as before. A value parameter with no type
-    // either has no type before an instance gives it a value: that is
-    // reported at its name, and its name is still the scope's.
-    let (scope, diagnostics, source) = header_reporting(
-        "#(parameter int N, parameter logic [7:0] V, parameter U, parameter type T, T2, \
-         parameter signed S, parameter U2 = 8)",
+    // is bound by its name as before. A value parameter that writes no type
+    // either is `a_parameter_port_with_neither_a_type_nor_a_default_value`.
+    let (scope, diagnostics, _source) = header_reporting(
+        "#(parameter int N, parameter logic [7:0] V, parameter type T, T2, parameter U2 = 8)",
         "",
     );
     assert!(
@@ -18771,24 +18769,13 @@ fn parameter_ports_report_what_breaks_a_rule_where_it_is_written() {
         "{:?}",
         diagnostics.messages()
     );
-    let unsupported = diagnostics.unsupported_constructs();
-    assert_eq!(unsupported.len(), 2, "{:?}", diagnostics.messages());
-    for (report, name) in unsupported.iter().zip(["U, parameter type", "S,"]) {
-        assert_eq!(report.range.start.as_usize(), source.find(name).unwrap());
-        assert!(
-            report
-                .message
-                .contains("a parameter port with neither a type nor a default value"),
-            "{}",
-            report.message
-        );
-    }
+    assert!(diagnostics.unsupported_constructs().is_empty());
     assert_eq!(scope.get("N"), Some(&Binding::variable(DataType::int())));
     assert_eq!(
         scope.get("V"),
         Some(&Binding::variable(DataType::vector(8, Sign::Unsigned)))
     );
-    for name in ["U", "S", "T", "T2"] {
+    for name in ["T", "T2"] {
         assert!(scope.get(name).unwrap().value().is_none(), "{name}");
     }
     assert_eq!(eval_sv(&scope, "$bits(N)").to_i128(), Some(32));
@@ -18812,6 +18799,141 @@ fn parameter_ports_report_what_breaks_a_rule_where_it_is_written() {
     let errors = diagnostics.errors();
     assert_eq!(errors.len(), 1, "{:?}", diagnostics.messages());
     assert_eq!(errors[0].range.start.as_usize(), source.rfind("U").unwrap());
+}
+
+/// A parameter port with neither a type nor a default value, `#(parameter U)`,
+/// declares its name in the scope with no value, and no type until an
+/// instance overrides it (IEEE 1800-2017 §A.1.3.1, §6.20.1): the declaration
+/// reports nothing, and each read of the name, of its value as of its type,
+/// is an error at the name, in a default of the list, in a function a
+/// default calls and in the body. A signing alone makes it the same
+/// parameter, a name alone after one continues it, and a name twice is
+/// reported at the second with the first binding standing. Verilator 5.054
+/// refuses the instance that gives such a parameter no value, and reads the
+/// read of it as `` variable isn't const ``; Icarus Verilog 13.0 refuses the
+/// instance alone.
+#[test]
+fn a_parameter_port_with_neither_a_type_nor_a_default_value() {
+    let said = |name: &str| {
+        format!(
+            "`{name}` is a parameter port with neither a type nor a default value: an instance \
+             gives it its type and its value, and neither is known here"
+        )
+    };
+    let (scope, diagnostics, source) = header_reporting(
+        "#(parameter U, parameter W = U + 1, parameter int B = $bits(U), parameter signed S, V, \
+         parameter int SW = $bits(S), parameter U2 = 8)",
+        "localparam int L = U; localparam int L2 = U2 + V;",
+    );
+    assert!(diagnostics.unsupported_constructs().is_empty(), "{source}");
+    // The declarations report nothing; each read, in a default of the list
+    // and in the body, is one error at the name it reads.
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 5, "{source}: {:?}", diagnostics.messages());
+    for (error, (at, name)) in errors.iter().zip([
+        ("U + 1", "U"),
+        ("$bits(U)", "U"),
+        ("$bits(S)", "S"),
+        ("L = U", "U"),
+        ("U2 + V", "V"),
+    ]) {
+        assert_eq!(
+            error.range.start.as_usize(),
+            source.find(at).unwrap() + at.find(name).unwrap(),
+            "{at}: {}",
+            error.message
+        );
+        assert_eq!(error.range.len(), 1);
+        assert_eq!(error.message, said(name));
+    }
+    for name in ["U", "S", "V"] {
+        assert_eq!(
+            scope.get(name),
+            Some(&Binding::variable(DataType::Error)),
+            "{name}"
+        );
+    }
+    for name in ["W", "B", "SW", "L", "L2"] {
+        assert!(scope.get(name).is_none(), "{name}");
+    }
+    assert_eq!(
+        scope.get("U2"),
+        Some(&Binding::constant(
+            DataType::vector(32, Sign::Signed),
+            eval_sv(&scope, "8")
+        ))
+    );
+    // V continues the declaration of S, a signing alone.
+    for (text, name) in [
+        ("U + 1", "U"),
+        ("$bits(U)", "U"),
+        ("U", "U"),
+        ("U[0]", "U"),
+        ("$bits(S)", "S"),
+        ("S + 1", "S"),
+        ("$bits(V)", "V"),
+        ("U2[U]", "U"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, text, &mut diagnostics).is_none(),
+            "{text}"
+        );
+        assert_eq!(
+            diagnostics.errors().len(),
+            1,
+            "{text}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(diagnostics.errors()[0].message, said(name), "{text}");
+    }
+    assert_eq!(eval_sv(&scope, "U2 + 1").to_i128(), Some(9));
+    assert_eq!(eval_sv(&scope, "$bits(U2)").to_i128(), Some(32));
+
+    // Each read of the name is one error at the name, where a default of the
+    // list writes it, in a statement that runs and in one that does not.
+    for (header, declarations, at) in [
+        ("#(parameter U, parameter W = U + 1)", "", "U + 1"),
+        ("#(parameter U, parameter int B = $bits(U))", "", "$bits(U"),
+        (
+            "#(parameter U, parameter W = f())",
+            "function automatic int f(); return U + 1; endfunction",
+            "return U",
+        ),
+        (
+            "#(parameter U, parameter int W = g())",
+            "function automatic int g(); if (0) return U; return 2; endfunction",
+            "return U",
+        ),
+    ] {
+        let (scope, diagnostics, source) = header_reporting(header, declarations);
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert_eq!(
+            errors[0].range.start.as_usize(),
+            source.find(at).unwrap() + at.find('U').unwrap(),
+            "{source}"
+        );
+        assert_eq!(
+            errors[0].range.end.as_usize() - errors[0].range.start.as_usize(),
+            1
+        );
+        assert_eq!(errors[0].message, said("U"), "{source}");
+        assert!(
+            scope.get("W").is_none() && scope.get("B").is_none(),
+            "{source}"
+        );
+    }
+    // A name twice is reported at the second, and the first, with neither a
+    // type nor a default, stands: its read is still the parameter's error.
+    let (scope, diagnostics, source) = header_reporting("#(parameter U, parameter U = 8)", "");
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+    assert_eq!(errors[0].range.start.as_usize(), source.rfind("U").unwrap());
+    assert_eq!(errors[0].message, "`U` is declared twice in this scope");
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "U", &mut diagnostics).is_none());
+    assert_eq!(diagnostics.messages(), vec![said("U")]);
 }
 
 /// A module whose header has no port list, a header of names or an empty
@@ -31417,4 +31539,294 @@ fn a_method_of_a_type_that_has_none_is_an_error_wherever_it_is_called() {
             );
         }
     }
+}
+
+/// Each read of a parameter port with neither a type nor a default value is
+/// reported at its own name: after another such read, in a select of one, in
+/// every statement of a function and in a function declared before a later
+/// such port. A second declaration is reported whatever its default reads,
+/// and a type default that reads one leaves its name unbound.
+#[test]
+fn each_read_of_an_undetermined_parameter_port_is_reported_at_its_name() {
+    for (header, declarations, expected) in [
+        (
+            "#(parameter U, parameter V, parameter W = U[V])",
+            "",
+            &[("U[V", "U"), ("V])", "V")][..],
+        ),
+        (
+            "#(parameter U, parameter W = U[0])",
+            "",
+            &[("U[0]", "U")][..],
+        ),
+        (
+            "#(parameter U, parameter V, parameter W = f())",
+            "function automatic int f(); if (0) return U; return U[V]; endfunction",
+            &[("U; return", "U"), ("U[V", "U"), ("V];", "V")][..],
+        ),
+        (
+            "#(parameter W = f(), parameter U)",
+            "function automatic int f(); return $bits(U); endfunction",
+            &[("U); end", "U")][..],
+        ),
+        (
+            "#(parameter U, localparam type T = type(U))",
+            "",
+            &[("U))", "U")][..],
+        ),
+    ] {
+        let (scope, diagnostics, source) = header_reporting(header, declarations);
+        let errors = diagnostics.errors();
+        assert_eq!(
+            errors.len(),
+            expected.len(),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        for (error, (at, name)) in errors.iter().zip(expected) {
+            assert_eq!(
+                error.range.start.as_usize(),
+                source.find(at).unwrap(),
+                "{source}: {}",
+                error.message
+            );
+            assert_eq!(error.range.len(), 1, "{source}");
+            assert!(
+                error.message.starts_with(&format!(
+                    "`{name}` is a parameter port with neither a type nor a default value"
+                )),
+                "{source}: {}",
+                error.message
+            );
+        }
+        assert!(
+            scope.get("W").is_none() && scope.get("T").is_none(),
+            "{source}"
+        );
+    }
+
+    // An operand that fails hides none of the others, an error that ends
+    // the walk of a body keeps the reads before it, and a type default that
+    // reads the port in a called function stays unbound.
+    let reads_u = "function automatic int f(); return U; endfunction";
+    for (header, declarations, expected) in [
+        (
+            "#(parameter U, parameter V, parameter W = {U, V})",
+            "",
+            &["U, V}", "V})"][..],
+        ),
+        (
+            "#(parameter U, parameter V, parameter W = f(U, V))",
+            "function automatic int f(int a, int b); return a + b; endfunction",
+            &["U, V))", "V))"][..],
+        ),
+        (
+            "#(parameter U, parameter V, localparam type T = logic [U:V])",
+            "",
+            &["U:V", "V]"][..],
+        ),
+        (
+            "#(parameter U, parameter int W = f())",
+            "int v;\nfunction automatic int f(); if (0) return U; return v; endfunction",
+            &["U; return", "v; endfunction"][..],
+        ),
+        (
+            "#(parameter U, localparam type T = logic [f():0])",
+            reads_u,
+            &["U; endfunction"][..],
+        ),
+        (
+            "#(parameter U, parameter W = f(), localparam type T = logic [f():0])",
+            reads_u,
+            &["U; endfunction"][..],
+        ),
+    ] {
+        let (scope, diagnostics, source) = header_reporting(header, declarations);
+        let starts: Vec<_> = diagnostics
+            .all()
+            .iter()
+            .map(|error| error.range.start.as_usize())
+            .collect();
+        let expected: Vec<_> = expected.iter().map(|at| source.find(at).unwrap()).collect();
+        assert_eq!(starts, expected, "{source}: {:?}", diagnostics.messages());
+        assert!(
+            scope.get("W").is_none() && scope.get("T").is_none(),
+            "{source}"
+        );
+    }
+
+    let (scope, diagnostics, source) = header_reporting("#(parameter U, parameter U = U + 1)", "");
+    let mut starts: Vec<_> = diagnostics
+        .errors()
+        .iter()
+        .map(|error| error.range.start.as_usize())
+        .collect();
+    starts.sort_unstable();
+    assert_eq!(
+        starts,
+        [source.find("U = U").unwrap(), source.find("U + 1").unwrap()],
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(scope.get("U"), Some(&Binding::variable(DataType::Error)));
+}
+
+#[test]
+fn undetermined_parameter_reads_in_patterns_and_calls() {
+    let field = "typedef struct packed { int U; } S;
+                 function automatic int f(input S s); return s.U; endfunction";
+    for (header, body, reads) in [
+        (
+            "#(parameter U, parameter V, parameter W = f('{U:V}))",
+            field,
+            &["V})"][..],
+        ),
+        (
+            "#(parameter U, parameter V, parameter int W[2] = '{U,V})",
+            "",
+            &["U,V}", "V})"][..],
+        ),
+        (
+            "#(parameter U, parameter V, parameter W = {U, f()})",
+            "function automatic int f(); return V; endfunction",
+            &["U, f()", "V; endfunction"][..],
+        ),
+        (
+            "#(parameter U, parameter V, parameter int W[2] = '{0:U, 1:V})",
+            "",
+            &["U, 1:", "V})"][..],
+        ),
+        (
+            "#(parameter U, parameter V, parameter int W[2] = '{U:V, default:0})",
+            "",
+            &["U:V", "V, default"][..],
+        ),
+        (
+            "#(parameter U, parameter V, parameter W = U + f())",
+            "function automatic int f(); return V; endfunction",
+            &["U +", "V; endfunction"][..],
+        ),
+        (
+            "#(parameter U, parameter V, parameter W = f(U))",
+            "function automatic int f(input int a, input int b = V); return a+b; endfunction",
+            &["U))", "V);"][..],
+        ),
+        (
+            "#(parameter U, parameter V, parameter W = {U, $bits(f())})",
+            "function automatic int f(); return V; endfunction",
+            &["U, $bits"][..],
+        ),
+        (
+            "#(parameter U, parameter V, parameter W = {U{V}})",
+            "",
+            &["U{", "V}})"][..],
+        ),
+        (
+            "#(parameter U, parameter V, parameter W = U inside {V})",
+            "",
+            &["U inside", "V})"][..],
+        ),
+        (
+            "#(parameter U, parameter V, parameter W = {U, $bits(f())})",
+            "function automatic string f(); return V; endfunction",
+            &["U, $bits", "V; endfunction"][..],
+        ),
+        (
+            "#(parameter U, parameter V, parameter int [U:0] W = V)",
+            "",
+            &["U:0", "V)"][..],
+        ),
+    ] {
+        let (scope, diagnostics, source) = header_reporting(header, body);
+        let expected: Vec<_> = reads
+            .iter()
+            .map(|read| source.find(read).unwrap())
+            .collect();
+        let actual: Vec<_> = diagnostics
+            .all()
+            .iter()
+            .map(|error| {
+                assert_eq!(error.range.len(), 1, "{source}: {error:?}");
+                assert!(
+                    error.message.contains("neither a type nor a default value"),
+                    "{source}: {error:?}"
+                );
+                error.range.start.as_usize()
+            })
+            .collect();
+        assert_eq!(actual, expected, "{source}: {:?}", diagnostics.messages());
+        assert!(scope.get("W").is_none(), "{source}");
+    }
+
+    let (scope, diagnostics, _) = header_reporting(
+        "#(parameter U, parameter V = 7, parameter W = f('{U:V}))",
+        field,
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+    assert_eq!(eval_sv(&scope, "W").to_i128(), Some(7));
+}
+
+#[test]
+fn a_variable_read_in_a_function_keeps_later_undetermined_parameter_reads() {
+    let (scope, diagnostics, source) = header_reporting(
+        "#(parameter U, parameter int W = f())",
+        "int v; function automatic int f(); if (0) return v; return U; endfunction",
+    );
+    let errors = diagnostics.all();
+    assert_eq!(errors.len(), 2, "{source}: {:?}", diagnostics.messages());
+    for (error, at, message) in [
+        (errors[0], "v; return", "`v` is a variable"),
+        (errors[1], "U; endfunction", "`U` is a parameter port"),
+    ] {
+        assert_eq!(error.range.start.as_usize(), source.find(at).unwrap());
+        assert_eq!(error.range.len(), 1);
+        assert!(error.message.starts_with(message), "{error:?}");
+    }
+    assert!(scope.get("W").is_none());
+}
+
+#[test]
+fn a_module_body_reads_every_undetermined_parameter_port_of_a_declaration() {
+    for (body, reads) in [
+        ("int x = {U, V};", &["U, V}", "V};"][..]),
+        ("int x = {U{V}};", &["U{", "V}};"][..]),
+        ("localparam W = U inside {V};", &["U inside", "V};"][..]),
+        // A failed queue bound is not an omitted one: the type, its value
+        // and what reads that value stay unknown.
+        (
+            "localparam struct { int q[$:U]; } A = '{q:'{1,2}}; localparam W = A.q.size();",
+            &["U]"][..],
+        ),
+    ] {
+        let (scope, diagnostics, source) = header_reporting("#(parameter U, parameter V)", body);
+        let actual: Vec<_> = diagnostics
+            .all()
+            .iter()
+            .filter(|error| error.message.contains("neither a type nor a default value"))
+            .map(|error| error.range.start.as_usize())
+            .collect();
+        let expected: Vec<_> = reads
+            .iter()
+            .map(|read| source.find(read).unwrap())
+            .collect();
+        assert_eq!(actual, expected, "{source}: {:?}", diagnostics.messages());
+        assert!(scope.get("W").is_none(), "{source}");
+    }
+}
+
+#[test]
+fn repeated_calls_report_a_read_in_a_formal_range_once() {
+    let (scope, diagnostics, source) = header_reporting(
+        "#(parameter U, parameter int A = f(0), parameter int W = f(0))",
+        "function automatic int f; input x; reg [U:0] x; return $bits(x); endfunction",
+    );
+    let errors = diagnostics.all();
+    assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+    assert_eq!(
+        errors[0].range.start.as_usize(),
+        source.find("U:0").unwrap()
+    );
+    assert_eq!(errors[0].range.len(), 1);
+    assert!(errors[0].message.starts_with("`U` is a parameter port"));
+    assert!(scope.get("A").is_none() && scope.get("W").is_none());
 }

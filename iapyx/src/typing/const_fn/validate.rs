@@ -9,6 +9,7 @@ use iapyx_syntax::{SyntaxElement, SyntaxKind::*, SyntaxNode};
 use crate::body_rules::{self, Body, Refusal, Refusals, Rule, Timing};
 use crate::typing::data_type::DataType;
 use crate::typing::declaration::{declares_enum, enum_member_names, name_range};
+use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::SkippedReads;
 use crate::typing::methods::{dotted_method_name, writing_method, ArrayMethod, EnumMethod};
 use crate::typing::scope::{identifier_key, Binding, ConstantName, FunctionScope, Resolver};
@@ -20,6 +21,38 @@ pub(super) enum BodyError {
     /// declaration. An elaborator that declares the scope itself reports
     /// the name as well.
     DeclaredTwice(TextRange, String),
+    UndeterminedRead(TextRange, String),
+    /// Independent errors collected by a body walk or a nested evaluation.
+    Reported(Box<Diagnostics>),
+}
+
+impl BodyError {
+    pub(super) fn range(&self) -> TextRange {
+        match self {
+            Self::Invalid(range, _)
+            | Self::DeclaredTwice(range, _)
+            | Self::VariableRead(range, _)
+            | Self::UndeterminedRead(range, _) => *range,
+            Self::Reported(diagnostics) => {
+                let errors = diagnostics.all();
+                errors
+                    .iter()
+                    .find(|error| !diagnostics.is_undetermined_read(error))
+                    .unwrap_or(&errors[0])
+                    .range
+            }
+        }
+    }
+
+    pub(super) fn report(self, diagnostics: &mut Diagnostics) {
+        match self {
+            Self::Invalid(range, message) => diagnostics.error(range, message),
+            Self::DeclaredTwice(range, message) => diagnostics.declared_twice_error(range, message),
+            Self::VariableRead(range, message) => diagnostics.runtime_value_error(range, message),
+            Self::UndeterminedRead(range, message) => diagnostics.undetermined_read(range, message),
+            Self::Reported(other) => diagnostics.extend(*other),
+        }
+    }
 }
 
 impl From<(TextRange, String)> for BodyError {
@@ -218,6 +251,38 @@ impl<'a> WalkSite<'a> {
     }
 }
 
+/// Keep the primary failure that controls a retry and every independent
+/// read of a port awaiting an override. A name error does not change scope.
+#[derive(Default)]
+struct ReadErrors {
+    has_primary: bool,
+    diagnostics: Diagnostics,
+}
+
+impl ReadErrors {
+    fn record(&mut self, checked: Result<(), BodyError>) {
+        if let Err(error) = checked {
+            if !matches!(error, BodyError::UndeterminedRead(..)) {
+                if self.has_primary {
+                    return;
+                }
+                self.has_primary = true;
+            }
+            error.report(&mut self.diagnostics);
+        }
+    }
+
+    fn finish<T>(mut self, walked: Result<T, BodyError>) -> Result<T, BodyError> {
+        if self.diagnostics.is_empty() {
+            return walked;
+        }
+        if let Err(error) = walked {
+            self.record(Err(error));
+        }
+        Err(BodyError::Reported(Box::new(self.diagnostics)))
+    }
+}
+
 /// Check constant reads, descending into conditionals that were only typed.
 pub(super) fn constant_expression(
     node: &SyntaxNode,
@@ -383,14 +448,8 @@ fn referenced_bodies(
         });
         if let Some((reads, path)) = &body {
             if let Some(diagnostics) = reads.probe_diagnostics(path) {
-                if let Some(error) = diagnostics.errors().first() {
-                    return Err(if diagnostics.is_declared_twice(error) {
-                        BodyError::DeclaredTwice(error.range, error.message.clone())
-                    } else if diagnostics.failed_constant_probe() {
-                        BodyError::Invalid(error.range, error.message.clone())
-                    } else {
-                        BodyError::VariableRead(error.range, error.message.clone())
-                    });
+                if diagnostics.has_errors() {
+                    return Err(BodyError::Reported(Box::new(diagnostics.clone())));
                 }
             }
         }
@@ -611,12 +670,26 @@ fn function_body(
 }
 
 fn walk(
+    pending: Vec<Visit>,
+    locals: Vec<(String, Local)>,
+    scope: &dyn Resolver,
+    site: WalkSite<'_>,
+    calls: Option<&mut Vec<ReferencedCall>>,
+    refusals: Option<&Refusals>,
+) -> Result<DisableTargets, BodyError> {
+    let mut errors = ReadErrors::default();
+    let walked = walk_on(pending, locals, scope, site, calls, refusals, &mut errors);
+    errors.finish(walked)
+}
+
+fn walk_on(
     mut pending: Vec<Visit>,
     mut locals: Vec<(String, Local)>,
     scope: &dyn Resolver,
     site: WalkSite<'_>,
     mut calls: Option<&mut Vec<ReferencedCall>>,
     refusals: Option<&Refusals>,
+    errors: &mut ReadErrors,
 ) -> Result<DisableTargets, BodyError> {
     let at_site = matches!(site, WalkSite::Expression(_));
     let mut disable_targets = DisableTargets::new();
@@ -742,7 +815,7 @@ fn walk(
                     } else {
                         Access::Write
                     };
-                    check_path(&path, access, &locals, scope, at_site)?;
+                    errors.record(check_path(&path, access, &locals, scope, at_site));
                     pending.extend(
                         path.child_nodes(SELECT)
                             .map(|select| Visit::Node(select, site.select_access(access))),
@@ -762,12 +835,15 @@ fn walk(
                 let path = ast::PathExpr::from_syntax(node.clone());
                 access = path_access(&node, access, scope);
                 if !site.names_checked() {
-                    check_named(&path, access, &locals, scope, at_site, calls.is_some())?;
+                    let checked =
+                        check_named(&path, access, &locals, scope, at_site, calls.is_some());
+                    errors.record(checked);
                 }
             }
             LVALUE => {
                 if let Some(path) = node.child_node(PATH_EXPR) {
-                    check_path(&path, Access::Write, &locals, scope, at_site)?;
+                    let checked = check_path(&path, Access::Write, &locals, scope, at_site);
+                    errors.record(checked);
                 }
             }
             _ => {}
@@ -843,6 +919,7 @@ fn walk(
                 &mut pending,
                 &mut operands,
                 calls.as_deref_mut(),
+                errors,
             )?,
             PATTERN_ITEM => {
                 // The target type decides whether a bare key reads an index
@@ -866,7 +943,8 @@ fn walk(
                 for child in node.children() {
                     if child.kind() == PATH_EXPR {
                         if !site.names_checked() {
-                            check_type_name(&child, access, &locals, scope, at_site)?;
+                            let checked = check_type_name(&child, access, &locals, scope, at_site);
+                            errors.record(checked);
                         }
                     } else {
                         pending.push(Visit::Node(child, access));
@@ -1228,6 +1306,7 @@ fn call_children(
     pending: &mut Vec<Visit>,
     operands: &mut Vec<TextRange>,
     calls: Option<&mut Vec<ReferencedCall>>,
+    errors: &mut ReadErrors,
 ) -> Result<(), BodyError> {
     let Some(callee) = call.callee() else {
         return Ok(());
@@ -1256,13 +1335,13 @@ fn call_children(
             _ => (Access::Write, site.select_access(Access::Write)),
         };
         if !site.names_checked() {
-            check_path(
+            errors.record(check_path(
                 callee.syntax(),
                 access,
                 locals,
                 scope,
                 matches!(site, WalkSite::Expression(_)),
-            )?;
+            ));
         }
         // Receiver selects have the same restrictions as an ordinary path.
         pending.extend(callee.selects().map(|node| Visit::Node(node, select)));
@@ -1512,6 +1591,10 @@ fn check_name(
     } else if local.is_some() {
         return Ok(());
     } else if let Some(message) = scope.reference_error(name, node.text_range()) {
+        if message == crate::typing::expr::undetermined_parameter_read(name) {
+            let at = crate::typing::expr::path_name_range(node);
+            return Err(BodyError::UndeterminedRead(at, message));
+        }
         message
     } else {
         match scope.constant_name(name) {

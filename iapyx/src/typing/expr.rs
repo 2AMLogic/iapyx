@@ -478,6 +478,19 @@ pub(super) fn variable_read(name: &str) -> String {
     format!("`{name}` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums")
 }
 
+/// The error of reading a parameter port that writes neither a type nor a
+/// default value (IEEE 1800-2017 §A.1.3.1, §6.20.1): an instance gives it
+/// its type and its value, and the flat scope sees no instance.
+pub(super) fn undetermined_parameter_read(name: &str) -> String {
+    format!("`{name}` is a parameter port with neither a type nor a default value: an instance gives it its type and its value, and neither is known here")
+}
+
+pub(super) fn path_name_range(node: &SyntaxNode) -> TextRange {
+    node.child_node(SyntaxKind::PATH_NAME)
+        .and_then(|name| name.first_token())
+        .map_or(node.text_range(), |token| token.text_range())
+}
+
 pub(crate) fn specparam_read(name: &str) -> String {
     format!("`{name}` is a specparam: its value is unavailable in this constant expression")
 }
@@ -1182,11 +1195,24 @@ impl Evaluator<'_> {
     ) -> Evaluated {
         let node = path.syntax();
         let names = self.path_binding_names(node, before);
-        if let Some(message) = names
-            .first()
-            .and_then(|name| self.scope.reference_error(name, node.text_range()))
-        {
-            return self.error(node.text_range(), message);
+        if let Some((name, message)) = names.first().and_then(|name| {
+            let message = self.scope.reference_error(name, node.text_range())?;
+            Some((*name, message))
+        }) {
+            if message != undetermined_parameter_read(name) {
+                return self.error(node.text_range(), message);
+            }
+            self.diags.undetermined_read(path_name_range(node), message);
+            // The receiver's type is unknown. The index expressions still
+            // resolve their own names, including calls in those expressions.
+            for index in path.selects().flat_map(|select| ast::exprs(&select)) {
+                if self.checking_parameter_reads {
+                    self.eval(&index, SELF, false);
+                } else {
+                    self.check_parameter_reads(&index, None, want);
+                }
+            }
+            return Self::poison();
         }
         if let Some(error) = self.hierarchical_constant_reference(node) {
             return error;

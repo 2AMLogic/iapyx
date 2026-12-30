@@ -993,9 +993,13 @@ impl Evaluator<'_> {
             return Some(ArrayDimension::Any);
         }
         if dimension.is_queue() {
+            let met = self.diags.undetermined_met();
             let bound = match dimension.queue_bound() {
                 Some(bound) => match self.index(&bound) {
                     Index::Known { number, .. } => Some(number),
+                    // A bound an instance is to give is not an omitted
+                    // one: the type is as unknown as its bound.
+                    _ if self.diags.undetermined_met() != met => return None,
                     _ => {
                         self.diags.error(
                             bound.text_range(),
@@ -1424,9 +1428,15 @@ impl Evaluator<'_> {
                 .error(value.text_range(), "a type parameter requires a data type");
             return None;
         }
-        Some(Binding::Type(
-            self.type_in(&value).unwrap_or(DataType::Error),
-        ))
+        let met = self.diags.undetermined_met();
+        let ty = self.type_in(&value).unwrap_or(DataType::Error);
+        // As a value default does, one that reads a parameter port with
+        // neither a type nor a default value, itself or in a function it
+        // calls, leaves its name unbound.
+        if self.diags.undetermined_met() > met {
+            return None;
+        }
+        Some(Binding::Type(ty))
     }
 
     /// The value parameter one assignment of a parameter declaration
@@ -1434,10 +1444,12 @@ impl Evaluator<'_> {
     /// in the type of its value (IEEE 1364-2005 §3.11; IEEE 1800-2017
     /// §6.20.2). A parameter of a header's list may have no default
     /// (§A.1.3.1, §6.20.1): an instance gives it its value, so it then has
-    /// the type its declaration writes and no value. Dimensions after the
-    /// name give even an implicit array a logic element type (§6.20.2,
-    /// §7.4.2, §10.9), with or without a default. `None` when the value is
-    /// not a constant.
+    /// the type its declaration writes and no value; where it writes no type
+    /// either, the error type stands for a type an instance is to give it,
+    /// and [`MapScope::declare_with`] has each read of the name reported.
+    /// Dimensions after the name give even an implicit array a logic element
+    /// type (§6.20.2, §7.4.2, §10.9), with or without a default. `None` when
+    /// the value is not a constant.
     fn value_parameter(
         &mut self,
         assign: &ast::ParamAssign,
@@ -1478,11 +1490,12 @@ impl Evaluator<'_> {
         signing: Option<Sign>,
         dimensions: &[SyntaxNode],
     ) -> Option<Binding> {
+        let met = self.diags.undetermined_met();
         let inferred = declared_element.is_none();
         let element = match declared_element {
             Some(ty) => ty,
             None => {
-                let ty = self.type_of(value);
+                let ty = self.eval(value, SELF, false).ty;
                 match signing {
                     Some(sign) => ty.with_sign(sign),
                     None => ty,
@@ -1490,7 +1503,11 @@ impl Evaluator<'_> {
             }
         };
         let ty = self.with_unpackaged(element, dimensions.iter().cloned());
-        if ty == DataType::Error {
+        if self.diags.undetermined_met() != met || ty == DataType::Error {
+            // No value pass follows, so the reads it would meet are checked
+            // here, whether inference or the written type failed.
+            let target = Some(&ty).filter(|ty| **ty != DataType::Error);
+            self.check_parameter_reads(value, target, true);
             return None;
         }
         let (ty, value) = if inferred {
@@ -1657,6 +1674,10 @@ impl Resolver for PortScope<'_> {
                 .cloned()
                 .map(Binding::Function)
         })
+    }
+
+    fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
+        self.declared.reference_error(name, at)
     }
 
     fn bindings_at_function(&self, function: &ast::FunctionDecl) -> Option<Rc<MapScope>> {
@@ -1997,28 +2018,25 @@ impl MapScope {
             self.bind_enum(decl.syntax(), ty, diags);
         }
         for assign in decl.assignments() {
-            if assign.value().is_none() {
-                if *is_local {
-                    diags.error(
-                        name_range(assign.syntax()),
-                        "a localparam must have a default",
-                    );
-                } else if !is_type
-                    && written.is_none()
-                    && assign
-                        .syntax()
-                        .child_node(SyntaxKind::UNPACKED_DIMENSION)
-                        .is_none()
-                {
-                    // An overridable value parameter without a type,
-                    // unpacked dimensions or default has no type before
-                    // an instance supplies its value (§6.20.2).
-                    diags.unsupported(
-                        name_range(assign.syntax()),
-                        "a parameter port with neither a type nor a default value",
-                    );
-                }
+            if assign.value().is_none() && *is_local {
+                diags.error(
+                    name_range(assign.syntax()),
+                    "a localparam must have a default",
+                );
             }
+            // An overridable value parameter that writes no data type and no
+            // unpacked dimensions, a signing alone included, and has no
+            // default, has neither a type nor a value until an instance
+            // overrides it (§A.1.3.1, §6.20.1). Its name is the scope's, and
+            // each read of it is reported at the name.
+            let undetermined = assign.value().is_none()
+                && !*is_type
+                && !*is_local
+                && written.is_none()
+                && assign
+                    .syntax()
+                    .child_node(SyntaxKind::UNPACKED_DIMENSION)
+                    .is_none();
             let binding = self.in_header(functions, diags, |evaluator| {
                 evaluator.parameter(&assign, written.as_ref(), *signing, *is_type)
             });
@@ -2028,7 +2046,17 @@ impl MapScope {
                 if let Binding::Type(ty) = &binding {
                     self.bind_enum(assign.syntax(), ty, diags);
                 }
-                self.declare(&name, binding, name_range(assign.syntax()), diags);
+                self.declare_with(
+                    &name,
+                    binding,
+                    name_range(assign.syntax()),
+                    diags,
+                    undetermined,
+                );
+            } else if let Some(name) = assign.syntax().child_node(SyntaxKind::NAME) {
+                // A second declaration whose default is not a constant is
+                // still a second declaration of the name.
+                self.declared_twice(name.text(), name_range(assign.syntax()), diags);
             }
         }
     }
@@ -2058,10 +2086,16 @@ impl MapScope {
             let (Binding::Value { ty, .. } | Binding::Type(ty)) = binding else {
                 continue;
             };
-            if *ty == DataType::Error || self.get(name).is_some() {
+            // The error type of a parameter port that writes neither a type
+            // nor a default value is its declaration, not a failed read: a
+            // function declared after it reads it as such.
+            let undetermined = other.is_undetermined(name);
+            if (*ty == DataType::Error && !undetermined) || self.get(name).is_some() {
                 continue;
             }
-            if other.is_net(name) {
+            if undetermined {
+                self.insert_undetermined(name, binding.clone());
+            } else if other.is_net(name) {
                 self.insert_net(name, ty.clone());
             } else {
                 self.insert(name, binding.clone());

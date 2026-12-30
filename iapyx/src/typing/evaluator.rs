@@ -696,6 +696,9 @@ pub struct Evaluator<'a> {
     pub(crate) untaken: Option<TextRange>,
     /// Functions called by a variable initializer or by one of its callees.
     pub(super) initializer_calls: Option<&'a RefCell<Vec<ast::FunctionDecl>>>,
+    /// Type-checking the independent reads of an initializer that already
+    /// failed on a parameter port. The result of this pass is discarded.
+    pub(super) checking_parameter_reads: bool,
     pub(crate) diags: &'a mut Diagnostics,
     /// The name currently being resolved, for diagnostics from lazy elaboration.
     pub(crate) lookup_site: Option<&'a RefCell<Option<LookupSite>>>,
@@ -758,6 +761,7 @@ impl<'a> Evaluator<'a> {
             in_type_reference: false,
             untaken: None,
             initializer_calls: None,
+            checking_parameter_reads: false,
             diags,
             lookup_site: None,
             on_undefined_escape: None,
@@ -783,7 +787,13 @@ impl<'a> Evaluator<'a> {
     /// 1800-2017 §11.6.1, Table 11-21). The expression need not be constant.
     /// [`DataType::Error`] when it reports a diagnostic.
     pub fn type_of(&mut self, expr: &SyntaxNode) -> DataType {
-        self.eval(expr, SELF, false).ty
+        let met = self.diags.undetermined_met();
+        let ty = self.eval(expr, SELF, false).ty;
+        if self.diags.undetermined_met() != met {
+            self.check_parameter_reads(expr, None, false);
+            return DataType::Error;
+        }
+        ty
     }
 
     /// The value of the constant expression `expr`. With a `target`, the
@@ -795,7 +805,13 @@ impl<'a> Evaluator<'a> {
     /// constant, reports a diagnostic or is a value that cannot be assigned
     /// to the target.
     pub fn evaluate(&mut self, expr: &SyntaxNode, target: Option<&DataType>) -> Option<Value> {
-        self.evaluate_assignment(expr, target, PatternOrigin::Expression)
+        let met = self.diags.undetermined_met();
+        let value = self.evaluate_assignment(expr, target, PatternOrigin::Expression);
+        if self.diags.undetermined_met() != met {
+            self.check_parameter_reads(expr, target, true);
+            return None;
+        }
+        value
     }
 
     /// The type and the value of the constant expression `expr`, read once
@@ -1003,6 +1019,7 @@ impl<'a> Evaluator<'a> {
             // A body is read as it stands, wherever a call of it is written.
             untaken: None,
             initializer_calls: self.initializer_calls,
+            checking_parameter_reads: self.checking_parameter_reads,
             diags: self.diags,
             lookup_site: self.lookup_site,
             on_undefined_escape: self.on_undefined_escape,
