@@ -32660,3 +32660,63 @@ fn repeated_calls_report_a_read_in_a_formal_range_once() {
     assert!(errors[0].message.starts_with("`U` is a parameter port"));
     assert!(scope.get("A").is_none() && scope.get("W").is_none());
 }
+
+/// A `return` delivers its value to the caller where a pattern variable or a
+/// block variable takes the function's name (IEEE 1800-2017 §12.6, §13.4.1).
+#[test]
+fn an_explicit_return_is_not_captured_by_a_variable_of_the_functions_name() {
+    let scope = scope_of_sv(
+        "function automatic int f(int x);
+           f = 99;
+           case (x) matches
+             .f: return f + 1;
+           endcase
+         endfunction
+         function automatic byte g(int x);
+           begin
+             int g;
+             g = x;
+             begin
+               int g;
+               g = x + 256;
+               return g;
+             end
+           end
+         endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "f(7)"), Value::int(8, 32, Sign::Signed));
+    assert_eq!(
+        eval_sv(&scope, "g(7)"),
+        Value::int(7, 8, Sign::Signed),
+        "the value converts to the return type"
+    );
+}
+
+/// A constant pattern is a constant expression, so an operand that is
+/// skipped may not read a variable; a type query may name one (IEEE
+/// 1800-2017 §11.4.7, §12.6.1, §20.6.2).
+#[test]
+fn a_skipped_operand_of_a_case_pattern_shall_be_constant() {
+    let scope = scope_of_sv(
+        "function automatic int f(int x);
+           case (x) matches
+             (0 && x): return 7;
+             default: return 9;
+           endcase
+         endfunction
+         function automatic int g(int x);
+           case (x) matches
+             (0 && $bits(x)): return 7;
+             default: return 9;
+           endcase
+         endfunction",
+    );
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(&scope, "f(0)", &mut diagnostics), None);
+    assert!(
+        diagnostics.messages()[0].contains("`x`"),
+        "{:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(eval_sv(&scope, "g(0)"), Value::int(7, 32, Sign::Signed));
+}

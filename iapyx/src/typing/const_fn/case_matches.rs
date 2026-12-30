@@ -92,10 +92,14 @@ impl Frame<'_> {
                 }
                 let errors = evaluator.diags.error_count();
                 let found = self.read(evaluator, |inner| {
-                    inner
-                        .in_constant_scope()
-                        .value_of_node(expr, SELF, false)
-                        .ty
+                    let mut constant = inner.in_constant_scope();
+                    let found = constant.value_of_node(expr, SELF, false).ty;
+                    // Typing does not read a skipped operand's value, but it
+                    // shall be constant all the same (§11.2.1, §11.4.7).
+                    if found != DataType::Error {
+                        constant.check_constant_expression(expr);
+                    }
+                    found
                 });
                 if evaluator.diags.error_count() != errors {
                     return Err(());

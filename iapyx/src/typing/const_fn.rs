@@ -2217,6 +2217,39 @@ impl Frame<'_> {
             .cloned()
     }
 
+    /// The declared return type, which an explicit `return` converts to even
+    /// where a declaration of a block or pattern arm takes the function's
+    /// name (IEEE 1800-2017 §13.4.1).
+    fn result_type(&self) -> Option<DataType> {
+        let key = identifier_key(&self.name);
+        // The first declaration of the name in an open scope holds what it
+        // shadows, which is the result.
+        let shadowed = self.shadowed.iter().flatten().find(|(name, _)| name == key);
+        match shadowed {
+            Some((_, Some(result))) => result.binding().ty().cloned(),
+            _ => self.declared(&self.name),
+        }
+    }
+
+    /// Makes the function's name mean its result again, for a `return` that
+    /// leaves every scope that declares the name.
+    fn uncover_result(&mut self) {
+        let key = identifier_key(&self.name);
+        let mut result = None;
+        for block in &mut self.shadowed {
+            block.retain(|(name, previous)| {
+                let shadows = name == key;
+                if shadows && result.is_none() {
+                    result = previous.clone();
+                }
+                !shadows
+            });
+        }
+        if let Some(result) = result {
+            self.bindings.get_mut().insert(key.to_owned(), result);
+        }
+    }
+
     /// The value the frame's name `name` holds.
     fn value(&self, name: &str) -> Option<Value> {
         self.bindings
@@ -2863,7 +2896,7 @@ impl Frame<'_> {
                 }
                 RETURN_STMT => {
                     if let Some(value) = ast::ReturnStmt::from_syntax(node.clone()).value() {
-                        let target = self.declared(&self.name).unwrap_or(DataType::Error);
+                        let target = self.result_type().unwrap_or(DataType::Error);
                         if target != DataType::Error {
                             self.read_for_check(evaluator, mode, |inner| {
                                 inner.check_assignment(&value, &target);
@@ -3358,8 +3391,9 @@ impl Frame<'_> {
             ast::StmtKind::IncDec(statement) => self.inc_dec(evaluator, statement),
             ast::StmtKind::Return(statement) => {
                 if let Some(value) = statement.value() {
-                    let ty = self.declared(&self.name).unwrap_or(DataType::Error);
+                    let ty = self.result_type().unwrap_or(DataType::Error);
                     let value = self.value_of(evaluator, &value, Some(&ty))?;
+                    self.uncover_result();
                     let name = self.name.clone();
                     self.store(evaluator, &name, &Target::default(), value, range)?;
                 }
