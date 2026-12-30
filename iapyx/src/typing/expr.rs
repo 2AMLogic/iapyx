@@ -1109,19 +1109,13 @@ impl Evaluator<'_> {
         ))
     }
 
-    /// The name a path starts with, read as a value on its own and without
-    /// the selects from `before` on: a select of the path, or the name a
-    /// method call writes after the receiver. Elaboration asks here for the
-    /// constant a name on its own denotes (`crate::elab::plan::hierarchy::const_fn`).
-    /// A system name is read whole.
-    pub(crate) fn path_name(
-        &mut self,
-        path: &SyntaxNode,
-        before: Option<&SyntaxNode>,
-    ) -> Evaluated {
+    /// The name a path starts with, read whole as a value on its own.
+    /// Elaboration asks here for the constant a name on its own denotes
+    /// (`crate::elab::plan::hierarchy::const_fn`).
+    pub(crate) fn path_name(&mut self, path: &SyntaxNode) -> Evaluated {
         match ast::PathExpr::cast(path.clone()) {
             Some(expr) if expr.is_system() => self.system_function(&expr, None, true),
-            Some(expr) => self.path_before(&expr, SELF, true, before),
+            Some(expr) => self.path_before(&expr, SELF, true, None),
             None => self.error(path.text_range(), "this expression is not a name"),
         }
     }
