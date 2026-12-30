@@ -268,6 +268,48 @@ endmodule
     }
 }
 
+/// A binding that reads its own clockvar has no type (§14.5). Verilator
+/// stops with an internal error on it, and Icarus Verilog refuses the block.
+#[test]
+fn a_clockvar_binding_that_reads_itself_stops_both_references() {
+    let work = Scratch::new("iapyx-elab", "clockvar-binding-cycle");
+    let source = work.path().join("top.sv");
+    let model = work.path().join("top.vvp");
+    let references = references();
+    for blocks in [
+        "clocking cb @(posedge clk); input p = cb.p; endclocking",
+        "clocking cb @(posedge clk); input p = cb.q; input q = cb.p; endclocking",
+        "clocking cb @(posedge clk); input p = cc.q; endclocking\n  \
+         clocking cc @(posedge clk); input q = cd.r; endclocking\n  \
+         clocking cd @(posedge clk); input r = cb.p; endclocking",
+    ] {
+        let program = format!(
+            "module top;\n  logic clk, x, p, q, r;\n  {blocks}\n  initial x = cb.p;\nendmodule\n"
+        );
+        let parsed = Language::SystemVerilog.parse(&program);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], Some("top"));
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{program}{}", found.render());
+        };
+        assert_eq!(error.code, Code::Clocking, "{}", found.render());
+        fs::write(&source, &program).unwrap();
+        for (simulator, _, version) in &references {
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+            let reason = if *simulator == "iverilog" {
+                "syntax error"
+            } else {
+                "circular, but without value"
+            };
+            assert!(
+                !accepted && stderr.contains(reason),
+                "{simulator} {version}, {program}{stderr}"
+            );
+        }
+    }
+}
+
 fn check_binding(
     program: &str,
     excess: Option<&str>,
