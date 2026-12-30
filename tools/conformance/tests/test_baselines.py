@@ -18,12 +18,8 @@ VENDORED = (".loom/", ".claude/", ".codex/", ".agents/")
 FIRST_PARTY_SV = ("site/presets/",)
 
 
-def tool():
-    return load_conformance()
-
-
 def baselines():
-    return sorted((tool().HERE / "baselines").glob("*.json"))
+    return sorted((load_conformance().HERE / "baselines").glob("*.json"))
 
 
 def load(path):
@@ -35,7 +31,7 @@ class BaselineTest(unittest.TestCase):
         self.assertEqual([p.stem for p in baselines()], ["iverilog", "verilator"])
 
     def test_each_baseline_measures_the_pinned_suite_with_a_named_simulator(self):
-        conformance = tool()
+        conformance = load_conformance()
         pin = conformance.load_pin(
             (conformance.HERE / "suite.toml").read_text(encoding="utf-8")
         )
@@ -116,7 +112,7 @@ class TreeTest(unittest.TestCase):
                 self.assertIsNone(re.search(r"(^|/)chapter-\d+/", path), path)
 
     def test_the_tool_holds_no_test_file_even_untracked(self):
-        for path in tool().HERE.rglob("*"):
+        for path in load_conformance().HERE.rglob("*"):
             if path.is_file() and "__pycache__" not in path.parts:
                 self.assertNotIn(
                     path.suffix, (".sv", ".svh", ".v", ".vh", ".vvp"), path
@@ -125,7 +121,7 @@ class TreeTest(unittest.TestCase):
 
 class DocumentationTest(unittest.TestCase):
     def test_the_readme_documents_every_command_outcome_and_file(self):
-        text = (tool().HERE / "README.md").read_text(encoding="utf-8")
+        text = (load_conformance().HERE / "README.md").read_text(encoding="utf-8")
         for word in (
             "pin",
             "fetch",
@@ -144,7 +140,7 @@ class DocumentationTest(unittest.TestCase):
                 self.assertIn(word, text)
 
     def test_the_readme_links_resolve(self):
-        base = tool().HERE
+        base = load_conformance().HERE
         text = (base / "README.md").read_text(encoding="utf-8")
         for target in re.findall(r"\]\(([^)#]+)(?:#[^)]*)?\)", text):
             if "://" in target:
