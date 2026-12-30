@@ -243,7 +243,10 @@ are assembled into one value. For
 `'{int: 7, default: 0}` applied to a struct with an `inner_t` member, the
 member is `(7, 0)`.
 
-A dynamic array or a queue reached this way holds no element. Reaching into
+A queue that takes a shared entry keeps what fits its own bound, although the
+entry is read once for the types that differ only in queue bounds (§7.10.3).
+A dynamic array or a queue reached this way holds no element, and the empty
+ones a value holds are limited in number. Reaching into
 an associative array is reported as unsupported;
 `'{default: '{default: 3}}` gives each array of `int a[2][string]` its
 `default`. [Assignment pattern coverage](typing-coverage.md#associative-arrays)
