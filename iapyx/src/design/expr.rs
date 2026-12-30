@@ -249,6 +249,11 @@ pub enum ExprKind {
         callee: Callee,
         args: Box<[ExprId]>,
     },
+    /// An argument of a system task left out, `$display(a,,b)` and the one
+    /// after the comma that ends a list, `$display(a,)` (IEEE 1364-2005
+    /// §17.1.1; IEEE 1800 §21.2.1, A.8.2). It has no value, and it holds
+    /// its place among the arguments.
+    Omitted,
     /// `min:typ:max`.
     MinTypMax {
         min: ExprId,
@@ -276,6 +281,7 @@ impl Expr {
             | ExprKind::Scope(_)
             | ExprKind::Clockvar(_)
             | ExprKind::ClockingEvent(_)
+            | ExprKind::Omitted
             | ExprKind::Unsupported => Vec::new(),
             ExprKind::Unary { operand, .. } => vec![*operand],
             ExprKind::Binary { lhs, rhs, .. } => vec![*lhs, *rhs],

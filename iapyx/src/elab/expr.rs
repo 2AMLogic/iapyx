@@ -647,11 +647,11 @@ impl Elaborator<'_> {
         if callee.is_system() && !matches!(callee.name(), Some("$unit" | "$root")) {
             let callee = Callee::System(path.strip_prefix('$').unwrap_or(&path).to_owned());
             let mut args = Vec::new();
-            for arg in call.args().into_iter().flat_map(|list| list.args()) {
+            let list = call.args();
+            for arg in list.iter().flat_map(|list| list.args()) {
                 let arg_loc = self.loc(arg.syntax());
                 if arg.is_empty() {
-                    self.unsupported(Section::SvExpressions, arg_loc, "an empty argument");
-                    args.push(self.unread_expr(arg_loc));
+                    args.push(self.omitted_argument(arg_loc));
                     continue;
                 }
                 if arg.name().is_some() {
@@ -668,11 +668,17 @@ impl Elaborator<'_> {
                     }
                 }
             }
+            // A comma that ends the list leaves one more argument out.
+            if let Some(comma) = list.and_then(|list| list.trailing_comma()) {
+                let comma_loc = self.token_loc(&comma);
+                args.push(self.omitted_argument(comma_loc));
+            }
             if let Callee::System(name) = &callee {
                 self.check_bit_query_operand(ctx, name, &args);
                 if statement {
                     self.timing_check_as_a_statement(name, loc);
                 } else {
+                    self.refuse_omitted_arguments(name, &args);
                     self.system_task_in_an_expression(name, loc);
                 }
             }
@@ -710,6 +716,33 @@ impl Elaborator<'_> {
         }
         let verilog_2005 = !node.language().is_systemverilog();
         self.user_call(ctx, &path, call.args(), loc, statement, verilog_2005)
+    }
+
+    /// An argument a call of a system task or function leaves out,
+    /// written at `loc`.
+    fn omitted_argument(&mut self, loc: Loc) -> ExprId {
+        self.builder.add_expr(Expr {
+            kind: ExprKind::Omitted,
+            loc,
+        })
+    }
+
+    /// A task called as a statement can leave arguments out. A function,
+    /// whose value is read, takes each it is written with, as both
+    /// references refuse one left out (IEEE 1364-2005 A.8.2): one error at
+    /// the first.
+    fn refuse_omitted_arguments(&mut self, name: &str, args: &[ExprId]) {
+        let omitted = args
+            .iter()
+            .map(|&arg| self.design().expr(arg))
+            .find(|arg| arg.kind == ExprKind::Omitted);
+        if let Some(loc) = omitted.map(|arg| arg.loc) {
+            self.error(
+                Code::Call,
+                loc,
+                format!("an argument of the system function `${name}` cannot be left out"),
+            );
+        }
     }
 
     /// A call whose value nothing reads: a subroutine called as a statement

@@ -899,6 +899,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   path as it was written, with each index by its value. A scope is no
   value, by a path or by the bare name of a module: `` `top` names an
   instance and cannot be used as a value ``.
+- **Arguments left out.** A system task called as a statement can leave an
+  argument out, between two commas or after the comma that ends the list,
+  and the call holds `ExprKind::Omitted` in its place: `$display(a,,b)` has
+  three arguments, `$display(a,)` and `$display(,)` two, and `$display()`
+  none (IEEE 1364-2005 §17.1.1; IEEE 1800 §21.2.1, A.8.2). A system
+  function takes none.
 - **Scopes as arguments of system tasks.** Where the syntax of a system
   task gives it a module, its argument names a scope of the design and the
   design holds it, `ExprKind::Scope`: `$printtimescale(u)`, the arguments

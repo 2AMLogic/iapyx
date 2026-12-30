@@ -37705,6 +37705,75 @@ fn an_actual_that_cannot_be_written_is_refused_in_verilog_2005() {
     );
 }
 
+/// An argument of a system task left out holds its place in the design,
+/// between two commas and after the comma that ends a list, and is written
+/// back with nothing there (IEEE 1364-2005 §17.1.1; IEEE 1800 §21.2.1,
+/// A.8.2). A system function takes none: one error at the call. The
+/// references' readings are in
+/// `tests/elaboration_differential/omitted_system_task_arguments.rs`.
+#[test]
+fn an_argument_a_system_task_leaves_out_holds_its_place() {
+    let program = concat!(
+        "module top;\n",
+        "  reg a;\n",
+        "  initial $display(a,,a);\n",
+        "  initial $display(a,);\n",
+        "  initial $display(,);\n",
+        "  initial $display(,,a);\n",
+        "  initial $display();\n",
+        "endmodule\n",
+    );
+    // Which arguments each call leaves out.
+    let calls: [&[bool]; 5] = [
+        &[false, true, false],
+        &[false, true],
+        &[true, true],
+        &[true, true, false],
+        &[],
+    ];
+    for found in [plain(program), systemverilog(program)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        for (index, omitted) in calls.iter().enumerate() {
+            let body = procedural(&found, "top", index).1;
+            let StmtKind::Call { call } = stmt(&found, body).kind else {
+                panic!("process {index} is no call")
+            };
+            let ExprKind::Call { args, .. } = &expr(&found, call).kind else {
+                panic!("process {index} holds no call")
+            };
+            let read: Vec<bool> = args
+                .iter()
+                .map(|&arg| expr(&found, arg).kind == ExprKind::Omitted)
+                .collect();
+            assert_eq!(read, *omitted, "process {index}");
+        }
+        let written: Vec<String> = (0..calls.len())
+            .map(|index| found.design.stmt_text(procedural(&found, "top", index).1))
+            .collect();
+        assert_eq!(
+            written,
+            [
+                "$display(a, , a);",
+                "$display(a, );",
+                "$display(, );",
+                "$display(, , a);",
+                "$display;",
+            ]
+        );
+    }
+    let program = "module top(input a, output b);\n  assign b = $signed(a,);\nendmodule\n";
+    for found in [plain(program), systemverilog(program)] {
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{}", found.render());
+        assert!(
+            errors[0].ends_with("an argument of the system function `$signed` cannot be left out"),
+            "{}",
+            found.render()
+        );
+    }
+}
+
 /// A system task is a statement and returns no value (IEEE 1364-2005
 /// clause 17; IEEE 1800 clauses 20 and 21). Called where an expression is
 /// read, in Verilog-2005 and in SystemVerilog alike, it is one error at
