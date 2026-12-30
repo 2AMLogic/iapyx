@@ -204,6 +204,17 @@ enum ExprContext {
     IfPredicate,
     /// Leave the next `&&&` or `?` to the predicate containing this term.
     PredicateTerm,
+    /// A constant case pattern ends at its arm's guard or colon (§12.6.1).
+    CasePattern,
+}
+
+impl ExprContext {
+    fn right_operand(self) -> Self {
+        match self {
+            Self::IfPredicate => Self::Normal,
+            other => other,
+        }
+    }
 }
 
 // ---- tokens and events ----------------------------------------------------
@@ -4054,14 +4065,18 @@ impl<'s> Parser<'s> {
                 let mark = self.start(CASE_ITEM);
                 loop {
                     if matches {
-                        self.pattern();
+                        if self.at_any(&[DOT, KW_tagged, APOSTROPHE]) {
+                            self.pattern();
+                        } else {
+                            self.expr_in(ExprContext::CasePattern);
+                        }
                         self.opt_pattern_guard();
                     } else if inside {
                         self.case_inside_expr();
                     } else {
                         self.expr();
                     }
-                    if !self.eat(COMMA) {
+                    if matches || !self.eat(COMMA) {
                         break;
                     }
                     if self.at(COLON) {
@@ -4413,11 +4428,7 @@ impl<'s> Parser<'s> {
             self.open_before(start, BINARY_EXPR);
             self.bump();
             self.operand_attributes();
-            if context == ExprContext::PredicateTerm {
-                self.boolean_expr_in(context);
-            } else {
-                self.boolean_expr();
-            }
+            self.boolean_expr_in(context.right_operand());
             self.complete(start);
         }
         // An implication or conditional can itself be the first term,
@@ -4443,7 +4454,7 @@ impl<'s> Parser<'s> {
         self.expr_bp(0);
         // The terms of a conditional predicate (§12.4): `a &&& b ? x : y`
         // and the header of an `if`.
-        if context != ExprContext::PredicateTerm
+        if matches!(context, ExprContext::Normal | ExprContext::IfPredicate)
             && self.is_sv()
             && self.at(AND3)
             && (context == ExprContext::IfPredicate || self.predicate_before_question())
@@ -4467,7 +4478,7 @@ impl<'s> Parser<'s> {
             // Right-associative (§5.1.13): the false branch is itself an
             // expression, so `a ? b : c ? d : e` nests to the right. It
             // stops before `->`, which binds looser than `?:`.
-            self.cond_expr(ExprContext::Normal);
+            self.cond_expr(context.right_operand());
         }
         self.complete(mark);
         self.leave();

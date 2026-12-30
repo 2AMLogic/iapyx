@@ -22501,21 +22501,149 @@ fn a_case_inside_reports_what_cannot_compare() {
 }
 
 #[test]
-fn case_matches_in_a_constant_function_is_reported_at_the_keyword() {
-    for (ty, arg, pattern) in [
-        ("string", r#""ab""#, r#""ab" &&& 0"#),
-        ("string", r#""ab""#, ".*"),
-        ("int", "1", "1 &&& 0"),
+fn case_matches_selects_the_first_matching_pattern_with_a_true_guard() {
+    let scope = scope_of_sv(
+        r#"function automatic int choose(input logic [3:0] x, input logic guard_bit);
+               localparam int C = 4;
+               case (x) matches
+                 default: return 9;
+                 C + 1 &&& guard_bit: return 1;
+                 4'd5: return 2;
+                 4'bxz10: return 3;
+                 5'b10011: return 6;
+                 '1: return 4;
+                 .* &&& x == 0: return 5;
+               endcase
+           endfunction
+           function automatic int z(input logic [3:0] v);
+               casez (v) matches 4'b10?1: return 1; endcase
+               return 0;
+           endfunction
+           function automatic int xz(input logic [3:0] v);
+               casex (v) matches 4'b1101: return 1; endcase
+               return 0;
+           endfunction
+           function automatic int once_only();
+               int q[$] = '{5, 8, 13};
+               case (q.pop_front()) matches
+                 99 &&& q.pop_front(): return 0;
+                 5 &&& q.pop_front(): ;
+                 .* &&& q.pop_front(): return 0;
+               endcase
+               return 100 * q.size() + q[0];
+           endfunction"#,
+    );
+    for (call, expected) in [
+        ("choose(5, 1)", 1),
+        ("choose(5, 0)", 2),
+        ("choose(5, 1'bx)", 2),
+        ("choose(4'bxz10, 0)", 3),
+        ("choose(4'bxx10, 0)", 9),
+        ("choose(15, 0)", 4),
+        ("choose(0, 0)", 5),
+        ("choose(3, 0)", 6),
+        ("z(4'b1011)", 1),
+        ("z(4'b1z01)", 1),
+        ("z(4'b1x01)", 0),
+        ("xz(4'b1xz1)", 1),
+        ("xz(4'b1xz0)", 0),
+        ("once_only()", 113),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+#[test]
+fn case_pattern_variables_have_the_selectors_type_and_live_in_one_arm() {
+    let scope = scope_of_sv(
+        r#"function automatic int f(input string s);
+               int n = 11;
+               case (s) matches
+                 .n &&& n.len() == 3: begin n = "q"; if (n.len() != 1) return -1; end
+                 .n &&& n.len() == 1: return n.getc(0);
+                 .*: return s.len();
+               endcase
+               return n;
+           endfunction
+           function automatic int nested(input int x);
+               case (x) matches .v: begin
+                 case (v + 1) matches .v &&& v > 2: return v; endcase
+                 return v;
+               end endcase
+           endfunction
+           function automatic int block_names(int x);
+               case (x) matches
+                 0: begin : chosen return 5; end
+                 .v: begin : chosen return v; end
+               endcase
+           endfunction"#,
+    );
+    for (call, expected) in [
+        (r#"f("abc")"#, 11),
+        (r#"f("a")"#, 97),
+        (r#"f("ab")"#, 2),
+        ("nested(1)", 1),
+        ("nested(2)", 3),
+        ("block_names(0)", 5),
+        ("block_names(8)", 8),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+#[test]
+fn case_pattern_types_and_constants_are_checked_even_in_untaken_arms() {
+    for (pattern, at, message) in [
+        ("1.5", "1.5", "constant case pattern must be integral"),
+        ("x", "x", "constant"),
+        (".n &&& arr", "arr", "case pattern guard"),
+    ] {
+        one_error_at(
+            &format!(
+                "function automatic int f(input int x); int arr[2]; \
+                if (0) case (x) matches .*: return 1; {pattern}: return 2; endcase \
+                return 0; endfunction localparam P = f(1);"
+            ),
+            at,
+            message,
+        );
+    }
+    one_error_at(
+        "function automatic int f(string s); case (s) matches 7: return 1; \
+         endcase return 0; endfunction localparam P = f(\"abc\");",
+        "7",
+        "integral selector",
+    );
+    one_error_at(
+        "function automatic void g(); endfunction function automatic int f(); \
+         case (g()) matches .*: return 1; endcase endfunction localparam P = f();",
+        "g()",
+        "value",
+    );
+    one_error_at(
+        "function automatic int f(int x); case (x) matches .found &&& 0: ; \
+         default: return found; endcase return 0; endfunction localparam P = f(1);",
+        "found",
+        "not a name this scope knows",
+    );
+}
+
+#[test]
+fn unsupported_case_patterns_are_reported_at_the_pattern() {
+    for (pattern, message) in [
+        ("'{.*, .*}", "a structure pattern"),
+        ("tagged Word .v", "a tagged union pattern"),
     ] {
         let source = format!(
-            "module m; function automatic int f(input {ty} s); \
-             case (s) matches {pattern}: return 1; default: return 0; endcase \
-             endfunction localparam P = f({arg}); endmodule"
+            "module m; typedef struct packed {{int a; int b;}} pair_t; \
+             function automatic int f(input pair_t s); \
+             case (s) matches .*: return 1; {pattern}: return 0; endcase \
+             endfunction localparam P = f('0); endmodule"
         );
         one_unsupported_at(
             &source,
-            "matches",
-            "`case ... matches` in a constant function is not supported yet",
+            pattern,
+            &format!("{message} in a pattern-matching case is not supported yet"),
         );
     }
 }

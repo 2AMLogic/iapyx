@@ -8,6 +8,7 @@
 //! name is not read. Every statement and every pass of a loop costs a step
 //! of a budget, so a loop that never ends is reported, not waited for.
 
+mod case_matches;
 mod formals;
 mod validate;
 
@@ -91,10 +92,16 @@ enum FrameMode {
     CheckDeclarations,
 }
 
-type ResolvedParameters = Rc<HashMap<TextRange, Vec<(String, Binding)>>>;
+#[derive(Clone, Default)]
+pub(super) struct BodyDeclarations {
+    parameters: HashMap<TextRange, Vec<(String, Binding)>>,
+    case_patterns: HashMap<TextRange, case_matches::Pattern<iapyx_value::Vec4>>,
+}
+
+type ResolvedDeclarations = Rc<BodyDeclarations>;
 /// Separate syntax trees can contain function declarations at the same range.
 pub(super) type CheckedBodyDeclarations =
-    HashMap<TextRange, Vec<(ast::FunctionDecl, ResolvedParameters)>>;
+    HashMap<TextRange, Vec<(ast::FunctionDecl, ResolvedDeclarations)>>;
 
 /// The argument types of each function, by the range of its declaration, as
 /// [`CheckedBodyDeclarations`] holds the parameters of its body.
@@ -164,9 +171,8 @@ struct Frame<'a> {
     /// while that expression is read.
     bindings: RefCell<BTreeMap<String, Local>>,
     shadowed: Vec<Vec<(String, Option<Local>)>>,
-    /// Rebind previously resolved local parameters in the same lexical scopes
-    /// during execution.
-    parameters: ResolvedParameters,
+    /// Local parameters and constant case patterns resolved before execution.
+    declarations: ResolvedDeclarations,
     disable_targets: validate::DisableTargets,
     mode: FrameMode,
     /// Names whose initial values could change before a predicate. Populated
@@ -1131,13 +1137,13 @@ impl<'a> Evaluator<'a> {
         &mut self,
         function: &ast::FunctionDecl,
         mode: FrameMode,
-    ) -> Result<ResolvedParameters, ()> {
+    ) -> Result<ResolvedDeclarations, ()> {
         let errors = self.diags.error_count();
         let parameters = if let Some(mut frame) = self.typing_frame(function, mode) {
             frame.check_statement_types(self, function, mode)?;
-            frame.parameters
+            frame.declarations
         } else {
-            ResolvedParameters::default()
+            ResolvedDeclarations::default()
         };
         (self.diags.error_count() == errors)
             .then_some(parameters)
@@ -1178,7 +1184,7 @@ impl<'a> Evaluator<'a> {
             &return_type,
             validate::DisableTargets::new(),
             mode,
-            ResolvedParameters::default(),
+            ResolvedDeclarations::default(),
         )
     }
 
@@ -1310,7 +1316,7 @@ impl<'a> Evaluator<'a> {
                 .push((function.clone(), variables.values().cloned().collect()));
         }
         let result = match self.check_body_declarations(function) {
-            Ok(parameters) => {
+            Ok(declarations) => {
                 let value = self
                     .frame(
                         function,
@@ -1318,7 +1324,7 @@ impl<'a> Evaluator<'a> {
                         &return_type,
                         disable_targets,
                         FrameMode::Execute,
-                        parameters,
+                        declarations,
                     )
                     .and_then(|mut frame| frame.run(self, function));
                 Evaluated::new(return_type, value)
@@ -1360,7 +1366,7 @@ impl<'a> Evaluator<'a> {
                 return_type,
                 validate::DisableTargets::new(),
                 mode,
-                ResolvedParameters::default(),
+                ResolvedDeclarations::default(),
             )
             .is_some_and(|mut frame| frame.check_statement_types(self, function, mode).is_ok());
         let valid = valid && self.diags.error_count() == errors;
@@ -1475,23 +1481,23 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    /// Foreach headers and call argument types depend on declarations in the
-    /// function's scope. Each invocation still binds fresh values.
+    /// Loop headers, case patterns and call arguments depend on declarations
+    /// in the function's scope. Each invocation still binds fresh values.
     fn check_body_declarations(
         &mut self,
         function: &ast::FunctionDecl,
-    ) -> Result<ResolvedParameters, ()> {
+    ) -> Result<ResolvedDeclarations, ()> {
         let range = function.syntax().text_range();
-        if let Some((_, parameters)) = self
+        if let Some((_, declarations)) = self
             .checked_body_declarations
             .borrow()
             .get(&range)
             .and_then(|entries| entries.iter().find(|(decl, _)| decl == function))
         {
-            return Ok(Rc::clone(parameters));
+            return Ok(Rc::clone(declarations));
         }
 
-        let parameters = if function.syntax().descendants().any(|node| {
+        let declarations = if function.syntax().descendants().any(|node| {
             matches!(
                 node.kind(),
                 SyntaxKind::FOREACH_STMT
@@ -1501,6 +1507,7 @@ impl<'a> Evaluator<'a> {
                     | SyntaxKind::MEMBER_EXPR
             ) || bare_write(&node).is_some()
                 || dotted_name(&node).is_some()
+                || ast::CaseStmt::cast(node).is_some_and(|case| case.is_matches())
         }) {
             // Nested calls made while checking declarations share the same
             // allowance, including calls that check headers of their own.
@@ -1509,14 +1516,14 @@ impl<'a> Evaluator<'a> {
             self.checking_body_declarations = checking;
             result?
         } else {
-            ResolvedParameters::default()
+            ResolvedDeclarations::default()
         };
         self.checked_body_declarations
             .borrow_mut()
             .entry(range)
             .or_default()
-            .push((function.clone(), Rc::clone(&parameters)));
-        Ok(parameters)
+            .push((function.clone(), Rc::clone(&declarations)));
+        Ok(declarations)
     }
 
     /// Match positional and named actuals to their ports before reading any
@@ -1942,7 +1949,7 @@ impl<'a> Evaluator<'a> {
         return_type: &DataType,
         disable_targets: validate::DisableTargets,
         mode: FrameMode,
-        parameters: ResolvedParameters,
+        declarations: ResolvedDeclarations,
     ) -> Option<Frame<'a>> {
         let name = function.name()?;
         let modified_locals = (mode == FrameMode::CheckSkipped
@@ -1968,7 +1975,7 @@ impl<'a> Evaluator<'a> {
                 .map(|(name, binding)| (name, Local::Variable(binding, None)))
                 .collect(),
         );
-        frame.parameters = parameters;
+        frame.declarations = declarations;
         frame.disable_targets = disable_targets;
         frame.modified_locals = modified_locals;
         frame.bind(
@@ -2108,7 +2115,7 @@ impl<'a> Frame<'a> {
             name: function.name().unwrap_or_default().to_owned(),
             bindings: RefCell::new(BTreeMap::new()),
             shadowed: Vec::new(),
-            parameters: ResolvedParameters::default(),
+            declarations: ResolvedDeclarations::default(),
             disable_targets: validate::DisableTargets::new(),
             mode,
             modified_locals: None,
@@ -2258,7 +2265,7 @@ impl Frame<'_> {
         mode: FrameMode,
     ) -> Result<(), ()> {
         let range = decl.syntax().text_range();
-        if let Some(parameters) = self.parameters.get(&range).cloned() {
+        if let Some(parameters) = self.declarations.parameters.get(&range).cloned() {
             self.rebind_parameters(&parameters);
             return Ok(());
         }
@@ -2291,7 +2298,9 @@ impl Frame<'_> {
             )?;
         }
         if mode == FrameMode::CheckDeclarations {
-            Rc::make_mut(&mut self.parameters).insert(range, parameters);
+            Rc::make_mut(&mut self.declarations)
+                .parameters
+                .insert(range, parameters);
         }
         Ok(())
     }
@@ -2567,7 +2576,7 @@ impl Frame<'_> {
     }
 
     /// Ends the lifetime of block or loop declarations on every exit path.
-    fn scoped(&mut self, body: impl FnOnce(&mut Self) -> Ran) -> Ran {
+    fn scoped<T>(&mut self, body: impl FnOnce(&mut Self) -> T) -> T {
         self.shadowed.push(Vec::new());
         let result = body(self);
         self.leave_scope();
@@ -2608,6 +2617,7 @@ impl Frame<'_> {
         enum Visit {
             Node(SyntaxNode),
             MemberStatement(SyntaxNode),
+            MatchArm(ast::CaseItem, DataType),
             LeaveScope,
         }
         let mut pending: Vec<_> = function
@@ -2620,6 +2630,15 @@ impl Frame<'_> {
                 Visit::Node(node) => node,
                 Visit::MemberStatement(member) => {
                     self.check_expression_type(evaluator, mode, &member, true);
+                    continue;
+                }
+                Visit::MatchArm(item, selector_type) => {
+                    self.shadowed.push(Vec::new());
+                    self.check_match_arm(evaluator, mode, &item, &selector_type)?;
+                    pending.push(Visit::LeaveScope);
+                    if let Some(body) = item.statement() {
+                        pending.push(Visit::Node(body.syntax().clone()));
+                    }
                     continue;
                 }
                 Visit::LeaveScope => {
@@ -2643,6 +2662,33 @@ impl Frame<'_> {
                 }
             }
             match node.kind() {
+                CASE_STMT if ast::CaseStmt::from_syntax(node.clone()).is_matches() => {
+                    let case = ast::CaseStmt::from_syntax(node);
+                    let selector = case.selector().ok_or(())?;
+                    let ty = self.read_for_check(evaluator, mode, |inner| {
+                        inner.value_of_node(&selector, SELF, false).ty
+                    });
+                    if ty == DataType::Error {
+                        return Err(());
+                    }
+                    if ty == DataType::Void {
+                        return report(
+                            evaluator,
+                            selector.text_range(),
+                            "a pattern-matching case needs a selector with a value",
+                        );
+                    }
+                    let start = pending.len();
+                    for arm in case.arms() {
+                        if let Some(item) = ast::CaseItem::cast(arm.clone()) {
+                            pending.push(Visit::MatchArm(item, ty.clone()));
+                        } else {
+                            pending.push(Visit::Node(arm));
+                        }
+                    }
+                    pending[start..].reverse();
+                    continue;
+                }
                 SEQ_BLOCK | FOR_STMT | FOREACH_STMT => {
                     self.shadowed.push(Vec::new());
                     pending.push(Visit::LeaveScope);
@@ -4100,20 +4146,12 @@ impl Frame<'_> {
         statement: &ast::CaseStmt,
         range: TextRange,
     ) -> Ran {
-        if let Some(keyword) = statement
-            .syntax()
-            .children_with_tokens()
-            .find(|element| element.kind() == SyntaxKind::KW_matches)
-        {
-            evaluator.diags.unsupported(
-                keyword.text_range(),
-                "`case ... matches` in a constant function",
-            );
-            return Err(());
-        }
         let Some(selector) = statement.selector() else {
             return fail(evaluator, range, "the `case` has no selector");
         };
+        if statement.is_matches() {
+            return self.case_matches(evaluator, statement, &selector);
+        }
         let mut default = None;
         let mut items = Vec::new();
         for arm in statement.arms() {
