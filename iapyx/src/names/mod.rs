@@ -56,6 +56,7 @@ mod symbol;
 use std::collections::BTreeMap;
 use std::fmt;
 
+use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{Language, SyntaxKind, SyntaxNode};
 
@@ -377,6 +378,13 @@ pub(crate) fn opens_scope(node: &SyntaxNode) -> bool {
         return node
             .child_node(FOR_SPEC)
             .is_some_and(|spec| spec.child_node(VAR_DECL).is_some());
+    }
+    // A label before a statement that is no block names a block around it
+    // (§9.3.5), whose node is the statement itself.
+    if kind == STMT {
+        return ast::Stmt::from_syntax(node.clone())
+            .block_scope()
+            .is_some_and(|(block, _)| block == node);
     }
     matches!(
         kind,

@@ -773,7 +773,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 **Rules**
 
 - Named blocks are scopes and names;
-- the label of a statement is a name;
+- the label of a statement is a name, and a statement with a label is read once, in the block the label names (§9.3.5);
+- the statements of the action blocks of an assertion item are read as those of a procedure are, and their blocks and labels are names of the scope around the assertion (§16.3, §16.14). Icarus Verilog 13.0 reads no concurrent and no deferred assertion item;
 - the header of a `for` and a `foreach` declare their variables for the body;
 - a `for` that declares no variable opens no scope, and the names of its header and of its statement are resolved where it is written (§12.7.1, §23.9).
 
@@ -785,6 +786,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - `tests/name_resolution.rs::a_named_block_is_a_scope_and_a_name`
 - `tests/name_resolution.rs::a_label_of_a_statement_is_a_name_a_disable_uses`
+- `tests/name_resolution.rs::a_name_in_a_labelled_statement_is_reported_once`
+- `tests/name_resolution.rs::the_names_in_an_action_block_of_an_assertion_item_are_resolved`
+- `tests/name_resolution.rs::a_block_in_an_action_block_of_an_assertion_item_is_a_scope_and_a_name`
 - `tests/name_resolution.rs::a_for_loop_header_declares_its_variables_for_its_body`
 - `tests/name_resolution.rs::the_names_of_a_for_loop_that_declares_no_variable_are_resolved`
 

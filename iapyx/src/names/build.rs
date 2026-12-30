@@ -1834,7 +1834,9 @@ impl Builder {
                     }
                 }
             }
-            Item::Process(node) => self.walk_statements(scope, file, &node),
+            // The action blocks of an assertion item hold statements as a
+            // procedure does (§16.3, §16.14).
+            Item::Process(node) | Item::Assertion(node) => self.walk_statements(scope, file, &node),
             Item::Bind(node) => self.binds.push(PendingBind {
                 scope,
                 file,
@@ -1847,7 +1849,6 @@ impl Builder {
             | Item::Timeunit(_)
             | Item::Macro(_)
             | Item::DefaultDisable(_)
-            | Item::Assertion(_)
             | Item::Dpi(_)
             | Item::ExternHeader(_)
             | Item::Error(_) => {}

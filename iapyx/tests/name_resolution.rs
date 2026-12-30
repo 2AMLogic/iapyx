@@ -310,6 +310,85 @@ fn a_label_of_a_statement_is_a_name_a_disable_uses() {
     assert!(matches!(target(&design, "step"), Target::Symbol(_)));
 }
 
+/// A statement with a label is read in the block its label names (IEEE 1800
+/// §9.3.5) and not also in the block around it.
+#[test]
+fn a_name_in_a_labelled_statement_is_reported_once() {
+    for item in [
+        "initial l: a = zz;",
+        "initial begin l: if (a) a = zz; end",
+        "initial l: assert (a) m: a = zz;",
+        "initial l: repeat (2) m: while (a) n: a = zz;",
+        "initial l: for (a = 0; a < 2; a++) a = zz;",
+        "always l: @(a) a <= zz;",
+        "task t; l: a = zz; endtask",
+        "function void f(); l: a = zz; endfunction",
+        "if (1) begin : g initial l: a = zz; end",
+    ] {
+        one_error(
+            &resolve(&format!("module top; int a; {item} endmodule\n")),
+            &["`zz` is not declared"],
+        );
+    }
+}
+
+/// The action blocks of an assertion item hold statements (IEEE 1800 §16.3,
+/// §16.14), whose names are read as those of a procedure are, in blocks and
+/// after labels.
+#[test]
+fn the_names_in_an_action_block_of_an_assertion_item_are_resolved() {
+    for assertion in [
+        "assert property (@(posedge c) a)",
+        "assume property (@(posedge c) a)",
+        "cover property (@(posedge c) a)",
+        "assert #0 (a)",
+        "assert final (a)",
+    ] {
+        for action in [
+            "begin b = zz; end",
+            "begin : n b = zz; end",
+            "if (a) begin b = zz; end",
+            "l: b = zz;",
+        ] {
+            one_error(
+                &resolve(&format!(
+                    "module top; logic c, a, b; {assertion} {action} endmodule\n"
+                )),
+                &["`zz` is not declared"],
+            );
+        }
+    }
+    one_error(
+        &resolve(
+            "module top; logic c, a, b;\n\
+             assert property (@(posedge c) a) b = 1; else begin b = zz; end\n\
+             endmodule\n",
+        ),
+        &["`zz` is not declared"],
+    );
+}
+
+/// A block in an action block of an assertion item is a name of the scope
+/// the assertion is written in (IEEE 1800 §9.3.4, §9.3.5, §23.6).
+#[test]
+fn a_block_in_an_action_block_of_an_assertion_item_is_a_scope_and_a_name() {
+    clean(&resolve(
+        "module top; logic c, a, b;\n\
+         assert property (@(posedge c) a) begin : n int v; v = 1; end else m: b = 0;\n\
+         initial begin b = top.n.v; disable top.m; end\n\
+         endmodule\n",
+    ));
+    one_error(
+        &resolve(
+            "module top; logic c, a, b;\n\
+             assert property (@(posedge c) a) begin : n b = 0; end\n\
+             assert property (@(posedge c) a) begin : n b = 1; end\n\
+             endmodule\n",
+        ),
+        &["`n` is already declared in this scope"],
+    );
+}
+
 #[test]
 fn a_prefix_block_label_exposes_the_variables_of_the_block() {
     for (open, close) in [("begin", "end"), ("fork", "join")] {

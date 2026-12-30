@@ -20496,3 +20496,42 @@ fn an_assignment_to_a_triggered_state_is_refused_as_icarus_refuses_it() {
         ],
     );
 }
+
+/// The action blocks of an assertion item are read as procedural statements
+/// are (IEEE 1800 §16.3, §16.14), and their blocks are names of the scope
+/// around the assertion (§9.3.5). Icarus Verilog 13.0 reads no concurrent
+/// and no deferred assertion, so Verilator 5.054 is the oracle for what a
+/// name is.
+#[test]
+fn an_action_block_of_an_assertion_item_is_read_as_verilator_reads_it() {
+    check_typed(
+        "assertion-action-blocks",
+        &[
+            Typed {
+                name: "an_undeclared_name_in_a_block",
+                program: "module top; logic c, a, b; \
+                          assert property (@(posedge c) a) begin b = zz; end endmodule\n",
+                iverilog: "concurrent_assertion_item not supported",
+                verilator: "Can't find definition of variable: 'zz'",
+                ours: &["`zz` is not declared"],
+            },
+            Typed {
+                name: "an_undeclared_name_in_a_deferred_action",
+                program: "module top; logic a, b; \
+                          assert #0 (a) begin b = zz; end endmodule\n",
+                iverilog: "Deferred assertions are not supported",
+                verilator: "Can't find definition of variable: 'zz'",
+                ours: &["`zz` is not declared"],
+            },
+            Typed {
+                name: "two_blocks_of_one_name",
+                program: "module top; logic c, a, b; \
+                          assert property (@(posedge c) a) begin : n b = 0; end \
+                          assert property (@(posedge c) a) begin : n b = 1; end endmodule\n",
+                iverilog: "'n' has already been declared",
+                verilator: "Duplicate declaration of block: 'n'",
+                ours: &["`n` is already declared in this scope"],
+            },
+        ],
+    );
+}
