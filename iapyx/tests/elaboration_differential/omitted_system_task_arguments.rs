@@ -24,7 +24,9 @@ const ALONE: &str = "$display(,); $write(,); $display(\"|\");";
 const FUNCTIONS: [&str; 3] = ["$signed(a,)", "$clog2(,)", "$random(,)"];
 
 fn program(statements: &str) -> String {
-    format!("module top;\n  reg a;\n  initial begin\n    a = 1;\n    {statements}\n  end\nendmodule\n")
+    format!(
+        "module top;\n  reg a;\n  initial begin\n    a = 1;\n    {statements}\n  end\nendmodule\n"
+    )
 }
 
 #[test]
