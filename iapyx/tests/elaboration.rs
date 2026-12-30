@@ -6633,6 +6633,30 @@ fn type_array_and_string_parameters_are_read_into_the_design() {
     assert_eq!(parameter("top.n.T").1, ParameterOrigin::Default);
 }
 
+#[test]
+fn a_parameter_bound_outside_64_bits_leaves_an_error_type() {
+    let found = systemverilog(
+        "module top;
+           parameter signed [65'h1_0000_0000_0000_0001:65'h1_0000_0000_0000_0000] P = 1;
+           parameter int A [65'h1_0000_0000_0000_0000:65'h1_0000_0000_0000_0001] = '{1, 2};
+         endmodule",
+    );
+    assert_eq!(found.diagnostics.len(), 2, "{}", found.render());
+    for path in ["top.P", "top.A"] {
+        let param = found.design.object(object(&found, path));
+        assert!(
+            found.diagnostics.iter().any(|d| {
+                d.loc == Some(param.loc)
+                    && d.section == Some(Section::Parameters)
+                    && d.message.starts_with("a parameter index outside 64 bits")
+            }),
+            "{}",
+            found.render()
+        );
+        assert_eq!(found.design.r#type(param.ty), &iapyx::design::Type::ERROR);
+    }
+}
+
 /// The type prefix of a pattern in a parameter default resolves in each
 /// instance (§6.20.3, §10.9), before generate selection.
 #[test]

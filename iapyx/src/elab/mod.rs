@@ -1741,7 +1741,9 @@ impl Elaborator<'_> {
                     }
                     _ => Type::logic(vec![Dim::new(i64::from(bits.width()) - 1, 0)], signed),
                 };
-                ty.signed = signed;
+                if !ty.is_error() {
+                    ty.signed = signed;
+                }
                 (
                     Some(Const::Int {
                         value: bits.clone(),
@@ -1781,65 +1783,22 @@ impl Elaborator<'_> {
     /// element, its packed range, and for an array a dimension per
     /// unpacked one, the first written outermost.
     fn parameter_type(&mut self, ty: &plan::param::ResolvedType, loc: Loc) -> Type {
-        use iapyx_value::Sign;
         use plan::param::ResolvedType;
-        let dimension = |left: i128, right: i128| match (i64::try_from(left), i64::try_from(right))
-        {
-            (Ok(left), Ok(right)) => Some(Dim::new(left, right)),
-            _ => None,
-        };
         match ty {
-            ResolvedType::Array {
-                left,
-                right,
-                element,
-            } => {
-                let Some(dim) = dimension(*left, *right) else {
+            ResolvedType::Integral { .. }
+            | ResolvedType::Real(_)
+            | ResolvedType::String
+            | ResolvedType::Array { .. } => plan::declared_parameter_type(ty)
+                .as_ref()
+                .and_then(plan::elaborated_type)
+                .unwrap_or_else(|| {
                     self.unsupported(
                         Section::Parameters,
                         loc,
-                        "an array parameter index outside 64 bits",
+                        "a parameter index outside 64 bits",
                     );
-                    return Type::ERROR;
-                };
-                let mut ty = self.parameter_type(element, loc);
-                ty.unpacked.insert(0, dim);
-                ty
-            }
-            ResolvedType::Integral {
-                width,
-                sign,
-                range,
-                element,
-                ..
-            } => {
-                let (element, width) = (*element, *width);
-                let packed = match *range {
-                    Some((left, right)) => match dimension(left, right) {
-                        Some(dim) => vec![dim],
-                        None => {
-                            self.unsupported(
-                                Section::Parameters,
-                                loc,
-                                "a packed parameter index outside 64 bits",
-                            );
-                            Vec::new()
-                        }
-                    },
-                    None if element.bits() != Some(width) => {
-                        vec![Dim::new(i64::from(width) - 1, 0)]
-                    }
-                    None => Vec::new(),
-                };
-                Type {
-                    element,
-                    packed,
-                    unpacked: Vec::new(),
-                    signed: *sign == Sign::Signed,
-                }
-            }
-            ResolvedType::Real(element) => Type::of(*element),
-            ResolvedType::String => Type::of(Element::String),
+                    Type::ERROR
+                }),
             ResolvedType::Inferred(Some(ty)) => {
                 let Some(mut ty) = plan::elaborated_type(ty) else {
                     self.unsupported(Section::Parameters, loc, "the inferred parameter type");
