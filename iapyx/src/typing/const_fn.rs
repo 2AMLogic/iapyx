@@ -31,7 +31,8 @@ use crate::typing::evaluator::{
     checked_total, Context, Evaluated, Evaluator, Options, Spendings, Unwrapped, ValueProbe, SELF,
 };
 use crate::typing::expr::{
-    value_selections, variable_read, whole_expression, Bound, ReadPath, Selected, Selection,
+    counts_from_last, value_selections, variable_read, whole_expression, Bound, ReadPath, Selected,
+    Selection, COUNT_CHANGED,
 };
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{
@@ -4344,6 +4345,7 @@ impl Frame<'_> {
             self.refit(&name, &mut path);
             new
         };
+        self.check_counted(evaluator, &name, &path, lvalue.syntax().text_range())?;
         // Evaluate the right-hand side even when no element takes the result.
         if path.reaches() {
             self.store(evaluator, &name, &path, new, lvalue.syntax().text_range())
@@ -5227,6 +5229,7 @@ impl Frame<'_> {
         let Some(array) = ty.array() else {
             return Err(());
         };
+        self.check_counted(evaluator, name, path, range)?;
         let element = array.element_type();
         let pop_default = || {
             if method.pops() {
@@ -5415,12 +5418,20 @@ impl Frame<'_> {
             }
             bit = false;
             let packed = ty.is_integral() && !member;
+            // What `$` counts from in an index of a queue (§7.10.1).
+            let held = match ty.array().and_then(|array| array.dims.first()) {
+                Some(ArrayDimension::Queue { .. }) => self.variable_array_len(name, &path.parts),
+                _ => None,
+            };
+            if let Some(len) = held.filter(|_| counts_from_last(step)) {
+                path.counted.push((path.parts.len(), len));
+            }
             let selected = self
                 .read(evaluator, |inner| {
                     if member {
                         inner.member_selection(&ty, step)
                     } else {
-                        inner.selection(&ty, step, true)
+                        inner.selection(&ty, step, true, held)
                     }
                 })
                 .map_err(|_| ())?;
@@ -5599,6 +5610,29 @@ impl Frame<'_> {
         }
     }
 
+    /// Reports a path whose index counted from the last element of a queue
+    /// with `$` as an operand, `q[$ - 1]`, where the queue's length has
+    /// changed since: the right-hand side of the assignment or an argument
+    /// of the method popped it. Verilator 5.054 counts from the new length,
+    /// which the position already evaluated does not.
+    fn check_counted(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        name: &str,
+        path: &Target,
+        range: TextRange,
+    ) -> Result<(), ()> {
+        let changed = path
+            .counted
+            .iter()
+            .any(|(depth, len)| self.variable_array_len(name, &path.parts[..*depth]) != Some(*len));
+        if changed {
+            evaluator.diags.unsupported(range, COUNT_CHANGED);
+            return Err(());
+        }
+        Ok(())
+    }
+
     fn selected_value(
         &self,
         evaluator: &mut Evaluator<'_>,
@@ -5736,6 +5770,7 @@ impl Frame<'_> {
         value: Value,
         range: TextRange,
     ) -> Ran {
+        self.check_counted(evaluator, name, path, range)?;
         let mut bindings = self.bindings.borrow_mut();
         let Some(Local::Variable(binding, size) | Local::FunctionResult(binding, size)) =
             bindings.get_mut(identifier_key(name))
@@ -6148,6 +6183,9 @@ fn foreach_dimensions(ty: &DataType) -> Vec<Iterated> {
 struct Target {
     parts: Vec<Part>,
     bits: Vec<Selection>,
+    /// Each queue an index counted from with `$` as an operand: the number
+    /// of parts that lead to it and the elements it held then.
+    counted: Vec<(usize, usize)>,
 }
 
 /// A step of the left-hand side of an assignment through an aggregate value

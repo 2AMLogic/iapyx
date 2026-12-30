@@ -361,33 +361,41 @@ pub(super) fn value_selections(
 
 /// The `$` of a select `[ $ ]`, when its expression is that token alone:
 /// the index of the last element a queue holds (IEEE 1800-2017 §7.10.1).
-fn last_index(expr: &SyntaxNode) -> Option<TextRange> {
+pub(super) fn last_index(expr: &SyntaxNode) -> Option<TextRange> {
     match Evaluator::unwrap(expr) {
         Unwrapped::Token(token) if token.kind() == SyntaxKind::DOLLAR => Some(token.text_range()),
         _ => None,
     }
 }
 
-/// Finds a `$` used as an operand in the current index, as in `q[$ - 1]`.
-/// A nested select resolves its own `$` against the queue it reads.
-fn dollar_operand(expr: &SyntaxNode) -> Option<TextRange> {
-    let mut levels = vec![expr.children_with_tokens()];
-    while let Some(children) = levels.last_mut() {
-        match children.next() {
-            Some(SyntaxElement::Node(node)) if node.kind() != SyntaxKind::SELECT => {
-                levels.push(node.children_with_tokens());
-            }
-            Some(SyntaxElement::Token(token)) if token.kind() == SyntaxKind::DOLLAR => {
-                return Some(token.text_range());
-            }
-            Some(_) => {}
-            None => {
-                levels.pop();
+/// Whether `$` is an operand in an index or a slice bound of `select`, as
+/// in `q[$ - 1]`, and not alone in one. A nested select's `$` is its own.
+pub(super) fn counts_from_last(select: &SyntaxNode) -> bool {
+    ast::exprs(select).any(|expr| {
+        if last_index(&expr).is_some() {
+            return false;
+        }
+        let mut pending = vec![expr];
+        while let Some(node) = pending.pop() {
+            for child in node.children_with_tokens() {
+                match child {
+                    SyntaxElement::Node(node) if node.kind() != SyntaxKind::SELECT => {
+                        pending.push(node);
+                    }
+                    SyntaxElement::Token(token) if token.kind() == SyntaxKind::DOLLAR => {
+                        return true;
+                    }
+                    _ => {}
+                }
             }
         }
-    }
-    None
+        false
+    })
 }
+
+/// What reports a `$` that counted from a length the queue no longer has.
+pub(super) const COUNT_CHANGED: &str = "a `$` as an operand in an index of a queue whose length \
+     changes before the element is used, in a constant function,";
 
 /// Where a packed selection reads or writes, and how to read its bits.
 pub(crate) struct Selection {
@@ -893,6 +901,17 @@ impl Evaluator<'_> {
     pub(crate) fn token(&mut self, token: &SyntaxToken, ctx: Context) -> Evaluated {
         if token.kind() == SyntaxKind::STRING {
             return self.string_literal(token, ctx);
+        }
+        if let Some(last) = self
+            .queue_last
+            .filter(|_| token.kind() == SyntaxKind::DOLLAR)
+        {
+            let Some(last) = last else {
+                return Evaluated::new(DataType::int(), None);
+            };
+            // A queue holds far fewer elements than an `int` counts.
+            let bits = Vec4::from_u64(32, last as u64);
+            return self.integral(bits, 32, Sign::Signed, ctx);
         }
         self.unsupported(
             token.text_range(),
@@ -1562,7 +1581,11 @@ impl Evaluator<'_> {
         let selected = if select.kind() == SyntaxKind::PATH_NAME {
             self.member_selection(ty, select)
         } else {
-            self.selection(ty, select, want)
+            let len = match &value {
+                Some(Value::Array(elements)) => Some(elements.len()),
+                _ => None,
+            };
+            self.selection(ty, select, want, len)
         };
         let selected = match selected {
             Ok(selected) => selected,
@@ -1576,6 +1599,15 @@ impl Evaluator<'_> {
                 let receiver = path.read(self);
                 if receiver.ty == DataType::Error {
                     return receiver;
+                }
+                // `$` counted from the elements the queue held before a
+                // pop in the index; which count it names is not read.
+                if let (Some(Value::Array(before)), Some(Value::Array(after))) =
+                    (&value, &receiver.value)
+                {
+                    if before.len() != after.len() && counts_from_last(select) {
+                        return self.unsupported(select.text_range(), COUNT_CHANGED);
+                    }
                 }
                 receiver.value
             }
@@ -1592,15 +1624,12 @@ impl Evaluator<'_> {
     }
 
     /// A bound of a slice of a queue (IEEE 1800-2017 §7.10.1): `$` is the
-    /// index of the last element, and any other bound is a constant index
-    /// read as the index of an element is. Where a value is read, a bound
+    /// index of the last element, alone or as an operand, and any other
+    /// bound is a constant index read as the index of an element is. Where a value is read, a bound
     /// that is not known is an error at the bound.
     fn slice_bound(&mut self, expr: &SyntaxNode, want: bool) -> Result<Bound, Evaluated> {
         if last_index(expr).is_some() {
             return Ok(Bound::Last);
-        }
-        if let Some(dollar) = dollar_operand(expr) {
-            return Err(self.unsupported(dollar, "`$` as an expression"));
         }
         match self.index_element_for(&SyntaxElement::Node(expr.clone()), want) {
             Ok(Index::Known { number }) | Err(number) => Ok(Bound::Known(number)),
@@ -1624,8 +1653,31 @@ impl Evaluator<'_> {
 
     /// What a select of a value of type `ty` takes. `Err` carries the error
     /// a select reports; a type that is none stands for a read that
-    /// reported already.
+    /// reported already. Where `ty` is a queue, `len` is the number of
+    /// elements it holds, if known, which `$` in the select counts from
+    /// (IEEE 1800-2017 §7.10.1).
     pub(crate) fn selection(
+        &mut self,
+        ty: &DataType,
+        select: &SyntaxNode,
+        want: bool,
+        len: Option<usize>,
+    ) -> Result<Selected, Evaluated> {
+        let queue = ty
+            .array()
+            .is_some_and(|array| matches!(array.dims.first(), Some(ArrayDimension::Queue { .. })));
+        // A nested select reads `$` against the queue it selects from.
+        let last = queue.then(|| {
+            len.and_then(|len| i128::try_from(len).ok())
+                .map(|len| len - 1)
+        });
+        let enclosing = std::mem::replace(&mut self.queue_last, last);
+        let selected = self.selection_of(ty, select, want);
+        self.queue_last = enclosing;
+        selected
+    }
+
+    fn selection_of(
         &mut self,
         ty: &DataType,
         select: &SyntaxNode,
@@ -1700,9 +1752,6 @@ impl Evaluator<'_> {
             // dynamic array or a queue is indexed from 0, and whether it
             // holds an element there is read from its value (IEEE 1800-2017
             // §7.5.1, §7.10.1).
-            if let Some(dollar) = dollar_operand(&exprs[0]) {
-                return Err(self.unsupported(dollar, "`$` as an expression"));
-            }
             let position = match self.index_for(&exprs[0], want) {
                 Index::Known { number } => match array.dims.first() {
                     Some(ArrayDimension::Fixed(range)) => range.position(number),
@@ -2124,7 +2173,9 @@ pub(crate) fn operands(node: &SyntaxNode) -> Vec<SyntaxElement> {
     node.children_with_tokens()
         .filter(|element| match element {
             SyntaxElement::Node(node) => node.kind() != SyntaxKind::ATTRIBUTE,
-            SyntaxElement::Token(token) => token.kind() == SyntaxKind::STRING,
+            SyntaxElement::Token(token) => {
+                matches!(token.kind(), SyntaxKind::STRING | SyntaxKind::DOLLAR)
+            }
         })
         .collect()
 }

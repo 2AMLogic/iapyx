@@ -6510,6 +6510,72 @@ fn the_last_element_of_a_queue_and_the_other_forms_of_new_match_verilator_at_run
     );
 }
 
+/// `$` as an operand in an index or a slice bound of a queue (IEEE
+/// 1800-2017 §7.10.1). Verilator 5.054 runs the same function bodies at run
+/// time; it does not read `$` under `+` or `/` there, so those forms are
+/// checked against the standard in `tests/typing_sv.rs` alone. Icarus
+/// Verilog 13.0 reports a syntax error at `q[$-1]`.
+#[test]
+fn dollar_as_an_operand_of_a_queue_index_matches_verilator_at_runtime() {
+    if !have_reference("verilator", "compare `$` as an operand of a queue index") {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: r#"function automatic int read(input int i);
+                        int q[$] = '{10, 20, 30};
+                        case (i)
+                          0: return q[$-1];
+                          1: return q[$ - 0];
+                          2: return q[$-2] + q[$];
+                          3: return q[$-5];
+                          default: return q[q[$-2] / 10 - 1];
+                        endcase
+                      endfunction
+                      function automatic int written();
+                        int q[$] = '{10, 20, 30};
+                        q[$-1] = 5; q[$-2] += 1; q[$-1]++; q[$-9] = 4;
+                        return q.size() * 1000000 + q[0] * 10000 + q[1] * 100 + q[2];
+                      endfunction
+                      function automatic int sliced();
+                        int q[$] = '{10, 20, 30};
+                        int r[$];
+                        int s[$];
+                        r = q[1:$-1]; s = q[$-1:$];
+                        return r.size() * 1000000 + r[0] * 10000 + s[0] * 100 + s[1];
+                      endfunction
+                      function automatic int slice_written();
+                        int q[$] = '{10, 20, 30};
+                        q[$-1:$] = '{1, 2};
+                        return q[0] * 10000 + q[1] * 100 + q[2];
+                      endfunction
+                      function automatic int nested();
+                        int p[$][$];
+                        p = '{'{1, 2}, '{3, 4, 5}};
+                        return p[$-1][$] * 10 + p[$][$-2];
+                      endfunction"#,
+    };
+    let cases = cases_of(&[
+        "read(0)",
+        "read(1)",
+        "read(2)",
+        "read(3)",
+        "read(4)",
+        "written()",
+        "sliced()",
+        "slice_written()",
+        "nested()",
+    ]);
+    compare_at_runtime(
+        &["verilator"],
+        "dollar-operand",
+        "calls with `$` as an operand of a queue index",
+        &fixture,
+        &cases,
+    );
+}
+
 /// A slice of a queue in a constant function (IEEE 1800-2017 §7.10.1):
 /// `q[lo:hi]` gives a queue with the elements at the indices from `lo` to
 /// `hi`, `$` in a bound the last element, a range that reaches past the

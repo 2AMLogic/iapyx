@@ -26172,6 +26172,98 @@ const SLICES: &str = r#"localparam int Q[$] = '{3, 7, 9};
 /// initializer of a declaration and assigned to a queue, to a bounded queue
 /// and to a dynamic array; the slice shares nothing with its queue, and a
 /// select or a method after it reads the slice.
+/// `$` as an operand in an index or a slice bound of a queue is the index of
+/// its last element, -1 for a queue that holds none (IEEE 1800-2017
+/// §7.10.1): a read past either end gives the default value, a write at the
+/// size appends and any other write past an end is ignored. A nested select
+/// counts from its own queue.
+#[test]
+fn dollar_as_an_operand_counts_from_the_last_element_of_a_queue() {
+    for (statements, expected) in [
+        ("return q[$-1];", 20),
+        ("return q[$ - 0];", 30),
+        ("return q[($)];", 30),
+        ("return q[$-2] + q[$];", 40),
+        ("return q[$/2];", 20),
+        ("return q[$+1];", 0),
+        ("return q[$-5];", 0),
+        ("q[$-1] = 5; return q[0]*10000 + q[1]*100 + q[2];", 100530),
+        ("q[$+1] = 5; return q.size()*100 + q[$];", 405),
+        ("q[$+2] = 5; return q.size()*100 + q[$];", 330),
+        ("q[$-9] = 5; return q.size()*100 + q[0];", 310),
+        ("q[$+1] += 5; return q.size()*100 + q[$];", 405),
+        ("q[$-1] += 5; return q[1];", 25),
+        ("q[$-1]++; return q[1];", 21),
+        ("q.delete(); q[$+1] = 7; return q.size()*100 + q[0];", 107),
+        ("q.delete(); return q[$-0] + q[$+1];", 0),
+        ("r = q[1:$-1]; return r.size()*100 + r[0];", 120),
+        (
+            "r = q[$-1:$]; return r.size()*10000 + r[0]*100 + r[1];",
+            22030,
+        ),
+        ("r = q[$+1:$]; return r.size();", 0),
+        ("q = q[0:$-1]; return q.size()*100 + q[$];", 220),
+        (
+            "q[$-1:$] = '{1, 2}; return q[0]*10000 + q[1]*100 + q[2];",
+            100102,
+        ),
+        ("return q[q[$-2] - 10 + $ - 1];", 20),
+        (
+            "p = '{'{1, 2}, '{3, 4, 5}}; return p[$-1][$]*10 + p[$][$-2];",
+            23,
+        ),
+        ("if (0) q[$-1] = q[$+1]; return q[1];", 20),
+        ("return $bits(q[$-1]);", 32),
+    ] {
+        let body = format!(
+            "function automatic int f(); int q[$] = '{{10, 20, 30}}; int r[$]; int p[$][$]; \
+             {statements} endfunction"
+        );
+        let scope = scope_of_sv(&body);
+        assert_eq!(
+            eval_sv(&scope, "f()").to_i128(),
+            Some(expected),
+            "{statements}"
+        );
+    }
+    let scope = scope_of_sv("localparam int Q[$] = '{3, 7, 9};");
+    for (text, expected) in [("Q[$-1]", 7), ("Q[0:$-1][$]", 7)] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+/// What `$` as an operand does not read: an index of another array, a bound
+/// of `inside` that is `$` alone, and an element of a queue whose length
+/// changes between the `$` and its use, where the count is another.
+#[test]
+fn dollar_as_an_operand_reports_what_it_does_not_read() {
+    let changed = "a `$` as an operand in an index of a queue whose length changes before the \
+                   element is used, in a constant function, is not supported yet";
+    let other = "`$` as an expression is not supported yet";
+    for (statements, message) in [
+        ("return d[$-1];", other),
+        ("return q[d[$-1]];", other),
+        ("return $ - 1;", other),
+        (
+            "return q[(0 inside {[0:$]}) ? 0 : 1];",
+            "`$` as a bound of `inside` is not supported yet",
+        ),
+        ("q[$-1] = q.pop_back(); return 0;", changed),
+        ("q[$-1] += q.pop_front(); return 0;", changed),
+        ("return q[$ - q.pop_front()];", changed),
+        ("p[$-0].push_back(p.pop_back()[0]); return 0;", changed),
+    ] {
+        let source = format!(
+            "function automatic int f(); int q[$] = '{{3, 7, 9}}; int d[] = '{{3, 7, 9}}; \
+             int p[$][$] = '{{'{{1}}, '{{2}}}}; {statements} endfunction localparam int R = f();"
+        );
+        let source = format!("module m;\n{source}\nendmodule\n");
+        let (_, diagnostics) = module_reporting_sv(&source);
+        let found = diagnostics.messages();
+        assert_eq!(found, [message], "{statements}");
+    }
+}
+
 #[test]
 fn a_slice_of_a_queue_gives_the_elements_a_range_names() {
     for (statements, expected) in [
@@ -26336,26 +26428,6 @@ fn a_slice_of_a_queue_reports_what_breaks_a_rule_where_it_is_written() {
         ),
         ("b = q[1.5:2];", "1.5", "`real` is not an integer"),
         ("b = q[1:2.5];", "2.5", "`real` is not an integer"),
-        (
-            "b = q[$ - 1:$];",
-            "$",
-            "`$` as an expression is not supported yet",
-        ),
-        (
-            "b = q[$ - 1];",
-            "$",
-            "`$` as an expression is not supported yet",
-        ),
-        (
-            "b = q[q[$ - 1]:$];",
-            "$",
-            "`$` as an expression is not supported yet",
-        ),
-        (
-            "return q[$ - 1];",
-            "$",
-            "`$` as an expression is not supported yet",
-        ),
         (
             "e = d[0:1];",
             "[0:1]",

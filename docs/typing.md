@@ -415,7 +415,12 @@ insertion (§7.10.3). An index that is negative or past the end changes
 nothing. A pop of a queue that holds no element gives the default value of
 the element type: the standard says nothing of it, and Verilator 5.054
 reads 0 for a four-state element. The index `$` names the last element of a
-queue (§7.10.1), in a bound of a slice too: `q[lo:hi]` gives a queue of the
+queue (§7.10.1), in a bound of a slice too. It may be an operand there, as
+in `q[$-1]` and `q[1:$-1]`: `Evaluator::selection` sets what it stands for,
+the length less one, while it reads the selects of that queue, so a nested
+select counts from its own. Where the queue's length changes before the
+element is used, the count is reported as unsupported
+(`Frame::check_counted`). `q[lo:hi]` gives a queue of the
 same type with the elements at the indices from `lo` to `hi`, a range that
 reaches past the first or the last element the elements the queue holds
 there, and a range that names none a queue that holds none. The bounds are
