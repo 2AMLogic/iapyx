@@ -472,8 +472,11 @@ pub(crate) struct Builder {
     /// 1800 §25.9), with the interface it names and the modport its type
     /// selects, which is part of its type (§25.5).
     pub(super) virtual_interfaces: BTreeMap<SymbolId, resolve::VirtualInterface>,
-    /// The `always_comb` and `always_latch` procedures that call a function,
-    /// found when a component of a virtual interface is first read.
+    /// The components reached through a virtual interface, checked once every
+    /// scope is resolved.
+    pub(super) virtual_components: std::cell::RefCell<Vec<resolve::VirtualComponent>>,
+    /// The `always_comb` and `always_latch` procedures, found when a
+    /// component of a virtual interface is first checked.
     pub(super) inferred_procedures: std::cell::OnceCell<Vec<resolve::InferredProcedure>>,
     /// The member scopes declared by a union, where a virtual interface
     /// is not a member (§25.9).
@@ -752,6 +755,7 @@ impl Builder {
             type_bindings: BTreeMap::new(),
             named_types: BTreeMap::new(),
             virtual_interfaces: BTreeMap::new(),
+            virtual_components: std::cell::RefCell::new(Vec::new()),
             inferred_procedures: std::cell::OnceCell::new(),
             union_members: BTreeSet::new(),
             forward_typedefs: BTreeMap::new(),

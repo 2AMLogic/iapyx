@@ -37979,3 +37979,71 @@ fn an_assignment_to_a_triggered_state_is_reported() {
         clean(&resolve(&module(item)));
     }
 }
+
+#[test]
+fn a_called_function_is_read_however_it_and_its_writes_are_spelled() {
+    let resolved = |items: &str| {
+        resolve(&format!(
+            "interface bus; logic a, b; endinterface\n\
+             package p; virtual bus vif; function logic f(); return vif.a; endfunction endpackage\n\
+             module top; import p::*; virtual bus v; logic x, c; {items} endmodule\n"
+        ))
+    };
+    let method = "class C; static function logic f(); return v.a; endfunction endclass ";
+    let external = "class C; extern static function logic f(); endclass \
+                    function logic C::f(); return v.a; endfunction ";
+    let default = "function logic f(input logic q = v.a); return q; endfunction ";
+    let second = "function logic f(logic k, logic q = v.a); return q; endfunction ";
+    for (items, path) in [
+        ("always_comb x = p::f();", "vif.a"),
+        ("always_comb begin p::vif.b = c; x = p::f(); end", "vif.a"),
+        (&format!("{default} always_comb x = f();"), "v.a"),
+        (&format!("{default} always_comb x = f(.q());"), "v.a"),
+        (&format!("{second} always_comb x = f(c);"), "v.a"),
+        (&format!("{second} always_comb x = f(.k(c));"), "v.a"),
+        (&format!("{method} always_comb x = C::f;"), "v.a"),
+        (&format!("{external} always_comb x = C::f();"), "v.a"),
+        (&format!("{external} always_comb x = C::f;"), "v.a"),
+        (&format!("always_comb x = C::f(); {external}"), "v.a"),
+        // Called without parentheses from a method of the same class.
+        (
+            "class C; static function logic g(); return f; endfunction \
+             static function logic f(); return v.a; endfunction endclass \
+             always_comb x = C::g();",
+            "v.a",
+        ),
+        // A call in the body declared outside the class is followed.
+        (
+            "function logic g(); return v.a; endfunction \
+             class C; extern static function logic f(); endclass \
+             function logic C::f(); return g(); endfunction always_comb x = C::f();",
+            "v.a",
+        ),
+    ] {
+        let design = resolved(items);
+        let reported: Vec<_> = design
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert_eq!(reported, [in_a_sensitivity_list("a", path)], "{items}");
+    }
+    for items in [
+        "always_comb begin p::vif.a = c; x = p::f(); end",
+        "always_comb begin vif.a = c; x = p::f(); end",
+        "import p::vif; always_comb begin vif.a = c; x = p::f(); end",
+        &format!("{default} always_comb x = f(c);"),
+        &format!("{default} always_comb x = f(.q(c));"),
+        &format!("{second} always_comb x = f(c, c);"),
+        &format!("{method} always_comb begin v.a = c; x = C::f; end"),
+        &format!("{external} always_comb begin v.a = c; x = C::f; end"),
+        "class C; extern static function logic f(); endclass \
+         function logic C::f(); virtual bus w; w = v; return w.a; endfunction \
+         always_comb x = C::f();",
+        // The name of a function is the variable of its result within it.
+        "function logic f(input logic q = v.a); f = q; x = f; endfunction \
+         always_comb x = f(c);",
+    ] {
+        clean(&resolved(items));
+    }
+}

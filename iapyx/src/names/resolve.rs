@@ -27,7 +27,7 @@ use specialization::{ConstructorTarget, HandlePath, MemberPrefix};
 pub(super) use specialization::{
     DependentBase, DependentMember, DependentNew, DependentScope, ScopedMember,
 };
-pub(super) use virtual_interface_context::InferredProcedure;
+pub(super) use virtual_interface_context::{InferredProcedure, VirtualComponent};
 
 use iapyx_syntax::ast::{self, AstNode, ClassDecl, DataType};
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode, SyntaxNodeChildren};
@@ -2515,6 +2515,7 @@ impl Builder {
         self.check_specialized_receivers(&mut interface_checks);
         self.report_interface_conflicts(interface_checks);
         self.check_forward_typedefs();
+        self.report_virtual_components();
         self.check_genvar_references();
     }
 

@@ -9,6 +9,16 @@ mod written;
 
 pub(in crate::names) use written::InferredProcedure;
 
+/// A component reached through a virtual interface, and where it is named.
+pub(in crate::names) struct VirtualComponent {
+    file: FileId,
+    node: SyntaxNode,
+    /// Whether it is a net or a variable.
+    signal: bool,
+    name: String,
+    text: String,
+}
+
 use super::{Builder, Cursor, ValueMembers, VirtualMember};
 use crate::names::{path, ElementKind, FileId, SymbolKind};
 use iapyx_syntax::syntax::SyntaxNode;
@@ -22,11 +32,10 @@ use iapyx_syntax::SyntaxKind::{
 };
 
 impl Builder {
-    /// The report of the component `name` of the virtual interface `ty`,
-    /// read at `node`, when it is read where the standard does not let a
-    /// component of a virtual interface be used. `None` when the member is
-    /// not reached through a virtual interface.
-    pub(super) fn virtual_component_problem(
+    /// Notes the component `name` of the virtual interface `ty`, read or
+    /// written at `node`, for [`Builder::report_virtual_components`]. A member
+    /// not reached through a virtual interface is none.
+    pub(super) fn check_virtual_component(
         &self,
         ty: &ValueMembers,
         name: &str,
@@ -34,46 +43,54 @@ impl Builder {
         file: FileId,
         node: &SyntaxNode,
         text: &str,
-    ) -> Option<String> {
-        let virtual_interface = ty.virtual_interface.as_ref()?;
+    ) {
+        let Some(virtual_interface) = ty.virtual_interface.as_ref() else {
+            return;
+        };
         // A method of an array of virtual interfaces is no component.
         if receiver_indices < ty.unpacked_rank {
-            return None;
+            return;
         }
         let Some(VirtualMember::Found(member)) = self.virtual_member(virtual_interface, name)
         else {
-            return None;
-        };
-        let used_in =
-            self.non_procedural_context(file, node.text_range(), self.is_signal(&member))?;
-        Some(format!(
-            "`{name}` is reached through a virtual interface, whose components shall not be used in {used_in} (§25.9) ({text})"
-        ))
-    }
-
-    /// Report [`Builder::virtual_component_problem`] once, however many
-    /// instances read the name.
-    pub(super) fn check_virtual_component(
-        &mut self,
-        ty: &ValueMembers,
-        name: &str,
-        receiver_indices: usize,
-        file: FileId,
-        node: &SyntaxNode,
-        text: &str,
-    ) {
-        let Some(message) =
-            self.virtual_component_problem(ty, name, receiver_indices, file, node, text)
-        else {
             return;
         };
-        let range = node.text_range();
-        if !self
-            .diagnostics
-            .iter()
-            .any(|seen| seen.file == file && seen.range == range && seen.message == message)
-        {
-            self.error(file, range, message);
+        self.virtual_components.borrow_mut().push(VirtualComponent {
+            file,
+            node: node.clone(),
+            signal: self.is_signal(&member),
+            name: name.to_owned(),
+            text: text.to_owned(),
+        });
+    }
+
+    /// Reports each component of a virtual interface used where the standard
+    /// does not let one be, once, however many instances read the name. It
+    /// follows the resolution of every scope: what a sensitivity list holds
+    /// depends on what a procedure calls, wherever that is declared.
+    pub(super) fn report_virtual_components(&mut self) {
+        for component in self.virtual_components.take() {
+            let VirtualComponent {
+                file,
+                node,
+                signal,
+                name,
+                text,
+            } = component;
+            let range = node.text_range();
+            let Some(used_in) = self.non_procedural_context(file, range, signal) else {
+                continue;
+            };
+            let message = format!(
+                "`{name}` is reached through a virtual interface, whose components shall not be used in {used_in} (§25.9) ({text})"
+            );
+            if !self
+                .diagnostics
+                .iter()
+                .any(|seen| seen.file == file && seen.range == range && seen.message == message)
+            {
+                self.error(file, range, message);
+            }
         }
     }
 
