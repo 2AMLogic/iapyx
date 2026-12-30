@@ -42,7 +42,7 @@ use crate::typing::methods::{
 };
 use crate::typing::operators::Operand;
 use crate::typing::scope::{identifier_key, Binding, ConstantName, FunctionScope, Resolver};
-use crate::typing::system::constant_function;
+use crate::typing::system::{constant_function, is_size_query};
 use crate::typing::value::Value;
 
 /// A call of a method that writes a dynamic array or a queue in a constant
@@ -909,7 +909,11 @@ impl<'a> Evaluator<'a> {
     /// Check a variable initializer and the bodies it calls without running
     /// them. Typing each body can discover more callees, including itself.
     pub(super) fn check_variable_initializer(&mut self, value: &SyntaxNode, target: &DataType) {
+        let met = self.diags.undetermined_met();
         self.check_initializer_bodies(value, Some(target));
+        if self.diags.undetermined_met() != met {
+            self.check_parameter_reads(value, Some(target), true);
+        }
     }
 
     /// A failed operand can prevent the evaluator from entering a sibling
@@ -932,8 +936,90 @@ impl<'a> Evaluator<'a> {
             inner.check_initializer_bodies(value, target);
         } else {
             inner.check_initializer_type(value, target);
+            inner.check_written_reads(value);
         }
         self.diags.extend_undetermined(diagnostics);
+    }
+
+    /// Reads every name and call written in `value`, each on its own. An
+    /// operator that fails at one operand need not type the others (a
+    /// replication count, the members of `inside`), so the operands are
+    /// found in the syntax and left to the ordinary resolution of each.
+    fn check_written_reads(&mut self, value: &SyntaxNode) {
+        // Each node with whether its value is wanted, so that a call in it
+        // has its body checked. The operand of a type query is not.
+        let mut pending = vec![(value.clone(), true)];
+        while let Some((node, follows_calls)) = pending.pop() {
+            use SyntaxKind::*;
+            let mut follows = follows_calls;
+            let mut callee = None;
+            match node.kind() {
+                // A key may name a member, and a `with` clause its own
+                // iterator: neither is a name of this scope.
+                WITH_CLAUSE => continue,
+                PATTERN_ITEM => {
+                    let item = ast::PatternItem::cast(node.clone());
+                    if let Some(value) = item.and_then(|item| item.value()) {
+                        if let Some(value) = value.node() {
+                            pending.push((value.clone(), follows_calls));
+                        }
+                    }
+                    continue;
+                }
+                PATH_EXPR => {
+                    self.eval(&node, SELF, false);
+                }
+                CALL => {
+                    let call = ast::Call::from_syntax(node.clone());
+                    callee = call.callee().map(|callee| callee.syntax().text_range());
+                    match call.callee() {
+                        Some(name) if name.is_system() => {
+                            self.eval(&node, SELF, false);
+                            let name = name.name().unwrap_or_default();
+                            let name = name.trim_start_matches('$');
+                            // A query reads types alone, except that the
+                            // size of a string or a dynamically sized value
+                            // is that of its value (§20.6.2, §20.7).
+                            if name == "typename" || (name != "clog2" && is_size_query(name)) {
+                                follows = false;
+                                let args = call
+                                    .args()
+                                    .into_iter()
+                                    .flat_map(|list| list.syntax().child_nodes(ARG))
+                                    .flat_map(|arg| ast::exprs(&arg).collect::<Vec<_>>());
+                                if follows_calls {
+                                    for arg in args {
+                                        let ty = self.type_query_operand(&arg).ty;
+                                        let sized_by_value = match &ty {
+                                            DataType::Array(array) => {
+                                                array.dims.iter().any(|dim| {
+                                                    !matches!(dim, ArrayDimension::Fixed(_))
+                                                })
+                                            }
+                                            ty => *ty == DataType::String,
+                                        };
+                                        if sized_by_value {
+                                            pending.push((arg, true));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ if follows_calls => {
+                            self.eval(&node, SELF, false);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            let children: Vec<_> = node.children().collect();
+            for child in children.into_iter().rev() {
+                if Some(child.text_range()) != callee {
+                    pending.push((child, follows));
+                }
+            }
+        }
     }
 
     fn check_initializer_bodies(&mut self, value: &SyntaxNode, target: Option<&DataType>) {
@@ -941,6 +1027,9 @@ impl<'a> Evaluator<'a> {
         let mut inner = self.in_scope(self.scope);
         inner.initializer_calls = Some(&calls);
         inner.check_initializer_type(value, target);
+        if inner.checking_parameter_reads {
+            inner.check_written_reads(value);
+        }
         for index in 0.. {
             let function = calls.borrow().get(index).cloned();
             let Some(function) = function else { break };

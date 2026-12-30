@@ -31661,6 +31661,26 @@ fn undetermined_parameter_reads_in_patterns_and_calls() {
             "function automatic int f(); return V; endfunction",
             &["U, $bits"][..],
         ),
+        (
+            "#(parameter U, parameter V, parameter W = {U{V}})",
+            "",
+            &["U{", "V}})"][..],
+        ),
+        (
+            "#(parameter U, parameter V, parameter W = U inside {V})",
+            "",
+            &["U inside", "V})"][..],
+        ),
+        (
+            "#(parameter U, parameter V, parameter W = {U, $bits(f())})",
+            "function automatic string f(); return V; endfunction",
+            &["U, $bits", "V; endfunction"][..],
+        ),
+        (
+            "#(parameter U, parameter V, parameter int [U:0] W = V)",
+            "",
+            &["U:0", "V)"][..],
+        ),
     ] {
         let (scope, diagnostics, source) = header_reporting(header, body);
         let expected: Vec<_> = reads
@@ -31708,6 +31728,35 @@ fn a_variable_read_in_a_function_keeps_later_undetermined_parameter_reads() {
         assert!(error.message.starts_with(message), "{error:?}");
     }
     assert!(scope.get("W").is_none());
+}
+
+#[test]
+fn a_module_body_reads_every_undetermined_parameter_port_of_a_declaration() {
+    for (body, reads) in [
+        ("int x = {U, V};", &["U, V}", "V};"][..]),
+        ("int x = {U{V}};", &["U{", "V}};"][..]),
+        ("localparam W = U inside {V};", &["U inside", "V};"][..]),
+        // A failed queue bound is not an omitted one: the type, its value
+        // and what reads that value stay unknown.
+        (
+            "localparam struct { int q[$:U]; } A = '{q:'{1,2}}; localparam W = A.q.size();",
+            &["U]"][..],
+        ),
+    ] {
+        let (scope, diagnostics, source) = header_reporting("#(parameter U, parameter V)", body);
+        let actual: Vec<_> = diagnostics
+            .all()
+            .iter()
+            .filter(|error| error.message.contains("neither a type nor a default value"))
+            .map(|error| error.range.start.as_usize())
+            .collect();
+        let expected: Vec<_> = reads
+            .iter()
+            .map(|read| source.find(read).unwrap())
+            .collect();
+        assert_eq!(actual, expected, "{source}: {:?}", diagnostics.messages());
+        assert!(scope.get("W").is_none(), "{source}");
+    }
 }
 
 #[test]

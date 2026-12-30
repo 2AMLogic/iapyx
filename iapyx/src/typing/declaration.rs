@@ -989,9 +989,13 @@ impl Evaluator<'_> {
             return Some(ArrayDimension::Any);
         }
         if dimension.is_queue() {
+            let met = self.diags.undetermined_met();
             let bound = match dimension.queue_bound() {
                 Some(bound) => match self.index(&bound) {
                     Index::Known { number, .. } => Some(number),
+                    // A bound an instance is to give is not an omitted
+                    // one: the type is as unknown as its bound.
+                    _ if self.diags.undetermined_met() != met => return None,
                     _ => {
                         self.diags.error(
                             bound.text_range(),
@@ -1495,12 +1499,11 @@ impl Evaluator<'_> {
             }
         };
         let ty = self.with_unpackaged(element, dimensions.iter().cloned());
-        if self.diags.undetermined_met() != met {
-            // Inference stopped before the value pass could enter the calls.
-            self.check_parameter_reads(value, Some(&ty), true);
-            return None;
-        }
-        if ty == DataType::Error {
+        if self.diags.undetermined_met() != met || ty == DataType::Error {
+            // No value pass follows, so the reads it would meet are checked
+            // here, whether inference or the written type failed.
+            let target = Some(&ty).filter(|ty| **ty != DataType::Error);
+            self.check_parameter_reads(value, target, true);
             return None;
         }
         let (ty, value) = if inferred {
