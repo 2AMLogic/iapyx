@@ -356,7 +356,7 @@ impl Elaborator<'_> {
                     defining: Some(name.clone()),
                 };
                 let ty = param::resolve_param_type(&mut constants, &declared.ty, &declared.decl);
-                let (value, two_state) = match &declared.default {
+                let (value, inferred) = match &declared.default {
                     Some(default) => {
                         param::evaluate(&mut constants, default, &ty, (&name, &module))
                     }
@@ -364,7 +364,7 @@ impl Elaborator<'_> {
                     // parser reports.
                     None => (Value::Error, None),
                 };
-                (value, ty.with_value(two_state))
+                (value, ty.with_value(inferred))
             };
             let (value, ty) = read();
             self.declare_parameter(
@@ -1613,7 +1613,7 @@ impl RangeConstants<'_, '_> {
         self.record_diagnostics(&result.diagnostics);
         Read {
             value: result.value,
-            two_state: result.two_state,
+            ty: result.ty,
         }
     }
 

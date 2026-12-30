@@ -11,7 +11,7 @@ use crate::typing::data_type::{ArrayDimension, ArrayType, DataType, Range, Struc
 use crate::typing::evaluator::{
     checked_total, checked_width, Context, Evaluated, Evaluator, PatternOrigin, Unwrapped, SELF,
 };
-use crate::typing::expr::{integral_bits, signs_together, wildcard_eq, Index};
+use crate::typing::expr::{integral_bits, last_index, signs_together, wildcard_eq, Index};
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::operators::{can_order_strings, compare_strings, operands_of, string_of};
 use crate::typing::scope::Binding;
@@ -151,6 +151,26 @@ impl Evaluator<'_> {
             }
         }
         self.argument(argument, Context::of_target(target), want)
+    }
+
+    /// An explicitly typed pattern is a self-determined expression (§10.9).
+    /// Its entries take their types from the prefix even in a wider assignment.
+    pub(super) fn typed_pattern(
+        &mut self,
+        typed: &ast::TypedAssignPattern,
+        want: bool,
+    ) -> Evaluated {
+        let (Some(written), Some(pattern)) = (typed.data_type(), typed.pattern()) else {
+            return self.error(
+                typed.syntax().text_range(),
+                "expected a type and an assignment pattern",
+            );
+        };
+        let ty = self.data_type(&written);
+        if ty == DataType::Error {
+            return Self::poison();
+        }
+        self.evaluate_pattern(&pattern, Some(&ty), want, PatternOrigin::Expression)
     }
 
     /// A cast `type'(expression)`: the operand is self-determined and its
@@ -368,6 +388,18 @@ impl Evaluator<'_> {
                             self.error(range.text_range(), "a range of `inside` is `[low:high]`")
                         );
                     };
+                    // A bound that is `$` alone is the open end of the range
+                    // (§11.4.13), not the last element of a queue a select
+                    // around it counts from.
+                    let open = [&low, &high].into_iter().find_map(|bound| match bound {
+                        SyntaxElement::Node(node) => last_index(node),
+                        SyntaxElement::Token(token) => {
+                            (token.kind() == SyntaxKind::DOLLAR).then(|| token.text_range())
+                        }
+                    });
+                    if let Some(dollar) = open {
+                        return Err(self.unsupported(dollar, "`$` as a bound of `inside`"));
+                    }
                     let Some(low) = prepare(low, true) else {
                         return Err(Self::poison());
                     };
@@ -783,6 +815,21 @@ impl Evaluator<'_> {
         Evaluated::new(ty.clone(), Some(Value::Array(values)))
     }
 
+    /// Only a pattern initialized directly by a parameter declaration inherits
+    /// that declaration's element conversions and width allowance.
+    pub(super) fn evaluate_pattern(
+        &mut self,
+        pattern: &ast::AssignPattern,
+        target: Option<&DataType>,
+        want: bool,
+        origin: PatternOrigin,
+    ) -> Evaluated {
+        let previous = std::mem::replace(&mut self.pattern_origin, origin);
+        let value = self.assign_pattern(pattern, target, want);
+        self.pattern_origin = previous;
+        value
+    }
+
     /// An assignment pattern `'{ ... }`, typed by the target an
     /// assignment-like context gives it: an initializer, or the element or
     /// member an entry of a pattern gives a value to (IEEE 1800-2017 §10.9).
@@ -807,7 +854,7 @@ impl Evaluator<'_> {
     /// entry (§7.8), and the empty pattern. A pattern for a value of
     /// another type, and the other forms of pattern, are reported as
     /// unsupported where they are written.
-    pub(crate) fn assign_pattern(
+    fn assign_pattern(
         &mut self,
         pattern: &ast::AssignPattern,
         target: Option<&DataType>,

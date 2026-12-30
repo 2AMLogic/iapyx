@@ -87,6 +87,23 @@ impl SourceFile {
     }
 }
 
+impl Diagnostic {
+    /// Carries a parser diagnostic into the design with its byte range in `unit`.
+    pub fn from_syntax(unit: u32, found: &iapyx_syntax::Diagnostic) -> Self {
+        let (start, end) = found.range.as_usize();
+        let mut diagnostic = Self::error(
+            Code::Syntax,
+            Loc::new(unit, start, end),
+            found.message.clone(),
+        );
+        diagnostic.severity = match found.severity {
+            iapyx_syntax::Severity::Error => Severity::Error,
+            iapyx_syntax::Severity::Warning => Severity::Warning,
+        };
+        diagnostic
+    }
+}
+
 /// A design and everything elaboration found about it.
 #[derive(Debug)]
 pub struct Elaborated {
@@ -447,13 +464,7 @@ impl Elaborator<'_> {
                 if not_counted.contains(&found.range) {
                     continue;
                 }
-                let mut diagnostic =
-                    Diagnostic::error(Code::Syntax, self.range(found.range), found.message.clone());
-                diagnostic.severity = match found.severity {
-                    iapyx_syntax::Severity::Error => Severity::Error,
-                    iapyx_syntax::Severity::Warning => Severity::Warning,
-                };
-                self.report(diagnostic);
+                self.report(Diagnostic::from_syntax(self.unit, found));
             }
             let nettypes = self.collect_default_nettypes(&root);
             self.default_nettypes.push(nettypes);
@@ -1503,7 +1514,7 @@ impl Elaborator<'_> {
                     loc,
                 },
                 &plan::Value::integer(*value),
-                &plan::param::ResolvedType::Inferred { two_state: false },
+                &plan::param::ResolvedType::Inferred(None),
             );
         }
         // The parameters and the specparams are declared as they are written,
@@ -1632,21 +1643,30 @@ impl Elaborator<'_> {
         }
         let bodies = self.lower_subroutine_bodies(ctx, subroutines);
         if !scope.processes.is_empty() || bodies > 0 {
-            // Port connections and continuous assignments can have introduced
-            // implicit nets. Reserve their names along with explicit declarations.
-            let design = self.design();
-            let objects = design
-                .scope(ctx.scope)
-                .objects
-                .iter()
-                .map(|&id| design.object(id).name.as_str());
-            let segments = hierarchy.block_segments(id, objects);
-            for (range, n) in segments {
-                let block = self.procedural_blocks.entry((id, range)).or_default();
-                block.segment = Some(n);
-                if let Some(scope) = block.scope {
-                    self.builder.set_block_segment(scope, n);
-                }
+            self.assign_block_segments(ctx);
+        }
+    }
+
+    /// Number the anonymous procedural blocks lowered so far in a design
+    /// scope, for its paths and for the display probes.
+    fn assign_block_segments(&mut self, ctx: Ctx) {
+        // Port connections and continuous assignments can have introduced
+        // implicit nets. Reserve their names along with explicit declarations.
+        let design = self.design();
+        let objects = design
+            .scope(ctx.scope)
+            .objects
+            .iter()
+            .map(|&id| design.object(id).name.as_str());
+        let segments = self.hierarchy.block_segments(ctx.plan_scope, objects);
+        for (range, n) in segments {
+            let block = self
+                .procedural_blocks
+                .entry((ctx.plan_scope, range))
+                .or_default();
+            block.segment = Some(n);
+            if let Some(scope) = block.scope {
+                self.builder.set_block_segment(scope, n);
             }
         }
     }
@@ -1721,30 +1741,12 @@ impl Elaborator<'_> {
         let (value, ty) = match value {
             plan::Value::Int(bits, sign) => {
                 let signed = *sign == Sign::Signed;
-                // A value that takes its type from its expression is a
-                // vector as wide as the value, and keeps the state the
-                // expression's type had, so a select past its end reads
-                // as the parameter evaluator read it (IEEE 1800 §11.5.1).
-                let ty = match ty {
-                    ResolvedType::Integral { .. } => ty.clone(),
-                    _ => {
-                        let two_state = ty.two_state();
-                        ResolvedType::Integral {
-                            width: bits.width(),
-                            sign: *sign,
-                            // Even one bit is a vector, whose bit 0 a select
-                            // may name (IEEE 1800 §6.20.2).
-                            range: Some((i128::from(bits.width()) - 1, 0)),
-                            two_state,
-                            element: if two_state {
-                                Element::Bit
-                            } else {
-                                Element::Logic
-                            },
-                        }
+                let mut ty = match ty {
+                    ResolvedType::Integral { .. } | ResolvedType::Inferred(Some(_)) => {
+                        self.parameter_type(ty, loc)
                     }
+                    _ => Type::logic(vec![Dim::new(i64::from(bits.width()) - 1, 0)], signed),
                 };
-                let mut ty = self.parameter_type(&ty, loc);
                 ty.signed = signed;
                 (
                     Some(Const::Int {
@@ -1756,7 +1758,9 @@ impl Elaborator<'_> {
             }
             plan::Value::Real(real) => {
                 let ty = match ty {
-                    ResolvedType::Real(element) => Type::of(*element),
+                    ResolvedType::Real(_) | ResolvedType::Inferred(Some(_)) => {
+                        self.parameter_type(ty, loc)
+                    }
                     _ => Type::of(Element::Real),
                 };
                 (Some(Const::Real(*real)), self.builder.add_type(ty))
@@ -1842,9 +1846,20 @@ impl Elaborator<'_> {
             }
             ResolvedType::Real(element) => Type::of(*element),
             ResolvedType::String => Type::of(Element::String),
+            ResolvedType::Inferred(Some(ty)) => {
+                let Some(mut ty) = plan::elaborated_type(ty) else {
+                    self.unsupported(Section::Parameters, loc, "the inferred parameter type");
+                    return Type::ERROR;
+                };
+                // Even one bit of an implicit parameter is selectable (§6.20.2).
+                if ty.unpacked.is_empty() && ty.is_vector() && ty.select_range().is_none() {
+                    ty.packed.push(Dim::new(0, 0));
+                }
+                ty
+            }
             ResolvedType::Type
             | ResolvedType::Error
-            | ResolvedType::Inferred { .. }
+            | ResolvedType::Inferred(None)
             | ResolvedType::Signing(_) => Type::ERROR,
         }
     }

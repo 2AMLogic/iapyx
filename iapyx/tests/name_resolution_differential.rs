@@ -20286,3 +20286,176 @@ fn randomize_disagreements_with_verilator_follow_the_standard() {
         ],
     );
 }
+
+/// "A genvar shall not be referenced anywhere other than in a loop generate
+/// scheme" (IEEE 1800 §27.4), and the names of a `for` statement that
+/// declares no variable are resolved (§12.7.1, §23.9). These are programs
+/// all three refuse and programs all three elaborate.
+#[test]
+fn genvar_references_and_for_loop_names_match_the_references() {
+    let outside = "`i` is a genvar, which shall not be referenced outside";
+    let outside_message: &[&str] = &[outside];
+    let refused = |name, program| Typed {
+        name,
+        program,
+        iverilog: "Unable to",
+        verilator: "Genvar 'i' used outside generate for loop",
+        ours: outside_message,
+    };
+    check_typed(
+        "genvar-references",
+        &[
+            refused(
+                "a_system_task_argument",
+                "module top; genvar i; initial $display(i); endmodule\n",
+            ),
+            refused(
+                "a_continuous_assignment",
+                "module top; genvar i; wire [31:0] x; assign x = i; endmodule\n",
+            ),
+            refused(
+                "a_parameter_value",
+                "module top; genvar i; localparam P = i; endmodule\n",
+            ),
+            Typed {
+                name: "the_scheme",
+                program: "module top; genvar i; for (i = 0; i < 2; i++) begin : g wire [i:0] w; initial $display(i); end endmodule\n",
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "an_undeclared_for_variable",
+                program: "module top; initial for (nope = 0; 0; ) ; endmodule\n",
+                iverilog: "nope",
+                verilator: "nope",
+                ours: &["`nope` is not declared"],
+            },
+            Typed {
+                name: "an_undeclared_name_in_a_for_statement",
+                program: "module top; integer k, s; initial for (k = 0; k < 2; k = k + 1) s = nope; endmodule\n",
+                iverilog: "nope",
+                verilator: "nope",
+                ours: &["`nope` is not declared"],
+            },
+            Typed {
+                name: "a_for_loop_over_a_declared_variable",
+                program: "module top; integer k, s; initial for (k = 0; k < 2; k = k + 1) s = k; endmodule\n",
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+        ],
+    );
+}
+/// `triggered` of an event and of a sequence (IEEE 1800 §15.5.3, §16.9.11).
+/// Icarus Verilog 13.0 reads no event method and no sequence, so Verilator
+/// 5.054 is the reference that agrees on events. It reads no method of a
+/// sequence either, where the resolver follows the standard.
+#[test]
+fn the_triggered_state_of_events_and_sequences_matches_verilator() {
+    let read = |name, iverilog, program| Typed {
+        name,
+        program,
+        iverilog,
+        verilator: "",
+        ours: &[],
+    };
+    check_typed(
+        "triggered-state",
+        &[
+            read(
+                "a_named_event",
+                "member names",
+                "module top; event e; initial wait (e.triggered); endmodule\n",
+            ),
+            read(
+                "an_element_of_an_array_of_events",
+                "event arrays",
+                "module top; event a[2]; initial wait (a[1].triggered); endmodule\n",
+            ),
+            read(
+                "an_event_argument",
+                "syntax error",
+                "module top; task t(event a); wait (a.triggered); endtask endmodule\n",
+            ),
+            read(
+                "a_typedef_of_event",
+                "error",
+                "module top; typedef event ev_t; ev_t e; initial wait (e.triggered); endmodule\n",
+            ),
+            read(
+                "a_class_property",
+                "error",
+                "class C; event e; endclass module top; C c; initial begin c = new; wait (c.e.triggered); end endmodule\n",
+            ),
+            Typed {
+                name: "a_sequence",
+                program: "module top; logic clk, a; sequence s; @(posedge clk) a; endsequence initial wait (s.triggered); endmodule\n",
+                iverilog: "error",
+                verilator: "Can't find definition of variable/method: 'triggered'",
+                ours: &[],
+            },
+            Typed {
+                name: "a_sequence_with_an_argument",
+                program: "module top; logic clk, a; sequence s(x); @(posedge clk) x; endsequence initial wait (s(a).triggered); endmodule\n",
+                iverilog: "error",
+                verilator: "Unsupported: Member call",
+                ours: &[],
+            },
+            Typed {
+                name: "matched_of_an_event",
+                program: "module top; event e; initial wait (e.matched); endmodule\n",
+                iverilog: "member names",
+                verilator: "Unknown built-in event method 'matched'",
+                ours: &["`e` is an event and has no member `matched`"],
+            },
+            Typed {
+                name: "a_whole_array_of_events",
+                program: "module top; event a[2]; initial wait (a.triggered); endmodule\n",
+                iverilog: "event arrays",
+                verilator: "Unknown built-in array method 'triggered'",
+                ours: &["`a` is an event and has no member `triggered`"],
+            },
+        ],
+    );
+}
+
+/// The state an event method reads is not a variable (IEEE 1800 §15.5.3,
+/// A.8.5). Icarus Verilog 13.0 refuses an assignment to it; Verilator 5.054
+/// accepts one, so the standard decides.
+#[test]
+fn an_assignment_to_a_triggered_state_is_refused_as_icarus_refuses_it() {
+    let refused = |name, iverilog, program| Typed {
+        name,
+        program,
+        iverilog,
+        verilator: "",
+        ours: &["is not a variable, so it shall not be assigned"],
+    };
+    check_typed(
+        "triggered-state-write",
+        &[
+            refused(
+                "a_blocking_assignment",
+                "Could not find variable",
+                "module top; event e; initial e.triggered = 1; endmodule\n",
+            ),
+            refused(
+                "a_nonblocking_assignment",
+                "Could not find variable",
+                "module top; event e; initial e.triggered <= 1; endmodule\n",
+            ),
+            refused(
+                "an_increment",
+                "Could not find variable",
+                "module top; event e; initial e.triggered++; endmodule\n",
+            ),
+            refused(
+                "a_continuous_assignment",
+                "cannot be l-values in continuous assignments",
+                "module top; event e; wire w; assign e.triggered = w; endmodule\n",
+            ),
+        ],
+    );
+}

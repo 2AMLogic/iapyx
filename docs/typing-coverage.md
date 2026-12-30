@@ -236,7 +236,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 **Implemented by**
 
 - `arithmetic`
-- `power`
+- `sized_by_left`
 
 **Tests**
 
@@ -303,7 +303,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **Implemented by**
 
-- `shift`
+- `sized_by_left`
 
 **Tests**
 
@@ -644,7 +644,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - the value is what no variable holds: a method that writes its string is not called on it, giving no value where one is read and reported as not read where none is, as a statement of its own or under `void'`, at the method;
 - a name that is no method, a wrong count of arguments and a method that needs its parentheses are errors once, at the name or at the call, in a statement that runs and in one that does not;
 - a name that is no method of its receiver is one error in one wording, `` `bogus` is not a method of a value of type `string` ``, wherever the name stands (Annex A.8.2, A.6.10): in a call, `s.bogus();` or `x = s.bogus();`, written where a member would be, `x = s.bogus;`, and in a path that is a statement of its own, `s.bogus;`, on a string, an enum, an array, a struct, whose methods are none, or a constant of the scope, where the statement runs and where it does not;
-- an integral value that is no enum, a real, a struct or union and a chandle have no method (§6, §7.2, §7.3), so `v.len()` on a vector, `y.size()` on an `int`, `r.size()` on a real, `t.bogus()` on a struct and `S[0].len()` on a byte of a string are that error, as is the path `v.len;` that is a statement of its own, where the statement runs and where it does not. A name without parentheses in an expression stays a member selection. Before, a statement that does not run was accepted, and one that runs was reported as a call of the variable or as not supported. Measured on 2026-12-29 with Icarus Verilog 13.0, the pinned reference, and the unpinned local 5.050 build of Verilator in place of the pinned 5.054, whose run is the `pinned-oracles` job's: that build's `--lint-only` refuses the calls as `Unsupported: Member call on object`, and Icarus refuses `x.len()` on an `int` as `has no method`;
+- an integral value that is no enum, a real, a struct or union and a chandle have no method (§6, §7.2, §7.3), so `v.len()` on a vector, `y.size()` on an `int`, `r.size()` on a real, `t.bogus()` on a struct and `S[0].len()` on a byte of a string are that error, as is the path `v.len;` that is a statement of its own or `void'(v.len);`, where the statement runs and where it does not. The `void'` form was accepted in a statement that does not run and reported as not supported in one that runs. Measured on 2026-12-30: Icarus Verilog 13.0 refuses `void'(x.len);` and `void'(t.a);` where the statement runs, as an unknown task, and reads them under `if (0)`; the local, unpinned 5.050 build of Verilator (not the pinned 5.054) refuses both as `Unsupported: Member call on object`. Annex A.6.10 admits a call of a function or of a method there, and this crate refuses them in both. A name without parentheses in an expression stays a member selection. Before, a statement that does not run was accepted, and one that runs was reported as a call of the variable or as not supported. Measured on 2026-12-29 with Icarus Verilog 13.0, the pinned reference, and the unpinned local 5.050 build of Verilator in place of the pinned 5.054, whose run is the `pinned-oracles` job's: that build's `--lint-only` refuses the calls as `Unsupported: Member call on object`, and Icarus refuses `x.len()` on an `int` as `has no method`;
 - a method that gives a value and needs no argument is read as a statement of a constant function without its parentheses, `s.len;`, `s.toupper;` and `s.atoi;`, as a statement of its own and under `void'`, the method read as the expression it stands in is and its value done without (Annex A.8.2, A.6.10; §13.4), on a local, an argument, a member or an element of one, a `const` variable and a constant of the scope, where the statement runs and where it does not. Before, each was refused as a call of the name the path starts with.
 
 **Implemented by**
@@ -1087,6 +1087,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - the size is a constant, known, nonnegative integer read in the context of a `longint`, each element counts against the width limit, a queue and a fixed-size array take no `new`, and outside a constant function `new` is no constant expression;
 - `$` selects the last element of a queue and of no other array (§7.10.1): a read takes that element of a local, an argument, a constant of the scope, a member and a queue inside a queue, and a queue that holds none gives the default value of the element type;
 - on the left-hand side `$` names the last element when the write happens, so a pop on the right-hand side is read first, and a queue that holds none takes no element from the write, the right-hand side still read;
+- `$` is an operand too, in an index and in a slice bound, `q[$-1]`, `q[$+1] = x` and `q[1:$-1]`: it is the `int` index of the last element, -1 for a queue that holds none, a nested select counts from its own queue, and a write at the index that is then the size appends;
 - a slice `q[lo:hi]` of a queue gives a queue of the same type with the elements at the indices from `lo` to `hi`, `$` in a bound the index of the last element, a range that reaches past the first or the last element the elements the queue holds there, and a range that names none a queue that holds none (§7.10.1);
 - the bounds are constant integers read in order, the low one first, a bound that is not known is an error at the bound, the slice is a value of its own that shares nothing with its queue, and a select after it reads it;
 - on the left-hand side of an assignment a slice gives the elements at the indices from its low to its high bound, `$` in a bound naming the last element when the write happens, those of a right-hand side of as many elements, from a pattern, a queue, a slice, a fixed-size array or a dynamic array, each converted to the element type without truncating the outer source length, and charged together to the width limit by the net change in width, in a constant function on a local, an argument, a member of a struct, an element of an array and a queue inside a queue;
@@ -1097,7 +1098,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **What is not done**
 
-- a method that writes an array through `a select that appends` an element to a queue and `a slice on the left-hand side` of an assignment that reaches past the elements the queue holds, whose bounds are reversed or that takes a right-hand side of another number of elements than it names
+- a method that writes an array through `a select that appends` an element to a queue and `a slice on the left-hand side` of an assignment that reaches past the elements the queue holds, whose bounds are reversed or that takes a right-hand side of another number of elements than it names, and `a $ as an operand` in an index of a queue whose length changes before the element is used, by a pop on the right-hand side or in the index
 
 **Implemented by**
 
@@ -1135,6 +1136,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::methods_that_write_an_array_count_against_the_width_limit`
 - `tests/typing_sv.rs::a_pop_outside_a_constant_function_is_reported_as_unsupported`
 - `tests/typing_differential.rs::methods_that_write_an_array_match_verilator_at_runtime`
+- `tests/typing_sv.rs::dollar_as_an_operand_counts_from_the_last_element_of_a_queue`
+- `tests/typing_sv.rs::dollar_as_an_operand_reports_what_it_does_not_read`
+- `tests/typing_differential.rs::dollar_as_an_operand_of_a_queue_index_matches_verilator_at_runtime`
 - `tests/typing_sv.rs::a_pop_as_an_operand_of_a_larger_expression_is_read_where_it_is_written`
 - `tests/typing_sv.rs::a_pop_as_an_operand_is_typed_where_no_value_is_read`
 - `tests/typing_differential.rs::pops_as_operands_of_a_larger_expression_match_verilator_at_runtime`
@@ -1269,6 +1273,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 - Assignment patterns: a positional pattern in an initializer gives a fixed-size unpacked array or an unpacked struct one value per element or member, and a replication `N { ... }` in one the values of its list `N` times over;
 - a keyed pattern gives a fixed-size unpacked array the value of each `index: value` entry to the element its index names in the declared range, of the last matching `type: value` entry to every other element, and the value of a `default` entry to every element no other entry names, or an unpacked struct the value of each `member: value` entry to the member it names, of the last matching `type: value` entry to each member without a name key, and of a `default` entry to every other member, each in the member's declared type;
+- a pattern with an explicit type, such as `row_t'{1, 2}`, constructs that type wherever an expression is allowed. Its entries are converted before the enclosing assignment or call uses the result. A typedef, type parameter, integer atom or `type(expression)` can supply the type (§10.9, A.6.7.1);
 - a type key is written as a keyword, as the name of a type or as a name followed by dimensions, `T[1:0]`, and names the data type that `type ( T[1:0] )` names (§6.23);
 - a pattern written as the value of an entry has the type of the element or member the entry gives a value to, and gives it a value part by part as a positional, a keyed or a `default` entry does;
 - a packed struct takes the same patterns for its members, and a packed array, a vector and an integer atom type one value for each element of the first packed dimension or each bit of the atom (§6.3.2, §7.4.1), with the parts assembled into one packed value;
@@ -1283,11 +1288,12 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **What is not done**
 
-- a pattern that is `keyed` for a dynamic array or a queue, one for an associative array with `a data type as its key`, one whose `default` reaches into the elements of an associative array it does not take as a whole, a pattern for a `real`, an `enum`, a `scalar of one bit` or a `union`, and a pattern with `no type from its context`
+- a pattern that is `keyed` for a dynamic array or a queue, one for an associative array with `a data type as its key`, one whose `default` reaches into the elements of an associative array it does not take as a whole, a pattern for a `real`, an `enum`, a `scalar of one bit` or a `union`, and an unprefixed pattern with `no type from its context`
 
 **Implemented by**
 
 - `assign_pattern`
+- `typed_pattern`
 - `pattern_value`
 - `placed_values`
 - `replication_count`
@@ -1310,6 +1316,12 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **Tests**
 
+- `tests/typing_sv.rs::explicitly_typed_assignment_patterns_supply_their_own_context`
+- `tests/typing_sv.rs::explicitly_typed_assignment_pattern_errors_locate_the_type_or_value`
+- `tests/typing_sv.rs::typed_pattern_suffixes_read_the_constructed_value`
+- `tests/typing_sv.rs::untaken_statements_check_the_context_of_typed_patterns`
+- `tests/typing_sv.rs::untaken_typed_patterns_do_not_execute_their_entries`
+- `tests/typing_differential.rs::explicitly_typed_assignment_patterns_against_verilator`
 - `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`
 - `tests/typing_sv.rs::replicated_assignment_patterns_of_array_constants`
 - `tests/typing_sv.rs::replicated_assignment_patterns_of_struct_constants`
@@ -1915,8 +1927,9 @@ target's width before the operator runs.
 | `8'd200 * 8'd100` | 16 bits, `20000` | 8 bits, `32` |
 | `8'hFF + 8'shFF` | 9 bits | 8 bits |
 
-The standard: IEEE 1364-2005 §5.4.1, Table 5-22, gives `max(L(i), L(j))`
-for `+ - * / %` and the shift's `L(i)`, and §5.1.1 the power's `L(i)`. The
+IEEE 1364-2005 §5.4.1, Table 5-22, gives `max(L(i), L(j))` for
+`+ - * / %`. Shifts take the width of the left operand, `L(i)`.
+Integral exponentiation takes the width of its base (§5.1.1). The
 differential test compares those expressions with Icarus Verilog in the
 two assignment contexts alone.
 
@@ -3160,6 +3173,39 @@ crate reads the value `n` has at the call. A count with an `x` aborts it
 standard in `tests/typing_sv.rs` alone. The typing evaluator also reads a replicated pattern in an
 instance's array parameter override, in the declared type of the parameter
 and the scope of the parent instance.
+
+### Assignment patterns with an explicit type
+
+IEEE 1800-2017 §10.9 and Annex A.6.7.1 allow the expression to specify the
+pattern's type. Icarus Verilog 13.0 rejects `pair_t'{1, 2}` at parse time.
+Verilator 5.054 accepts the prefix. For an inferred packed struct parameter
+`localparam P = pair_t'{1, 2};`, Verilator rejects the member read `P.a`.
+The typing evaluator retains the struct type. The differential compares the
+packed value of `P` and reads the fields through an explicitly declared
+`pair_t` parameter. It also records a signing difference. In
+`localparam int WIDE = byte'{default: 1'b1};`, the typing evaluator
+sign-extends the signed byte to −1 (§6.11.3, §10.9). Verilator
+zero-extends the eight bits to 255. Module typedef elaboration is tracked
+separately in #178.
+
+An inferred parameter takes its packed bounds or fixed unpacked dimensions
+from the pattern type (§6.20.2). With `T` naming `logic [0:3]`,
+`localparam V = T'{1'b1, 1'b0, 1'b0, 1'b0};` gives `V[0] == 1` and
+`$left(V) == 0`. Verilator 5.054 also reads `V[0]` as 1 and reports
+`$left(V) == 3`. For `localparam byte A[2] = '{7, 8};`,
+`localparam B = type(A)'{2, 3};` gives `B[1] == 3`. Verilator accepts
+that declaration in lint mode. Its generated C++ fails to compile when
+the program prints `B[1]` because the initializer has too many braces
+for a scalar.
+
+A typed pattern can be a method receiver or take a select (Annex A.8.2,
+A.8.4). With `int q[$]`, `type(q)'{4, 5}.size()` gives 2.
+`byte'{default: 1'b1}[3:0]` gives 15. Verilator 5.054 rejects the dot
+and bracket in these forms. In a constant function, an untaken return
+still checks the assignment to the result and the operands of its operators
+without executing the entries (§13.4.3). Both iapyx and Verilator reject
+`if (0) return type(r)'{1, 2};` and `if (0) return 2 + type(r)'{1, 2};`
+for an `int` result and `int r[2]`.
 
 ### A pattern for a packed value
 
@@ -4483,6 +4529,9 @@ before. Neither reference reads a constant of either type:
 | `d.delete(0)`, an index for the `delete` of a dynamic array | `The 1 arguments passed to .delete method does not match its requiring 0 arguments` | an error | an error at the call |
 | `q[$]` read and written: `int q[$] = '{3, 7, 9}; q[$] = 5;`, by `+=` and `++`, with a select inside the element, through a member and an argument, and of a queue of queues | a read compiles, and aborts in `vthread.cc` where the function runs; a write through `$` aborts on an assertion in `elab_lval.cc` where it is elaborated; a queue of queues is `not yet supported`, and a struct member `sorry: Unpacked structs not supported` | reads them at run time, as `the_last_element_of_a_queue_and_the_other_forms_of_new_match_verilator_at_runtime` compares | the same values |
 | `int q[$] = '{1, 2, 3}; q[$] = q.pop_back();`, the same with `pop_front`, and `q[$] += q.pop_back()` | aborts on an assertion in `elab_lval.cc` where it elaborates the write | `20013`, `20021` and `20016`: it reads the `$` of the left-hand side after the right-hand side | the same three values |
+| `q[$-1]`, `$` as an operand in an index of a queue | a syntax error | reads and writes it at run time, as `dollar_as_an_operand_of_a_queue_index_matches_verilator_at_runtime` compares | the same values |
+| `q[$+1]`, `q[$/2]` and `q[q[$-2] + $ - 1]`, `$` under another operator in a constant function | a syntax error | `Unsupported: Unbounded ('$') outside of queue or string operations` (measured on 2026-12-30 with 5.054) | read as §7.10.1 gives them, checked in `tests/typing_sv.rs` alone |
+| `q[$-1] = q.pop_back()` on `int q[$] = '{10, 20, 30}` | not measured | leaves `{30, 20}`: it counts from the length after the pop | unsupported at the left-hand side |
 | `int q[$] = '{1, 2, 3}; q[q.size() - 1] = q.pop_back();` | compiles, and aborts in `vthread.cc` where the function runs | `20013`: the queue is `{1, 3}`, the index being read after the right-hand side | `30123`: the queue is `{1, 2, 3}`; the index is read before the right-hand side, as every index of a left-hand side is but `$`, and one equal to the length after the pop appends |
 | `d[$]` of a dynamic array and `a[$]` of a fixed-size array | not measured | `Unsupported: Unbounded ('$') outside of queue or string operations` | an error at the `$` |
 | `d = new[3];` for a size of 0, 1, 7 and 1000 and a computed size, `int d[] = new[3];`, a second `new` after a write and after a `delete`, for `int`, `bit`, `byte` and `real` elements, and `d = new[5](a)` from a dynamic array, to a larger and a smaller array and from the array itself | runs them at run time, in the same 18 calls | runs them at run time, in the same 18 calls | the same values, in a constant function |

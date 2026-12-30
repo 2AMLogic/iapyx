@@ -65,6 +65,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §33.2, §33.2.1, §33.3.1, §33.4.1, §33.4.2, §33.4.3 | partial |
 | A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.6.11 | partial |
 | §19.3–§19.10 | partial |
+| §15.5.3, §16.9.11, §16.13.5 | partial |
 | §11.12, §16.8, §16.12 | partial |
 | IEEE 1364-2005 | partial |
 
@@ -574,6 +575,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A block that declares its loop index by name declares it twice, and the declaration of the block is reported in both forms of the loop. Icarus Verilog 13.0 accepts both programs and Verilator 5.054 refuses each for a reason of its own.
 - Conditional alternatives may share a label, including directly nested conditional branches.
 - Each branch has a distinct scope, including a single unlabelled item in an `if` or `case`.
+- "A genvar shall not be referenced anywhere other than in a loop generate scheme" (§27.4): a name that reaches a `genvar` declaration from outside a loop over it is reported, in a procedure, a continuous assignment, a parameter value, a dimension or an event control, simply or through a hierarchical name. In the header and the blocks of a loop the name is the loop's own genvar or localparam. `genvar_references_and_for_loop_names_match_the_references` in `tests/name_resolution_differential.rs` holds the references to it.
 - A string-literal condition is true unless every byte is zero, so it selects an arm as a vector condition does (§5.9, §11.4.7, §27.5).
 - A block that is not elaborated is in no instance, so a hierarchical name written in it is read in none and nothing of its path is checked; the same holds in an element instantiated only in such blocks (§23.8, §27.5).
 
@@ -584,7 +586,6 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Downward lookup by an implicit name is not implemented.
 - A generate control whose constant expression cannot be evaluated reports its source location.
 - A loop index written as the target of an assignment, `initial g[1].i = 0;`, is not reported, in either form of the loop: the resolver judges no target of an assignment, `initial P = 0;` for a parameter included. Icarus Verilog 13.0 and Verilator 5.054 refuse each of the three programs.
-- A genvar referenced outside a loop generate scheme, `genvar i; initial $display(i);`, is not reported, where §27.4 says "A genvar shall not be referenced anywhere other than in a loop generate scheme". Icarus Verilog 13.0 and Verilator 5.054 refuse it.
 
 **Read by**
 
@@ -592,10 +593,12 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `declare_generate_item`
 - `loop_scope`
 - `enclosing_loop`
+- `check_genvar_references`
 
 **Tests**
 
 - `tests/name_resolution.rs::a_loop_generate_block_is_named_with_its_index`
+- `tests/name_resolution.rs::a_genvar_referenced_outside_a_loop_generate_scheme_is_reported`
 - `tests/name_resolution.rs::a_generate_block_without_iterations_cannot_be_indexed`
 - `tests/name_resolution.rs::a_name_inside_a_generate_block_is_reached_through_the_block`
 - `tests/name_resolution.rs::single_item_conditional_branches_have_distinct_scopes`
@@ -771,7 +774,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - Named blocks are scopes and names;
 - the label of a statement is a name;
-- the header of a `for` and a `foreach` declare their variables for the body
+- the header of a `for` and a `foreach` declare their variables for the body;
+- a `for` that declares no variable opens no scope, and the names of its header and of its statement are resolved where it is written (§12.7.1, §23.9).
 
 **Read by**
 
@@ -782,6 +786,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_named_block_is_a_scope_and_a_name`
 - `tests/name_resolution.rs::a_label_of_a_statement_is_a_name_a_disable_uses`
 - `tests/name_resolution.rs::a_for_loop_header_declares_its_variables_for_its_body`
+- `tests/name_resolution.rs::the_names_of_a_for_loop_that_declares_no_variable_are_resolved`
 
 ### §13
 
@@ -2153,6 +2158,37 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::the_covergroup_of_the_standard_crosses_coverpoints_and_selects_bins`
 - `tests/name_resolution.rs::the_covergroup_of_the_standard_with_arguments_and_implicit_coverpoints`
 
+### §15.5.3, §16.9.11, §16.13.5
+
+**Rules**
+
+- A named event has the built-in method `triggered`, with or without parentheses (§15.5.3): an event declaration, an element of an array of events, and a variable, an argument, a struct member or a class property whose type is `event`, directly or through typedefs.
+- An instance of a named sequence, and a formal argument of type `sequence`, have the methods `triggered` and `matched` (§16.9.11, §16.13.5).
+- The state they read is one bit: a member after it is reported.
+- A whole array or subarray of events has no `triggered`, and an event has no `matched`.
+- The state a method reads is not a variable, so it is reported as the target of an assignment: blocking, nonblocking, compound, `++` and `--`, continuous, `force` and `release`, alone or in a concatenation (§15.5.3, §16.13.6, A.8.5). Icarus Verilog 13.0 refuses such an assignment to an event's `triggered`, and Verilator 5.054 accepts it, so the standard decides (`an_assignment_to_a_triggered_state_is_refused_as_icarus_refuses_it`).
+- An `event` declared in a class is a property of the class, under the rules of one that is not static (§8.10) and of `local` and `protected` (§8.18).
+
+**What is not resolved**
+
+- `matched` is not restricted to sequence expressions (§16.13.5);
+- the state connected to an `output` argument or port, where the callee writes it, is not reported;
+- neither reference reads a method of a sequence: Verilator 5.054 refuses `s.triggered` (`Can't find definition`) and reports `s(a).triggered` as unsupported, so the standard decides (`the_triggered_state_of_events_and_sequences_matches_verilator`).
+
+**Read by**
+
+- `trigger_state`
+- `is_event`
+- `is_sequence_formal`
+- `check_state_write`
+- `assigned_names`
+
+**Tests**
+
+- `tests/name_resolution.rs::the_triggered_state_of_an_event_or_a_sequence_is_read`
+- `tests/name_resolution.rs::what_has_no_triggered_state_is_reported`
+- `tests/name_resolution.rs::an_assignment_to_a_triggered_state_is_reported`
+
 ### §11.12, §16.8, §16.12
 
 **Rules**
@@ -2206,7 +2242,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 ## Totals
 
-34 rows: 16 done, 17 partial, 1 not started.
+35 rows: 16 done, 18 partial, 1 not started.
 
 ## Package probes against the pinned simulators
 

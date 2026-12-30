@@ -1615,23 +1615,7 @@ impl Elaborator<'_> {
             self.lower_subroutine_body(ctx, declared);
             // The blocks of the body take their place among those of the
             // scope, as the bodies lowered with the scope do.
-            let design = self.design();
-            let objects = design
-                .scope(ctx.scope)
-                .objects
-                .iter()
-                .map(|&id| design.object(id).name.as_str());
-            let segments = self.hierarchy.block_segments(ctx.plan_scope, objects);
-            for (range, n) in segments {
-                let block = self
-                    .procedural_blocks
-                    .entry((ctx.plan_scope, range))
-                    .or_default();
-                block.segment = Some(n);
-                if let Some(scope) = block.scope {
-                    self.builder.set_block_segment(scope, n);
-                }
-            }
+            self.assign_block_segments(ctx);
             lowered.push(id);
         }
         for id in lowered {

@@ -59,7 +59,7 @@ impl ParamState {
         Self {
             declared,
             given: None,
-            ty: ResolvedType::Inferred { two_state: false },
+            ty: ResolvedType::Inferred(None),
             origin: Origin::Default,
             origin_node: None,
             resolved: None,
@@ -118,10 +118,8 @@ impl SpecparamState {
     }
 }
 
-/// A `defparam`'s value by absolute target: the defparam it comes from, the
-/// value, and whether the type an untyped parameter takes from it is
-/// two-state, read where the `defparam` is.
-type DefparamValue = (usize, Value, bool);
+/// The defparam index, value and inferred type, read in its source scope.
+type DefparamValue = (usize, Value, Option<DataType>);
 
 /// The target and value a resolution gives the defparam of `index`.
 fn defparam_assignment(
@@ -141,13 +139,12 @@ enum Given {
         value: GivenValue,
         scope: ScopeId,
     },
-    /// A `defparam`'s value, and whether the type an untyped parameter takes
-    /// from it is two-state, read where the `defparam` is.
+    /// A `defparam`'s value and the type an untyped parameter takes from it.
     Defparam {
         /// Its index in [`Builder::defparams`].
         index: usize,
         value: Value,
-        two_state: bool,
+        inferred: Option<DataType>,
         /// The instantiation's override of the same parameter, which the
         /// `defparam` displaces, and where it is read. It gives no value
         /// but still has to be a legal constant expression.
@@ -708,7 +705,7 @@ impl Context<'_> {
         self.builder.ran.extend(read.ran);
         Read {
             value: read.value,
-            two_state: read.two_state,
+            ty: read.ty,
         }
     }
 
@@ -1057,7 +1054,7 @@ impl Builder {
         let value = match given {
             Some(Given::Defparam {
                 value,
-                two_state,
+                inferred,
                 displaced,
                 ..
             }) => {
@@ -1071,7 +1068,7 @@ impl Builder {
                     param::evaluate(&mut cx, displaced.node(), &ty, of);
                 }
                 let value = param::convert(&mut cx, value, &ty, &decl);
-                Some((value, Some(two_state)))
+                Some((value, inferred))
             }
             Some(Given::Instance { value, scope }) => {
                 let mut cx = Context {
@@ -1102,7 +1099,7 @@ impl Builder {
                 }
             }),
         };
-        let (value, untyped_two_state) = match value {
+        let (value, inferred) = match value {
             None => {
                 let state = &self.scopes[scope];
                 let at = state.scope.node.clone().unwrap_or_else(|| decl.clone());
@@ -1123,7 +1120,7 @@ impl Builder {
             }
             Some(found) => found,
         };
-        let ty = ty.with_value(untyped_two_state);
+        let ty = ty.with_value(inferred);
         let param = &mut self.scopes[scope].params[index];
         param.resolving = false;
         param.ty = ty;
@@ -1237,8 +1234,7 @@ impl Builder {
             );
             (Value::Error, None)
         });
-        // A specparam with no written type takes the state of its value's
-        // type with the value, as a parameter does.
+        // A specparam with no written type takes the type of its value.
         let ty = ty.with_value(value.1);
         let specparam = &mut self.scopes[scope].specparams[index];
         specparam.resolving = false;
@@ -1438,7 +1434,7 @@ impl Builder {
         };
         let node = self.scopes[id].scope.node.clone();
         for param in &mut self.scopes[id].params {
-            if let Some((index, value, two_state)) = values.get(&param.declared.name) {
+            if let Some((index, value, inferred)) = values.get(&param.declared.name) {
                 if self.defparam_targets.get(index) != Some(&node) {
                     continue;
                 }
@@ -1450,7 +1446,7 @@ impl Builder {
                 param.given = Some(Given::Defparam {
                     index: *index,
                     value: value.clone(),
-                    two_state: *two_state,
+                    inferred: inferred.clone(),
                     displaced,
                 });
                 param.origin = Origin::Defparam;
@@ -2964,7 +2960,7 @@ impl Builder {
                 })
                 .unwrap_or((None, Vec::new()));
             let before = self.diagnostics.len();
-            let (((value, untyped_two_state), mut reads), ran) = self.collect_calls(|builder| {
+            let (((value, inferred), mut reads), ran) = self.collect_calls(|builder| {
                 builder.collect_reads(|builder| {
                     let mut cx = Context {
                         builder,
@@ -2991,10 +2987,10 @@ impl Builder {
             diagnostics.extend(self.diagnostics.drain(before..));
             if !matches!(value, Value::Error) {
                 targets.insert(index, self.scopes[target].scope.node.clone());
-                found.entry(self.scope_key(target)).or_default().insert(
-                    last.clone(),
-                    (index, value, untyped_two_state.unwrap_or(false)),
-                );
+                found
+                    .entry(self.scope_key(target))
+                    .or_default()
+                    .insert(last.clone(), (index, value, inferred));
             }
         }
         self.defparam_values = found;

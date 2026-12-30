@@ -697,6 +697,14 @@ pub struct Evaluator<'a> {
     /// gives it: it lowers that branch knowing it cannot run, so what the
     /// branch selects is never read.
     pub(crate) untaken: Option<TextRange>,
+    /// Set only while an index or a slice bound of a queue is read: what
+    /// `$` stands for there, the index of the last element the queue holds,
+    /// -1 for an empty one (IEEE 1800-2017 §7.10.1), and `None` inside
+    /// where the queue's value is not known.
+    pub(super) queue_last: Option<Option<i128>>,
+    /// Whether the queue `queue_last` counts from is a constant, so that a
+    /// constant expression written in the index reads its `$` too.
+    pub(super) queue_constant: bool,
     /// Functions called by a variable initializer or by one of its callees.
     pub(super) initializer_calls: Option<&'a RefCell<Vec<ast::FunctionDecl>>>,
     /// Type-checking the independent reads of an initializer that already
@@ -764,6 +772,8 @@ impl<'a> Evaluator<'a> {
             skipped_call_probe: None,
             in_type_reference: false,
             untaken: None,
+            queue_last: None,
+            queue_constant: false,
             initializer_calls: None,
             checking_parameter_reads: false,
             diags,
@@ -978,12 +988,7 @@ impl<'a> Evaluator<'a> {
             }?;
             self.spendings.depth.set(depth + 1);
             let evaluated = match top {
-                Top::Pattern(pattern) => {
-                    let previous = std::mem::replace(&mut self.pattern_origin, origin);
-                    let evaluated = self.assign_pattern(&pattern, target, want);
-                    self.pattern_origin = previous;
-                    evaluated
-                }
+                Top::Pattern(pattern) => self.evaluate_pattern(&pattern, target, want, origin),
                 Top::New(new, size) => self.new_elements(&new, &size, target, want),
             };
             self.spendings.depth.set(start_depth);
@@ -1023,6 +1028,8 @@ impl<'a> Evaluator<'a> {
             in_type_reference: false,
             // A body is read as it stands, wherever a call of it is written.
             untaken: None,
+            queue_last: None,
+            queue_constant: false,
             initializer_calls: self.initializer_calls,
             checking_parameter_reads: self.checking_parameter_reads,
             diags: self.diags,
@@ -1055,12 +1062,16 @@ impl<'a> Evaluator<'a> {
         // The types elaboration resolved hold in a constant expression too,
         // as in the `$bits(u.bus)` of a replication count (§20.6.2).
         let (hierarchical, fixed_slices) = (self.hierarchical, self.fixed_slices);
+        let queue_last = self.queue_last.filter(|_| self.queue_constant);
+        let queue_constant = self.queue_constant;
         let mut inner = self.in_scope(self.constant_scope);
         inner.hierarchical = hierarchical;
         inner.fixed_slices = fixed_slices;
         inner.in_elaboration_constant = in_elaboration_constant;
         inner.selector_reads = selector_reads;
         inner.in_type_reference = in_type_reference;
+        inner.queue_last = queue_last;
+        inner.queue_constant = queue_constant;
         inner
     }
 

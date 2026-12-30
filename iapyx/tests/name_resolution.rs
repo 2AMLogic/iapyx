@@ -37266,3 +37266,195 @@ fn a_split_port_and_its_nettype_declaration_stand_in_either_order() {
         one_error(&resolve(&program), &["`i` is already declared"]);
     }
 }
+
+/// "A genvar shall not be referenced anywhere other than in a loop generate
+/// scheme" (IEEE 1800 §27.4).
+#[test]
+fn a_genvar_referenced_outside_a_loop_generate_scheme_is_reported() {
+    let report = "`i` is a genvar, which shall not be referenced outside a loop generate scheme";
+    for item in [
+        "initial $display(i);",
+        "int x; assign x = i;",
+        "localparam int P = i;",
+        "logic [i:0] x;",
+        "int x; initial x = top.i;",
+        "initial i = 0;",
+        "initial for (i = 0; 0; ) ;",
+        "int x; always @(i) x = 0;",
+        "if (1) begin : b initial $display(i); end",
+    ] {
+        let program = format!("module top;\ngenvar i;\n{item}\nendmodule\n");
+        let found = rendered(&resolve(&program));
+        assert!(
+            !found.is_empty()
+                && found
+                    .iter()
+                    .all(|line| line.starts_with("t.sv:3:") && line.contains(report)),
+            "{item}: {found:?}"
+        );
+    }
+    one_error_at(
+        "module top;\ngenvar i;\ninitial $display(i);\nendmodule\n",
+        3,
+        "i);",
+        &[report.to_owned()],
+    );
+    // In a scheme the name is the genvar, or the localparam of its block,
+    // which a hierarchical name reads too.
+    clean(&resolve(
+        "module top;\ngenvar i, j;\n\
+         for (i = 0; i < 2; i++) begin : g\n\
+           localparam int P = i;\n\
+           logic [i:0] x;\n\
+           for (j = i; j < 2; j++) begin : h initial $display(i, j); end\n\
+           if (i == 0) begin : c initial $display(i); end\n\
+         end\n\
+         initial $display(g[1].i);\n\
+         endmodule\n",
+    ));
+}
+
+/// A `for` statement that declares no variable opens no scope, and the names
+/// in its header and its statement are resolved where it is written (IEEE
+/// 1800 §12.7.1, §23.9).
+#[test]
+fn the_names_of_a_for_loop_that_declares_no_variable_are_resolved() {
+    let missing = |name: &str| format!("`{name}` is not declared");
+    for (statement, name) in [
+        ("for (nope = 0; k < 2; k++) ;", "nope"),
+        ("for (k = nope; k < 2; k++) ;", "nope"),
+        ("for (k = 0; nope < 2; k++) ;", "nope"),
+        ("for (k = 0; k < 2; nope++) ;", "nope"),
+        ("for (k = 0; k < 2; k++) k = nope;", "nope"),
+        ("for (;;) nope = 0;", "nope"),
+        ("for (k = 0; k < 2; k++) if (k) k = nope;", "nope"),
+    ] {
+        for wrapper in [
+            format!("initial {statement}"),
+            format!("initial begin {statement} end"),
+            format!("task t; {statement} endtask"),
+        ] {
+            let program = format!("module top; int k; {wrapper} endmodule\n");
+            one_error(&resolve(&program), &[&missing(name)]);
+        }
+    }
+    clean(&resolve(
+        "module top; int k, s; initial for (k = 0; k < 2; k++) s += k;\n\
+         class c; int i, s; function void f(); for (this.i = 0; i < 2; this.i++) s += i; endfunction endclass\n\
+         endmodule\n",
+    ));
+}
+
+/// The `triggered` method of a named event is read wherever the event is
+/// named: an element of an array, an argument, a type declared through a
+/// typedef, a member and a class property (IEEE 1800 §15.5.3). The methods
+/// `triggered` and `matched` of a sequence are read of an instance of it and
+/// of a formal argument of type `sequence` (§16.9.11, §16.13.5).
+#[test]
+fn the_triggered_state_of_an_event_or_a_sequence_is_read() {
+    for program in [
+        "module top; event e; initial begin wait (e.triggered); if (e.triggered()) ; end endmodule\n",
+        "module top; event a[2], g[2][2]; initial begin wait (a[1].triggered); wait (g[0][1].triggered); end endmodule\n",
+        "module top; typedef event ev_t; ev_t e, a[2]; initial begin wait (e.triggered); wait (a[0].triggered); end endmodule\n",
+        "module top; task t(event a, b, ref event c); wait (a.triggered); wait (b.triggered); wait (c.triggered); endtask endmodule\n",
+        "module top; typedef struct { event x; } s_t; s_t s; initial wait (s.x.triggered); endmodule\n",
+        "module leaf; event e; endmodule module top; leaf u(); initial wait (u.e.triggered); endmodule\n",
+        "class C; event e, a[2]; static event s; local event l;\n\
+         task t(); -> e; wait (e.triggered); wait (this.a[0].triggered); wait (l.triggered); endtask endclass\n\
+         module top; C c; initial begin wait (c.e.triggered); wait (C::s.triggered); end endmodule\n",
+        "module top; logic clk, a; sequence s(x); @(posedge clk) x; endsequence\n\
+         initial begin wait (s(a).triggered); if (s(a).matched) ; end endmodule\n",
+        "module top; logic clk; sequence t(sequence x, y); @(posedge clk) x.triggered ##1 y.matched; endsequence endmodule\n",
+    ] {
+        clean(&resolve(program));
+    }
+}
+
+/// An array of events and a variable of another type have no `triggered`, an
+/// event has no `matched`, the state is one bit with no member, and an event
+/// of a class is a property under the rules of one that is not static (IEEE
+/// 1800 §15.5.3, §16.13.6, §8.10, §8.18).
+#[test]
+fn what_has_no_triggered_state_is_reported() {
+    for (program, expected) in [
+        (
+            "module top; event a[2]; initial wait (a.triggered); endmodule\n",
+            "`a` is an event and has no member `triggered`",
+        ),
+        (
+            "module top; event g[2][2]; initial wait (g[0].triggered); endmodule\n",
+            "`g` is an event and has no member `triggered`",
+        ),
+        (
+            "module top; logic v; initial wait (v.triggered); endmodule\n",
+            "`v` is a variable and has no member `triggered`",
+        ),
+        (
+            "module top; event e; initial wait (e.matched); endmodule\n",
+            "`e` is an event and has no member `matched`",
+        ),
+        (
+            "module top; event e; initial $display(e.triggered.zz); endmodule\n",
+            "is one bit and has no member `zz`",
+        ),
+        (
+            "class C; event e; static task t(); -> e; endtask endclass\n",
+            "that is not static",
+        ),
+        (
+            "class C; local event e; endclass module top; C c; initial wait (c.e.triggered); endmodule\n",
+            "`e` is `local` in the class `C`",
+        ),
+    ] {
+        one_error(&resolve(program), &[expected]);
+    }
+}
+
+/// The state `triggered` and `matched` read is what a method gives and not a
+/// variable, so no assignment names it as a target, whatever the form of the
+/// assignment (IEEE 1800 §15.5.3, §16.13.6). An index written inside a
+/// target is read.
+#[test]
+fn an_assignment_to_a_triggered_state_is_reported() {
+    let module = |item: &str| {
+        format!(
+            "module top; event e, ev[2]; logic clk, x; logic [1:0] a;\n\
+             sequence s; @(posedge clk) x; endsequence\n\
+             {item}\nendmodule\n"
+        )
+    };
+    for item in [
+        "initial e.triggered = 1;",
+        "initial e.triggered <= 1;",
+        "initial e.triggered += 1;",
+        "initial e.triggered++;",
+        "initial --e.triggered;",
+        "initial {x, {e.triggered}} = 2'b0;",
+        "initial {<<{e.triggered, x}} = 2'b0;",
+        "initial ev[0].triggered = 1;",
+        "initial top.e.triggered = 1;",
+        "initial s.triggered = 1;",
+        "initial s.matched = 1;",
+        "initial force e.triggered = 1;",
+        "initial for (e.triggered = 0; x; ) ;",
+        "assign e.triggered = x;",
+    ] {
+        one_error(
+            &resolve(&module(item)),
+            &["is not a variable, so it shall not be assigned"],
+        );
+    }
+    one_error(
+        &resolve(
+            "class C; event e; function void f(); this.e.triggered = 1; endfunction endclass\n",
+        ),
+        &["shall not be assigned (§15.5.3, §16.13.6) (this.e.triggered)"],
+    );
+    for item in [
+        "initial x = e.triggered;",
+        "initial a[e.triggered] = 1;",
+        "initial {a[ev[1].triggered], x} <= s.triggered;",
+    ] {
+        clean(&resolve(&module(item)));
+    }
+}

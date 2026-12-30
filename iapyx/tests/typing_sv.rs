@@ -3876,6 +3876,134 @@ fn unpacked_arrays_keep_their_element_and_dimensions() {
 
 // ---- assignment patterns (§10.9) ---------------------------------------------------
 
+#[test]
+fn explicitly_typed_assignment_patterns_supply_their_own_context() {
+    let scope = scope_of_sv_params(
+        "parameter type T = byte",
+        "",
+        "typedef struct packed { logic [3:0] hi, lo; } pair_t;
+         typedef byte row_t[3:4];
+         row_t runtime_row;
+         localparam P = pair_t'{lo: 4'h3, hi: 4'ha};
+         localparam R = type(runtime_row)'{4: 257, default: -2};
+         localparam T NEG = T'{default: 1'b1};
+         localparam int WIDE = byte'{default: 1'b1};
+         localparam int TOTAL = 100 + byte'{7: 1'b1, default: 1'b0};
+         localparam row_t NESTED[2] = '{row_t'{2, 3}, row_t'{4, 5}};
+         function automatic int sum(input row_t row); return row[3] + row[4]; endfunction
+         function automatic int f(input int n); return sum(row_t'{n, n + 1}); endfunction
+         function automatic int pop_sum();
+           int q[$] = '{5, 9, 3};
+           int result = sum(row_t'{q.pop_front(), q.pop_front()});
+           return 10 * result + q.size();
+         endfunction
+         localparam POP = pop_sum();
+         localparam RESULT = f(5);",
+    );
+    for (expr, expected) in [
+        ("P.hi", 10),
+        ("P.lo", 3),
+        ("R[3]", -2),
+        ("R[4]", 1),
+        ("NEG", -1),
+        ("WIDE", -1),
+        ("TOTAL", -28),
+        ("NESTED[1][4]", 5),
+        ("RESULT", 11),
+        ("POP", 141),
+    ] {
+        assert_eq!(eval_sv(&scope, expr).to_i128(), Some(expected), "{expr}");
+    }
+    assert_eq!(typed_sv(&scope, "R"), typed_sv(&scope, "runtime_row"));
+}
+
+#[test]
+fn typed_pattern_suffixes_read_the_constructed_value() {
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] hi, lo; } pair_t;
+         function automatic int count();
+           int q[$];
+           return type(q)'{4, 5}.size();
+         endfunction
+         localparam N = byte'{default: 1'b1}[3:0];
+         localparam M = pair_t'{4'ha, 4'h3}.hi[2:1];
+         localparam C = count();",
+    );
+    assert_eq!(eval_sv(&scope, "N").to_i128(), Some(15));
+    assert_eq!(eval_sv(&scope, "M").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "C").to_i128(), Some(2));
+}
+
+#[test]
+fn untaken_statements_check_the_context_of_typed_patterns() {
+    for (statement, message) in [
+        ("return type(r)'{1, 2};", "target has type"),
+        (
+            "return 2 + type(r)'{1, 2};",
+            "needs integral or real operands",
+        ),
+        ("x = type(r)'{1, 2};", "target has type"),
+        ("begin int y = type(r)'{1, 2}; end", "target has type"),
+    ] {
+        let body = format!(
+            "function automatic int f(); int r[2]; int x;
+               if (0) {statement}
+               return 7;
+             endfunction
+             localparam int P = f();"
+        );
+        let (actual, location) = one_diagnostic(&body);
+        assert!(actual.contains(message), "{statement}: {actual}");
+        assert!(
+            location.contains("type(r)'{1, 2}"),
+            "{statement}: {location}"
+        );
+    }
+}
+
+#[test]
+fn untaken_typed_patterns_do_not_execute_their_entries() {
+    let scope = scope_of_sv(
+        "function automatic int f();
+           int q[$] = '{3, 4};
+           if (0) return type(q)'{q.pop_front(), q.pop_front()}.size();
+           return q.size();
+         endfunction
+         localparam int P = f();",
+    );
+    assert_eq!(eval_sv(&scope, "P").to_i128(), Some(2));
+}
+
+#[test]
+fn explicitly_typed_assignment_pattern_errors_locate_the_type_or_value() {
+    for (body, at, message) in [
+        (
+            "localparam int P = missing_t'{1};",
+            "missing_t",
+            "not a type",
+        ),
+        ("localparam N = 8; localparam P = N'{1};", "N", "not a type"),
+        (
+            "typedef byte row_t[2]; localparam int P = row_t'{1, 2};",
+            "row_t'{1, 2}",
+            "target",
+        ),
+        (
+            "typedef byte row_t[2]; localparam P = row_t'{1};",
+            "'{1}",
+            "2 elements",
+        ),
+        (
+            "function automatic int f(); if (0) return byte'{1}; return 0; endfunction localparam P=f();",
+            "'{1}", "8 elements",
+        ),
+    ] {
+        let (actual, location) = one_diagnostic(body);
+        assert!(actual.contains(message), "{body}: {actual}");
+        assert_eq!(location, at, "{body}: {actual}");
+    }
+}
+
 /// A positional assignment pattern gives a constant of a fixed-size
 /// unpacked array type one value per element, in order from the left bound
 /// of the declared range whichever way it runs (IEEE 1800-2017 §10.9), and
@@ -14611,6 +14739,48 @@ fn a_statement_that_casts_no_call_to_void_is_an_error_wherever_it_stands() {
     }
 }
 
+/// A path under `void'` that names no method and no function stands as the
+/// path alone does (IEEE 1800-2017 Annex A.6.10): a name after its dot is no
+/// method of a value of its type, one error at the name, where the statement
+/// runs and where it does not.
+#[test]
+fn a_path_cast_to_void_that_names_no_method_is_an_error_wherever_it_stands() {
+    for (path, name, ty) in [
+        ("x.len", "len", "int"),
+        ("x.bogus", "bogus", "int"),
+        ("r.len", "len", "real"),
+        ("a[0].len", "len", "int"),
+        ("t.a", "a", "struct { int a }"),
+        ("t.a.len", "len", "int"),
+        ("P.len", "len", "int"),
+        ("f.len", "len", "int"),
+    ] {
+        for guard in ["", "if (0) "] {
+            let source = format!(
+                "module m; localparam int P = 3; function automatic int f(); int x; real r; \
+                 int a[2]; struct {{ int a; }} t; {guard}void'({path}); return 1; endfunction \
+                 localparam int R = f(); endmodule"
+            );
+            let (scope, diagnostics) = common::module_reporting_sv(&source);
+            assert!(
+                scope.get("R").and_then(Binding::value).is_none(),
+                "{source}"
+            );
+            assert!(diagnostics.unsupported_constructs().is_empty(), "{source}");
+            let [error] = diagnostics.errors() else {
+                panic!("{source}: {diagnostics:?}");
+            };
+            assert_eq!(
+                error.message,
+                format!("`{name}` is not a method of a value of type `{ty}`"),
+                "{source}"
+            );
+            let (start, end) = error.range.as_usize();
+            assert_eq!(&source[start..end], name, "{source}");
+        }
+    }
+}
+
 /// A call of a function as a statement of a constant function is typed
 /// where no value is read (IEEE 1800-2017 §13.4): in the untaken arm of a
 /// branch of a constant call, with its arguments checked in the types of
@@ -16602,6 +16772,7 @@ fn inside_evaluates_its_selector_once_beside_a_string() {
     for (expr, expected) in [
         ("f() inside {S, S, S}", false),
         ("f() inside {S, [0:1], S}", true),
+        ("byte'{default: f()} inside {S, 16'h0}", true),
         ("((g() << 10) >> 10) inside {mark, 16'h7fff}", false),
         ("((g() << 10) >> 10) inside {16'h21, mark}", true),
         (r#"string'(f() + 8'h62) inside {S, ["a":"c"], S}"#, true),
@@ -26005,6 +26176,109 @@ const SLICES: &str = r#"localparam int Q[$] = '{3, 7, 9};
 /// initializer of a declaration and assigned to a queue, to a bounded queue
 /// and to a dynamic array; the slice shares nothing with its queue, and a
 /// select or a method after it reads the slice.
+/// `$` as an operand in an index or a slice bound of a queue is the index of
+/// its last element, -1 for a queue that holds none (IEEE 1800-2017
+/// §7.10.1): a read past either end gives the default value, a write at the
+/// size appends and any other write past an end is ignored. A nested select
+/// counts from its own queue.
+#[test]
+fn dollar_as_an_operand_counts_from_the_last_element_of_a_queue() {
+    for (statements, expected) in [
+        ("return q[$-1];", 20),
+        ("return q[$ - 0];", 30),
+        ("return q[($)];", 30),
+        ("return q[$-2] + q[$];", 40),
+        ("return q[$/2];", 20),
+        ("return q[$+1];", 0),
+        ("return q[$-5];", 0),
+        ("q[$-1] = 5; return q[0]*10000 + q[1]*100 + q[2];", 100530),
+        ("q[$+1] = 5; return q.size()*100 + q[$];", 405),
+        ("q[$+2] = 5; return q.size()*100 + q[$];", 330),
+        ("q[$-9] = 5; return q.size()*100 + q[0];", 310),
+        ("q[$+1] += 5; return q.size()*100 + q[$];", 405),
+        ("q[$-1] += 5; return q[1];", 25),
+        ("q[$-1]++; return q[1];", 21),
+        ("q.delete(); q[$+1] = 7; return q.size()*100 + q[0];", 107),
+        ("q.delete(); return q[$-0] + q[$+1];", 0),
+        ("r = q[1:$-1]; return r.size()*100 + r[0];", 120),
+        (
+            "r = q[$-1:$]; return r.size()*10000 + r[0]*100 + r[1];",
+            22030,
+        ),
+        ("r = q[$+1:$]; return r.size();", 0),
+        ("q = q[0:$-1]; return q.size()*100 + q[$];", 220),
+        (
+            "q[$-1:$] = '{1, 2}; return q[0]*10000 + q[1]*100 + q[2];",
+            100102,
+        ),
+        ("return q[q[$-2] - 10 + $ - 1];", 20),
+        (
+            "p = '{'{1, 2}, '{3, 4, 5}}; return p[$-1][$]*10 + p[$][$-2];",
+            23,
+        ),
+        ("if (0) q[$-1] = q[$+1]; return q[1];", 20),
+        ("return $bits(q[$-1]);", 32),
+        ("return q[(type($) == type(int)) ? 0 : 1];", 10),
+        ("return q[$countones($)];", 20),
+        ("return q[$countbits($, '1) + 1];", 30),
+        (
+            "localparam int Q[$] = '{10, 20, 30}; return Q[{($){1'b1}}-1];",
+            30,
+        ),
+    ] {
+        let body = format!(
+            "function automatic int f(); int q[$] = '{{10, 20, 30}}; int r[$]; int p[$][$]; \
+             {statements} endfunction"
+        );
+        let scope = scope_of_sv(&body);
+        assert_eq!(
+            eval_sv(&scope, "f()").to_i128(),
+            Some(expected),
+            "{statements}"
+        );
+    }
+    let scope = scope_of_sv("localparam int Q[$] = '{3, 7, 9};");
+    for (text, expected) in [("Q[$-1]", 7), ("Q[0:$-1][$]", 7)] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+/// What `$` as an operand does not read: an index of another array, a bound
+/// of `inside` that is `$` alone, and an element of a queue whose length
+/// changes between the `$` and its use, where the count is another.
+#[test]
+fn dollar_as_an_operand_reports_what_it_does_not_read() {
+    let changed = "a `$` as an operand in an index of a queue whose length changes before the \
+                   element is used, in a constant function, is not supported yet";
+    let other = "`$` as an expression is not supported yet";
+    for (statements, message) in [
+        ("return d[$-1];", other),
+        ("return q[d[$-1]];", other),
+        ("return $ - 1;", other),
+        (
+            "return q[(0 inside {[0:$]}) ? 0 : 1];",
+            "`$` as a bound of `inside` is not supported yet",
+        ),
+        ("q[$-1] = q.pop_back(); return 0;", changed),
+        ("q[$-1] += q.pop_front(); return 0;", changed),
+        ("return q[$ - q.pop_front()];", changed),
+        ("p[$-0].push_back(p.pop_back()[0]); return 0;", changed),
+        ("return p[$-0][p.pop_front()[0]];", changed),
+        ("q[$-q.pop_back()]++; return 0;", changed),
+        ("q[$-q.pop_back()] += 1; return 0;", changed),
+        ("return q[{($){1'b1}}];", other),
+    ] {
+        let source = format!(
+            "function automatic int f(); int q[$] = '{{3, 7, 9}}; int d[] = '{{3, 7, 9}}; \
+             int p[$][$] = '{{'{{1}}, '{{2}}}}; {statements} endfunction localparam int R = f();"
+        );
+        let source = format!("module m;\n{source}\nendmodule\n");
+        let (_, diagnostics) = module_reporting_sv(&source);
+        let found = diagnostics.messages();
+        assert_eq!(found, [message], "{statements}");
+    }
+}
+
 #[test]
 fn a_slice_of_a_queue_gives_the_elements_a_range_names() {
     for (statements, expected) in [
@@ -26169,26 +26443,6 @@ fn a_slice_of_a_queue_reports_what_breaks_a_rule_where_it_is_written() {
         ),
         ("b = q[1.5:2];", "1.5", "`real` is not an integer"),
         ("b = q[1:2.5];", "2.5", "`real` is not an integer"),
-        (
-            "b = q[$ - 1:$];",
-            "$",
-            "`$` as an expression is not supported yet",
-        ),
-        (
-            "b = q[$ - 1];",
-            "$",
-            "`$` as an expression is not supported yet",
-        ),
-        (
-            "b = q[q[$ - 1]:$];",
-            "$",
-            "`$` as an expression is not supported yet",
-        ),
-        (
-            "return q[$ - 1];",
-            "$",
-            "`$` as an expression is not supported yet",
-        ),
         (
             "e = d[0:1];",
             "[0:1]",

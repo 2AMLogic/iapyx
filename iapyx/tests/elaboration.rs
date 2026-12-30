@@ -618,6 +618,30 @@ fn bits(width: u32, value: u128) -> String {
 }
 
 #[test]
+fn a_literal_warns_of_dropped_digits_when_its_size_loses_one() {
+    // Measured on 2026-12-30: neither Icarus Verilog 13.0 nor Verilator
+    // 5.054 says a literal of the first line loses anything, and both say so
+    // of `3'o17` and `3'bzzzz`.
+    let kept = "r = 3'h3; r = 1'h1; r = 3'hz; r = 5'hxx; r = 2'sh3; r = 6'o77;";
+    let lost = ["3'hF", "3'o17", "3'bzzzz", "4'h0F", "2'b0x1", "8'd256"];
+    let found = plain(&format!(
+        "module top; reg [7:0] r; initial begin {kept} end endmodule\n"
+    ));
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    for literal in lost {
+        let found = plain(&format!(
+            "module top; reg [7:0] r; initial r = {literal}; endmodule\n"
+        ));
+        let messages: Vec<&str> = found.diagnostics.iter().map(|d| &*d.message).collect();
+        assert_eq!(
+            messages,
+            ["the literal has more digits than its size keeps"],
+            "{literal}"
+        );
+    }
+}
+
+#[test]
 fn integer_literals_take_the_size_the_base_and_the_digits_give() {
     // The values are the ones Icarus Verilog 13.0 prints for the same
     // literals on 2026-12-16, and the ones Verilator 5.054 prints for
@@ -6607,6 +6631,91 @@ fn type_array_and_string_parameters_are_read_into_the_design() {
         Some(Const::Type(type_of("top.v.T")))
     );
     assert_eq!(parameter("top.n.T").1, ParameterOrigin::Default);
+}
+
+/// The type prefix of a pattern in a parameter default resolves in each
+/// instance (§6.20.3, §10.9), before generate selection.
+#[test]
+fn typed_pattern_defaults_follow_instance_type_overrides() {
+    use iapyx::design::{Dim, Type};
+
+    let found = systemverilog(
+        "module leaf #(parameter type T = byte, parameter P = T'{default: 1'b1}) ();
+           if (P == -1) begin : negative wire v; end
+           if (P == 15) begin : positive wire v; end
+         endmodule
+         module top; leaf a(); leaf #(.T(bit [3:0])) b(); endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let ty = |path: &str| {
+        found
+            .design
+            .r#type(found.design.object(object(&found, path)).ty)
+    };
+    assert_eq!(ty("top.a.P"), &Type::of(Element::Byte));
+    assert_eq!(ty("top.b.P").packed, [Dim::new(3, 0)]);
+    assert_eq!(ty("top.b.P").element, Element::Bit);
+    object(&found, "top.a.negative.v");
+    object(&found, "top.b.positive.v");
+    assert!(found.design.find("top.a.positive.v").is_none());
+    assert!(found.design.find("top.b.negative.v").is_none());
+}
+
+#[test]
+fn inferred_pattern_parameters_keep_their_packed_and_unpacked_bounds() {
+    use iapyx::design::Dim;
+
+    let found = systemverilog(
+        "module top #(parameter type T = logic [0:3]) ();
+           localparam P = T'{1'b1, 1'b0, 1'b0, 1'b0};
+           localparam byte A[2] = '{7, 8};
+           localparam B = type(A)'{2, 3};
+           if ($left(P) == 0 && P[0] == 1) begin : ascending wire v; end
+           if (B[1] == 3) begin : array_value wire v; end
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let ty = |path: &str| {
+        found
+            .design
+            .r#type(found.design.object(object(&found, path)).ty)
+    };
+    assert_eq!(ty("top.P").packed, [Dim::new(0, 3)]);
+    assert_eq!(ty("top.B"), ty("top.A"));
+    assert_eq!(
+        top_parameter(&found, "B"),
+        Some(Const::Array(vec![
+            Const::int(2, 8, true),
+            Const::int(3, 8, true)
+        ]))
+    );
+    object(&found, "top.ascending.v");
+    object(&found, "top.array_value.v");
+}
+
+#[test]
+fn typed_pattern_overrides_infer_the_type_in_the_source_scope() {
+    let found = systemverilog(
+        "module leaf #(parameter P = 0) ();
+           if ($left(P) == 3 && P[4] == -2) begin : selected wire v; end
+         endmodule
+         module top;
+           localparam byte A[3:4] = '{0, 0};
+           leaf #(.P((type(A)'{1, -2}))) direct();
+           leaf indirect();
+           defparam indirect.P = type(A)'{1, -2};
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let ty = |path: &str| {
+        found
+            .design
+            .r#type(found.design.object(object(&found, path)).ty)
+    };
+    for instance in ["direct", "indirect"] {
+        assert_eq!(ty(&format!("top.{instance}.P")), ty("top.A"));
+        object(&found, &format!("top.{instance}.selected.v"));
+    }
 }
 
 /// A data type in the parentheses of a named override, `.T(bit [3:0])`,
@@ -28929,6 +29038,23 @@ fn anonymous_block_paths_skip_explicit_names_in_the_enclosing_scope() {
             panic!("{path}")
         };
         assert_eq!(design.scope_path(scope), path);
+    }
+}
+
+/// A body lowered with its scope and one first reached through a hierarchy
+/// number their anonymous blocks alike, skipping an implicit net's name.
+#[test]
+fn anonymous_blocks_of_a_task_skip_an_implicit_net_by_either_call_route() {
+    for (local, hierarchical) in [("initial tk;", ""), ("", "initial u.tk;")] {
+        let found = systemverilog(&format!(
+            "module child;\n  assign unnamedblk1 = 1'b0;\n  \
+             task tk; begin int marker; marker = 1; end endtask\n  {local}\n\
+             endmodule\nmodule top;\n  child u();\n  {hierarchical}\nendmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let path = "top.u.tk.unnamedblk2.marker";
+        let marker = object(&found, path);
+        assert_eq!(found.design.object_path(marker), path);
     }
 }
 

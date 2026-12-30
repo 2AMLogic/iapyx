@@ -86,6 +86,7 @@ table, under a heading that names the row: `What is not elaborated` and
 
 - `tests/elaboration_coverage.rs::literals`
 - `tests/elaboration.rs::integer_literals_take_the_size_the_base_and_the_digits_give`
+- `tests/elaboration.rs::a_literal_warns_of_dropped_digits_when_its_size_loses_one`
 - `tests/elaboration.rs::an_unsized_decimal_past_32_bits_gives_one_value_in_a_parameter_a_net_assignment_and_a_process_expression`
 - `tests/elaboration.rs::real_string_and_time_literals_take_their_values`
 - `tests/elaboration.rs::literal_values_and_sizing_survive_a_diagnostic_round_trip`
@@ -565,6 +566,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - no reference separates the two types, as `docs/typing-coverage.md` records.
 - The typing evaluator reads a parameter's written data type, a type parameter's data type and the unpacked dimensions of an array parameter, as it reads them for a variable of a constant function. A signing cast in a range bound signs the bound alone (IEEE 1800-2017 §6.24.1). An integer atom type, a real and a string take no packed dimension (§7.4.1, Annex A.2.2.1). A type parameter also takes `event` and `type(...)`. A packed range wider than 2^20 bits is refused (§6.9.1).
 - The typing evaluator reads an assignment pattern in the parameter's declared type, including in an instance override.
+- An inferred parameter initialized by a typed pattern keeps its element type and packed or fixed unpacked bounds (§6.20.2, §10.9). Generate conditions and the design use those same bounds. An override or `defparam` resolves the prefix in its source scope. See [Assignment patterns with an explicit type](typing-coverage.md#assignment-patterns-with-an-explicit-type).
 - A numeric unpacked parameter table can hold more than 2^20 bits in total, up to 100,000 elements of at most 2^20 bits each in an assignment pattern.
 - A string array pattern counts the bytes of all its elements toward the 2^20-bit limit.
 - An unpacked array takes values by position or replication, or by explicit index, then the last matching type key, then `default`.

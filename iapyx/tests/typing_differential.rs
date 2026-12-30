@@ -3128,6 +3128,73 @@ fn ascending_vector_patterns_match_icarus_verilog() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+#[test]
+fn explicitly_typed_assignment_patterns_against_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog does not parse explicitly typed patterns",
+    ) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "typedef struct packed { logic [3:0] a, b; } pair_t;
+            typedef byte row_t[2];
+            typedef logic [0:3] ascending_t;
+            localparam V = ascending_t'{1'b1, 1'b0, 1'b0, 1'b0};
+            localparam P = pair_t'{b: 4'hc, a: 4'h3};
+            localparam pair_t FIELDS = P;
+            row_t row;
+            localparam row_t R = type(row)'{1, -2};
+            localparam int WIDE = byte'{default: 1'b1};",
+        functions: "function automatic int sum(input row_t r); return r[0] + r[1]; endfunction",
+    };
+    let cases = cases_of(&[
+        "P",
+        "FIELDS.a",
+        "FIELDS.b",
+        "R[1]",
+        "sum(row_t'{7, 8})",
+        "V[0]",
+        "$left(V)",
+        "WIDE",
+    ]);
+    let source = module(&fixture, &cases);
+    let dir = Scratch::new("iapyx-typing-differential", "typed-patterns");
+    let output = run_verilator(&dir, "typed_patterns", &source);
+    let (widened, common) = cases.split_last().unwrap();
+    let (left, common) = common.split_last().unwrap();
+    let (mismatches, count) = compare("verilator", &fixture, common, &source, &output, true);
+    assert_eq!(count, common.len());
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+
+    // The prefix supplies the range and signing (§6.20.2, §10.9).
+    // Verilator 5.054 reports a descending range and zero-extends the byte.
+    let seen = parse_output(&output);
+    assert_eq!(
+        seen[&left.id],
+        format!("32 0 {0:032b} 12 {0:012b} 20 {0:020b}", 3)
+    );
+    assert_eq!(
+        seen[&widened.id],
+        format!("32 0 {0:032b} 12 {0:012b} 20 {0:020b}", 255)
+    );
+    let (scope, _, _) = read_module(&source, fixture.language);
+    assert_eq!(
+        scope
+            .get(&format!("R{}", left.id))
+            .unwrap()
+            .value()
+            .unwrap()
+            .to_i128(),
+        Some(0)
+    );
+    assert_eq!(
+        scope.get("WIDE").unwrap().value().unwrap().to_i128(),
+        Some(-1)
+    );
+}
+
 /// The assignment patterns for a packed value that Verilator 5.054 alone
 /// reads (IEEE 1800-2017 §10.9): a replication, a name key, a `default` and
 /// an index key, a packed array, an integer atom type, and a pattern for a
@@ -6438,6 +6505,72 @@ fn the_last_element_of_a_queue_and_the_other_forms_of_new_match_verilator_at_run
         &["verilator"],
         "last-element",
         "calls of the last element of a queue and of the other forms of `new`",
+        &fixture,
+        &cases,
+    );
+}
+
+/// `$` as an operand in an index or a slice bound of a queue (IEEE
+/// 1800-2017 §7.10.1). Verilator 5.054 runs the same function bodies at run
+/// time; it does not read `$` under `+` or `/` there, so those forms are
+/// checked against the standard in `tests/typing_sv.rs` alone. Icarus
+/// Verilog 13.0 reports a syntax error at `q[$-1]`.
+#[test]
+fn dollar_as_an_operand_of_a_queue_index_matches_verilator_at_runtime() {
+    if !have_reference("verilator", "compare `$` as an operand of a queue index") {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: r#"function automatic int read(input int i);
+                        int q[$] = '{10, 20, 30};
+                        case (i)
+                          0: return q[$-1];
+                          1: return q[$ - 0];
+                          2: return q[$-2] + q[$];
+                          3: return q[$-5];
+                          default: return q[q[$-2] / 10 - 1];
+                        endcase
+                      endfunction
+                      function automatic int written();
+                        int q[$] = '{10, 20, 30};
+                        q[$-1] = 5; q[$-2] += 1; q[$-1]++; q[$-9] = 4;
+                        return q.size() * 1000000 + q[0] * 10000 + q[1] * 100 + q[2];
+                      endfunction
+                      function automatic int sliced();
+                        int q[$] = '{10, 20, 30};
+                        int r[$];
+                        int s[$];
+                        r = q[1:$-1]; s = q[$-1:$];
+                        return r.size() * 1000000 + r[0] * 10000 + s[0] * 100 + s[1];
+                      endfunction
+                      function automatic int slice_written();
+                        int q[$] = '{10, 20, 30};
+                        q[$-1:$] = '{1, 2};
+                        return q[0] * 10000 + q[1] * 100 + q[2];
+                      endfunction
+                      function automatic int nested();
+                        int p[$][$];
+                        p = '{'{1, 2}, '{3, 4, 5}};
+                        return p[$-1][$] * 10 + p[$][$-2];
+                      endfunction"#,
+    };
+    let cases = cases_of(&[
+        "read(0)",
+        "read(1)",
+        "read(2)",
+        "read(3)",
+        "read(4)",
+        "written()",
+        "sliced()",
+        "slice_written()",
+        "nested()",
+    ]);
+    compare_at_runtime(
+        &["verilator"],
+        "dollar-operand",
+        "calls with `$` as an operand of a queue index",
         &fixture,
         &cases,
     );

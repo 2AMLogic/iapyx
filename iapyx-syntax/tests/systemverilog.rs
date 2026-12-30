@@ -3421,9 +3421,62 @@ fn a_scoped_type_key_and_a_unit_scoped_index_keep_their_node_kinds() {
 }
 
 #[test]
+fn explicit_assignment_pattern_types_are_distinct_from_casts() {
+    for prefix in [
+        "row_t",
+        "pkg::row_t",
+        "$unit::row_t",
+        "C#(int)::row_t",
+        "int",
+        "type(x[0])",
+    ] {
+        let source = format!("module m; localparam P = {prefix} '{{default: 1}}; endmodule");
+        let parsed = ok(&source);
+        let typed = ast::TypedAssignPattern::from_syntax(node(&parsed, TYPED_ASSIGN_PATTERN));
+        assert_eq!(typed.data_type().unwrap().text(), prefix);
+        assert_eq!(typed.pattern().unwrap().items().count(), 1);
+        assert!(parsed.syntax().descendant(CAST_EXPR).is_none());
+    }
+    let cast = ok("module m; localparam P = byte'(3); endmodule");
+    assert!(cast.syntax().descendant(CAST_EXPR).is_some());
+    assert!(cast.syntax().descendant(TYPED_ASSIGN_PATTERN).is_none());
+    assert!(!parse("module m; localparam P = T'{1}; endmodule").is_ok());
+
+    for invalid in ["4", "signed", "make()", "a[1]", "real"] {
+        let source = format!("module m; localparam P = {invalid}'{{1}}; endmodule");
+        assert!(!round_trip(&source).is_ok(), "{source}");
+    }
+}
+
+#[test]
+fn typed_assignment_pattern_suffixes_wrap_the_pattern() {
+    let parsed = ok("module m; int q[$];
+        localparam N = type(q)'{4, 5}.size();
+        localparam L = byte'{default: 1'b1}[3:0];
+        localparam H = pair_t'{1, 2}.hi[2:1];
+        endmodule");
+    let member = node(&parsed, MEMBER_EXPR);
+    assert_eq!(member.text(), "type(q)'{4, 5}.size()");
+    assert!(member.child_node(TYPED_ASSIGN_PATTERN).is_some());
+    let mut selects = parsed
+        .syntax()
+        .descendants()
+        .filter(|n| n.kind() == SELECT_EXPR);
+    let low = selects.next().unwrap();
+    assert_eq!(low.text(), "byte'{default: 1'b1}[3:0]");
+    assert!(low.child_node(TYPED_ASSIGN_PATTERN).is_some());
+    let high = selects.next().unwrap();
+    assert_eq!(
+        high.child_node(MEMBER_EXPR).unwrap().text(),
+        "pair_t'{1, 2}.hi"
+    );
+}
+
+#[test]
 fn assignment_patterns_use_one_key_form_in_every_context() {
     for (declaration, entry) in [
         ("localparam P = '{1, default: 0};", "default: 0"),
+        ("localparam P = byte'{1, default: 0};", "default: 0"),
         ("localparam real P = '{default: 0, 1};", "1"),
         ("localparam int A[2] = '{0: '{1}, 2};", "2"),
         ("localparam int A[2] = '{int: '{1}, 2};", "2"),

@@ -31,7 +31,8 @@ use crate::typing::evaluator::{
     checked_total, Context, Evaluated, Evaluator, Options, Spendings, Unwrapped, ValueProbe, SELF,
 };
 use crate::typing::expr::{
-    value_selections, variable_read, whole_expression, Bound, ReadPath, Selected, Selection,
+    counts_from_last, value_selections, variable_read, whole_expression, Bound, ReadPath, Selected,
+    Selection, COUNT_CHANGED,
 };
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{
@@ -2022,7 +2023,9 @@ impl<'a> Evaluator<'a> {
                 frame.bind(declared_name, Local::Variable(binding, None));
                 if let Some(init) = declared.value() {
                     if mode != FrameMode::Execute {
-                        if mode == FrameMode::CheckDeclarations {
+                        if mode == FrameMode::CheckDeclarations
+                            && init.descendant(SyntaxKind::TYPED_ASSIGN_PATTERN).is_none()
+                        {
                             frame.check_bare_writes(self, &init);
                         } else {
                             frame.read_for_check(self, mode, |inner| {
@@ -2744,6 +2747,13 @@ impl Frame<'_> {
                             {
                                 continue;
                             }
+                            // Any other path under `void'` stands as a
+                            // statement does, and names a method as `x.len;`
+                            // does (Annex A.6.10).
+                            if mode == FrameMode::CheckDeclarations {
+                                self.check_expression_type(evaluator, mode, callee.syntax(), true);
+                                continue;
+                            }
                         }
                         Some(ast::ExprKind::Call(call)) if mode == FrameMode::CheckDeclarations => {
                             self.read_declarations(evaluator, |inner| inner.call(&call, false));
@@ -2764,9 +2774,12 @@ impl Frame<'_> {
                     self.check_expression_type(evaluator, mode, &node, false);
                     continue;
                 }
-                // Walk through the statement to its calls without reading unrelated
-                // values, which can depend on the parameter currently being defined.
-                _ if mode == FrameMode::CheckDeclarations => {}
+                // A typed pattern has its own type, but its consumer still
+                // has to accept that type. Check the whole write or return
+                // without evaluating it, even in an untaken branch (§13.4.3).
+                BLOCKING_ASSIGN | INC_DEC_STMT | RETURN_STMT
+                    if mode == FrameMode::CheckDeclarations
+                        && node.descendant(TYPED_ASSIGN_PATTERN).is_none() => {}
                 BLOCKING_ASSIGN | INC_DEC_STMT => {
                     self.read_declarations(evaluator, |inner| inner.check_update(&node));
                     continue;
@@ -2829,6 +2842,12 @@ impl Frame<'_> {
         statement: bool,
     ) {
         use SyntaxKind::*;
+        // A typed pattern is self-determined. Its enclosing operators and
+        // suffixes can be checked together with its entries.
+        if expression.descendant(TYPED_ASSIGN_PATTERN).is_some() {
+            self.read_for_check(evaluator, mode, |inner| inner.type_of(expression));
+            return;
+        }
         // The other modes type the expression, and each call with it. A
         // miscounted call is reported once, so nothing types it again.
         if mode == FrameMode::CheckDeclarations
@@ -3113,7 +3132,10 @@ impl Frame<'_> {
             };
             let item_type = self.read(evaluator, |inner| inner.with_dimensions(&ty, &declared));
             let value = match declared.value() {
-                Some(init) if mode == FrameMode::CheckDeclarations => {
+                Some(init)
+                    if mode == FrameMode::CheckDeclarations
+                        && init.descendant(SyntaxKind::TYPED_ASSIGN_PATTERN).is_none() =>
+                {
                     self.check_expression_type(evaluator, mode, &init, false);
                     None
                 }
@@ -4323,6 +4345,7 @@ impl Frame<'_> {
             self.refit(&name, &mut path);
             new
         };
+        self.check_counted(evaluator, &name, &path, lvalue.syntax().text_range())?;
         // Evaluate the right-hand side even when no element takes the result.
         if path.reaches() {
             self.store(evaluator, &name, &path, new, lvalue.syntax().text_range())
@@ -5206,6 +5229,7 @@ impl Frame<'_> {
         let Some(array) = ty.array() else {
             return Err(());
         };
+        self.check_counted(evaluator, name, path, range)?;
         let element = array.element_type();
         let pop_default = || {
             if method.pops() {
@@ -5394,12 +5418,20 @@ impl Frame<'_> {
             }
             bit = false;
             let packed = ty.is_integral() && !member;
+            // What `$` counts from in an index of a queue (§7.10.1).
+            let held = match ty.array().and_then(|array| array.dims.first()) {
+                Some(ArrayDimension::Queue { .. }) => self.variable_array_len(name, &path.parts),
+                _ => None,
+            };
+            if let Some(len) = held.filter(|_| counts_from_last(step)) {
+                path.counted.push((path.parts.len(), len));
+            }
             let selected = self
                 .read(evaluator, |inner| {
                     if member {
                         inner.member_selection(&ty, step)
                     } else {
-                        inner.selection(&ty, step, true)
+                        inner.selection(&ty, step, true, held, false)
                     }
                 })
                 .map_err(|_| ())?;
@@ -5485,6 +5517,11 @@ impl Frame<'_> {
                     }
                 }
             }
+        }
+        // A pop in an index may have shortened a queue counted from before
+        // it, so report that before a caller reads or skips the element.
+        if let Some(step) = steps.last() {
+            self.check_counted(evaluator, name, &path, step.text_range())?;
         }
         Ok((ty, path))
     }
@@ -5576,6 +5613,29 @@ impl Frame<'_> {
                 _ => return,
             }
         }
+    }
+
+    /// Reports a path whose index counted from the last element of a queue
+    /// with `$` as an operand, `q[$ - 1]`, where the queue's length has
+    /// changed since: the right-hand side of the assignment or an argument
+    /// of the method popped it. Verilator 5.054 counts from the new length,
+    /// which the position already evaluated does not.
+    fn check_counted(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        name: &str,
+        path: &Target,
+        range: TextRange,
+    ) -> Result<(), ()> {
+        let changed = path
+            .counted
+            .iter()
+            .any(|(depth, len)| self.variable_array_len(name, &path.parts[..*depth]) != Some(*len));
+        if changed {
+            evaluator.diags.unsupported(range, COUNT_CHANGED);
+            return Err(());
+        }
+        Ok(())
     }
 
     fn selected_value(
@@ -5715,6 +5775,7 @@ impl Frame<'_> {
         value: Value,
         range: TextRange,
     ) -> Ran {
+        self.check_counted(evaluator, name, path, range)?;
         let mut bindings = self.bindings.borrow_mut();
         let Some(Local::Variable(binding, size) | Local::FunctionResult(binding, size)) =
             bindings.get_mut(identifier_key(name))
@@ -6127,6 +6188,9 @@ fn foreach_dimensions(ty: &DataType) -> Vec<Iterated> {
 struct Target {
     parts: Vec<Part>,
     bits: Vec<Selection>,
+    /// Each queue an index counted from with `$` as an operand: the number
+    /// of parts that lead to it and the elements it held then.
+    counted: Vec<(usize, usize)>,
 }
 
 /// A step of the left-hand side of an assignment through an aggregate value

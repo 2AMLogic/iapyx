@@ -1941,11 +1941,15 @@ impl Evaluator<'_> {
     /// gives an operand of another kind; each reference refuses
     /// `$countones(int)`.
     fn written_expression(&mut self, argument: &ast::Arg, message: &str) -> bool {
-        if matches!(
-            argument.expr(),
-            Some(ast::Expr::Node(_)) | Some(ast::Expr::Str(_))
-        ) {
-            return true;
+        match argument.expr() {
+            Some(ast::Expr::Node(_)) | Some(ast::Expr::Str(_)) => return true,
+            // In an index of a queue, `$` is an `int` (§7.10.1).
+            Some(ast::Expr::Token(token))
+                if token.kind() == SyntaxKind::DOLLAR && self.queue_last.is_some() =>
+            {
+                return true;
+            }
+            _ => {}
         }
         self.error(argument.syntax().text_range(), message.to_owned());
         false

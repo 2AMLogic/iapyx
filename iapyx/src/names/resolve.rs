@@ -16,7 +16,7 @@
 //! is read with the object on a stack, as the predicate of an array method
 //! is with its array (§7.12).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
@@ -735,10 +735,38 @@ fn writes_built_in_type(node: &SyntaxNode) -> Option<bool> {
     written
 }
 
+/// Where the last name of each path that is a target under `root` is
+/// written: of a left-hand side, or of a part of one that is a
+/// concatenation. A name written in a select of a target is not one.
+fn assigned_names(root: &SyntaxNode) -> HashSet<TextRange> {
+    let mut names = HashSet::new();
+    let mut targets: Vec<SyntaxNode> = root
+        .descendants()
+        .filter(|node| node.kind() == LVALUE)
+        .collect();
+    while let Some(node) = targets.pop() {
+        for child in node.children() {
+            match child.kind() {
+                PATH_EXPR => names.extend(
+                    child
+                        .child_nodes(PATH_NAME)
+                        .last()
+                        .map(|last| last.text_range()),
+                ),
+                EXPR | PAREN_EXPR | CONCAT | STREAM_CONCAT => targets.push(child),
+                _ => {}
+            }
+        }
+    }
+    names
+}
+
 fn result_target(cursor: &Cursor) -> Option<Target> {
     match cursor {
         Cursor::Member(id) => Some(Target::Member(*id)),
-        Cursor::CoverageOption(..) | Cursor::Builtin => Some(Target::Builtin),
+        Cursor::CoverageOption(..) | Cursor::Builtin | Cursor::TriggerState => {
+            Some(Target::Builtin)
+        }
         _ => None,
     }
 }
@@ -758,6 +786,9 @@ enum Cursor {
     /// interface, which denotes no one instance of the interface (IEEE 1800
     /// §25.9): the path indexes it and reads an element by its definition.
     Elements(SymbolId),
+    /// The state `triggered` or `matched` reads of an event or a sequence:
+    /// one bit, which has no member (IEEE 1800 §15.5.3, §16.13.5).
+    TriggerState,
     /// A port of an interface, with the interface and the modport it names.
     /// `site` is the instance of the declaring element the port is read in;
     /// `binding` holds the view when generic_port has already resolved it.
@@ -2473,6 +2504,49 @@ impl Builder {
         self.check_specialized_receivers(&mut interface_checks);
         self.report_interface_conflicts(interface_checks);
         self.check_forward_typedefs();
+        self.check_genvar_references();
+    }
+
+    /// "A genvar shall not be referenced anywhere other than in a loop
+    /// generate scheme" (IEEE 1800 §27.4). In the header and the body of a
+    /// loop, the name is the genvar or the implicit localparam that the loop
+    /// declares in its own scope, as it is through a hierarchical name, so
+    /// a name that reaches a `genvar` declaration that no loop declares is
+    /// outside every scheme over it. A name another rule already reports
+    /// there is not reported again.
+    fn check_genvar_references(&mut self) {
+        let mut reported: HashSet<(FileId, TextRange)> = self
+            .diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.file, diagnostic.range))
+            .collect();
+        let mut reports = Vec::new();
+        for reference in &self.references {
+            let Some(Target::Symbol(symbol) | Target::Member(symbol)) = reference.target else {
+                continue;
+            };
+            let declared = &self.symbols[symbol];
+            if declared.kind != SymbolKind::Genvar
+                || self.loop_indices.get(&declared.scope) == Some(&declared.name)
+            {
+                continue;
+            }
+            let range = reference.node.text_range();
+            if reported.insert((reference.file, range)) {
+                let written = path::parse(&reference.node).text();
+                reports.push((
+                    reference.file,
+                    range,
+                    format!(
+                        "`{}` is a genvar, which shall not be referenced outside a loop generate scheme (§27.4) ({written})",
+                        declared.name
+                    ),
+                ));
+            }
+        }
+        for (file, range, message) in reports {
+            self.error(file, range, message);
+        }
     }
 
     /// An interface port declares unpacked dimensions (IEEE 1800 A.1.3),
@@ -8617,7 +8691,7 @@ impl Builder {
             // `default clocking cb;` declares nothing: it names a block,
             // which may be declared after it (§14.11).
             CLOCKING_DECL => self.default_clocking_reference(scope, file, &child),
-            kind if opens_scope(kind) => {}
+            _ if opens_scope(&child) => {}
             // The block of a constraint declared outside its class is read in
             // the class (§18.5.1), once the declaration is bound to it.
             CONSTRAINT_DECL if build::completes_constraint(&child) => {}
@@ -10272,6 +10346,7 @@ impl Builder {
         let members = match self.value_member(&ty, name, is_call, selects.indices) {
             Ok(cursor) => {
                 self.check_virtual_component(&ty, name, selects.indices, file, &segment.node, text);
+                self.check_state_write(&cursor, file, &segment.node, text);
                 self.note_randomized(&cursor, segment, file, ty.scope, false);
                 return Some(cursor);
             }
@@ -10352,6 +10427,7 @@ impl Builder {
         let members = match self.value_member(ty, name, step.call, receiver_indices) {
             Ok(cursor) => {
                 self.check_virtual_component(ty, name, receiver_indices, file, &segment.node, text);
+                self.check_state_write(&cursor, file, &segment.node, text);
                 return Some(cursor);
             }
             Err(members) => members,
@@ -14498,7 +14574,7 @@ impl Builder {
             Cursor::Instance(instance) => Target::Instance(*instance),
             Cursor::Interface { port, .. } => Target::Symbol(*port),
             Cursor::Package(package) => Target::Scope(self.elements[*package].scope),
-            Cursor::Builtin | Cursor::CoverageOption(..) => Target::Builtin,
+            Cursor::Builtin | Cursor::TriggerState | Cursor::CoverageOption(..) => Target::Builtin,
         });
         // The last name can be the array itself, as in `.p(a[0])`.
         if let Some(found) = cursor
@@ -18115,6 +18191,7 @@ impl Builder {
             Cursor::Instance(_)
             | Cursor::Elements(_)
             | Cursor::Builtin
+            | Cursor::TriggerState
             | Cursor::CoverageOption(..) => {
                 self.error(
                     file,
@@ -18527,6 +18604,17 @@ impl Builder {
             // The members of a built-in member, `option.weight`, are
             // built-in too (§19.10).
             Cursor::Builtin => Some(Cursor::Builtin),
+            Cursor::TriggerState => {
+                self.error(
+                    file,
+                    segment.node.text_range(),
+                    format!(
+                        "the state of an event or a sequence is one bit and has no member `{}` ({text})",
+                        segment.text
+                    ),
+                );
+                None
+            }
             Cursor::CoverageOption(type_option, level) => {
                 let option = if type_option { "type_option" } else { "option" };
                 let levels = option_levels(option, &segment.text);
@@ -19066,6 +19154,7 @@ impl Builder {
                     &segment.node,
                     text,
                 );
+                self.check_state_write(&cursor, file, &segment.node, text);
                 self.note_randomized(&cursor, segment, file, ty.scope, held);
                 return Some(cursor);
             }
@@ -19094,6 +19183,37 @@ impl Builder {
         };
         self.error(file, segment.node.text_range(), message);
         None
+    }
+
+    /// The state `triggered` or `matched` reads is what a method gives, not
+    /// a variable, so no assignment names it as a target (IEEE 1800
+    /// §15.5.3, §16.13.6). An index or an argument written inside a target
+    /// is read, not assigned.
+    fn check_state_write(
+        &mut self,
+        cursor: &Cursor,
+        file: FileId,
+        segment: &SyntaxNode,
+        text: &str,
+    ) {
+        if !matches!(cursor, Cursor::TriggerState) {
+            return;
+        }
+        let files = &self.files;
+        let target = self
+            .assigned_names
+            .entry(file)
+            .or_insert_with(|| assigned_names(&files[file].parse.syntax()))
+            .contains(&segment.text_range());
+        if target {
+            self.error(
+                file,
+                segment.text_range(),
+                format!(
+                    "the state of an event or a sequence is read by a method and is not a variable, so it shall not be assigned (§15.5.3, §16.13.6) ({text})"
+                ),
+            );
+        }
     }
 
     /// A failed member lookup on a virtual interface names the interface or
@@ -19336,6 +19456,9 @@ impl Builder {
         receiver_indices: usize,
     ) -> Result<Cursor, Option<ScopeId>> {
         let members = ty.scope;
+        if let Some(cursor) = self.trigger_state(ty, name, receiver_indices) {
+            return Ok(cursor);
+        }
         // The mode belongs to the random property, including a whole array.
         if name == "rand_mode"
             && receiver_indices <= ty.unpacked_rank
@@ -19586,6 +19709,62 @@ impl Builder {
             }
         }
         true
+    }
+
+    /// The property `triggered` of an event (IEEE 1800 §15.5.3), and the
+    /// methods `triggered` and `matched` of a named sequence (§16.13.5,
+    /// §16.13.6). An element of an array of events has the property; the
+    /// array has not.
+    fn trigger_state(&self, ty: &ValueMembers, name: &str, indices: usize) -> Option<Cursor> {
+        if !matches!(name, "triggered" | "matched") {
+            return None;
+        }
+        let declaration = ty.declaration?;
+        if self.symbols[declaration].kind == SymbolKind::Sequence
+            || self.is_sequence_formal(declaration)
+        {
+            return (indices == 0).then_some(Cursor::TriggerState);
+        }
+        (name == "triggered" && indices == ty.unpacked_rank && self.is_event(declaration))
+            .then_some(Cursor::TriggerState)
+    }
+
+    /// Whether `symbol` is a formal argument of type `sequence`, which it
+    /// writes or takes from a formal before it (§16.8.1).
+    fn is_sequence_formal(&self, symbol: SymbolId) -> bool {
+        if self.symbols[symbol].node.kind() != TF_PORT {
+            return false;
+        }
+        let Some(entries) = self.list_entries(symbol) else {
+            return false;
+        };
+        entries
+            .iter()
+            .rev()
+            .filter_map(|entry| ast::TfPort::cast(entry.clone()))
+            .find(|port| port.writes_type())
+            .is_some_and(|port| {
+                port.syntax()
+                    .descendant_tokens()
+                    .any(|token| token.kind() == KW_sequence)
+            })
+    }
+
+    /// Whether the value `symbol` declares is an event (§6.17): it is
+    /// declared by `event`, or its type names one through typedefs.
+    fn is_event(&self, symbol: SymbolId) -> bool {
+        let mut symbol = symbol;
+        for _ in 0..32 {
+            if self.symbols[symbol].kind == SymbolKind::Event || self.event_typed.contains(&symbol)
+            {
+                return true;
+            }
+            match self.named_types.get(&symbol).and_then(TypeRef::symbol) {
+                Some(next) if next != symbol => symbol = next,
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// The cursor of a member every value at a coverage `level` has, when
