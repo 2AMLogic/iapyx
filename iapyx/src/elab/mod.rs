@@ -2232,6 +2232,27 @@ impl Elaborator<'_> {
         Some(Self::selectable_dimensions(ty) + string_selects)
     }
 
+    /// The dimensions left to select in the value of an expression, where
+    /// its form tells: each index of a select has consumed one, a part
+    /// select keeps the one it narrows, and a concatenation is a vector
+    /// (IEEE 1800 §11.4.12, §11.5.1).
+    fn expr_select_dimensions(&self, mut expr: ExprId) -> Option<usize> {
+        let mut indices = 0;
+        loop {
+            match &self.design().expr(expr).kind {
+                ExprKind::Ref(object) => {
+                    return self.value_select_dimensions(*object)?.checked_sub(indices);
+                }
+                ExprKind::Select { base, select } => {
+                    indices += usize::from(matches!(select, Select::Bit(_)));
+                    expr = *base;
+                }
+                ExprKind::Concat(_) => return 1usize.checked_sub(indices),
+                _ => return None,
+            }
+        }
+    }
+
     /// Whether an expression is the name of an object, a hierarchical one
     /// included.
     pub(crate) fn names_object(&self, expr: ExprId) -> bool {

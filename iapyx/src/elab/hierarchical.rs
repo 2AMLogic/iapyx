@@ -1399,9 +1399,8 @@ impl Elaborator<'_> {
         let name = reference_text(reference.root, &reference.segments);
         // Reads and drives select the dimensions of the sampled or driven object.
         let dimensions = signal
-            .signal
-            .and_then(|expr| self.design().root_object(expr))
-            .and_then(|object| self.value_select_dimensions(object));
+            .bound()
+            .and_then(|expr| self.expr_select_dimensions(expr));
         if let Some(&excess) = dimensions.and_then(|count| reference.selects.get(count)) {
             self.error(
                 Code::Clocking,

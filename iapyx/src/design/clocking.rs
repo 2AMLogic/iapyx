@@ -64,6 +64,14 @@ pub struct ClockingSignal {
     pub loc: Loc,
 }
 
+impl ClockingSignal {
+    /// The expression the clockvar samples or drives: the one written after
+    /// `=` (IEEE 1800 §14.5), and otherwise the signal of its own name.
+    pub(crate) fn bound(&self) -> Option<ExprId> {
+        self.default.or(self.signal)
+    }
+}
+
 /// A clockvar named through its block, `cb.q` or `u.cb.q` (IEEE 1800
 /// §14.2.2, §14.16): the block and its signal by its position among the
 /// signals of the block.
