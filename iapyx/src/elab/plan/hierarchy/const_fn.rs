@@ -1108,7 +1108,7 @@ pub(in crate::elab) fn type_resolved<T>(
 
 /// The assignment context supplied by a parameter declaration, before its
 /// initializer has a value (IEEE 1800-2017 §6.20.2, §10.9).
-pub(in crate::elab::plan) fn declared_parameter_type(ty: &ResolvedType) -> Option<DataType> {
+pub(in crate::elab) fn declared_parameter_type(ty: &ResolvedType) -> Option<DataType> {
     Some(match ty {
         ResolvedType::Integral {
             sign,

@@ -1855,6 +1855,7 @@ impl Design {
             | ExprKind::Clockvar(_)
             | ExprKind::ClockingEvent(_)
             | ExprKind::Call { .. }
+            | ExprKind::Omitted
             | ExprKind::Unsupported => 14,
         }
     }
@@ -1884,6 +1885,8 @@ impl Design {
                 self.write_list(out, args, 1);
                 out.push(')');
             }
+            // Nothing is written between the commas.
+            ExprKind::Omitted => {}
             ExprKind::Unsupported => out.push_str("<unsupported>"),
             ExprKind::Scope(_) => out.push_str("<scope>"),
             ExprKind::Clockvar(_) => out.push_str("<clockvar>"),
@@ -2495,6 +2498,7 @@ impl Design {
             | ExprKind::Call { .. }
             | ExprKind::Clockvar(_)
             | ExprKind::ClockingEvent(_)
+            | ExprKind::Omitted
             | ExprKind::Unsupported => false,
         }
     }

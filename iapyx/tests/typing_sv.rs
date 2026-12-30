@@ -1158,7 +1158,7 @@ fn casts_convert_to_the_cast_type() {
     );
     assert_eq!(eval_sv(&scope, "byte_t'(I)").to_string(), "8'b11111111");
     assert_eq!(typed_sv(&scope, "const'(R)"), DataType::real());
-    assert_eq!(eval_sv(&scope, "const'(R)"), real_value(3.7));
+    assert_eq!(eval_sv(&scope, "const'(R)"), Value::Real(3.7));
     assert_eq!(
         typed_sv(&scope, "const'(V)"),
         DataType::vector(8, Sign::Unsigned)
@@ -1251,7 +1251,7 @@ fn a_string_cast_to_a_real_type_reads_its_packed_bytes() {
     ] {
         assert_eq!(
             eval_sv(&scope, expression),
-            real_value(expected),
+            Value::Real(expected),
             "{expression}"
         );
     }
@@ -1393,7 +1393,7 @@ fn a_cast_to_a_real_reads_the_known_bits_and_the_bytes_of_a_string() {
     ] {
         assert_eq!(
             eval_sv(&scope, expression),
-            real_value(expected),
+            Value::Real(expected),
             "{expression}"
         );
     }
@@ -1829,10 +1829,6 @@ fn a_real_that_initializes_a_wide_value_is_written_as_a_cast_writes_it() {
         eval_in_sv(&scope, "1e40", "bit [199:0] v").to_string(),
         bits("200'(1e40)")
     );
-}
-
-fn real_value(real: f64) -> iapyx::typing::Value {
-    iapyx::typing::Value::Real(real)
 }
 
 // ---- packed structs and unions (§7.2, §7.3) ---------------------------------------
@@ -13106,9 +13102,9 @@ fn shortreals() {
         DataType::vector(1, Sign::Unsigned)
     );
     assert_eq!(typed_sv(&scope, "$itor(1) + S"), DataType::real());
-    assert_eq!(eval_sv(&scope, "S + S"), real_value(1.0));
-    assert_eq!(eval_sv(&scope, "R + S"), real_value(2.0));
-    assert_eq!(eval_sv(&scope, "shortreal'(R)"), real_value(1.5));
+    assert_eq!(eval_sv(&scope, "S + S"), Value::Real(1.0));
+    assert_eq!(eval_sv(&scope, "R + S"), Value::Real(2.0));
+    assert_eq!(eval_sv(&scope, "shortreal'(R)"), Value::Real(1.5));
 }
 
 /// A string parameter keeps its string, and two strings compare with `==`
@@ -13214,8 +13210,8 @@ fn string_methods_read_a_constant_string() {
     ] {
         assert_eq!(eval_sv(&scope, text).as_str(), Some(expected), "{text}");
     }
-    assert_eq!(eval_sv(&scope, "R.atoreal()"), real_value(-25.0));
-    assert_eq!(eval_sv(&scope, "Z.atoreal()"), real_value(0.0));
+    assert_eq!(eval_sv(&scope, "R.atoreal()"), Value::Real(-25.0));
+    assert_eq!(eval_sv(&scope, "Z.atoreal()"), Value::Real(0.0));
 }
 
 #[test]
@@ -13235,7 +13231,7 @@ fn atoreal_scans_a_decimal_prefix() {
         let scope = scope_of_sv(&format!("localparam string S = \"{source}\";"));
         assert_eq!(
             eval_sv(&scope, "S.atoreal()"),
-            real_value(expected),
+            Value::Real(expected),
             "{source}"
         );
     }
@@ -14008,14 +14004,14 @@ fn realtoa_writes_what_atoreal_reads_back() {
     ] {
         assert_eq!(
             eval_sv(&scope, &format!("round({})", literal(real))),
-            real_value(real),
+            Value::Real(real),
             "{real}"
         );
     }
     for expression in ["1.0/0.0", "-1.0/0.0", "0.0/0.0"] {
         assert_eq!(
             eval_sv(&scope, &format!("round({expression})")),
-            real_value(0.0),
+            Value::Real(0.0),
             "{expression}"
         );
     }
@@ -15734,7 +15730,7 @@ fn constant_functions_of_ieee_1800() {
     assert_eq!(eval_sv(&scope, "f(1, 2)").to_i128(), Some(7));
     assert_eq!(eval_sv(&scope, "f(1, 2, 8'h12)").to_i128(), Some(7));
     assert_eq!(typed_sv(&scope, "average(1.0, 2.0)"), DataType::real());
-    assert_eq!(eval_sv(&scope, "average(1.0, 2.0)"), real_value(1.5));
+    assert_eq!(eval_sv(&scope, "average(1.0, 2.0)"), Value::Real(1.5));
     assert_eq!(eval_sv(&scope, "sum(4)").to_i128(), Some(10));
     assert_eq!(typed_sv(&scope, "nothing()"), DataType::Void);
     assert_eq!(typed_sv(&scope, "with_output()"), DataType::int());
