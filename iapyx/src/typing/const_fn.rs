@@ -2024,7 +2024,7 @@ impl<'a> Evaluator<'a> {
                 if let Some(init) = declared.value() {
                     if mode != FrameMode::Execute {
                         if mode == FrameMode::CheckDeclarations
-                            && init.descendant(SyntaxKind::TYPED_ASSIGN_PATTERN).is_none()
+                            && init.descendant(SyntaxKind::ASSIGN_PATTERN).is_none()
                         {
                             frame.check_bare_writes(self, &init);
                         } else {
@@ -2774,12 +2774,12 @@ impl Frame<'_> {
                     self.check_expression_type(evaluator, mode, &node, false);
                     continue;
                 }
-                // A typed pattern has its own type, but its consumer still
-                // has to accept that type. Check the whole write or return
-                // without evaluating it, even in an untaken branch (§13.4.3).
+                // Check a pattern in the context of its assignment or return.
+                // Its keys and element types must be valid even in a branch
+                // the function does not execute (§10.9, §13.4.3).
                 BLOCKING_ASSIGN | INC_DEC_STMT | RETURN_STMT
                     if mode == FrameMode::CheckDeclarations
-                        && node.descendant(TYPED_ASSIGN_PATTERN).is_none() => {}
+                        && node.descendant(ASSIGN_PATTERN).is_none() => {}
                 BLOCKING_ASSIGN | INC_DEC_STMT => {
                     self.read_declarations(evaluator, |inner| inner.check_update(&node));
                     continue;
@@ -3134,7 +3134,7 @@ impl Frame<'_> {
             let value = match declared.value() {
                 Some(init)
                     if mode == FrameMode::CheckDeclarations
-                        && init.descendant(SyntaxKind::TYPED_ASSIGN_PATTERN).is_none() =>
+                        && init.descendant(SyntaxKind::ASSIGN_PATTERN).is_none() =>
                 {
                     self.check_expression_type(evaluator, mode, &init, false);
                     None

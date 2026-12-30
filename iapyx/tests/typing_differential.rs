@@ -5688,6 +5688,82 @@ fn cases_inside_match_verilator() {
     );
 }
 
+/// IEEE 1800-2017 §10.9.1. Neither pinned reference executes these keyed
+/// patterns. Check each compiler's rejection on the same function for
+/// which the evaluator checks the length and element values.
+#[test]
+fn keyed_dynamic_patterns_against_the_pinned_references() {
+    let task = "compare keyed patterns for dynamic arrays and queues";
+    let icarus = have_reference("iverilog", task);
+    let verilator = have_reference("verilator", task);
+    let dir = Scratch::new("iapyx-typing-differential", "keyed-dynamic");
+    for (dimension, entries, expected, verilator_message) in [
+        (
+            "[]",
+            "1: 6, 0: 2",
+            226,
+            "key cannot be used for dynamic array",
+        ),
+        (
+            "[]",
+            "3: 8, default: 5",
+            455,
+            "default cannot be used for dynamic array",
+        ),
+        ("[$]", "default: 5", 0, "default cannot be used for queue"),
+        (
+            "[$:1]",
+            "2: 6, 0: 3, 1: 9",
+            239,
+            "key cannot be used for queue",
+        ),
+    ] {
+        let function = format!(
+            "function automatic int f(); int a{dimension} = '{{{entries}}};\n\
+             if (a.size() == 0) return 0;\n\
+             return a.size()*100 + a[0]*10 + a[1]; endfunction"
+        );
+        let scope = typing_common::scope_of_sv(&function);
+        assert_eq!(
+            typing_common::eval_sv(&scope, "f()").to_i128(),
+            Some(expected),
+            "{function}"
+        );
+        let source =
+            format!("module top;\n{function}\ninitial $display(\"%0d\", f()); endmodule\n");
+        let file = dir.path().join("pattern.sv");
+        std::fs::write(&file, source).unwrap();
+        for (tool, available, args, message) in [
+            (
+                "iverilog",
+                icarus,
+                &["-g2012", "-tnull"][..],
+                "syntax error",
+            ),
+            (
+                "verilator",
+                verilator,
+                &["--lint-only", "-Wno-fatal"][..],
+                verilator_message,
+            ),
+        ] {
+            if available {
+                let output = std::process::Command::new(tool)
+                    .args(args)
+                    .arg(&file)
+                    .current_dir(dir.path())
+                    .output()
+                    .unwrap();
+                let diagnostics = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    !output.status.success() && diagnostics.contains(message),
+                    "{tool} on {function}: {diagnostics}"
+                );
+            }
+        }
+    }
+}
+
 /// The value of a dynamic array and of a queue in a constant function
 /// (IEEE 1800-2017 §7.5, §7.10, §10.9, §12.7.5): a pattern gives the array
 /// its elements, an element is read and written by index, `size` counts the

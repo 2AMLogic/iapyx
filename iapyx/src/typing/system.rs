@@ -1607,7 +1607,7 @@ impl Evaluator<'_> {
 
     /// Whether `node` names an argument or a variable of a function that
     /// has no value where the function is typed.
-    fn reads_unvalued_local(&self, node: &SyntaxNode) -> bool {
+    pub(super) fn reads_unvalued_local(&self, node: &SyntaxNode) -> bool {
         std::iter::once(node.clone())
             .chain(node.descendants())
             .filter_map(ast::PathExpr::cast)
