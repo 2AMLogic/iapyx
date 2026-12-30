@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| A constant `$sformatf` whose list a comma ends, `localparam string S = $sformatf("x",);`, in SystemVerilog | refuses an empty argument of the function | writes a space for it, `<x >` | writes the space, as Verilator does and as `$sformatf` does at run time | IEEE 1800 §21.3.3. The text of the standard was not opened for this increment. The regression is `tests/elaboration_differential/omitted_system_task_arguments.rs::omitted_arguments_of_system_tasks_are_read_as_the_references_are_pinned`. Measured on 2026-12-30 with the pinned binaries. |

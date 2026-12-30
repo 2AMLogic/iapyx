@@ -643,6 +643,28 @@ impl Elaborator<'_> {
             let name = path.strip_prefix('$').unwrap_or(&path);
             let mut args = Vec::new();
             let list = call.args();
+            // Only a callee written as a bare identifier can be a system
+            // task or function that reads a slot left empty.
+            let bare = callee
+                .syntax()
+                .descendant_tokens()
+                .filter(|token| !token.is_trivia())
+                .nth(1)
+                .is_none();
+            let omits = list.as_ref().is_some_and(|list| {
+                list.trailing_comma().is_some() || list.args().any(|arg| arg.is_empty())
+            });
+            if !bare && omits {
+                self.error(
+                    Code::Call,
+                    loc,
+                    format!(
+                        "an argument of a call of `{path}`, which is not a bare system \
+                         identifier, cannot be left out"
+                    ),
+                );
+                return self.unread_expr(loc);
+            }
             for arg in list.iter().flat_map(|list| list.args()) {
                 let arg_loc = self.loc(arg.syntax());
                 if arg.is_empty() {
@@ -1314,6 +1336,9 @@ fn allows_omission(name: &str, position: usize) -> bool {
         "dumpports" => position == 0,
         "fatal" | "sformatf" => position >= 1,
         "sformat" => position >= 2,
+        // Both references read the suffix left out, and Icarus Verilog
+        // refuses each of the other three.
+        "timeformat" => position == 2,
         // Assertion type, directive type and levels precede the list of
         // scopes or assertions (IEEE 1800 §20.12).
         "assertcontrol" => (1..=3).contains(&position),

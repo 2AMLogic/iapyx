@@ -37858,8 +37858,39 @@ fn system_calls_check_required_and_optional_argument_slots() {
             assert!(errors[0].ends_with(message), "{}", found.render());
         }
     }
+    // A callee with a suffix is no function of the user's.
+    for statement in [
+        "q = $fread.member(,q);",
+        "q = $fread.member(q,);",
+        "q = $myfunc.member(,q);",
+        "q = $random::member(,q);",
+    ] {
+        let found = systemverilog(&program(statement));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{statement}: {}", found.render());
+        assert!(
+            errors[0].ends_with("which is not a bare system identifier, cannot be left out"),
+            "{}",
+            found.render()
+        );
+    }
+    for statement in [
+        "$timeformat(,2,\"ns\",6);",
+        "$timeformat(-9,,\"ns\",6);",
+        "$timeformat(-9,2,\"ns\",);",
+    ] {
+        let found = systemverilog(&program(statement));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{statement}: {}", found.render());
+        assert!(
+            errors[0].ends_with("an argument of the system task `$timeformat` cannot be left out"),
+            "{}",
+            found.render()
+        );
+    }
     // An operand a callee does not require can be left out.
     for statement in [
+        "$timeformat(-9,2,,6);",
         "q = $countdrivers(n);",
         "q = $countdrivers(n,q,q,q,q,q);",
         "$dumpports(,\"a.vcd\");",
@@ -50249,4 +50280,20 @@ fn what_is_no_delay_of_an_instance_of_a_primitive_is_refused_once() {
         assert_eq!(errors.len(), 1, "{instances}: {}", found.render());
         assert!(errors[0].ends_with(message), "{instances}: {errors:?}");
     }
+}
+
+/// The comma that ends the list of a constant `$sformatf` leaves one more
+/// argument out, which writes a space, as it does at run time.
+#[test]
+fn a_constant_sformatf_writes_the_argument_after_a_trailing_comma() {
+    let found = systemverilog(
+        "module top;\n  localparam string S = $sformatf(\"x\",);\n  \
+         localparam bit HELD = S == \"x \";\nendmodule\n",
+    );
+    assert!(
+        problems(&found, Severity::Error).is_empty(),
+        "{}",
+        found.render()
+    );
+    assert_eq!(parameter_value(&found, "top.HELD"), constant(1, 1, false));
 }

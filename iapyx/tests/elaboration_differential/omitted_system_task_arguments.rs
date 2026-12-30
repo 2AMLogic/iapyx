@@ -18,6 +18,16 @@ const LEADING: &str = "$display(,a); $display(,,a);";
 
 /// Each invalid call is the only one in its source. An unrelated rejection
 /// must not mask a reference starting to accept one of these forms.
+/// The one argument of `$timeformat` both references read left out, the
+/// suffix. Icarus Verilog pads the time on the right of it otherwise.
+const SUFFIX: &str = "$timeformat(-9, 2, , 6); $display(\"[%t]\", 1);";
+
+/// A constant `$sformatf` whose list a comma ends. Verilator writes a space
+/// for the argument left out; Icarus Verilog refuses an empty argument of
+/// the function.
+const CONSTANT: &str = "module top;\n  localparam string S = $sformatf(\"x\",);\n  \
+                        initial $display(\"<%s>\", S);\nendmodule\n";
+
 const INVALID: &[(&str, &str)] = &[
     (
         "a = $signed(a,);",
@@ -67,13 +77,34 @@ fn omitted_arguments_of_system_tasks_are_read_as_the_references_are_pinned() {
     let references = references();
     let work = Scratch::new("iapyx-elab", "omitted-system-task-arguments");
     let mut index = 0;
+    index += 1;
+    let source = work.path().join(format!("case{index}.sv"));
+    fs::write(&source, CONSTANT).expect("the source");
+    let errors = errors_without_notes(CONSTANT, Language::SystemVerilog).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    for (simulator, _, version) in &references {
+        if *simulator == "iverilog" {
+            let ran = run_iverilog_as("-g2012", &source, work.path(), index);
+            assert!(ran.is_err(), "{version} reads {CONSTANT}: {ran:?}");
+        } else {
+            let printed = run_verilator_as(Some("1800-2017"), &source, work.path(), index).unwrap();
+            assert!(printed.starts_with("<x >\n"), "{version}: {printed:?}");
+        }
+    }
     for (statements, icarus, verilator) in [
         (COMMON.0, COMMON.1, Some(COMMON.1)),
         (LEADING, " 1\n  1\n", Some("1\n1\n")),
         ("$display(,);", "  \n", None),
         ("$write(,);", "  ", None),
+        (SUFFIX, "[ 1.00 ]\n", Some("[  1.00]\n")),
     ] {
-        let program = program(statements);
+        // `%t` needs a time unit to have the same text everywhere.
+        let time_scale = if statements == SUFFIX {
+            "`timescale 1ns/1ns\n"
+        } else {
+            ""
+        };
+        let program = format!("{time_scale}{}", program(statements));
         index += 1;
         let source = work.path().join(format!("case{index}.v"));
         fs::write(&source, &program).expect("the source");

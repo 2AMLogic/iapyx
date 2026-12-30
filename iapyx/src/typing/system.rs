@@ -1055,6 +1055,13 @@ impl Evaluator<'_> {
                 None => complete = false,
             }
         }
+        // A comma that ends the list leaves one more argument out.
+        if call
+            .and_then(ast::Call::args)
+            .is_some_and(|list| list.has_trailing_comma())
+        {
+            arguments.push(Argument::Empty);
+        }
         if !complete {
             return Evaluated::error();
         }
