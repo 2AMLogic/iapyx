@@ -169,10 +169,10 @@ impl Builder {
         // it is the target an assignment writes without reading it.
         let mut implicit = false;
         let mut target = false;
-        // The `always_comb` or `always_latch` around the text, and the name
+        // The `always_comb` or `always_latch` around the text, and the nodes
         // the text is part of.
         let mut inferred = None;
-        let mut path_expr = None;
+        let mut ancestors = Vec::new();
         while let Some(child) = node.children().find(|child| holds(child)) {
             match (node.kind(), child.kind()) {
                 (_, CONT_ASSIGN) => return Some("a continuous assignment"),
@@ -210,9 +210,7 @@ impl Builder {
                 (INSTANTIATION, _) => instantiation = Some(node.clone()),
                 _ => {}
             }
-            if node.kind() == PATH_EXPR {
-                path_expr = Some(node.clone());
-            }
+            ancestors.push(node.clone());
             if child.kind() == PORT_CONNECTION {
                 if let Some(used_in) = instantiation
                     .as_ref()
@@ -223,16 +221,16 @@ impl Builder {
             }
             node = child;
         }
+        ancestors.push(node);
+        let read = written::read_expression(&ancestors);
         let listed = implicit
             && !target
-            && !inferred
-                .zip(path_expr.clone())
-                .is_some_and(|(procedure, read)| {
-                    self.procedure_writes((file, &procedure), (file, &read), range)
-                });
+            && !inferred.zip(read).is_some_and(|(procedure, read)| {
+                self.procedure_writes((file, &procedure), (file, read), range)
+            });
         let called = signal
             && !target
-            && path_expr.is_some_and(|read| self.read_by_called_function(file, &read, range));
+            && read.is_some_and(|read| self.read_by_called_function(file, read, range));
         (listed || called).then_some("a sensitivity list")
     }
 }

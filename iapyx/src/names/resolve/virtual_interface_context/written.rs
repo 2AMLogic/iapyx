@@ -5,9 +5,9 @@
 //! What the procedure writes includes what a function it calls writes, the
 //! functions that one calls in turn included (§9.2.2.2.1), and the actual
 //! of an `output` or `inout` argument of a task or function it calls. The
-//! body of a task adds nothing. A subprogram is found by its name, simple or
-//! after `::`; a hierarchical call and a method of an object are not
-//! followed. A write counts when its first name is the declaration the read's
+//! body of a task adds nothing. A subprogram called by a name, simple or
+//! after `::`, is the one that name resolved to at the call; a hierarchical
+//! call and a method of an object are not followed. A write counts when its first name is the declaration the read's
 //! first name is, so that a local of a function hides no write of the
 //! variable it shadows.
 //!
@@ -22,16 +22,19 @@
 //! other index may select the same part as another, so that no report rests
 //! on a value this pass does not know.
 
-use super::super::{exported, lookup, method_arguments, Builder, MethodArgument};
+use super::super::{
+    constant_cast_operand, exported, lookup, method_arguments, Builder, MethodArgument,
+};
 use super::has_token;
-use crate::names::{path, FileId, ScopeId, ScopeKind, SymbolId, SymbolKind};
+use crate::names::{path, FileId, ScopeId, ScopeKind, SymbolId, SymbolKind, Target};
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode};
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::SyntaxKind::{
-    KW_always_comb, KW_always_latch, ALWAYS, ARG, ARG_LIST, CALL, COLON, COMMA, DASH_COLON, DOT,
-    LBRACKET, LVALUE, NAME, PATH_EXPR, PLUS_COLON, RBRACKET, SELECT, TASK_ENABLE,
+    KW_always_comb, KW_always_latch, ALWAYS, ARG, ARG_LIST, CALL, CAST_EXPR, COLON, COMMA,
+    DASH_COLON, DOT, EXPR, LBRACKET, LVALUE, MEMBER_EXPR, NAME, PAREN_EXPR, PATH_EXPR, PATH_NAME,
+    PLUS_COLON, RBRACKET, SELECT, SELECT_EXPR, TASK_ENABLE,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One part of the way from a name to what is read or written.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +50,14 @@ pub(in crate::names) struct InferredProcedure {
     file: FileId,
     range: TextRange,
     reach: Reach,
+}
+
+/// The task or function each name that resolved to one denotes, by the file
+/// and the ends of the name.
+type Callees = BTreeMap<(FileId, usize, usize), SymbolId>;
+
+fn key(file: FileId, range: TextRange) -> (FileId, usize, usize) {
+    (file, range.start.as_usize(), range.end.as_usize())
 }
 
 /// What a procedure and the functions it calls reach.
@@ -70,7 +81,8 @@ struct ReadText {
 }
 
 impl Builder {
-    /// Whether `read`, a `PATH_EXPR` of a function, is in the inferred
+    /// Whether `read`, an expression of a function that names the
+    /// component, is in the inferred
     /// sensitivity list of an `always_comb` or `always_latch` that calls the
     /// function, directly or not, and does not write all of it (IEEE 1800
     /// §9.2.2.2.1). What the function declares is in no list.
@@ -83,7 +95,9 @@ impl Builder {
         let holds = |outer: TextRange, inner: TextRange| {
             outer.start <= inner.start && inner.end <= outer.end
         };
-        let (declaration, _) = self.rooted(file, read);
+        let declaration = self
+            .read_path(file, read, component)
+            .and_then(|(declaration, ..)| declaration);
         self.inferred_procedures().iter().any(|procedure| {
             procedure.reach.read.iter().any(|text| {
                 text.file == file
@@ -112,6 +126,7 @@ impl Builder {
     fn inferred_procedures(&self) -> &[InferredProcedure] {
         self.inferred_procedures.get_or_init(|| {
             let mut found = Vec::new();
+            let callees = self.callees();
             for (file, source) in self.files.iter().enumerate() {
                 let mut pending = vec![source.parse.syntax()];
                 while let Some(node) = pending.pop() {
@@ -121,7 +136,7 @@ impl Builder {
                         found.push(InferredProcedure {
                             file,
                             range: node.text_range(),
-                            reach: self.reach(file, &node),
+                            reach: self.reach(&callees, file, &node),
                         });
                     } else {
                         pending.extend(node.children());
@@ -132,7 +147,25 @@ impl Builder {
         })
     }
 
-    /// Whether `procedure` writes all of what `read`, a `PATH_EXPR`, reads
+    fn callees(&self) -> Callees {
+        let mut callees = Callees::new();
+        for reference in &self.references {
+            let Some(Target::Symbol(symbol) | Target::Member(symbol)) = reference.target else {
+                continue;
+            };
+            if matches!(
+                self.symbols[symbol].kind,
+                SymbolKind::Function | SymbolKind::Task
+            ) {
+                callees
+                    .entry(key(reference.file, reference.node.text_range()))
+                    .or_insert(symbol);
+            }
+        }
+        callees
+    }
+
+    /// Whether `procedure` writes all of what `read`, an expression, reads
     /// through the component named at `component`.
     pub(super) fn procedure_writes(
         &self,
@@ -153,11 +186,10 @@ impl Builder {
         (file, read): (FileId, &SyntaxNode),
         component: TextRange,
     ) -> bool {
-        let (declaration, qualifiers) = self.rooted(file, read);
-        let (read_steps, through) = steps(read, qualifiers, Some(component));
-        // The name is not one of the path, as that of a member of a call
+        // The name is not one of a path, as that of a member of a call
         // result.
-        let Some(through) = through else {
+        let Some((declaration, read_steps, Some(through))) = self.read_path(file, read, component)
+        else {
             return false;
         };
         let writes: Vec<Vec<Step>> = reach
@@ -186,9 +218,54 @@ impl Builder {
         )
     }
 
+    /// The declaration and the steps of `read`, with how many of them lead
+    /// to the name at `component`: a `PATH_EXPR`, or the members and selects
+    /// written after one that parentheses or a constant cast enclose, as
+    /// `(v).a`. `None` when it starts from no name, as a call result does.
+    fn read_path(
+        &self,
+        file: FileId,
+        read: &SyntaxNode,
+        component: TextRange,
+    ) -> Option<(Option<SymbolId>, Vec<Step>, Option<usize>)> {
+        match read.kind() {
+            PATH_EXPR => {
+                let (declaration, qualifiers) = self.rooted(file, read);
+                let (steps, through) = steps(read, qualifiers, Some(component));
+                Some((declaration, steps, through))
+            }
+            PAREN_EXPR | EXPR => self.read_path(file, &read.children().next()?, component),
+            CAST_EXPR => self.read_path(file, &constant_cast_operand(read)?, component),
+            SELECT_EXPR => {
+                let (declaration, mut steps, through) =
+                    self.read_path(file, &read.children().next()?, component)?;
+                steps.extend(
+                    read.child_nodes(SELECT)
+                        .map(|select| Step::Select(selected(&select))),
+                );
+                Some((declaration, steps, through))
+            }
+            MEMBER_EXPR if read.child_node(ARG_LIST).is_none() => {
+                let (declaration, mut steps, mut through) =
+                    self.read_path(file, &read.children().next()?, component)?;
+                let name = read.child_node(PATH_NAME)?;
+                steps.push(Step::Name(path::identifier(&name)?));
+                if name.text_range() == component {
+                    through = Some(steps.len());
+                }
+                steps.extend(
+                    read.child_nodes(SELECT)
+                        .map(|select| Step::Select(selected(&select))),
+                );
+                Some((declaration, steps, through))
+            }
+            _ => None,
+        }
+    }
+
     /// What `procedure` writes, and what is read of the functions it calls,
     /// those one calls in turn included, with what they write.
-    fn reach(&self, file: FileId, procedure: &SyntaxNode) -> Reach {
+    fn reach(&self, callees: &Callees, file: FileId, procedure: &SyntaxNode) -> Reach {
         let mut reach = Reach::default();
         let mut followed = BTreeSet::new();
         let mut used = BTreeSet::new();
@@ -199,7 +276,13 @@ impl Builder {
             let mut calls = Vec::new();
             calls_under(&text, &unread, &mut calls);
             for call in calls {
-                let Some(subprogram) = self.called_subprogram(file, &call.callee) else {
+                // A hierarchical call and a method of an object are not
+                // followed.
+                let links = path::parse(&call.callee).links;
+                if links.iter().any(|link| *link != path::Link::Scope) {
+                    continue;
+                }
+                let Some(&subprogram) = callees.get(&key(file, call.callee.text_range())) else {
                     continue;
                 };
                 if !call.explicit && !self.is_method_call(subprogram, file, &call.callee) {
@@ -215,9 +298,10 @@ impl Builder {
                 let formals = method_arguments(&symbol.node);
                 if followed.insert(subprogram) {
                     let (body_file, body) = self.body_of(subprogram);
-                    let mut unread: Vec<_> = formals
+                    // The defaults written in this body alone: those of a
+                    // prototype are elsewhere, perhaps in another file.
+                    let mut unread: Vec<_> = method_arguments(&body)
                         .iter()
-                        .chain(&method_arguments(&body))
                         .filter_map(|formal| Some(formal.default.as_ref()?.text_range()))
                         .collect();
                     unread.sort_by_key(|range| range.start);
@@ -354,23 +438,6 @@ impl Builder {
         }
         Some(scope)
     }
-
-    /// The task or function a call of `callee` names: a simple name, or a
-    /// name of a package or a class before `::`.
-    fn called_subprogram(&self, file: FileId, callee: &SyntaxNode) -> Option<SymbolId> {
-        let path = path::parse(callee);
-        let (last, qualifiers) = path.segments.split_last()?;
-        if path.links.iter().any(|link| *link != path::Link::Scope) {
-            return None;
-        }
-        let scope = self.qualified_scope(file, callee, qualifiers)?;
-        let (symbol, _) = lookup(&self.tables(), scope, &last.text, None).ok()?;
-        matches!(
-            self.symbols[symbol].kind,
-            SymbolKind::Function | SymbolKind::Task
-        )
-        .then_some(symbol)
-    }
 }
 
 /// A name that may call a subprogram.
@@ -379,6 +446,33 @@ struct Call {
     arguments: Option<SyntaxNode>,
     /// Whether it is written as a call or a task enable.
     explicit: bool,
+}
+
+/// The expression of `ancestors`, outermost first, that reads the name they
+/// lead to: its innermost `PATH_EXPR` or member of an expression, with what
+/// is selected from it and from the parentheses around it.
+pub(super) fn read_expression(ancestors: &[SyntaxNode]) -> Option<&SyntaxNode> {
+    let mut at = ancestors
+        .iter()
+        .rposition(|node| matches!(node.kind(), PATH_EXPR | MEMBER_EXPR))?;
+    while let Some(outer) = at.checked_sub(1).map(|at| &ancestors[at]) {
+        let operand = match outer.kind() {
+            MEMBER_EXPR | SELECT_EXPR | PAREN_EXPR | EXPR => outer.children().next(),
+            CAST_EXPR => constant_cast_operand(outer),
+            _ => None,
+        };
+        // The operand of a cast is past its parentheses.
+        let holds = operand.is_some_and(|operand| {
+            let (outer, inner) = (operand.text_range(), ancestors[at].text_range());
+            let cast = ancestors[at - 1].kind() == CAST_EXPR;
+            outer == inner || (cast && inner.start <= outer.start && outer.end <= inner.end)
+        });
+        if !holds {
+            break;
+        }
+        at -= 1;
+    }
+    Some(&ancestors[at])
 }
 
 /// The names under `node` that may call a subprogram, without those within
@@ -404,11 +498,16 @@ fn calls_under(node: &SyntaxNode, unread: &[TextRange], calls: &mut Vec<Call>) {
             explicit: false,
         });
     }
-    let named = callee.map(|callee| callee.text_range());
+    let named = callee.as_ref().map(SyntaxNode::text_range);
     for child in node.children() {
         if Some(child.text_range()) != named {
             calls_under(&child, unread, calls);
         }
+    }
+    // The name of the callee is collected; its indices may call too, as that
+    // of `objects[f()].g()`.
+    for select in callee.iter().flat_map(|callee| callee.child_nodes(SELECT)) {
+        calls_under(&select, unread, calls);
     }
 }
 

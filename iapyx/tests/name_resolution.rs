@@ -38047,3 +38047,80 @@ fn a_called_function_is_read_however_it_and_its_writes_are_spelled() {
         clean(&resolved(items));
     }
 }
+
+#[test]
+fn a_called_function_is_the_one_the_call_resolved_to() {
+    let resolved = |items: &str| {
+        resolve(&format!(
+            "interface bus; logic a; endinterface\n\
+             package p; function logic f(); return 0; endfunction endpackage\n\
+             virtual bus u; function logic f(); return u.a; endfunction\n\
+             module top; virtual bus v; logic x, c; {items} endmodule\n"
+        ))
+    };
+    let class = "class C; static function logic g(); return v.a; endfunction endclass ";
+    let returns_v = "function logic h(); return v.a; endfunction ";
+    let writes_v = "function int h(); v.a = c; return 0; endfunction ";
+    let objects = "class D; function logic g(); return 0; endfunction endclass D d[2]; ";
+    for (items, path) in [
+        // An import after the call does not change what it names.
+        ("always_comb x = f(); import p::f;", "u.a"),
+        ("import p::f; always_comb x = $unit::f();", "u.a"),
+        (
+            &format!("{class} typedef C E; always_comb x = E::g();"),
+            "v.a",
+        ),
+        (&format!("{returns_v} always_comb x = (v).a;"), "(v).a"),
+        (
+            "function logic h(); return (v).a; endfunction always_comb x = h();",
+            "(v).a",
+        ),
+        (
+            "function logic h(); return ((v)).a; endfunction always_comb x = h();",
+            "((v)).a",
+        ),
+        (
+            &format!("{returns_v} {objects} always_comb x = d[h()].g();"),
+            "v.a",
+        ),
+    ] {
+        let design = resolved(items);
+        let reported: Vec<_> = design
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert_eq!(reported, [in_a_sensitivity_list("a", path)], "{items}");
+    }
+    for items in [
+        "import p::f; always_comb x = f();",
+        "function logic h(); return (v).a; endfunction \
+         always_comb begin v.a = c; x = h(); end",
+        "function logic h(); virtual bus w; w = v; return (w).a; endfunction \
+         always_comb x = h();",
+        "always_comb begin v.a = c; x = (v).a; end",
+        &format!("{writes_v} {objects} always_comb x = d[h()].g() ^ v.a;"),
+    ] {
+        clean(&resolved(items));
+    }
+}
+
+#[test]
+fn a_prototype_default_hides_no_read_of_a_body_in_another_file() {
+    // The default in the first file spans the offset of `a` in the second.
+    let first = "interface bus; logic a; endinterface virtual bus v;\n\
+                 class C; extern static function logic f(input logic q = 123); endclass\n";
+    let body = "function logic C::f(input logic q); return v.a; endfunction\n\
+                module top; logic x; always_comb x = C::f(0); endmodule\n";
+    let pad = first.find("123").unwrap() + 1 - body.find("v.a").unwrap() - 2;
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", first),
+        SourceFile::systemverilog("b.sv", format!("{}{body}", " ".repeat(pad))),
+    ]);
+    let reported: Vec<_> = design
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    assert_eq!(reported, [in_a_sensitivity_list("a", "v.a")]);
+}
