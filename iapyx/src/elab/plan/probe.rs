@@ -27,6 +27,7 @@ use super::hierarchy::const_fn::{Declaration, ExpressionResult};
 use super::value::Value;
 use super::{expression_resolved, render_path, token_resolved, Plan, ScopeId, Site};
 use crate::typing::data_type::DataType;
+use crate::typing::scope::identifier_key;
 
 impl Plan {
     /// Every probe of the design, one line each, in the order of the scopes.
@@ -212,7 +213,7 @@ impl Probe<'_> {
     /// The declaration of `name` in the blocks around the call, when one
     /// declares it.
     fn local(&self, name: &str, at: usize) -> Option<Local> {
-        let name = super::simple_name(name);
+        let name = identifier_key(name);
         self.locals.iter().find_map(|(block, decl)| {
             if block.start.as_usize() > at {
                 return None;
@@ -220,7 +221,7 @@ impl Probe<'_> {
             if decl.kind() == NAME {
                 return decl
                     .first_token_text()
-                    .filter(|text| super::simple_name(text) == name)
+                    .filter(|text| identifier_key(text) == name)
                     .map(|_| {
                         if self.loop_variables.contains(&decl.text_range()) {
                             Local::LoopVariable
@@ -235,7 +236,7 @@ impl Probe<'_> {
                     item.text_range().end.as_usize() <= at
                         && item
                             .child_text(NAME)
-                            .is_some_and(|declared| super::simple_name(declared) == name)
+                            .is_some_and(|declared| identifier_key(declared) == name)
                 })
                 .map(|item| Local::Object {
                     block: *block,
