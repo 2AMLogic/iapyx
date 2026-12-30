@@ -1512,6 +1512,10 @@ impl<'s> Parser<'s> {
             IDENT | ESCAPED_IDENT if self.at_checker_instantiation() => {
                 self.checker_instantiation()
             }
+            // `$unit::` is a `package_scope` (§A.1.9).
+            SYSTEM_IDENT if self.at_unit_scope() && self.at_checker_instantiation() => {
+                self.checker_instantiation()
+            }
             _ => return false,
         }
         true

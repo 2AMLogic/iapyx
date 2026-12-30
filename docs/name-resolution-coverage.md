@@ -1822,17 +1822,20 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - a formal the checker does not declare, an ordered connection past the last formal, positional and named connections in one instantiation and a formal connected twice are reported.
 - An upward name written in a checker declared in a module is searched from each instance of that module.
 - A module, an interface or a program is not instantiated in a checker, and a hierarchical name does not reach into a checker, through an instance of one or through the checker itself (§23.6).
-- A checker is instantiated in procedural code too (§17.3): a statement that writes two names before its connections is the instantiation of a checker, one instance, with event and property expressions for actuals. Its instance is named as the label of a statement is: in the nearest block that is a scope of the hierarchy. A module, an interface, a program or a primitive named there, and a name that is no checker, are reported.
-- A checker is not instantiated in a fork-join block of any kind, nor in a procedure of a checker (§17.3).
+- A checker is instantiated in procedural code too (§17.3): a statement that writes two names before its connections is the instantiation of a checker, one instance, with event and property expressions for actuals. `$unit::` may name the checker (§3.12.1), and a checker visible at the statement comes before a module of its name. The instance is declared in the block it is written in, with a name or without, the label of its statement naming one (§9.3.5). A module, an interface, a program or a primitive named there, and a name that is no checker, are reported.
+- A checker is instantiated in procedural code only in an initial or an always procedure, not in a task, a function or a final procedure, not in a fork-join block of any kind, and not in a procedure of a checker (§16.14, §17.3).
 - `tests/name_resolution.rs::a_checker_is_instantiated_in_procedural_code`
-- `tests/name_resolution.rs::a_procedural_checker_instance_is_named_as_a_block_label_is`
+- `tests/name_resolution.rs::a_procedural_checker_instance_is_declared_in_the_block_it_is_written_in`
+- `tests/name_resolution.rs::a_checker_visible_at_a_statement_comes_before_a_definition_of_its_name`
+- `tests/name_resolution.rs::a_procedural_checker_is_named_through_the_compilation_unit`
+- `tests/name_resolution.rs::a_checker_is_instantiated_only_in_an_initial_or_an_always_procedure`
 - `tests/name_resolution.rs::a_procedural_instantiation_of_what_is_no_checker_is_reported`
 - `tests/name_resolution.rs::a_checker_is_not_instantiated_in_a_fork_or_in_a_procedure_of_a_checker`
 - See the checker probes below.
 
 **What is not resolved**
 
-- A checker instantiated in procedural code is resolved and not elaborated; elaboration reports it at the statement. Whether one may stand in a subroutine is not checked.
+- A checker instantiated in procedural code is resolved and not elaborated; elaboration reports it at the statement.
 - The order of a checker's declaration and its instantiation in one scope is not checked.
 - A checker instance is not in the static instance tree, so a generate construct of a checker has no instance to search a hierarchical name from.
 - A member of an untyped formal is not read against the actual of its instance (§11.12, §16.8).
