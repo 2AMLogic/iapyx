@@ -959,8 +959,9 @@ impl Elaborator<'_> {
                 elaborator.resolve_reference(&tree, reference);
             });
         }
-        for binding in &bindings {
-            self.retype_binding(binding, &met);
+        // A binding is typed after each binding whose clockvar it reads.
+        for index in self.order_bindings(&bindings) {
+            self.retype_binding(&bindings[index], &met);
         }
         for reference in &met {
             if reference.selects.is_empty() {
@@ -1403,6 +1404,88 @@ impl Elaborator<'_> {
             return;
         }
         self.builder.set_clocking_event(reference.expr, block);
+    }
+
+    /// The order to type the explicit bindings in, each after those of the
+    /// clockvars it reads. A binding that reads its own clockvar, directly
+    /// or through others, is reported, and the read that closes the cycle is
+    /// cut so that no later walk of the types follows it.
+    fn order_bindings(&mut self, bindings: &[Binding]) -> Vec<usize> {
+        enum Step {
+            Enter(usize, Option<ExprId>),
+            Leave(usize),
+        }
+        let index: HashMap<ExprId, usize> = bindings
+            .iter()
+            .enumerate()
+            .map(|(index, binding)| (binding.expr, index))
+            .collect();
+        let mut order = Vec::with_capacity(bindings.len());
+        let mut entered = vec![false; bindings.len()];
+        // The bindings from the one the walk started at to the current one.
+        let mut path = Vec::new();
+        let mut on_path = vec![false; bindings.len()];
+        for start in 0..bindings.len() {
+            let mut steps = vec![Step::Enter(start, None)];
+            while let Some(step) = steps.pop() {
+                match step {
+                    Step::Enter(at, read) => {
+                        if let Some(read) = read.filter(|_| on_path[at]) {
+                            self.refuse_binding_cycle(read, &path, at);
+                            continue;
+                        }
+                        if std::mem::replace(&mut entered[at], true) {
+                            continue;
+                        }
+                        on_path[at] = true;
+                        path.push(at);
+                        steps.push(Step::Leave(at));
+                        let mut operands = vec![bindings[at].expr];
+                        while let Some(expr) = operands.pop() {
+                            let node = self.design().expr(expr);
+                            if let ExprKind::Clockvar(var) = node.kind {
+                                let bound = self.design().clocking_signal(var).bound();
+                                if let Some(&next) = bound.and_then(|bound| index.get(&bound)) {
+                                    steps.push(Step::Enter(next, Some(expr)));
+                                }
+                            }
+                            operands.extend(node.operands());
+                        }
+                    }
+                    Step::Leave(at) => {
+                        on_path[at] = false;
+                        path.pop();
+                        order.push(at);
+                    }
+                }
+            }
+        }
+        order
+    }
+
+    /// Reports the read of a clockvar that closes a cycle of bindings, the
+    /// bindings of `path` from `first` on, and cuts it.
+    fn refuse_binding_cycle(&mut self, read: ExprId, path: &[usize], first: usize) {
+        let ExprKind::Clockvar(var) = self.design().expr(read).kind else {
+            return;
+        };
+        let name = self.design().clocking_signal(var).name.clone();
+        let from = path.iter().position(|&at| at == first).unwrap_or(0);
+        let through = match path.len() - from {
+            1 => String::new(),
+            2 => " through another clockvar".to_owned(),
+            length => format!(" through {} other clockvars", length - 1),
+        };
+        let loc = self.design().expr(read).loc;
+        self.error(
+            Code::Clocking,
+            loc,
+            format!(
+                "the expression bound to clockvar `{name}` depends on `{name}` itself{through} \
+                 (IEEE 1800 §14.5)"
+            ),
+        );
+        self.builder.set_expr(read, ExprKind::Unsupported);
     }
 
     /// A binding that holds a hierarchical name could not be typed before

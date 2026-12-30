@@ -50046,3 +50046,54 @@ fn what_is_no_delay_of_an_instance_of_a_primitive_is_refused_once() {
         assert!(errors[0].ends_with(message), "{instances}: {errors:?}");
     }
 }
+
+/// A binding whose expression reads its own clockvar has no type: it is one
+/// error for the cycle, and the types are never walked round it (IEEE 1800
+/// §14.5).
+#[test]
+fn a_clocking_binding_that_reads_its_own_clockvar_is_refused_once() {
+    let cases = [
+        // Itself, used by nothing.
+        "clocking cb @(posedge clk); input a = cb.a; endclocking",
+        // Itself, read and selected, inside an operator, a concatenation
+        // and an index.
+        "clocking cb @(posedge clk); input a = cb.a; endclocking\n  initial x = cb.a[0];",
+        "clocking cb @(posedge clk); input a = cb.a + 0; endclocking",
+        "clocking cb @(posedge clk); input a = {2{cb.a[1:0]}}; endclocking",
+        "clocking cb @(posedge clk); input a = b[cb.a]; endclocking",
+        "clocking cb @(posedge clk); inout a = cb.a; endclocking\n  initial cb.a <= 1;",
+        // Two and three blocks.
+        "clocking ca @(posedge clk); input a = cb.b; endclocking\n  \
+         clocking cb @(posedge clk); input b = ca.a; endclocking\n  initial x = cb.b[0];",
+        "clocking ca @(posedge clk); input a = cb.b; endclocking\n  \
+         clocking cb @(posedge clk); input b = cc.c; endclocking\n  \
+         clocking cc @(posedge clk); input c = ca.a; endclocking",
+    ];
+    for case in cases {
+        let found = systemverilog(&format!(
+            "module top;\n  logic clk, x;\n  logic [3:0] a, b, c;\n  {case}\nendmodule\n"
+        ));
+        let errors = errors_of(&found);
+        assert_eq!(errors.len(), 1, "{case}: {}", found.render());
+        assert!(
+            errors[0].contains("depends on") && errors[0].ends_with("(IEEE 1800 §14.5)"),
+            "{case}: {errors:?}"
+        );
+    }
+}
+
+/// A clockvar bound to another has its dimensions, though the block of the
+/// other is written later and binds a hierarchical name.
+#[test]
+fn a_chain_of_clocking_bindings_is_typed_from_its_source() {
+    for (select, refused) in [("[2]", 0), ("[2][1]", 1)] {
+        let found = systemverilog(&format!(
+            "module leaf; logic [3:0] bus; endmodule\n\
+             module top;\n  leaf u();\n  logic clk, x, p, q;\n  \
+             clocking cb @(posedge clk); input q = ca.p; endclocking\n  \
+             clocking ca @(posedge clk); input p = u.bus; endclocking\n  \
+             initial x = cb.q{select};\nendmodule\n"
+        ));
+        assert_eq!(errors_of(&found).len(), refused, "{}", found.render());
+    }
+}
