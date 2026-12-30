@@ -6633,6 +6633,30 @@ fn type_array_and_string_parameters_are_read_into_the_design() {
     assert_eq!(parameter("top.n.T").1, ParameterOrigin::Default);
 }
 
+#[test]
+fn a_parameter_bound_outside_64_bits_leaves_an_error_type() {
+    let found = systemverilog(
+        "module top;
+           parameter signed [65'h1_0000_0000_0000_0001:65'h1_0000_0000_0000_0000] P = 1;
+           parameter int A [65'h1_0000_0000_0000_0000:65'h1_0000_0000_0000_0001] = '{1, 2};
+         endmodule",
+    );
+    assert_eq!(found.diagnostics.len(), 2, "{}", found.render());
+    for path in ["top.P", "top.A"] {
+        let param = found.design.object(object(&found, path));
+        assert!(
+            found.diagnostics.iter().any(|d| {
+                d.loc == Some(param.loc)
+                    && d.section == Some(Section::Parameters)
+                    && d.message.starts_with("a parameter index outside 64 bits")
+            }),
+            "{}",
+            found.render()
+        );
+        assert_eq!(found.design.r#type(param.ty), &iapyx::design::Type::ERROR);
+    }
+}
+
 /// The type prefix of a pattern in a parameter default resolves in each
 /// instance (§6.20.3, §10.9), before generate selection.
 #[test]
@@ -24173,11 +24197,6 @@ fn unsigned(width: u32, value: u128) -> iapyx::typing::Value {
     iapyx::typing::Value::Int(Vec4::from_u128(width, value), iapyx::typing::Sign::Unsigned)
 }
 
-/// A real, as the typing layer holds it.
-fn real_value(value: f64) -> iapyx::typing::Value {
-    iapyx::typing::Value::Real(value)
-}
-
 /// An operator row of the two evaluators, with the value the typing
 /// evaluator reads and elaboration reads through it (#517): the rows the
 /// measurement of #511 found differing, and the rows #513, #524, #553 and
@@ -24194,12 +24213,14 @@ fn real_value(value: f64) -> iapyx::typing::Value {
 /// propagates through an operator, as `7 / 0` gives `x` and `8'hzz` keeps
 /// its `z` bits.
 fn operator_rows() -> Vec<(&'static str, iapyx::typing::Value)> {
+    use iapyx::typing::Value::Real;
+
     vec![
         ("!R", unsigned(1, 0)),
         ("!NAN", unsigned(1, 0)),
         ("!INF", unsigned(1, 0)),
         ("!(R - R)", unsigned(1, 1)),
-        ("-R", real_value(-2.5)),
+        ("-R", Real(-2.5)),
         ("!S", unsigned(1, 0)),
         ("-\"abc\"", unsigned(24, 0x9e9d9d)),
         ("!\"abc\"", unsigned(1, 0)),
@@ -24214,14 +24235,14 @@ fn operator_rows() -> Vec<(&'static str, iapyx::typing::Value)> {
             "\"a\" ? 1 : 2",
             iapyx::typing::Value::Int(Vec4::from_u128(32, 1), iapyx::typing::Sign::Signed),
         ),
-        ("8'hx1 + 0.5", real_value(1.5)),
-        ("1.5 * 8'hx1", real_value(1.5)),
-        ("8'hx1 / 2.0", real_value(0.5)),
-        ("8'hx - 0.25", real_value(-0.25)),
-        ("1 ? 8'hx1 : 2.0", real_value(1.0)),
-        ("0 ? 2.0 : 8'hx1", real_value(1.0)),
+        ("8'hx1 + 0.5", Real(1.5)),
+        ("1.5 * 8'hx1", Real(1.5)),
+        ("8'hx1 / 2.0", Real(0.5)),
+        ("8'hx - 0.25", Real(-0.25)),
+        ("1 ? 8'hx1 : 2.0", Real(1.0)),
+        ("0 ? 2.0 : 8'hx1", Real(1.0)),
         ("8'h1x < 2.0", unsigned(1, 0)),
-        ("X + 0.0", real_value(2.0)),
+        ("X + 0.0", Real(2.0)),
         ("NAN == NAN", unsigned(1, 0)),
         ("NAN != NAN", unsigned(1, 1)),
         ("NAN < 1.0", unsigned(1, 0)),
@@ -37807,6 +37828,217 @@ fn an_actual_that_cannot_be_written_is_refused_in_verilog_2005() {
     );
 }
 
+/// An argument of a system task left out holds its place in the design,
+/// between two commas and after the comma that ends a list, and is written
+/// back with nothing there (IEEE 1364-2005 §17.1.1; IEEE 1800 §21.2.1,
+/// A.8.2). An operand the callee requires cannot be left out. The
+/// references' readings are in
+/// `tests/elaboration_differential/omitted_system_task_arguments.rs`.
+#[test]
+fn an_argument_a_system_task_leaves_out_holds_its_place() {
+    let program = concat!(
+        "module top;\n",
+        "  reg a;\n",
+        "  initial $display(a,,a);\n",
+        "  initial $display(a,);\n",
+        "  initial $display(,);\n",
+        "  initial $display(,,a);\n",
+        "  initial $display();\n",
+        "endmodule\n",
+    );
+    // Which arguments each call leaves out.
+    let calls: [&[bool]; 5] = [
+        &[false, true, false],
+        &[false, true],
+        &[true, true],
+        &[true, true, false],
+        &[],
+    ];
+    for found in [plain(program), systemverilog(program)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        for (index, omitted) in calls.iter().enumerate() {
+            let body = procedural(&found, "top", index).1;
+            let StmtKind::Call { call } = stmt(&found, body).kind else {
+                panic!("process {index} is no call")
+            };
+            let ExprKind::Call { args, .. } = &expr(&found, call).kind else {
+                panic!("process {index} holds no call")
+            };
+            let read: Vec<bool> = args
+                .iter()
+                .map(|&arg| expr(&found, arg).kind == ExprKind::Omitted)
+                .collect();
+            assert_eq!(read, *omitted, "process {index}");
+        }
+        let written: Vec<String> = (0..calls.len())
+            .map(|index| found.design.stmt_text(procedural(&found, "top", index).1))
+            .collect();
+        assert_eq!(
+            written,
+            [
+                "$display(a, , a);",
+                "$display(a, );",
+                "$display(, );",
+                "$display(, , a);",
+                "$display;",
+            ]
+        );
+    }
+}
+
+#[test]
+fn system_calls_check_required_and_optional_argument_slots() {
+    let program = |statement: &str| {
+        format!(
+            "module top;\n  reg a;\n  wire n = 1'b1;\n  reg [7:0] mem [0:3];\n  integer q, fd;\n  \
+             initial {statement}\nendmodule\n"
+        )
+    };
+    for (statement, message) in [
+        (
+            "q = $signed(a,);",
+            "an argument of the system function `$signed` cannot be left out",
+        ),
+        (
+            "$clog2(,);",
+            "an argument of the system function `$clog2` cannot be left out",
+        ),
+        (
+            "q = $fread(mem, , , 2);",
+            "an argument of the system function `$fread` cannot be left out",
+        ),
+        (
+            "q = $countdrivers();",
+            "`$countdrivers` takes 1 to 6 arguments, found 0",
+        ),
+        (
+            "$countdrivers;",
+            "`$countdrivers` takes 1 to 6 arguments, found 0",
+        ),
+        (
+            "q = $countdrivers;",
+            "`$countdrivers` takes 1 to 6 arguments, found 0",
+        ),
+        (
+            "q = $countdrivers(n,,q);",
+            "an argument of the system function `$countdrivers` cannot be left out",
+        ),
+        (
+            "q = $countdrivers(n,q,q,q,q,q,);",
+            "`$countdrivers` takes at most 6 arguments",
+        ),
+        (
+            "$dumpports(top,,\"a.vcd\");",
+            "an argument of the system task `$dumpports` cannot be left out",
+        ),
+        (
+            "$assertcontrol(1,0,0,0,);",
+            "an argument of the system task `$assertcontrol` cannot be left out",
+        ),
+        (
+            "q = $countdrivers(, q);",
+            "an argument of the system function `$countdrivers` cannot be left out",
+        ),
+        (
+            "$countdrivers(, q);",
+            "an argument of the system function `$countdrivers` cannot be left out",
+        ),
+        (
+            "q = $fread(mem, fd, 0, 2,,);",
+            "`$fread` takes at most 4 arguments",
+        ),
+        (
+            "q = $fread(mem, fd, , 2, 0);",
+            "`$fread` takes at most 4 arguments",
+        ),
+        ("q = $past(a,,,,);", "`$past` takes at most 4 arguments"),
+        (
+            "$sdf_annotate(\"a.sdf\",,,,,,,);",
+            "`$sdf_annotate` takes at most 7 arguments",
+        ),
+        (
+            "$fdisplay(, \"abc\");",
+            "an argument of the system task `$fdisplay` cannot be left out",
+        ),
+        (
+            "$swriteh(, a);",
+            "an argument of the system task `$swriteh` cannot be left out",
+        ),
+        (
+            "$finish(,);",
+            "an argument of the system task `$finish` cannot be left out",
+        ),
+        (
+            "q = $display(1,);",
+            "`$display` is a system task and cannot be called in an expression",
+        ),
+    ] {
+        let program = program(statement);
+        for found in [plain(&program), systemverilog(&program)] {
+            let errors = problems(&found, Severity::Error);
+            assert_eq!(errors.len(), 1, "{statement}: {}", found.render());
+            assert!(errors[0].ends_with(message), "{}", found.render());
+        }
+    }
+    // A callee with a suffix is no function of the user's.
+    for statement in [
+        "q = $fread.member(,q);",
+        "q = $fread.member(q,);",
+        "q = $myfunc.member(,q);",
+        "q = $random::member(,q);",
+    ] {
+        let found = systemverilog(&program(statement));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{statement}: {}", found.render());
+        assert!(
+            errors[0].ends_with("which is not a bare system identifier, cannot be left out"),
+            "{}",
+            found.render()
+        );
+    }
+    for statement in [
+        "$timeformat(,2,\"ns\",6);",
+        "$timeformat(-9,,\"ns\",6);",
+        "$timeformat(-9,2,\"ns\",);",
+    ] {
+        let found = systemverilog(&program(statement));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{statement}: {}", found.render());
+        assert!(
+            errors[0].ends_with("an argument of the system task `$timeformat` cannot be left out"),
+            "{}",
+            found.render()
+        );
+    }
+    // An operand a callee does not require can be left out.
+    for statement in [
+        "$timeformat(-9,2,,6);",
+        "q = $countdrivers(n);",
+        "q = $countdrivers(n,q,q,q,q,q);",
+        "$dumpports(,\"a.vcd\");",
+        "$assertcontrol(1,,,0);",
+        "q = $fread(mem, fd, , 2);",
+        "q = $fread(mem, fd, 0,);",
+        "q = $past(a,,,);",
+        "$sdf_annotate(\"a.sdf\",,,,,,);",
+        "$fread(mem, fd, , 2);",
+        "$fdisplay(q, , a);",
+        "$myfunc(, a);",
+        "$$countdrivers;",
+        "q = $myfunc(, q);",
+    ] {
+        let program = program(statement);
+        for found in [plain(&program), systemverilog(&program)] {
+            assert!(
+                problems(&found, Severity::Error).is_empty(),
+                "{statement}: {}",
+                found.render()
+            );
+        }
+    }
+}
+
 /// A system task is a statement and returns no value (IEEE 1364-2005
 /// clause 17; IEEE 1800 clauses 20 and 21). Called where an expression is
 /// read, in Verilog-2005 and in SystemVerilog alike, it is one error at
@@ -50190,4 +50422,20 @@ fn a_checker_instantiated_in_procedural_code_is_reported_as_not_elaborated() {
             .any(|message| message.contains("a checker instantiation in procedural code")),
         "{messages:#?}"
     );
+}
+
+/// The comma that ends the list of a constant `$sformatf` leaves one more
+/// argument out, which writes a space, as it does at run time.
+#[test]
+fn a_constant_sformatf_writes_the_argument_after_a_trailing_comma() {
+    let found = systemverilog(
+        "module top;\n  localparam string S = $sformatf(\"x\",);\n  \
+         localparam bit HELD = S == \"x \";\nendmodule\n",
+    );
+    assert!(
+        problems(&found, Severity::Error).is_empty(),
+        "{}",
+        found.render()
+    );
+    assert_eq!(parameter_value(&found, "top.HELD"), constant(1, 1, false));
 }

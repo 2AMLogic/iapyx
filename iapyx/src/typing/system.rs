@@ -267,18 +267,25 @@ fn is_pla_task(name: &str) -> bool {
         && parts.next().is_none()
 }
 
-/// Whether a system function of the standard computes with the value of its
-/// argument at `index`, which a named event does not have (IEEE 1800-2017
-/// clauses 16, 20 and 21). The query functions read the type of their first
-/// argument, `$typename` and `$cast` take any type and `$sformatf` formats
-/// what follows its format. `false` for a name the standard does not have.
-pub(crate) fn takes_value(name: &str, index: usize) -> bool {
-    if is_array_query(name) {
-        return index > 0;
-    }
-    match name {
-        "bits" => false,
-        "sformatf" => index == 0,
+/// Functions for which `takes_value` requires no argument to supply an
+/// expression value. For example, `$countdrivers` reads a net's drivers and
+/// writes its optional outputs.
+const NO_VALUE_ARGUMENTS: &[&str] = &[
+    "bits",
+    "typename",
+    "cast",
+    "isunbounded",
+    "countdrivers",
+    "time",
+    "stime",
+    "realtime",
+];
+
+/// Whether the name denotes a standard system function, including functions
+/// that take a net, a type, or no argument at all.
+pub(crate) fn is_standard_function(name: &str) -> bool {
+    matches!(
+        name,
         // The sampled values of an expression.
         "sampled" | "rose" | "fell" | "stable" | "changed" | "past" | "rose_gclk" | "fell_gclk"
         | "stable_gclk" | "changed_gclk" | "past_gclk" | "future_gclk" | "rising_gclk"
@@ -293,8 +300,22 @@ pub(crate) fn takes_value(name: &str, index: usize) -> bool {
         | "system"
         // Coverage.
         | "coverage_control" | "coverage_get_max" | "coverage_get" | "coverage_merge"
-        | "coverage_save" => true,
-        _ => FUNCTIONS.contains(&name),
+        | "coverage_save"
+    ) || FUNCTIONS.contains(&name)
+        || NO_VALUE_ARGUMENTS.contains(&name)
+}
+
+/// Whether a system function of the standard computes with the value of its
+/// argument at `index`, which a named event does not have (IEEE 1800-2017
+/// clauses 16, 20 and 21). The query functions read the type of their first
+/// argument, `$typename` and `$cast` take any type and `$sformatf` formats
+/// what follows its format. `false` for a name the standard does not have.
+pub(crate) fn takes_value(name: &str, index: usize) -> bool {
+    match name {
+        _ if NO_VALUE_ARGUMENTS.contains(&name) => false,
+        "sformatf" => index == 0,
+        _ if is_array_query(name) => index > 0,
+        _ => is_standard_function(name),
     }
 }
 
@@ -1033,6 +1054,13 @@ impl Evaluator<'_> {
                 // The evaluation that found no value has said why.
                 None => complete = false,
             }
+        }
+        // A comma that ends the list leaves one more argument out.
+        if call
+            .and_then(ast::Call::args)
+            .is_some_and(|list| list.has_trailing_comma())
+        {
+            arguments.push(Argument::Empty);
         }
         if !complete {
             return Evaluated::error();
