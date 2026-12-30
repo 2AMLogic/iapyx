@@ -548,6 +548,9 @@ pub(crate) struct Builder {
     /// other than the items of an event declaration, which are events by
     /// their kind.
     pub(super) event_typed: HashSet<SymbolId>,
+    /// In each file asked about, where the last name of each path an
+    /// assignment names as a target is written.
+    pub(super) assigned_names: HashMap<FileId, HashSet<TextRange>>,
     /// Static property declarations have no implicit object in their initializers.
     pub(super) static_property_ranges: BTreeMap<(FileId, TextSize), TextSize>,
     pub(super) variable_lifetimes: BTreeMap<SymbolId, bool>,
@@ -761,6 +764,7 @@ impl Builder {
             port_instances: HashMap::new(),
             member_qualifiers: HashMap::new(),
             event_typed: HashSet::new(),
+            assigned_names: HashMap::new(),
             static_property_ranges: BTreeMap::new(),
             variable_lifetimes: BTreeMap::new(),
             split_ports: BTreeSet::new(),

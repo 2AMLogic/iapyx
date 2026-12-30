@@ -20420,3 +20420,42 @@ fn the_triggered_state_of_events_and_sequences_matches_verilator() {
         ],
     );
 }
+
+/// The state an event method reads is not a variable (IEEE 1800 §15.5.3,
+/// A.8.5). Icarus Verilog 13.0 refuses an assignment to it; Verilator 5.054
+/// accepts one, so the standard decides.
+#[test]
+fn an_assignment_to_a_triggered_state_is_refused_as_icarus_refuses_it() {
+    let refused = |name, iverilog, program| Typed {
+        name,
+        program,
+        iverilog,
+        verilator: "",
+        ours: &["is not a variable, so it shall not be assigned"],
+    };
+    check_typed(
+        "triggered-state-write",
+        &[
+            refused(
+                "a_blocking_assignment",
+                "Could not find variable",
+                "module top; event e; initial e.triggered = 1; endmodule\n",
+            ),
+            refused(
+                "a_nonblocking_assignment",
+                "Could not find variable",
+                "module top; event e; initial e.triggered <= 1; endmodule\n",
+            ),
+            refused(
+                "an_increment",
+                "Could not find variable",
+                "module top; event e; initial e.triggered++; endmodule\n",
+            ),
+            refused(
+                "a_continuous_assignment",
+                "cannot be l-values in continuous assignments",
+                "module top; event e; wire w; assign e.triggered = w; endmodule\n",
+            ),
+        ],
+    );
+}
