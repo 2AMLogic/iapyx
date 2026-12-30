@@ -135,6 +135,36 @@ fn a_path_the_design_does_not_take_is_reported() {
 }
 
 #[test]
+fn a_parser_diagnostic_keeps_its_severity_message_and_location_in_the_design() {
+    use iapyx::design::{Code, Diagnostic, Loc, Severity};
+    use iapyx_syntax::{Diagnostic as SyntaxDiagnostic, TextRange};
+
+    let range = TextRange::at(7, 4);
+    for (found, severity) in [
+        (
+            SyntaxDiagnostic::error(range, "expected a name"),
+            Severity::Error,
+        ),
+        (
+            SyntaxDiagnostic::warning(range, "extra semicolon"),
+            Severity::Warning,
+        ),
+    ] {
+        assert_eq!(
+            Diagnostic::from_syntax(3, &found),
+            Diagnostic {
+                severity,
+                code: Code::Syntax,
+                section: None,
+                message: found.message,
+                loc: Some(Loc::new(3, 7, 11)),
+                notes: Vec::new(),
+            }
+        );
+    }
+}
+
+#[test]
 fn a_specparam_does_not_keep_the_elaboration_inputs_alive() {
     use iapyx::design::SourceUnit;
     use iapyx::elab::{elaborate, elaborate_for_sdf, SourceFile};

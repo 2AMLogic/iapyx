@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use iapyx::design::{Code, Diagnostic, Loc, Severity, SourceUnit, Sources};
+use iapyx::design::{Code, Diagnostic, Severity, SourceUnit, Sources};
 use iapyx::elab::{elaborate, SourceFile};
 use iapyx_preproc::{preprocess, Options};
 use iapyx_syntax::Language;
@@ -124,22 +124,6 @@ struct Found {
     unread: bool,
 }
 
-/// The parser's diagnostic as elaboration passes it on, so a run stopped
-/// after parsing prints it at the same file, line and column.
-fn syntax_diagnostic(unit: u32, found: &iapyx_syntax::Diagnostic) -> Diagnostic {
-    let (start, end) = found.range.as_usize();
-    let mut diagnostic = Diagnostic::error(
-        Code::Syntax,
-        Loc::new(unit, start, end),
-        found.message.clone(),
-    );
-    diagnostic.severity = match found.severity {
-        iapyx_syntax::Severity::Error => Severity::Error,
-        iapyx_syntax::Severity::Warning => Severity::Warning,
-    };
-    diagnostic
-}
-
 /// Prints the diagnostics sorted by position, in the order found for those
 /// at one position, and says what they amount to. A construct that is not
 /// read yet names its section after its message, as `[classes]`.
@@ -204,7 +188,7 @@ fn run(arguments: Arguments) -> u8 {
         let diagnostics: Vec<Diagnostic> = parse
             .diagnostics()
             .iter()
-            .map(|found| syntax_diagnostic(unit, found))
+            .map(|found| Diagnostic::from_syntax(unit, found))
             .collect();
         report(&diagnostics, &sources)
     } else {
