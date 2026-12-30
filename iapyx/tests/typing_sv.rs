@@ -9227,6 +9227,50 @@ fn empty_array_members_do_not_charge_a_cached_pattern_default() {
 }
 
 #[test]
+fn defaults_through_an_empty_dimension_check_one_element() {
+    for dimension in ["[]", "[$]"] {
+        // No row is stored, so its size is no limit.
+        let scope = scope_of_sv(&format!(
+            "function automatic int count();
+               bit rows[1]{dimension}[1048577] = '{{default: 0}};
+               return rows[0].size();
+             endfunction
+             localparam bit P{dimension}[1048576][1048576] = '{{default: 0}};"
+        ));
+        assert_eq!(eval_sv(&scope, "count()").to_i128(), Some(0));
+        assert_eq!(eval_sv(&scope, "P.size()").to_i128(), Some(0));
+        one_error_at(
+            &format!(
+                "localparam string Z = \"no\";
+                 localparam int A{dimension}[1048577] = '{{default: Z}};"
+            ),
+            "Z",
+            "is a value of type `string`",
+        );
+    }
+}
+
+#[test]
+fn empty_arrays_a_default_would_store_are_bounded() {
+    for dimension in ["[]", "[$]"] {
+        for declaration in [
+            format!("localparam int A[1048576][1048576]{dimension} = '{{default: 0}};"),
+            format!("localparam int A[2][600000]{dimension} = '{{default: 0}};"),
+            format!(
+                "typedef struct {{ int a[600000]{dimension}; int b[600000]{dimension}; }} S;
+                 localparam S A = '{{default: 0}};"
+            ),
+        ] {
+            one_error_at(
+                &declaration,
+                "'{default: 0}",
+                "the array has too many elements",
+            );
+        }
+    }
+}
+
+#[test]
 fn defaults_through_variable_size_dimensions_are_checked() {
     for (declaration, at, message) in [
         (

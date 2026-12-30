@@ -740,6 +740,27 @@ impl DataType {
 
     /// An unmatched member of this type can require recursive application
     /// of type and default keys (§10.9.2). A simple bit vector is a leaf.
+    /// How many dynamic arrays and queues a value holds when each of its
+    /// own is empty: one per element or member that is one.
+    pub(crate) fn variable_size_slots(&self) -> u128 {
+        match self {
+            DataType::Array(array) => match array.dims.first() {
+                Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => 1,
+                Some(ArrayDimension::Fixed(range)) => array
+                    .element_type()
+                    .variable_size_slots()
+                    .saturating_mul(range.checked_len().unwrap_or(u128::MAX)),
+                Some(ArrayDimension::Any | ArrayDimension::Associative(_)) | None => 0,
+            },
+            DataType::Struct(record) if !record.packed && !record.union => {
+                record.members.iter().fold(0, |total, member| {
+                    total.saturating_add(member.ty.variable_size_slots())
+                })
+            }
+            _ => 0,
+        }
+    }
+
     pub(crate) fn has_pattern_subparts(&self) -> bool {
         match self {
             Self::Struct(record) => !record.union,

@@ -1310,7 +1310,12 @@ impl Evaluator<'_> {
             bits: *bits,
             declared: false,
             cache: &mut EntryCache::default(),
+            // A value that is not asked for stores no element.
+            unstored: !want,
         };
+        if want && element.variable_size_slots() > u128::from(MAX_WIDTH) {
+            return Err(self.error(node.text_range(), "the array has too many elements"));
+        }
         match self.filled_from_keys(node, element, &mut keys, accepts_array_default, want)? {
             Filled::Given(value) => {
                 *bits = keys.bits;
@@ -1732,7 +1737,22 @@ impl Evaluator<'_> {
             bits: keyed.bits,
             declared: keyed.declared,
             cache: &mut keyed.cache,
+            unstored: false,
         };
+        // An empty dynamic array or queue takes a slot but no bits, so the
+        // width of the constant does not bound how many are held.
+        if want {
+            let retained = missing
+                .iter()
+                .map(|&slot| of_slot(slot).0)
+                .filter(|ty| ty.has_pattern_subparts() && !keys.takes_whole(ty, accepts_default))
+                .fold(0u128, |total, ty| {
+                    total.saturating_add(ty.variable_size_slots())
+                });
+            if retained > u128::from(MAX_WIDTH) {
+                return Err(self.error(node.text_range(), "the array has too many elements"));
+            }
+        }
         let mut rest = Vec::new();
         let mut filled = Vec::new();
         for &slot in &missing {
@@ -1835,12 +1855,16 @@ impl Evaluator<'_> {
             DataType::Array(array) => match array.dims.first() {
                 Some(ArrayDimension::Fixed(range)) => {
                     // Every element is held, so the count is bounded as the
-                    // bits of a constant are.
-                    let Some(count) = range
-                        .checked_len()
-                        .and_then(|count| usize::try_from(count).ok())
-                        .filter(|count| *count <= MAX_WIDTH as usize)
-                    else {
+                    // bits of a constant are. Where none is stored, the
+                    // elements share one type, and one stands for all.
+                    let Some(count) = (if keys.unstored {
+                        Some(1)
+                    } else {
+                        range
+                            .checked_len()
+                            .and_then(|count| usize::try_from(count).ok())
+                            .filter(|count| *count <= MAX_WIDTH as usize)
+                    }) else {
                         return Err(
                             self.error(node.text_range(), "the array has too many elements")
                         );
@@ -1850,6 +1874,7 @@ impl Evaluator<'_> {
                 Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
                     // The result is empty. Check the element type without
                     // evaluating the entry or charging a copy to the constant.
+                    let unstored = std::mem::replace(&mut keys.unstored, true);
                     let checked = self.filled_from_keys(
                         node,
                         &array.element_type(),
@@ -1857,6 +1882,7 @@ impl Evaluator<'_> {
                         accepts_array_default,
                         false,
                     )?;
+                    keys.unstored = unstored;
                     return Ok(match checked {
                         Filled::Given(_) => Filled::Given(want.then(|| Value::Array(Vec::new()))),
                         Filled::Missing => Filled::Missing,
@@ -2568,6 +2594,9 @@ struct Keys<'k, 'i> {
     /// Whether the declared width was reserved before reading the entries.
     declared: bool,
     cache: &'k mut EntryCache<'i>,
+    /// Whether the parts being filled are checked and not stored, as those
+    /// of an empty dimension are.
+    unstored: bool,
 }
 
 impl Keys<'_, '_> {

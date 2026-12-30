@@ -5764,6 +5764,64 @@ fn keyed_dynamic_patterns_against_the_pinned_references() {
     }
 }
 
+/// IEEE 1800-2017 §10.9.1. A `default` that reaches a dynamic array or a
+/// queue through a fixed-size dimension leaves it empty. Neither pinned
+/// reference executes it: Icarus Verilog rejects the syntax, and Verilator
+/// passes lint and fails to build a model.
+#[test]
+fn defaults_through_variable_size_dimensions_against_the_pinned_references() {
+    let task = "compare defaults reaching dynamic arrays and queues";
+    let icarus = have_reference("iverilog", task);
+    let verilator = have_reference("verilator", task);
+    let dir = Scratch::new("iapyx-typing-differential", "default-variable-size");
+    for dimension in ["[]", "[$]"] {
+        let function = format!(
+            "function automatic int f(); int a[2]{dimension} = '{{default: 3}};\n\
+             return a[1].size(); endfunction"
+        );
+        let scope = typing_common::scope_of_sv(&function);
+        assert_eq!(
+            typing_common::eval_sv(&scope, "f()").to_i128(),
+            Some(0),
+            "{function}"
+        );
+        let source =
+            format!("module top;\n{function}\ninitial $display(\"%0d\", f()); endmodule\n");
+        let file = dir.path().join("pattern.sv");
+        std::fs::write(&file, source).unwrap();
+        let run = |tool: &str, args: &[&str]| {
+            std::process::Command::new(tool)
+                .args(args)
+                .arg(&file)
+                .current_dir(dir.path())
+                .output()
+                .unwrap()
+        };
+        if icarus {
+            let output = run("iverilog", &["-g2012", "-tnull"]);
+            let diagnostics = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success() && diagnostics.contains("syntax error"),
+                "iverilog on {function}: {diagnostics}"
+            );
+        }
+        if verilator {
+            let lint = run("verilator", &["--lint-only", "-Wno-fatal"]);
+            assert!(
+                lint.status.success(),
+                "verilator lint on {function}: {}",
+                String::from_utf8_lossy(&lint.stderr)
+            );
+            let build = run("verilator", &["--binary", "--timing", "-Wno-fatal"]);
+            let diagnostics = String::from_utf8_lossy(&build.stderr);
+            assert!(
+                !build.status.success() && diagnostics.contains("error:"),
+                "verilator build of {function}: {diagnostics}"
+            );
+        }
+    }
+}
+
 /// The value of a dynamic array and of a queue in a constant function
 /// (IEEE 1800-2017 §7.5, §7.10, §10.9, §12.7.5): a pattern gives the array
 /// its elements, an element is read and written by index, `size` counts the
