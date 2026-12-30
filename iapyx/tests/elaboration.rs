@@ -24197,11 +24197,6 @@ fn unsigned(width: u32, value: u128) -> iapyx::typing::Value {
     iapyx::typing::Value::Int(Vec4::from_u128(width, value), iapyx::typing::Sign::Unsigned)
 }
 
-/// A real, as the typing layer holds it.
-fn real_value(value: f64) -> iapyx::typing::Value {
-    iapyx::typing::Value::Real(value)
-}
-
 /// An operator row of the two evaluators, with the value the typing
 /// evaluator reads and elaboration reads through it (#517): the rows the
 /// measurement of #511 found differing, and the rows #513, #524, #553 and
@@ -24218,12 +24213,14 @@ fn real_value(value: f64) -> iapyx::typing::Value {
 /// propagates through an operator, as `7 / 0` gives `x` and `8'hzz` keeps
 /// its `z` bits.
 fn operator_rows() -> Vec<(&'static str, iapyx::typing::Value)> {
+    use iapyx::typing::Value::Real;
+
     vec![
         ("!R", unsigned(1, 0)),
         ("!NAN", unsigned(1, 0)),
         ("!INF", unsigned(1, 0)),
         ("!(R - R)", unsigned(1, 1)),
-        ("-R", real_value(-2.5)),
+        ("-R", Real(-2.5)),
         ("!S", unsigned(1, 0)),
         ("-\"abc\"", unsigned(24, 0x9e9d9d)),
         ("!\"abc\"", unsigned(1, 0)),
@@ -24238,14 +24235,14 @@ fn operator_rows() -> Vec<(&'static str, iapyx::typing::Value)> {
             "\"a\" ? 1 : 2",
             iapyx::typing::Value::Int(Vec4::from_u128(32, 1), iapyx::typing::Sign::Signed),
         ),
-        ("8'hx1 + 0.5", real_value(1.5)),
-        ("1.5 * 8'hx1", real_value(1.5)),
-        ("8'hx1 / 2.0", real_value(0.5)),
-        ("8'hx - 0.25", real_value(-0.25)),
-        ("1 ? 8'hx1 : 2.0", real_value(1.0)),
-        ("0 ? 2.0 : 8'hx1", real_value(1.0)),
+        ("8'hx1 + 0.5", Real(1.5)),
+        ("1.5 * 8'hx1", Real(1.5)),
+        ("8'hx1 / 2.0", Real(0.5)),
+        ("8'hx - 0.25", Real(-0.25)),
+        ("1 ? 8'hx1 : 2.0", Real(1.0)),
+        ("0 ? 2.0 : 8'hx1", Real(1.0)),
         ("8'h1x < 2.0", unsigned(1, 0)),
-        ("X + 0.0", real_value(2.0)),
+        ("X + 0.0", Real(2.0)),
         ("NAN == NAN", unsigned(1, 0)),
         ("NAN != NAN", unsigned(1, 1)),
         ("NAN < 1.0", unsigned(1, 0)),
