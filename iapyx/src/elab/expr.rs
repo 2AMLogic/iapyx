@@ -19,7 +19,9 @@ use crate::design::{
 };
 use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::literal::{self, LiteralError, MAX_WIDTH};
-use crate::typing::system::{dynamic_bit_stream_operand, is_array_query, is_system_task, BitQuery};
+use crate::typing::system::{
+    dynamic_bit_stream_operand, is_array_query, is_standard_function, is_system_task, BitQuery,
+};
 
 impl Elaborator<'_> {
     /// Lowers an expression node to an expression of the design.
@@ -344,21 +346,14 @@ impl Elaborator<'_> {
             return self.dotted_name(ctx, node, loc);
         }
         if path.is_system() {
-            let name = segments.first().map_or_else(String::new, |name| {
-                name.strip_prefix('$').unwrap_or(name).to_owned()
-            });
             if path.selects().next().is_some() {
                 self.unsupported(Section::SystemCalls, loc, "a select of a system name");
                 return self.unread_expr(loc);
             }
-            self.system_task_in_an_expression(&name, loc);
-            return self.builder.add_expr(Expr {
-                kind: ExprKind::Call {
-                    callee: Callee::System(name),
-                    args: Box::from([]),
-                },
-                loc,
-            });
+            let name = segments
+                .first()
+                .map_or("", |name| name.strip_prefix('$').unwrap_or(name));
+            return self.system_call(ctx, name, Vec::new(), loc, false);
         }
         let Some(name) = segments.first() else {
             self.unsupported(Section::Expressions, loc, "an empty name");
@@ -645,13 +640,35 @@ impl Elaborator<'_> {
         };
         let path: String = callee.segments().collect::<Vec<String>>().join(".");
         if callee.is_system() && !matches!(callee.name(), Some("$unit" | "$root")) {
-            let callee = Callee::System(path.strip_prefix('$').unwrap_or(&path).to_owned());
+            let name = path.strip_prefix('$').unwrap_or(&path);
             let mut args = Vec::new();
-            for arg in call.args().into_iter().flat_map(|list| list.args()) {
+            let list = call.args();
+            // Only a callee written as a bare identifier can be a system
+            // task or function that reads a slot left empty.
+            let bare = callee
+                .syntax()
+                .descendant_tokens()
+                .filter(|token| !token.is_trivia())
+                .nth(1)
+                .is_none();
+            let omits = list.as_ref().is_some_and(|list| {
+                list.trailing_comma().is_some() || list.args().any(|arg| arg.is_empty())
+            });
+            if !bare && omits {
+                self.error(
+                    Code::Call,
+                    loc,
+                    format!(
+                        "an argument of a call of `{path}`, which is not a bare system \
+                         identifier, cannot be left out"
+                    ),
+                );
+                return self.unread_expr(loc);
+            }
+            for arg in list.iter().flat_map(|list| list.args()) {
                 let arg_loc = self.loc(arg.syntax());
                 if arg.is_empty() {
-                    self.unsupported(Section::SvExpressions, arg_loc, "an empty argument");
-                    args.push(self.unread_expr(arg_loc));
+                    args.push(self.omitted_argument(arg_loc));
                     continue;
                 }
                 if arg.name().is_some() {
@@ -660,7 +677,7 @@ impl Elaborator<'_> {
                 match arg.expr() {
                     Some(written) => {
                         let position = args.len();
-                        args.push(self.call_argument(ctx, &callee, &written, position));
+                        args.push(self.system_call_argument(ctx, name, &written, position));
                     }
                     None => {
                         self.unsupported(Section::SvExpressions, arg_loc, "an argument");
@@ -668,21 +685,12 @@ impl Elaborator<'_> {
                     }
                 }
             }
-            if let Callee::System(name) = &callee {
-                self.check_bit_query_operand(ctx, name, &args);
-                if statement {
-                    self.timing_check_as_a_statement(name, loc);
-                } else {
-                    self.system_task_in_an_expression(name, loc);
-                }
+            // A comma that ends the list leaves one more argument out.
+            if let Some(comma) = list.and_then(|list| list.trailing_comma()) {
+                let comma_loc = self.token_loc(&comma);
+                args.push(self.omitted_argument(comma_loc));
             }
-            return self.builder.add_expr(Expr {
-                kind: ExprKind::Call {
-                    callee,
-                    args: args.into_boxed_slice(),
-                },
-                loc,
-            });
+            return self.system_call(ctx, name, args, loc, statement);
         }
         // A name a scope qualifies: `$unit` or a `::` scope is not read. A
         // name through the hierarchy names the task or the function it
@@ -712,18 +720,35 @@ impl Elaborator<'_> {
         self.user_call(ctx, &path, call.args(), loc, statement, verilog_2005)
     }
 
-    /// A call whose value nothing reads: a subroutine called as a statement
-    /// (IEEE 1364-2005 §10.2.2; IEEE 1800 A.6.9) or the step of a `for`
-    /// header (IEEE 1800 A.6.8), where a task stands.
-    pub(super) fn call_statement(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
-        self.call(ctx, node, true)
+    /// An argument a call of a system task or function leaves out,
+    /// written at `loc`.
+    fn omitted_argument(&mut self, loc: Loc) -> ExprId {
+        self.builder.add_expr(Expr {
+            kind: ExprKind::Omitted,
+            loc,
+        })
     }
 
-    /// A call of a system task, or of a system timing check, read where an
-    /// expression is: one error at the call, with the code a task of the
-    /// design called in an expression has, which `user_call` reports there.
-    fn system_task_in_an_expression(&mut self, name: &str, loc: Loc) {
-        if returns_no_value(name) {
+    /// Lower a system call with or without parentheses. An invalid call
+    /// context gets a single diagnostic before its signature is checked.
+    pub(super) fn system_call(
+        &mut self,
+        ctx: Ctx,
+        name: &str,
+        args: Vec<ExprId>,
+        loc: Loc,
+        statement: bool,
+    ) -> ExprId {
+        if statement && is_timing_check(name) {
+            self.error(
+                Code::TimingCheck,
+                loc,
+                format!(
+                    "`${name}` is a system timing check and is written in a specify block alone, \
+                     not as a statement (IEEE 1364-2005 clause 15; IEEE 1800 §31.2, A.7.5.1)"
+                ),
+            );
+        } else if !statement && returns_no_value(name) {
             let what = if is_system_task(name) {
                 "system task"
             } else {
@@ -733,27 +758,80 @@ impl Elaborator<'_> {
                 loc,
                 format!("`${name}` is a {what} and cannot be called in an expression"),
             );
+        } else {
+            self.check_bit_query_operand(ctx, name, &args);
+            self.check_system_arguments(name, &args, loc);
+        }
+        self.builder.add_expr(Expr {
+            kind: ExprKind::Call {
+                callee: Callee::System(name.to_owned()),
+                args: args.into_boxed_slice(),
+            },
+            loc,
+        })
+    }
+
+    fn check_system_arguments(&mut self, name: &str, args: &[ExprId], loc: Loc) {
+        let arity = match name {
+            "countdrivers" => Some(1..=6), // net followed by up to five outputs
+            "fread" => Some(2..=4),        // start, count (IEEE 1364-2005 §17.2.4.4)
+            "past" => Some(1..=4),         // ticks, gating expression, clock (IEEE 1800 §16.9.3)
+            "sdf_annotate" => Some(1..=7), // module through scale type (IEEE 1800 §32.9)
+            _ => None,
+        };
+        if let Some(range) = &arity {
+            let (min, max) = (*range.start(), *range.end());
+            if args.len() < min {
+                self.error(
+                    Code::Call,
+                    loc,
+                    format!(
+                        "`${name}` takes {min} to {max} arguments, found {}",
+                        args.len()
+                    ),
+                );
+                return;
+            }
+            if let Some(&extra) = args.get(max) {
+                self.error(
+                    Code::Call,
+                    self.design().expr(extra).loc,
+                    format!("`${name}` takes at most {max} arguments"),
+                );
+                return;
+            }
+        }
+        for (position, &arg) in args.iter().enumerate() {
+            let arg = self.design().expr(arg);
+            if arg.kind != ExprKind::Omitted {
+                continue;
+            }
+            let allowed = match &arity {
+                // Every output actually supplied to $countdrivers needs a variable.
+                Some(range) => name != "countdrivers" && position >= *range.start(),
+                None => allows_omission(name, position),
+            };
+            if !allowed {
+                let what = if is_system_task(name) {
+                    "task"
+                } else {
+                    "function"
+                };
+                self.error(
+                    Code::Call,
+                    arg.loc,
+                    format!("an argument of the system {what} `${name}` cannot be left out"),
+                );
+                return;
+            }
         }
     }
 
-    /// A system timing check called as a statement, `initial $setup(a, b,
-    /// 1);` or `$setup;`: a specify block alone holds a timing check (IEEE
-    /// 1364-2005 clause 15; IEEE 1800 §31.2, A.7.5.1), so the call is one
-    /// error at its name, with the code of the rules of a timing check, as
-    /// both references refuse it with a syntax error, wherever a statement
-    /// stands: in a process, in a task, in a function and in the step of a
-    /// `for` header.
-    pub(super) fn timing_check_as_a_statement(&mut self, name: &str, loc: Loc) {
-        if is_timing_check(name) {
-            self.error(
-                Code::TimingCheck,
-                loc,
-                format!(
-                    "`${name}` is a system timing check and is written in a specify block alone, \
-                     not as a statement (IEEE 1364-2005 clause 15; IEEE 1800 §31.2, A.7.5.1)"
-                ),
-            );
-        }
+    /// A call whose value nothing reads: a subroutine called as a statement
+    /// (IEEE 1364-2005 §10.2.2; IEEE 1800 A.6.9) or the step of a `for`
+    /// header (IEEE 1800 A.6.8), where a task stands.
+    pub(super) fn call_statement(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        self.call(ctx, node, true)
     }
 
     /// Whether an expression holds a call of a system task, or of a system
@@ -769,31 +847,25 @@ impl Elaborator<'_> {
 
     /// An argument of a system task or function; `position` is its place
     /// in the call, from 0.
-    fn call_argument(
+    fn system_call_argument(
         &mut self,
         ctx: Ctx,
-        callee: &Callee,
+        name: &str,
         written: &Written,
         position: usize,
     ) -> ExprId {
-        let ctx = match callee {
-            // A data query reads the type of its operand and no value, so
-            // the operand of a constant one can be any name (IEEE 1800
-            // §20.6, §20.7).
-            Callee::System(name)
-                if position == 0
-                    && (matches!(name.as_str(), "bits" | "typename") || is_array_query(name))
-                    && matches!(ctx.names, HierarchicalNames::Refused(_)) =>
-            {
-                ctx.with_names(HierarchicalNames::Read)
-            }
-            _ => ctx,
+        // A data query reads the type of its first operand, so even a
+        // constant query can name a hierarchical operand (IEEE 1800 §20.6, §20.7).
+        let ctx = if position == 0
+            && (matches!(name, "bits" | "typename") || is_array_query(name))
+            && matches!(ctx.names, HierarchicalNames::Refused(_))
+        {
+            ctx.with_names(HierarchicalNames::Read)
+        } else {
+            ctx
         };
-        // Some system tasks take a scope of the design as an argument, as
-        // `$dumpvars(0, top.u)` does, which a name nowhere else can stand
-        // for.
-        if let (Callee::System(name), Some(node)) = (callee, written.node()) {
-            if takes_a_scope(name, position) && node.kind() == PATH_EXPR {
+        if takes_a_scope(name, position) {
+            if let Some(node) = written.node().filter(|node| node.kind() == PATH_EXPR) {
                 let expr = self.argument_name(ctx, node);
                 self.pass_reference(expr);
                 return expr;
@@ -1254,6 +1326,28 @@ pub(super) fn is_timing_check(name: &str) -> bool {
 /// A name the standard does not have may be a function of the user's.
 pub(super) fn returns_no_value(name: &str) -> bool {
     is_system_task(name) || is_timing_check(name)
+}
+
+/// Whether an explicit slot can be empty in a call without a fixed list
+/// of optional operands. A user-defined system call interprets its own slots.
+fn allows_omission(name: &str, position: usize) -> bool {
+    match name {
+        "error" | "warning" | "info" => true,
+        "dumpports" => position == 0,
+        "fatal" | "sformatf" => position >= 1,
+        "sformat" => position >= 2,
+        // Both references read the suffix left out, and Icarus Verilog
+        // refuses each of the other three.
+        "timeformat" => position == 2,
+        // Assertion type, directive type and levels precede the list of
+        // scopes or assertions (IEEE 1800 §20.12).
+        "assertcontrol" => (1..=3).contains(&position),
+        _ => match name.strip_suffix(['b', 'h', 'o']).unwrap_or(name) {
+            "display" | "write" | "strobe" | "monitor" => true,
+            "fdisplay" | "fwrite" | "fstrobe" | "fmonitor" | "swrite" => position >= 1,
+            _ => !is_system_task(name) && !is_standard_function(name),
+        },
+    }
 }
 
 /// Whether the argument of a system task at `position` can name a scope of

@@ -624,6 +624,7 @@ impl Elaborator<'_> {
             | ExprKind::Scope(_)
             | ExprKind::Clockvar(_)
             | ExprKind::ClockingEvent(_)
+            | ExprKind::Omitted
             | ExprKind::Unsupported => {}
             ExprKind::Ref(object) => return Ok(of_type(design.object(*object).ty)),
             ExprKind::Unary { op, operand } => match op {
