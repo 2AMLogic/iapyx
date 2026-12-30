@@ -56,7 +56,7 @@ mod symbol;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use iapyx_syntax::ast::{self, AstNode};
+use iapyx_syntax::ast;
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{Language, SyntaxKind, SyntaxNode};
 
@@ -372,16 +372,11 @@ pub(crate) fn instance_path(instances: &[Instance], mut instance: InstanceId) ->
 pub(crate) fn opens_scope(node: &SyntaxNode) -> bool {
     use SyntaxKind::*;
     match node.kind() {
-        // A `for` loop is a scope where its header declares a variable
-        // (IEEE 1800 §12.7.1).
-        FOR_STMT => node
-            .child_node(FOR_SPEC)
-            .is_some_and(|spec| spec.child_node(VAR_DECL).is_some()),
-        // A label before a statement that is no block names a block around
-        // it (§9.3.5), whose node is the statement itself.
-        STMT => ast::Stmt::from_syntax(node.clone())
-            .block_scope()
-            .is_some_and(|(block, _)| block == node),
+        // A statement can open a scope on the STMT itself or on its
+        // explicit block. Skip only the node that owns the scope.
+        STMT | FOR_STMT | PRODUCTION_ITEM => {
+            ast::opened_scope(node).is_some_and(|(block, _)| block == *node)
+        }
         // The parser keeps an assertion item's label on the assertion
         // node itself. A procedural assertion has its label on the STMT.
         CONCURRENT_ASSERTION | IMMEDIATE_ASSERTION => node.child_node(NAME).is_some(),

@@ -774,7 +774,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - Named blocks are scopes and names;
 - the label of a statement is a name, and a statement with a label is read once, in the block the label names (§9.3.5);
-- the statements of an assertion item's action blocks are read as those of a procedure are. A labelled assertion item opens a scope for the assertion and its actions, so a hierarchical name reaches an action block through the assertion label. In an unlabelled assertion item, the action blocks and labels belong to the surrounding scope (§9.3.5, §16.3, §16.14). Icarus Verilog 13.0 reads no concurrent or deferred assertion item;
+- a labelled assertion item opens a scope for the assertion and its actions. A hierarchical name reaches a concurrent assertion's named action block through the assertion label. In an unlabelled item, the action blocks and labels belong to the surrounding scope (§9.3.5, §16.3, §16.14). For a deferred assertion, the resolver reads the arguments of the action's subroutine call (§16.4). Icarus Verilog 13.0 reads no concurrent or deferred assertion item;
+- each `randsequence` production code block keeps its labels local, including in an assertion action (§18.17). Separate productions can reuse a label, and a hierarchical name from outside the code block cannot reach it;
 - the header of a `for` and a `foreach` declare their variables for the body;
 - a `for` that declares no variable opens no scope, and the names of its header and of its statement are resolved where it is written (§12.7.1, §23.9).
 
@@ -790,6 +791,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::the_names_in_an_action_block_of_an_assertion_item_are_resolved`
 - `tests/name_resolution.rs::a_block_in_an_action_block_of_an_assertion_item_is_a_scope_and_a_name`
 - `tests/name_resolution.rs::a_labelled_assertion_item_owns_the_scopes_of_its_actions`
+- `tests/name_resolution.rs::randsequence_code_blocks_keep_their_labels_local`
 - `tests/name_resolution.rs::a_for_loop_header_declares_its_variables_for_its_body`
 - `tests/name_resolution.rs::the_names_of_a_for_loop_that_declares_no_variable_are_resolved`
 

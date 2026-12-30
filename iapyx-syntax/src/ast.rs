@@ -1129,15 +1129,16 @@ impl Stmt {
     }
 }
 
-/// The scope `node` opens, when it is a statement or a loop that opens one,
-/// as the node whose names the scope holds and the name of its block.
+/// The scope `node` opens, as the node whose names the scope holds and the
+/// name of its block.
 ///
 /// A block with a name opens a scope, and one without a name opens one only
 /// where it declares something (IEEE 1800 §9.3.4). A label before any other
 /// statement names a block around it (§9.3.5), whose node is the statement
 /// itself. A `for` whose header declares its variable and a `foreach` open a
 /// scope without a name, the latter also where it names no loop variable
-/// (§12.7.1, §12.7.3).
+/// (§12.7.1, §12.7.3). The braces of a `randsequence` production enclose
+/// a code block with a scope of its own (§18.17).
 pub fn opened_scope(node: &SyntaxNode) -> Option<(SyntaxNode, Option<SyntaxNode>)> {
     match node.kind() {
         STMT => {
@@ -1151,6 +1152,7 @@ pub fn opened_scope(node: &SyntaxNode) -> Option<(SyntaxNode, Option<SyntaxNode>
             Some((node.clone(), None))
         }
         FOREACH_STMT => Some((node.clone(), None)),
+        PRODUCTION_ITEM if has_direct_token(node, LBRACE) => Some((node.clone(), None)),
         _ => None,
     }
 }

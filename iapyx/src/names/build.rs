@@ -3419,6 +3419,10 @@ impl Builder {
             let scope = *scope;
             // The scope the children of `child` are read in, with `child`.
             let next = match child.kind() {
+                PRODUCTION_ITEM if opens_scope(&child) => {
+                    let inner = self.declare_statement_block(scope, file, &child, None);
+                    Some((inner, child))
+                }
                 FOR_STMT if !opens_scope(&child) => Some((scope, child)),
                 FOR_STMT | FOREACH_STMT => {
                     let inner = self.new_scope(

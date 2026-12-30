@@ -341,10 +341,7 @@ fn the_names_in_an_action_block_of_an_assertion_item_are_resolved() {
         "assert property (@(posedge c) a)",
         "assume property (@(posedge c) a)",
         "cover property (@(posedge c) a)",
-        "assert #0 (a)",
-        "assert final (a)",
         "p: assert property (@(posedge c) a)",
-        "p: assert #0 (a)",
     ] {
         for action in [
             "begin b = zz; end",
@@ -368,18 +365,25 @@ fn the_names_in_an_action_block_of_an_assertion_item_are_resolved() {
         ),
         &["`zz` is not declared"],
     );
-    reports(
-        &resolve(
-            "module top; bit b;\n\
-             p: assert #0 (condition) b = value;\n\
-             endmodule\n",
-        ),
-        &["`condition` is not declared", "`value` is not declared"],
-    );
+    // A nonempty deferred action is a subroutine call (IEEE 1800 §16.4).
+    for delay in ["#0", "final"] {
+        one_error(
+            &resolve(&format!(
+                "module top(input bit a); assert {delay} (a) $display(zz); endmodule\n"
+            )),
+            &["`zz` is not declared"],
+        );
+        reports(
+            &resolve(&format!(
+                "module top; p: assert {delay} (condition) $display(value); endmodule\n"
+            )),
+            &["`condition` is not declared", "`value` is not declared"],
+        );
+    }
 }
 
-/// A block in an action block of an assertion item is a name of the scope
-/// the assertion is written in (IEEE 1800 §9.3.4, §9.3.5, §23.6).
+/// An unlabelled assertion item declares its action blocks in the surrounding
+/// scope (IEEE 1800 §9.3.4, §9.3.5, §23.6).
 #[test]
 fn a_block_in_an_action_block_of_an_assertion_item_is_a_scope_and_a_name() {
     clean(&resolve(
@@ -401,20 +405,26 @@ fn a_block_in_an_action_block_of_an_assertion_item_is_a_scope_and_a_name() {
 
 #[test]
 fn a_labelled_assertion_item_owns_the_scopes_of_its_actions() {
-    for assertion in ["assert property (@(posedge c) a)", "assert #0 (a)"] {
-        let program = |read| {
-            resolve(&format!(
-                "module top; logic c, a, b;\n\
-                 first: {assertion} begin : n int v; v = 1; end else fail: b = 0;\n\
-                 second: {assertion} begin : n int v; v = 2; end\n\
-                 initial begin {read} end\n\
-                 endmodule\n",
-            ))
-        };
-        clean(&program(
-            "b = top.first.n.v + top.second.n.v; disable top.first.fail;",
-        ));
-        one_error(&program("b = top.n.v;"), &["`n` is not declared"]);
+    let program = |read| {
+        resolve(&format!(
+            "module top; logic c, a, b;\n\
+             first: assert property (@(posedge c) a) begin : n int v; v = 1; end else fail: b = 0;\n\
+             second: assert property (@(posedge c) a) begin : n int v; v = 2; end\n\
+             initial begin {read} end\n\
+             endmodule\n",
+        ))
+    };
+    clean(&program(
+        "b = top.first.n.v + top.second.n.v; disable top.first.fail;",
+    ));
+    one_error(&program("b = top.n.v;"), &["`n` is not declared"]);
+    for delay in ["#0", "final"] {
+        clean(&resolve(&format!(
+            "module top(input bit a);\n\
+             p: assert {delay} (a) $display(a);\n\
+             initial $assertoff(0, top.p);\n\
+             endmodule\n",
+        )));
     }
     clean(&resolve(concat!(
         "module top(input logic c, a);\n",
@@ -424,6 +434,44 @@ fn a_labelled_assertion_item_owns_the_scopes_of_its_actions() {
         "  initial $display(top.g.p.n.v);\n",
         "endmodule\n",
     )));
+}
+
+/// The braces of a randsequence production enclose a code block (IEEE 1800
+/// §18.17). Its labels are local even in an assertion action.
+#[test]
+fn randsequence_code_blocks_keep_their_labels_local() {
+    clean(&resolve(concat!(
+        "module top(input bit c);\n",
+        "  assert property (@(posedge c) 1'b1)\n",
+        "    randsequence ()\n",
+        "      first  : { begin : n $display(1); end };\n",
+        "      second : { begin : n $display(2); end };\n",
+        "    endsequence\n",
+        "endmodule\n",
+    )));
+    one_error(
+        &resolve(concat!(
+            "module top(input bit c);\n",
+            "  ap: assert property (@(posedge c) 1'b1)\n",
+            "    randsequence ()\n",
+            "      first : { begin : n int v; v = 1; end };\n",
+            "    endsequence\n",
+            "  initial $display(top.ap.n.v);\n",
+            "endmodule\n",
+        )),
+        &["`n` is not declared", "top.ap.n.v"],
+    );
+    one_error(
+        &resolve(concat!(
+            "module top(input bit c);\n",
+            "  ap: assert property (@(posedge c) 1'b1)\n",
+            "    randsequence ()\n",
+            "      first : { begin : n $display(zz); end };\n",
+            "    endsequence\n",
+            "endmodule\n",
+        )),
+        &["`zz` is not declared"],
+    );
 }
 
 #[test]

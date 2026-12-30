@@ -20519,11 +20519,41 @@ fn an_action_block_of_an_assertion_item_is_read_as_verilator_reads_it() {
             },
             Typed {
                 name: "an_undeclared_name_in_a_deferred_action",
-                program: "module top; logic a, b; \
-                          assert #0 (a) begin b = zz; end endmodule\n",
+                program: "module top(input bit a); \
+                          assert #0 (a) $display(zz); endmodule\n",
                 iverilog: "Deferred assertions are not supported",
                 verilator: "Can't find definition of variable: 'zz'",
                 ours: &["`zz` is not declared"],
+            },
+            Typed {
+                name: "a_labelled_deferred_assertion",
+                program: "module top(input bit a); \
+                          p: assert #0 (a) $display(a); \
+                          initial $assertoff(0, top.p); endmodule\n",
+                iverilog: "Deferred assertions are not supported",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "separate_productions_reuse_a_block_label",
+                program: "module top(input bit c); \
+                          assert property (@(posedge c) 1'b1) randsequence () \
+                          first : { begin : n $display(1); end }; \
+                          second : { begin : n $display(2); end }; \
+                          endsequence endmodule\n",
+                iverilog: "concurrent_assertion_item not supported",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_block_inside_a_production_is_local",
+                program: "module top(input bit c); \
+                          ap: assert property (@(posedge c) 1'b1) randsequence () \
+                          first : { begin : n int v; v = 1; end }; \
+                          endsequence initial $display(top.ap.n.v); endmodule\n",
+                iverilog: "concurrent_assertion_item not supported",
+                verilator: "Can't find definition of 'n'",
+                ours: &["`n` is not declared in block `ap` (top.ap.n.v)"],
             },
             Typed {
                 name: "two_blocks_of_one_name",
