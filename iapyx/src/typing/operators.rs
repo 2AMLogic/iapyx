@@ -1839,13 +1839,11 @@ pub(super) fn operator_name(kind: SyntaxKind) -> &'static str {
     }
 }
 
-/// The operation of the step of a loop generate (IEEE 1800-2017 §27.4),
-/// `i += 1` or `i <<= 2`, over two integral or real values: as
-/// [`Evaluator::arithmetic`] and [`Evaluator::sized_by_left`] read the operands of
-/// the operator, each in its own type, with the result in the width of the
-/// wider one and the signedness of both (Table 11-21), converted to no
-/// type. `None` for a value of another kind, and after a diagnostic at
-/// `range`.
+/// Evaluates a compound loop generate step such as `i += 1` or `i <<= 2`
+/// (IEEE 1800-2017 §27.4). [`Evaluator::arithmetic`] sizes arithmetic and
+/// bitwise results, and [`Evaluator::sized_by_left`] sizes shifts
+/// (Table 11-21). Returns the value before assignment conversion, or
+/// `None` after a diagnostic at `range` for invalid operands.
 pub(crate) fn compound_step(
     diags: &mut Diagnostics,
     kind: SyntaxKind,
