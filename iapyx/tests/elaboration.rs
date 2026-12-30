@@ -28931,6 +28931,23 @@ fn anonymous_block_paths_skip_explicit_names_in_the_enclosing_scope() {
     }
 }
 
+/// A body lowered with its scope and one first reached through a hierarchy
+/// number their anonymous blocks alike, skipping an implicit net's name.
+#[test]
+fn anonymous_blocks_of_a_task_skip_an_implicit_net_by_either_call_route() {
+    for (local, hierarchical) in [("initial tk;", ""), ("", "initial u.tk;")] {
+        let found = systemverilog(&format!(
+            "module child;\n  assign unnamedblk1 = 1'b0;\n  \
+             task tk; begin int marker; marker = 1; end endtask\n  {local}\n\
+             endmodule\nmodule top;\n  child u();\n  {hierarchical}\nendmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let path = "top.u.tk.unnamedblk2.marker";
+        let marker = object(&found, path);
+        assert_eq!(found.design.object_path(marker), path);
+    }
+}
+
 /// The variables of two blocks without a name have distinct paths under the
 /// `unnamedblk<n>` segment of their block, and each is found by its path.
 #[test]
