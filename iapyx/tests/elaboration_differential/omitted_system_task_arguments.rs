@@ -16,17 +16,37 @@ const COMMON: (&str, &str) = (
 /// for it, where Icarus Verilog prints one.
 const LEADING: &str = "$display(,a); $display(,,a);";
 
-/// A list of arguments left out alone, which Verilator refuses.
-const ALONE: &str = "$display(,); $write(,); $display(\"|\");";
-
-/// A required operand left out, which elaboration and both references
-/// refuse: of a function, whether or not its value is read, and of a task.
-const REQUIRED: [(&str, &str); 5] = [
-    ("a = $signed(a,);", "function `$signed`"),
-    ("a = $clog2(,);", "function `$clog2`"),
-    ("a = $random(,);", "function `$random`"),
-    ("$clog2(,);", "function `$clog2`"),
-    ("$fdisplay(, \"abc\");", "task `$fdisplay`"),
+/// Each invalid call is the only one in its source. An unrelated rejection
+/// must not mask a reference starting to accept one of these forms.
+const INVALID: &[(&str, &str)] = &[
+    (
+        "a = $signed(a,);",
+        "an argument of the system function `$signed` cannot be left out",
+    ),
+    (
+        "a = $clog2(,);",
+        "an argument of the system function `$clog2` cannot be left out",
+    ),
+    (
+        "a = $random(,);",
+        "an argument of the system function `$random` cannot be left out",
+    ),
+    (
+        "$clog2(,);",
+        "an argument of the system function `$clog2` cannot be left out",
+    ),
+    (
+        "$fdisplay(, \"abc\");",
+        "an argument of the system task `$fdisplay` cannot be left out",
+    ),
+    (
+        "q = $countdrivers(, q);",
+        "an argument of the system function `$countdrivers` cannot be left out",
+    ),
+    (
+        "q = $fread(mem, fd, 0, 2,,);",
+        "`$fread` takes at most 4 arguments",
+    ),
 ];
 
 /// The generation of Icarus Verilog and the language of Verilator each
@@ -38,7 +58,7 @@ const LANGUAGES: [(Language, &str, &str); 2] = [
 
 fn program(statements: &str) -> String {
     format!(
-        "module top;\n  reg a;\n  initial begin\n    a = 1;\n    {statements}\n  end\nendmodule\n"
+        "module top;\n  reg a;\n  integer q, fd;\n  reg [7:0] mem[0:3];\n  initial begin\n    a = 1;\n    {statements}\n  end\nendmodule\n"
     )
 }
 
@@ -50,7 +70,8 @@ fn omitted_arguments_of_system_tasks_are_read_as_the_references_are_pinned() {
     for (statements, icarus, verilator) in [
         (COMMON.0, COMMON.1, Some(COMMON.1)),
         (LEADING, " 1\n  1\n", Some("1\n1\n")),
-        (ALONE, "  \n  |\n", None),
+        ("$display(,);", "  \n", None),
+        ("$write(,);", "  ", None),
     ] {
         let program = program(statements);
         index += 1;
@@ -88,7 +109,7 @@ fn omitted_arguments_of_system_tasks_are_read_as_the_references_are_pinned() {
             }
         }
     }
-    for (statement, callee) in REQUIRED {
+    for &(statement, message) in INVALID {
         let program = program(statement);
         index += 1;
         let source = work.path().join(format!("case{index}.v"));
@@ -96,10 +117,7 @@ fn omitted_arguments_of_system_tasks_are_read_as_the_references_are_pinned() {
         for (language, generation, standard) in LANGUAGES {
             let errors = errors_without_notes(&program, language).unwrap();
             assert_eq!(errors.len(), 1, "{statement}: {errors:?}");
-            assert_eq!(
-                errors[0].1,
-                format!("an argument of the system {callee} cannot be left out")
-            );
+            assert_eq!(errors[0].1, message, "{statement}");
             for (simulator, _, version) in &references {
                 let ran = if *simulator == "iverilog" {
                     run_iverilog_as(generation, &source, work.path(), index)

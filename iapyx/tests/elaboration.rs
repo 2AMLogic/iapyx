@@ -37762,9 +37762,16 @@ fn an_argument_a_system_task_leaves_out_holds_its_place() {
             ]
         );
     }
-    // One error at the call: for a function, whether or not its value is
-    // read, for a task that lacks an operand it requires, and for a task
-    // called as a value the task's own error alone.
+}
+
+#[test]
+fn system_calls_check_required_and_optional_argument_slots() {
+    let program = |statement: &str| {
+        format!(
+            "module top;\n  reg a;\n  wire n = 1'b1;\n  reg [7:0] mem [0:3];\n  integer q, fd;\n  \
+             initial {statement}\nendmodule\n"
+        )
+    };
     for (statement, message) in [
         (
             "q = $signed(a,);",
@@ -37777,6 +37784,55 @@ fn an_argument_a_system_task_leaves_out_holds_its_place() {
         (
             "q = $fread(mem, , , 2);",
             "an argument of the system function `$fread` cannot be left out",
+        ),
+        (
+            "q = $countdrivers();",
+            "`$countdrivers` takes 1 to 6 arguments, found 0",
+        ),
+        (
+            "$countdrivers;",
+            "`$countdrivers` takes 1 to 6 arguments, found 0",
+        ),
+        (
+            "q = $countdrivers;",
+            "`$countdrivers` takes 1 to 6 arguments, found 0",
+        ),
+        (
+            "q = $countdrivers(n,,q);",
+            "an argument of the system function `$countdrivers` cannot be left out",
+        ),
+        (
+            "q = $countdrivers(n,q,q,q,q,q,);",
+            "`$countdrivers` takes at most 6 arguments",
+        ),
+        (
+            "$dumpports(top,,\"a.vcd\");",
+            "an argument of the system task `$dumpports` cannot be left out",
+        ),
+        (
+            "$assertcontrol(1,0,0,0,);",
+            "an argument of the system task `$assertcontrol` cannot be left out",
+        ),
+        (
+            "q = $countdrivers(, q);",
+            "an argument of the system function `$countdrivers` cannot be left out",
+        ),
+        (
+            "$countdrivers(, q);",
+            "an argument of the system function `$countdrivers` cannot be left out",
+        ),
+        (
+            "q = $fread(mem, fd, 0, 2,,);",
+            "`$fread` takes at most 4 arguments",
+        ),
+        (
+            "q = $fread(mem, fd, , 2, 0);",
+            "`$fread` takes at most 4 arguments",
+        ),
+        ("q = $past(a,,,,);", "`$past` takes at most 4 arguments"),
+        (
+            "$sdf_annotate(\"a.sdf\",,,,,,,);",
+            "`$sdf_annotate` takes at most 7 arguments",
         ),
         (
             "$fdisplay(, \"abc\");",
@@ -37795,10 +37851,7 @@ fn an_argument_a_system_task_leaves_out_holds_its_place() {
             "`$display` is a system task and cannot be called in an expression",
         ),
     ] {
-        let program = format!(
-            "module top;\n  reg a;\n  reg [7:0] mem [0:3];\n  integer q;\n  \
-             initial {statement}\nendmodule\n"
-        );
+        let program = program(statement);
         for found in [plain(&program), systemverilog(&program)] {
             let errors = problems(&found, Severity::Error);
             assert_eq!(errors.len(), 1, "{statement}: {}", found.render());
@@ -37807,15 +37860,21 @@ fn an_argument_a_system_task_leaves_out_holds_its_place() {
     }
     // An operand a callee does not require can be left out.
     for statement in [
-        "q = $fread(mem, q, , 2);",
-        "$fread(mem, q, , 2);",
+        "q = $countdrivers(n);",
+        "q = $countdrivers(n,q,q,q,q,q);",
+        "$dumpports(,\"a.vcd\");",
+        "$assertcontrol(1,,,0);",
+        "q = $fread(mem, fd, , 2);",
+        "q = $fread(mem, fd, 0,);",
+        "q = $past(a,,,);",
+        "$sdf_annotate(\"a.sdf\",,,,,,);",
+        "$fread(mem, fd, , 2);",
         "$fdisplay(q, , a);",
         "$myfunc(, a);",
+        "$$countdrivers;",
+        "q = $myfunc(, q);",
     ] {
-        let program = format!(
-            "module top;\n  reg a;\n  reg [7:0] mem [0:3];\n  integer q;\n  \
-             initial {statement}\nendmodule\n"
-        );
+        let program = program(statement);
         for found in [plain(&program), systemverilog(&program)] {
             assert!(
                 problems(&found, Severity::Error).is_empty(),
