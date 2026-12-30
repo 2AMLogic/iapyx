@@ -355,8 +355,9 @@ fn a_part_select_of_a_clockvar_keeps_the_dimension_it_selects_from() {
             } else {
                 format!("{statement}{select} <= 1;")
             };
-            let program =
-                format!("module top;{DECLARATIONS}\n  logic x;\n  initial {assignment}\nendmodule\n");
+            let program = format!(
+                "module top;{DECLARATIONS}\n  logic x;\n  initial {assignment}\nendmodule\n"
+            );
             check_binding(
                 &program,
                 excess,
