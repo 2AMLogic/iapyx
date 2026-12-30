@@ -87,6 +87,23 @@ impl SourceFile {
     }
 }
 
+impl Diagnostic {
+    /// Carries a parser diagnostic into the design with its byte range in `unit`.
+    pub fn from_syntax(unit: u32, found: &iapyx_syntax::Diagnostic) -> Self {
+        let (start, end) = found.range.as_usize();
+        let mut diagnostic = Self::error(
+            Code::Syntax,
+            Loc::new(unit, start, end),
+            found.message.clone(),
+        );
+        diagnostic.severity = match found.severity {
+            iapyx_syntax::Severity::Error => Severity::Error,
+            iapyx_syntax::Severity::Warning => Severity::Warning,
+        };
+        diagnostic
+    }
+}
+
 /// A design and everything elaboration found about it.
 #[derive(Debug)]
 pub struct Elaborated {
@@ -441,13 +458,7 @@ impl Elaborator<'_> {
                 if not_counted.contains(&found.range) {
                     continue;
                 }
-                let mut diagnostic =
-                    Diagnostic::error(Code::Syntax, self.range(found.range), found.message.clone());
-                diagnostic.severity = match found.severity {
-                    iapyx_syntax::Severity::Error => Severity::Error,
-                    iapyx_syntax::Severity::Warning => Severity::Warning,
-                };
-                self.report(diagnostic);
+                self.report(Diagnostic::from_syntax(self.unit, found));
             }
             let nettypes = self.collect_default_nettypes(&root);
             self.default_nettypes.push(nettypes);

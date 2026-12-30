@@ -18,7 +18,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use iapyx::design::{
-    Code, Const, Construct, DefKind, Design, Diagnostic, Dim, InstanceId, Loc, ObjKind, Object,
+    Code, Const, Construct, DefKind, Design, Diagnostic, Dim, InstanceId, ObjKind, Object,
     ObjectId, ParameterOrigin, ProcessKind, ScopeId, Severity, SourceUnit, Sources, SubroutineId,
     SubroutineKind,
 };
@@ -679,20 +679,6 @@ struct UnifiedDiagnostic {
     notes: Vec<UnifiedNote>,
 }
 
-fn syntax_diagnostic(unit: u32, found: &iapyx_syntax::Diagnostic) -> Diagnostic {
-    let (start, end) = found.range.as_usize();
-    let mut diagnostic = Diagnostic::error(
-        Code::Syntax,
-        Loc::new(unit, start, end),
-        found.message.clone(),
-    );
-    diagnostic.severity = match found.severity {
-        iapyx_syntax::Severity::Error => Severity::Error,
-        iapyx_syntax::Severity::Warning => Severity::Warning,
-    };
-    diagnostic
-}
-
 fn collect_preproc_diagnostics(
     diags: &[iapyx_preproc::Diagnostic],
     out: &mut Vec<UnifiedDiagnostic>,
@@ -1345,7 +1331,7 @@ pub fn run_workbench_json(stdin_json: &str) -> Result<String, String> {
         let syntax_diags: Vec<Diagnostic> = parse
             .diagnostics()
             .iter()
-            .map(|d| syntax_diagnostic(unit_id, d))
+            .map(|d| Diagnostic::from_syntax(unit_id, d))
             .collect();
         let has_syntax_errors = syntax_diags.iter().any(|d| d.severity == Severity::Error);
         collect_design_diagnostics("syntax", &syntax_diags, &sources, &mut unified_diags);
