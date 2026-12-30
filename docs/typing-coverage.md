@@ -1269,6 +1269,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 - Assignment patterns: a positional pattern in an initializer gives a fixed-size unpacked array or an unpacked struct one value per element or member, and a replication `N { ... }` in one the values of its list `N` times over;
 - a keyed pattern gives a fixed-size unpacked array the value of each `index: value` entry to the element its index names in the declared range, of the last matching `type: value` entry to every other element, and the value of a `default` entry to every element no other entry names, or an unpacked struct the value of each `member: value` entry to the member it names, of the last matching `type: value` entry to each member without a name key, and of a `default` entry to every other member, each in the member's declared type;
+- a pattern with an explicit type, such as `row_t'{1, 2}`, constructs that type wherever an expression is allowed. Its entries are converted before the enclosing assignment or call uses the result. A typedef, type parameter, integer atom or `type(expression)` can supply the type (§10.9, A.6.7.1);
 - a type key is written as a keyword, as the name of a type or as a name followed by dimensions, `T[1:0]`, and names the data type that `type ( T[1:0] )` names (§6.23);
 - a pattern written as the value of an entry has the type of the element or member the entry gives a value to, and gives it a value part by part as a positional, a keyed or a `default` entry does;
 - a packed struct takes the same patterns for its members, and a packed array, a vector and an integer atom type one value for each element of the first packed dimension or each bit of the atom (§6.3.2, §7.4.1), with the parts assembled into one packed value;
@@ -1283,11 +1284,12 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **What is not done**
 
-- a pattern that is `keyed` for a dynamic array or a queue, one for an associative array with `a data type as its key`, one whose `default` reaches into the elements of an associative array it does not take as a whole, a pattern for a `real`, an `enum`, a `scalar of one bit` or a `union`, and a pattern with `no type from its context`
+- a pattern that is `keyed` for a dynamic array or a queue, one for an associative array with `a data type as its key`, one whose `default` reaches into the elements of an associative array it does not take as a whole, a pattern for a `real`, an `enum`, a `scalar of one bit` or a `union`, and an unprefixed pattern with `no type from its context`
 
 **Implemented by**
 
 - `assign_pattern`
+- `typed_pattern`
 - `pattern_value`
 - `placed_values`
 - `replication_count`
@@ -1310,6 +1312,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **Tests**
 
+- `tests/typing_sv.rs::explicitly_typed_assignment_patterns_supply_their_own_context`
+- `tests/typing_sv.rs::explicitly_typed_assignment_pattern_errors_locate_the_type_or_value`
+- `tests/typing_differential.rs::explicitly_typed_assignment_patterns_against_verilator`
 - `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`
 - `tests/typing_sv.rs::replicated_assignment_patterns_of_array_constants`
 - `tests/typing_sv.rs::replicated_assignment_patterns_of_struct_constants`
@@ -3160,6 +3165,20 @@ crate reads the value `n` has at the call. A count with an `x` aborts it
 standard in `tests/typing_sv.rs` alone. The typing evaluator also reads a replicated pattern in an
 instance's array parameter override, in the declared type of the parameter
 and the scope of the parent instance.
+
+### Assignment patterns with an explicit type
+
+IEEE 1800-2017 §10.9 and Annex A.6.7.1 allow the expression to specify the
+pattern's type. Icarus Verilog 13.0 rejects `pair_t'{1, 2}` at parse time.
+Verilator 5.054 accepts the prefix. For an inferred packed struct parameter
+`localparam P = pair_t'{1, 2};`, Verilator rejects the member read `P.a`.
+The typing evaluator retains the struct type. The differential compares the
+packed value of `P` and reads the fields through an explicitly declared
+`pair_t` parameter. It also records a signing difference. In
+`localparam int WIDE = byte'{default: 1'b1};`, the typing evaluator
+sign-extends the signed byte to −1 (§6.11.3, §10.9). Verilator
+zero-extends the eight bits to 255. Module typedef elaboration is tracked
+separately in #178.
 
 ### A pattern for a packed value
 

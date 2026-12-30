@@ -3421,9 +3421,38 @@ fn a_scoped_type_key_and_a_unit_scoped_index_keep_their_node_kinds() {
 }
 
 #[test]
+fn explicit_assignment_pattern_types_are_distinct_from_casts() {
+    for prefix in [
+        "row_t",
+        "pkg::row_t",
+        "$unit::row_t",
+        "C#(int)::row_t",
+        "int",
+        "type(x[0])",
+    ] {
+        let source = format!("module m; localparam P = {prefix} '{{default: 1}}; endmodule");
+        let parsed = ok(&source);
+        let typed = ast::TypedAssignPattern::from_syntax(node(&parsed, TYPED_ASSIGN_PATTERN));
+        assert_eq!(typed.data_type().unwrap().text(), prefix);
+        assert_eq!(typed.pattern().unwrap().items().count(), 1);
+        assert!(parsed.syntax().descendant(CAST_EXPR).is_none());
+    }
+    let cast = ok("module m; localparam P = byte'(3); endmodule");
+    assert!(cast.syntax().descendant(CAST_EXPR).is_some());
+    assert!(cast.syntax().descendant(TYPED_ASSIGN_PATTERN).is_none());
+    assert!(!parse("module m; localparam P = T'{1}; endmodule").is_ok());
+
+    for invalid in ["4", "signed", "make()", "a[1]", "real"] {
+        let source = format!("module m; localparam P = {invalid}'{{1}}; endmodule");
+        assert!(!round_trip(&source).is_ok(), "{source}");
+    }
+}
+
+#[test]
 fn assignment_patterns_use_one_key_form_in_every_context() {
     for (declaration, entry) in [
         ("localparam P = '{1, default: 0};", "default: 0"),
+        ("localparam P = byte'{1, default: 0};", "default: 0"),
         ("localparam real P = '{default: 0, 1};", "1"),
         ("localparam int A[2] = '{0: '{1}, 2};", "2"),
         ("localparam int A[2] = '{int: '{1}, 2};", "2"),

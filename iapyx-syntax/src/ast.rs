@@ -479,6 +479,7 @@ pub enum ExprKind {
     Inside(InsideExpr),
     Matches(MatchesExpr),
     Pattern(AssignPattern),
+    TypedPattern(TypedAssignPattern),
     Streaming(StreamConcat),
     Cast(CastExpr),
     Type(TypeExpr),
@@ -522,6 +523,7 @@ impl ExprKind {
             ExprKind::Inside(node) => node.syntax(),
             ExprKind::Matches(node) => node.syntax(),
             ExprKind::Pattern(node) => node.syntax(),
+            ExprKind::TypedPattern(node) => node.syntax(),
             ExprKind::Streaming(node) => node.syntax(),
             ExprKind::Cast(node) => node.syntax(),
             ExprKind::Type(node) => node.syntax(),
@@ -579,6 +581,7 @@ pub fn expr_kind(node: SyntaxNode) -> Option<ExprKind> {
         INSIDE_EXPR => ExprKind::Inside(InsideExpr::from_syntax(node)),
         MATCHES_EXPR => ExprKind::Matches(MatchesExpr::from_syntax(node)),
         ASSIGN_PATTERN => ExprKind::Pattern(AssignPattern::from_syntax(node)),
+        TYPED_ASSIGN_PATTERN => ExprKind::TypedPattern(TypedAssignPattern::from_syntax(node)),
         STREAM_CONCAT => ExprKind::Streaming(StreamConcat::from_syntax(node)),
         CAST_EXPR => ExprKind::Cast(CastExpr::from_syntax(node)),
         TYPE_EXPR => ExprKind::Type(TypeExpr::from_syntax(node)),
@@ -3290,6 +3293,10 @@ node_type!(
     AssignPattern = ASSIGN_PATTERN
 );
 node_type!(
+    /// An assignment pattern with an explicit type (§10.9).
+    TypedAssignPattern = TYPED_ASSIGN_PATTERN
+);
+node_type!(
     /// One element of an assignment pattern, with its optional key.
     PatternItem = PATTERN_ITEM
 );
@@ -3872,6 +3879,20 @@ impl PostfixExpr {
     /// The operator: `++` or `--`.
     pub fn operator(&self) -> Option<&str> {
         direct_token_text(&self.0, &[PLUS2, DASH2])
+    }
+}
+
+impl TypedAssignPattern {
+    /// The type before the apostrophe.
+    pub fn data_type(&self) -> Option<SyntaxNode> {
+        self.0.child_node(DATA_TYPE)
+    }
+
+    /// The pattern that takes this type.
+    pub fn pattern(&self) -> Option<AssignPattern> {
+        self.0
+            .child_node(ASSIGN_PATTERN)
+            .and_then(AssignPattern::cast)
     }
 }
 

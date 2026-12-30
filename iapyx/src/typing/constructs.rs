@@ -153,6 +153,26 @@ impl Evaluator<'_> {
         self.argument(argument, Context::of_target(target), want)
     }
 
+    /// An explicitly typed pattern is a self-determined expression (§10.9).
+    /// Its entries take their types from the prefix even in a wider assignment.
+    pub(super) fn typed_pattern(
+        &mut self,
+        typed: &ast::TypedAssignPattern,
+        want: bool,
+    ) -> Evaluated {
+        let (Some(written), Some(pattern)) = (typed.data_type(), typed.pattern()) else {
+            return self.error(
+                typed.syntax().text_range(),
+                "expected a type and an assignment pattern",
+            );
+        };
+        let ty = self.data_type(&written);
+        if ty == DataType::Error {
+            return Self::poison();
+        }
+        self.evaluate_pattern(&pattern, Some(&ty), want, PatternOrigin::Expression)
+    }
+
     /// A cast `type'(expression)`: the operand is self-determined and its
     /// value is converted to the type (IEEE 1800-2017 §6.24; Table 11-21:
     /// `L(casting_type)`).
@@ -783,6 +803,21 @@ impl Evaluator<'_> {
         Evaluated::new(ty.clone(), Some(Value::Array(values)))
     }
 
+    /// Only a pattern initialized directly by a parameter declaration inherits
+    /// that declaration's element conversions and width allowance.
+    pub(super) fn evaluate_pattern(
+        &mut self,
+        pattern: &ast::AssignPattern,
+        target: Option<&DataType>,
+        want: bool,
+        origin: PatternOrigin,
+    ) -> Evaluated {
+        let previous = std::mem::replace(&mut self.pattern_origin, origin);
+        let value = self.assign_pattern(pattern, target, want);
+        self.pattern_origin = previous;
+        value
+    }
+
     /// An assignment pattern `'{ ... }`, typed by the target an
     /// assignment-like context gives it: an initializer, or the element or
     /// member an entry of a pattern gives a value to (IEEE 1800-2017 §10.9).
@@ -807,7 +842,7 @@ impl Evaluator<'_> {
     /// entry (§7.8), and the empty pattern. A pattern for a value of
     /// another type, and the other forms of pattern, are reported as
     /// unsupported where they are written.
-    pub(crate) fn assign_pattern(
+    fn assign_pattern(
         &mut self,
         pattern: &ast::AssignPattern,
         target: Option<&DataType>,

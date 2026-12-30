@@ -1892,6 +1892,7 @@ impl<'s> Parser<'s> {
     /// token opens one.
     pub(super) fn sv_primary(&mut self) -> bool {
         match self.kind() {
+            _ if self.at_pattern_type() => self.typed_assign_pattern(),
             APOSTROPHE => self.assign_pattern(false),
             KW_type if self.nth(1) == LPAREN => self.type_expr(),
             KW_new if self.nth(1) == LBRACKET => self.dynamic_array_new(ERROR),
@@ -1998,6 +1999,38 @@ impl<'s> Parser<'s> {
         if self.at_expr_start() {
             self.expr();
         }
+        self.complete(mark);
+    }
+
+    /// The optional type of an assignment pattern (IEEE 1800-2017 A.6.7.1).
+    /// Only a type name, integer atom or type reference can precede the brace
+    /// form. A parenthesis after the apostrophe belongs to a cast.
+    fn at_pattern_type(&self) -> bool {
+        let end = match self.kind() {
+            kind if kind.is_integer_atom_type() => 1,
+            KW_type if self.nth(1) == LPAREN => self.after_balanced_parens(1),
+            IDENT | ESCAPED_IDENT | SYSTEM_IDENT if matches!(self.nth(1), COLON2 | HASH) => {
+                let Some((end, false)) = self.after_type_path() else {
+                    return false;
+                };
+                end
+            }
+            IDENT | ESCAPED_IDENT => 1,
+            _ => return false,
+        };
+        self.nth(end) == APOSTROPHE && self.nth(end + 1) == LBRACE
+    }
+
+    fn typed_assign_pattern(&mut self) {
+        let mark = self.start(TYPED_ASSIGN_PATTERN);
+        if self.kind().is_integer_atom_type() {
+            let ty = self.start(DATA_TYPE);
+            self.bump();
+            self.complete(ty);
+        } else {
+            self.sv_data_type();
+        }
+        self.assign_pattern(false);
         self.complete(mark);
     }
 

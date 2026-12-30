@@ -6633,6 +6633,24 @@ fn type_array_and_string_parameters_are_read_into_the_design() {
     assert_eq!(parameter("top.n.T").1, ParameterOrigin::Default);
 }
 
+/// The type prefix of a pattern in a parameter default resolves in each
+/// instance (§6.20.3, §10.9), before generate selection.
+#[test]
+fn typed_pattern_defaults_follow_instance_type_overrides() {
+    let found = systemverilog(
+        "module leaf #(parameter type T = byte, parameter int P = T'{default: 1'b1}) ();
+           if (P == -1) begin : negative wire v; end
+           if (P == 15) begin : positive wire v; end
+         endmodule
+         module top; leaf a(); leaf #(.T(bit [3:0])) b(); endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    object(&found, "top.a.negative.v");
+    object(&found, "top.b.positive.v");
+    assert!(found.design.find("top.a.positive.v").is_none());
+    assert!(found.design.find("top.b.negative.v").is_none());
+}
+
 /// A data type in the parentheses of a named override, `.T(bit [3:0])`,
 /// stands in place of the expression as a positional one does
 /// (IEEE 1800-2017 §6.20.3, §23.10). An expression below the data type is

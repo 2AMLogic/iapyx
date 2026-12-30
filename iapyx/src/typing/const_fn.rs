@@ -2826,8 +2826,8 @@ impl Frame<'_> {
         Ok(())
     }
 
-    /// A call supplies its own formal types. Check its pattern arguments even
-    /// when another operand prevents typing the enclosing expression on its own.
+    /// An explicit type or a call's formal supplies a pattern's target even
+    /// when the enclosing expression cannot be typed on its own.
     fn check_expression_type(
         &self,
         evaluator: &mut Evaluator<'_>,
@@ -2843,25 +2843,26 @@ impl Frame<'_> {
         {
             return;
         }
-        let mut check_calls_only = mode == FrameMode::CheckDeclarations;
-        let mut calls = Vec::new();
+        let mut check_parts_only = mode == FrameMode::CheckDeclarations;
+        let mut parts = Vec::new();
         let mut pending = vec![expression.clone()];
         while let Some(node) = pending.pop() {
-            if let Some(call) = ast::Call::cast(node.clone()) {
-                calls.push(call);
+            // These expressions supply the types of their own pattern entries.
+            // Checking the outer call or typed pattern also checks its arguments.
+            if matches!(node.kind(), TYPED_ASSIGN_PATTERN | CALL) {
+                parts.push(node);
                 continue;
             }
-            check_calls_only |= matches!(
+            check_parts_only |= matches!(
                 node.kind(),
                 ASSIGN_PATTERN | TYPE_EXPR | PATTERN_ITEM | NEW_EXPR
             );
             pending.extend(node.children());
         }
-        if check_calls_only {
-            // Calls within an argument are checked by the outer call.
-            for call in calls.into_iter().rev() {
-                if call.syntax().descendant(ASSIGN_PATTERN).is_some() {
-                    self.read_for_check(evaluator, mode, |inner| inner.call(&call, false));
+        if check_parts_only {
+            for part in parts.into_iter().rev() {
+                if part.descendant(ASSIGN_PATTERN).is_some() {
+                    self.read_for_check(evaluator, mode, |inner| inner.eval(&part, SELF, false));
                 }
             }
             self.check_bare_writes(evaluator, expression);

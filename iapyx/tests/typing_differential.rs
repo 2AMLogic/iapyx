@@ -3128,6 +3128,55 @@ fn ascending_vector_patterns_match_icarus_verilog() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+#[test]
+fn explicitly_typed_assignment_patterns_against_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog does not parse explicitly typed patterns",
+    ) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "typedef struct packed { logic [3:0] a, b; } pair_t;
+            typedef byte row_t[2];
+            localparam P = pair_t'{b: 4'hc, a: 4'h3};
+            localparam pair_t FIELDS = P;
+            row_t row;
+            localparam row_t R = type(row)'{1, -2};
+            localparam int WIDE = byte'{default: 1'b1};",
+        functions: "function automatic int sum(input row_t r); return r[0] + r[1]; endfunction",
+    };
+    let cases = cases_of(&[
+        "P",
+        "FIELDS.a",
+        "FIELDS.b",
+        "R[1]",
+        "sum(row_t'{7, 8})",
+        "WIDE",
+    ]);
+    let source = module(&fixture, &cases);
+    let dir = Scratch::new("iapyx-typing-differential", "typed-patterns");
+    let output = run_verilator(&dir, "typed_patterns", &source);
+    let (widened, common) = cases.split_last().unwrap();
+    let (mismatches, count) = compare("verilator", &fixture, common, &source, &output, true);
+    assert_eq!(count, common.len());
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+
+    // The prefix is the expression's type (§10.9). A byte is signed
+    // (§6.11.3), but Verilator 5.054 zero-extends its pattern to 255.
+    let seen = parse_output(&output);
+    assert_eq!(
+        seen[&widened.id],
+        format!("32 0 {0:032b} 12 {0:012b} 20 {0:020b}", 255)
+    );
+    let (scope, _, _) = read_module(&source, fixture.language);
+    assert_eq!(
+        scope.get("WIDE").unwrap().value().unwrap().to_i128(),
+        Some(-1)
+    );
+}
+
 /// The assignment patterns for a packed value that Verilator 5.054 alone
 /// reads (IEEE 1800-2017 §10.9): a replication, a name key, a `default` and
 /// an index key, a packed array, an integer atom type, and a pattern for a

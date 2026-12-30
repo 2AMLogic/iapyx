@@ -3872,6 +3872,77 @@ fn unpacked_arrays_keep_their_element_and_dimensions() {
 
 // ---- assignment patterns (§10.9) ---------------------------------------------------
 
+#[test]
+fn explicitly_typed_assignment_patterns_supply_their_own_context() {
+    let scope = scope_of_sv_params(
+        "parameter type T = byte",
+        "",
+        "typedef struct packed { logic [3:0] hi, lo; } pair_t;
+         typedef byte row_t[3:4];
+         row_t runtime_row;
+         localparam P = pair_t'{lo: 4'h3, hi: 4'ha};
+         localparam R = type(runtime_row)'{4: 257, default: -2};
+         localparam T NEG = T'{default: 1'b1};
+         localparam int WIDE = byte'{default: 1'b1};
+         localparam int TOTAL = 100 + byte'{7: 1'b1, default: 1'b0};
+         localparam row_t NESTED[2] = '{row_t'{2, 3}, row_t'{4, 5}};
+         function automatic int sum(input row_t row); return row[3] + row[4]; endfunction
+         function automatic int f(input int n); return sum(row_t'{n, n + 1}); endfunction
+         function automatic int pop_sum();
+           int q[$] = '{5, 9, 3};
+           int result = sum(row_t'{q.pop_front(), q.pop_front()});
+           return 10 * result + q.size();
+         endfunction
+         localparam POP = pop_sum();
+         localparam RESULT = f(5);",
+    );
+    for (expr, expected) in [
+        ("P.hi", 10),
+        ("P.lo", 3),
+        ("R[3]", -2),
+        ("R[4]", 1),
+        ("NEG", -1),
+        ("WIDE", -1),
+        ("TOTAL", -28),
+        ("NESTED[1][4]", 5),
+        ("RESULT", 11),
+        ("POP", 141),
+    ] {
+        assert_eq!(eval_sv(&scope, expr).to_i128(), Some(expected), "{expr}");
+    }
+    assert_eq!(typed_sv(&scope, "R"), typed_sv(&scope, "runtime_row"));
+}
+
+#[test]
+fn explicitly_typed_assignment_pattern_errors_locate_the_type_or_value() {
+    for (body, at, message) in [
+        (
+            "localparam int P = missing_t'{1};",
+            "missing_t",
+            "not a type",
+        ),
+        ("localparam N = 8; localparam P = N'{1};", "N", "not a type"),
+        (
+            "typedef byte row_t[2]; localparam int P = row_t'{1, 2};",
+            "row_t'{1, 2}",
+            "target",
+        ),
+        (
+            "typedef byte row_t[2]; localparam P = row_t'{1};",
+            "'{1}",
+            "2 elements",
+        ),
+        (
+            "function automatic int f(); if (0) return byte'{1}; return 0; endfunction localparam P=f();",
+            "'{1}", "8 elements",
+        ),
+    ] {
+        let (actual, location) = one_diagnostic(body);
+        assert!(actual.contains(message), "{body}: {actual}");
+        assert_eq!(location, at, "{body}: {actual}");
+    }
+}
+
 /// A positional assignment pattern gives a constant of a fixed-size
 /// unpacked array type one value per element, in order from the left bound
 /// of the declared range whichever way it runs (IEEE 1800-2017 §10.9), and
@@ -16640,6 +16711,7 @@ fn inside_evaluates_its_selector_once_beside_a_string() {
     for (expr, expected) in [
         ("f() inside {S, S, S}", false),
         ("f() inside {S, [0:1], S}", true),
+        ("byte'{default: f()} inside {S, 16'h0}", true),
         ("((g() << 10) >> 10) inside {mark, 16'h7fff}", false),
         ("((g() << 10) >> 10) inside {16'h21, mark}", true),
         (r#"string'(f() + 8'h62) inside {S, ["a":"c"], S}"#, true),

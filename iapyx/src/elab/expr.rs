@@ -1330,7 +1330,7 @@ fn unread_expression(kind: SyntaxKind) -> (Section, &'static str) {
         MACRO_ITEM => (Section::Macros, "a text macro left unexpanded"),
         INSIDE_EXPR => (Section::SvExpressions, "an `inside` expression"),
         MATCHES_EXPR => (Section::SvExpressions, "a `matches` expression"),
-        ASSIGN_PATTERN => (Section::SvExpressions, "an assignment pattern"),
+        ASSIGN_PATTERN | TYPED_ASSIGN_PATTERN => (Section::SvExpressions, "an assignment pattern"),
         STREAM_CONCAT => (Section::SvExpressions, "a streaming concatenation"),
         CAST_EXPR => (Section::SvExpressions, "a cast"),
         TYPE_EXPR => (Section::SvExpressions, "a `type` expression"),

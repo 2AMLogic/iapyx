@@ -545,6 +545,7 @@ impl Evaluator<'_> {
         let context = match node.kind() {
             SyntaxKind::CALL
             | SyntaxKind::CAST_EXPR
+            | SyntaxKind::TYPED_ASSIGN_PATTERN
             | SyntaxKind::INSIDE_EXPR
             | SyntaxKind::STREAM_CONCAT => SELF,
             _ => ctx,
@@ -603,6 +604,7 @@ impl Evaluator<'_> {
             },
             Some(ExprKind::MinTypMax(min_typ_max)) => self.min_typ_max(min_typ_max, ctx, want),
             Some(ExprKind::Cast(cast)) => self.cast(cast, want),
+            Some(ExprKind::TypedPattern(typed)) => self.typed_pattern(typed, want),
             Some(ExprKind::Type(reference)) if self.in_type_reference => Evaluated {
                 is_type: true,
                 ..Evaluated::new(self.type_reference(reference.syntax()), None)
