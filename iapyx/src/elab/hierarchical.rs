@@ -23,7 +23,7 @@ use super::{plan, Ctx, Elaborator, LexicalDeclaration, NonValueName};
 use crate::design::{
     path_segments, ClockingDirection, ClockingId, ClockingVar, Code, DefKind, Design, Diagnostic,
     Edge, Element, ExprId, ExprKind, Found, InstanceId, Loc, LoopDimension, LoopVariable, ObjKind,
-    ObjectId, ScopeId, Section, StmtId, StmtKind, SubroutineId, SubroutineKind,
+    ObjectId, ScopeId, Section, Select, StmtId, StmtKind, SubroutineId, SubroutineKind,
 };
 use crate::typing::data_type::DataType;
 use crate::typing::scope::{hierarchical_name_error, identifier_key};
@@ -954,6 +954,16 @@ impl Elaborator<'_> {
                 elaborator.resolve_reference(&tree, reference);
             });
         }
+        for reference in &met {
+            if reference.selects.is_empty() {
+                continue;
+            }
+            if let ExprKind::Clockvar(var) = self.design().expr(reference.expr).kind {
+                self.in_scope_of(&tree, reference.scope, reference.held, |elaborator| {
+                    elaborator.check_clockvar_selects(reference, var);
+                });
+            }
+        }
         for (scope, held, check) in checks {
             self.in_scope_of(&tree, scope, held, |elaborator| elaborator.check(check));
         }
@@ -1387,6 +1397,42 @@ impl Elaborator<'_> {
         self.builder.set_clocking_event(reference.expr, block);
     }
 
+    /// A hierarchical binding may have been unresolved at the type query.
+    /// Count its indices from the resolved base type. A slice keeps its dimension.
+    fn clockvar_dimensions(&self, var: ClockingVar) -> Option<usize> {
+        let mut expr = self.design().clocking_signal(var).bound()?;
+        let mut indices = 0;
+        let ty = loop {
+            if let Some(ty) = self.binding_type(expr) {
+                break plan::elaborated_type(&ty)?;
+            }
+            let ExprKind::Select { base, select } = &self.design().expr(expr).kind else {
+                return None;
+            };
+            indices += usize::from(matches!(select, Select::Bit(_)));
+            expr = *base;
+        };
+        Self::value_select_dimensions(&ty)?.checked_sub(indices)
+    }
+
+    /// Check reads and drives once the clockvar's binding has resolved, even
+    /// when the use precedes the block that declares it.
+    fn check_clockvar_selects(&mut self, reference: &Reference, var: ClockingVar) {
+        let Some(count) = self.clockvar_dimensions(var) else {
+            return;
+        };
+        if let Some(&excess) = reference.selects.get(count) {
+            let name = reference_text(reference.root, &reference.segments);
+            self.error(
+                Code::Clocking,
+                excess,
+                format!(
+                    "no dimension left to select in clockvar `{name}` (IEEE 1800 §11.5.1, §14.3)"
+                ),
+            );
+        }
+    }
+
     /// A path that ends at a signal of a clocking block, `cb.q`, `u.cb.q`
     /// and `g.cb.q`: the clockvar, read where the expression stands or
     /// driven where a nonblocking assignment writes it (IEEE 1800 §14.3,
@@ -1397,19 +1443,6 @@ impl Elaborator<'_> {
         let signal = self.design().clocking_signal(var);
         let direction = signal.direction;
         let name = reference_text(reference.root, &reference.segments);
-        // Reads and drives select the dimensions of the sampled or driven object.
-        let dimensions = signal
-            .bound()
-            .and_then(|expr| self.expr_select_dimensions(expr));
-        if let Some(&excess) = dimensions.and_then(|count| reference.selects.get(count)) {
-            self.error(
-                Code::Clocking,
-                excess,
-                format!(
-                    "no dimension left to select in clockvar `{name}` (IEEE 1800 §11.5.1, §14.3)"
-                ),
-            );
-        }
         let loc = self.design().expr(reference.expr).loc;
         if let Some(DriveControl::Other(control)) = reference.drive_control {
             self.error(

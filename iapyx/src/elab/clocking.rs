@@ -19,7 +19,7 @@ use iapyx_syntax::{SyntaxElement, SyntaxNode};
 use std::collections::HashMap;
 
 use super::subroutine::later_of;
-use super::{Ctx, Elaborator, NonValueName};
+use super::{plan, Ctx, Elaborator, NonValueName};
 use crate::design::{
     ClockingBlock, ClockingDirection, ClockingId, ClockingSignal, ClockingSkew, Code, Edge, Expr,
     ExprId, ExprKind, InstanceId, Loc, ObjectId, Section, SkewDelay,
@@ -125,7 +125,24 @@ impl Elaborator<'_> {
                 let signal = self
                     .resolve(ctx, name, name_loc)
                     .map(|object| self.signal_reference(object, name_loc));
-                let default = written.value().map(|value| self.lower_expr(ctx, &value));
+                let default = written.value().map(|value| {
+                    let expr = self.lower_expr(ctx, &value);
+                    let site = plan::Site {
+                        reference: Some(self.loc(&value)),
+                        in_specparam: false,
+                        declaration: &|_| None,
+                    };
+                    if let Ok(ty) = plan::expression_type_resolved(
+                        self.hierarchy,
+                        ctx.plan_scope,
+                        &value,
+                        site,
+                        self.lowered(),
+                    ) {
+                        self.clocking_types.insert(expr, ty);
+                    }
+                    expr
+                });
                 signals.push(ClockingSignal {
                     name: name.to_owned(),
                     signal,

@@ -131,43 +131,94 @@ fn explicitly_bound_clockvars_have_the_dimensions_of_their_expression() {
                     format!("{path}.tap{select} <= 1;")
                 };
                 let program = format!("{module}\n  logic x;\n  initial {statement}\nendmodule\n");
-                let parsed = Language::SystemVerilog.parse(&program);
-                assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
-                let found = elaborate(vec![SourceFile::new("top.sv", parsed)], Some("top"));
-                if let Some(excess) = excess {
-                    let [error] = found.diagnostics.as_slice() else {
-                        panic!("{program}{}", found.render());
-                    };
-                    assert_eq!(error.code, Code::Clocking, "{}", found.render());
-                    let location = error.loc.expect("located select");
-                    assert_eq!(
-                        location.start as usize,
-                        program.rfind(excess).unwrap(),
-                        "{program}{}",
-                        found.render()
-                    );
-                } else {
-                    assert!(
-                        found.design.is_complete() && found.diagnostics.is_empty(),
-                        "{program}{}",
-                        found.render()
-                    );
-                }
-                fs::write(&source, &program).unwrap();
-                for (simulator, _, version) in &references {
-                    // Icarus Verilog refuses every clocking block.
-                    if *simulator == "iverilog" {
-                        continue;
-                    }
-                    let flags = reference_flags(simulator, Language::SystemVerilog);
-                    let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
-                    assert_eq!(
-                        accepted,
-                        excess.is_none(),
-                        "{simulator} {version}, {program}{stderr}"
-                    );
-                }
+                check_binding(&program, excess, &source, &model, &references);
             }
         }
+    }
+}
+
+#[test]
+fn clockvar_selects_follow_the_resolved_result_in_either_declaration_order() {
+    let work = Scratch::new("iapyx-elab", "clockvar-result");
+    let source = work.path().join("top.sv");
+    let model = work.path().join("top.vvp");
+    let references = references();
+    for (direction, bound) in [
+        ("input", "u.bus"),
+        ("output", "u.bus"),
+        ("input", "u.matrix[0]"),
+        ("input", "sample()"),
+        ("input", "bus + bus"),
+        ("input", "{2{bus}}"),
+    ] {
+        let block = format!("clocking cb @(posedge clk); {direction} tap = {bound}; endclocking");
+        for (select, excess) in [("[2]", None), ("[2][1]", Some("[1]"))] {
+            let usage = if direction == "input" {
+                format!("initial x = cb.tap{select};")
+            } else {
+                format!("initial cb.tap{select} <= 1;")
+            };
+            for (first, second) in [(&usage, &block), (&block, &usage)] {
+                let program = format!(
+                    "
+module leaf; logic [3:0] bus; logic [1:0][3:0] matrix; endmodule
+module top;
+  leaf u();
+  logic clk, x, tap;
+  logic [3:0] bus;
+  function automatic logic [3:0] sample(); return bus; endfunction
+  {first}
+  {second}
+endmodule
+"
+                );
+                check_binding(&program, excess, &source, &model, &references);
+            }
+        }
+    }
+}
+
+fn check_binding(
+    program: &str,
+    excess: Option<&str>,
+    source: &std::path::Path,
+    model: &std::path::Path,
+    references: &[(&str, std::path::PathBuf, String)],
+) {
+    let parsed = Language::SystemVerilog.parse(program);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], Some("top"));
+    if let Some(excess) = excess {
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{program}{}", found.render());
+        };
+        assert_eq!(error.code, Code::Clocking, "{}", found.render());
+        let location = error.loc.expect("located select");
+        assert_eq!(
+            location.start as usize,
+            program.rfind(excess).unwrap(),
+            "{program}{}",
+            found.render()
+        );
+    } else {
+        assert!(
+            found.design.is_complete() && found.diagnostics.is_empty(),
+            "{program}{}",
+            found.render()
+        );
+    }
+    fs::write(source, program).unwrap();
+    for (simulator, _, version) in references {
+        // Icarus Verilog refuses every clocking block.
+        if *simulator == "iverilog" {
+            continue;
+        }
+        let flags = reference_flags(simulator, Language::SystemVerilog);
+        let (accepted, stderr) = reference_stderr(simulator, &flags, source, model);
+        assert_eq!(
+            accepted,
+            excess.is_none(),
+            "{simulator} {version}, {program}{stderr}"
+        );
     }
 }

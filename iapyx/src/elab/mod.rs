@@ -273,6 +273,8 @@ pub(crate) struct Elaborator<'a> {
     /// The tasks and functions whose bodies are being lowered, innermost
     /// last: the subroutine a `return` stands in.
     bodies: Vec<SubroutineId>,
+    /// Result types of explicit clockvar bindings queried in their declaring scope.
+    clocking_types: HashMap<ExprId, crate::typing::DataType>,
     /// The claims to be the default clocking block of an instance (IEEE
     /// 1800 §14.11), in the order the bodies write them, resolved once
     /// every scope is lowered ([`Self::finish_clocking`]).
@@ -392,6 +394,7 @@ fn lower(
         plan_scopes: HashMap::new(),
         declared_twice: std::collections::HashSet::new(),
         held_duplicates: Vec::new(),
+        clocking_types: HashMap::new(),
         clocking_defaults: Vec::new(),
         cycle_delays: Vec::new(),
         references: References::default(),
@@ -2123,7 +2126,8 @@ impl Elaborator<'_> {
                 let ExprKind::Ref(id) = self.design().expr(object).kind else {
                     return;
                 };
-                let Some(selectable) = self.value_select_dimensions(id) else {
+                let ty = self.design().r#type(self.design().object(id).ty);
+                let Some(selectable) = Self::value_select_dimensions(ty) else {
                     return;
                 };
                 if indices <= selectable {
@@ -2223,34 +2227,12 @@ impl Elaborator<'_> {
     }
 
     /// Value selects also reach the byte of a string and its bits (§6.16).
-    fn value_select_dimensions(&self, object: ObjectId) -> Option<usize> {
-        let ty = self.design().r#type(self.design().object(object).ty);
+    fn value_select_dimensions(ty: &Type) -> Option<usize> {
         if ty.is_error() {
             return None;
         }
         let string_selects = if ty.element == Element::String { 2 } else { 0 };
         Some(Self::selectable_dimensions(ty) + string_selects)
-    }
-
-    /// The dimensions left to select in the value of an expression, where
-    /// its form tells: each index of a select has consumed one, a part
-    /// select keeps the one it narrows, and a concatenation is a vector
-    /// (IEEE 1800 §11.4.12, §11.5.1).
-    fn expr_select_dimensions(&self, mut expr: ExprId) -> Option<usize> {
-        let mut indices = 0;
-        loop {
-            match &self.design().expr(expr).kind {
-                ExprKind::Ref(object) => {
-                    return self.value_select_dimensions(*object)?.checked_sub(indices);
-                }
-                ExprKind::Select { base, select } => {
-                    indices += usize::from(matches!(select, Select::Bit(_)));
-                    expr = *base;
-                }
-                ExprKind::Concat(_) => return 1usize.checked_sub(indices),
-                _ => return None,
-            }
-        }
     }
 
     /// Whether an expression is the name of an object, a hierarchical one
