@@ -15940,8 +15940,17 @@ fn virtual_interface_disagreements_with_verilator_follow_the_standard() {
     // continuous assignment, a procedural one (§10.6) included, in a
     // sensitivity list, the implicit one of `always @*` and the inferred one
     // of `always_comb` and `always_latch` (§9.2.2.2.1, §9.2.2.3) included,
-    // and in a port or gate terminal connection (§23.3.3).
+    // and in a port or gate terminal connection (§23.3.3). An element of an
+    // instance array the interface declares is reached through it as an
+    // instance the interface declares is (§23.6), and Verilator finds no
+    // such member.
     let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "an_element_of_an_instance_array_the_interface_declares",
+            "interface inner; logic x; endinterface\ninterface outer; inner sub[2](); endinterface\nmodule top; outer o(); virtual outer vo; initial begin vo = o; $display(vo.sub[0].x); end endmodule\n",
+            &["Member 'sub' not found in interface 'outer'"],
+            &[],
+        ),
         (
             "a_component_in_a_continuous_assignment",
             "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; wire w; assign w = vif.x; endmodule\n",

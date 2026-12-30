@@ -30691,8 +30691,8 @@ fn an_instance_the_interface_declares_is_read_through_a_virtual_interface() {
     // The components of the interface instance are reached through a
     // virtual interface by the dot notation (§25.9), an instance it
     // declares included: its members are read by its definition, as the
-    // virtual interface denotes no one instance of it. An instance array
-    // has no instance to index, which is reported at the member.
+    // virtual interface denotes no one instance of it, an element of an
+    // instance array too once it is indexed.
     let program = concat!(
         "interface inner; logic x; endinterface\n",
         "module leaf; int q; endmodule\n",
@@ -30717,13 +30717,71 @@ fn an_instance_the_interface_declares_is_read_through_a_virtual_interface() {
         "r",
         "`r` is not declared in module `leaf` (vo.u.r)".to_owned(),
     );
+    let indexed = program.replace("vo.sub.x", "vo.arr[1].x");
+    let design = resolve(&indexed);
+    clean(&design);
+    let inner = design.symbols_of(body(&design, "inner"));
+    assert_eq!(target(&design, "vo.arr[1].x"), Target::Symbol(inner["x"]));
     member_reported(
-        &program.replace("vo.u.q", "vo.arr[0].x"),
+        &program.replace("vo.u.q", "vo.arr[0].zz"),
         4,
-        "vo.arr[0].x",
-        "x",
-        "`arr` is an instance unavailable in the static instance tree and has no accessible member `x` (vo.arr[0].x)".to_owned(),
+        "vo.arr[0].zz",
+        "zz",
+        "`zz` is not declared in interface `inner` (vo.arr[0].zz)".to_owned(),
     );
+    for (path, message) in [
+        (
+            "vo.arr.x",
+            "instance array `arr` requires an index (vo.arr.x)",
+        ),
+        (
+            "vo.arr[0:1].x",
+            "a range select cannot select one element of instance array `arr` (vo.arr[0:1].x)",
+        ),
+        (
+            "vo.arr[0][1].x",
+            "instance array `arr` requires 1 index, found 2 (vo.arr[0][1].x)",
+        ),
+    ] {
+        let source = program.replace("vo.u.q", path);
+        let design = resolve(&source);
+        let reported: Vec<_> = design
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert_eq!(reported, [message], "{path}");
+    }
+    // The virtual interface a function returns is read the same way, its
+    // indices counted too.
+    let returned = |path: &str| {
+        format!(
+            "interface inner; logic x; endinterface\ninterface outer; inner arr[2](); endinterface\nmodule top; virtual outer vo; function virtual outer f(); return vo; endfunction initial $display({path}); endmodule\n"
+        )
+    };
+    clean(&resolve(&returned("f().arr[1].x")));
+    for (path, message) in [
+        (
+            "f().arr[1].zz",
+            "`zz` is not declared in interface `inner` (f().arr[1].zz)",
+        ),
+        (
+            "f().arr.x",
+            "instance array `arr` requires an index (f().arr.x)",
+        ),
+        (
+            "f().arr[0:1].x",
+            "a range select cannot select one element of instance array `arr` (f().arr[0:1].x)",
+        ),
+    ] {
+        let design = resolve(&returned(path));
+        let reported: Vec<_> = design
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert_eq!(reported, [message], "{path}");
+    }
 }
 
 #[test]
