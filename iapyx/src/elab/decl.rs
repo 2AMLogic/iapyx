@@ -783,7 +783,7 @@ impl Elaborator<'_> {
         if net.is_some()
             && !had_net_declaration
             && view.is_some_and(|view| {
-                !view.net_named && self.directives_at(view.loc.start).default_nettype.is_none()
+                !view.net_named && self.default_nettype_at(view.loc.start).is_none()
             })
         {
             self.port_declaration_error(
@@ -927,9 +927,7 @@ impl Elaborator<'_> {
         let variable = scan.variable
             || direction == Some(Direction::Ref)
             || (direction == Some(Direction::Output) && (scan.element.is_some() || scan.complex));
-        let default_net = self
-            .directives_at(self.word_loc(node).start)
-            .default_nettype;
+        let default_net = self.default_nettype_at(self.word_loc(node).start);
         let net = scan
             .net
             .or((!variable).then_some(default_net.unwrap_or(NetType::Wire)));
