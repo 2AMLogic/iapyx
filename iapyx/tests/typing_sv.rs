@@ -9170,11 +9170,8 @@ fn type_keys_and_defaults_reach_into_unnamed_struct_members() {
     }
 }
 
-/// A `default` reaches through an associative dimension to the default value
-/// of the array, and through a dynamic or queue dimension to no element
-/// (IEEE 1800-2017 §10.9.1, §7.9.11). Verilator 5.050 refuses the shorthand
-/// for an associative and a dynamic dimension, and reads the nested form
-/// `'{default: '{default: 3}}` as these values.
+/// Pin iapyx's reading of an outer key at a variable-size dimension. The
+/// conformance question and the explicit nested forms are in typing-coverage.md.
 #[test]
 fn defaults_reach_through_variable_size_dimensions() {
     let scope = scope_of_sv(
@@ -9230,6 +9227,37 @@ fn defaults_reach_through_variable_size_dimensions() {
             "{expression}"
         );
     }
+}
+
+#[test]
+fn empty_array_members_do_not_charge_a_cached_pattern_default() {
+    // One stored default fits. A second copy would exceed MAX_WIDTH.
+    for dimension in ["[$]", "[]"] {
+        for fields in [
+            format!("W saved[string]; W spare{dimension};"),
+            format!("W spare{dimension}; W saved[string];"),
+        ] {
+            let scope = scope_of_sv(&format!(
+                "typedef bit [524288:0] W;
+                 typedef struct {{ {fields} }} S;
+                 localparam S P = '{{default: 1}};"
+            ));
+            assert_eq!(eval_sv(&scope, "P.spare.size()").to_i128(), Some(0));
+            assert_eq!(eval_sv(&scope, "P.saved.num()").to_i128(), Some(0));
+            assert_eq!(
+                eval_sv(&scope, "P.saved[\"missing\"][0]").to_i128(),
+                Some(1)
+            );
+        }
+    }
+    // Two associative members each store a copy, even on a cache hit.
+    one_error_at(
+        "typedef bit [524288:0] W;
+         typedef struct { W a[string]; W b[string]; } S;
+         localparam S P = '{default: 1};",
+        "'{default: 1}",
+        "the constant would be 1048578 bits wide",
+    );
 }
 
 #[test]

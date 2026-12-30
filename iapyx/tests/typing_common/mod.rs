@@ -1595,7 +1595,8 @@ function automatic int ad_emptied();
 endfunction
 function automatic int ad_nested();
   int a[2][string] = '{default: '{default: 3}};
-  return a[0]["k"] + a[1]["j"];
+  int entries = a[0].num() + a[1].num();
+  return entries * 100 + a[0]["k"] * 10 + a[1]["j"];
 endfunction
 function automatic int ad_member();
   ad_holder_t h;
@@ -1665,7 +1666,7 @@ pub const ASSOCIATIVE_DEFAULT_RESULTS: [(&str, i128); 29] = [
     ("ad_pattern_argument()", 6),
     ("ad_replaced()", 0),
     ("ad_emptied()", 0),
-    ("ad_nested()", 6),
+    ("ad_nested()", 33),
     ("ad_member()", 251),
     ("ad_converted()", 44),
     ("ad_wildcard()", 13),

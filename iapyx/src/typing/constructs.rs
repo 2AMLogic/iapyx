@@ -1808,9 +1808,8 @@ impl Evaluator<'_> {
     /// read as a slot no entry names (IEEE 1800-2017 §10.9.2): the members
     /// of a struct, the elements of a fixed-size unpacked array, or the
     /// elements of a packed array or of a vector of several ranges, which
-    /// are assembled into one packed value. An associative array gets no
-    /// entry, and what one of its elements would take is its default value
-    /// (§7.9.11); a dynamic array or a queue gets no element.
+    /// are assembled into one packed value. For iapyx's interpretation of
+    /// an outer key at a variable-size dimension, see docs/typing-coverage.md.
     fn fill_parts(
         &mut self,
         node: &SyntaxNode,
@@ -1850,24 +1849,34 @@ impl Evaluator<'_> {
                     (array.element_type(), count)
                 }
                 Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
-                    return self.fill_empty_array(node, &array.element_type(), keys, want);
+                    // The result is empty. Check the element type without
+                    // evaluating the entry or charging a copy to the constant.
+                    let checked = self.filled_from_keys(
+                        node,
+                        &array.element_type(),
+                        keys,
+                        accepts_array_default,
+                        false,
+                    )?;
+                    return Ok(match checked {
+                        Filled::Given(_) => Filled::Given(want.then(|| Value::Array(Vec::new()))),
+                        Filled::Missing => Filled::Missing,
+                    });
                 }
                 Some(ArrayDimension::Any | ArrayDimension::Associative(_)) => {
-                    let element = array.element_type();
-                    return Ok(
-                        match self.filled_from_keys(
-                            node,
-                            &element,
-                            keys,
-                            accepts_array_default,
-                            want,
-                        )? {
-                            Filled::Given(value) => Filled::Given(
-                                want.then(|| Value::Assoc(Vec::new(), value.map(Box::new))),
-                            ),
-                            Filled::Missing => Filled::Missing,
-                        },
-                    );
+                    let default = self.filled_from_keys(
+                        node,
+                        &array.element_type(),
+                        keys,
+                        accepts_array_default,
+                        want,
+                    )?;
+                    return Ok(match default {
+                        Filled::Given(value) => Filled::Given(
+                            want.then(|| Value::Assoc(Vec::new(), value.map(Box::new))),
+                        ),
+                        Filled::Missing => Filled::Missing,
+                    });
                 }
                 None => {
                     return Err(self.unsupported(
@@ -1901,30 +1910,6 @@ impl Evaluator<'_> {
             _ => return Ok(Filled::Missing),
         };
         Ok(Filled::Given(value))
-    }
-
-    /// A dynamic array or a queue that the `default` or the type keys of a
-    /// pattern reach into holds no element, as one a pattern of a `default`
-    /// alone constructs (IEEE 1800-2017 §10.9.1). The entry its elements
-    /// would take is still checked against their type, without being
-    /// evaluated or charged.
-    fn fill_empty_array(
-        &mut self,
-        node: &SyntaxNode,
-        element: &DataType,
-        keys: &mut Keys<'_, '_>,
-        want: bool,
-    ) -> Result<Filled, Evaluated> {
-        let bits = keys.bits;
-        let read = keys.cache.entries.len();
-        let filled = self.filled_from_keys(node, element, keys, accepts_array_default, false);
-        keys.bits = bits;
-        // An entry read without its value is not one to share.
-        keys.cache.entries.truncate(read);
-        Ok(match filled? {
-            Filled::Given(_) => Filled::Given(want.then(|| Value::Array(Vec::new()))),
-            Filled::Missing => Filled::Missing,
-        })
     }
 
     /// An entry read for a destination of type `ty`: once for that
@@ -2403,8 +2388,12 @@ impl<'i> EntryCache<'i> {
         ty: &DataType,
         want: bool,
     ) -> Result<Option<&Value>, Evaluated> {
+        // A converted value also proves the entry type-checks. A type check
+        // alone cannot supply a value when a later slot needs one.
         let index = self.entries.iter().position(|(entry, evaluated)| {
-            std::ptr::eq(*entry, item) && evaluated.ty.matches_type(ty)
+            std::ptr::eq(*entry, item)
+                && evaluated.ty.matches_type(ty)
+                && (!want || evaluated.value.is_some())
         });
         let index = match index {
             Some(index) => index,
@@ -2418,7 +2407,11 @@ impl<'i> EntryCache<'i> {
                 index
             }
         };
-        Ok(self.entries[index].1.value.as_ref())
+        Ok(if want {
+            self.entries[index].1.value.as_ref()
+        } else {
+            None
+        })
     }
 }
 

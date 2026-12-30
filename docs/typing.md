@@ -235,14 +235,19 @@ Each selected value is evaluated in its destination type. Members of a
 matching type share the result, and an unused entry is skipped. A default
 of a matching aggregate type initializes the whole member. Where no type
 key matches an element or member of aggregate type as a whole and the
-`default` is not of its type, the keys reach into it (§10.9.2): each of
-its members or elements takes the last type key of its type, else the
-`default`, at every depth, and the parts of a packed value are assembled
-into it. An associative array reached this way gets no entry, and takes as
-its default value what one of its elements would (§7.9.11); a dynamic array
-or a queue reached this way holds no element. For `typedef struct { int x; byte y; } inner_t;` and
+`default` is not of its type, matching continues recursively through
+structures and fixed-size arrays (§10.9.1, §10.9.2). Each part takes the
+last matching type key, else the `default`. The parts of a packed value
+are assembled into one value. For
+`typedef struct { int x; byte y; } inner_t;` and
 `'{int: 7, default: 0}` applied to a struct with an `inner_t` member, the
 member is `(7, 0)`.
+
+For `int a[2][string]`, writing `'{default: '{default: 3}}` gives each
+associative array a missing-key value of 3. iapyx also accepts the shorthand
+`'{default: 3}`, and produces empty inner arrays for the analogous dynamic
+array or queue. Conformance of an implicit inner default remains open.
+[Assignment pattern coverage](typing-coverage.md#associative-arrays)
 
 An index of an array constant picks the element at the position the index
 has in the declared range. For a dynamic array or a queue the index counts
