@@ -10,6 +10,65 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-30
+
+- **PR #1329**: feat(typing): evaluate indexed patterns for dynamic arrays and queues
+- **PR #1324**: Share lexical owner lookup in name-resolution scope indexing
+- **PR #1327**: fix: preserve localparam across parameter port type changes
+- **PR #1322**: tests: drop the redundant tool() wrapper in conformance baseline tests
+- **PR #1323**: Borrow identifier keys during elaboration declaration lookup
+- **PR #1321**: elab: hold a value parameter of several packed dimensions
+- **PR #1311**: feat: evaluate unbounded SystemVerilog inside ranges
+- **PR #1319**: Use Value::Real directly in typing and elaboration tests
+- **PR #1318**: Reuse the declared type conversion for written parameters
+- **PR #1295**: elab: hold an argument a system task leaves out
+- **PR #1316**: Reuse hierarchy paths for constant $sformatf scope names
+- **PR #1313**: names: report an assignment to a triggered state (#180)
+- **PR #1314**: preproc: borrow the cursor's input in macro parsing and expansion
+- **PR #1309**: names: read triggered of events and sequences; declare event class properties (#180)
+- **PR #1305**: Read `$` as an operand in an index of a queue
+- **PR #1306**: test: reuse common::crate_dir in elaboration conformance
+- **PR #1302**: Evaluate explicitly typed SystemVerilog assignment patterns
+- **PR #1303**: Use one elaborated type conversion for type parameters and formals
+- **PR #1301**: names: resolve for loops that declare no variable; report a genvar outside a loop generate scheme (#180)
+- **PR #1296**: Share parser diagnostic conversion across CLI, workbench and elaboration
+- **PR #1299**: typing: share operand sizing for shifts and integral exponentiation
+- **PR #1292**: Refuse a path cast to void that names no method in a constant function
+- **PR #1290**: elab: share anonymous block path assignment across lowering passes
+- **PR #1291**: elab: warn of a sized based literal only when its size loses a digit or a one
+- **PR #1200**: feat(elab): hold a cycle delay on the drive of a clocking block signal
+- **PR #1286**: names: index an instance array through a virtual interface (#180)
+- **PR #1288**: Store default net types by compilation unit and offset
+- **PR #1285**: elab: drop the partial-path option and Named result from the bare-name adapter
+- **PR #1276**: typing: declare a parameter port with neither a type nor a default value
+- **PR #1281**: syntax: report a member or a select after a class new (#180)
+- **PR #1283**: parser: reuse the explicit SystemVerilog type parser in declarations with optional types
+- **PR #1279**: vpi: support indexed bit, part and array element lookup
+- **PR #1277**: typing: give a signing cast a vector of the operand's bits (#180)
+- **PR #1270**: names: report a member after $signed and $unsigned
+- **PR #1275**: typing: call system functions as statements of a constant function
+- **PR #1274**: chore(loom): resync installed Loom to v0.20.203
+- **PR #1271**: vcd: write the $date and $version header sections
+- **PR #1272**: names: report a nettype name used as a value or a type-query operand (§6.6.7)
+- **Issue #1317** (closed): Use one lexical owner lookup for name-resolution scope indexing
+- **Issue #1315** (closed): Remove the redundant tool() wrapper from conformance baseline tests
+- **Issue #1320** (closed): Borrow identifier keys during elaboration declaration lookup
+- **Issue #1310** (closed): Use Value::Real directly in the typing and elaboration tests
+- **Issue #1307** (closed): Simplify: convert a written parameter type through declared_parameter_type and elaborated_type
+- **Issue #1312** (closed): Reuse hierarchy paths for constant $sformatf scope names
+- **Issue #1308** (closed): Borrow the preprocessor input in macro parsing and expansion
+- **Issue #1304** (closed): test: reuse common::crate_dir in elaboration conformance
+- **Issue #1298** (closed): Use one elaborated type conversion for type parameters and formals
+- **Issue #1294** (closed): Share parser diagnostic conversion across CLI, workbench and elaboration
+- **Issue #1293** (closed): Share operand sizing for shifts and integral exponentiation
+- **Issue #1289** (closed): Share anonymous block path assignment across elaboration passes
+- **Issue #1284** (closed): Store default net types directly by compilation unit and offset
+- **Issue #1280** (closed): Remove the retired partial-path option and Named result from elaboration's bare-name adapter
+- **Issue #1282** (closed): Reuse the explicit SystemVerilog type parser in declarations with optional types
+- **Issue #1278** (closed): vpi: support indexed bit, part and array element lookup (vpi_handle_by_index and bracketed names)
+- **Issue #1268** (closed): Write the $date and $version header sections in the four-state VCD writer
+- **Issue #1261** (closed): A nettype name used as a value or a type-query operand is not reported (§6.6.7)
+
 ### 2026-12-29
 
 - **Issue #1262** (closed): Check the extended VCD writer against the text of IEEE 1800-2017 §21.7
