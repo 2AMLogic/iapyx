@@ -1808,8 +1808,7 @@ impl Evaluator<'_> {
     /// read as a slot no entry names (IEEE 1800-2017 §10.9.2): the members
     /// of a struct, the elements of a fixed-size unpacked array, or the
     /// elements of a packed array or of a vector of several ranges, which
-    /// are assembled into one packed value. For iapyx's interpretation of
-    /// an outer key at a variable-size dimension, see docs/typing-coverage.md.
+    /// are assembled into one packed value.
     fn fill_parts(
         &mut self,
         node: &SyntaxNode,
@@ -1863,25 +1862,10 @@ impl Evaluator<'_> {
                         Filled::Missing => Filled::Missing,
                     });
                 }
-                Some(ArrayDimension::Any | ArrayDimension::Associative(_)) => {
-                    let default = self.filled_from_keys(
-                        node,
-                        &array.element_type(),
-                        keys,
-                        accepts_array_default,
-                        want,
-                    )?;
-                    return Ok(match default {
-                        Filled::Given(value) => Filled::Given(
-                            want.then(|| Value::Assoc(Vec::new(), value.map(Box::new))),
-                        ),
-                        Filled::Missing => Filled::Missing,
-                    });
-                }
-                None => {
+                Some(ArrayDimension::Any | ArrayDimension::Associative(_)) | None => {
                     return Err(self.unsupported(
                         node.text_range(),
-                        "an assignment pattern for an array of no dimension",
+                        "an assignment pattern for an associative array",
                     ));
                 }
             },

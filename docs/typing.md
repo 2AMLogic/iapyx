@@ -243,11 +243,10 @@ are assembled into one value. For
 `'{int: 7, default: 0}` applied to a struct with an `inner_t` member, the
 member is `(7, 0)`.
 
-For `int a[2][string]`, writing `'{default: '{default: 3}}` gives each
-associative array a missing-key value of 3. iapyx also accepts the shorthand
-`'{default: 3}`, and produces empty inner arrays for the analogous dynamic
-array or queue. Conformance of an implicit inner default remains open.
-[Assignment pattern coverage](typing-coverage.md#associative-arrays)
+A dynamic array or a queue reached this way holds no element. Reaching into
+an associative array is reported as unsupported;
+`'{default: '{default: 3}}` gives each array of `int a[2][string]` its
+`default`. [Assignment pattern coverage](typing-coverage.md#associative-arrays)
 
 An index of an array constant picks the element at the position the index
 has in the declared range. For a dynamic array or a queue the index counts
@@ -699,7 +698,8 @@ before writing it back.
 A construct iapyx does not read is reported as *unsupported*, apart from
 the errors of the language, with the range of the construct; the
 [coverage table](typing-coverage.md) lists each with a test that proves
-it is reported where it is written. These include a
+it is reported where it is written. These include an assignment pattern whose `default`
+reaches into the elements of an associative array, a
 slice of a queue on the left-hand side of an assignment with out-of-range
 or reversed bounds or a mismatched source length, a slice written by a
 compound assignment or increment, a select after the slice on the

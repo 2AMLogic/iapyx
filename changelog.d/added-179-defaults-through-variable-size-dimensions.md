@@ -1,3 +1,3 @@
-- The constant evaluator accepts an outer assignment pattern default or type key
-  as shorthand for a missing-key value in an associative array or an empty
-  dynamic array or queue. IEEE conformance of this shorthand remains open (#179).
+- The constant evaluator reads an assignment pattern default or type key that
+  reaches into a dynamic array or a queue, which then holds no element. Reaching
+  into an associative array is still reported as unsupported (#179).

@@ -1284,14 +1284,13 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - a `default: value` entry of such a pattern gives no key an entry, and its value, in the element type, is what a read of a key without an entry takes;
 - each assignment-compatible value is converted to its destination type.
 - An incompatible value, including a `string` default for an integral element or member, is diagnosed at the value;
-- a type key and a `default` can reach recursively into unmatched structures and fixed-size arrays, and the parts of a packed value are assembled into it;
+- a type key and a `default` reach recursively into unmatched structures, fixed-size arrays, dynamic arrays and queues, and the parts of a packed value are assembled into it; a dynamic array or queue reached this way has no elements;
 - diagnostics locate invalid counts, indices or member names, repeated names, indices or defaults, and missing values, in a nested pattern as at the top of an initializer;
 - a pattern written as an actual argument of a call, as the default value of an omitted argument, or as an argument of a method, has the type of the formal argument it is passed to (§13.5), as an initializer has the type of what it initializes
 
 **What is not done**
 
-- a pattern for a `real`, an `enum`, a `scalar of one bit` or a `union`, and an unprefixed pattern with `no type from its context`
-- Conformance of an outer default or type key reaching through an associative, dynamic or queue dimension remains open (#179). The evaluator accepts this shorthand. The reference results are under [Associative arrays](#associative-arrays).
+- a pattern whose `default` reaches into the elements of an associative array it does not take as a whole, a pattern for a `real`, an `enum`, a `scalar of one bit` or a `union`, and an unprefixed pattern with `no type from its context`
 
 **Implemented by**
 
@@ -4818,34 +4817,11 @@ element is matched recursively (§10.9.1). For example,
 the value 7. A whole-entry write charges the key and the assigned value.
 A partial write or array method charges the width of the completed entry.
 
-For `int a[2][string]`, the explicitly nested pattern
-`'{default: '{default: 3}}` supplies a default to each associative array.
-Each starts with zero entries and reads 3 for a missing key (§7.9.11).
-The `ad_nested()` case in
-`defaults_of_associative_array_patterns_match_verilator_at_runtime`
-checks both the initial entry counts and the missing-key reads against
-Verilator.
-
-Whether the shorter `'{default: 3}` implies that inner pattern is a
-conformance gap (#179). IEEE 1800-2017 §10.9.2 sends unmatched array
-members to the array matching rules. Section 10.9.1 applies the outer
-type and default keys recursively to the elements of an unmatched subarray.
-An empty associative array has no elements to match. Section 7.9.11
-defines the missing-key value when a default is specified in the array
-literal. Deriving that value from an outer key requires an interpretation
-beyond the explicit literal rule. [IEEE 1800-2017, §§7.9.11 and 10.9](https://ieeexplore.ieee.org/document/8299595)
-
-iapyx currently accepts the shorthand. It uses the matching type key or
-outer default as the missing-key value of an associative array. At a
-dynamic array or queue it checks the element type and produces an empty
-array. `defaults_reach_through_variable_size_dimensions` pins this behavior.
-In IEEE 1800-2017 mode, slang 12.3.0 accepts the shorthand for
-`int a[2][2]` and rejects it for `int a[2][string]`, `int a[2][]` and
-`int a[2][$]`. It accepts the explicitly nested pattern for all four.
-Verilator 5.054 runs both fixed-size forms and the nested associative
-form. Its generated models fail to compile for all three variable-size
-shorthands, and it diagnoses an explicit inner default on a dynamic array
-or queue. Icarus Verilog 13.0 cannot parse these keyed patterns.
+A `default` that reaches into the elements of an associative array it does
+not take as a whole, `'{default: 3}` for `int a[2][string]`, is reported as
+unsupported at the pattern (#179). The rule that would turn the outer key
+into the inner array's missing-key value (§7.9.11) is not established.
+`'{default: '{default: 3}}` gives each array of the two its `default`.
 
 `first`, `last`, `next` and `prev` find a key in the order of the index
 type and write it into the variable that is their argument, giving 1, or
