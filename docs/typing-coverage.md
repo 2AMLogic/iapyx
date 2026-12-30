@@ -236,7 +236,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 **Implemented by**
 
 - `arithmetic`
-- `power`
+- `sized_by_left`
 
 **Tests**
 
@@ -303,7 +303,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **Implemented by**
 
-- `shift`
+- `sized_by_left`
 
 **Tests**
 
@@ -1915,8 +1915,9 @@ target's width before the operator runs.
 | `8'd200 * 8'd100` | 16 bits, `20000` | 8 bits, `32` |
 | `8'hFF + 8'shFF` | 9 bits | 8 bits |
 
-The standard: IEEE 1364-2005 §5.4.1, Table 5-22, gives `max(L(i), L(j))`
-for `+ - * / %` and the shift's `L(i)`, and §5.1.1 the power's `L(i)`. The
+IEEE 1364-2005 §5.4.1, Table 5-22, gives `max(L(i), L(j))` for
+`+ - * / %`. Shifts take the width of the left operand, `L(i)`.
+Integral exponentiation takes the width of its base (§5.1.1). The
 differential test compares those expressions with Icarus Verilog in the
 two assignment contexts alone.
 
