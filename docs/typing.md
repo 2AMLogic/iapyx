@@ -238,7 +238,9 @@ key matches an element or member of aggregate type as a whole and the
 `default` is not of its type, the keys reach into it (§10.9.2): each of
 its members or elements takes the last type key of its type, else the
 `default`, at every depth, and the parts of a packed value are assembled
-into it. For `typedef struct { int x; byte y; } inner_t;` and
+into it. An associative array reached this way gets no entry, and takes as
+its default value what one of its elements would (§7.9.11); a dynamic array
+or a queue reached this way holds no element. For `typedef struct { int x; byte y; } inner_t;` and
 `'{int: 7, default: 0}` applied to a struct with an `inner_t` member, the
 member is `(7, 0)`.
 
@@ -692,8 +694,7 @@ before writing it back.
 A construct iapyx does not read is reported as *unsupported*, apart from
 the errors of the language, with the range of the construct; the
 [coverage table](typing-coverage.md) lists each with a test that proves
-it is reported where it is written. These include an assignment pattern whose `default`
-reaches into the elements of an associative array, a
+it is reported where it is written. These include a
 slice of a queue on the left-hand side of an assignment with out-of-range
 or reversed bounds or a mismatched source length, a slice written by a
 compound assignment or increment, a select after the slice on the

@@ -1808,7 +1808,9 @@ impl Evaluator<'_> {
     /// read as a slot no entry names (IEEE 1800-2017 §10.9.2): the members
     /// of a struct, the elements of a fixed-size unpacked array, or the
     /// elements of a packed array or of a vector of several ranges, which
-    /// are assembled into one packed value.
+    /// are assembled into one packed value. An associative array gets no
+    /// entry, and what one of its elements would take is its default value
+    /// (§7.9.11); a dynamic array or a queue gets no element.
     fn fill_parts(
         &mut self,
         node: &SyntaxNode,
@@ -1847,21 +1849,30 @@ impl Evaluator<'_> {
                     };
                     (array.element_type(), count)
                 }
-                Some(ArrayDimension::Dynamic) => {
-                    return Err(self.unsupported(
-                        node.text_range(),
-                        "an assignment pattern for a dynamic array",
-                    ));
+                Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
+                    return self.fill_empty_array(node, &array.element_type(), keys, want);
                 }
-                Some(ArrayDimension::Queue { .. }) => {
-                    return Err(
-                        self.unsupported(node.text_range(), "an assignment pattern for a queue")
+                Some(ArrayDimension::Any | ArrayDimension::Associative(_)) => {
+                    let element = array.element_type();
+                    return Ok(
+                        match self.filled_from_keys(
+                            node,
+                            &element,
+                            keys,
+                            accepts_array_default,
+                            want,
+                        )? {
+                            Filled::Given(value) => Filled::Given(
+                                want.then(|| Value::Assoc(Vec::new(), value.map(Box::new))),
+                            ),
+                            Filled::Missing => Filled::Missing,
+                        },
                     );
                 }
-                Some(ArrayDimension::Any | ArrayDimension::Associative(_)) | None => {
+                None => {
                     return Err(self.unsupported(
                         node.text_range(),
-                        "an assignment pattern for an associative array",
+                        "an assignment pattern for an array of no dimension",
                     ));
                 }
             },
@@ -1890,6 +1901,30 @@ impl Evaluator<'_> {
             _ => return Ok(Filled::Missing),
         };
         Ok(Filled::Given(value))
+    }
+
+    /// A dynamic array or a queue that the `default` or the type keys of a
+    /// pattern reach into holds no element, as one a pattern of a `default`
+    /// alone constructs (IEEE 1800-2017 §10.9.1). The entry its elements
+    /// would take is still checked against their type, without being
+    /// evaluated or charged.
+    fn fill_empty_array(
+        &mut self,
+        node: &SyntaxNode,
+        element: &DataType,
+        keys: &mut Keys<'_, '_>,
+        want: bool,
+    ) -> Result<Filled, Evaluated> {
+        let bits = keys.bits;
+        let read = keys.cache.entries.len();
+        let filled = self.filled_from_keys(node, element, keys, accepts_array_default, false);
+        keys.bits = bits;
+        // An entry read without its value is not one to share.
+        keys.cache.entries.truncate(read);
+        Ok(match filled? {
+            Filled::Given(_) => Filled::Given(want.then(|| Value::Array(Vec::new()))),
+            Filled::Missing => Filled::Missing,
+        })
     }
 
     /// An entry read for a destination of type `ty`: once for that

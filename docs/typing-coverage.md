@@ -1285,12 +1285,13 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - each assignment-compatible value is converted to its destination type.
 - An incompatible value, including a `string` default for an integral element or member, is diagnosed at the value;
 - a type key and a `default` that match no element or member of aggregate type as a whole reach into it part by part, at every depth, and the parts of a packed value are assembled into it;
+- such a reach gives an associative array no entry and, as its default value, what one of its elements would take (§7.9.11), and gives a dynamic array or a queue no element;
 - diagnostics locate invalid counts, indices or member names, repeated names, indices or defaults, and missing values, in a nested pattern as at the top of an initializer;
 - a pattern written as an actual argument of a call, as the default value of an omitted argument, or as an argument of a method, has the type of the formal argument it is passed to (§13.5), as an initializer has the type of what it initializes
 
 **What is not done**
 
-- a pattern whose `default` reaches into the elements of an associative array it does not take as a whole, a pattern for a `real`, an `enum`, a `scalar of one bit` or a `union`, and an unprefixed pattern with `no type from its context`
+- a pattern for a `real`, an `enum`, a `scalar of one bit` or a `union`, and an unprefixed pattern with `no type from its context`
 
 **Implemented by**
 
@@ -4816,10 +4817,18 @@ element is matched recursively (§10.9.1). For example,
 the value 7. A whole-entry write charges the key and the assigned value.
 A partial write or array method charges the width of the completed entry.
 
-A `default` that reaches into the elements of an associative array it does
-not take as a whole, `'{default: 3}` for `int a[2][string]`, is reported as unsupported
-at the pattern, as one that reaches into a dynamic array or a queue is;
-`'{default: '{default: 3}}` gives each array of the two its `default`.
+A `default` that reaches into an associative array it does not take as a
+whole gives it no entry and reads as `'{default: value}` for it: for
+`int a[2][string]`, `'{default: 3}` is `'{default: '{default: 3}}` (§10.9.1,
+§7.9.11). A type key that matches the element type is preferred, as for any
+other element. One that reaches into a dynamic array or a queue gives it no
+element, as a pattern of a `default` alone does, and its value is checked
+against the element type without being evaluated.
+`defaults_reach_through_variable_size_dimensions` checks these. Verilator
+5.050 refuses the shorthand for an associative and for a dynamic dimension
+(`Item is incompatible with the array type.`) and reads the nested form as
+this crate does; Icarus Verilog 13.0 parses neither. So no differential case
+reads the shorthand.
 
 `first`, `last`, `next` and `prev` find a key in the order of the index
 type and write it into the variable that is their argument, giving 1, or

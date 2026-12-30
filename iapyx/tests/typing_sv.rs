@@ -9170,6 +9170,91 @@ fn type_keys_and_defaults_reach_into_unnamed_struct_members() {
     }
 }
 
+/// A `default` reaches through an associative dimension to the default value
+/// of the array, and through a dynamic or queue dimension to no element
+/// (IEEE 1800-2017 §10.9.1, §7.9.11). Verilator 5.050 refuses the shorthand
+/// for an associative and a dynamic dimension, and reads the nested form
+/// `'{default: '{default: 3}}` as these values.
+#[test]
+fn defaults_reach_through_variable_size_dimensions() {
+    let scope = scope_of_sv(
+        "typedef struct { int m[string]; int q[$]; int x; } s_t;
+         localparam int A[2][string] = '{default: 3};
+         localparam int B[2][] = '{default: 3};
+         localparam int Q[2][$] = '{default: 3};
+         localparam int N[2][string][int] = '{default: 4};
+         localparam s_t S = '{default: 5};
+         localparam s_t T = '{int: 6, default: 0};
+         localparam int K[string][int] = '{\"a\": '{1: 2}, default: 7};
+         localparam int D[][string] = '{1: '{\"k\": 1}, default: 8};
+         function automatic int f(input int n);
+           int a[2][string]; s_t s;
+           a = '{default: n}; s = '{default: n + 1};
+           a[0][\"k\"] += 1;
+           return a[0][\"k\"] * 1000 + a[1][\"k\"] * 100 + s.m[\"z\"] * 10 + a[1].num();
+         endfunction
+         function automatic int unread();
+           int q[$] = '{1, 2};
+           int d[2][] = '{default: q.pop_back()};
+           return q.size() * 10 + d[1].size();
+         endfunction
+         function automatic int read_once();
+           int q[$] = '{1, 2};
+           int a[2][string] = '{default: q.pop_back()};
+           return q.size() * 100 + a[0][\"\"] * 10 + a[1][\"\"];
+         endfunction",
+    );
+    for (expression, expected) in [
+        ("A[0][\"k\"]", 3),
+        ("A[1].num()", 0),
+        ("B[1].size()", 0),
+        ("Q[0].size()", 0),
+        ("N[1][\"k\"][9]", 4),
+        ("S.m[\"k\"]", 5),
+        ("S.q.size()", 0),
+        ("S.x", 5),
+        ("T.m[\"k\"]", 6),
+        ("T.x", 6),
+        ("K[\"a\"][1]", 2),
+        ("K[\"b\"][1]", 7),
+        ("D[0].num()", 0),
+        ("D[0][\"k\"]", 8),
+        ("D[1][\"k\"]", 1),
+        ("f(2)", 3230),
+        ("unread()", 20),
+        ("read_once()", 122),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn defaults_through_variable_size_dimensions_are_checked() {
+    for (declaration, at, message) in [
+        (
+            "localparam string Z = \"no\"; localparam int A[2][string] = '{default: Z};",
+            "Z",
+            "is a value of type `string`",
+        ),
+        (
+            "localparam string Z = \"no\"; localparam int A[2][] = '{default: Z};",
+            "Z",
+            "is a value of type `string`",
+        ),
+        (
+            "typedef struct { string s[int]; int x; } s_t; localparam s_t S = '{int: 1};",
+            "'{int: 1}",
+            "gives no value to member `s[0]`",
+        ),
+    ] {
+        one_error_at(declaration, at, message);
+    }
+}
+
 #[test]
 fn recursive_pattern_defaults_check_distinct_enum_declarations_in_either_order() {
     for fields in ["first_t a; second_t b;", "second_t b; first_t a;"] {
