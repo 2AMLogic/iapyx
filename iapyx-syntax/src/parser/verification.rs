@@ -2070,9 +2070,7 @@ impl<'s> Parser<'s> {
             IDENT | ESCAPED_IDENT | SYSTEM_IDENT if self.sv_at_declaration() => {
                 self.sv_typed_decl()
             }
-            IDENT | ESCAPED_IDENT if self.at_checker_instantiation() => {
-                self.checker_instantiation()
-            }
+            _ if self.at_checker_instantiation() => self.checker_instantiation(),
             // A method prototype of a class, `extern` or `pure virtual`, is
             // a class item, not a checker item. It is read to the `;` of
             // its header, so a body after it is not taken for statements.
@@ -2103,7 +2101,10 @@ impl<'s> Parser<'s> {
     }
 
     /// A named checker instance may have an array dimension (§A.4.1.4).
-    fn at_checker_instantiation(&self) -> bool {
+    pub(super) fn at_checker_instantiation(&self) -> bool {
+        if !matches!(self.kind(), IDENT | ESCAPED_IDENT) && !self.at_unit_scope() {
+            return false;
+        }
         let mut name = 1;
         while self.nth(name) == COLON2 && matches!(self.nth(name + 1), IDENT | ESCAPED_IDENT) {
             name += 2;
@@ -2114,7 +2115,7 @@ impl<'s> Parser<'s> {
 
     /// `checker_instantiation` (§A.4.1.4) uses property actual arguments
     /// and a single named instance.
-    fn checker_instantiation(&mut self) {
+    pub(super) fn checker_instantiation(&mut self) {
         let mark = self.start(INSTANTIATION);
         self.instantiated_name();
         self.instance(Self::property_actual_arg, false);

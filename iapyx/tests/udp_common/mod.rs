@@ -5,6 +5,17 @@
 use iapyx::design::Udp;
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_syntax::parse;
+use iapyx_value::Bit;
+
+/// The value a table reads: `z` as `x`.
+#[must_use]
+pub fn read(bit: Bit) -> Bit {
+    if bit == Bit::Z {
+        Bit::X
+    } else {
+        bit
+    }
+}
 
 /// A combinational multiplexer: `sel` at 0 gives `a`, at 1 gives `b`, and
 /// at `x` gives `a` where `a` and `b` agree (IEEE 1364-2005 §8.2).

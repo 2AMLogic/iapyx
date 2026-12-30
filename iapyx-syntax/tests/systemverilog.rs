@@ -81,6 +81,7 @@ impl Named for StmtKind {
             StmtKind::Blocking(_) => "blocking",
             StmtKind::Nonblocking(_) => "nonblocking",
             StmtKind::Task(_) => "task",
+            StmtKind::CheckerInstantiation(_) => "checker",
             StmtKind::Macro(_) => "macro",
             StmtKind::DoWhile(_) => "do-while",
             StmtKind::Foreach(_) => "foreach",
@@ -794,9 +795,11 @@ fn declarations_and_their_types() {
         |name: &str| -> ast::UnpackedDimension { declared(name).dimensions().next().unwrap() };
     let arr = dimension("arr");
     assert!(arr.is_unbounded() && !arr.is_queue() && !arr.is_associative());
+    assert!(arr.size().is_none());
     assert!(dimension("q").is_queue());
     let bounded = dimension("bounded");
     assert!(bounded.is_queue() && !bounded.is_unbounded());
+    assert!(bounded.size().is_none());
     assert_eq!(bounded.queue_bound().unwrap().text(), "7");
     assert!(dimension("any").is_associative() && dimension("any").is_wildcard());
     assert!(dimension("by_string").is_associative());
@@ -806,6 +809,7 @@ fn declarations_and_their_types() {
     assert_eq!(declared("y").name(), Some("y"));
     let y = declared("y").dimensions().next().unwrap();
     assert_eq!(y.range().count(), 2);
+    assert!(y.size().is_none());
     assert_eq!(declared("x").dimensions().count(), 0);
     let grid = by_name("grid");
     assert_eq!(grid.ranges().count(), 2);
@@ -11353,5 +11357,23 @@ fn a_nettype_resolution_function_in_a_scope_and_a_delayed_net() {
         "  p::nt #D f [2];\n",
         "endmodule\n",
         "p::nt #5 g;\n",
+    ));
+}
+
+#[test]
+fn a_statement_may_instantiate_a_checker_of_the_compilation_unit() {
+    let parsed = ok("module m; initial $unit::ck u(); endmodule\n");
+    let tree = format!("{:#?}", parsed.syntax());
+    assert!(tree.contains("INSTANTIATION"), "{tree}");
+    assert!(!tree.contains("TASK_ENABLE"), "{tree}");
+}
+
+#[test]
+fn a_checker_item_can_name_its_checker_through_the_compilation_unit() {
+    ok(concat!(
+        "checker ck(event e); endchecker\n",
+        "checker outer(event e); $unit::ck nested(e); endchecker\n",
+        "module top; logic clk; $unit::ck direct(posedge clk);\n",
+        "  if (1) begin : g $unit::ck instance_array[2](negedge clk); end endmodule\n",
     ));
 }

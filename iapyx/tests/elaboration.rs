@@ -50119,6 +50119,133 @@ fn an_input_clockvar_passed_to_a_const_ref_argument_is_not_written() {
     );
 }
 
+#[test]
+fn deferred_select_errors_point_to_the_written_bracket_in_its_source_file() {
+    let top = "module top; leaf u(); endmodule";
+    let leaf = "module leaf;
+  logic clk, x;
+  wire [3:0] bus;
+  clocking cb @(posedge clk); input bus; endclocking
+  initial x = cb.bus[2][1];
+  sub s();
+  initial s.q[2][0] <= 1;
+endmodule
+module sub; logic [3:0] q; endmodule
+";
+    let top = ("top.sv", top);
+    let leaf = ("leaf.sv", leaf);
+    for sources in [[top, leaf], [leaf, top]] {
+        let files = sources
+            .into_iter()
+            .map(|(name, text)| SourceFile::new(name, Language::SystemVerilog.parse(text)))
+            .collect();
+        let found = elaborate(files, Some("top"));
+        let errors: Vec<_> = found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .collect();
+        assert_eq!(errors.len(), 2, "{}", found.render());
+        for (code, bracket, line) in [(Code::Clocking, "[1]", 5), (Code::Assignment, "[0]", 7)] {
+            let error = errors
+                .iter()
+                .find(|error| error.code == code)
+                .unwrap_or_else(|| panic!("{}", found.render()));
+            let loc = error.loc.expect("a select error has a location");
+            let sources = found.design.sources();
+            assert_eq!(sources.text(loc), Some(bracket), "{}", found.render());
+            let place = sources.place(loc).expect("the select lies in its source");
+            assert_eq!(place.position.file, "leaf.sv");
+            assert_eq!(place.position.line, line);
+        }
+    }
+}
+
+/// A binding whose expression reads its own clockvar has no type: it is one
+/// error for the cycle, and the types are never walked round it (IEEE 1800
+/// §14.5).
+#[test]
+fn a_clocking_binding_that_reads_its_own_clockvar_is_refused_once() {
+    let cases = [
+        // Itself, used by nothing.
+        "clocking cb @(posedge clk); input a = cb.a; endclocking",
+        // Itself, read and selected, inside an operator, a concatenation
+        // and an index.
+        "clocking cb @(posedge clk); input a = cb.a; endclocking\n  initial x = cb.a[0];",
+        "clocking cb @(posedge clk); input a = cb.a + 0; endclocking",
+        "clocking cb @(posedge clk); input a = {2{cb.a[1:0]}}; endclocking",
+        "clocking cb @(posedge clk); input a = b[cb.a]; endclocking",
+        "clocking cb @(posedge clk); inout a = cb.a; endclocking\n  initial cb.a <= 1;",
+        // Two and three blocks.
+        "clocking ca @(posedge clk); input a = cb.b; endclocking\n  \
+         clocking cb @(posedge clk); input b = ca.a; endclocking\n  initial x = cb.b[0];",
+        "clocking ca @(posedge clk); input a = cb.b; endclocking\n  \
+         clocking cb @(posedge clk); input b = cc.c; endclocking\n  \
+         clocking cc @(posedge clk); input c = ca.a; endclocking",
+    ];
+    for case in cases {
+        let found = systemverilog(&format!(
+            "module top;\n  logic clk, x;\n  logic [3:0] a, b, c;\n  {case}\nendmodule\n"
+        ));
+        let errors = errors_of(&found);
+        assert_eq!(errors.len(), 1, "{case}: {}", found.render());
+        assert!(
+            errors[0].contains("depends on") && errors[0].ends_with("(IEEE 1800 §14.5)"),
+            "{case}: {errors:?}"
+        );
+    }
+}
+
+/// A clockvar bound to another has its dimensions, though the block of the
+/// other is written later and binds a hierarchical name.
+#[test]
+fn a_chain_of_clocking_bindings_is_typed_from_its_source() {
+    for (select, refused) in [("[2]", 0), ("[2][1]", 1)] {
+        let found = systemverilog(&format!(
+            "module leaf; logic [3:0] bus; endmodule\n\
+             module top;\n  leaf u();\n  logic clk, x, p, q;\n  \
+             clocking cb @(posedge clk); input q = ca.p; endclocking\n  \
+             clocking ca @(posedge clk); input p = u.bus; endclocking\n  \
+             initial x = cb.q{select};\nendmodule\n"
+        ));
+        assert_eq!(errors_of(&found).len(), refused, "{}", found.render());
+    }
+}
+
+#[test]
+fn a_clockvar_index_can_query_a_fixed_slice_with_a_hierarchical_base() {
+    let program = "
+module leaf;
+  int base;
+  function automatic int index(); return base; endfunction
+endmodule
+module top;
+  leaf u();
+  logic clk, x;
+  logic [3:0] q;
+  logic words [0:3];
+  clocking cb @(posedge clk); input q; endclocking
+  initial x = cb.q[$size(words[BASE+:2])]EXTRA;
+endmodule
+";
+    for base in ["u.base", "$root.top.u.base", "u.index()"] {
+        let program = program.replace("BASE", base);
+        let accepted = systemverilog(&program.replace("EXTRA", ""));
+        assert!(
+            accepted.design.is_complete(),
+            "{base}: {}",
+            accepted.render()
+        );
+        let refused = systemverilog(&program.replace("EXTRA", "[1]"));
+        let [error] = refused.diagnostics.as_slice() else {
+            panic!("{base}: {}", refused.render());
+        };
+        assert_eq!(error.code, Code::Clocking, "{base}: {}", refused.render());
+        let location = error.loc.expect("located select");
+        assert_eq!(refused.design.sources().text(location), Some("[1]"));
+    }
+}
+
 /// A clocking block is reached through the hierarchy as any name is:
 /// `u[0].cb.q <= 7;` drives the signal of the block of that element of the
 /// instance array, and `@(top.u[0].cb)` waits for its clocking event. A
@@ -50403,6 +50530,25 @@ fn what_is_no_delay_of_an_instance_of_a_primitive_is_refused_once() {
         assert_eq!(errors.len(), 1, "{instances}: {}", found.render());
         assert!(errors[0].ends_with(message), "{instances}: {errors:?}");
     }
+}
+
+#[test]
+fn a_checker_instantiated_in_procedural_code_is_reported_as_not_elaborated() {
+    let design = systemverilog(concat!(
+        "checker ck(x); endchecker\n",
+        "module top; logic a; initial ck c(a); endmodule\n",
+    ));
+    let messages: Vec<String> = design
+        .diagnostics
+        .iter()
+        .map(|diagnostic| format!("{diagnostic:?}"))
+        .collect();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.contains("a checker instantiation in procedural code")),
+        "{messages:#?}"
+    );
 }
 
 /// The comma that ends the list of a constant `$sformatf` leaves one more

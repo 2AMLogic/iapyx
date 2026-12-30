@@ -166,18 +166,24 @@ or each bit of the atom, the parts assembled into one packed value. A keyed
 pattern gives a fixed-size unpacked array
 the value of each `index: value` entry to the element its index names in
 the declared range, and the value of a `default` entry to every element no
-entry names. For a dynamic array or a queue a positional pattern gives as
-many elements as the pattern has values, and the empty pattern `'{}`
-none; a keyed pattern for one of the two is not read. For an associative
+entry names. For a dynamic array or queue, a positional pattern supplies
+one element per value. An indexed pattern extends from zero through its
+greatest explicit index. A `default` fills any gaps. For example,
+`'{2: 7, default: 4}` gives three elements in order, 4, 4 and 7.
+A default alone gives an empty array. A bounded queue keeps the prefix
+that fits its bound (§10.9.1, §7.10.3). For an associative
 array a keyed pattern gives each `key: value` entry's key an entry, in the
 order the entries are written, the key a constant read as an index is
 (§7.8) and the value in the element type, and the empty pattern no entry;
 a `default: value` entry gives no key an entry, and its value is what a
-read of a key without an entry takes; a data type as a key is not read.
+read of a key without an entry takes. A type key in a variable-size array
+pattern is an error.
 The declared element type applies to every entry, including
 an unused `default`. The evaluator reads the default's value only when it
 needs to fill an element. Each value takes the conversion of an assignment
-(§10.8). A key must be a known constant within the declared range. An
+(§10.8). A fixed-size array index must be a known constant within the
+declared range. A dynamic array or queue index must be a known nonnegative
+integer constant. An
 invalid index is diagnosed at its key, a repeated index at the second key,
 and a repeated `default` at the second `default` entry. A positional
 pattern with the wrong number of values or a keyed pattern with a missing
@@ -277,8 +283,7 @@ write by key charges an entry. The value of a `default: value` entry is
 kept beside the entries, in `Value::Assoc`: `Value::entry_or_default`
 gives a read of a key without an entry that value, `Frame::insert_default_entry`
 starts the entry of a write that reads the element first from it, a copy
-of the array takes it, and no method counts it. A data type as a key is
-reported as unsupported where it is written.
+of the array takes it, and no method counts it.
 
 The methods that find a key, `first`, `last`, `next` and `prev`, and a
 `foreach` over the array take the keys in the order of the index type (IEEE
@@ -687,11 +692,8 @@ before writing it back.
 A construct iapyx does not read is reported as *unsupported*, apart from
 the errors of the language, with the range of the construct; the
 [coverage table](typing-coverage.md) lists each with a test that proves
-it is reported where it is written. Today those are the assignment
-patterns that are neither positional nor keyed by an index, a member's
-name or a type (a keyed pattern for a dynamic array or a queue, a data
-type as the key of a pattern for an associative array, a `default` that
-reaches into the elements of one), a
+it is reported where it is written. These include an assignment pattern whose `default`
+reaches into the elements of an associative array, a
 slice of a queue on the left-hand side of an assignment with out-of-range
 or reversed bounds or a mismatched source length, a slice written by a
 compound assignment or increment, a select after the slice on the

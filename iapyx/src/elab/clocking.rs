@@ -19,12 +19,13 @@ use iapyx_syntax::{SyntaxElement, SyntaxNode};
 use std::collections::HashMap;
 
 use super::subroutine::later_of;
-use super::{Ctx, Elaborator, NonValueName};
+use super::{plan, Ctx, Elaborator, NonValueName};
 use crate::design::{
-    ClockingBlock, ClockingDirection, ClockingId, ClockingSignal, ClockingSkew, Code, Edge, Expr,
-    ExprId, ExprKind, InstanceId, Loc, ObjectId, Section, SkewDelay,
+    ClockingBlock, ClockingDirection, ClockingId, ClockingSignal, ClockingSkew, Code, Diagnostic,
+    Edge, Expr, ExprId, ExprKind, InstanceId, Loc, ObjectId, ScopeId, Section, SkewDelay,
 };
 use crate::typing::scope::identifier_key;
+use crate::typing::{DataType, Evaluator};
 
 /// A claim to be the default clocking block of an instance (IEEE 1800
 /// §14.11), in the order the body writes them.
@@ -36,7 +37,79 @@ pub(super) enum DefaultClaim {
     Named(String),
 }
 
+/// An explicit clockvar binding, `tap = expression`, with where its type is
+/// read.
+pub(super) struct Binding {
+    pub(super) expr: ExprId,
+    pub(super) node: SyntaxNode,
+    pub(super) loc: Loc,
+    pub(super) scope: ScopeId,
+    plan_scope: plan::ScopeId,
+}
+
 impl Elaborator<'_> {
+    /// Keep the result type of a binding, as the typing layer reads it with
+    /// the types of the hierarchical names resolved so far.
+    pub(super) fn type_binding(
+        &mut self,
+        binding: &Binding,
+        hierarchical: &[(SyntaxNode, DataType)],
+    ) {
+        let site = plan::Site {
+            reference: Some(binding.loc),
+            in_specparam: false,
+            declaration: &|_| None,
+        };
+        let (ty, found) =
+            self.clockvar_query(binding.plan_scope, site, hierarchical, |evaluator| {
+                evaluator.type_of(&binding.node)
+            });
+        if ty == DataType::Error {
+            self.clocking_types.remove(&binding.expr);
+        } else {
+            self.clocking_types.insert(binding.expr, ty);
+        }
+        self.report_clockvar_operands(binding.loc, found);
+    }
+
+    /// A clockvar and its uses need both the type left by a select and any
+    /// error in its operands, including a select nested inside a binding.
+    pub(super) fn clockvar_query<T>(
+        &self,
+        scope: plan::ScopeId,
+        site: plan::Site<'_>,
+        hierarchical: &[(SyntaxNode, DataType)],
+        read: impl FnOnce(&mut Evaluator<'_>) -> T,
+    ) -> (T, Vec<Diagnostic>) {
+        let lowered = plan::Lowered {
+            hierarchical,
+            ..self.lowered()
+        };
+        plan::inspect_expression_resolved(self.hierarchy, scope, site, lowered, |evaluator| {
+            evaluator.recover_index_types = true;
+            read(evaluator)
+        })
+    }
+
+    /// Report the invalid operands the typing layer found in a binding or in
+    /// the selects of a clockvar, at `within`, which lowering does not check.
+    /// What lowering reported there stands alone, and so does a name that
+    /// waits to resolve.
+    pub(super) fn report_clockvar_operands(&mut self, within: Loc, found: Vec<Diagnostic>) {
+        for diagnostic in found {
+            if diagnostic.code == Code::Unsupported || self.reads_reference_at(diagnostic.loc) {
+                continue;
+            }
+            if let Some(at) = diagnostic.loc.filter(|at| within.contains(*at)) {
+                if !self.reversed_part_selects.contains(&at)
+                    && !self.reported_in_apart_from_selects(at)
+                {
+                    self.error(Code::Clocking, at, diagnostic.message);
+                }
+            }
+        }
+    }
+
     /// A clocking block declaration (IEEE 1800 §14.11, §14.12, §14.13): the
     /// block the instance holds. Its event is an event control, as the one
     /// of a process; its `default` item gives the default skews; each other
@@ -125,7 +198,19 @@ impl Elaborator<'_> {
                 let signal = self
                     .resolve(ctx, name, name_loc)
                     .map(|object| self.signal_reference(object, name_loc));
-                let default = written.value().map(|value| self.lower_expr(ctx, &value));
+                let default = written.value().map(|value| {
+                    let expr = self.lower_expr(ctx, &value);
+                    let binding = Binding {
+                        expr,
+                        loc: self.loc(&value),
+                        node: value,
+                        scope: ctx.scope,
+                        plan_scope: ctx.plan_scope,
+                    };
+                    self.type_binding(&binding, &[]);
+                    self.clocking_bindings.push(binding);
+                    expr
+                });
                 signals.push(ClockingSignal {
                     name: name.to_owned(),
                     signal,

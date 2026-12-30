@@ -2494,7 +2494,7 @@ fn two_state_selects_read_zero_outside_the_declared_range() {
 fn a_bit_select_leaves_one_bit_which_no_select_reads_again() {
     let scope = scope_of_sv(
         "localparam [7:0] V = 8'hA5; localparam P = 1; localparam int A[2] = '{1, 2}; \
-         localparam logic [1:0][3:0] K = 8'hA5;",
+         localparam logic [1:0][3:0] K = 8'hA5; localparam logic [1:0][0:0] N = 2'b01;",
     );
     for (expression, expected) in [
         ("A[1][5]", "1'b0"),
@@ -2505,6 +2505,10 @@ fn a_bit_select_leaves_one_bit_which_no_select_reads_again() {
         ("V[3:1][1:0]", "2'b10"),
         ("K[1][2]", "1'b0"),
         ("K[1][1:0]", "2'b10"),
+        ("K[0:0][0][2]", "1'b1"),
+        ("K[0+:1][0][2]", "1'b1"),
+        ("K[0-:1][0][2]", "1'b1"),
+        ("N[0:0][0][0]", "1'b1"),
     ] {
         assert_eq!(
             eval_sv(&scope, expression).to_string(),
@@ -8878,27 +8882,10 @@ fn type_keys_written_with_dimensions_report_what_breaks_a_rule_where_it_is_writt
         "{}",
         diagnostics.errors()[0].message
     );
-    // A data type as the key of a pattern for an associative array.
-    let source =
-        "module m;\n typedef int T; localparam int A[string] = '{T[1:0]: 1, \"x\": 2};\nendmodule\n";
-    let (_, diagnostics) = module_reporting_sv(source);
-    assert!(
-        diagnostics.errors().is_empty(),
-        "{:?}",
-        diagnostics.messages()
-    );
-    let unsupported = diagnostics.unsupported_constructs();
-    assert_eq!(unsupported.len(), 1, "{:?}", diagnostics.messages());
-    assert!(
-        unsupported[0]
-            .message
-            .contains("a data type as the key of an entry of an assignment pattern for an"),
-        "{}",
-        unsupported[0].message
-    );
-    assert_eq!(
-        &source[unsupported[0].range.start.as_usize()..unsupported[0].range.end.as_usize()],
-        "T[1:0]"
+    one_error_at(
+        "typedef int T; localparam int A[string] = '{T[1:0]: 1, \"x\": 2};",
+        "T[1:0]",
+        "requires an index or `default`",
     );
 }
 
@@ -11315,31 +11302,194 @@ fn packed_patterns_inside_aggregates_variables_and_constant_functions() {
     }
 }
 
-/// The other forms of assignment pattern are not read yet: a keyed pattern
-/// for a dynamic array or a queue, a data type as the key of a pattern for an
-/// associative array, a pattern for a value of a type that
+/// IEEE 1800-2017 §10.9.1, §7.10.3. The greatest explicit index sizes a
+/// dynamic array or queue. A default fills holes and creates none by itself.
+#[test]
+fn indexed_patterns_size_dynamic_arrays_and_queues() {
+    let scope = scope_of_sv(
+        "localparam int LAST = 3;
+         localparam byte D[] = '{LAST: 260, 1: -2, default: 9};
+         localparam int Empty[$] = '{default: 99};
+         typedef int row_t[2];
+         typedef row_t rows_t[];
+         localparam rows_t Rows = rows_t'{1: '{3, 4}, default: 2};
+         function automatic int f(input int x);
+           int q[$:1] = '{2: x + 100, 0: x, 1: 7};
+           int d[]; d = '{1: q[0], 0: q[1]};
+           return q.size() * 100 + d[0] * 10 + d[1];
+         endfunction
+         function automatic int repeated_row(input int n);
+           int rows[][2] = '{0: '{n{5}}};
+           return rows[0][1];
+         endfunction",
+    );
+    for (expression, expected) in [
+        ("D.size()", 4),
+        ("D[0]", 9),
+        ("D[1]", -2),
+        ("D[2]", 9),
+        ("D[3]", 4),
+        ("Empty.size()", 0),
+        ("Rows[0][1]", 2),
+        ("Rows[1][0]", 3),
+        ("f(5)", 275),
+        ("repeated_row(2)", 5),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn indexed_dynamic_patterns_check_keys_values_and_the_final_size() {
+    for (declaration, at, message) in [
+        (
+            "localparam int D[] = '{2: 1};",
+            "'{2: 1}",
+            "has no `default`",
+        ),
+        (
+            "localparam int Q[$:0] = '{0: 1, 2: 4};",
+            "'{0: 1, 2: 4}",
+            "has no `default`",
+        ),
+        (
+            "localparam int D[] = '{1: 5, 2-1: 6};",
+            "2-1",
+            "two entries",
+        ),
+        ("localparam int Q[$] = '{-1: 4};", "-1", "nonnegative"),
+        (
+            "localparam int Q[$] = '{1'bz: 5};",
+            "1'bz",
+            "has an `x` or a `z`",
+        ),
+        ("localparam int D[] = '{1.5: 4};", "1.5", "not an integer"),
+        ("int k; int D[] = '{k: 4};", "k", "is a variable"),
+        (
+            "int Q[$] = '{int: 2};",
+            "int",
+            "requires an index or `default`",
+        ),
+        (
+            "typedef bit T; int D[] = '{T[1:0]: 2};",
+            "T[1:0]",
+            "requires an index or `default`",
+        ),
+        (
+            "int Q[$] = '{default: 1, default: 2};",
+            "default: 2",
+            "already",
+        ),
+        ("int Q[$:0] = '{0: 1, 1: S};", "S", "this element"),
+        ("int D[] = '{0: 1, default: S};", "S", "this element"),
+        (
+            "localparam int D[] = '{32768: 0, default: 1};",
+            "'{32768: 0, default: 1}",
+            "1048608 bits",
+        ),
+        (
+            "localparam int D[][][] = '{1024: '{}, default: '{1023: '{}, default: '{}}};",
+            "'{1024: '{}, default: '{1023: '{}, default: '{}}}",
+            "too many elements",
+        ),
+        (
+            "localparam bit Q[$] = '{64'hffff_ffff_ffff_ffff: 0, default: 1};",
+            "'{64'hffff_ffff_ffff_ffff: 0, default: 1}",
+            "too many elements",
+        ),
+    ] {
+        one_error_at(
+            &format!("localparam string S = \"bad\"; {declaration}"),
+            at,
+            message,
+        );
+    }
+}
+
+#[test]
+fn indexed_dynamic_patterns_are_checked_in_untaken_statements() {
+    for (body, at, message) in [
+        ("if (0) q = '{-1: 1};", "-1", "nonnegative"),
+        (
+            "if (0) begin int d[] = '{int: 1}; end",
+            "int",
+            "requires an index",
+        ),
+        ("if (0) return '{2: 1};", "'{2: 1}", "has no `default`"),
+    ] {
+        one_error_at(
+            &format!("typedef int q_t[$]; function automatic q_t f(); q_t q; {body} return q; endfunction localparam int P = f().size();"),
+            at, message,
+        );
+    }
+}
+
+#[test]
+fn indexed_dynamic_patterns_resolve_a_scoped_index_and_a_scoped_type_key() {
+    struct Scope;
+    impl Resolver for Scope {
+        fn lookup(&self, path: &[&str]) -> Option<Binding> {
+            match path {
+                ["p", "I"] => Some(Binding::constant(
+                    DataType::int(),
+                    Value::int(1, 32, Sign::Signed),
+                )),
+                ["p", "T"] => Some(Binding::Type(DataType::int())),
+                _ => None,
+            }
+        }
+    }
+    let declarations = scope_of_sv("int q[$];");
+    let queue = declarations.get("q").unwrap().ty().unwrap();
+    let mut diagnostics = Diagnostics::new();
+    let mut evaluator = Evaluator::new(&Scope, &mut diagnostics);
+    for pattern in ["'{p::I: 7, default: 3}", "'{p::I[1:0]: 7, default: 3}"] {
+        let value = evaluator.evaluate(&expr_sv(pattern), Some(queue));
+        assert_eq!(
+            value,
+            Some(Value::Array(vec![
+                Value::int(3, 32, Sign::Signed),
+                Value::int(7, 32, Sign::Signed)
+            ])),
+            "{pattern}"
+        );
+    }
+    assert!(evaluator
+        .evaluate(&expr_sv("'{p::T: 1}"), Some(queue))
+        .is_none());
+    assert_eq!(diagnostics.errors().len(), 1, "{diagnostics:?}");
+    assert!(diagnostics.errors()[0]
+        .message
+        .contains("requires an index"));
+}
+
+#[test]
+fn indexed_dynamic_patterns_check_discarded_values_and_evaluate_defaults_once() {
+    let scope = scope_of_sv(
+        "function automatic int f();
+           int source[$] = '{7, 9, 11, 13};
+           int q[$:1] = '{3: source.pop_front(), default: source.pop_front()};
+           int d[] = '{0: q[0], default: source.pop_front()};
+           return q[1] * 100 + d[0] * 10 + source.size();
+         endfunction
+         localparam int Q[$:1] = '{64'hffff_ffff_ffff_ffff: 3, default: 4};",
+    );
+    assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(992));
+    assert_eq!(eval_sv(&scope, "Q.size()").to_i128(), Some(2));
+    assert_eq!(eval_sv(&scope, "Q[1]").to_i128(), Some(4));
+}
+
+/// The other forms of assignment pattern are not read yet: a pattern for a value of a type that
 /// has no parts, as a `real`, an enum or a scalar of one bit, a pattern for
 /// a union, and a pattern with no type from its context. Each is reported
 /// as unsupported where it is written.
 #[test]
 fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
     for (declarations, construct, message) in [
-        (
-            "localparam int A[string] = '{int: 1, \"x\": 2};",
-            "int",
-            "a data type as the key of an entry of an assignment pattern for an associative \
-             array",
-        ),
-        (
-            "localparam int A[] = '{0: 1, default: 0};",
-            "'{0: 1, default: 0}",
-            "a keyed assignment pattern for a dynamic array or a queue",
-        ),
-        (
-            "localparam int A[$] = '{default: 0};",
-            "'{default: 0}",
-            "a keyed assignment pattern for a dynamic array or a queue",
-        ),
         (
             "localparam real R = '{1.5};",
             "'{1.5}",
@@ -22384,36 +22534,6 @@ fn dynamic_arrays_and_queues_have_values() {
     assert_eq!(typed_sv(&scope, "w.size()"), DataType::int());
     assert_eq!(typed_sv(&scope, "v[i].foo()"), DataType::Error);
 
-    // A keyed pattern is reported where it is written.
-    {
-        let (declarations, construct, message) = (
-            "localparam int A[] = '{0: 1, default: 0};",
-            "'{0: 1, default: 0}",
-            "a keyed assignment pattern for a dynamic array or a queue",
-        );
-        let source = format!("module m;\n{declarations}\nendmodule\n");
-        let (scope, diagnostics) = module_reporting_sv(&source);
-        let reported = diagnostics.all();
-        assert_eq!(
-            reported.len(),
-            1,
-            "{declarations}: {:?}",
-            diagnostics.messages()
-        );
-        assert!(
-            reported[0].message.contains(message),
-            "{declarations}: {}",
-            reported[0].message
-        );
-        let (start, end) = reported[0].range.as_usize();
-        assert_eq!(
-            &source[start..end],
-            construct,
-            "{declarations}: the range is not `{construct}`"
-        );
-        assert!(scope.get("A").is_none(), "{declarations}");
-    }
-
     // `size` is no method of a fixed-size array: an error at its name.
     let source = "module m; function automatic int f(); int a[2]; return a.size(); endfunction \
                    localparam int R = f(); endmodule";
@@ -29996,19 +30116,16 @@ fn a_default_of_an_associative_array_reads_what_verilator_does_not() {
 /// give a value, a key of another type than the index type, a key that is
 /// not integral for the wildcard `*`, a value that cannot take the element
 /// type, the value of a `default` that cannot, and a second `default`. A
-/// data type as a key is not read yet, and a pattern that mixes values
-/// without a key and entries with one is an error, as it is for any
-/// array.
+/// type key and a mixture of keyed and positional entries are errors too.
 #[test]
 fn assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_it_is_written() {
-    for (locals, body, construct, message, unsupported) in [
+    for (locals, body, construct, message) in [
         (
             "int a[string];",
             "a = '{1, 2};",
             "'{1, 2}",
             "an assignment pattern for an associative array gives each entry its key, as \
              `key: value`",
-            false,
         ),
         (
             "int a[string];",
@@ -30016,21 +30133,18 @@ fn assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_
             "'{3}",
             "an assignment pattern for an associative array gives each entry its key, as \
              `key: value`",
-            false,
         ),
         (
             "int a[integer];",
             "a = '{5: 1, 'x: 2};",
             "'x",
             "the key `'x` of an entry of an assignment pattern has an `x` or a `z`",
-            false,
         ),
         (
             "int a[integer];",
             "a = '{5: 1, 4'bz100: 2};",
             "4'bz100",
             "the key `4'bz100` of an entry of an assignment pattern has an `x` or a `z`",
-            false,
         ),
         (
             "int a[string];",
@@ -30038,7 +30152,6 @@ fn assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_
             "\"x\"",
             "two entries of the assignment pattern give a value to the key `\"x\"` of \
              `int $ [string]`",
-            false,
         ),
         (
             "int a[byte];",
@@ -30046,14 +30159,12 @@ fn assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_
             "-56",
             "two entries of the assignment pattern give a value to the key `-56` of \
              `int $ [byte]`",
-            false,
         ),
         (
             "int a[string];",
             "a = '{default: 1, \"x\": 1, default: 2};",
             "default: 2",
             "the assignment pattern has a `default` entry already",
-            false,
         ),
         (
             "parameter string S = \"s\"; int a[string];",
@@ -30061,37 +30172,30 @@ fn assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_
             "S",
             "`S` is a value of type `string`, and this element of the assignment pattern has \
              type `int`",
-            false,
         ),
         (
             "int a[string];",
             "a = '{default: '{1, 2}};",
             "'{1, 2}",
             "the assignment pattern has 2 values, and `int` has 32 elements",
-            false,
         ),
         (
             "int a[string];",
             "a = '{int: 5, \"x\": 1};",
             "int",
-            "a data type as the key of an entry of an assignment pattern for an associative \
-             array",
-            true,
+            "requires an index or `default`",
         ),
         (
             "typedef int t_t; int a[string];",
             "a = '{t_t: 5, \"x\": 1};",
             "t_t",
-            "a data type as the key of an entry of an assignment pattern for an associative \
-             array",
-            true,
+            "requires an index or `default`",
         ),
         (
             "parameter string S = \"k\"; int a[int];",
             "a = '{S: 1};",
             "S",
             "`S` is a value of type `string`, and the target has type `int`",
-            false,
         ),
         (
             "parameter string S = \"k\"; int w[*];",
@@ -30099,7 +30203,6 @@ fn assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_
             "S",
             "the index of an associative array with the index type `*` shall be an integral \
              value, not a `string`",
-            false,
         ),
         (
             "int w[*];",
@@ -30107,7 +30210,6 @@ fn assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_
             "1.5",
             "the index of an associative array with the index type `*` shall be an integral \
              value, not a `real`",
-            false,
         ),
         (
             "parameter string S = \"s\"; int a[string];",
@@ -30115,14 +30217,12 @@ fn assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_
             "S",
             "`S` is a value of type `string`, and this element of the assignment pattern has \
              type `int`",
-            false,
         ),
         (
             "int a[string];",
             "a = '{\"x\": '{1, 2}};",
             "'{1, 2}",
             "the assignment pattern has 2 values, and `int` has 32 elements",
-            false,
         ),
     ] {
         let source = format!(
@@ -30140,11 +30240,9 @@ fn assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_
             "{body}: {}",
             reported[0].message
         );
-        assert_eq!(
-            diagnostics.unsupported_constructs().len() == 1,
-            unsupported,
-            "{body}: {:?}",
-            reported
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{body}: {reported:?}"
         );
         let (start, end) = reported[0].range.as_usize();
         assert_eq!(

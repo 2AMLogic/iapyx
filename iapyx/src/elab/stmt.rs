@@ -15,13 +15,12 @@ use super::hierarchical::{AwaitedVariable, DriveControl};
 use super::plan;
 use super::subroutine::CallSite;
 use super::{Ctx, Elaborator};
-use crate::body_rules::{Rule, Timing};
+use crate::body_rules::{Body, Rule, Timing};
 use crate::design::{
     AssertionKind, BinaryOp, Callee, CaseArm, CaseKind, Code, Const, Deferred, Delay, Diagnostic,
     Dim, Edge, Element, EventControl, Expr, ExprId, ExprKind, Join, Loc, LoopDimension,
     LoopVariable, ObjKind, Object, ProcdAssignKind, Qualifier, RandCaseArm, Scope, ScopeId,
-    ScopeKind, Section, Sensitivity, Severity, Stmt, StmtId, StmtKind, SubroutineKind,
-    TimingControl, Type,
+    ScopeKind, Section, Sensitivity, Severity, Stmt, StmtId, StmtKind, TimingControl, Type,
 };
 use crate::typing::data_type::DataType;
 
@@ -396,38 +395,25 @@ impl Elaborator<'_> {
         }
     }
 
-    /// A delay, an event control, a cycle delay, a `wait` or a
-    /// `wait_order` that is a statement of the body of a function (IEEE
-    /// 1364-2005 §10.3.1; IEEE 1800 §13.4): both references refuse each,
-    /// and it is an error at the control where it stands. A task and a
-    /// process may wait, and so may what a `fork ... join_none` block of a
-    /// function holds (IEEE 1800 §13.4.4), where Icarus Verilog 13.0 refuses
-    /// it and Verilator 5.054 reads it. The same rule applies to a cycle
-    /// delay inside an assignment. A `final` procedure takes no cycle delay
-    /// either (IEEE 1800 §9.2.3), as Verilator 5.054 refuses it.
+    /// Report the control where it was written, including inside an assignment.
     fn refuse_timing(&mut self, control: &SyntaxNode) {
         let loc = self.loc(control);
-        if self
-            .refused(loc)
-            .iter()
-            .any(|refusal| refusal.rule == Rule::CycleInFinal)
-        {
-            self.error(
-                Code::Timing,
-                loc,
-                "a `final` procedure shall not contain a cycle delay (IEEE 1800 §9.2.3)".to_owned(),
-            );
-            return;
-        }
-        let Some(timing) = self
-            .refused(loc)
-            .iter()
-            .find_map(|refusal| match refusal.rule {
-                Rule::Timing(timing) | Rule::TimingWithinStatement(timing @ Timing::Cycle) => {
-                    Some(timing)
-                }
-                _ => None,
-            })
+        let Some((timing, body, clauses)) =
+            self.refused(loc)
+                .iter()
+                .find_map(|refusal| match refusal.rule {
+                    Rule::TimingInFinal(timing) => {
+                        Some((timing, "a `final` procedure", "IEEE 1800 §9.2.3"))
+                    }
+                    Rule::Timing(timing) | Rule::TimingWithinStatement(timing @ Timing::Cycle) => {
+                        Some((
+                            timing,
+                            "a function",
+                            "IEEE 1364-2005 §10.3.1; IEEE 1800 §13.4",
+                        ))
+                    }
+                    _ => None,
+                })
         else {
             return;
         };
@@ -441,10 +427,7 @@ impl Elaborator<'_> {
         self.error(
             Code::Timing,
             loc,
-            format!(
-                "a function shall not contain {what} (IEEE 1364-2005 §10.3.1; IEEE 1800 \
-                 §13.4)"
-            ),
+            format!("{body} shall not contain {what} ({clauses})"),
         );
     }
 
@@ -456,7 +439,7 @@ impl Elaborator<'_> {
     /// (§13.4.4). Verilator 5.054 refuses the block and Icarus Verilog 13.0
     /// reads it. The rule was not checked against IEEE 1364-2005: read as
     /// Verilog-2005 the block is read as it was, as Icarus Verilog reads it.
-    fn refuse_joined_fork(&mut self, block: &SyntaxNode) {
+    fn refuse_joined_fork(&mut self, body: Body, block: &SyntaxNode) {
         if !block.language().is_systemverilog() {
             return;
         }
@@ -465,12 +448,14 @@ impl Elaborator<'_> {
             .iter()
             .any(|refusal| refusal.rule == Rule::JoinedFork)
         {
+            let (owner, clauses) = match body {
+                Body::Final => ("a `final` procedure", "IEEE 1800 §9.2.3, §13.4"),
+                _ => ("a function", "IEEE 1800 §13.4"),
+            };
             self.error(
                 Code::Timing,
                 self.loc(block),
-                "a function shall not contain a `fork ... join` or a `fork ... join_any` block \
-                 (IEEE 1800 §13.4)"
-                    .to_owned(),
+                format!("{owner} shall not contain a `fork ... join` or a `fork ... join_any` block ({clauses})"),
             );
         }
     }
@@ -544,8 +529,10 @@ impl Elaborator<'_> {
         // A fork-join block that waits for its branches is refused in the
         // body of a function, read before the block is lowered.
         if let WrittenKind::Par(block) = body {
-            self.refuse_joined_fork(node);
-            ctx.in_function &= block.join_kind() != Some("join_none");
+            self.refuse_joined_fork(ctx.body, node);
+            if block.join_kind() == Some("join_none") {
+                ctx.body = Body::Process;
+            }
         }
         let id = self.builder.reserve_stmt();
         if let Some((label, name)) = label.as_ref().zip(name) {
@@ -925,7 +912,6 @@ impl Elaborator<'_> {
                             } else {
                                 self.lower_expr(ctx, &child)
                             };
-                            self.refuse_task_in_function(ctx, call);
                             steps.push(self.builder.add_stmt(Stmt {
                                 kind: StmtKind::Call { call },
                                 loc: self.loc(&child),
@@ -953,31 +939,6 @@ impl Elaborator<'_> {
             cond,
             step: self.header_clause(steps, None),
             body,
-        }
-    }
-
-    /// A task of the design called in the body of a function, as a statement
-    /// or in the step of a `for` header: a function calls no task, whether or
-    /// not the task waits (IEEE 1800 §13.4), and it is an error at the call.
-    /// What a `fork ... join_none` block of the function holds may call one
-    /// (§13.4.4).
-    fn refuse_task_in_function(&mut self, ctx: Ctx, call: ExprId) {
-        let expr = self.design().expr(call);
-        let ExprKind::Call {
-            callee: Callee::Function(id),
-            ..
-        } = expr.kind
-        else {
-            return;
-        };
-        let loc = expr.loc;
-        let subroutine = self.design().subroutine(id);
-        if ctx.in_function && subroutine.kind == SubroutineKind::Task {
-            let message = format!(
-                "`{}` is a task and cannot be called in a function (IEEE 1800 §13.4)",
-                subroutine.name
-            );
-            self.refuse_call(loc, message);
         }
     }
 
@@ -1654,7 +1615,6 @@ impl Elaborator<'_> {
             return StmtKind::Unsupported;
         };
         let call = self.call(ctx, &operand, CallSite::Statement);
-        self.refuse_task_in_function(ctx, call);
         StmtKind::Call { call }
     }
 
@@ -1750,13 +1710,11 @@ impl Elaborator<'_> {
     /// its clockvar and so needs no default clocking block.
     fn timing_control(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<TimingControl> {
         let control = control_node(node)?;
+        self.refuse_timing(&control);
         match control.kind() {
             DELAY_CONTROL => Some(TimingControl::Delay(self.delay(ctx, &control))),
             EVENT_CONTROL => Some(TimingControl::Event(self.event_control(ctx, &control))),
-            _ => {
-                self.refuse_timing(&control);
-                Some(TimingControl::Cycle(self.cycle_count(ctx, &control)))
-            }
+            _ => Some(TimingControl::Cycle(self.cycle_count(ctx, &control))),
         }
     }
 
@@ -2084,6 +2042,10 @@ fn unread_statement(kind: &WrittenKind) -> (Section, &'static str) {
         WrittenKind::Unclassified => (Section::Statements, "a statement with unrecognized syntax"),
         WrittenKind::ClockingBlock(_) => (Section::SvStatements, "a clocking block statement"),
         WrittenKind::Assertion(_) => (Section::Assertions, "a concurrent assertion"),
+        WrittenKind::CheckerInstantiation(_) => (
+            Section::Checkers,
+            "a checker instantiation in procedural code",
+        ),
         WrittenKind::Randsequence(_) => (Section::SvStatements, "a `randsequence` statement"),
         _ => (Section::SvStatements, "a statement of IEEE 1800"),
     }

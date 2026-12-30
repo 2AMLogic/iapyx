@@ -10044,6 +10044,43 @@ fn checker_disagreements_with_verilator_follow_the_standard() {
     );
 }
 
+/// A checker name in the compilation unit is a lexical declaration
+/// (§3.12.1, §17.3). Verilator accepts a forward reference by simple name,
+/// rejects the explicit unit qualifier and stops at package-local checkers.
+#[test]
+fn checker_lookup_in_source_order_matches_the_standard() {
+    check_ports("checker-lookup-order", &[
+        Port {
+            name: "declared_checker",
+            program: "checker ck(input logic x); endchecker module top; ck u(.x(1)); endmodule",
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "later_checker",
+            program: "module top; ck u(.x(1)); endmodule checker ck(input logic x); endchecker",
+            verilator: "",
+            ours: &["`ck` is used before its declaration"],
+        },
+        Port {
+            name: "unit_checker",
+            program: "checker ck(input logic x); endchecker module top; $unit::ck u(.x(1)); endmodule",
+            verilator: "syntax error",
+            ours: &[],
+        },
+        Port {
+            name: "checker_selected_before_second_import",
+            program: concat!(
+                "package a; checker ck(input logic x); endchecker endpackage\n",
+                "package b; checker ck(input logic y); endchecker endpackage\n",
+                "module top; import a::*; ck one(1); import b::*; ck two(.x(1)); endmodule",
+            ),
+            verilator: "'checker' below unit-level",
+            ours: &[],
+        },
+    ]);
+}
+
 /// Icarus Verilog 13.0 reads no `bind`: it is a syntax error to the
 /// compiler. Verilator 5.054 reads `bind scope instantiation ;` (IEEE 1800
 /// §23.11): the ports and the parameters of the instantiation refer to

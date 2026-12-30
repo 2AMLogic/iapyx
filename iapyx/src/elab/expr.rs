@@ -1099,6 +1099,14 @@ impl Elaborator<'_> {
         }
     }
 
+    /// The type of the expression a clocking block samples or drives: what
+    /// the typing layer read of an explicit binding, else what lowering
+    /// holds of it.
+    pub(super) fn bound_type(&self, bound: ExprId) -> Option<DataType> {
+        let typed = self.clocking_types.get(&bound).cloned();
+        typed.or_else(|| self.stored_type(bound))
+    }
+
     /// The type a lowered expression holds where lowering knows it: the
     /// declared type of an object or function result, the element an index
     /// of an unpacked array names, or the elements a slice of a fixed-size
@@ -1116,18 +1124,18 @@ impl Elaborator<'_> {
             base = *inner;
         }
         let mut stored = match &self.design().expr(base).kind {
+            // A clockvar has the type of the expression its block samples
+            // or drives.
+            ExprKind::Clockvar(var) => self
+                .design()
+                .clocking_signal(*var)
+                .bound()
+                .and_then(|bound| self.bound_type(bound)),
             ExprKind::Ref(id) => Some(self.object_type(*id)),
             ExprKind::Call {
                 callee: Callee::Function(id),
                 ..
             } => Some(self.object_type(self.function_result(*id)?)),
-            // A clockvar has the type of the signal its block samples or
-            // drives.
-            ExprKind::Clockvar(var) => self
-                .design()
-                .clocking_signal(*var)
-                .signal
-                .and_then(|signal| self.stored_type(signal)),
             _ => None,
         };
         for select in selects.into_iter().rev() {

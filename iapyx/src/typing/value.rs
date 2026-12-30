@@ -216,6 +216,22 @@ impl Value {
         }
     }
 
+    /// The number of values materialized by a copy, including its nested
+    /// elements. Empty aggregates occupy a slot even when they store no bits.
+    pub(super) fn allocated_parts(&self) -> u128 {
+        1 + match self {
+            Value::Array(parts) | Value::Struct(parts) => {
+                parts.iter().map(Value::allocated_parts).sum::<u128>()
+            }
+            Value::Assoc(entries, default) => entries
+                .iter()
+                .map(|(key, value)| key.allocated_parts() + value.allocated_parts())
+                .chain(default.iter().map(|value| value.allocated_parts()))
+                .sum(),
+            Value::Int(_, _) | Value::Real(_) | Value::Str(_) => 0,
+        }
+    }
+
     /// The bits the value stores: its integral width, 64 for a real, and a
     /// byte for each of a string, at least one, with the parts of an
     /// aggregate added up.

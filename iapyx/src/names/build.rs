@@ -47,6 +47,9 @@ pub(super) struct PendingTarget {
     pub node: SyntaxNode,
     /// Shared by all instances of one declaration; collected once.
     pub parameterized_instantiation: Option<SyntaxNode>,
+    /// The kind of the procedure, when the instantiation is a statement of
+    /// one (§17.3).
+    pub procedural: Option<iapyx_syntax::SyntaxKind>,
 }
 
 /// A declaration whose named type decides what it declares: a variable
@@ -498,6 +501,8 @@ pub(crate) struct Builder {
     /// Where the nets of a user-defined nettype, and the other names of one,
     /// are declared (IEEE 1800 §6.6.7).
     pub(super) nettype_declarations: BTreeSet<(FileId, iapyx_syntax::text::TextSize)>,
+    /// Where the instantiations that are statements start (§17.3).
+    pub(super) procedural_instantiations: BTreeSet<(FileId, iapyx_syntax::text::TextSize)>,
     /// Type actuals of module parameters, kept in the scope where they are
     /// written because the constant elaborator cannot represent class types.
     /// The instantiation of a `bind` directive is read in the scope of each
@@ -758,6 +763,7 @@ impl Builder {
             member_bindings: BTreeMap::new(),
             class_type_uses: BTreeMap::new(),
             nettype_declarations: BTreeSet::new(),
+            procedural_instantiations: BTreeSet::new(),
             module_type_actuals: BTreeMap::new(),
             bound_arguments: HashMap::new(),
             bound_held_types: HashMap::new(),
@@ -1733,6 +1739,7 @@ impl Builder {
                             symbol,
                             node: target.clone(),
                             parameterized_instantiation: parameterized_instantiation.take(),
+                            procedural: None,
                         });
                     }
                 }
@@ -1761,8 +1768,7 @@ impl Builder {
             Item::Import(import) => self.declare_import(scope, file, &import),
             Item::Export(node) => self.scopes[scope].exports.push(node),
             Item::Modport(modport) => {
-                let element = element_of(self, scope);
-                if let Some(element) = element {
+                if let Some(element) = self.element_of(scope) {
                     for item in modport.items().collect::<Vec<_>>() {
                         if let Some(owner) = item.name().and_then(|name| {
                             self.declare(
@@ -3388,6 +3394,7 @@ impl Builder {
     /// statement is read down to its operands, and a chain of operators is
     /// as deep as it is long.
     pub(super) fn walk_statements(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
+        let procedure = node.kind();
         let mut levels = vec![(scope, node.children())];
         while let Some((scope, children)) = levels.last_mut() {
             let Some(child) = children.next() else {
@@ -3421,7 +3428,7 @@ impl Builder {
                 }
                 STMT => {
                     let statement = ast::Stmt::from_syntax(child.clone());
-                    match statement.block_scope() {
+                    let next = match statement.block_scope() {
                         None => Some((scope, child)),
                         Some((block, label_node)) => {
                             let label = label_node.as_ref().and_then(path::identifier);
@@ -3449,7 +3456,25 @@ impl Builder {
                             }
                             Some((inner, block.clone()))
                         }
+                    };
+                    // A checker instantiated here (§17.3) is declared in
+                    // the block it is written in: that of its label (§9.3.5)
+                    // or else the block around it, with a name or without.
+                    if let ast::StmtKind::CheckerInstantiation(instantiation) = statement.kind() {
+                        let declaration_scope = next.as_ref().map_or(scope, |(inner, _)| *inner);
+                        self.procedural_instantiations
+                            .insert((file, instantiation.syntax().text_range().start));
+                        let pending = self.targets.len();
+                        self.declare_item(
+                            declaration_scope,
+                            file,
+                            Item::Instantiation(instantiation.clone()),
+                        );
+                        for target in &mut self.targets[pending..] {
+                            target.procedural = Some(procedure);
+                        }
                     }
+                    next
                 }
                 FUNCTION_DECL | TASK_DECL | CLASS_DECL => None,
                 _ => Some((scope, child)),
@@ -3490,18 +3515,7 @@ impl Builder {
     /// [`Self::index_scopes`] for one scope, for a scope the third pass
     /// declares after the builder has indexed the others.
     pub(super) fn index_scope(&mut self, scope: ScopeId) {
-        let mut owner = self.scopes[scope].element;
-        let mut parent = self.scopes[scope].parent;
-        while owner.is_none() {
-            match parent {
-                Some(next) => {
-                    owner = self.scopes[next].element;
-                    parent = self.scopes[next].parent;
-                }
-                None => break,
-            }
-        }
-        if let Some(element) = owner {
+        if let Some(element) = self.element_of(scope) {
             self.elements[element].scopes.push(scope);
             // The scopes of a checker exist in each instance of the
             // element it is declared in too: its names are resolved from
@@ -3512,7 +3526,7 @@ impl Builder {
             {
                 let around = self.scopes[self.elements[declared].scope]
                     .parent
-                    .and_then(|parent| element_of(self, parent));
+                    .and_then(|parent| self.element_of(parent));
                 let Some(around) = around else {
                     break;
                 };
@@ -3522,9 +3536,15 @@ impl Builder {
         }
     }
 
-    /// The element a scope is written in.
-    pub(super) fn element_of(&self, scope: ScopeId) -> Option<ElementId> {
-        element_of(self, scope)
+    /// Finds the first element on the lexical parent chain, starting at `scope`.
+    pub(super) fn element_of(&self, mut scope: ScopeId) -> Option<ElementId> {
+        loop {
+            let current = &self.scopes[scope];
+            if let Some(element) = current.element {
+                return Some(element);
+            }
+            scope = current.parent?;
+        }
     }
 }
 
@@ -3607,18 +3627,6 @@ pub(super) fn cross_items(node: &SyntaxNode) -> Vec<SyntaxNode> {
 fn split_port_type(direction: Direction, kind: &SymbolKind) -> bool {
     matches!(kind, SymbolKind::Net)
         || (direction == Direction::Output && matches!(kind, SymbolKind::Var))
-}
-
-/// The element a scope is the body of, or is written in.
-fn element_of(builder: &Builder, scope: ScopeId) -> Option<ElementId> {
-    let mut scope = Some(scope);
-    while let Some(current) = scope {
-        if let Some(element) = builder.scopes[current].element {
-            return Some(element);
-        }
-        scope = builder.scopes[current].parent;
-    }
-    None
 }
 
 impl Export {

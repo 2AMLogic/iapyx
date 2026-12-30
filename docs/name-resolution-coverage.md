@@ -1820,14 +1820,25 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A sequence, a property, a `let` or a function declared in a checker is a scope its body is read in.
 - A checker instantiation names a checker where the instance is written, simply or through a package, and connects its formals as a module's ports are connected (§23.3.2): by position, by name, by an implicit `.name` and by `.*`;
 - a formal the checker does not declare, an ordered connection past the last formal, positional and named connections in one instantiation and a formal connected twice are reported.
+- Checker instantiations read explicit and wildcard imports at the checker name (§17.3, §26.3). The first reference that selects a wildcard import makes that checker locally visible. The checker's formals then determine which names a `.*` connection reads.
+- A checker in the compilation unit must be visible at the instantiation, including across files and through `$unit::` (§3.12.1). A bound checker name is read at the directive and its actuals in the target (§23.11).
 - An upward name written in a checker declared in a module is searched from each instance of that module.
 - A module, an interface or a program is not instantiated in a checker, and a hierarchical name does not reach into a checker, through an instance of one or through the checker itself (§23.6).
+- A checker is instantiated in procedural code too (§17.3): a statement that writes two names before its connections is the instantiation of a checker, one instance, with event and property expressions for actuals. `$unit::` may name the checker (§3.12.1), and a checker visible at the statement comes before a module of its name. The instance is declared in the block it is written in, with a name or without, the label of its statement naming one (§9.3.5). A module, an interface, a program or a primitive named there, and a name that is no checker, are reported.
+- A checker is instantiated in procedural code only in an initial or an always procedure, not in a task, a function or a final procedure, not in a fork-join block of any kind, and not in a procedure of a checker (§16.14, §17.3).
+- `tests/name_resolution.rs::a_checker_is_instantiated_in_procedural_code`
+- `tests/name_resolution.rs::a_procedural_checker_instance_is_declared_in_the_block_it_is_written_in`
+- `tests/name_resolution.rs::a_checker_visible_at_a_statement_comes_before_a_definition_of_its_name`
+- `tests/name_resolution.rs::a_procedural_checker_is_named_through_the_compilation_unit`
+- `tests/name_resolution.rs::a_checker_is_instantiated_only_in_an_initial_or_an_always_procedure`
+- `tests/name_resolution.rs::a_procedural_instantiation_of_what_is_no_checker_is_reported`
+- `tests/name_resolution.rs::a_checker_is_not_instantiated_in_a_fork_or_in_a_procedure_of_a_checker`
 - See the checker probes below.
 
 **What is not resolved**
 
-- A checker instantiated in procedural code (§17.3) is not parsed as an instantiation.
-- The order of a checker's declaration and its instantiation in one scope is not checked.
+- A checker instantiated in procedural code is resolved and not elaborated; elaboration reports it at the statement.
+- Forward references to checker declarations outside the compilation unit remain unchecked when no wildcard import competes for the name.
 - A checker instance is not in the static instance tree, so a generate construct of a checker has no instance to search a hierarchical name from.
 - A member of an untyped formal is not read against the actual of its instance (§11.12, §16.8).
 - Type checking still needs to enforce the type requirement for an explicitly directed formal, the legal types of formals, and the restriction on modifying an input formal.
@@ -1859,6 +1870,11 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_checker_formal_connected_more_than_once_is_reported`
 - `tests/name_resolution.rs::a_wildcard_or_implicit_connection_binds_a_checker_instance_in_the_instantiating_scope`
 - `tests/name_resolution.rs::a_checker_is_named_through_its_package`
+- `tests/name_resolution.rs::checker_instances_read_imports_at_the_instantiation`
+- `tests/name_resolution.rs::a_package_can_reexport_a_checker_used_by_a_nested_instance`
+- `tests/name_resolution.rs::a_checker_instantiation_makes_its_wildcard_import_visible`
+- `tests/name_resolution.rs::a_checker_in_the_compilation_unit_is_visible_in_source_order`
+- `tests/name_resolution.rs::a_bind_reads_the_checker_at_the_directive_and_the_actuals_in_its_target`
 - `tests/name_resolution.rs::a_checker_may_be_declared_in_a_module_a_package_or_a_checker`
 - `tests/name_resolution.rs::a_hierarchical_name_does_not_reach_into_a_checker`
 - `tests/name_resolution.rs::a_module_is_not_instantiated_in_a_checker`
@@ -3783,18 +3799,28 @@ standard:
 | `checker c(pair_t p, q)` reading `p.hi` and `q.lo`, where `pair_t` is a packed struct | `q` inherits `pair_t` from `p`, so `q.lo` resolves to the struct member (§17.2). | Rejects `q.lo` because it gives `q` type `logic`. |
 | `checker c(input logic a, output bit f, g)` assigning to `f` and `g` | `g` inherits the `output` direction and `bit` type from `f`, so assigning to it is permitted (§17.2). The direction rule test checks `g`'s port symbol directly. | Rejects the assignment to `g` with `ASSIGNIN` because it treats `g` as an input. |
 
+The `checker_lookup_in_source_order_matches_the_standard` probes cover
+checker instantiations under §3.12.1, §17.3 and §26.3. Verilator 5.054
+accepts an unqualified checker name both before and after its declaration
+in the compilation unit. The resolver reports the forward reference.
+Verilator rejects `$unit::ck u(.x(1));` at syntax even with a prior
+declaration. It rejects the package declarations in the two-import probe
+before reaching either instance. Icarus Verilog 13.0 rejects the checker
+declaration at syntax in all four probes.
+
 Verilator 5.054 also refuses a checker declared below the compilation unit
 with `Unsupported: 'checker' below unit-level`, so a checker declared in a
-module, an interface, a program, a checker or a package has a rule test only. A module instantiated
+module, an interface, a program, a checker or a package has no agreeing reference. A module instantiated
 in a checker, `checker c(logic a); child u(); endchecker`, and a checker
 instantiated in procedural code, `initial begin c ck(x, y); end`, are a
 syntax error to it: the standard refuses the first (§17.2) and permits the
-second (§17.3), which the parser does not read as an instantiation yet. A
+second (§17.3), which the resolver reads, so it has a rule test only. A
 default on a formal is `Unsupported: checker port variable default value`
-to it. A connection by position whose actual is an event expression,
-`c ck(x, posedge clk)`, is a syntax error to it and to the parser, which
-reads an expression there; the standard takes a `property_actual_arg`
-(A.2.10).
+to it. A connection by position whose actual is an event
+expression, `c ck(x, posedge clk)`, is a syntax error to it. Among the items
+the parser reads an expression there and reports it too, where the standard
+takes a `property_actual_arg` (A.2.10). A procedural checker instance and an
+item with an explicit `$unit::` checker name both read property actuals.
 
 Verilator 5.054 and Icarus Verilog 13.0 each refuse a method of a class
 declared with a static lifetime (§6.21), and each accepts a static method, a

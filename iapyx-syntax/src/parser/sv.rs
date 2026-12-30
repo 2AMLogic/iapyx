@@ -1336,6 +1336,7 @@ impl<'s> Parser<'s> {
             IDENT | ESCAPED_IDENT | SYSTEM_IDENT if self.sv_at_declaration() => {
                 self.sv_typed_decl()
             }
+            SYSTEM_IDENT if self.at_checker_instantiation() => self.checker_instantiation(),
             IDENT | ESCAPED_IDENT if self.sv_at_delayed_declaration() => self.sv_typed_decl(),
             _ => return false,
         }
@@ -1507,6 +1508,9 @@ impl<'s> Parser<'s> {
             KW_assert | KW_assume | KW_cover | KW_restrict => self.assertion_after(0),
             KW_expect => self.expect_stmt(),
             _ if self.production > 0 && self.production_statement() => {}
+            // No other statement has two names side by side (§17.3); which
+            // of them is a checker is left to name resolution.
+            _ if self.at_checker_instantiation() => self.checker_instantiation(),
             _ => return false,
         }
         true

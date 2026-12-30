@@ -13539,6 +13539,287 @@ fn a_checker_instantiation_naming_no_checker_is_reported() {
 }
 
 #[test]
+fn a_checker_is_instantiated_in_procedural_code() {
+    // §17.3: among the statements of a procedure, with the label of the
+    // statement or without, through a package, and with an event
+    // expression for an actual (A.2.10).
+    let design = resolve(concat!(
+        "package p; checker pk(x); endchecker endpackage\n",
+        "checker ck(x, event e); endchecker\n",
+        "module top; logic a, clk;\n",
+        "  initial ck c0(a, posedge clk);\n",
+        "  always @(posedge clk) if (a) lbl: ck c1(.x(a), .e(negedge clk));\n",
+        "  initial begin p::pk c2(a); case (a) 1: p::pk c3[2](a); endcase end\n",
+        "  always_comb p::pk c4(a);\n",
+        "  initial begin : g p::pk c0(a); end\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_procedural_checker_instance_is_declared_in_the_block_it_is_written_in() {
+    // The label of a statement makes it a named block (§9.3.5), and blocks
+    // apart may name an instance alike, with names or without.
+    clean(&resolve(concat!(
+        "checker ck(); endchecker\n",
+        "module top;\n",
+        "  initial left: ck u();\n",
+        "  initial right: ck u();\n",
+        "  initial begin ck u(); end\n",
+        "  initial begin ck u(); end\n",
+        "endmodule\n",
+    )));
+    one_error(
+        &resolve(concat!(
+            "checker ck(); endchecker\n",
+            "module top;\n",
+            "  initial begin ck u(); ck u(); end\n",
+            "endmodule\n",
+        )),
+        &["t.sv:3:28:", "`u` is already declared"],
+    );
+    one_error(
+        &resolve(concat!(
+            "checker ck(x); endchecker\n",
+            "module top; logic a;\n",
+            "  initial begin ck c(a); $display(c.x); end\n",
+            "endmodule\n",
+        )),
+        &["a hierarchical name does not reach into a checker"],
+    );
+}
+
+#[test]
+fn a_checker_visible_at_a_statement_comes_before_a_definition_of_its_name() {
+    clean(&resolve(concat!(
+        "module ck(input logic other); endmodule\n",
+        "module top;\n",
+        "  checker ck(input logic x); endchecker\n",
+        "  logic a;\n",
+        "  initial ck u(.x(a));\n",
+        "endmodule\n",
+    )));
+    clean(&resolve(concat!(
+        "package p; checker ck(input logic x); endchecker endpackage\n",
+        "module ck(input logic other); endmodule\n",
+        "interface bus; logic a; endinterface\n",
+        "module top; import p::*; virtual bus vif;\n",
+        "  initial ck u(.x(vif.a));\n",
+        "endmodule\n",
+    )));
+}
+
+#[test]
+fn a_procedural_checker_is_named_through_the_compilation_unit() {
+    clean(&resolve(concat!(
+        "checker ck(); endchecker\n",
+        "module top;\n",
+        "  checker ck(input logic x); endchecker\n",
+        "  initial $unit::ck u();\n",
+        "  initial begin $unit::ck v[2](); end\n",
+        "endmodule\n",
+    )));
+    one_error(
+        &resolve("module top;\n  initial $unit::nosuch u();\nendmodule\n"),
+        &["t.sv:2:11:", "unknown checker `$unit::nosuch`"],
+    );
+}
+
+#[test]
+fn checker_instances_read_imports_at_the_instantiation() {
+    for import in ["import p::ck;", "import p::*;"] {
+        for procedure in ["", "initial "] {
+            let design = resolve(&format!(
+                "checker ck(input logic outer); endchecker\n\
+                 package p; checker ck(input logic inner); endchecker endpackage\n\
+                 module top; logic v; {procedure}ck a(.outer(v));\n\
+                 {import} {procedure}ck b(.inner(v)); endmodule"
+            ));
+            clean(&design);
+            assert_eq!(
+                nth_reference(&design, "ck", 0),
+                Some(Target::Symbol(design.symbols_of(design.unit())["ck"]))
+            );
+            assert_eq!(
+                nth_reference(&design, "ck", 1),
+                Some(Target::Symbol(design.symbols_of(body(&design, "p"))["ck"]))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_checker_instantiation_makes_its_wildcard_import_visible() {
+    let packages = concat!(
+        "package a; checker ck(input logic x); endchecker endpackage\n",
+        "package b; checker ck(input logic y); endchecker endpackage\n",
+        "package data_a; logic x; endpackage package data_b; logic x; endpackage\n",
+    );
+    for first in ["ck one(1);", "initial begin ck one(1); end"] {
+        let design = resolve(&format!(
+            "{packages}module top; import a::*; {first} import b::*;\n\
+             import data_a::*; ck two(.*); import data_b::*; wire w = x; endmodule"
+        ));
+        clean(&design);
+        let ck = Target::Symbol(design.symbols_of(body(&design, "a"))["ck"]);
+        assert_eq!(nth_reference(&design, "ck", 0), Some(ck));
+        assert_eq!(nth_reference(&design, "ck", 1), Some(ck));
+        let x = Target::Symbol(design.symbols_of(body(&design, "data_a"))["x"]);
+        assert_eq!(target(&design, ".*"), x);
+        assert_eq!(target(&design, "x"), x);
+    }
+
+    let design = resolve(&format!(
+        "{packages}module top; import a::*; import b::*; initial ck one(1); endmodule"
+    ));
+    one_error(&design, &["`ck` is ambiguous", "`a` and `b`"]);
+
+    let design = resolve(&format!(
+        "{packages}module top; import a::*; ck one(.x(1)); checker ck(input logic y); endchecker endmodule"
+    ));
+    one_error(
+        &design,
+        &[
+            "`ck` is declared after a reference",
+            "locally visible from package `a`",
+        ],
+    );
+}
+
+#[test]
+fn a_checker_in_the_compilation_unit_is_visible_in_source_order() {
+    for name in ["ck", "$unit::ck"] {
+        let design = Design::resolve(vec![
+            SourceFile::systemverilog("first.sv", format!("module m; {name} u(); endmodule")),
+            SourceFile::systemverilog("second.sv", "checker ck(); endchecker"),
+        ]);
+        one_error(
+            &design,
+            &[
+                "first.sv:1:11:",
+                "`ck` is used before its declaration",
+                "second.sv:1:",
+            ],
+        );
+    }
+    let design = resolve(concat!(
+        "package a; checker ck(input logic x); endchecker endpackage\n",
+        "package b; checker ck(input logic y); endchecker endpackage\n",
+        "import a::*; module one; $unit::ck u(.x(1)); endmodule\n",
+        "import b::*; module two; checker ck(input logic y); endchecker $unit::ck u(.x(1)); endmodule"
+    ));
+    clean(&design);
+    let ck = Target::Symbol(design.symbols_of(body(&design, "a"))["ck"]);
+    assert_eq!(nth_reference(&design, "$unit::ck", 0), Some(ck));
+    assert_eq!(nth_reference(&design, "$unit::ck", 1), Some(ck));
+
+    one_error(
+        &resolve("module top; $unit::missing u(); endmodule"),
+        &["t.sv:1:13:", "unknown checker `$unit::missing`"],
+    );
+}
+
+#[test]
+fn a_package_can_reexport_a_checker_used_by_a_nested_instance() {
+    let design = resolve(concat!(
+        "package p; checker ck(input logic x); endchecker endpackage\n",
+        "package forwarding; import p::*;\n",
+        "  checker wrapper(input logic x); ck inst(.x(x)); endchecker\n",
+        "  export p::*; endpackage\n",
+        "module top; forwarding::ck c(.x(1)); endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "forwarding::ck"),
+        Target::Symbol(design.symbols_of(body(&design, "p"))["ck"])
+    );
+}
+
+#[test]
+fn a_bind_reads_the_checker_at_the_directive_and_the_actuals_in_its_target() {
+    let design = resolve(concat!(
+        "package a; checker ck(input logic x); endchecker endpackage\n",
+        "package b; checker ck(input logic y); endchecker endpackage\n",
+        "module leaf; logic x; import b::*; endmodule\n",
+        "import a::*; module top; leaf inst(); bind leaf ck one(.*); endmodule\n",
+        "import b::*; module another; ck two(.x(1)); endmodule",
+    ));
+    clean(&design);
+    let ck = Target::Symbol(design.symbols_of(body(&design, "a"))["ck"]);
+    assert_eq!(nth_reference(&design, "ck", 0), Some(ck));
+    assert_eq!(nth_reference(&design, "ck", 1), Some(ck));
+    assert_eq!(
+        target(&design, ".*"),
+        Target::Symbol(design.symbols_of(body(&design, "leaf"))["x"])
+    );
+}
+
+#[test]
+fn a_checker_is_instantiated_only_in_an_initial_or_an_always_procedure() {
+    for (procedure, place) in [
+        ("task t(); ck c(); endtask", "a task"),
+        ("function void f(); ck c(); endfunction", "a function"),
+        ("final ck c();", "a final procedure"),
+    ] {
+        let program = format!("checker ck(); endchecker\nmodule top;\n  {procedure}\nendmodule\n");
+        one_error_at(
+            &program,
+            3,
+            "ck",
+            &[format!(
+                "checker `ck` shall not be instantiated in {place} (§17.3)"
+            )],
+        );
+    }
+}
+
+#[test]
+fn a_procedural_instantiation_of_what_is_no_checker_is_reported() {
+    let program = concat!(
+        "module m; endmodule\n",
+        "module top;\n",
+        "  initial m u0();\n",
+        "  initial nosuch u1();\n",
+        "endmodule\n",
+    );
+    reports(
+        &resolve(program),
+        &[
+            "t.sv:3:11: error: `m` is a module; only a checker is instantiated in procedural code (§17.3)",
+            "t.sv:4:11: error: unknown checker `nosuch`",
+        ],
+    );
+}
+
+#[test]
+fn a_checker_is_not_instantiated_in_a_fork_or_in_a_procedure_of_a_checker() {
+    for join in ["join", "join_any", "join_none"] {
+        let program = format!(
+            "checker ck(x); endchecker\nmodule top; logic a;\n  initial fork begin ck c(a); end {join}\nendmodule\n"
+        );
+        one_error_at(
+            &program,
+            3,
+            "ck",
+            &["checker `ck` shall not be instantiated in a fork-join block (§17.3)".to_owned()],
+        );
+    }
+    one_error_at(
+        concat!(
+            "checker ck(x); endchecker\n",
+            "checker outer(y);\n",
+            "  initial ck c(y);\n",
+            "endchecker\n",
+            "module top; endmodule\n",
+        ),
+        3,
+        "ck",
+        &["shall not be instantiated in a procedure of a checker (§17.3)".to_owned()],
+    );
+}
+
+#[test]
 fn a_sequence_a_property_and_a_let_are_scopes_their_bodies_are_read_in() {
     let design = resolve(concat!(
         "module top(input logic x, clk);\n",
