@@ -1278,6 +1278,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - a pattern written as the value of an entry has the type of the element or member the entry gives a value to, and gives it a value part by part as a positional, a keyed or a `default` entry does;
 - a packed struct takes the same patterns for its members, and a packed array, a vector and an integer atom type one value for each element of the first packed dimension or each bit of the atom (§6.3.2, §7.4.1), with the parts assembled into one packed value;
 - a positional pattern for a dynamic array or a queue gives it as many elements as the pattern has values, the empty pattern none, as a fixed-size array (§7.5, §7.10);
+- in a keyed pattern for a dynamic array or queue, the greatest explicit index determines the length. Indices are distinct nonnegative integer constants. A `default` fills gaps through that index, and a pattern containing only a default constructs an empty array. A bounded queue retains the leading elements that fit (§10.9.1, §7.10.3).
+- a type key in a dynamic, queue or associative array pattern is an error at the key.
 - a keyed pattern gives an associative array an entry for each `key: value` entry, in the order the entries are written, the key a constant read as an index of the array is (§7.8) and the value in the element type, and the empty pattern no entry;
 - a `default: value` entry of such a pattern gives no key an entry, and its value, in the element type, is what a read of a key without an entry takes;
 - each assignment-compatible value is converted to its destination type.
@@ -1288,7 +1290,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **What is not done**
 
-- a pattern that is `keyed` for a dynamic array or a queue, one for an associative array with `a data type as its key`, one whose `default` reaches into the elements of an associative array it does not take as a whole, a pattern for a `real`, an `enum`, a `scalar of one bit` or a `union`, and an unprefixed pattern with `no type from its context`
+- a pattern whose `default` reaches into the elements of an associative array it does not take as a whole, a pattern for a `real`, an `enum`, a `scalar of one bit` or a `union`, and an unprefixed pattern with `no type from its context`
 
 **Implemented by**
 
@@ -1297,6 +1299,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `pattern_value`
 - `placed_values`
 - `replication_count`
+- `indexed_dynamic_pattern`
 - `keyed_entries`
 - `keyed_pattern`
 - `assoc_pattern`
@@ -1316,6 +1319,12 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **Tests**
 
+- `tests/typing_differential.rs::keyed_dynamic_patterns_against_the_pinned_references`
+- `tests/typing_sv.rs::indexed_dynamic_patterns_are_checked_in_untaken_statements`
+- `tests/typing_sv.rs::indexed_dynamic_patterns_resolve_a_scoped_index_and_a_scoped_type_key`
+- `tests/typing_sv.rs::indexed_patterns_size_dynamic_arrays_and_queues`
+- `tests/typing_sv.rs::indexed_dynamic_patterns_check_keys_values_and_the_final_size`
+- `tests/typing_sv.rs::indexed_dynamic_patterns_check_discarded_values_and_evaluate_defaults_once`
 - `tests/typing_sv.rs::explicitly_typed_assignment_patterns_supply_their_own_context`
 - `tests/typing_sv.rs::explicitly_typed_assignment_pattern_errors_locate_the_type_or_value`
 - `tests/typing_sv.rs::typed_pattern_suffixes_read_the_constructed_value`
@@ -4415,6 +4424,17 @@ compared with Verilator alone.
 
 ### Dynamic arrays and queues
 
+IEEE 1800-2017 §10.9.1 gives array assignment patterns index keys. For
+`int d[] = '{1: 6, 0: 2}`, iapyx constructs two elements, 2 and 6.
+For `'{3: 8, default: 5}`, it constructs 5, 5, 5 and 8. A queue with
+only a default has size zero. Icarus Verilog 13.0 reports a syntax error
+at the keyed pattern. Verilator 5.054 rejects index and default keys on
+dynamic arrays and queues, including bounded queues. The differential
+test `keyed_dynamic_patterns_against_the_pinned_references` checks those
+diagnostics on the same functions that iapyx evaluates. In a separate
+measurement, slang 12.3.0 in IEEE 1800-2017 mode evaluated the four
+functions to 226, 455, 0 and 239, matching iapyx.
+
 A dynamic array and a queue hold the elements a positional assignment
 pattern or an assignment of another array gives them (IEEE 1800-2017
 §7.5.1, §7.6, §7.10.1, §10.9), indexed from 0. `size` gives the number of
@@ -4767,8 +4787,7 @@ an entry that is an array of a fixed size, and in a local parameter. A
 key that is not known, a key two entries give a value and a value that
 cannot take the element type are errors where they are written, as in a
 pattern for a fixed-size array, and a value without a key is an error at
-the pattern. A data type as a key is reported as unsupported where it is
-written.
+the pattern. A type key is an error at the key (§10.9.1).
 
 A `default: value` entry gives no key an entry. Its value, converted to
 the element type, is what a read of a key without an entry takes from
@@ -4884,7 +4903,7 @@ reference reads a call the last of them describes.
 | `int a[string] = '{"x": 1, "y": 2};` and `int a[int] = '{1: 1, 5: 5};` | two entries each | the same two entries, read by key in a constant function |
 | `int a[*] = '{default: 3, 1: 1};` and `int a[string] = '{"x": 1, default: 0};` | one entry each: a `default` gives none | one entry each |
 | `a = '{"x": 3, "x": 4};` | one entry, of value `4`: the last entry of a key wins | an error at the second key, as in a pattern for a fixed-size array |
-| `a = '{int: 5};` | `Operator SETASSOC expected non-datatype key but 'int' is a datatype.` | unsupported at the key |
+| `a = '{int: 5};` | `Operator SETASSOC expected non-datatype key but 'int' is a datatype.` | error at the key |
 | `a = '{default: 9};` read as `a["x"]`, and after `a.delete()`, after `b = a`, after `a = '{"x": 1}` and after `a = '{}'`; `a["z"]++` after `a = '{"x": 1, default: 9}'` | `9`, also after the `delete` and in the copy `b`; `0` after each pattern with no `default`; `10` | the same values |
 | A `default` alone, after the entries and before them, for `int`, `byte`, `real`, string, struct and queue elements and the wildcard `*`, over a member of a struct and an element of an array, `'{default: '{default: 3}}` for `int a[2][string]`, read by key, by `num`, `exists`, `first` and `foreach`, after `++`, `+=`, `delete`, a copy, an `input` argument and a pattern as one, and a pattern without a `default` | reads them at run time | the same 27 values, in a constant function, as `defaults_of_associative_array_patterns_match_verilator_at_runtime` compares |
 | `a[7].x = 1` after `'{default: '{3, 4}}` for a struct element, `a[7][3:0] = 4'h1` after `'{default: 8'hA5}`, and `a["k"].push_back(4)`, `a["k"][$] = 9` and `a["k"].pop_front()` after `'{default: '{1, 2, 3}}` for a queue element | the new entry starts from the `default`: `y` is `4`, the element `8'hA1`, and the queue holds four elements, `9` as its third, and two after the pop | the same values |

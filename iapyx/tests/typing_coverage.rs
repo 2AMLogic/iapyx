@@ -105,7 +105,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 20] = [
+const PROBES: [Probe; 18] = [
     Probe {
         section: "§21.3.3",
         construct: "%p",
@@ -123,18 +123,8 @@ const PROBES: [Probe; 20] = [
     },
     Probe {
         section: "§10.9",
-        construct: "keyed",
-        source: "localparam int A[] = '{0: 1, default: 0};",
-    },
-    Probe {
-        section: "§10.9",
         construct: "default",
         source: "localparam int A[2][string] = '{default: 0};",
-    },
-    Probe {
-        section: "§10.9",
-        construct: "a data type as its key",
-        source: "localparam int A[string] = '{int: 1, \"x\": 2};",
     },
     Probe {
         section: "§10.9",

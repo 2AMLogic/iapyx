@@ -2,6 +2,8 @@
 //! `inside` operator, the streaming concatenation and the assignment
 //! patterns, and how each reports what iapyx does not read yet.
 
+use std::collections::{btree_map::Entry, BTreeMap};
+
 use iapyx_syntax::ast::{self, all_exprs, AstNode};
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
@@ -892,15 +894,12 @@ impl Evaluator<'_> {
                 }
                 // A dynamic array or a queue takes as many elements as a
                 // positional pattern has values (IEEE 1800-2017 §10.9,
-                // §7.5.1, §7.10.1). A keyed pattern names its elements by
-                // index, and the array has no range to place them in.
+                // §7.5.1, §7.10.1). Explicit indices instead determine the
+                // size of a keyed pattern.
                 Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
                     let element = array.element_type();
                     if keyed {
-                        self.unsupported(
-                            node.text_range(),
-                            "a keyed assignment pattern for a dynamic array or a queue",
-                        )
+                        self.indexed_dynamic_pattern(pattern, target, &element, &items, want)
                     } else {
                         self.positional_pattern(
                             pattern,
@@ -1129,6 +1128,201 @@ impl Evaluator<'_> {
         Evaluated::new(target.clone(), assembled(target, values))
     }
 
+    /// For a dynamic array or queue the largest explicit index determines the
+    /// size (§10.9.1). Keep entries sparse until coverage and the width of the
+    /// result are known. Even an index beyond a queue's bound participates in
+    /// sizing and checking the pattern before truncation (§7.10.3).
+    fn indexed_dynamic_pattern(
+        &mut self,
+        pattern: &ast::AssignPattern,
+        target: &DataType,
+        element: &DataType,
+        items: &[ast::PatternItem],
+        want: bool,
+    ) -> Evaluated {
+        let node = pattern.syntax();
+        let capacity = pattern_capacity(target) as u128;
+        let mut entries = BTreeMap::new();
+        let mut default = None;
+        let mut bits = 0;
+        let mut retained_entries = 0;
+        let mut parts = 0;
+        for item in items {
+            if item.is_default() {
+                if default.replace(item).is_some() {
+                    return self.error(
+                        item.syntax().text_range(),
+                        "the assignment pattern has a `default` entry already",
+                    );
+                }
+                continue;
+            }
+            let key = match self.variable_array_pattern_index(item) {
+                Ok(key) => key,
+                Err(reported) => return reported,
+            };
+            let index = match self.pattern_key(&key) {
+                Index::Known { number } if number >= 0 => number as u128,
+                Index::Known { .. } => {
+                    return self.error(
+                        key.text_range(),
+                        "the array pattern index must be nonnegative",
+                    );
+                }
+                Index::Unknown => {
+                    return self.error(
+                        key.text_range(),
+                        "the array pattern index has an `x` or a `z`",
+                    );
+                }
+                Index::Broken if self.checking_parameter_reads => {
+                    self.pattern_value(item, element, false);
+                    continue;
+                }
+                Index::Broken => return Self::poison(),
+            };
+            let Entry::Vacant(slot) = entries.entry(index) else {
+                return self.error(
+                    key.text_range(),
+                    format!("two entries give a value to element `{index}` of `{target}`"),
+                );
+            };
+            let evaluated = self.pattern_value(item, element, want);
+            if evaluated.ty == DataType::Error {
+                return evaluated;
+            }
+            if index < capacity {
+                retained_entries += 1;
+                if let Some(value) = &evaluated.value {
+                    // Empty aggregate elements still occupy slots in the result.
+                    parts += value.allocated_parts();
+                    if parts > u128::from(MAX_WIDTH) {
+                        return self.error(node.text_range(), "the array has too many elements");
+                    }
+                    bits += value.unaccounted_bits_of(element, false);
+                    if let Err(message) = checked_total(bits, "the constant") {
+                        return self.error(node.text_range(), message);
+                    }
+                }
+                slot.insert(evaluated.value);
+            } else {
+                slot.insert(None);
+            }
+        }
+        let size = entries.last_key_value().map_or(0, |(index, _)| index + 1);
+        let retained = size.min(capacity);
+        if retained > u128::from(MAX_WIDTH) {
+            return self.error(node.text_range(), "the array has too many elements");
+        }
+        let holes = size - entries.len() as u128;
+        let fallback = if let Some(item) = default {
+            let mut element_bits = 0;
+            let value = match self.array_pattern_default(
+                node,
+                item,
+                element,
+                &mut element_bits,
+                want && holes != 0,
+            ) {
+                Ok(value) => value,
+                Err(reported) => return reported,
+            };
+            let copies = retained - retained_entries;
+            if let Some(value) = &value {
+                parts += value.allocated_parts() * copies;
+                if parts > u128::from(MAX_WIDTH) {
+                    return self.error(node.text_range(), "the array has too many elements");
+                }
+            }
+            bits += element_bits * copies;
+            if let Err(message) = checked_total(bits, "the constant") {
+                return self.error(node.text_range(), message);
+            }
+            value
+        } else if holes != 0 {
+            return self.error(node.text_range(), format!("the assignment pattern for `{target}` has no `default` for its missing indices"));
+        } else {
+            None
+        };
+        let value = if want {
+            let mut explicit = entries.into_iter().peekable();
+            (0..retained)
+                .map(|index| match explicit.next_if(|(key, _)| *key == index) {
+                    Some((_, value)) => value,
+                    None => fallback.clone(),
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(Value::Array)
+        } else {
+            None
+        };
+        Evaluated::new(target.clone(), value)
+    }
+
+    /// A non-default key of a variable-size array pattern must be an index
+    /// expression. A bare or dimensioned typedef is a type key just as a
+    /// built-in data type is (§10.9.1).
+    fn variable_array_pattern_index(
+        &mut self,
+        item: &ast::PatternItem,
+    ) -> Result<SyntaxNode, Evaluated> {
+        let index = item.key().and_then(|key| {
+            if ast::is_expr(&key) {
+                Some(key)
+            } else {
+                // The parser also uses a DATA_TYPE wrapper for a bare pkg::I.
+                key.child_node(SyntaxKind::PATH_EXPR)
+                    .filter(|path| path.text_range() == key.text_range())
+            }
+        });
+        let index = index.filter(|key| {
+            let Unwrapped::Node(inner) = Self::unwrap(key) else {
+                return true;
+            };
+            let Some(path) = ast::PathExpr::cast(inner) else {
+                return true;
+            };
+            let names: Vec<_> = path.segments().collect();
+            let names: Vec<_> = names.iter().map(String::as_str).collect();
+            !matches!(self.scope.lookup_type(&names), Some(Binding::Type(_)))
+        });
+        index.ok_or_else(|| {
+            self.error(
+                type_key_range(item),
+                "a variable-size array pattern requires an index or `default` key",
+            )
+        })
+    }
+
+    /// Convert a default to one element, recursively if needed (§10.9.1).
+    fn array_pattern_default(
+        &mut self,
+        node: &SyntaxNode,
+        item: &ast::PatternItem,
+        element: &DataType,
+        bits: &mut u128,
+        want: bool,
+    ) -> Result<Option<Value>, Evaluated> {
+        let default = self.pattern_fallback(item, element.has_pattern_subparts())?;
+        let mut keys = Keys {
+            typed: &[],
+            default,
+            bits: *bits,
+            declared: false,
+            cache: &mut EntryCache::default(),
+        };
+        match self.filled_from_keys(node, element, &mut keys, accepts_array_default, want)? {
+            Filled::Given(value) => {
+                *bits = keys.bits;
+                Ok(value)
+            }
+            Filled::Missing => Err(self.error(
+                item.syntax().text_range(),
+                format!("the default gives no value to an element of type `{element}`"),
+            )),
+        }
+    }
+
     /// A keyed assignment pattern for an associative array (IEEE 1800-2017
     /// §10.9, §7.8): an entry `key: value` gives its key an entry, in the
     /// order the entries are written, the key a constant, read as an index
@@ -1141,8 +1335,7 @@ impl Evaluator<'_> {
     /// entry: its value, read in the element type, is what a read of a
     /// key without an entry takes from then on, in place of the default
     /// value of the element type, and a second one is an error where it
-    /// is written. A data type as a key names the elements no entry names
-    /// too, and is reported as unsupported where it is written. Each
+    /// is written. A data type as a key is an error at the key. Each
     /// entry is charged to the width of the constant as a write by key
     /// charges it, and the value of a `default` as an element without a
     /// key.
@@ -1160,69 +1353,23 @@ impl Evaluator<'_> {
         let mut default = None;
         let mut bits: u128 = 0;
         for item in items {
-            let key = match key_of(item) {
-                Key::Expression(key) => key,
-                Key::Default => {
-                    if default.is_some() {
-                        return self.error(
-                            item.syntax().text_range(),
-                            "the assignment pattern has a `default` entry already",
-                        );
-                    }
-                    let fallback = match self.pattern_fallback(item, element.has_pattern_subparts())
-                    {
-                        Ok(fallback) => fallback,
-                        Err(reported) => return reported,
-                    };
-                    let mut keys = Keys {
-                        typed: &[],
-                        default: fallback,
-                        bits,
-                        declared: false,
-                        cache: &mut EntryCache::default(),
-                    };
-                    match self.filled_from_keys(
-                        node,
-                        element,
-                        &mut keys,
-                        accepts_array_default,
-                        want,
-                    ) {
-                        Ok(Filled::Given(value)) => default = Some(value),
-                        Ok(Filled::Missing) => {
-                            return self.error(
-                                item.syntax().text_range(),
-                                format!(
-                                    "the default gives no value to an element of type `{element}`"
-                                ),
-                            );
-                        }
-                        Err(reported) => return reported,
-                    }
-                    bits = keys.bits;
-                    continue;
-                }
-                _ => {
-                    return self.unsupported(
-                        type_key_range(item),
-                        "a data type as the key of an entry of an assignment pattern for an \
-                         associative array",
+            if item.is_default() {
+                if default.is_some() {
+                    return self.error(
+                        item.syntax().text_range(),
+                        "the assignment pattern has a `default` entry already",
                     );
                 }
-            };
-            // A name that names a type here is a data type as a key, written
-            // with dimensions or without.
-            let names_a_type =
-                |name: &str| matches!(self.scope.lookup(&[name]), Some(Binding::Type(_)));
-            if member_key(&key).is_some_and(names_a_type)
-                || selected_name(&key).is_some_and(|(name, _)| names_a_type(name))
-            {
-                return self.unsupported(
-                    key.text_range(),
-                    "a data type as the key of an entry of an assignment pattern for an \
-                     associative array",
-                );
+                match self.array_pattern_default(node, item, element, &mut bits, want) {
+                    Ok(value) => default = Some(value),
+                    Err(reported) => return reported,
+                }
+                continue;
             }
+            let key = match self.variable_array_pattern_index(item) {
+                Ok(key) => key,
+                Err(reported) => return reported,
+            };
             let stored = match self.assoc_key(&key, array, true, true) {
                 Ok(key) => key,
                 Err(_) if self.checking_parameter_reads => {
@@ -1829,8 +1976,9 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         let node = pattern.syntax();
-        let placed = match self.placed_values(node, target, items, count) {
-            Ok(placed) => placed,
+        let placed = match self.placed_values(node, target, items, count, want) {
+            Ok(Some(placed)) => placed,
+            Ok(None) => return Evaluated::new(target.clone(), None),
             Err(reported) => return reported,
         };
         let declared_bits = self.pattern_origin.declared_bits(target);
@@ -1844,15 +1992,7 @@ impl Evaluator<'_> {
         let declared = declared_bits.is_some();
         let mut copies = EntryCache::default();
         let mut values = Vec::new();
-        let capacity = match target {
-            DataType::Array(array) => match array.dims.first() {
-                Some(ArrayDimension::Queue { bound: Some(bound) }) => {
-                    Some(ArrayDimension::bounded_queue_capacity(*bound))
-                }
-                _ => None,
-            },
-            _ => None,
-        };
+        let capacity = pattern_capacity(target);
         for (placed, part) in placed.iter().zip(parts) {
             let value = match placed {
                 Placed::Entry(item) => self.pattern_value(item, part, want),
@@ -1867,20 +2007,13 @@ impl Evaluator<'_> {
             if let Some(value) = value.value {
                 // Every value is checked above, but a bounded queue keeps,
                 // and so charges, only the first `bound + 1` of them.
-                if capacity.is_none_or(|capacity| values.len() < capacity) {
+                if values.len() < capacity {
                     bits = bits.saturating_add(value.unaccounted_bits_of(part, declared));
                     if let Err(message) = checked_total(bits, "the constant") {
                         return self.error(node.text_range(), message);
                     }
                     values.push(value);
                 }
-            }
-        }
-        // A bounded queue given more values keeps the first `bound + 1` of
-        // them (IEEE 1800-2017 §7.10.3).
-        if let DataType::Array(array) = target {
-            if let Some(ArrayDimension::Queue { bound: Some(bound) }) = array.dims.first() {
-                values.truncate(ArrayDimension::bounded_queue_capacity(*bound));
             }
         }
         let values = want.then_some(values);
@@ -1898,14 +2031,16 @@ impl Evaluator<'_> {
     /// not is an error at the count. A count of zero gives no value where
     /// another entry gives one, and is an error at the replication
     /// otherwise. A pattern with other than `count` values is an error at
-    /// the pattern. `Err` is what was reported.
+    /// the pattern. A count that needs an unbound function local defers
+    /// placement until invocation. `Err` is what was reported.
     fn placed_values<'i>(
         &mut self,
         node: &SyntaxNode,
         target: &DataType,
         items: &'i [ast::PatternItem],
         count: Option<u128>,
-    ) -> Result<Vec<Placed<'i>>, Evaluated> {
+        want: bool,
+    ) -> Result<Option<Vec<Placed<'i>>>, Evaluated> {
         // The values are placed only once the pattern is known to have as
         // many as the target has slots: a replication may name more than
         // could be held.
@@ -1918,7 +2053,9 @@ impl Evaluator<'_> {
                 total = total.saturating_add(1);
                 continue;
             };
-            let times = self.replication_count(&replication)?;
+            let Some(times) = self.replication_count(&replication, want)? else {
+                return Ok(None);
+            };
             let Some(list) = replication.operand() else {
                 // `N{M{...}}` repeats a replication, not a list of values.
                 return Err(self.error(
@@ -1988,20 +2125,35 @@ impl Evaluator<'_> {
                 }
             }
         }
-        Ok(placed)
+        Ok(Some(placed))
     }
 
     /// The count of a replication of an assignment pattern (IEEE 1800-2017
     /// §10.9), read as the count of a replicated concatenation is
-    /// (§11.4.12): a constant, known, nonnegative integer. `Err` is what
-    /// was reported, at the count.
-    fn replication_count(&mut self, replication: &ast::Replication) -> Result<u128, Evaluated> {
-        let node = replication.syntax();
+    /// (§11.4.12): a constant, known, nonnegative integer. A local's
+    /// value is available only when executing its constant function.
+    fn replication_count(
+        &mut self,
+        replication: &ast::Replication,
+        want: bool,
+    ) -> Result<Option<u128>, Evaluated> {
         let Some(count) = replication.count() else {
-            return Err(self.error(node.text_range(), "the replication has no count"));
+            return Err(self.error(
+                replication.syntax().text_range(),
+                "the replication has no count",
+            ));
         };
-        match self.index(&count) {
-            Index::Known { number, .. } if number >= 0 => Ok(number as u128),
+        let index = if !want && self.checking_body_declarations && self.reads_unvalued_local(&count)
+        {
+            let Some(index) = self.probe_constant(|probe| probe.index(&count))? else {
+                return Ok(None);
+            };
+            index
+        } else {
+            self.index(&count)
+        };
+        match index {
+            Index::Known { number, .. } if number >= 0 => Ok(Some(number as u128)),
             Index::Known { .. } => Err(self.error(
                 count.text_range(),
                 "a replication count shall not be negative",
@@ -2428,6 +2580,16 @@ impl Keys<'_, '_> {
                             .any(|(key, _)| ty.pattern_subpart_matches(key)))
             }
         }
+    }
+}
+
+/// The number of leading elements a pattern's target can retain (§7.10.3).
+fn pattern_capacity(target: &DataType) -> usize {
+    match target.array().and_then(|array| array.dims.first()) {
+        Some(ArrayDimension::Queue { bound: Some(bound) }) => {
+            ArrayDimension::bounded_queue_capacity(*bound)
+        }
+        _ => usize::MAX,
     }
 }
 
