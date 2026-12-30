@@ -2728,53 +2728,93 @@ impl Builder {
             .find(|child| self.scopes[*child].scope.segment.matches(segment))
     }
 
-    /// Search outward for the first component of a relative target. An
-    /// external name cannot hide a declared name in an enclosing scope.
-    /// Keep it to diagnose the reference if no declaration matches.
-    fn first_defparam_scope(&self, start: ScopeId, first: &ScopeSegment) -> Option<ScopeId> {
-        let mut external = None;
-        for id in std::iter::successors(Some(start), |&id| self.scopes[id].scope.parent) {
-            let scope = &self.scopes[id].scope;
-            // A local instance declaration hides the same name reached by
-            // searching upward (IEEE 1800 §23.8). A same-named generate
-            // block still allows a path through the enclosing instance.
-            if scope.segment.matches(first) {
-                let child = self.children_named(id, first).filter(|&child| {
-                    matches!(self.scopes[child].scope.kind, ScopeKind::Instance { .. })
-                });
-                if child.is_some() {
-                    return child;
-                }
-            }
-            for &candidate in std::iter::once(&id).chain(&scope.children) {
-                let scope = &self.scopes[candidate].scope;
-                if scope.segment.matches(first) {
-                    if !scope.is_unnamed_generate() {
-                        return Some(candidate);
-                    }
-                    external = Some(candidate);
-                }
-            }
+    /// A relative target can start at a declared instance or block, or at
+    /// the module of an enclosing instance (IEEE 1800 §23.8). Only the
+    /// first component is searched upward.
+    fn defparam_target_scope(
+        &self,
+        design: &Plan,
+        defparam: &Defparam,
+        parents: &[ScopeSegment],
+    ) -> Result<ScopeId, Diagnostic> {
+        let Some(first) = parents.get(usize::from(defparam.from_root)) else {
+            return Ok(defparam.scope);
+        };
+        let descend = |head| self.descend_defparam(defparam, parents, head);
+        if defparam.from_root {
+            return descend(self.top_named(first));
         }
-        external
+
+        let name = crate::typing::scope::identifier_key(&first.identifier);
+        let mut external = None;
+        let mut nearest_error = None;
+        let mut in_declaring_module = true;
+        for id in std::iter::successors(Some(defparam.scope), |&id| self.scopes[id].scope.parent) {
+            let scope = &self.scopes[id].scope;
+            let child = self.children_named(id, first);
+            let instance_name = scope.segment.matches(first);
+            // A local declaration can also make this path invalid: for
+            // example, an array of this name requires an element index.
+            if in_declaring_module
+                && child.is_none()
+                && !instance_name
+                && self.scopes[id].declared_names.contains(name)
+            {
+                return descend(None);
+            }
+            let module_name = first.index.is_none()
+                && matches!(scope.kind, ScopeKind::Instance { definition }
+                    if design.definitions[definition].name == name);
+            let enclosing = (instance_name || module_name).then_some(id);
+            // An instance declared here takes precedence. A generate block
+            // sharing its enclosing instance's name still permits an override
+            // of that instance's parameter.
+            let candidates = if instance_name
+                && child.is_some_and(|child| {
+                    !matches!(self.scopes[child].scope.kind, ScopeKind::Instance { .. })
+                }) {
+                [enclosing, child]
+            } else {
+                [child, enclosing]
+            };
+            for candidate in candidates.into_iter().flatten() {
+                if self.scopes[candidate].scope.is_unnamed_generate() {
+                    external.get_or_insert(candidate);
+                    continue;
+                }
+                match descend(Some(candidate)) {
+                    Ok(target) => return Ok(target),
+                    Err(error) if in_declaring_module && child == Some(candidate) => {
+                        return Err(error)
+                    }
+                    Err(error) => {
+                        nearest_error.get_or_insert(error);
+                    }
+                }
+            }
+            in_declaring_module &= scope.lexical_parent().is_some();
+        }
+        if let Some(root) = self.top_named(first) {
+            return descend(Some(root)).map_err(|error| nearest_error.unwrap_or(error));
+        }
+        // An external generate name cannot hide a declaration. Report it at
+        // the identifier if it was the only match.
+        nearest_error.map_or_else(|| descend(external), Err)
     }
 
-    /// Resolve the scope components that the target actually spells. A
-    /// defparam inside an unnamed block can still name its child directly.
-    fn defparam_target_scope(
+    fn descend_defparam(
         &self,
         defparam: &Defparam,
         parents: &[ScopeSegment],
+        head: Option<ScopeId>,
     ) -> Result<ScopeId, Diagnostic> {
         let start = usize::from(defparam.from_root);
         let mut target = defparam.scope;
         for (position, segment) in parents.iter().enumerate().skip(start) {
-            let candidate = if position != start {
-                self.children_named(target, segment)
-            } else if defparam.from_root {
-                self.top_named(segment)
+            let candidate = if position == start {
+                head
             } else {
-                self.first_defparam_scope(target, segment)
+                self.children_named(target, segment)
             };
             let Some(id) = candidate else {
                 let message = if defparam.from_root && position == start {
@@ -2863,7 +2903,7 @@ impl Builder {
                 ));
                 continue;
             }
-            let target = match self.defparam_target_scope(defparam, parents) {
+            let target = match self.defparam_target_scope(design, defparam, parents) {
                 Ok(target) => target,
                 Err(error) => {
                     diagnostics.push(error);
