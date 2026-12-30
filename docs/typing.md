@@ -83,8 +83,11 @@ its elements recursively. For an associative array, each stored value is
 an element, so an empty array contributes no matches. A `case ... inside`
 item uses the same comparison (§12.5.4).
 Each integral singleton is the right operand of wildcard equality, and a
-range includes both bounds. Comparisons with a string use the character
-equality and ordering rules above, with the selector evaluated at its own
+range includes both endpoints. A `$` endpoint leaves that end unbounded.
+For example, `x inside {[$:hi]}` tests `x <= hi`, and `[$:$]` matches
+every selector. This also applies inside a queue index, where the range's
+open endpoint is independent of the queue length.
+Comparisons with a string use the character equality and ordering rules above, with the selector evaluated at its own
 width and signedness. A mixed set shares the selector's self-determined
 reads across both contexts, including the result of a constant function
 call. An invalid bound is diagnosed where it appears.

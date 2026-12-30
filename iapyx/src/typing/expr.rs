@@ -23,6 +23,7 @@ use crate::typing::methods::{
     bare_pop_name, dotted_method_name, getc_index, string_byte, EnumMethod, Method, MethodCall,
     GETC_INDEX_WIDTH,
 };
+use crate::typing::operators::is_unbounded_endpoint;
 use crate::typing::scope::{identifier_key, Binding, ConstantName};
 use crate::typing::value::Value;
 
@@ -376,7 +377,8 @@ pub(super) fn last_index(expr: &SyntaxNode) -> Option<TextRange> {
 }
 
 /// Whether `$` is an operand in an index or a slice bound of `select`, as
-/// in `q[$ - 1]`, and not alone in one. A nested select's `$` is its own.
+/// in `q[$ - 1]`, and not alone in one. Nested selects use their own index,
+/// and open endpoints of `inside` ranges are independent of any queue length.
 pub(super) fn counts_from_last(select: &SyntaxNode) -> bool {
     ast::exprs(select).any(|expr| {
         if last_index(&expr).is_some() {
@@ -385,6 +387,9 @@ pub(super) fn counts_from_last(select: &SyntaxNode) -> bool {
         let mut pending = vec![expr];
         while let Some(node) = pending.pop() {
             for child in node.children_with_tokens() {
+                if node.kind() == SyntaxKind::VALUE_RANGE && is_unbounded_endpoint(&child) {
+                    continue;
+                }
                 match child {
                     SyntaxElement::Node(node) if node.kind() != SyntaxKind::SELECT => {
                         pending.push(node);

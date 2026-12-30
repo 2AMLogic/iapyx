@@ -13035,6 +13035,59 @@ fn inside() {
     assert_eq!(eval_sv(&scope, "u inside {4'b0100}"), bit_value(false));
 }
 
+/// An unbounded endpoint imposes only the comparison at the other end
+/// (§11.4.13). The same ranges select a case arm (§12.5.2).
+#[test]
+fn inside_unbounded_ranges() {
+    let scope = scope_of_sv(
+        r#"localparam string S = "bee";
+           function automatic int classify(input int x);
+             case (x) inside
+               [$:-1]: return 1;
+               [3:$]: return 2;
+               [$:$]: return 3;
+             endcase
+           endfunction"#,
+    );
+    for (expr, expected) in [
+        ("-2 inside {[$:-1]}", true),
+        ("-1 inside {[$:-1]}", true),
+        ("0 inside {[$:-1]}", false),
+        ("3 inside {[3:$]}", true),
+        ("2 inside {[3:$]}", false),
+        ("2 inside {[$:1], 2, [3:$]}", true),
+        ("4'hx inside {[$:$]}", true),
+        ("(4'd15 + 4'd1) inside {[8'd16:$]}", true),
+        ("(4'd15 + 4'd1) inside {[$:4'd0]}", true),
+        ("4'shf inside {[8'd16:$]}", false),
+        (r#"S inside {[$:"bee"]}"#, true),
+        (r#"S inside {["cat":$]}"#, false),
+    ] {
+        assert_eq!(eval_sv(&scope, expr), bit_value(expected), "{expr}");
+    }
+    for expr in ["4'hx inside {[$:1]}", "1 inside {[4'hz:$]}"] {
+        assert!(eval_sv(&scope, expr).is_unknown(), "{expr}");
+    }
+    for (expr, expected) in [("classify(-2)", 1), ("classify(3)", 2), ("classify(0)", 3)] {
+        assert_eq!(eval_sv(&scope, expr).to_i128(), Some(expected), "{expr}");
+    }
+}
+
+#[test]
+fn open_range_bounds_in_a_queue_index_do_not_count_from_the_queue() {
+    let scope = scope_of_sv(
+        "function automatic int write_index(); int q[$] = '{3, 7, 9};
+           q[(20 inside {[5:($)]}) ? 0 : 1] = q.pop_back();
+           return q[0] * 10 + q[1];
+         endfunction
+         function automatic int read_index(); int q[$] = '{3, 7, 9};
+           return q[(q.pop_back() inside {[($):10]}) ? 0 : 1];
+         endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "write_index()").to_i128(), Some(97));
+    assert_eq!(eval_sv(&scope, "read_index()").to_i128(), Some(3));
+}
+
 /// A streaming concatenation reverses the order of its slices for `<<` and
 /// keeps it for `>>`; every operand is self-determined (§11.4.14).
 #[test]
@@ -16311,6 +16364,8 @@ fn runtime_operands_are_checked_even_without_values() {
     assert_eq!(typed_sv(&scope, "8'd1 inside {[idx:v]}"), DataType::logic());
     assert_eq!(typed_sv(&scope, "get_w(idx)"), DataType::int());
     for expression in [
+        "v inside {[$:$], [$:missing]}",
+        "v inside {[missing:$]}",
         "v inside {[missing:7]}",
         "v inside {[0:missing]}",
         "v[missing +: 4]",
@@ -26239,9 +26294,8 @@ fn dollar_as_an_operand_counts_from_the_last_element_of_a_queue() {
     }
 }
 
-/// What `$` as an operand does not read: an index of another array, a bound
-/// of `inside` that is `$` alone, and an element of a queue whose length
-/// changes between the `$` and its use, where the count is another.
+/// A queue index using its length must still name the same count when the
+/// element is used. Other arrays have no last-index operand.
 #[test]
 fn dollar_as_an_operand_reports_what_it_does_not_read() {
     let changed = "a `$` as an operand in an index of a queue whose length changes before the \
@@ -26252,8 +26306,8 @@ fn dollar_as_an_operand_reports_what_it_does_not_read() {
         ("return q[d[$-1]];", other),
         ("return $ - 1;", other),
         (
-            "return q[(0 inside {[0:$]}) ? 0 : 1];",
-            "`$` as a bound of `inside` is not supported yet",
+            "q[(0 inside {[$:$-1]}) ? 0 : 1] = q.pop_back(); return 0;",
+            changed,
         ),
         ("q[$-1] = q.pop_back(); return 0;", changed),
         ("q[$-1] += q.pop_front(); return 0;", changed),

@@ -11,9 +11,11 @@ use crate::typing::data_type::{ArrayDimension, ArrayType, DataType, Range, Struc
 use crate::typing::evaluator::{
     checked_total, checked_width, Context, Evaluated, Evaluator, PatternOrigin, Unwrapped, SELF,
 };
-use crate::typing::expr::{integral_bits, last_index, signs_together, wildcard_eq, Index};
+use crate::typing::expr::{integral_bits, signs_together, wildcard_eq, Index};
 use crate::typing::literal::MAX_WIDTH;
-use crate::typing::operators::{can_order_strings, compare_strings, operands_of, string_of};
+use crate::typing::operators::{
+    can_order_strings, compare_strings, is_unbounded_endpoint, operands_of, string_of,
+};
 use crate::typing::scope::Binding;
 use crate::typing::value::Value;
 
@@ -354,27 +356,43 @@ impl Evaluator<'_> {
         let mut width = operand_type.bit_width().unwrap_or(0);
         let mut sign = operand_type.sign().unwrap_or(Sign::Signed);
         let mut integral_comparison = false;
-        // Classify each comparison before evaluating the selector so even a
-        // later integral bound can set the width of its arithmetic.
-        let mut prepare = |member: SyntaxElement, bound: bool| {
-            let (ty, array) = self.inside_type(&member, saw_string, !bound)?;
+        struct Comparison {
+            member: SyntaxElement,
+            kind: SyntaxKind,
+            as_string: bool,
+            array: bool,
+        }
+        // Classify each finite comparison before evaluating the selector so
+        // even a later bound can set the width of its arithmetic (§11.4.13).
+        let mut prepare = |member: SyntaxElement, kind| {
+            let bound = kind != SyntaxKind::EQ2;
+            if bound && is_unbounded_endpoint(&member) {
+                return Ok(None);
+            }
+            let (ty, array) = self
+                .inside_type(&member, saw_string, !bound)
+                .ok_or_else(Self::poison)?;
             let string_member = ty == DataType::String;
             saw_string |= string_member;
             let as_string = string_operand || string_member;
             if !as_string {
                 integral_comparison = true;
-                width = width.max(ty.bit_width()?);
+                width = width.max(ty.bit_width().ok_or_else(Self::poison)?);
                 sign = signs_together(sign, ty.sign().unwrap_or_default());
             } else if bound && !can_order_strings(operand, &operand_type, &member, &ty) {
-                self.error(
+                return Err(self.error(
                     member.text_range(),
                     format!(
                         "`<=` needs integral or real operands, not `{operand_type}` and `{ty}`"
                     ),
-                );
-                return None;
+                ));
             }
-            Some((member, as_string, array))
+            Ok(Some(Comparison {
+                member,
+                kind,
+                as_string,
+                array,
+            }))
         };
         let mut items = Vec::new();
         for member in members {
@@ -388,32 +406,12 @@ impl Evaluator<'_> {
                             self.error(range.text_range(), "a range of `inside` is `[low:high]`")
                         );
                     };
-                    // A bound that is `$` alone is the open end of the range
-                    // (§11.4.13), not the last element of a queue a select
-                    // around it counts from.
-                    let open = [&low, &high].into_iter().find_map(|bound| match bound {
-                        SyntaxElement::Node(node) => last_index(node),
-                        SyntaxElement::Token(token) => {
-                            (token.kind() == SyntaxKind::DOLLAR).then(|| token.text_range())
-                        }
-                    });
-                    if let Some(dollar) = open {
-                        return Err(self.unsupported(dollar, "`$` as a bound of `inside`"));
-                    }
-                    let Some(low) = prepare(low, true) else {
-                        return Err(Self::poison());
-                    };
-                    let Some(high) = prepare(high, true) else {
-                        return Err(Self::poison());
-                    };
-                    items.push((low, Some(high)));
+                    items.push([
+                        prepare(low, SyntaxKind::GE)?,
+                        prepare(high, SyntaxKind::LE)?,
+                    ]);
                 }
-                member => {
-                    let Some(member) = prepare(member.clone(), false) else {
-                        return Err(Self::poison());
-                    };
-                    items.push((member, None));
-                }
+                member => items.push([prepare(member.clone(), SyntaxKind::EQ2)?, None]),
             }
         }
         if !want {
@@ -465,26 +463,30 @@ impl Evaluator<'_> {
         } else {
             None
         };
-        let mut compare = |(member, as_string, array): &(SyntaxElement, bool, bool), kind| {
-            let ctx = if *as_string || *array { SELF } else { at };
-            let value = self.eval_element(member, ctx, true).value?;
+        let mut compare = |test: Comparison| {
+            let ctx = if test.as_string || test.array {
+                SELF
+            } else {
+                at
+            };
+            let value = self.eval_element(&test.member, ctx, true).value?;
             // An unpacked array is traversed down to its singular elements,
             // and the operand is inside it when it is inside one of them
             // (§11.4.13).
             let mut leaves = Vec::new();
-            if *array {
+            if test.array {
                 flatten_elements(&value, &mut leaves);
             } else {
                 leaves.push(&value);
             }
             let mut result = Bit::Zero;
             for leaf in leaves {
-                let bit = if *as_string {
-                    compare_strings(kind, selector_string.as_ref()?, &string_of(leaf)?)
+                let bit = if test.as_string {
+                    compare_strings(test.kind, selector_string.as_ref()?, &string_of(leaf)?)
                 } else {
                     let selector = selector_bits.as_ref()?;
                     let bits = integral_bits(leaf)?.resized(width, sign);
-                    match kind {
+                    match test.kind {
                         SyntaxKind::GE => selector.ge(&bits, sign),
                         SyntaxKind::LE => selector.le(&bits, sign),
                         SyntaxKind::EQ2 => wildcard_eq(selector, &bits),
@@ -496,25 +498,18 @@ impl Evaluator<'_> {
             Some(result)
         };
         let mut results = Vec::new();
-        for (low, high) in items {
-            let matched = if let Some(high) = high {
-                let Some(lower) = compare(&low, SyntaxKind::GE) else {
-                    return Err(Self::poison());
-                };
-                let Some(upper) = compare(&high, SyntaxKind::LE) else {
-                    return Err(Self::poison());
-                };
-                match (lower, upper) {
+        for item in items {
+            // A range must satisfy each finite bound. With two open ends
+            // there are no comparisons and the range matches every value.
+            let mut matched = Bit::One;
+            for test in item.into_iter().flatten() {
+                let result = compare(test).ok_or_else(Self::poison)?;
+                matched = match (matched, result) {
                     (Bit::Zero, _) | (_, Bit::Zero) => Bit::Zero,
                     (Bit::One, Bit::One) => Bit::One,
                     _ => Bit::X,
-                }
-            } else {
-                let Some(equal) = compare(&low, SyntaxKind::EQ2) else {
-                    return Err(Self::poison());
                 };
-                equal
-            };
+            }
             results.push(matched);
             if until_match && matched == Bit::One {
                 break;
