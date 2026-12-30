@@ -5822,6 +5822,67 @@ fn defaults_through_variable_size_dimensions_against_the_pinned_references() {
     }
 }
 
+/// IEEE 1800-2017 §12.6.1. Neither pinned simulator executes a
+/// pattern-matching case, including one with just a constant pattern.
+#[test]
+fn case_patterns_against_the_pinned_references() {
+    let task = "compare pattern-matching case arms";
+    let dir = Scratch::new("iapyx-typing-differential", "case-patterns");
+    let file = dir.path().join("top.sv");
+    let icarus = have_reference("iverilog", task);
+    let verilator = have_reference("verilator", task);
+    for (arm, expected, verilator_message) in [
+        ("3'd5: return 2;", 2, "Unsupported: case matches"),
+        (".n: return n + 1;", 6, "Unsupported: case matches"),
+        (".*: return 3;", 3, "Unsupported: case matches"),
+        ("3'd5 &&& x[0]: return 4;", 4, "Unsupported: &&& expression"),
+    ] {
+        let function = format!(
+            "function automatic int f(input logic [2:0] x); \
+            case (x) matches {arm} default: return 0; endcase endfunction"
+        );
+        let scope = typing_common::scope_of_sv(&function);
+        assert_eq!(
+            typing_common::eval_sv(&scope, "f(5)").to_i128(),
+            Some(expected),
+            "{arm}"
+        );
+        std::fs::write(
+            &file,
+            format!("module top; {function} localparam int P = f(5); endmodule"),
+        )
+        .unwrap();
+        for (enabled, tool, args, message) in [
+            (
+                icarus,
+                "iverilog",
+                &["-g2012", "-tnull"][..],
+                "syntax error",
+            ),
+            (
+                verilator,
+                "verilator",
+                &["--lint-only", "-Wno-fatal"][..],
+                verilator_message,
+            ),
+        ] {
+            if enabled {
+                let output = std::process::Command::new(tool)
+                    .args(args)
+                    .arg(&file)
+                    .current_dir(dir.path())
+                    .output()
+                    .unwrap();
+                let diagnostic = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    !output.status.success() && diagnostic.contains(message),
+                    "{tool} on {arm}: {diagnostic}"
+                );
+            }
+        }
+    }
+}
+
 /// The value of a dynamic array and of a queue in a constant function
 /// (IEEE 1800-2017 §7.5, §7.10, §10.9, §12.7.5): a pattern gives the array
 /// its elements, an element is read and written by index, `size` counts the

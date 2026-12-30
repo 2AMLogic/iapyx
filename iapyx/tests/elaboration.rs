@@ -6150,6 +6150,30 @@ fn a_case_selects_one_arm_as_a_generate_construct_and_in_a_constant_function() {
     }
 }
 
+#[test]
+fn pattern_case_constants_use_the_parameters_of_each_instance() {
+    let found = systemverilog(
+        "module leaf; endmodule
+         module m #(parameter int KEY = 0, EXPECT = 0);
+           function automatic int f(input int v);
+             case (v) matches
+               KEY &&& v > 0: return v + 7;
+               .other: return other;
+             endcase
+           endfunction
+           localparam P = f(8);
+           if (P == EXPECT) begin : selected leaf u(); end
+         endmodule
+         module top;
+           m #(.KEY(8), .EXPECT(15)) a();
+           m #(.KEY(9), .EXPECT(8)) b();
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    instance(&found, "top.a.selected.u");
+    instance(&found, "top.b.selected.u");
+}
+
 /// The names the `case` programs over type references read.
 const TYPE_CASE_NAMES: &str = "parameter type bus_t = bit [12:0];
      bit [12:0] a_bus; int i; integer n; real r;";

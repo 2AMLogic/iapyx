@@ -1749,6 +1749,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - a `foreach`: each loop variable takes, in nested loops, the indices of one dimension of an array the function names, from the left bound of its range to its right bound, over a fixed-size unpacked array of one or more dimensions, over an argument, over a constant of the scope, over a member of a struct or an element of an array a path names, and over the packed dimensions of an integral value, an integer atom type having the implicit range of its width and an enum the range of its base;
 - an empty loop variable skips its dimension, fewer loop variables than dimensions iterate the first ones only, a header that names none runs the body not at all, over a dynamic array or a queue the body runs once for each element the array holds when the loop starts, and not at all over an empty one, and so do the loops over a dynamic array, a queue or the keys of an associative array in a later dimension, at the element the loop variables before them select when each loop starts, for as many levels as the array has and under a fixed-size, a dynamic, a queue or an associative dimension alike, a loop over a dimension that follows an empty loop variable being reported as unsupported at its loop variable;
 - a loop variable is an `int` of its loop alone, or of the index type of an associative array, and its value at the end of a pass gives the next index, more loop variables than dimensions are an error, and a second loop variable of one name is an error at the second, a loop variable that hides the receiver name is an error at that variable, receiver subscripts see the implicit loop variables, and the header is checked even in an untaken statement or call;
+- a pattern-matching case (§12.6, §12.6.1) reads its selector once. The first integral constant, wildcard (`.*`) or variable pattern (`.v`) that matches and whose optional `&&&` guard is true selects the statement. A variable takes the selector's type and value for that arm. Constant patterns compare as the items of a `case` do, at the width of the longest of the selector and the constant patterns and as unsigned when one is unsigned (§12.5), and the case keyword determines how they compare unknown bits. Icarus Verilog 13.0 and Verilator 5.054 reject this syntax before evaluation.
 - a `case`, a `casez` and a `casex` compare the selector with the expressions of the arms in order and run the first arm that matches: integral expressions at the width of the longest, and as unsigned when one is unsigned; as reals when a real is among them, an integral expression read on its own (§12.5);
 - beside a string each expression is read on its own, a string and an integral value compare by their characters and two integral values by their bits as unsigned values, and an `x` or a `z` bit equals no bit of a string (§12.5, §6.16);
 - `casez` and `casex` pass over the bits that are do-not-cares to them in each integral expression, beside a string too (§12.5.1);
@@ -1765,10 +1766,11 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **What is not done**
 
-- `case ... matches`
+- a `structure pattern` or a `tagged union pattern` in a pattern-matching case
 
 **Implemented by**
 
+- `case_matches`
 - `function_return_type`
 - `call_function`
 - `bind_arguments`
@@ -1827,7 +1829,13 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::a_case_inside_compares_each_arm_as_inside_does`
 - `tests/typing_sv.rs::a_case_inside_reports_what_cannot_compare`
 - `tests/typing_differential.rs::cases_inside_match_verilator`
-- `tests/typing_sv.rs::case_matches_in_a_constant_function_is_reported_at_the_keyword`
+- `tests/elaboration.rs::pattern_case_constants_use_the_parameters_of_each_instance`
+- `tests/typing_sv.rs::case_matches_selects_the_first_matching_pattern_with_a_true_guard`
+- `tests/typing_sv.rs::case_pattern_constants_compare_as_case_items_do`
+- `tests/typing_sv.rs::case_pattern_variables_have_the_selectors_type_and_live_in_one_arm`
+- `tests/typing_sv.rs::case_pattern_types_and_constants_are_checked_even_in_untaken_arms`
+- `tests/typing_sv.rs::unsupported_case_patterns_are_reported_at_the_pattern`
+- `tests/typing_differential.rs::case_patterns_against_the_pinned_references`
 - `tests/typing_differential.rs::cases_of_strings_match_verilator`
 - `tests/typing_sv.rs::a_call_of_a_function_is_a_statement_of_a_constant_function`
 - `tests/typing_sv.rs::call_statements_of_a_constant_function_report_what_breaks_a_rule`
@@ -3957,8 +3965,10 @@ expression equals no bit of a string, where `inside` reads it as 0; `casez`
 and `casex` pass over the bits that are do-not-cares to them (§12.5.1).
 [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
 records where the references part. A `case ... inside` beside a string is
-read as the next section records. A pattern-matching case (§12.6.1) is
-reported as unsupported at the `matches` keyword.
+read as the next section records. In a pattern-matching case (§12.6.1), a string selector can bind to a
+pattern variable. For example, `.s &&& s.len() == 3` selects a
+three-character string. Constant expression patterns require integral
+values (§12.6).
 
 Measurements from 2026-12-18 and 2026-12-19 use
 `localparam string S = "ab", E = "", A = "a"`.

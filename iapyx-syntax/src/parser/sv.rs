@@ -2062,7 +2062,7 @@ impl<'s> Parser<'s> {
         while !self.at_any(&[RBRACE, EOF]) {
             let before = self.raw();
             let item = self.start(PATTERN_ITEM);
-            let keyed = if pattern && self.at(DOT) {
+            let keyed = if pattern && self.at(DOT) && self.nth(1) != STAR {
                 self.bump();
                 self.unqualified_name();
                 if self.eat(COLON) {
