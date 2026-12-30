@@ -57,7 +57,10 @@ of a system task or function by the name after the `$`, or of a task or a
 function of the design by its index, with its actuals in the order the
 declaration lists its arguments, the index being the subroutine of the
 instance a hierarchical name leads to where the call is written through a
-hierarchy, `u.f(1)`, which the call writes as it was written; a
+hierarchy, `u.f(1)`, which the call writes as it was written. A dynamic
+`$cast` call records whether it is a task or a function (§6.24.2). The
+function form includes `void'($cast(dst, src));`, which discards the return
+value. An expression can also be a
 `min:typ:max` triple; or
 an unread expression, which elaboration reports where it stands. A
 statement is one of the statements of Verilog-2005 (IEEE 1364-2005

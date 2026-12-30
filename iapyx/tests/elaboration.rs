@@ -50590,3 +50590,300 @@ fn a_constant_sformatf_writes_the_argument_after_a_trailing_comma() {
     );
     assert_eq!(parameter_value(&found, "top.HELD"), constant(1, 1, false));
 }
+
+/// A cast to `void` as a statement is the call it holds (IEEE 1800 §13.4.1,
+/// A.6.10): of a function, a `void` one among them, by name, with or
+/// without parentheses and through a hierarchy, and of a system function.
+#[test]
+fn a_cast_to_void_as_a_statement_is_held_as_the_call() {
+    let found = systemverilog(concat!(
+        "module m; function int g(); return 1; endfunction endmodule\n",
+        "module top;\n",
+        "  m u[0:1](); int n;\n",
+        "  function int \\read] (); return 3; endfunction\n",
+        "  function automatic int run(); void'(\\read] ); return 7; endfunction\n",
+        "  localparam int HELD = run();\n",
+        "  function int f(int a = 1); return a; endfunction\n",
+        "  function void v(); endfunction\n",
+        "  initial begin\n",
+        "    void'(f(2)); void'(f); void'(v()); void'(u[1].g()); void'(u[0].g);\n",
+        "    void'($root.top.u[1].g()); void'($sqrt(4)); void'($countones(n));\n",
+        "    void'(\\read] ); void'(\\read] ()); void'($urandom); void'($urandom(n));\n",
+        "    void'($value$plusargs(\"A=%d\", n));\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(parameter_value(&found, "top.HELD"), int_const(7));
+    let StmtKind::Block { stmts, .. } = &stmt(&found, initial_body(&found, "top")).kind else {
+        panic!("the process is a block");
+    };
+    let calls: Vec<_> = stmts
+        .iter()
+        .map(|&id| {
+            let StmtKind::Call { call } = stmt(&found, id).kind else {
+                panic!("the statement is a call");
+            };
+            found.design.expr_text(call)
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            "f(2)",
+            "f(1)",
+            "v()",
+            "u[1].g()",
+            "u[0].g()",
+            "$root.top.u[1].g()",
+            "$sqrt(4)",
+            "$countones(n)",
+            "\\read] ()",
+            "\\read] ()",
+            "$urandom",
+            "$urandom(n)",
+            "$value$plusargs(\"A=%d\", n)"
+        ]
+    );
+}
+
+#[test]
+fn a_cast_to_void_preserves_the_function_form_of_dynamic_cast() {
+    use iapyx::design::{Callee, CastForm};
+
+    let found = systemverilog(
+        "module top; int dst, src;
+         initial begin void'($cast(dst, src)); $cast(dst, src); end
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let StmtKind::Block { stmts, .. } = &stmt(&found, initial_body(&found, "top")).kind else {
+        panic!("the process is a block");
+    };
+    assert_eq!(stmts.len(), 2);
+    for (&id, (form, text)) in stmts.iter().zip([
+        (CastForm::Function, "void'($cast(dst, src));"),
+        (CastForm::Task, "$cast(dst, src);"),
+    ]) {
+        let StmtKind::Call { call } = stmt(&found, id).kind else {
+            panic!("the statement is a call");
+        };
+        let ExprKind::Call { callee, .. } = &found.design.expr(call).kind else {
+            panic!("the expression is a call");
+        };
+        assert_eq!(*callee, Callee::Cast(form));
+        assert_eq!(found.design.stmt_text(id), text);
+    }
+}
+
+#[test]
+fn dynamic_cast_requires_two_arguments_and_a_writable_destination() {
+    const ARITY: &str = "`$cast` takes a destination variable and a source expression";
+    const DESTINATION: &str = "the first argument of `$cast` must be a writable variable";
+    for (call, message, site) in [
+        ("$cast()", ARITY, "$cast()"),
+        ("$cast(n)", ARITY, "$cast(n)"),
+        ("$cast(n,)", ARITY, "$cast(n,)"),
+        ("$cast(n, 1, 2)", ARITY, "$cast(n, 1, 2)"),
+        ("$cast(w, 1)", DESTINATION, "w"),
+        ("$cast(u.w, 1)", DESTINATION, "u.w"),
+        ("$cast(n + 1, 1)", DESTINATION, "n + 1"),
+        ("$cast(u.g(), 1)", DESTINATION, "u.g()"),
+    ] {
+        for statement in [format!("{call};"), format!("void'({call});")] {
+            let found = systemverilog(&format!(
+                "module child; wire w; function int g(); return 3; endfunction endmodule
+                 module top; child u(); int n; wire w; initial {statement} endmodule"
+            ));
+            let [error] = &found.diagnostics[..] else {
+                panic!("{statement}: {}", found.render());
+            };
+            assert_eq!(error.code, Code::Call, "{statement}");
+            assert_eq!(error.message, message, "{statement}");
+            assert_eq!(
+                error.loc.and_then(|loc| found.design.sources().text(loc)),
+                Some(site),
+                "{statement}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cast_to_void_of_value_plusargs_requires_a_writable_variable() {
+    const DECLARATIONS: &str = "module child; int n, values[2]; wire net_value; localparam P = 0;
+         function int g(); return 3; endfunction endmodule
+         module top; child u(); int n; wire net_value; localparam P = 0;";
+    for destination in ["n", "n[3:0]", "u.n", "u.values[n]"] {
+        let found = systemverilog(&format!(
+            "{DECLARATIONS} initial void'($value$plusargs(\"X=%d\", {destination})); endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+    }
+    for destination in [
+        "42",
+        "n + 1",
+        "P",
+        "net_value",
+        "u.P",
+        "u.net_value",
+        "u.g()",
+    ] {
+        let found = systemverilog(&format!(
+            "{DECLARATIONS} initial void'($value$plusargs(\"X=%d\", {destination})); endmodule"
+        ));
+        let [error] = &found.diagnostics[..] else {
+            panic!("{destination}: {}", found.render());
+        };
+        assert_eq!(error.code, Code::Call);
+        assert_eq!(
+            error.message,
+            "the second argument of `$value$plusargs` must be a writable variable"
+        );
+        assert_eq!(
+            error.loc.and_then(|loc| found.design.sources().text(loc)),
+            Some(destination)
+        );
+    }
+}
+
+/// What a cast to `void` as a statement does not take is an error at it: a
+/// task, a system task and what is no call (IEEE 1800 §13.4.1, A.6.10).
+#[test]
+fn a_cast_to_void_of_a_task_or_of_no_call_is_an_error() {
+    const NO_CALL: &str =
+        "a cast to `void` as a statement takes a call of a function or of a method";
+    let task = |name: &str| {
+        format!(
+            "`{name}` is a task, and a cast to `void` as a statement takes a call of a function \
+             (IEEE 1800 §13.4.1, A.6.10)"
+        )
+    };
+    for (statement, message) in [
+        ("void'(t());", task("t")),
+        ("void'(t);", task("t")),
+        ("void'(u.s());", task("u.s")),
+        (
+            "void'($display(1));",
+            "`$display` is a system task and cannot be called in an expression".to_owned(),
+        ),
+        ("void'(x + 1);", NO_CALL.to_owned()),
+        ("void'(3);", NO_CALL.to_owned()),
+        (
+            "void'(x);",
+            "`x` names a variable and cannot be called".to_owned(),
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module m; task s; endtask endmodule\n\
+             module top; m u(); int x; task t; endtask\n\
+             initial {statement}\nendmodule\n"
+        ));
+        let errors = errors_of(&found);
+        assert_eq!(errors.len(), 1, "{statement}: {errors:?}");
+        assert!(errors[0].ends_with(&message), "{statement}: {errors:?}");
+    }
+}
+
+#[test]
+fn a_cast_to_void_checks_the_entire_call_and_its_required_arguments() {
+    for operand in [
+        "f[0]()",
+        "f() with (1)",
+        "u[1].g[0]()",
+        "u[1].g() with (1)",
+        "$root[2].top.f()",
+        "$root[2].top.f",
+        "$urandom[0]()",
+        "$clog2(2) with (1)",
+        "$display.foo()",
+        "$display.foo",
+        "$value$plusargs(\"A\")",
+        "$value$plusargs(\"A=%d\",)",
+        "$clog2()",
+        "$clog2",
+        "$value$plusargs(\"A=%d\", n, n)",
+    ] {
+        let program = format!(
+            "module m; function int g(); return 1; endfunction endmodule\n\
+             module top; m u[0:1](); int n; function int f(); return 2; endfunction\n\
+             initial void'({operand}); endmodule"
+        );
+        let found = systemverilog(&program);
+        let [error] = &found.diagnostics[..] else {
+            panic!(
+                "{operand}: expected one diagnostic, got {:?}",
+                found.diagnostics
+            );
+        };
+        assert_eq!(error.code, Code::Call, "{operand}: {}", found.render());
+        assert_eq!(error.severity, Severity::Error);
+    }
+}
+
+#[test]
+fn a_cast_to_void_in_a_function_reports_the_same_error_at_each_kind_of_call_site() {
+    for (operand, message) in [
+        (
+            "$display(1)",
+            "`$display` is a system task and cannot be called in an expression",
+        ),
+        (
+            "$display",
+            "`$display` is a system task and cannot be called in an expression",
+        ),
+        (
+            "$setup(1)",
+            "`$setup` is a system timing check and cannot be called in an expression",
+        ),
+        ("$clog2", "`$clog2` takes one argument"),
+        ("$sqrt()", "`$sqrt` takes one argument"),
+        ("$sqrt", "`$sqrt` takes one argument"),
+        ("$pow(2)", "`$pow` takes two arguments"),
+        ("$rtoi(2, 3)", "`$rtoi` takes one argument"),
+        ("$countones()", "`$countones` takes one argument"),
+        ("$onehot(x, x)", "`$onehot` takes one argument"),
+        ("$urandom(x, x)", "`$urandom` takes at most one argument"),
+        (
+            "$countbits(x)",
+            "`$countbits` takes a value and one or more control bits",
+        ),
+        ("$sformatf()", "`$sformatf` takes a format argument"),
+        ("$signed()", "`$signed` takes one argument"),
+        (
+            "$value$plusargs(\"A\")",
+            "`$value$plusargs` takes a format string and a destination variable",
+        ),
+        (
+            "x + 1",
+            "a cast to `void` as a statement takes a call of a function or of a method",
+        ),
+    ] {
+        for calls in [
+            "initial void'(g(2));",
+            "localparam P = g(1);",
+            "localparam P = g(1); initial void'(g(2));",
+        ] {
+            let program = format!(
+                "module top;\nfunction automatic int g(int x);\nvoid'({operand});\n\
+                 return x; endfunction\n{calls}\nendmodule"
+            );
+            let found = systemverilog(&program);
+            assert_eq!(
+                errors_of(&found),
+                [format!("top.sv:3:7: {message}")],
+                "{calls}: {}",
+                found.render()
+            );
+            assert_ne!(found.diagnostics[0].code, Code::Unsupported);
+        }
+    }
+    // Only name resolution can tell whether a bare identifier calls a function.
+    let found = systemverilog(
+        "module top; function automatic int g(int x); void'(x); return x; endfunction\n\
+         localparam P = g(1); initial void'(g(2)); endmodule",
+    );
+    let errors = errors_of(&found);
+    assert_eq!(errors.len(), 1, "{}", found.render());
+    assert!(errors[0].contains("`x`"), "{}", found.render());
+}

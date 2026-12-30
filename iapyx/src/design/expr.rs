@@ -187,9 +187,20 @@ pub enum Select {
 pub enum Callee {
     /// A system task or function, by the name after the `$`.
     System(String),
+    /// The system task or function `$cast` (IEEE 1800 §6.24.2).
+    Cast(CastForm),
     /// A task or a function of the design (IEEE 1364-2005 clause 10; IEEE
     /// 1800 clause 13).
     Function(super::SubroutineId),
+}
+
+/// The invocation form determines what a failed dynamic cast does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CastForm {
+    /// Return zero on failure, whether or not the result is used.
+    Function,
+    /// Report a run-time error on failure.
+    Task,
 }
 
 /// What an expression does.

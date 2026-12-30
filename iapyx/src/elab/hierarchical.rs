@@ -20,7 +20,7 @@ use super::decl::ConstantSite;
 use super::stmt::{
     foreach_dimensions, foreach_no_dimension, foreach_past_dimensions, EventOperand,
 };
-use super::subroutine::HeldCall;
+use super::subroutine::{CallSite, HeldCall};
 use super::{plan, Ctx, Elaborator, LexicalDeclaration, NonValueName};
 use crate::design::{
     path_segments, ClockingDirection, ClockingId, ClockingVar, Code, DefKind, Design, Diagnostic,
@@ -102,9 +102,8 @@ enum StandsFor {
     /// §13.5, §23.6; A.9.3), with the list of its arguments where it writes
     /// one.
     Call {
-        list: Option<ast::ArgList>,
-        statement: bool,
-        verilog_2005: bool,
+        call: Option<ast::Call>,
+        site: CallSite,
     },
     /// A `disable` of the block or the task its path leads to (IEEE
     /// 1800-2017 §9.6.2; A.6.5): the statement, which waits for its target.
@@ -253,6 +252,11 @@ enum Check {
     },
     /// The operand of a bit-vector query is no string.
     BitQuery { name: String, operand: ExprId },
+    /// The destination of a system call is a writable variable.
+    SystemDestination {
+        destination: ExprId,
+        message: &'static str,
+    },
     /// A `foreach` over an array named through a hierarchy: its loop
     /// variables take the dimensions of the array its path names.
     Foreach {
@@ -394,8 +398,8 @@ impl Tree {
 }
 
 impl Elaborator<'_> {
-    /// Whether an expression is a hierarchical name whose object is not
-    /// known yet.
+    /// Whether an expression is a hierarchical name or call that still
+    /// needs to be resolved.
     pub(super) fn is_reference(&self, expr: ExprId) -> bool {
         self.references.by_expr.contains_key(&expr)
     }
@@ -409,8 +413,8 @@ impl Elaborator<'_> {
             .is_some_and(|&index| matches!(self.references.met[index].kind, Referred::Name))
     }
 
-    /// Whether the type of an expression is that of a hierarchical name or
-    /// of a select of one.
+    /// Whether the expression, or the base of a select, is a hierarchical
+    /// name or call that still needs to be resolved.
     pub(super) fn awaits_type(&self, expr: ExprId) -> bool {
         self.is_reference(self.select_base(expr))
     }
@@ -551,6 +555,21 @@ impl Elaborator<'_> {
         );
     }
 
+    pub(super) fn check_system_destination_later(
+        &mut self,
+        ctx: Ctx,
+        destination: ExprId,
+        message: &'static str,
+    ) {
+        self.check_later(
+            ctx,
+            Check::SystemDestination {
+                destination,
+                message,
+            },
+        );
+    }
+
     pub(super) fn check_foreach_later(
         &mut self,
         ctx: Ctx,
@@ -607,21 +626,11 @@ impl Elaborator<'_> {
         &mut self,
         ctx: Ctx,
         node: &SyntaxNode,
-        list: Option<ast::ArgList>,
+        call: Option<ast::Call>,
         loc: Loc,
-        statement: bool,
-        verilog_2005: bool,
+        site: CallSite,
     ) -> ExprId {
-        self.path_reference(
-            ctx,
-            node,
-            loc,
-            StandsFor::Call {
-                list,
-                statement,
-                verilog_2005,
-            },
-        )
+        self.path_reference(ctx, node, loc, StandsFor::Call { call, site })
     }
 
     /// A `disable` whose target is a name of several parts, `disable u.b;`,
@@ -690,6 +699,16 @@ impl Elaborator<'_> {
                     }
                 }
                 SELECT => {
+                    if root && parts.is_empty() {
+                        let message = "the `$root` qualifier cannot take a select".to_owned();
+                        let at = self.loc(&child);
+                        if matches!(stands, StandsFor::Call { .. }) {
+                            self.refuse_call(at, message);
+                        } else {
+                            self.error(Code::Syntax, at, message);
+                        }
+                        return self.unread_expr(loc);
+                    }
                     if let Some((_, _, selects)) = parts.last_mut() {
                         selects.push(child);
                     }
@@ -795,11 +814,12 @@ impl Elaborator<'_> {
         let held = self.deferring.is_some();
         let kind = match stands {
             StandsFor::Name { .. } => Referred::Name,
-            StandsFor::Call {
-                list,
-                statement,
-                verilog_2005,
-            } => Referred::Call(self.held_call(ctx, list, statement, verilog_2005)),
+            StandsFor::Call { call, site } => Referred::Call(self.held_call(
+                ctx,
+                call.as_ref(),
+                site,
+                !node.language().is_systemverilog(),
+            )),
             StandsFor::Disable(stmt) => Referred::Disable(stmt),
         };
         let index = read.map(|(value, diagnostics)| IndexSelect {
@@ -2101,6 +2121,12 @@ impl Elaborator<'_> {
                 }
             }
             Check::BitQuery { name, operand } => self.check_string_operand(&name, operand),
+            Check::SystemDestination {
+                destination,
+                message,
+            } => {
+                self.check_system_destination(destination, message);
+            }
             Check::Foreach {
                 stmt,
                 array,

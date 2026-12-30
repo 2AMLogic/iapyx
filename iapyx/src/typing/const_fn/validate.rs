@@ -375,7 +375,7 @@ pub(super) fn typed_call_tree(
                 (function, call.args(), call.syntax().clone())
             }
             TASK_ENABLE | EXPR_STMT => {
-                let Some((function, path)) = function_called_by_name(&node, &[], site) else {
+                let Some((function, path)) = function_called_by_name(&node, &[], site)? else {
                     continue;
                 };
                 (function, None, path)
@@ -826,7 +826,7 @@ fn walk_on(
             // argument (IEEE 1800-2017 A.6.10). A task or a name of another
             // kind is checked as a path below.
             TASK_ENABLE if node.child_node(CALL).is_none() => {
-                if let Some((function, path)) = function_called_by_name(&node, &locals, scope) {
+                if let Some((function, path)) = function_called_by_name(&node, &locals, scope)? {
                     let queried = in_operand(&operands, &path);
                     record_call(function, None, &path, access, queried, calls.as_deref_mut())?;
                     continue;
@@ -851,7 +851,7 @@ fn walk_on(
             }
             // `void'(f);` calls the function `f;` does (§6.24, A.6.10).
             EXPR_STMT => {
-                if let Some((function, path)) = function_called_by_name(&node, &locals, scope) {
+                if let Some((function, path)) = function_called_by_name(&node, &locals, scope)? {
                     let queried = in_operand(&operands, &path);
                     record_call(function, None, &path, access, queried, calls.as_deref_mut())?;
                     continue;
@@ -1445,28 +1445,33 @@ fn function_called_by_name(
     node: &SyntaxNode,
     locals: &[(String, Local)],
     scope: &dyn Resolver,
-) -> Option<(ast::FunctionDecl, SyntaxNode)> {
+) -> Result<Option<(ast::FunctionDecl, SyntaxNode)>, BodyError> {
     if !node.language().is_systemverilog() {
-        return None;
+        return Ok(None);
     }
     let path = if node.kind() == EXPR_STMT {
-        super::void_operand(&ast::ExprStmt::from_syntax(node.clone()))?
-    } else {
-        node.child_node(PATH_EXPR)?
-    };
-    if path.kind() != PATH_EXPR {
-        return None;
-    }
-    let name = path.child_text(PATH_NAME)?;
-    if path.child_nodes(PATH_NAME).nth(1).is_some() || path.child_node(SELECT).is_some() {
-        return None;
-    }
-    match local(locals, name) {
-        None | Some(Local::FunctionResult) => {
-            scope.function(&[name]).map(|function| (function, path))
+        match body_rules::void_operand(&ast::ExprStmt::from_syntax(node.clone()))
+            .map_err(|error| BodyError::Invalid(error.range, error.message))?
+        {
+            Some(ast::ExprKind::Path(path)) => Some(path),
+            _ => None,
         }
-        Some(_) => None,
+    } else {
+        node.child_node(PATH_EXPR).and_then(ast::PathExpr::cast)
+    };
+    let Some(path) = path else { return Ok(None) };
+    let Some(name) = path.name() else {
+        return Ok(None);
+    };
+    if path.segments().nth(1).is_some() || path.selects().next().is_some() {
+        return Ok(None);
     }
+    Ok(match local(locals, name) {
+        None | Some(Local::FunctionResult) => scope
+            .function(&[name])
+            .map(|function| (function, path.syntax().clone())),
+        Some(_) => None,
+    })
 }
 
 fn record_call(
