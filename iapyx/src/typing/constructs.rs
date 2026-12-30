@@ -406,6 +406,13 @@ impl Evaluator<'_> {
                             self.error(range.text_range(), "a range of `inside` is `[low:high]`")
                         );
                     };
+                    // One end at most is unbounded (§11.4.13).
+                    if is_unbounded_endpoint(&low) && is_unbounded_endpoint(&high) {
+                        return Err(self.error(
+                            range.text_range(),
+                            "a value range cannot be unbounded on both sides",
+                        ));
+                    }
                     items.push([
                         prepare(low, SyntaxKind::GE)?,
                         prepare(high, SyntaxKind::LE)?,
@@ -499,8 +506,7 @@ impl Evaluator<'_> {
         };
         let mut results = Vec::new();
         for item in items {
-            // A range must satisfy each finite bound. With two open ends
-            // there are no comparisons and the range matches every value.
+            // A range must satisfy each finite bound.
             let mut matched = Bit::One;
             for test in item.into_iter().flatten() {
                 let result = compare(test).ok_or_else(Self::poison)?;

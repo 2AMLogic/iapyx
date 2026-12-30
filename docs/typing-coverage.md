@@ -1583,7 +1583,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - The operand shall be singular: an unpacked array or struct is an error at the operand.
 - A member that is an unpacked array is traversed down to its singular elements, and the operand is inside it when it is inside one of them;
 - a range bound takes no array.
-- A `$` endpoint leaves that end unbounded. Only the finite bounds contribute to the comparison width and signedness. In `q[x inside {[lo:$]}]`, the upper endpoint stays open for every queue length.
+- A `$` endpoint leaves that end unbounded; a range with `$` at both ends is an error at the range. Only the finite bounds contribute to the comparison width and signedness. In `q[x inside {[lo:$]}]`, the upper endpoint stays open for every queue length.
 - `case ... inside` follows the same rule (§12.5.4).
 - Membership against a string uses `==` (§11.4.13), so context-determined arithmetic in an integral selector uses its own width before string conversion (§6.16).
 - Verilator 5.054 uses 64 bits for `inside` and can disagree with its own `==` and `case`
@@ -1599,6 +1599,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 - `tests/typing_sv.rs::inside`
 - `tests/typing_sv.rs::inside_unbounded_ranges`
+- `tests/typing_sv.rs::inside_rejects_a_range_unbounded_on_both_sides`
 - `tests/typing_sv.rs::open_range_bounds_in_a_queue_index_do_not_count_from_the_queue`
 - `tests/typing_sv.rs::inside_compares_the_full_width_and_signedness`
 - `tests/typing_sv.rs::inside_keeps_wildcards_on_the_set_member_beside_a_string`
@@ -4033,19 +4034,22 @@ standard and its run-time reading.
 
 For the integral and string operands supported here, IEEE 1800-2017
 §11.4.13 and §12.5.2 give the same membership test in an expression and
-in a case item. `[$:hi]` compares only against `hi`, `[lo:$]` only
-against `lo`, and `[$:$]` matches even a selector containing X or Z.
-An unknown comparison against a finite bound still gives X.
+in a case item. `[$:hi]` compares only against `hi` and `[lo:$]` only
+against `lo`. An unknown comparison against a finite bound still gives X.
+§11.4.13 allows `$` at one end of a range beside a finite bound at the
+other, so this crate reports `[$:$]` as an error, as slang 12.3.0 in
+IEEE 1800-2017 mode does. Verilator 5.050 instead accepts it, warning
+`INSIDETRUE`, that it is always true.
 
 Measured on 2026-12-30 with Icarus Verilog 13.0 and Verilator 5.054.
 Icarus reports a syntax error for the open-ended expression ranges.
 
 | Probe | Verilator | iapyx |
 |---|---|---|
-| `-2` and `0` in `[$:-1]`, `3` and `2` in `[3:$]`, and an integer in `[$:$]` | 1, 0, 1, 0, 1 | Same five parameter comparisons in `known_expressions_match_both_references` |
+| `-2` and `0` in `[$:-1]`, and `3` and `2` in `[3:$]` | 1, 0, 1, 0 | Same four parameter comparisons in `known_expressions_match_both_references` |
 | `(4'd15 + 4'd1) inside {[$:4'd0]}` | 0, with a warning that the addition is widened to 32 bits | 1. The selector and finite bound both have width four, so the sum wraps to zero |
 | A `string` parameter in `[$:"bb"]` or `["bb":$]` | Rejects the unbounded endpoint | Compares the string to the finite bound in character order (§6.16) |
-| A run-time `case (x) inside` with arms `[$:-1]`, `[3:$]`, then `[$:$]`, returning 1, 2, 3 respectively | Returns 1 for −2, 0 and 3. The two stand-alone one-sided expressions distinguish the same inputs | Returns 1, 3 and 2, selecting the first matching arm |
+| A run-time `case (x) inside` with arms `[$:-1]`, `[3:$]`, then `default`, returning 1, 2, 3 respectively | Verilator 5.050 returns 1 for −2, 0 and 3, although its stand-alone one-sided expressions distinguish these inputs | Returns 1, 3 and 2, selecting the first matching arm |
 
 ### An index of a string
 
@@ -5175,8 +5179,8 @@ Verilog 13.0 reports a syntax error for `s.substr(0, 1).len()`.
   probe in the test: a module text where it is written, which must report
   it as unsupported, at the construct.
 - On 2026-12-18, Icarus Verilog 13.0 matched all 556 four-state expressions.
-  On 2026-12-30, across 983 distinct known-value expressions, Icarus Verilog
-  13.0 and Verilator 5.054 made 1,633 comparisons with zero mismatches.
+  On 2026-12-30, across 982 distinct known-value expressions, Icarus Verilog
+  13.0 and Verilator 5.054 made 1,632 comparisons with zero mismatches.
   On 2026-12-19, the 18 calls
   of `array_element_assignments_match_both_references` made 36 more, the 14
   calls of `struct_member_assignments_match_both_references` 28 more, and

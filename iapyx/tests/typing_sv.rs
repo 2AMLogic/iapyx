@@ -13045,7 +13045,7 @@ fn inside_unbounded_ranges() {
              case (x) inside
                [$:-1]: return 1;
                [3:$]: return 2;
-               [$:$]: return 3;
+               default: return 3;
              endcase
            endfunction"#,
     );
@@ -13056,7 +13056,6 @@ fn inside_unbounded_ranges() {
         ("3 inside {[3:$]}", true),
         ("2 inside {[3:$]}", false),
         ("2 inside {[$:1], 2, [3:$]}", true),
-        ("4'hx inside {[$:$]}", true),
         ("(4'd15 + 4'd1) inside {[8'd16:$]}", true),
         ("(4'd15 + 4'd1) inside {[$:4'd0]}", true),
         ("4'shf inside {[8'd16:$]}", false),
@@ -13071,6 +13070,45 @@ fn inside_unbounded_ranges() {
     for (expr, expected) in [("classify(-2)", 1), ("classify(3)", 2), ("classify(0)", 3)] {
         assert_eq!(eval_sv(&scope, expr).to_i128(), Some(expected), "{expr}");
     }
+}
+
+/// A range is unbounded at one end at most (§11.4.13).
+#[test]
+fn inside_rejects_a_range_unbounded_on_both_sides() {
+    let scope = scope_of_sv(
+        "function automatic int classify(input int x);
+           case (x) inside
+             [$:$]: return 42;
+             default: return 0;
+           endcase
+         endfunction",
+    );
+    for expr in [
+        "4'hx inside {[$:$]}",
+        "1 inside {1, [($):$]}",
+        "classify(5)",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, expr, &mut diagnostics).is_none(),
+            "{expr}"
+        );
+        assert_eq!(
+            diagnostics.errors()[0].message,
+            "a value range cannot be unbounded on both sides",
+            "{expr}"
+        );
+    }
+    // A type-only query checks the range too.
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        common::typed_sv_diags(&scope, "1 inside {[$:$]}", &mut diagnostics),
+        DataType::Error,
+    );
+    assert_eq!(
+        diagnostics.errors()[0].message,
+        "a value range cannot be unbounded on both sides"
+    );
 }
 
 #[test]
@@ -16364,7 +16402,7 @@ fn runtime_operands_are_checked_even_without_values() {
     assert_eq!(typed_sv(&scope, "8'd1 inside {[idx:v]}"), DataType::logic());
     assert_eq!(typed_sv(&scope, "get_w(idx)"), DataType::int());
     for expression in [
-        "v inside {[$:$], [$:missing]}",
+        "v inside {[$:1], [$:missing]}",
         "v inside {[missing:$]}",
         "v inside {[missing:7]}",
         "v inside {[0:missing]}",

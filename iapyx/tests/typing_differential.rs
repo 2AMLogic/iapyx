@@ -358,7 +358,6 @@ fn systemverilog_cases() -> Vec<Case> {
         "0 inside {[$:-1]}",
         "3 inside {[3:$]}",
         "2 inside {[3:$]}",
-        "i inside {[$:$]}",
         "i inside {[1:2], [3:4], [99:101]}",
         "u8 inside {[8'h0:8'hA4], [8'hA6:8'hFF]}",
         "{<<4{u12}}",
