@@ -10,8 +10,8 @@ use iapyx_value::{Sign, Vec4};
 use super::hierarchy::const_fn;
 use super::hierarchy::MAX_ELEMENTS;
 use super::value::Value;
-use crate::design::{Dim, Element, Type};
-use crate::typing::data_type::{ArrayDimension, DataType, ElementType, RealType, VectorType};
+use crate::design::Element;
+use crate::typing::data_type::{ArrayDimension, DataType, ElementType, RealType};
 use crate::typing::{signing_only, writes_type};
 
 /// The scope a parameter's type and value are read in. A constant
@@ -332,7 +332,7 @@ impl ResolvedType {
 }
 
 /// The element of the design an integral element of typing is.
-fn design_element(element: ElementType) -> Element {
+pub(super) fn design_element(element: ElementType) -> Element {
     match element {
         ElementType::Bit => Element::Bit,
         ElementType::Logic => Element::Logic,
@@ -345,7 +345,7 @@ fn design_element(element: ElementType) -> Element {
     }
 }
 
-fn real_element(real: RealType) -> Element {
+pub(super) fn real_element(real: RealType) -> Element {
     match real {
         RealType::Real => Element::Real,
         RealType::Shortreal => Element::ShortReal,
@@ -433,33 +433,18 @@ pub(crate) fn data_type(cx: &mut impl Expressions, node: &SyntaxNode) -> Value {
         return Value::Error;
     };
     let ty = match ty {
-        DataType::Vector(VectorType {
-            element,
-            sign,
-            dims,
-        }) => {
-            let mut packed = Vec::new();
-            for range in dims {
-                let (Ok(left), Ok(right)) = (i64::try_from(range.left), i64::try_from(range.right))
-                else {
-                    cx.report(
-                        &node,
-                        "a packed dimension whose bounds are not 64-bit integers".to_owned(),
-                    );
-                    return Value::Error;
-                };
-                packed.push(Dim::new(left, right));
-            }
-            Type {
-                element: design_element(element),
-                packed,
-                unpacked: Vec::new(),
-                signed: sign == Sign::Signed,
-            }
+        DataType::Vector(_) | DataType::Real(_) | DataType::String | DataType::Event => {
+            // Of these, only a vector with too wide a packed bound has no
+            // type in the design.
+            let Some(ty) = const_fn::elaborated_type(&ty) else {
+                cx.report(
+                    &node,
+                    "a packed dimension whose bounds are not 64-bit integers".to_owned(),
+                );
+                return Value::Error;
+            };
+            ty
         }
-        DataType::Real(real) => Type::of(real_element(real)),
-        DataType::String => Type::of(Element::String),
-        DataType::Event => Type::of(Element::Event),
         DataType::Error => return Value::Error,
         _ => return unsupported_type(
             cx,

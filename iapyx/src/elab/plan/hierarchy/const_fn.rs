@@ -39,11 +39,13 @@ use iapyx_value::Sign;
 use super::{Builder, Context, GenerateKind, Item, Scope, ScopeId, ScopeKind};
 use crate::design::{Code, Diagnostic, Dim, Element, Loc, Section, TimeScale, Type};
 use crate::elab::interface_port;
-use crate::elab::plan::param::{recursive_reference, Declared, ResolvedType};
+use crate::elab::plan::param::{
+    design_element, real_element, recursive_reference, Declared, ResolvedType,
+};
 use crate::elab::plan::{block_names, loc, simple_name, Parameter, Plan, Value};
 use crate::typing::const_fn::ArgumentType;
 use crate::typing::data_type::{
-    ArrayDimension, ArrayType, DataType, ElementType, Range, RealType, VectorType,
+    ArrayDimension, ArrayType, DataType, ElementType, Range, VectorType,
 };
 use crate::typing::scope::{Binding, ConstantName, DelayCorner, Resolver};
 use crate::typing::{
@@ -1059,25 +1061,12 @@ pub(in crate::elab) fn elaborated_type(ty: &DataType) -> Option<Type> {
     };
     Some(match ty {
         DataType::Vector(vector) => Type {
-            element: match vector.element {
-                ElementType::Logic => Element::Logic,
-                ElementType::Bit => Element::Bit,
-                ElementType::Integer => Element::Integer,
-                ElementType::Time => Element::Time,
-                ElementType::Byte => Element::Byte,
-                ElementType::Shortint => Element::ShortInt,
-                ElementType::Int => Element::Int,
-                ElementType::Longint => Element::LongInt,
-            },
+            element: design_element(vector.element),
             packed: vector.dims.iter().map(dim).collect::<Option<_>>()?,
             unpacked: Vec::new(),
             signed: vector.sign == Sign::Signed,
         },
-        DataType::Real(real) => Type::of(match real {
-            RealType::Real => Element::Real,
-            RealType::Shortreal => Element::ShortReal,
-            RealType::Realtime => Element::RealTime,
-        }),
+        DataType::Real(real) => Type::of(real_element(*real)),
         DataType::String => Type::of(Element::String),
         DataType::Event => Type::of(Element::Event),
         DataType::Array(array) => {
