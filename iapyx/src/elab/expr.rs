@@ -19,7 +19,9 @@ use crate::design::{
 };
 use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::literal::{self, LiteralError, MAX_WIDTH};
-use crate::typing::system::{dynamic_bit_stream_operand, is_array_query, is_system_task, BitQuery};
+use crate::typing::system::{
+    dynamic_bit_stream_operand, is_array_query, is_system_task, takes_value, BitQuery,
+};
 
 impl Elaborator<'_> {
     /// Lowers an expression node to an expression of the design.
@@ -675,11 +677,17 @@ impl Elaborator<'_> {
             }
             if let Callee::System(name) = &callee {
                 self.check_bit_query_operand(ctx, name, &args);
+                // A call refused as a whole has that one error alone.
                 if statement {
                     self.timing_check_as_a_statement(name, loc);
+                    if !is_timing_check(name) {
+                        self.refuse_omitted_arguments(name, &args);
+                    }
                 } else {
-                    self.refuse_omitted_arguments(name, &args);
                     self.system_task_in_an_expression(name, loc);
+                    if !returns_no_value(name) {
+                        self.refuse_omitted_arguments(name, &args);
+                    }
                 }
             }
             return self.builder.add_expr(Expr {
@@ -727,20 +735,26 @@ impl Elaborator<'_> {
         })
     }
 
-    /// A task called as a statement can leave arguments out. A function,
-    /// whose value is read, takes each it is written with, as both
-    /// references refuse one left out (IEEE 1364-2005 A.8.2): one error at
-    /// the first.
+    /// An argument left out where the callee requires one, whether the
+    /// call is a statement or its value is read: one error at the first.
     fn refuse_omitted_arguments(&mut self, name: &str, args: &[ExprId]) {
+        let first = first_omissible_argument(name);
         let omitted = args
             .iter()
-            .map(|&arg| self.design().expr(arg))
+            .enumerate()
+            .filter(|&(position, _)| first.is_none_or(|first| position < first))
+            .map(|(_, &arg)| self.design().expr(arg))
             .find(|arg| arg.kind == ExprKind::Omitted);
         if let Some(loc) = omitted.map(|arg| arg.loc) {
+            let what = if is_system_task(name) {
+                "task"
+            } else {
+                "function"
+            };
             self.error(
                 Code::Call,
                 loc,
-                format!("an argument of the system function `${name}` cannot be left out"),
+                format!("an argument of the system {what} `${name}` cannot be left out"),
             );
         }
     }
@@ -1287,6 +1301,45 @@ pub(super) fn is_timing_check(name: &str) -> bool {
 /// A name the standard does not have may be a function of the user's.
 pub(super) fn returns_no_value(name: &str) -> bool {
     is_system_task(name) || is_timing_check(name)
+}
+
+/// The first position, from 0, at which a call of the system task or
+/// function `$name` can leave an argument out: the positions before it hold
+/// operands the callee requires, such as the descriptor of `$fdisplay`.
+/// `None` where it requires every argument it is written with. A name the
+/// standard does not have is the user's, whose arguments are its own to
+/// read.
+fn first_omissible_argument(name: &str) -> Option<usize> {
+    let family = name.strip_suffix(['b', 'h', 'o']).unwrap_or(name);
+    match (name, family) {
+        // What prints: every argument, after where it prints to.
+        ("display" | "write" | "strobe" | "monitor" | "error" | "warning" | "info", _)
+        | (_, "display" | "write" | "strobe" | "monitor") => Some(0),
+        ("fdisplay" | "fwrite" | "fstrobe" | "fmonitor" | "swrite" | "fatal", _)
+        | (_, "fdisplay" | "fwrite" | "fstrobe" | "fmonitor" | "swrite") => Some(1),
+        ("sformatf", _) => Some(1),
+        ("sformat", _) => Some(2),
+        // Optional operands of other tasks and functions: the `start` and
+        // `count` of `$fread` (IEEE 1364-2005 §17.2.4.4), what follows the
+        // file of `$sdf_annotate` (IEEE 1800 §32.9), the scopes of
+        // `$dumpports` (§21.7.3.1), what follows the control of
+        // `$assertcontrol` (§20.12) and the expression of `$past` (§16.9.3).
+        ("fread", _) => Some(2),
+        ("sdf_annotate" | "assertcontrol" | "past", _) => Some(1),
+        ("dumpports", _) => Some(0),
+        _ if is_system_task(name) || is_standard_function(name) => None,
+        _ => Some(0),
+    }
+}
+
+/// Whether a system name, without its `$`, is a function of the standard.
+fn is_standard_function(name: &str) -> bool {
+    takes_value(name, 0)
+        || is_array_query(name)
+        || matches!(
+            name,
+            "bits" | "typename" | "cast" | "isunbounded" | "time" | "stime" | "realtime"
+        )
 }
 
 /// Whether the argument of a system task at `position` can name a scope of

@@ -903,8 +903,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   argument out, between two commas or after the comma that ends the list,
   and the call holds `ExprKind::Omitted` in its place: `$display(a,,b)` has
   three arguments, `$display(a,)` and `$display(,)` two, and `$display()`
-  none (IEEE 1364-2005 §17.1.1; IEEE 1800 §21.2.1, A.8.2). A system
-  function takes none.
+  none (IEEE 1364-2005 §17.1.1; IEEE 1800 §21.2.1, A.8.2). An operand the
+  callee requires, such as the descriptor of `$fdisplay` or the operand of
+  `$clog2`, cannot be left out; an optional one, such as the `start` of
+  `$fread`, can, whether or not the value of the call is read.
 - **Scopes as arguments of system tasks.** Where the syntax of a system
   task gives it a module, its argument names a scope of the design and the
   design holds it, `ExprKind::Scope`: `$printtimescale(u)`, the arguments

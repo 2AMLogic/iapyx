@@ -37708,7 +37708,7 @@ fn an_actual_that_cannot_be_written_is_refused_in_verilog_2005() {
 /// An argument of a system task left out holds its place in the design,
 /// between two commas and after the comma that ends a list, and is written
 /// back with nothing there (IEEE 1364-2005 §17.1.1; IEEE 1800 §21.2.1,
-/// A.8.2). A system function takes none: one error at the call. The
+/// A.8.2). An operand the callee requires cannot be left out. The
 /// references' readings are in
 /// `tests/elaboration_differential/omitted_system_task_arguments.rs`.
 #[test]
@@ -37762,15 +37762,67 @@ fn an_argument_a_system_task_leaves_out_holds_its_place() {
             ]
         );
     }
-    let program = "module top(input a, output b);\n  assign b = $signed(a,);\nendmodule\n";
-    for found in [plain(program), systemverilog(program)] {
-        let errors = problems(&found, Severity::Error);
-        assert_eq!(errors.len(), 1, "{}", found.render());
-        assert!(
-            errors[0].ends_with("an argument of the system function `$signed` cannot be left out"),
-            "{}",
-            found.render()
+    // One error at the call: for a function, whether or not its value is
+    // read, for a task that lacks an operand it requires, and for a task
+    // called as a value the task's own error alone.
+    for (statement, message) in [
+        (
+            "q = $signed(a,);",
+            "an argument of the system function `$signed` cannot be left out",
+        ),
+        (
+            "$clog2(,);",
+            "an argument of the system function `$clog2` cannot be left out",
+        ),
+        (
+            "q = $fread(mem, , , 2);",
+            "an argument of the system function `$fread` cannot be left out",
+        ),
+        (
+            "$fdisplay(, \"abc\");",
+            "an argument of the system task `$fdisplay` cannot be left out",
+        ),
+        (
+            "$swriteh(, a);",
+            "an argument of the system task `$swriteh` cannot be left out",
+        ),
+        (
+            "$finish(,);",
+            "an argument of the system task `$finish` cannot be left out",
+        ),
+        (
+            "q = $display(1,);",
+            "`$display` is a system task and cannot be called in an expression",
+        ),
+    ] {
+        let program = format!(
+            "module top;\n  reg a;\n  reg [7:0] mem [0:3];\n  integer q;\n  \
+             initial {statement}\nendmodule\n"
         );
+        for found in [plain(&program), systemverilog(&program)] {
+            let errors = problems(&found, Severity::Error);
+            assert_eq!(errors.len(), 1, "{statement}: {}", found.render());
+            assert!(errors[0].ends_with(message), "{}", found.render());
+        }
+    }
+    // An operand a callee does not require can be left out.
+    for statement in [
+        "q = $fread(mem, q, , 2);",
+        "$fread(mem, q, , 2);",
+        "$fdisplay(q, , a);",
+        "$myfunc(, a);",
+    ] {
+        let program = format!(
+            "module top;\n  reg a;\n  reg [7:0] mem [0:3];\n  integer q;\n  \
+             initial {statement}\nendmodule\n"
+        );
+        for found in [plain(&program), systemverilog(&program)] {
+            assert!(
+                problems(&found, Severity::Error).is_empty(),
+                "{statement}: {}",
+                found.render()
+            );
+        }
     }
 }
 
