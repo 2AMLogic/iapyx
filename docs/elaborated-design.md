@@ -290,7 +290,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   itself: the lowering pass reports a size of zero and a literal wider
   than 1048576 bits in its own words, holds a zero for a literal it
   refuses, of no bits and of 1048576 bits for those two and of 32
-  otherwise, and warns of a literal with more digits than its size keeps,
+  otherwise, and warns of a literal with more digits than its size keeps
+  (a whole digit, or a one of a digit kept in part, so not of `3'h3`),
   which the constant evaluator does not. The typing layer, expression
   elaboration and the plan's constant evaluation all read a string's
   escape sequences through `iapyx_syntax::string::unescape`, so they

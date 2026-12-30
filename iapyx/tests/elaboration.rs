@@ -618,6 +618,30 @@ fn bits(width: u32, value: u128) -> String {
 }
 
 #[test]
+fn a_literal_warns_of_dropped_digits_when_its_size_loses_one() {
+    // Measured on 2026-12-30: neither Icarus Verilog 13.0 nor Verilator
+    // 5.054 says a literal of the first line loses anything, and both say so
+    // of `3'o17` and `3'bzzzz`.
+    let kept = "r = 3'h3; r = 1'h1; r = 3'hz; r = 5'hxx; r = 2'sh3; r = 6'o77;";
+    let lost = ["3'hF", "3'o17", "3'bzzzz", "4'h0F", "2'b0x1", "8'd256"];
+    let found = plain(&format!(
+        "module top; reg [7:0] r; initial begin {kept} end endmodule\n"
+    ));
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    for literal in lost {
+        let found = plain(&format!(
+            "module top; reg [7:0] r; initial r = {literal}; endmodule\n"
+        ));
+        let messages: Vec<&str> = found.diagnostics.iter().map(|d| &*d.message).collect();
+        assert_eq!(
+            messages,
+            ["the literal has more digits than its size keeps"],
+            "{literal}"
+        );
+    }
+}
+
+#[test]
 fn integer_literals_take_the_size_the_base_and_the_digits_give() {
     // The values are the ones Icarus Verilog 13.0 prints for the same
     // literals on 2026-12-16, and the ones Verilator 5.054 prints for
