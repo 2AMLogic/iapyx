@@ -209,56 +209,45 @@ fn a_cycle_delay_in_any_other_assignment_is_refused_as_the_references_refuse_it(
     }
 }
 
-/// A `final` procedure takes no cycle delay on a drive (IEEE 1800 §9.2.3):
-/// elaboration refuses it at the `##`, and both references refuse the
-/// program.
+/// In a `final` procedure, a cycle-delayed drive is a timing error at
+/// `##` (IEEE 1800 §9.2.3), including in a `fork ... join_none` branch.
+/// Check each drive in its own program so each reference must reject both.
 #[test]
 fn a_cycle_delayed_drive_in_a_final_procedure_is_refused_as_the_references_refuse_it() {
-    const PROGRAM: &str = concat!(
-        "module top;\n",
-        "  logic clk = 0;\n",
-        "  logic q;\n",
-        "  default clocking cb @(posedge clk);\n",
-        "    output q;\n",
-        "  endclocking\n",
-        "  final cb.q <= ##2 1;\n",
-        "endmodule\n",
-    );
-    let parsed = Language::SystemVerilog.parse(PROGRAM);
-    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
-    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
-    let refused = found
-        .diagnostics
-        .iter()
-        .find(|diagnostic| {
-            diagnostic.code == Code::Timing && diagnostic.message.contains("a `final` procedure")
-        })
-        .unwrap_or_else(|| panic!("the cycle delay is not refused: {}", found.render()));
-    assert_eq!(
-        found
-            .design
-            .position(refused.loc.expect("a location"))
-            .expect("a position")
-            .to_string(),
-        "top.sv:7:17",
-        "{}",
-        found.render()
-    );
-
     let work = Scratch::new("iapyx-elab", "cycle-delay-in-final");
     let source = work.path().join("final.sv");
-    fs::write(&source, PROGRAM).expect("the source");
-    for (index, (simulator, _, version)) in references().iter().enumerate() {
-        let flags = reference_flags(simulator, Language::SystemVerilog);
-        let model = work.path().join(format!("final-{index}.vvp"));
-        let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
-        assert!(!accepted, "{simulator} {version} reads it");
-        let refused = if *simulator == "verilator" {
-            "Delays are not legal in final blocks"
-        } else {
-            "syntax error"
-        };
-        assert!(stderr.contains(refused), "{simulator} {version}: {stderr}");
+    let references = references();
+    for body in ["cb.q <= ##2 1;", "fork cb.q <= ##2 1; join_none"] {
+        let program = format!(
+            "module top;\n  logic clk, q;\n  \
+             default clocking cb @(posedge clk); output q; endclocking\n  \
+             final {body}\nendmodule\n"
+        );
+        let (reported, found) = errors(&program, Language::SystemVerilog).expect("valid syntax");
+        assert_eq!(
+            without_notes(reported),
+            [(
+                place(&program, "##"),
+                "a `final` procedure shall not contain a cycle delay (IEEE 1800 §9.2.3)".to_owned()
+            )],
+            "{body}: {}",
+            found.render()
+        );
+        assert_eq!(found.diagnostics[0].code, Code::Timing);
+
+        fs::write(&source, program).expect("the source");
+        for (index, (simulator, _, version)) in references.iter().enumerate() {
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let model = work.path().join(format!("final-{index}.vvp"));
+            let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+            assert!(!accepted, "{simulator} {version} accepted {body}");
+            let refused = if *simulator == "verilator" {
+                "Delays are not legal in final blocks"
+            } else {
+                "syntax error"
+            };
+            assert!(stderr.contains(refused), "{simulator} {version}: {stderr}");
+        }
     }
 }
 

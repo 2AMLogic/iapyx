@@ -776,6 +776,8 @@ table, under a heading that names the row: `What is not elaborated` and
 
 - `tests/elaboration_coverage.rs::processes`
 - `tests/elaboration.rs::a_consumer_reads_every_process_through_the_design_alone`
+- `tests/elaboration.rs::a_cycle_delay_in_a_final_procedure_is_an_error_at_the_cycle_delay`
+- `tests/elaboration_differential/a_cycle_delay_in_an_assignment.rs::a_cycle_delayed_drive_in_a_final_procedure_is_refused_as_the_references_refuse_it`
 
 ### The statements of Verilog-2005: `if`, `case`, loops, timing controls, `wait`, `disable`, event triggers, blocks
 
@@ -942,6 +944,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - The clause of the standard that gives the type of the count was not found in the text, which was not opened for this increment: the clauses follow the syntax crate's citations.
 - Elaborated: a cycle delay written inside a nonblocking assignment (IEEE 1800 §14.16) is held as the timing control of the drive of a signal of a clocking block, `TimingControl::Cycle` with its count, `cb.q <= ##2 y;`, where it was reported as not elaborated yet: the count is lowered in the scope the assignment stands in, as the count of a cycle delay of a statement is, the drive counts cycles of the block of its clockvar and needs no default clocking block, a drive through a hierarchy is held so too, and when the drive is made is the kernel's. Inside any other assignment the delay is an error at the `##` with the code `clocking`: the drive of a variable of the instance, any concatenation, and a hierarchical name that leads to any other object, as Verilator 5.054 refuses it, `Cycle delays not allowed as intra-assignment delays (IEEE 1800-2023 14.11)`; the assignment is held. Read as Verilog-2005, the assignment is a syntax error of the parser, as both references refuse it. Verilator 5.054 runs the drive after the count of cycles, where the drive without the delay is made after the next clocking event, and Icarus Verilog 13.0 refuses every cycle delay with a syntax error; [the record](elaboration-coverage/disagreements/178-a-cycle-delay-inside-an-assignment.md) has the row.
 - A direct cycle-delayed drive in a function reports a `timing` error at `##` (IEEE 1800 §13.4). A `fork ... join_none` branch can contain the drive (§13.4.4). Verilator 5.054 accepts the forked drive and reports `Timing controls are not legal in functions` for the direct drive.
+- In a `final` procedure, a cycle delay on a statement (`final ##1;`) or a clocking drive (`final cb.q <= ##2 1;`) reports a `timing` error at `##` (IEEE 1800 §9.2.3), including inside `fork ... join_none`. For a standalone `##1;` in a module without default clocking, the same token also receives the §14.11 `clocking` error.
+- Enforcement of §9.2.3 in `final` procedures is incomplete. An ordinary delay (`#5 x = 1;`), an event control (`@(posedge clk) x = 2;`) and a wait (`wait (x == 2);`) still elaborate without a timing error.
 - The statement is of IEEE 1800: read as Verilog-2005, `##` is no token the grammar has and the statement is a syntax error of the parser, as both references refuse it read as 1364-2005.
 - Verilator 5.054 runs a cycle delay as the standard says, in a process and in a task, with a count that is a number, a name and an expression in parentheses, and `##0` waits for none, where Icarus Verilog 13.0 refuses every one with a syntax error; two files under `docs/elaboration-coverage/disagreements/` record it.
 - Every other statement of IEEE 1800: `randsequence` and clocking block statements.

@@ -1669,6 +1669,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   (§13.4.4). A direct drive with a cycle delay in a function reports a
   `timing` error at `##` (§13.4). In a constant function the typing
   layer reports the cycle delay statement as a timing control.
+  In a `final` procedure, both the statement (`final ##1;`) and the
+  drive (`final cb.q <= ##2 1;`) report a `timing` error at `##`
+  (§9.2.3), including inside a `fork ... join_none` branch.
   Verilog-2005 parsing reports a syntax error for either form because
   its grammar has no `##` token. Verilator 5.054 runs cycle delays in a
   process, in a task and in the drive of a clocking block signal. Icarus
