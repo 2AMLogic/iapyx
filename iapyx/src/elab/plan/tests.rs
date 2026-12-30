@@ -1466,17 +1466,24 @@ fn a_parameter_of_a_body_is_a_localparam_when_the_header_lists_parameters() {
 }
 
 #[test]
-fn an_empty_named_override_keeps_the_default() {
+fn an_empty_named_override_leaves_the_default_or_defparam_as_the_value_source() {
     let design = design(concat!(
         "module leaf #(parameter N = 3); endmodule\n",
-        "module top; leaf #(.N()) u(); endmodule\n",
+        "module top; leaf #(.N()) a(), b(); defparam b.N = 7; endmodule\n",
     ));
     assert!(
         design.diagnostics.is_empty(),
         "{}",
         design.render_diagnostics()
     );
-    assert_eq!(decimal(&design, "top.u", "N"), "3");
+    for (path, value, origin) in [
+        ("top.a", "3", Origin::Default),
+        ("top.b", "7", Origin::Defparam),
+    ] {
+        assert_eq!(decimal(&design, path, "N"), value);
+        let scope = design.find(path).unwrap();
+        assert_eq!(design.parameter(scope, "N").unwrap().origin, origin);
+    }
 }
 
 /// A parameter value assignment nested in an override, the `#(8)` of the

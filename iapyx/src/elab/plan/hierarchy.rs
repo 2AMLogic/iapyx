@@ -238,7 +238,8 @@ struct Block {
 /// A parameter override of an instantiation, `#( ... )`.
 struct Override {
     name: Option<String>,
-    value: SyntaxNode,
+    /// An empty named assignment selects the declared default (§23.10.2).
+    value: Option<SyntaxNode>,
     node: SyntaxNode,
 }
 
@@ -1353,10 +1354,11 @@ impl Builder {
             .map(|(index, _)| index)
             .collect();
         let count = positional_params.len();
-        let mut positional = 0;
+        let mut positional = positional_params.into_iter();
+        let mut seen = HashSet::new();
         for override_value in overrides {
             let found = match &override_value.name {
-                None => positional_params.get(positional).copied(),
+                None => positional.next(),
                 Some(name) => self.scopes[id]
                     .params
                     .iter()
@@ -1370,9 +1372,6 @@ impl Builder {
                     Some(name) => format!("no parameter named `{name}` in `{module}`"),
                 };
                 self.report(&override_value.node, file, message);
-                if override_value.name.is_none() {
-                    positional += 1;
-                }
                 continue;
             };
             let param = &mut self.scopes[id].params[index];
@@ -1383,15 +1382,15 @@ impl Builder {
                     file,
                     format!("`{name}` is a localparam of `{module}` and cannot be overridden"),
                 );
-            } else if param.given.is_some() {
+            } else if !seen.insert(index) {
                 self.report(
                     &override_value.node,
                     file,
                     format!("the parameter `{name}` is overridden twice"),
                 );
-            } else {
+            } else if let Some(value) = &override_value.value {
                 param.given = Some(Given::Instance {
-                    value: override_value.value.clone(),
+                    value: value.clone(),
                     scope: parent,
                 });
                 param.origin = if override_value.name.is_some() {
@@ -1399,10 +1398,7 @@ impl Builder {
                 } else {
                     Origin::Positional
                 };
-                param.origin_node = Some((override_value.value.clone(), file));
-            }
-            if override_value.name.is_none() {
-                positional += 1;
+                param.origin_node = Some((value.clone(), file));
             }
         }
     }
@@ -2397,19 +2393,18 @@ impl Builder {
                 ast::exprs(&argument).next().is_none().then_some(data_type)
             });
             let found = data_type.or_else(|| value.descendants().find(ast::is_expr));
-            match found {
-                Some(found) => overrides.push(Override {
+            if found.is_some() || name.is_some() {
+                overrides.push(Override {
                     name,
                     value: found,
                     node: value.clone(),
-                }),
-                // `.N()` leaves the parameter at its default (IEEE 1800 §23.10.2).
-                None if named => {}
-                None => self.report(
+                });
+            } else {
+                self.report(
                     value,
                     file,
                     "a parameter override without a value".to_owned(),
-                ),
+                );
             }
         }
         overrides
