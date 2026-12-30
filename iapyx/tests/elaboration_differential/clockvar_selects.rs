@@ -178,6 +178,96 @@ endmodule
     }
 }
 
+#[test]
+fn clockvars_computed_from_hierarchical_names_have_their_result_type() {
+    let work = Scratch::new("iapyx-elab", "clockvar-hierarchical-result");
+    let source = work.path().join("top.sv");
+    let model = work.path().join("top.vvp");
+    let references = references();
+    for bound in [
+        "u.bus + u.bus",
+        "{2{u.bus}}",
+        "{u.bus, u.bus}",
+        "u.matrix[0] + u.bus",
+        "u.bus[1:0]",
+        "clk ? u.bus : u.bus",
+        "u.sample() + u.bus",
+        "u.sample()",
+        "$root.top.u.bus & u.bus",
+    ] {
+        for (select, excess) in [("[1]", None), ("[1][0]", Some("[0]"))] {
+            let program = format!(
+                "
+module leaf;
+  logic [3:0] bus;
+  logic [1:0][3:0] matrix;
+  function automatic logic [3:0] sample(); return bus; endfunction
+endmodule
+module top;
+  leaf u();
+  logic clk, x, tap;
+  clocking cb @(posedge clk); input tap = {bound}; endclocking
+  initial x = cb.tap{select};
+endmodule
+"
+            );
+            check_binding(&program, excess, &source, &model, &references);
+        }
+    }
+}
+
+#[test]
+fn a_clockvar_bound_to_an_element_of_a_hierarchical_array_is_that_array() {
+    let work = Scratch::new("iapyx-elab", "clockvar-array-element");
+    let source = work.path().join("top.sv");
+    let model = work.path().join("top.vvp");
+    let references = references();
+    for (direction, statement, accepted) in [
+        ("input", "x = cb.row;", false),
+        ("input", "destination = cb.row;", true),
+        ("output", "cb.row <= x;", false),
+        ("output", "cb.row <= destination;", true),
+    ] {
+        let program = format!(
+            "
+module leaf; logic data [3:0][1:0]; endmodule
+module top;
+  leaf u();
+  logic clk, x;
+  logic row [1:0], destination [1:0];
+  clocking cb @(posedge clk); {direction} row = u.data[0]; endclocking
+  initial {statement}
+endmodule
+"
+        );
+        let parsed = Language::SystemVerilog.parse(&program);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], Some("top"));
+        if accepted {
+            assert!(
+                found.design.is_complete() && found.diagnostics.is_empty(),
+                "{program}{}",
+                found.render()
+            );
+        } else {
+            let [error] = found.diagnostics.as_slice() else {
+                panic!("{program}{}", found.render());
+            };
+            assert_eq!(error.code, Code::Assignment, "{}", found.render());
+        }
+        fs::write(&source, &program).unwrap();
+        for (simulator, _, version) in &references {
+            // Icarus Verilog refuses every clocking block.
+            if *simulator == "iverilog" {
+                continue;
+            }
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (found, stderr) = reference_stderr(simulator, &flags, &source, &model);
+            assert_eq!(found, accepted, "{simulator} {version}, {program}{stderr}");
+        }
+    }
+}
+
 fn check_binding(
     program: &str,
     excess: Option<&str>,

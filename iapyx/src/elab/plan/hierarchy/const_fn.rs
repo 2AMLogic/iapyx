@@ -561,6 +561,7 @@ impl ScopeView<'_, '_> {
         };
         let mut evaluator = Evaluator::new(self, diagnostics);
         evaluator.fixed_slices = self.evaluation.lowered.fixed_slices;
+        evaluator.hierarchical = self.evaluation.lowered.hierarchical;
         evaluator.lowered_formals = self.evaluation.lowered.formals;
         evaluator.untaken = self.evaluation.lowered.untaken;
         evaluator.on_undefined_escape = Some(&report);
@@ -1761,6 +1762,8 @@ pub(in crate::elab) type Formals = (SyntaxNode, BTreeMap<String, DataType>);
 pub(in crate::elab) struct Lowered<'a> {
     /// The fixed-size slices already checked in this instance.
     pub fixed_slices: &'a [(SyntaxNode, DataType)],
+    /// The types of the hierarchical names resolved so far.
+    pub hierarchical: &'a [(SyntaxNode, DataType)],
     /// The arguments of the functions the expression calls.
     pub formals: &'a [Formals],
     /// The statement of the branch of an `if` that a constant condition of

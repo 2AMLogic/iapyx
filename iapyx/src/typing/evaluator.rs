@@ -658,6 +658,9 @@ pub struct Evaluator<'a> {
     pub(crate) scope: &'a dyn Resolver,
     /// Fixed-size slice types supplied by the elaboration of this expression.
     pub(crate) fixed_slices: &'a [(SyntaxNode, DataType)],
+    /// The result types of hierarchical names and callees elaboration has
+    /// resolved, by the path of each. Read for a type alone, never a value.
+    pub(crate) hierarchical: &'a [(SyntaxNode, DataType)],
     /// The types of the arguments of the functions this expression calls,
     /// where elaboration already holds them, by the key of each name.
     pub(crate) lowered_formals: &'a [(SyntaxNode, BTreeMap<String, DataType>)],
@@ -748,6 +751,7 @@ impl<'a> Evaluator<'a> {
         Self {
             scope,
             fixed_slices: &[],
+            hierarchical: &[],
             lowered_formals: &[],
             constant_scope: scope,
             value_probe: None,
@@ -1005,6 +1009,7 @@ impl<'a> Evaluator<'a> {
         Evaluator {
             scope,
             fixed_slices: &[],
+            hierarchical: &[],
             lowered_formals: &[],
             constant_scope: scope,
             value_probe: None,

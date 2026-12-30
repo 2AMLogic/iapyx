@@ -14,6 +14,7 @@ use iapyx_syntax::ast::{self, AstNode, Item};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
 
+use super::clocking::Binding;
 use super::decl::ConstantSite;
 use super::stmt::{
     foreach_dimensions, foreach_no_dimension, foreach_past_dimensions, EventOperand,
@@ -23,7 +24,7 @@ use super::{plan, Ctx, Elaborator, LexicalDeclaration, NonValueName};
 use crate::design::{
     path_segments, ClockingDirection, ClockingId, ClockingVar, Code, DefKind, Design, Diagnostic,
     Edge, Element, ExprId, ExprKind, Found, InstanceId, Loc, LoopDimension, LoopVariable, ObjKind,
-    ObjectId, ScopeId, Section, Select, StmtId, StmtKind, SubroutineId, SubroutineKind,
+    ObjectId, ScopeId, Section, StmtId, StmtKind, SubroutineId, SubroutineKind,
 };
 use crate::typing::data_type::DataType;
 use crate::typing::scope::{hierarchical_name_error, identifier_key};
@@ -139,6 +140,8 @@ pub(super) enum DriveControl {
 struct Reference {
     /// The expression that refers to the object once it is known.
     expr: ExprId,
+    /// The path as it is written, the callee of a call.
+    node: SyntaxNode,
     /// The scope the name is written in.
     scope: ScopeId,
     /// Whether the name starts at `$root`.
@@ -793,6 +796,7 @@ impl Elaborator<'_> {
             .insert(base, self.references.met.len());
         self.references.met.push(Reference {
             expr: base,
+            node: node.clone(),
             scope: ctx.scope,
             root,
             segments,
@@ -941,6 +945,7 @@ impl Elaborator<'_> {
     /// reached is lowered by then.
     pub(super) fn resolve_references(&mut self) {
         let References { met, checks, .. } = std::mem::take(&mut self.references);
+        let bindings = std::mem::take(&mut self.clocking_bindings);
         if met.is_empty() && checks.is_empty() {
             return;
         }
@@ -953,6 +958,9 @@ impl Elaborator<'_> {
             self.in_scope_of(&tree, reference.scope, reference.held, |elaborator| {
                 elaborator.resolve_reference(&tree, reference);
             });
+        }
+        for binding in &bindings {
+            self.retype_binding(binding, &met);
         }
         for reference in &met {
             if reference.selects.is_empty() {
@@ -1397,22 +1405,29 @@ impl Elaborator<'_> {
         self.builder.set_clocking_event(reference.expr, block);
     }
 
-    /// A hierarchical binding may have been unresolved at the type query.
-    /// Count its indices from the resolved base type. A slice keeps its dimension.
+    /// A binding that holds a hierarchical name could not be typed before
+    /// the name resolved: type it again with what each of its names holds.
+    fn retype_binding(&mut self, binding: &Binding, met: &[Reference]) {
+        let written = self.loc(&binding.node);
+        let hierarchical: Vec<_> = met
+            .iter()
+            .filter(|reference| {
+                reference.scope == binding.scope && written.contains(self.loc(&reference.node))
+            })
+            .filter_map(|reference| {
+                let ty = self.stored_type(reference.expr)?;
+                Some((reference.node.clone(), ty))
+            })
+            .collect();
+        if !hierarchical.is_empty() {
+            self.type_binding(binding, &hierarchical);
+        }
+    }
+
     fn clockvar_dimensions(&self, var: ClockingVar) -> Option<usize> {
-        let mut expr = self.design().clocking_signal(var).bound()?;
-        let mut indices = 0;
-        let ty = loop {
-            if let Some(ty) = self.binding_type(expr) {
-                break plan::elaborated_type(&ty)?;
-            }
-            let ExprKind::Select { base, select } = &self.design().expr(expr).kind else {
-                return None;
-            };
-            indices += usize::from(matches!(select, Select::Bit(_)));
-            expr = *base;
-        };
-        Self::value_select_dimensions(&ty)?.checked_sub(indices)
+        let bound = self.design().clocking_signal(var).bound()?;
+        let ty = plan::elaborated_type(&self.bound_type(bound)?)?;
+        Self::value_select_dimensions(&ty)
     }
 
     /// Check reads and drives once the clockvar's binding has resolved, even

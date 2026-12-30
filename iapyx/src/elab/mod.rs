@@ -275,6 +275,9 @@ pub(crate) struct Elaborator<'a> {
     bodies: Vec<SubroutineId>,
     /// Result types of explicit clockvar bindings queried in their declaring scope.
     clocking_types: HashMap<ExprId, crate::typing::DataType>,
+    /// The explicit clockvar bindings, queried again once the hierarchical
+    /// names they hold resolve.
+    clocking_bindings: Vec<clocking::Binding>,
     /// The claims to be the default clocking block of an instance (IEEE
     /// 1800 §14.11), in the order the bodies write them, resolved once
     /// every scope is lowered ([`Self::finish_clocking`]).
@@ -395,6 +398,7 @@ fn lower(
         declared_twice: std::collections::HashSet::new(),
         held_duplicates: Vec::new(),
         clocking_types: HashMap::new(),
+        clocking_bindings: Vec::new(),
         clocking_defaults: Vec::new(),
         cycle_delays: Vec::new(),
         references: References::default(),

@@ -804,6 +804,7 @@ impl Elaborator<'_> {
         }
         let lowered = plan::Lowered {
             fixed_slices: &self.fixed_slices,
+            hierarchical: &[],
             formals: &formals,
             untaken: self.untaken_branch(),
         };

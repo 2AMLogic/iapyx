@@ -1013,17 +1013,12 @@ impl Elaborator<'_> {
         }
     }
 
-    /// Use the declared result of a resolved name or call, including one
-    /// reached through a hierarchy. Other bindings carry their expression type.
-    pub(super) fn binding_type(&self, expr: ExprId) -> Option<DataType> {
-        match &self.design().expr(expr).kind {
-            ExprKind::Ref(id) => Some(self.object_type(*id)),
-            ExprKind::Call {
-                callee: Callee::Function(id),
-                ..
-            } => Some(self.object_type(self.function_result(*id)?)),
-            _ => self.clocking_types.get(&expr).cloned(),
-        }
+    /// The type of the expression a clocking block samples or drives: what
+    /// the typing layer read of an explicit binding, else what lowering
+    /// holds of it.
+    pub(super) fn bound_type(&self, bound: ExprId) -> Option<DataType> {
+        let typed = self.clocking_types.get(&bound).cloned();
+        typed.or_else(|| self.stored_type(bound))
     }
 
     /// The type a lowered expression holds where lowering knows it: the
@@ -1049,8 +1044,13 @@ impl Elaborator<'_> {
                 .design()
                 .clocking_signal(*var)
                 .bound()
-                .and_then(|bound| self.binding_type(bound)),
-            _ => self.binding_type(base),
+                .and_then(|bound| self.bound_type(bound)),
+            ExprKind::Ref(id) => Some(self.object_type(*id)),
+            ExprKind::Call {
+                callee: Callee::Function(id),
+                ..
+            } => Some(self.object_type(self.function_result(*id)?)),
+            _ => None,
         };
         for select in selects.into_iter().rev() {
             stored = self.selected_type(stored?, select);

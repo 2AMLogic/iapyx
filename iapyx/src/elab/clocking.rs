@@ -22,9 +22,10 @@ use super::subroutine::later_of;
 use super::{plan, Ctx, Elaborator, NonValueName};
 use crate::design::{
     ClockingBlock, ClockingDirection, ClockingId, ClockingSignal, ClockingSkew, Code, Edge, Expr,
-    ExprId, ExprKind, InstanceId, Loc, ObjectId, Section, SkewDelay,
+    ExprId, ExprKind, InstanceId, Loc, ObjectId, ScopeId, Section, SkewDelay,
 };
 use crate::typing::scope::identifier_key;
+use crate::typing::DataType;
 
 /// A claim to be the default clocking block of an instance (IEEE 1800
 /// §14.11), in the order the body writes them.
@@ -36,7 +37,43 @@ pub(super) enum DefaultClaim {
     Named(String),
 }
 
+/// An explicit clockvar binding, `tap = expression`, with where its type is
+/// read.
+pub(super) struct Binding {
+    pub(super) expr: ExprId,
+    pub(super) node: SyntaxNode,
+    pub(super) scope: ScopeId,
+    plan_scope: plan::ScopeId,
+}
+
 impl Elaborator<'_> {
+    /// Keep the result type of a binding, as the typing layer reads it with
+    /// the types of the hierarchical names resolved so far.
+    pub(super) fn type_binding(
+        &mut self,
+        binding: &Binding,
+        hierarchical: &[(SyntaxNode, DataType)],
+    ) {
+        let site = plan::Site {
+            reference: Some(self.loc(&binding.node)),
+            in_specparam: false,
+            declaration: &|_| None,
+        };
+        let lowered = plan::Lowered {
+            hierarchical,
+            ..self.lowered()
+        };
+        if let Ok(ty) = plan::expression_type_resolved(
+            self.hierarchy,
+            binding.plan_scope,
+            &binding.node,
+            site,
+            lowered,
+        ) {
+            self.clocking_types.insert(binding.expr, ty);
+        }
+    }
+
     /// A clocking block declaration (IEEE 1800 §14.11, §14.12, §14.13): the
     /// block the instance holds. Its event is an event control, as the one
     /// of a process; its `default` item gives the default skews; each other
@@ -127,20 +164,14 @@ impl Elaborator<'_> {
                     .map(|object| self.signal_reference(object, name_loc));
                 let default = written.value().map(|value| {
                     let expr = self.lower_expr(ctx, &value);
-                    let site = plan::Site {
-                        reference: Some(self.loc(&value)),
-                        in_specparam: false,
-                        declaration: &|_| None,
+                    let binding = Binding {
+                        expr,
+                        node: value,
+                        scope: ctx.scope,
+                        plan_scope: ctx.plan_scope,
                     };
-                    if let Ok(ty) = plan::expression_type_resolved(
-                        self.hierarchy,
-                        ctx.plan_scope,
-                        &value,
-                        site,
-                        self.lowered(),
-                    ) {
-                        self.clocking_types.insert(expr, ty);
-                    }
+                    self.type_binding(&binding, &[]);
+                    self.clocking_bindings.push(binding);
                     expr
                 });
                 signals.push(ClockingSignal {

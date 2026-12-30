@@ -585,7 +585,10 @@ impl Evaluator<'_> {
         let kind = ast::expr_kind(node.clone());
         match &kind {
             Some(ExprKind::Number(number)) => self.number(number, ctx),
-            Some(ExprKind::Path(path)) if path.is_system() => {
+            // `$root.top.a` is a name, not a call of a system function.
+            Some(ExprKind::Path(path))
+                if path.is_system() && self.resolved_type(path.syntax(), want).is_none() =>
+            {
                 self.system_function(path, None, want)
             }
             Some(ExprKind::Path(path)) => self.path(path, ctx, want),
@@ -594,7 +597,13 @@ impl Evaluator<'_> {
             Some(ExprKind::Conditional(conditional)) => self.conditional(conditional, ctx, want),
             Some(ExprKind::Concat(concat)) => self.concat(concat.syntax(), ctx, want),
             Some(ExprKind::Replication(replication)) => self.replication(replication, ctx, want),
-            Some(ExprKind::Call(call)) => self.call(call, want),
+            Some(ExprKind::Call(call)) => match call
+                .callee()
+                .and_then(|callee| self.resolved_type(callee.syntax(), want))
+            {
+                Some(ty) => self.leaf(ty, None, ctx),
+                None => self.call(call, want),
+            },
             Some(ExprKind::Member(member)) => self.member_of_value(member, ctx, want, false),
             Some(ExprKind::Select(select)) => self.select_of_value(select, ctx, want),
             Some(ExprKind::Paren(paren)) => match paren.inner() {
@@ -1046,6 +1055,13 @@ impl Evaluator<'_> {
         )
     }
 
+    /// The type elaboration resolved for the hierarchical name `path`,
+    /// where only a type is read.
+    fn resolved_type(&self, path: &SyntaxNode, want: bool) -> Option<DataType> {
+        let (_, ty) = self.hierarchical.iter().find(|(node, _)| node == path)?;
+        (!want).then(|| ty.clone())
+    }
+
     /// A path: a name with its scope, its member selects and its bit, part
     /// and index selects.
     fn path(&mut self, path: &ast::PathExpr, ctx: Context, want: bool) -> Evaluated {
@@ -1208,8 +1224,13 @@ impl Evaluator<'_> {
             }
             return Self::poison();
         }
-        if let Some(error) = self.hierarchical_constant_reference(node) {
-            return error;
+        let resolved = self
+            .resolved_type(node, want)
+            .filter(|_| !write_target && before.is_none());
+        if resolved.is_none() {
+            if let Some(error) = self.hierarchical_constant_reference(node) {
+                return error;
+            }
         }
         let previous = self.lookup_site.and_then(|site| {
             site.replace(Some(LookupSite {
@@ -1217,7 +1238,15 @@ impl Evaluator<'_> {
                 diagnosed: false,
             }))
         });
-        let found = self.lookup_path_binding(&names, want);
+        // A resolved hierarchical name binds every name of its path, so
+        // only the selects after the last one are left to read.
+        let found = match resolved {
+            Some(ty) => Some((
+                node.child_nodes(SyntaxKind::PATH_NAME).count(),
+                Binding::Value { ty, value: None },
+            )),
+            None => self.lookup_path_binding(&names, want),
+        };
         if let Some(site) = self.lookup_site {
             let current = site.replace(previous);
             if found.is_none() && current.is_some_and(|lookup| lookup.diagnosed) {
