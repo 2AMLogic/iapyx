@@ -3507,6 +3507,49 @@ fn a_class_new_in_a_return_value_or_call_argument_is_a_syntax_error() {
 }
 
 #[test]
+fn nothing_follows_a_typed_constructor_call() {
+    // Each suffix with the class `new` before it: a member, a method, a
+    // select, a write, a statement call and a chain through `super`.
+    for (body, what, at) in [
+        ("x = C::new().a;", "member", "."),
+        ("x = C::new(1).f();", "member", "."),
+        ("x = C::new()[0];", "select", "["),
+        ("x = pk::C#(8)::new().a.b;", "member", "."),
+        ("C::new().a = 1;", "member", "."),
+        ("C::new().f();", "member", "."),
+        ("super.new().a = 1;", "member", "."),
+    ] {
+        let source = format!(
+            "class D extends C;\n  function new();\n    {body}\n    x = 1;\n  endfunction\nendclass\n"
+        );
+        let parsed = parse_systemverilog(&source);
+        assert_eq!(parsed.syntax().text(), source);
+        let [error] = parsed.diagnostics() else {
+            panic!("{body}: {}", parsed.render("m.sv"))
+        };
+        assert!(
+            error
+                .message
+                .starts_with(&format!("a {what} cannot follow a class `new`")),
+            "{body}: {}",
+            error.message
+        );
+        assert_eq!(parsed.syntax().text_at(error.range), at, "{body}");
+    }
+    ok(concat!(
+        "module m;\n",
+        "  C c;\n",
+        "  initial begin\n",
+        "    c = C::new;\n",
+        "    c = C::new();\n",
+        "    c = pk::C#(8)::new(1);\n",
+        "    x = c.make().a + C::make()[0];\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+}
+
+#[test]
 fn expressions_of_ieee_1800() {
     let parsed = ok(concat!(
         "module m;\n",

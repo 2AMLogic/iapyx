@@ -1414,6 +1414,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `new` and `new(...)` without a class name construct an object of the class its context names, the variable whose declaration it initializes or the value it is assigned to, through a handle's member and an element of an array (§8.7), and its call of a constructor declared there follows the same rule: a `local` one is called in its class alone and a `protected` one also in a class derived from it, a constructor declared outside its class included.
 - IEEE 1800-2017 Annex A requires expressions for return values and call arguments.
 - The parser reports a bare class `new` at its token in either position, including in a named argument.
+- A typed constructor call, `C::new(...)`, `T::new(...)` or `super.new(...)`, is no `primary` and no `method_call_root` (A.2.4, A.8.2, A.8.4), so the parser reports a member, a method or a select written after it at the `.` or the `[`.
 - A `new[...]` that allocates an array and a `new handle` that makes a shallow copy of an object (§8.12) call no constructor.
 - A concrete class must implement each pure virtual function or task from its abstract bases (§8.21). An override can inherit the `virtual` qualifier (§8.20). A pure prototype in the concrete class is reported at the method name, and an inherited prototype at the concrete class name. An interface implementation diagnostic for the same prototype covers both rules.
 - An object of a `virtual` class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21);
@@ -1484,7 +1485,6 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Comparing the argument lists and return types of virtual overrides with their prototypes, including those of interface classes, requires the type system (§8.20).
 - Verilator 5.054 reads a `new` and a typed constructor call that construct an abstract class written in the abstract class itself and in a class derived from it, which the resolver refuses;
 - see the abstract class probes below.
-- A member after a typed call through a type parameter, `T::new().x` and `Box::T::new().x`, is not read, as one after `C::new()` is not, and Verilator 5.054 refuses the form at syntax.
 - A type parameter that declares no default is reported at its use in the compilation unit, in a package and in the body of a module;
 - Icarus Verilog 13.0 and Verilator 5.054 refuse the declaration instead, `parameter declared outside parameter port list must have a default value` and `Parameter type without default value is never given value`, and the resolver reads no such rule.
 - A type written through a type parameter, `T::TD d;`, is read in each specialization and resolves to the first, while the type of the declaration in each is the typing's.
@@ -4518,6 +4518,24 @@ each to its own verdict on that row, where Verilator accepts what §8.21
 refuses. `$unit::V::new` has a rule test only: Verilator 5.054 refuses it
 at syntax, `unexpected new`.
 
+## Suffix after a class `new` probes against the pinned simulators
+
+Each probe has the one top `top` and was run with Verilator 5.054
+(`--lint-only --timing -Wno-fatal`) and Icarus Verilog 13.0 (`-g2012`).
+Before, the parser read the suffix, and the resolver reported a member of a
+class that declares a constructor as a member of a one-bit value and read
+nothing of one of a class that declares none.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 and Icarus Verilog 13.0 |
+|---|---|---|
+| `i = C::new().a;`, `i = C::new().f();`, `C::new().f();` and `C::new().a = 1;` | No member or method follows a `class_new` (A.2.4, A.8.2, A.8.4). | Refuse, syntax error |
+| `i = C::new()[0];` | No select follows it either. | Refuse, syntax error |
+| `super.new().a = 1;` and `return T::new().a;` | The same through `super` and a type parameter. | Refuse, syntax error |
+| `c = C::new; c = C::new();` | A typed constructor call as the whole right-hand side is read. | Verilator accepts; Icarus Verilog aborts in code generation on the class handle |
+
+`a_suffix_after_a_class_new_is_refused_at_syntax_by_the_references` holds
+the parser and the references to these verdicts.
+
 ## Type parameter scope probes against the pinned simulators
 
 Each probe has the one top `top` and was run with Verilator 5.054
@@ -4555,9 +4573,9 @@ and the resolver to the verdicts of all but the last two rows, and
 holds each to its own verdict on those. Verilator 5.054 reads a property that
 is not static after a type parameter, as it does after the name of a class,
 and refuses the name of an enum reached through one. A member after a
-typed call, `T::new().x`, which Verilator 5.054 refuses at syntax, has no
-probe; a type parameter reached after another scope qualifier, and one
-declared in the compilation unit, are among the probes that follow.
+typed call, `T::new().x`, is a syntax error, among the suffix probes above;
+a type parameter reached after another scope qualifier, and one declared in
+the compilation unit, are among the probes that follow.
 
 ## Type parameter scope probes after a type parameter of the compilation unit against the pinned simulators
 
@@ -4660,10 +4678,7 @@ name outside the class with a `NONSTD` warning, where outside the class
 that name is not a prefix of `::` (§8.25.1), and refuses a parameter a
 derived class inherits, `D::T::new` for `class D extends Box#(V);`, with
 `Package/class for ':: reference' not found: 'T'`, where the resolver reads
-it as it reads a static property the derived class inherits. A member
-after a typed call through a type parameter, `T::new().x` and
-`Box::T::new().x`, is not read, and Verilator 5.054 refuses the form at
-syntax, so it has no probe.
+it as it reads a static property the derived class inherits.
 
 ## Type parameter scope probes through a typedef of the parameter against the pinned simulators
 
