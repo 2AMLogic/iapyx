@@ -6,7 +6,7 @@
 //! scope per design element, subprogram, generate block and named block.
 //! The third resolves names; it is in `resolve`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use iapyx_syntax::ast::{
@@ -347,6 +347,14 @@ pub(super) struct MemberQualifiers {
     pub is_pure: bool,
 }
 
+/// Whether a declaration writes `event` as its type (IEEE 1800 §6.17): the
+/// keyword stands in the declaration itself, with no type node around it.
+fn writes_event(declaration: &SyntaxNode) -> bool {
+    declaration
+        .children_with_tokens()
+        .any(|part| part.kind() == KW_event)
+}
+
 impl MemberQualifiers {
     fn read(declaration: &SyntaxNode) -> Self {
         let visibility = declaration
@@ -536,6 +544,10 @@ pub(crate) struct Builder {
     /// in which to read its type when the path is assigned a `new` (§8.7).
     pub(super) member_bindings: BTreeMap<resolve::Use, Vec<(SymbolId, ClassBindings)>>,
     pub(super) member_qualifiers: HashMap<SymbolId, MemberQualifiers>,
+    /// The declarations whose type is written `event` (IEEE 1800 §6.17),
+    /// other than the items of an event declaration, which are events by
+    /// their kind.
+    pub(super) event_typed: HashSet<SymbolId>,
     /// Static property declarations have no implicit object in their initializers.
     pub(super) static_property_ranges: BTreeMap<(FileId, TextSize), TextSize>,
     pub(super) variable_lifetimes: BTreeMap<SymbolId, bool>,
@@ -748,6 +760,7 @@ impl Builder {
             bound_held_types: HashMap::new(),
             port_instances: HashMap::new(),
             member_qualifiers: HashMap::new(),
+            event_typed: HashSet::new(),
             static_property_ranges: BTreeMap::new(),
             variable_lifetimes: BTreeMap::new(),
             split_ports: BTreeSet::new(),
@@ -1610,6 +1623,9 @@ impl Builder {
                     self.declare(scope, name, SymbolKind::Var, item.syntax().clone(), file)
                 {
                     self.symbols[symbol].array = item.dimensions().next().is_some();
+                    if writes_event(member.syntax()) {
+                        self.event_typed.insert(symbol);
+                    }
                     symbols.push(symbol);
                 }
             }
@@ -1665,7 +1681,11 @@ impl Builder {
                 for item in node.child_nodes(DECL_ITEM) {
                     let item = ast::DeclItem::from_syntax(item);
                     let name = item.name().unwrap_or_default();
-                    self.declare(scope, name, kind.clone(), item.syntax().clone(), file);
+                    let declared =
+                        self.declare(scope, name, kind.clone(), item.syntax().clone(), file);
+                    if let Some(symbol) = declared {
+                        self.symbols[symbol].array |= item.dimensions().next().is_some();
+                    }
                 }
             }
             Item::Specparam(specparam) => {
@@ -1952,8 +1972,10 @@ impl Builder {
     ) {
         let mut ty = None;
         let mut symbols = Vec::new();
+        let mut event = false;
         for port in list.child_nodes(TF_PORT).map(TfPort::from_syntax) {
             if !port.inherits_type() {
+                event = writes_event(port.syntax());
                 self.bind_declared_type(group, file, ty.take(), std::mem::take(&mut symbols));
                 ty = port.child(DATA_TYPE).and_then(DataType::cast);
             }
@@ -1977,13 +1999,10 @@ impl Builder {
                 );
             }
             if let Some(name) = port.name() {
-                symbols.extend(self.declare(
-                    group,
-                    name,
-                    SymbolKind::Var,
-                    port.syntax().clone(),
-                    file,
-                ));
+                let declared =
+                    self.declare(group, name, SymbolKind::Var, port.syntax().clone(), file);
+                self.event_typed.extend(declared.filter(|_| event));
+                symbols.extend(declared);
             }
         }
         self.bind_declared_type(group, file, ty, symbols);
@@ -2219,6 +2238,9 @@ impl Builder {
             }
             if net && named && self.symbols[symbol].kind == SymbolKind::Var {
                 self.net_candidates.insert(symbol, item.syntax().clone());
+            }
+            if writes_event(var.syntax()) {
+                self.event_typed.insert(symbol);
             }
             symbols.push(symbol);
         }
@@ -2613,6 +2635,9 @@ impl Builder {
         let Some(symbol) = symbol else {
             return;
         };
+        if writes_event(typedef.syntax()) {
+            self.event_typed.insert(symbol);
+        }
         if forward {
             self.forward_typedefs.insert(symbol, vec![declaration]);
         }
@@ -2863,19 +2888,18 @@ impl Builder {
         {
             let mut ty = None;
             let mut symbols = Vec::new();
+            let mut event = false;
             for port in list.child_nodes(TF_PORT).map(TfPort::from_syntax) {
                 if !port.inherits_type() {
+                    event = writes_event(port.syntax());
                     self.bind_declared_type(inner, file, ty.take(), std::mem::take(&mut symbols));
                     ty = port.child(DATA_TYPE).and_then(DataType::cast);
                 }
                 if let Some(name) = port.name() {
-                    symbols.extend(self.declare(
-                        inner,
-                        name,
-                        SymbolKind::Var,
-                        port.syntax().clone(),
-                        file,
-                    ));
+                    let declared =
+                        self.declare(inner, name, SymbolKind::Var, port.syntax().clone(), file);
+                    self.event_typed.extend(declared.filter(|_| event));
+                    symbols.extend(declared);
                 }
             }
             self.bind_declared_type(inner, file, ty, symbols);
@@ -2984,7 +3008,29 @@ impl Builder {
                 ast::ClassItemKind::Covergroup(covergroup) => {
                     self.build_covergroup(scope, file, &covergroup);
                 }
+                // An event is a data type (§6.17), so a declaration of one
+                // is a property of the class, which the class item reader
+                // gives no kind of its own.
+                ast::ClassItemKind::Error(node) if node.kind() == EVENT_DECL => {
+                    self.declare_event_property(scope, file, &node);
+                }
                 ast::ClassItemKind::Error(_) => {}
+            }
+        }
+    }
+
+    /// `event a, b[2];` as an item of a class: properties of the class like
+    /// any other, under the rules of one that is not static (§8.10).
+    fn declare_event_property(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
+        for item in node.child_nodes(DECL_ITEM) {
+            let item = ast::DeclItem::from_syntax(item);
+            let name = item.name().unwrap_or_default();
+            let declared = self.declare(scope, name, SymbolKind::Var, item.syntax().clone(), file);
+            if let Some(symbol) = declared {
+                self.member_qualifiers
+                    .insert(symbol, MemberQualifiers::read(node));
+                self.event_typed.insert(symbol);
+                self.symbols[symbol].array |= item.dimensions().next().is_some();
             }
         }
     }
