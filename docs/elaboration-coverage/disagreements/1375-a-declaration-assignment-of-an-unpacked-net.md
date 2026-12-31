@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| A net declaration assignment of an unpacked array net from a compatible array: `wire [3:0] w [0:1] = d;` | rejects it: `syntax error`, `Invalid module item.` | reads it: `w` holds the words of `d` | reads it | IEEE 1800-2017 Annex A.2.4: `net_decl_assignment` is a net identifier, its unpacked dimensions and then `[ = expression ]`, and §7.6 gives the assignment of the whole array. Elaboration follows the standard and Verilator 5.054. The regression is `tests/elaboration_differential/a_continuous_assignment_of_an_unpacked_array.rs::a_compatible_continuous_assignment_of_an_unpacked_array_is_read`. Measured on 2026-12-31 with Verilator 5.050 in place of the pinned release |

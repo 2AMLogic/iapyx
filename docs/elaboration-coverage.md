@@ -788,6 +788,9 @@ table, under a heading that names the row: `What is not elaborated` and
 
 - `tests/elaboration_coverage.rs::continuous_assign`
 - `tests/elaboration.rs::a_design_holds_its_instances_their_objects_and_their_processes`
+- `tests/elaboration_differential/a_continuous_assignment_of_an_unpacked_array.rs::an_incompatible_continuous_assignment_of_an_unpacked_array_is_refused`
+- `tests/elaboration_differential/a_continuous_assignment_of_an_unpacked_array.rs::a_compatible_continuous_assignment_of_an_unpacked_array_is_read`
+- `tests/elaboration_differential/a_continuous_assignment_of_an_unpacked_array.rs::a_declaration_assignment_of_an_unpacked_net_is_read_as_verilator_reads_it`
 
 ### Blocking and nonblocking assignments, procedural continuous assignments
 

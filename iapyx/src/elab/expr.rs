@@ -1234,6 +1234,30 @@ impl Elaborator<'_> {
         value: &SyntaxNode,
         rhs: ExprId,
     ) {
+        self.check_value_type(ctx, lhs, value, rhs, true);
+    }
+
+    /// The same compatibility for a net in a continuous assignment, explicit
+    /// or in its declaration (§10.3). Only the types are compared: what the
+    /// typing layer finds inside the value is not reported here.
+    pub(crate) fn check_net_assignment_type(
+        &mut self,
+        ctx: Ctx,
+        lhs: ExprId,
+        value: &SyntaxNode,
+        rhs: ExprId,
+    ) {
+        self.check_value_type(ctx, lhs, value, rhs, false);
+    }
+
+    fn check_value_type(
+        &mut self,
+        ctx: Ctx,
+        lhs: ExprId,
+        value: &SyntaxNode,
+        rhs: ExprId,
+        value_errors: bool,
+    ) {
         if matches!(self.design().expr(rhs).kind, ExprKind::Unsupported) && !self.is_reference(rhs)
         {
             return;
@@ -1271,7 +1295,10 @@ impl Elaborator<'_> {
         // an error of the source. A reversed part select the layer finds is
         // lowering's report already.
         if let Err(found) = &queried {
-            if !self.has_array_slice(rhs) && !self.reported_in_apart_from_selects(loc) {
+            if value_errors
+                && !self.has_array_slice(rhs)
+                && !self.reported_in_apart_from_selects(loc)
+            {
                 for diagnostic in found {
                     // A call the evaluator reads as a constant function
                     // reports what the callee declares; that is the

@@ -37,7 +37,11 @@ impl Elaborator<'_> {
             };
             let lhs = self.assignment_target(ctx, &target, true);
             let rhs = match ast::exprs(&pair).next() {
-                Some(rhs) => self.lower_expr(ctx, &rhs),
+                Some(value) => {
+                    let rhs = self.lower_expr(ctx, &value);
+                    self.check_net_assignment_type(ctx, lhs, &value, rhs);
+                    rhs
+                }
                 None => {
                     self.unsupported(
                         Section::ContinuousAssign,
@@ -103,6 +107,8 @@ impl Elaborator<'_> {
         let rhs = self.lower_expr(ctx, value);
         if variable {
             self.check_assignment_type(ctx, target, value, rhs);
+        } else {
+            self.check_net_assignment_type(ctx, target, value, rhs);
         }
         let kind = if variable {
             let body = self.builder.add_stmt(crate::design::Stmt {
