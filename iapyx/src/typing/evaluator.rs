@@ -1066,6 +1066,43 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// Reads in `scope`, a layer of names above the scope this evaluator
+    /// reads in, keeping the context the expression stands in.
+    pub(super) fn over_scope<T>(
+        &mut self,
+        scope: &dyn Resolver,
+        constant_scope: &dyn Resolver,
+        body: impl FnOnce(&mut Evaluator<'_>) -> T,
+    ) -> T {
+        let selector_reads = self.selector_reads.clone();
+        let (queue_last, queue_constant) = (self.queue_last, self.queue_constant);
+        let (value_probe, untaken) = (self.value_probe, self.untaken);
+        let (pops, iterator) = (self.pops, self.iterator);
+        let (hierarchical, fixed_slices) = (self.hierarchical, self.fixed_slices);
+        let (lowered_formals, recover_index_types) =
+            (self.lowered_formals, self.recover_index_types);
+        let in_elaboration_constant = self.in_elaboration_constant;
+        let in_type_reference = self.in_type_reference;
+        let pattern_origin = self.pattern_origin;
+        let mut inner = self.in_scope(scope);
+        inner.constant_scope = constant_scope;
+        inner.selector_reads = selector_reads;
+        inner.queue_last = queue_last;
+        inner.queue_constant = queue_constant;
+        inner.value_probe = value_probe;
+        inner.untaken = untaken;
+        inner.pops = pops;
+        inner.iterator = iterator;
+        inner.hierarchical = hierarchical;
+        inner.fixed_slices = fixed_slices;
+        inner.lowered_formals = lowered_formals;
+        inner.recover_index_types = recover_index_types;
+        inner.in_elaboration_constant = in_elaboration_constant;
+        inner.in_type_reference = in_type_reference;
+        inner.pattern_origin = pattern_origin;
+        body(&mut inner)
+    }
+
     /// Read a declaration-time constant in the current type-reference context.
     pub(super) fn in_constant_scope(&mut self) -> Evaluator<'_> {
         let in_elaboration_constant = self.in_elaboration_constant;
