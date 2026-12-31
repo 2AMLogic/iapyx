@@ -1809,6 +1809,21 @@ impl Design {
         }
     }
 
+    /// Append a string literal whose escapes decode to exactly these bytes (§5.9).
+    pub(crate) fn write_quoted(out: &mut String, bytes: &[u8]) {
+        out.push('"');
+        for &byte in bytes {
+            match byte {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                b'\n' => out.push_str("\\n"),
+                0x20..=0x7e => out.push(byte as char),
+                _ => out.push_str(&format!("\\{byte:03o}")),
+            }
+        }
+        out.push('"');
+    }
+
     pub(crate) fn write_identifier(out: &mut String, name: &str) {
         out.push_str(name);
         // An escaped identifier ends at white space (IEEE 1364-2005 §2.7.1).
@@ -2098,19 +2113,7 @@ impl Design {
                     }
                 }
             }
-            Const::Str(bytes) => {
-                out.push('"');
-                for &byte in bytes {
-                    match byte {
-                        b'"' => out.push_str("\\\""),
-                        b'\\' => out.push_str("\\\\"),
-                        b'\n' => out.push_str("\\n"),
-                        0x20..=0x7e => out.push(byte as char),
-                        _ => out.push_str(&format!("\\{byte:03o}")),
-                    }
-                }
-                out.push('"');
-            }
+            Const::Str(bytes) => Self::write_quoted(out, bytes),
             Const::Time { value, unit } => {
                 if value.is_infinite() {
                     // Icarus Verilog 13.0 and Verilator 5.054 refuse an

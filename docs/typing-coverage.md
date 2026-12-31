@@ -80,7 +80,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 | 1800-2017 | §7.8, §7.9 | done |
 | 1800-2017 | §10.9 | partial |
 | 1800-2017 | §20.7 | done |
-| 1800-2017 | §21.3.3 | partial |
+| 1800-2017 | §21.3.3 | done |
 | 1800-2017 | §11.5.1 | done |
 | 1800-2017 | §11.6.1 | done |
 | 1800-2017 | §11.4.6 | done |
@@ -1468,10 +1468,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - with constant arguments it has a value, in the scope and the time scale of the caller; `%m` in a constant function ends in the function's name
 - its first argument is a format string whether it is a literal or not, and no other argument is one
 - where no constant is required its arguments may be anything a process reads
-
-**What is not done**
-
-- `%p` in a constant call
+- `%p` and `%0p` format constant values recursively (§21.2.1.7). An unpacked structure retains its member names, an array its element order, and an associative array its keys and explicit default. An enum value with a name prints that name.
 
 **Implemented by**
 
@@ -1480,6 +1477,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 **Tests**
 
 - `tests/sformat.rs::a_constant_sformatf_has_a_value`
+- `tests/sformat.rs::pattern_format_preserves_the_shape_and_types_of_constant_values`
+- `tests/typing_sv.rs::pattern_format_preserves_member_names_and_enum_identity`
 - `tests/sformat.rs::a_constant_sformatf_that_cannot_be_evaluated_says_why`
 - `tests/sformat.rs::sformatf_of_a_variable_elaborates_where_no_constant_is_required`
 - `tests/sformat_differential.rs::destinations_and_constants_hold_what_the_references_hold`
@@ -1938,7 +1937,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 ## Totals
 
-58 rows: 49 done, 6 partial, 3 not started.
+58 rows: 50 done, 5 partial, 3 not started.
 
 ## Reference disagreements
 

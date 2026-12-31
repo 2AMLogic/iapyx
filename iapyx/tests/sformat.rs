@@ -222,6 +222,34 @@ endmodule
 }
 
 #[test]
+fn pattern_format_preserves_the_shape_and_types_of_constant_values() {
+    let found = systemverilog(
+        r#"module top;
+  localparam int ROW[5:3] = '{-3, 12, 4};
+  localparam string FMT = "%p";
+  localparam string ROW_TEXT = $sformatf(FMT, ROW);
+  localparam string LEFT_OVER = $sformatf("row=", ROW);
+  localparam string SCALARS = $sformatf("%p/%0p/%p/%p", -2, 8'd13, 1.25, "A");
+  function automatic string tables();
+    int table_by_name[string] = '{"z": 7, "a": 3, default: 11};
+    int q[$];
+    return $sformatf("%p|%p", table_by_name, q);
+  endfunction
+  localparam string TABLES = tables();
+endmodule"#,
+    );
+    assert!(!found.has_errors(), "{}", found.render());
+    assert_string(&found, "top.ROW_TEXT", "'{'hfffffffd, 'hc, 'h4}");
+    assert_string(&found, "top.LEFT_OVER", "row='{'hfffffffd, 'hc, 'h4}");
+    assert_string(&found, "top.SCALARS", "-2/'hd/1.25/65");
+    assert_string(
+        &found,
+        "top.TABLES",
+        r#"'{"a":'h3, "z":'h7, default:'hb}|'{}"#,
+    );
+}
+
+#[test]
 fn a_constant_sformatf_that_cannot_be_evaluated_says_why() {
     let cases = [
         ("$sformatf(\"%0d\", v)", "`v` is a variable"),
@@ -230,9 +258,20 @@ fn a_constant_sformatf_that_cannot_be_evaluated_says_why() {
             "`$time` is not a constant system function",
         ),
         ("$sformatf()", "takes a format argument"),
+        (
+            "$sformatf(A)",
+            "the format of `$sformatf` is a string or an integral value",
+        ),
+        (
+            "$sformatf(\"%0d\", A)",
+            "`%0d` does not write an argument of this type",
+        ),
         ("$sformatf(\"%0d\")", "`%0d` has no argument"),
         ("$sformatf(\"%q\", 1)", "`%q` names no conversion"),
-        ("$sformatf(\"%p\", 1)", "`%p` in a constant `$sformatf`"),
+        (
+            "$sformatf(\"%5p\", 1)",
+            "`%5p` has flags, a width or a precision it does not take",
+        ),
         (
             "$sformatf(1.5)",
             "the format of `$sformatf` is a string or an integral value",
@@ -240,7 +279,7 @@ fn a_constant_sformatf_that_cannot_be_evaluated_says_why() {
     ];
     for (expression, reason) in cases {
         let found = systemverilog(&format!(
-            "module top;\n  int v;\n  localparam string S = {expression};\nendmodule\n"
+            "module top;\n  int v;\n  localparam int A[1] = '{{17}};\n  localparam string S = {expression};\nendmodule\n"
         ));
         assert!(found.has_errors(), "{expression}");
         assert!(

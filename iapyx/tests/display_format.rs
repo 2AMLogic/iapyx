@@ -68,7 +68,7 @@ fn an_unknown_letter_is_marked_and_consumes_nothing() {
 fn what_cannot_be_written_is_refused() {
     let five = vector("101");
     let cases: [(&str, Argument, Problem); 13] = [
-        ("%p", five.clone(), Problem::Unsupported),
+        ("%-p", five.clone(), Problem::Malformed),
         ("%.3d", five.clone(), Problem::Malformed),
         ("%.2s", five.clone(), Problem::Malformed),
         ("%5u", five.clone(), Problem::Malformed),

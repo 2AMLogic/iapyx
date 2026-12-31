@@ -37,7 +37,7 @@ has a diagnostic.
 | `%m` | done | The scope name is given by the caller; without one it is refused. |
 | `%l` | done | The `library.cell` binding is given by the caller; without one it is refused. |
 | `%u` `%z` | partial | Integral values. A real or a string variable is refused, as are a width and `-`. |
-| `%p` | refused | An assignment pattern needs an aggregate value, which no argument type carries. |
+| `%p` `%0p` | partial | Writes scalars, unpacked arrays and structures (§21.2.1.7). Tagged unions await type support. |
 | `%%` | done | |
 
 | Feature | Status | Notes |
@@ -49,6 +49,29 @@ has a diagnostic.
 | Arguments without a format | done | In the base of `$display`, `$displayb`, `$displayo` or `$displayh`. |
 | Empty arguments | done | One space each. |
 | Format strings in later positions | done | A string literal is a format string; a string variable is not. |
+
+## Assignment-pattern output
+
+IEEE 1800-2017 §21.2.1.7 allows implementation choices in the spelling
+of a pattern. iapyx prints unpacked arrays positionally in declaration
+order and writes each structure field as `name:value`. Associative arrays
+print their keys in index order, followed by the explicit default if present.
+An empty array prints as `'{}`. An unpacked aggregate left over after the
+format string uses the same representation.
+
+Strings are quoted and escaped. A named enum value prints its identifier.
+Other known integral values print in decimal at the top level of `%p` and
+in hexadecimal inside a pattern or under `%0p`. A value containing X or Z
+prints as a sized binary literal so each unknown bit survives. A string
+literal passed directly to the formatter has its packed integral value.
+
+Verilator 5.054 agrees on the scalar and ascending-array constants in
+`sformat_differential`. It prints a descending unpacked array from its
+lowest index first, whereas iapyx uses the declaration order that a positional
+assignment pattern takes (§10.9.1). In an array of enums, Verilator prints
+the numeric encodings and iapyx prints the enum names. Icarus Verilog 13.0
+warns that `%p` is unknown when formatting an integer at runtime and refuses
+constant `$sformatf` calls.
 
 ## Widths and flags
 
@@ -122,7 +145,7 @@ width before `%m`; those cases run in Icarus Verilog alone.
 - A `%t` after a `%-12t` in one format: Verilator carries the `-` on to it.
   The table keeps them apart.
 - What one reference refuses or only warns about: the rows of the table of
-  arguments that do not match, `%p` and `%l`. `iapyx/tests/display_format.rs`
+  arguments that do not match and `%l`. `iapyx/tests/display_format.rs`
   holds their behaviour.
 - A net with an ambiguous strength is compared with Icarus Verilog alone, under
   the `%v` row.
