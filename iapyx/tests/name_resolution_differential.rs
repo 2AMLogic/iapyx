@@ -10254,6 +10254,37 @@ fn checker_inputs_passed_as_writable_arguments_match_verilator() {
     check_ports("checker-writable-arguments", &probes);
 }
 
+/// A default that stands for an omitted actual is written by the call
+/// (§13.5.3), so an input checker formal it names is modified (§17.2).
+/// Verilator 5.054 accepts the `inout` and `ref` defaults, and refuses the
+/// call that omits an `output` one as missing an argument.
+#[test]
+fn checker_inputs_written_through_default_arguments_differ_from_verilator() {
+    let cases = [
+        ("inout", ""),
+        ("ref", ""),
+        ("output", "Missing argument on non-defaulted argument"),
+    ];
+    let programs = cases.map(|(direction, verilator)| {
+        let program = format!(
+            "checker c(input int a);\n\
+             function automatic void change({direction} int n = a); n = 1; endfunction\n\
+             initial change(); endchecker\n\
+             module top(input int x); c ck(x); endmodule\n"
+        );
+        (direction, program, verilator)
+    });
+    let probes = programs
+        .each_ref()
+        .map(|(direction, program, verilator)| Port {
+            name: direction,
+            program,
+            verilator,
+            ours: &["is an input formal argument"],
+        });
+    check_ports("checker-default-arguments", &probes);
+}
+
 /// A checker name in the compilation unit is a lexical declaration
 /// (§3.12.1, §17.3). Verilator accepts a forward reference by simple name,
 /// rejects the explicit unit qualifier and stops at package-local checkers.

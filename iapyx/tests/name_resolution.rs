@@ -14238,6 +14238,66 @@ fn a_system_call_reports_the_checker_input_at_each_written_argument() {
 }
 
 #[test]
+fn a_default_argument_writes_the_checker_input_it_names_when_a_call_omits_it() {
+    let program = |formal: &str, body: &str| {
+        format!(
+            "checker c(input int data, output int result);\n\
+             function automatic void f({formal}); endfunction\n  {body}\nendchecker\nmodule top; endmodule\n"
+        )
+    };
+    let expected = ["`data` is an input formal argument".to_owned()];
+    for (formal, body) in [
+        ("output int o = data", "initial f();"),
+        ("inout int o = data", "initial f();"),
+        ("ref int o = data", "initial f();"),
+        // The direction is that of the formal before it (§13.3).
+        ("output int p, int o = data", "initial f(result);"),
+        ("output int o = data", "initial f;"),
+        (
+            "output int o = data, int p = result",
+            "initial f(, result);",
+        ),
+        (
+            "output int o = data, int p = result",
+            "initial f(.o(), .p(result));",
+        ),
+        (
+            "output int o = data",
+            "initial begin : b int data; f(); end",
+        ),
+        (
+            "output int o = data",
+            "checker inner; initial f(); endchecker",
+        ),
+        // Several calls write through one default, which is reported once.
+        ("output int o = data", "initial begin f(); f(); end"),
+    ] {
+        one_error_at(&program(formal, body), 2, "data", &expected);
+    }
+
+    for (formal, body) in [
+        ("output int o = data", ""),
+        ("output int o = data", "initial f(result);"),
+        ("output int o = data", "initial f(.o(result));"),
+        ("input int o = data", "initial f();"),
+        ("const ref int o = data", "initial f();"),
+        (
+            "output int o = result",
+            "initial begin : b int result; f(); end",
+        ),
+    ] {
+        clean(&resolve(&program(formal, body)));
+    }
+
+    // A default that only indexes its destination reads the input.
+    clean(&resolve(concat!(
+        "checker c(input int data);\n  int slots[4];\n",
+        "  function void f(output int o = slots[data]); endfunction\n",
+        "  initial f();\nendchecker\nmodule top; endmodule\n",
+    )));
+}
+
+#[test]
 fn a_wildcard_reports_each_checker_input_driven_by_a_child_output() {
     let program = concat!(
         "checker child(output bit x, y, input bit z); endchecker\n",

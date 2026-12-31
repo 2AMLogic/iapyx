@@ -90,6 +90,46 @@ impl Builder {
         );
     }
 
+    /// The destinations a call writes: the actuals of its writable formals,
+    /// the defaults that stand for those it omits (§13.5.3), and those of a
+    /// system call.
+    fn written_by_call(
+        &self,
+        file: FileId,
+        call: &SyntaxNode,
+        written: &mut HashSet<crate::design::Loc>,
+    ) {
+        const WRITABLE: &[&str] = &["output", "inout", "ref"];
+        let arguments = call.child_node(ARG_LIST);
+        // Without an argument list, a member expression may name no call.
+        if arguments.is_none() && call.kind() == MEMBER_EXPR {
+            return;
+        }
+        let mut record = |file, destination| {
+            written.extend(destination_paths(destination).map(|path| source_loc(file, &path)));
+        };
+        for &(_, target) in self.call_targets(file, call) {
+            let symbol = &self.symbols[target];
+            if let Some(arguments) = &arguments {
+                virtual_interface_context::arguments_with_directions(
+                    &symbol.node,
+                    arguments,
+                    WRITABLE,
+                )
+                .for_each(|actual| record(file, actual));
+            }
+            virtual_interface_context::defaults_with_directions(
+                &symbol.node,
+                arguments.as_ref(),
+                WRITABLE,
+            )
+            .for_each(|default| record(symbol.file, default));
+        }
+        if let Some(arguments) = &arguments {
+            system_output_arguments(call, arguments).for_each(|actual| record(file, actual));
+        }
+    }
+
     /// Direct assignments and call arguments that require writable storage
     /// (§13.5.1, §13.5.2). A call can denote different methods in different
     /// instances.
@@ -108,22 +148,7 @@ impl Builder {
                         destination_paths(node.clone()).map(|path| source_loc(file, &path)),
                     ),
                     CALL | MEMBER_EXPR | NEW_EXPR | TASK_ENABLE => {
-                        if let Some(arguments) = node.child_node(ARG_LIST) {
-                            let targets = self.call_targets(file, &node);
-                            let writable = targets.iter().flat_map(|&(_, target)| {
-                                virtual_interface_context::arguments_with_directions(
-                                    &self.symbols[target].node,
-                                    &arguments,
-                                    &["output", "inout", "ref"],
-                                )
-                            });
-                            written.extend(
-                                system_output_arguments(&node, &arguments)
-                                    .chain(writable)
-                                    .flat_map(destination_paths)
-                                    .map(|path| source_loc(file, &path)),
-                            );
-                        }
+                        self.written_by_call(file, &node, &mut written);
                     }
                     _ => {}
                 }
