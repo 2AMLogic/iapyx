@@ -8,6 +8,7 @@ use iapyx_syntax::SyntaxKind::{self, *};
 use iapyx_syntax::SyntaxNode;
 
 use super::array::{self, whole};
+use super::expr::AssignmentKind;
 use super::plan::ArrayElement;
 use super::{Ctx, DefId, Elaborator, PortExpression};
 use crate::body_rules::{self, Body};
@@ -37,7 +38,11 @@ impl Elaborator<'_> {
             };
             let lhs = self.assignment_target(ctx, &target, true);
             let rhs = match ast::exprs(&pair).next() {
-                Some(rhs) => self.lower_expr(ctx, &rhs),
+                Some(value) => {
+                    let rhs = self.lower_expr(ctx, &value);
+                    self.check_assignment_type(ctx, AssignmentKind::Net, lhs, &value, rhs);
+                    rhs
+                }
                 None => {
                     self.unsupported(
                         Section::ContinuousAssign,
@@ -101,25 +106,29 @@ impl Elaborator<'_> {
             loc: self.loc(&name),
         });
         let rhs = self.lower_expr(ctx, value);
-        if variable {
-            self.check_assignment_type(ctx, target, value, rhs);
-        }
-        let kind = if variable {
-            let body = self.builder.add_stmt(crate::design::Stmt {
-                kind: crate::design::StmtKind::Assign {
-                    blocking: true,
-                    lhs: target,
-                    rhs,
-                    control: None,
-                },
-                loc,
-            });
-            ProcessKind::Procedural {
-                construct: Construct::VariableInit,
-                body,
-            }
+        let assignment = if variable {
+            AssignmentKind::Procedural
         } else {
-            ProcessKind::Continuous {
+            AssignmentKind::Net
+        };
+        self.check_assignment_type(ctx, assignment, target, value, rhs);
+        let kind = match assignment {
+            AssignmentKind::Procedural => {
+                let body = self.builder.add_stmt(crate::design::Stmt {
+                    kind: crate::design::StmtKind::Assign {
+                        blocking: true,
+                        lhs: target,
+                        rhs,
+                        control: None,
+                    },
+                    loc,
+                });
+                ProcessKind::Procedural {
+                    construct: Construct::VariableInit,
+                    body,
+                }
+            }
+            AssignmentKind::Net => ProcessKind::Continuous {
                 assigns: vec![Assign {
                     lhs: target,
                     rhs,
@@ -128,7 +137,7 @@ impl Elaborator<'_> {
                 .into_boxed_slice(),
                 drive: None,
                 delay: None,
-            }
+            },
         };
         self.builder.add_process(Process {
             kind,
@@ -154,7 +163,7 @@ impl Elaborator<'_> {
             loc: self.loc(&name),
         });
         let rhs = self.lower_expr(ctx, &value);
-        self.check_assignment_type(ctx, target, &value, rhs);
+        self.check_assignment_type(ctx, AssignmentKind::Procedural, target, &value, rhs);
         Some(self.builder.add_stmt(crate::design::Stmt {
             kind: crate::design::StmtKind::Assign {
                 blocking: true,

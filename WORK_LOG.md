@@ -10,6 +10,62 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-31
+
+- **PR #1386**: fix(names): diagnose checker inputs written by default arguments
+- **PR #1382**: refactor(elab): reuse Site in lookup_resolved and drop its unused report callback
+- **PR #1383**: refactor(elab): remove the intermediate Bare enum from constant-expression dispatch
+- **PR #1378**: feat(typing): read matches in if conditions of constant functions
+- **PR #1379**: fix(names): diagnose checker inputs passed to writable arguments
+- **PR #1377**: fix(elab): check unpacked arrays at module port connections
+- **PR #1372**: feat(typing): packed tagged unions in constant expressions
+- **PR #1374**: Report indirect writes to checker input arguments
+- **PR #1373**: fix(names): report a checker that modifies an input formal argument (§17.2)
+- **PR #1370**: feat(elab): split unpacked arrays across instance arrays (IEEE 1800 §23.3.3.5)
+- **PR #1368**: test(elab): share the wait_order and cycle delay collectors
+- **PR #1367**: fix(names): compare virtual method overrides with what they override (§8.20)
+- **PR #1361**: feat(elab): read the shortreal conversions wherever a constant stands
+- **PR #1366**: test(names): share the Via typedef builders and array dimensions between fixtures
+- **PR #1360**: feat(typing): format constant values with %p
+- **PR #1363**: fix(elab): enforce defparam hierarchy boundaries on every pass
+- **PR #1349**: fix(names): check virtual interface reads in procedural wildcard event controls
+- **PR #1362**: refactor(elab): reuse the typing conversion for scalar logic in unpacked parameter arrays
+- **PR #1355**: fix(elab): apply defparams in newly generated scopes
+- **PR #1358**: Share macro argument text and source mapping in the preprocessor
+- **PR #1353**: feat(typing): reach a pattern default into associative arrays
+- **PR #1356**: preproc: remove unused Cursor::eat_str
+- **PR #1350**: fix(typing): make a pattern for a scalar value an error
+- **PR #1351**: refactor(corpus): share cocotb recipe construction with the profiler
+- **PR #1347**: fix(elab): resolve upward module names in defparam targets
+- **PR #1346**: feat(typing): match structure patterns in constant-function case statements
+- **PR #1342**: names: report a virtual interface component read by a function that always_comb calls
+- **PR #1343**: feat(typing): evaluate guarded case patterns in constant functions
+- **PR #1344**: fix: validate empty named parameter assignments
+- **PR #1330**: elab: hold a cast to void of a call as the call it makes
+- **PR #1332**: feat(typing): reach a pattern default through variable-size dimensions
+- **PR #1340**: names: read each name in a procedural statement exactly once
+- **PR #1341**: test: use one version probe per simulator in differential test discovery
+- **PR #1297**: Check final-procedure restrictions and clockvar select dimensions
+- **PR #1339**: test: share the UDP tests' Z-to-X conversion and call Bit::is_known directly
+- **PR #1338**: Resolve checker imports at the point of instantiation
+- **PR #1328**: names: read a checker instantiated in procedural code (§17.3)
+- **PR #1334**: Use SyntaxNode directly for parameter overrides in elaboration
+- **PR #1335**: refactor(syntax): read exact sizes and counts without collecting expressions
+- **Issue #1381** (closed): Reuse Site for finished-plan name lookup and remove its unused reporting callback
+- **Issue #1376** (closed): Remove the intermediate Bare enum from elaboration constant-expression dispatch
+- **Issue #1364** (closed): Share the wait_order and cycle delay collectors across both elaboration test targets
+- **Issue #1365** (closed): Share the array dimensions and Via typedef builders in name resolution fixtures
+- **Issue #1357** (closed): elab: a defparam in a generate block or instance array can change a parameter outside it
+- **Issue #1359** (closed): Reuse the typing conversion for scalar logic in unpacked parameter arrays
+- **Issue #1354** (closed): Share macro argument text and source mapping in the preprocessor
+- **Issue #1352** (closed): Remove unused Cursor::eat_str from the preprocessor scanner
+- **Issue #1348** (closed): Share cocotb recipe construction between the corpus runner and profiler
+- **Issue #1336** (closed): Use one version probe per simulator in differential test discovery
+- **Issue #1287** (closed): elab: final-procedure timing rules and clockvar select dimensions are not checked
+- **Issue #1337** (closed): Share the UDP tests’ Z-to-X conversion and call Bit::is_known directly
+- **Issue #1331** (closed): Use SyntaxNode directly for parameter overrides in elaboration
+- **Issue #1326** (closed): Avoid collecting expression vectors for exact AST counts and sizes
+
 ### 2026-12-30
 
 - **PR #1329**: feat(typing): evaluate indexed patterns for dynamic arrays and queues

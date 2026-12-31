@@ -14159,6 +14159,145 @@ fn indirect_writes_to_checker_inputs_are_reported_at_the_destination() {
 }
 
 #[test]
+fn a_checker_input_can_bind_a_const_reference() {
+    let program = |statement: &str| {
+        format!(
+            "task automatic copy(const ref int src, src2, ref int dst, dst2); dst = src; dst2 = src2; endtask\n\
+             checker c(input int data, output int result);\n  initial {statement}\nendchecker\nmodule top; endmodule"
+        )
+    };
+    clean(&resolve(&program("copy(data, data, result, result);")));
+    one_error_at(
+        &program("copy(.dst2(data), .dst(result), .src(data), .src2(data));"),
+        3,
+        "data)",
+        &["`data` is an input formal argument".to_owned()],
+    );
+}
+
+#[test]
+fn a_system_call_reports_the_checker_input_at_each_written_argument() {
+    let program = concat!(
+        "checker c(input int field, input int idx, output int status);\n",
+        "  int slots[4];\n",
+        "  initial status = $sscanf(\"1 2 3\", \"%d%d%d\", field, slots[idx], field);\n",
+        "endchecker\nmodule top; endmodule\n",
+    );
+    reports(
+        &resolve(program),
+        &[
+            "t.sv:3:47: error: `field` is an input formal argument",
+            "t.sv:3:66: error: `field` is an input formal argument",
+        ],
+    );
+
+    let expected = ["`field` is an input formal argument".to_owned()];
+    for (body, at) in [
+        ("initial $cast(field[1:0], idx);", "field["),
+        (
+            "initial status = $countdrivers(top.w, status, status, status, status, field);",
+            "field)",
+        ),
+        ("initial $q_initialize(idx, 1, 8, field);", "field)"),
+        ("initial $q_add(idx, 1, 8, field);", "field)"),
+        ("initial status = $q_full(idx, field);", "field)"),
+        ("initial $q_exam(idx, 1, field, status);", "field,"),
+        ("initial $q_remove(idx, status, field, status);", "field,"),
+        ("initial $async$and$array(slots, idx, field);", "field)"),
+        ("initial $sync$nor$plane(slots, idx, field);", "field)"),
+        (
+            "initial status = $value$plusargs(\"v=%d\", field);",
+            "field)",
+        ),
+        (
+            "initial slots[$sscanf(\"0\", \"%d\", field)] = idx;",
+            "field)",
+        ),
+        (
+            "checker inner; initial $swriteh(field, idx); endchecker",
+            "field,",
+        ),
+    ] {
+        let program = format!(
+            "checker c(input int field, input int idx, output int status);\n  int slots[4];\n  {body}\nendchecker\nmodule top; wire w; endmodule\n"
+        );
+        one_error_at(&program, 3, at, &expected);
+    }
+
+    clean(&resolve(concat!(
+        "task automatic \\$sformat (input int value); endtask\n",
+        "checker c(input int field, output int status);\n",
+        "  int slots[4];\n",
+        "  initial $q_add(field, field, field, status);\n",
+        "  initial $q_exam(field, field, status, status);\n",
+        "  initial $sync$or$array(slots, field, status);\n",
+        "  initial \\$sformat (field);\n",
+        "  initial begin : inner int field; status = $fscanf(0, \"%d\", field); end\n",
+        "endchecker\nmodule top; endmodule\n",
+    )));
+}
+
+#[test]
+fn a_default_argument_writes_the_checker_input_it_names_when_a_call_omits_it() {
+    let program = |formal: &str, body: &str| {
+        format!(
+            "checker c(input int data, output int result);\n\
+             function automatic void f({formal}); endfunction\n  {body}\nendchecker\nmodule top; endmodule\n"
+        )
+    };
+    let expected = ["`data` is an input formal argument".to_owned()];
+    for (formal, body) in [
+        ("output int o = data", "initial f();"),
+        ("inout int o = data", "initial f();"),
+        ("ref int o = data", "initial f();"),
+        // The direction is that of the formal before it (§13.3).
+        ("output int p, int o = data", "initial f(result);"),
+        ("output int o = data", "initial f;"),
+        (
+            "output int o = data, int p = result",
+            "initial f(, result);",
+        ),
+        (
+            "output int o = data, int p = result",
+            "initial f(.o(), .p(result));",
+        ),
+        (
+            "output int o = data",
+            "initial begin : b int data; f(); end",
+        ),
+        (
+            "output int o = data",
+            "checker inner; initial f(); endchecker",
+        ),
+        // Several calls write through one default, which is reported once.
+        ("output int o = data", "initial begin f(); f(); end"),
+    ] {
+        one_error_at(&program(formal, body), 2, "data", &expected);
+    }
+
+    for (formal, body) in [
+        ("output int o = data", ""),
+        ("output int o = data", "initial f(result);"),
+        ("output int o = data", "initial f(.o(result));"),
+        ("input int o = data", "initial f();"),
+        ("const ref int o = data", "initial f();"),
+        (
+            "output int o = result",
+            "initial begin : b int result; f(); end",
+        ),
+    ] {
+        clean(&resolve(&program(formal, body)));
+    }
+
+    // A default that only indexes its destination reads the input.
+    clean(&resolve(concat!(
+        "checker c(input int data);\n  int slots[4];\n",
+        "  function void f(output int o = slots[data]); endfunction\n",
+        "  initial f();\nendchecker\nmodule top; endmodule\n",
+    )));
+}
+
+#[test]
 fn a_wildcard_reports_each_checker_input_driven_by_a_child_output() {
     let program = concat!(
         "checker child(output bit x, y, input bit z); endchecker\n",

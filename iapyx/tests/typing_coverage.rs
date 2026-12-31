@@ -105,7 +105,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 14] = [
+const PROBES: [Probe; 13] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
@@ -149,12 +149,6 @@ const PROBES: [Probe; 14] = [
         construct: "a $ as an operand",
         source: "function automatic int f(); int q[$] = '{3, 7, 9}; q[$-1] = q.pop_back(); return 1; \
                  endfunction localparam P = f();",
-    },
-    Probe {
-        section: "§13.4",
-        construct: "matches",
-        source: "function automatic int f(int p); if (p matches 1) return 1; return 0; endfunction \
-                 localparam P = f(0);",
     },
     Probe {
         section: "§8, §25",

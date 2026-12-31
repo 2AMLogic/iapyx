@@ -52,7 +52,7 @@ table, under a heading that names the row: `What is not elaborated` and
 | Parameters, localparams, overrides and defparam | IEEE 1364-2005 §12.2; IEEE 1800 §6.7, §6.20, §23.10 | partial |
 | Generate constructs and genvars | IEEE 1364-2005 §12.4; IEEE 1800 clause 27 | done |
 | Hierarchical names and references | IEEE 1364-2005 §12.5; IEEE 1800 clause 23 | partial |
-| Continuous assignments and net declaration assignments | IEEE 1364-2005 §6.1; IEEE 1800 clause 10 | done |
+| Continuous assignments and net declaration assignments | IEEE 1364-2005 §6.1; IEEE 1800 clause 10 | partial |
 | Blocking and nonblocking assignments, procedural continuous assignments | IEEE 1364-2005 §6.2, §6.3; IEEE 1800 clause 10 | done |
 | Operator assignment and increment and decrement | IEEE 1800 clause 10, §11.4.1 | partial |
 | `initial`, `always`, `always_comb`, `always_ff`, `always_latch` and `final` | IEEE 1364-2005 clause 9; IEEE 1800 §9.2 | done |
@@ -784,10 +784,20 @@ table, under a heading that names the row: `What is not elaborated` and
 
 ### Continuous assignments and net declaration assignments
 
+**What is not elaborated**
+
+- An unpacked array concatenation (IEEE 1800 §10.10) in `assign a = {x, y};` or `wire [3:0] a [0:1] = {x, y};` is reported at the braces. The [disagreement record](elaboration-coverage/disagreements/1375-an-unpacked-array-concatenation-on-a-net.md) gives the results for both forms.
+
 **Tests**
 
 - `tests/elaboration_coverage.rs::continuous_assign`
 - `tests/elaboration.rs::a_design_holds_its_instances_their_objects_and_their_processes`
+- `tests/elaboration_differential/a_continuous_assignment_of_an_unpacked_array.rs::an_incompatible_continuous_assignment_of_an_unpacked_array_is_refused`
+- `tests/elaboration_differential/a_continuous_assignment_of_an_unpacked_array.rs::a_compatible_continuous_assignment_of_an_unpacked_array_is_read`
+- `tests/elaboration_differential/a_continuous_assignment_of_an_unpacked_array.rs::a_declaration_assignment_of_an_unpacked_net_is_read_as_verilator_reads_it`
+- `tests/elaboration_differential/a_continuous_assignment_of_an_unpacked_array.rs::an_unpacked_array_concatenation_on_a_net_is_reported_at_the_braces`
+- `tests/elaboration_differential/a_continuous_assignment_of_an_unpacked_array.rs::a_bad_select_in_the_value_of_a_net_assignment_is_reported`
+- `tests/elaboration.rs::the_type_of_a_hierarchical_name_is_checked_as_that_of_a_simple_name_is`
 
 ### Blocking and nonblocking assignments, procedural continuous assignments
 
@@ -1669,7 +1679,7 @@ table, under a heading that names the row: `What is not elaborated` and
 
 ## Totals
 
-43 rows: 13 done, 18 partial, 12 not started.
+43 rows: 12 done, 19 partial, 12 not started.
 
 ## How the table is kept true
 

@@ -10196,6 +10196,95 @@ fn checker_outputs_and_copy_out_arguments_resolve_their_destinations() {
     ]);
 }
 
+/// A checker input can supply a value or a const reference. Using it where
+/// a built-in or user subprogram takes writable storage violates §17.2.
+#[test]
+fn checker_inputs_passed_as_writable_arguments_match_verilator() {
+    let cases = [
+        ("change(a);", true),
+        ("inspect(a);", false),
+        ("change(local_words[a]);", false),
+        ("b = $random(a);", true),
+        ("b = $dist_normal(a, 0, 4);", true),
+        ("b = $dist_uniform(b, 0, a);", false),
+        ("b = $urandom(a);", false),
+        ("$cast(a, b);", true),
+        ("b = $cast(b, a);", false),
+        ("b = $fgets(a, b);", true),
+        ("b = $fread(a, b);", true),
+        ("b = $ferror(b, a);", true),
+        ("$sformat(a, \"%d\", b);", true),
+        ("$swrite(a, b);", true),
+        ("$swriteb(a, b);", true),
+        ("$swriteh(a, b);", true),
+        ("$swriteo(a, b);", true),
+        ("b = $sformatf(\"%d\", a);", false),
+        ("b = $fscanf(b, \"%d\", a);", true),
+        ("b = $sscanf(\"12 13\", \"%d%d\", b, a);", true),
+        ("b = $sscanf(a, \"%d\", b);", false),
+        ("$readmemb(\"bits\", words);", true),
+        ("$readmemh(\"hex\", words);", true),
+        ("$readmemh(\"hex\", local_words, a);", false),
+        ("$writememh(\"hex\", words);", false),
+        ("b = $value$plusargs(\"v=%d\", a);", true),
+        ("b = $value$plusargs(\"v=%d\", local_words[a]);", false),
+    ];
+    let programs = cases.map(|(statement, writes_input)| {
+        let program = format!(
+            "task automatic change(ref int n); n++; endtask\n\
+             task automatic inspect(const ref int n); $display(n); endtask\n\
+             checker c(input int a, input int words[4], output int b);\n\
+             int local_words[4]; initial {statement} endchecker\n\
+             module top(input int x, input int mem[4], output int y); c ck(x, mem, y); endmodule\n"
+        );
+        (statement, program, writes_input)
+    });
+    let probes = programs
+        .each_ref()
+        .map(|(statement, program, writes_input)| Port {
+            name: statement,
+            program,
+            verilator: if *writes_input { "ASSIGNIN" } else { "" },
+            ours: if *writes_input {
+                &["is an input formal argument"]
+            } else {
+                &[]
+            },
+        });
+    check_ports("checker-writable-arguments", &probes);
+}
+
+/// A default that stands for an omitted actual is written by the call
+/// (§13.5.3), so an input checker formal it names is modified (§17.2).
+/// Verilator 5.054 accepts the `inout` and `ref` defaults, and refuses the
+/// call that omits an `output` one as missing an argument.
+#[test]
+fn checker_inputs_written_through_default_arguments_differ_from_verilator() {
+    let cases = [
+        ("inout", ""),
+        ("ref", ""),
+        ("output", "Missing argument on non-defaulted argument"),
+    ];
+    let programs = cases.map(|(direction, verilator)| {
+        let program = format!(
+            "checker c(input int a);\n\
+             function automatic void change({direction} int n = a); n = 1; endfunction\n\
+             initial change(); endchecker\n\
+             module top(input int x); c ck(x); endmodule\n"
+        );
+        (direction, program, verilator)
+    });
+    let probes = programs
+        .each_ref()
+        .map(|(direction, program, verilator)| Port {
+            name: direction,
+            program,
+            verilator,
+            ours: &["is an input formal argument"],
+        });
+    check_ports("checker-default-arguments", &probes);
+}
+
 /// A checker name in the compilation unit is a lexical declaration
 /// (§3.12.1, §17.3). Verilator accepts a forward reference by simple name,
 /// rejects the explicit unit qualifier and stops at package-local checkers.

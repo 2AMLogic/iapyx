@@ -8,7 +8,7 @@
 mod query;
 mod written;
 
-pub(super) use written::copy_out_arguments;
+pub(super) use written::{arguments_with_directions, defaults_with_directions};
 pub(in crate::names) use written::{Callees as SubprogramCalls, SensitivityLists};
 
 /// A component reached through a virtual interface, and where it is named.
@@ -179,10 +179,7 @@ impl Builder {
         let (file, signal) = (component.file, component.signal);
         let range = component.node.text_range();
         let readers = &component.readers;
-        let holds = |node: &SyntaxNode| {
-            let outer = node.text_range();
-            outer.start <= range.start && range.end <= outer.end
-        };
+        let holds = |node: &SyntaxNode| node.text_range().contains_range(range);
         let mut node = self.files[file].parse.syntax();
         // The innermost instantiation around the text.
         let mut instantiation = None;

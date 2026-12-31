@@ -1836,6 +1836,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A checker is a scope: its formal arguments and what its body declares are its names, and a name used in it is resolved in the checker, then in the scope the checker is declared in, a module, an interface, a program, a checker, a package, a generate block or `$unit` included.
 - Under §17.2 an omitted direction inherits from the preceding formal and defaults to `input` for the first formal.
 - An input formal of a checker is not modified by it (§17.2): an assignment whose target is the formal, a select or a member of it is reported, in the checker, in a function it declares and in a checker nested in it. The same rule applies when a resolved task, function, method or constructor copies back to an `output` or `inout` actual (§13.5.1). An input used to index another destination is a read.
+- A mutable `ref` formal requires writable storage (§13.5.2). Passing a checker input to it is reported at the actual argument. A `const ref` formal can read the input.
+- A call that omits the actual of an `output`, `inout` or `ref` formal writes its default (§13.5.3). A checker input the default names is reported at the default, once for all the calls. A default no call uses, and the default of an `input` or `const ref` formal, write nothing.
+- A system call's signature identifies its destinations. These include a dynamic cast (§6.24.2), a legacy random seed, driver counts, queue results, programmable logic array outputs (Clause 20), file and string I/O, a memory load and a value plusarg (§21.3–§21.6). Each destination that names a checker input is reported, including later fields of `$sscanf` and `$fscanf`.
 - A child checker's output drives the connected destination (§17.3). Positional, named, implicit and wildcard connections report a write to an enclosing checker input at the actual name, or at `.*` for a wildcard. An explicitly open port overrides the wildcard.
 - If both direction and type are omitted, the first formal is `input untyped` and later formals inherit the preceding type (§16.8, §16.12).
 - A formal that writes no type, the direction alone included, is untyped, and a formal after a typed one has its type (§16.8): a member of an untyped formal is not read in the checker, since it has the type of the actual at each instance, and a member of a typed one is read in the type or reported.
@@ -1866,7 +1869,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Forward references to checker declarations outside the compilation unit remain unchecked when no wildcard import competes for the name.
 - A checker instance is not in the static instance tree, so a generate construct of a checker has no instance to search a hierarchical name from.
 - A member of an untyped formal is not read against the actual of its instance (§11.12, §16.8).
-- Type checking still needs to enforce the type requirement for an explicitly directed formal and the legal types of formals. The input-write check does not trace mutations through a subroutine's `ref` argument or classify output arguments of system tasks.
+- Type checking still needs to enforce the type requirement for an explicitly directed formal and the legal types of formals.
+- A name in a default is bound in the subroutine's scope, so a formal or local of the subroutine hides a checker input of the same name, where §13.5.3 evaluates the default in the scope that declares the subroutine. A user-defined system task or function has no argument directions available to the resolver.
 
 **Read by**
 
@@ -1885,6 +1889,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_checker_formal_takes_the_direction_written_or_that_of_the_formal_before_it`
 - `tests/name_resolution.rs::a_write_of_an_input_formal_of_a_checker_is_reported`
 - `tests/name_resolution.rs::indirect_writes_to_checker_inputs_are_reported_at_the_destination`
+- `tests/name_resolution.rs::a_checker_input_can_bind_a_const_reference`
+- `tests/name_resolution.rs::a_system_call_reports_the_checker_input_at_each_written_argument`
+- `tests/name_resolution.rs::a_default_argument_writes_the_checker_input_it_names_when_a_call_omits_it`
 - `tests/name_resolution.rs::a_wildcard_reports_each_checker_input_driven_by_a_child_output`
 - `tests/name_resolution.rs::a_checker_call_checks_the_direction_of_each_upward_callee`
 - `tests/name_resolution.rs::a_checker_formal_with_no_type_of_its_own_has_the_type_of_the_formal_before_it`
@@ -3810,6 +3817,8 @@ Verilator agrees with the resolver on these probes:
 | `checker c(input logic a, output bit f, output bit g)` assigning to `f` and `g` | Both assigned formals are explicitly outputs (§17.2). | Accept |
 | `checker c(logic a)` with `initial a = 1;`, and `assign`, `++`, a select in a concatenation and a struct member written to an input formal | An input checker formal argument is not modified by the checker (§17.2). | `ASSIGNIN` |
 | An input passed to a named `inout` task argument or an `output` of a package function, a method, a constructor or a call within an index | Copy-out writes the checker input (§13.5.1, §17.2). | `ASSIGNIN` |
+| A checker input passed by mutable reference, used as a legacy random seed, or used as a cast, I/O or plusarg destination | The argument requires writable storage (§6.24.2, §13.5.2, §17.2, §20.15, §21.3–§21.6). | `ASSIGNIN` |
+| A checker input passed by const reference, used as the seed of `$urandom`, or supplied as the memory in `$writememh` | Each call reads that argument (§13.5.2, §18.13.1, §21.5). | Accept |
 | An input used to select an output destination, or a local that hides the input passed as the output | The destination is the selected variable or local (§13.5.1, §17.2). | Accept |
 | A block variable or a property local variable named as an input formal, and assigned | The assignment names the declaration that hides the formal (§17.2, §23.9). | Accept |
 | A checker declaring `default clocking @clock`, a function and a property, with `assert property (@clock a \|-> f(a))` | A clocking event, a function and a property declared in a checker are its names, and the assertion reads them there (§17.2). | Accept |
@@ -3839,6 +3848,20 @@ output-to-output connection and diagnoses a child output connected to a
 parent input (§17.2, §17.3). The differential test
 `checker_outputs_and_copy_out_arguments_resolve_their_destinations` records
 both cases alongside the subroutine calls above.
+
+`checker_inputs_passed_as_writable_arguments_match_verilator` compares
+the reference, seed, cast and I/O cases above. Verilator 5.054 reports the
+queue tasks and function, `$countdrivers` and the programmable logic array
+tasks as unsupported. Their destination positions have resolver rule tests.
+
+Verilator 5.054 and the resolver differ on a default that names a checker
+input. §13.5.3 evaluates the default of an omitted argument in the scope
+that declares the subroutine, and the call writes it when the formal is
+`output`, `inout` or `ref`, which §17.2 forbids for the input. Verilator
+accepts the `inout` and `ref` forms, and refuses the call that omits an
+`output` argument as missing it.
+`checker_inputs_written_through_default_arguments_differ_from_verilator`
+records the three.
 
 The `checker_lookup_in_source_order_matches_the_standard` probes cover
 checker instantiations under §3.12.1, §17.3 and §26.3. Verilator 5.054

@@ -1713,15 +1713,9 @@ impl Expressions for RangeConstants<'_, '_> {
     /// The value a parameter or a loop index of this scope denotes, when the
     /// name is one; reports nothing.
     fn lookup(&mut self, name: &str) -> Option<Value> {
-        super::plan::lookup_resolved(
-            self.elaborator.hierarchy,
-            self.ctx.plan_scope,
-            name,
-            self.reference_position(),
-            &|name| self.site_declaration(name),
-            self.site.allows_specparam_values(),
-            |_| {},
-        )
+        self.typed(|site| {
+            super::plan::lookup_resolved(self.elaborator.hierarchy, self.ctx.plan_scope, name, site)
+        })
     }
 
     fn report(&mut self, node: &SyntaxNode, message: String) {

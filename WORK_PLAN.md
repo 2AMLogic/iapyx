@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-30T14:40:47Z (snapshot; compare against live labels)_
+_Generated: 2026-12-31T14:17:18Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -27,36 +27,37 @@ _None._
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
+- **#1300**: Elaboration requires a same-name object for a clocking signal bound to an expression
+- **#1375**: Continuous assignment to or from an unpacked array is not type checked
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-_None._
+- **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 
 ## Issues with Open PRs (Not Dispatchable)
 
 `loom:issue` issues an open linked PR already holds — native admission would refuse them (`OPEN_PR`); listed with the PR and its stage, not counted above.
 
-- **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration — open PR #1330 (in review)
-- **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation — open PR #1332 (in review)
+- **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration — open PR #1380 (in review)
+- **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation — open PR #1387 (in review)
 
 ## In Progress
 
 Issues currently being built (`loom:building`).
 
 - **#18**: [Epic #17] Architecture note: the kernel
-- **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
-- **#1287**: elab: final-procedure timing rules and clockvar select dimensions are not checked
+- **#1369**: fix(names): declare the variables of case-matches patterns
+- **#1375**: Continuous assignment to or from an unpacked array is not type checked
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#1297**: Check final-procedure restrictions and clockvar select dimensions
-- **#1328**: names: read a checker instantiated in procedural code (§17.3)
-- **#1330**: elab: hold a cast to void of a call as the call it makes
-- **#1332**: feat(typing): reach a pattern default through variable-size dimensions
+- **#1380**: feat(elab): elaborate const ref subroutine arguments
+- **#1384**: fix(elab): type check continuous assignments of unpacked arrays
+- **#1387**: feat(typing): read matches in the predicate of the conditional operator
 
 ## Approved (Awaiting Merge)
 
@@ -71,14 +72,15 @@ Issues carrying `loom:curated`.
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
-- **#1287**: elab: final-procedure timing rules and clockvar select dimensions are not checked *(curated)*
-- **#1300**: Elaboration requires a same-name object for a clocking signal bound to an expression *(curated)* *(held)*
+- **#1300**: Elaboration requires a same-name object for a clocking signal bound to an expression *(curated)*
+- **#1369**: fix(names): declare the variables of case-matches patterns *(curated)*
+- **#1375**: Continuous assignment to or from an unpacked array is not type checked *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#1325**: Remove the unused typing test value_of helper and use Value::to_string at five bin calls *(hermit)*
-- **#1326**: Avoid collecting expression vectors for exact AST counts and sizes *(hermit)*
-- **#1331**: Use SyntaxNode directly for parameter overrides in elaboration *(hermit)*
+- **#1325**: Remove the unused typing test value_of helper and use Value::to_string at five bin calls *(hermit)* *(held)*
+- **#1345**: Remove the unreachable top-module guess from syntax conformance *(hermit)* *(held)*
+- **#1388**: Use one range-containment check across the front end *(hermit)*
 
 ## Epics
 
@@ -93,13 +95,13 @@ Issues carrying `loom:curated`.
 |------|-------|
 | Operator merge-risk holds | 0 |
 | Very important | 0 |
-| Important | 3 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
+| Important | 5 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
 | In Progress (`loom:building`) | 3 |
-| Held, no other bucket | 3 |
-| PRs awaiting review | 4 |
+| Held, no other bucket | 4 |
+| PRs awaiting review | 3 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 5 |
+| Curated | 6 |
 | Architect / Hermit proposals | 3 |
 | Active epics | 4 |
 <!-- guide:plan-body:end -->
