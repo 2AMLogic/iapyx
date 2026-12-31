@@ -15965,6 +15965,105 @@ fn virtual_interfaces_agree_with_verilator() {
 }
 
 #[test]
+fn wildcard_controls_exclude_procedural_destinations() {
+    let top = |control: &str, input: &str| {
+        format!(
+            "interface bus; logic data, ready; endinterface\n\
+             module top; bus b(); virtual bus vif = b; logic d;\n\
+             task transfer(output logic dst, input logic src); dst = src; endtask\n\
+             {control} @* begin transfer(.src({input}), .dst(vif.data));\n\
+               release vif.data; deassign vif.data; end\nendmodule\n"
+        )
+    };
+    check_typed(
+        "wildcard-destinations",
+        &[
+            Typed {
+                name: "only_the_input_is_read",
+                program: &top("initial", "vif.ready"),
+                verilator: "Unsupported: Event control with implicit sensitivity (@*) in this context",
+                iverilog: "syntax error",
+                ours: &["`ready` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.ready)"],
+            },
+            Typed {
+                name: "all_virtual_components_are_destinations",
+                program: &top("always", "d"),
+                verilator: "",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+        ],
+    );
+}
+
+#[test]
+fn wildcard_controls_read_no_constructor_output_and_no_fixed_size_query() {
+    let constructed = |control: &str| {
+        format!(
+            "interface bus; logic data; logic [3:0] payload; logic ready; endinterface\n\
+             class Box; function new(output logic dst, input logic src); dst = src; endfunction endclass\n\
+             module top; bus b(); virtual bus vif = b; Box obj; int width;\n\
+             {control} @* begin obj = new(vif.data, vif.ready); width = $bits(vif.payload); end\n\
+             endmodule\n"
+        )
+    };
+    let instances = "interface bus; logic data; endinterface\n\
+        module writer; bus backing(); virtual bus h = backing; task t(output logic x); x = 1; endtask endmodule\n\
+        module reader; bus h(); task t(input logic x); endtask endmodule\n\
+        module child; initial @* s.t(s.h.data); endmodule\n\
+        module a; writer s(); child c(); endmodule\n\
+        module b; reader s(); child c(); endmodule\n\
+        module top; a u(); b v(); endmodule\n";
+    let constructors = "interface bus; logic data; endinterface\n\
+        class Put; function new(output logic x); x = 1; endfunction endclass\n\
+        class Get; function new(input logic x); endfunction endclass\n\
+        module writer; bus backing(); virtual bus h = backing; Put obj; endmodule\n\
+        module reader; bus h(); Get obj; endmodule\n\
+        module child; initial @* s.obj = new(s.h.data); endmodule\n\
+        module a; writer s(); child c(); endmodule\n\
+        module b; reader s(); child c(); endmodule\n\
+        module top; a u(); b v(); endmodule\n";
+    let queries = "interface bus; int words[3]; int queue[$]; endinterface\n\
+        module top; bus b(); virtual bus vif = b; int n, m;\n\
+        always @* n = $size(vif.words.find() with (item > 0));\n\
+        initial @* m = $dimensions(vif.queue);\n\
+        endmodule\n";
+    check_typed(
+        "wildcard-constructor-query",
+        &[
+            Typed {
+                name: "only_the_constructor_input_is_read",
+                program: &constructed("initial"),
+                verilator: "Unsupported: Event control with implicit sensitivity (@*) in this context",
+                iverilog: "syntax error",
+                ours: &["`ready` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.ready)"],
+            },
+            Typed {
+                name: "each_instance_calls_its_own_task",
+                program: instances,
+                verilator: "Can't find varpin scope of 'data' in dotted signal: 's.h.data'",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "each_instance_calls_its_own_constructor",
+                program: constructors,
+                verilator: "Can't find varpin scope of 'data' in dotted signal: 's.h.data'",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "a_method_result_is_read_and_a_rank_is_not",
+                program: queries,
+                verilator: "Unsupported: Event control with implicit sensitivity (@*) in this context",
+                iverilog: "syntax error",
+                ours: &["`words` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.words.find)"],
+            },
+        ],
+    );
+}
+
+#[test]
 fn virtual_interface_disagreements_with_verilator_follow_the_standard() {
     // A virtual interface shall not be used as an interface item or as a
     // member of a union (§25.9), which Verilator 5.054 accepts. An alias of
@@ -16023,6 +16122,26 @@ fn virtual_interface_disagreements_with_verilator_follow_the_standard() {
             "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic y; always @* y = vif.x; endmodule\n",
             &[],
             &["`x` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.x)"],
+        ),
+        // Verilator rejects the event control itself, including when its
+        // controlled statement only writes the virtual interface component.
+        (
+            "an_initial_implicit_list_reads_a_virtual_interface",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic y; initial @* y = vif.x; endmodule\n",
+            &["Unsupported: Event control with implicit sensitivity (@*) in this context"],
+            &["`x` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.x)"],
+        ),
+        (
+            "a_nested_implicit_list_only_writes_a_virtual_interface",
+            "interface bus; logic x; endinterface\nmodule top; bus b(); virtual bus vif = b; logic c, y; initial begin @(*) vif.x = c; y = vif.x; end endmodule\n",
+            &["Unsupported: Event control with implicit sensitivity (@*) in this context"],
+            &[],
+        ),
+        (
+            "an_implicit_list_counts_reads_in_the_wait_body",
+            "interface bus; logic ready, data; endinterface\nmodule top; bus b(); virtual bus vif = b; logic c, y; initial @* wait (c ? vif.ready : y) y = vif.data; endmodule\n",
+            &["Unsupported: Event control with implicit sensitivity (@*) in this context"],
+            &["`data` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.data)"],
         ),
         (
             "a_component_read_in_always_comb",
@@ -20599,5 +20718,24 @@ fn an_action_block_of_an_assertion_item_is_read_as_verilator_reads_it() {
                 ours: &["checker `ck` shall not be instantiated in an assertion action outside an initial or always procedure (§17.3)"],
             },
         ],
+    );
+}
+
+#[test]
+fn wildcard_controls_read_what_a_size_depends_on_and_no_static_initializer() {
+    let program = "interface bus; logic data, flag; int payload; endinterface\n\
+        module top; bus b(); virtual bus vif = b; int n;\n\
+        initial @* begin static logic s = vif.data;\n\
+          n = $bits(string'(vif.payload)) + $bits(vif.flag ? 1 : 2); end\n\
+        endmodule\n";
+    check_typed(
+        "wildcard-sizes",
+        &[Typed {
+            name: "only_the_cast_value_is_read",
+            program,
+            verilator: "Unsupported: Event control with implicit sensitivity (@*) in this context",
+            iverilog: "syntax error",
+            ours: &["`payload` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.payload)"],
+        }],
     );
 }

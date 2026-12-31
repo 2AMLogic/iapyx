@@ -1,6 +1,8 @@
 //! Whether an `always_comb` or `always_latch` procedure writes what it reads,
 //! which leaves the read out of the inferred sensitivity list (IEEE 1800
 //! §9.2.2.2.1, §9.2.2.3).
+//! The same resolved calls distinguish output destinations from input and
+//! inout reads in the implicit list of `@*` (§9.4.2.2, §13.5.1).
 //!
 //! What the procedure writes includes what a function it calls writes, the
 //! functions that one calls in turn included (§9.2.2.2.1), and the actual
@@ -23,15 +25,15 @@
 //! on a value this pass does not know.
 
 use super::super::{
-    constant_cast_operand, exported, lookup, method_arguments, Builder, MethodArgument,
+    constant_cast_operand, exported, lookup, method_arguments, source_loc, Builder, MethodArgument,
 };
 use super::has_token;
-use crate::names::{path, FileId, ScopeId, ScopeKind, SymbolId, SymbolKind, Target};
+use crate::names::{path, FileId, InstanceId, ScopeId, ScopeKind, SymbolId, SymbolKind, Target};
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode};
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::SyntaxKind::{
-    KW_always_comb, KW_always_latch, ALWAYS, ARG, ARG_LIST, CALL, CAST_EXPR, COLON, COMMA,
-    DASH_COLON, DOT, EXPR, LBRACKET, LVALUE, MEMBER_EXPR, NAME, PAREN_EXPR, PATH_EXPR, PATH_NAME,
+    KW_always_comb, KW_always_latch, ALWAYS, ARG, ARG_LIST, CALL, CAST_EXPR, COLON, DASH_COLON,
+    DOT, EXPR, LBRACKET, LVALUE, MEMBER_EXPR, NAME, NEW_EXPR, PAREN_EXPR, PATH_EXPR, PATH_NAME,
     PLUS_COLON, RBRACKET, SELECT, SELECT_EXPR, TASK_ENABLE,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,18 +48,20 @@ enum Step {
 
 /// An `always_comb` or `always_latch` procedure, with what it and its calls
 /// reach.
-pub(in crate::names) struct InferredProcedure {
+struct InferredProcedure {
     file: FileId,
     range: TextRange,
     reach: Reach,
 }
 
-/// The task or function each name that resolved to one denotes, by the file
-/// and the ends of the name.
-type Callees = BTreeMap<(FileId, usize, usize), SymbolId>;
+/// The tasks or functions a call denotes, each with the instance it denotes
+/// it in; `None` when the name is the same in every instance.
+pub(in crate::names) type Callees =
+    BTreeMap<crate::design::Loc, Vec<(Option<InstanceId>, SymbolId)>>;
 
-fn key(file: FileId, range: TextRange) -> (FileId, usize, usize) {
-    (file, range.start.as_usize(), range.end.as_usize())
+pub(in crate::names) struct SensitivityLists {
+    callees: Callees,
+    inferred: Vec<InferredProcedure>,
 }
 
 /// What a procedure and the functions it calls reach.
@@ -98,7 +102,7 @@ impl Builder {
         let declaration = self
             .read_path(file, read, component)
             .and_then(|(declaration, ..)| declaration);
-        self.inferred_procedures().iter().any(|procedure| {
+        self.sensitivity_lists().inferred.iter().any(|procedure| {
             procedure.reach.read.iter().any(|text| {
                 text.file == file
                     && holds(text.range, component)
@@ -122,9 +126,9 @@ impl Builder {
         within(symbol.file, &symbol.node) || within(body_file, &body)
     }
 
-    /// The `always_comb` and `always_latch` procedures, found once.
-    fn inferred_procedures(&self) -> &[InferredProcedure] {
-        self.inferred_procedures.get_or_init(|| {
+    /// Index resolved calls once for both wildcards and inferred procedures.
+    fn sensitivity_lists(&self) -> &SensitivityLists {
+        self.sensitivity_lists.get_or_init(|| {
             let mut found = Vec::new();
             let callees = self.callees();
             for (file, source) in self.files.iter().enumerate() {
@@ -143,26 +147,87 @@ impl Builder {
                     }
                 }
             }
-            found
+            SensitivityLists {
+                callees,
+                inferred: found,
+            }
         })
     }
 
     fn callees(&self) -> Callees {
         let mut callees = Callees::new();
         for reference in &self.references {
-            let Some(Target::Symbol(symbol) | Target::Member(symbol)) = reference.target else {
-                continue;
-            };
-            if matches!(
-                self.symbols[symbol].kind,
-                SymbolKind::Function | SymbolKind::Task
+            // The first site repeats `target`.
+            let once = reference.target.filter(|_| reference.sites.is_empty());
+            for (instance, target) in once.map(|target| (None, target)).into_iter().chain(
+                reference
+                    .sites
+                    .iter()
+                    .filter_map(|site| Some((Some(site.instance), site.target?))),
             ) {
-                callees
-                    .entry(key(reference.file, reference.node.text_range()))
-                    .or_insert(symbol);
+                let (Target::Symbol(symbol) | Target::Member(symbol)) = target else {
+                    continue;
+                };
+                if self.is_subprogram(symbol) {
+                    let found = callees
+                        .entry(source_loc(reference.file, &reference.node))
+                        .or_default();
+                    if !found.contains(&(instance, symbol)) {
+                        found.push((instance, symbol));
+                    }
+                }
             }
         }
         callees
+    }
+
+    /// An output argument only copies out (§13.5.1). The formal is that of
+    /// the call in the instances `readers` that read the argument; an input
+    /// or inout in any of them is a read. A `new` calls the constructor of
+    /// the class it constructs (§8.7).
+    pub(super) fn output_actual(
+        &self,
+        file: FileId,
+        call: &SyntaxNode,
+        arguments: &SyntaxNode,
+        component: TextRange,
+        readers: &[InstanceId],
+    ) -> bool {
+        let targets = match call.kind() {
+            NEW_EXPR => self.constructors.get(&source_loc(file, call)),
+            kind => {
+                let callee = if kind == MEMBER_EXPR {
+                    PATH_NAME
+                } else {
+                    PATH_EXPR
+                };
+                call.child_node(callee).and_then(|node| {
+                    self.sensitivity_lists()
+                        .callees
+                        .get(&source_loc(file, &node))
+                })
+            }
+        };
+        let Some(targets) = targets else {
+            return false;
+        };
+        let Some((position, argument)) =
+            arguments_of(arguments).find(|(_, arg)| arg.text_range().contains(component.start))
+        else {
+            return false;
+        };
+        let mut read_in = targets
+            .iter()
+            .filter(|(instance, _)| {
+                readers.is_empty() || instance.is_none_or(|instance| readers.contains(&instance))
+            })
+            .peekable();
+        read_in.peek().is_some()
+            && read_in.all(|&(_, target)| {
+                let formals = method_arguments(&self.symbols[target].node);
+                formal_of(&formals, position, &argument)
+                    .is_some_and(|at| formals[at].direction == "output")
+            })
     }
 
     /// Whether `procedure` writes all of what `read`, an expression, reads
@@ -174,7 +239,8 @@ impl Builder {
         component: TextRange,
     ) -> bool {
         let range = procedure.text_range();
-        self.inferred_procedures()
+        self.sensitivity_lists()
+            .inferred
             .iter()
             .find(|found| found.file == procedure_file && found.range == range)
             .is_some_and(|found| self.writes_all(&found.reach, (file, read), component))
@@ -282,7 +348,11 @@ impl Builder {
                 if links.iter().any(|link| *link != path::Link::Scope) {
                     continue;
                 }
-                let Some(&subprogram) = callees.get(&key(file, call.callee.text_range())) else {
+                let Some(&subprogram) = callees
+                    .get(&source_loc(file, &call.callee))
+                    .and_then(|targets| targets.first())
+                    .map(|(_, target)| target)
+                else {
                     continue;
                 };
                 if !call.explicit && !self.is_method_call(subprogram, file, &call.callee) {
@@ -532,21 +602,8 @@ fn supplied_formals(formals: &[MethodArgument], arguments: Option<&SyntaxNode>) 
 }
 
 /// The `ARG`s of an argument list, each with its position.
-fn arguments_of(arguments: &SyntaxNode) -> Vec<(usize, SyntaxNode)> {
-    let mut found = Vec::new();
-    let mut position = 0;
-    for element in arguments.children_with_tokens() {
-        if element.kind() == COMMA {
-            position += 1;
-        }
-        match element {
-            SyntaxElement::Node(argument) if argument.kind() == ARG => {
-                found.push((position, argument));
-            }
-            _ => {}
-        }
-    }
-    found
+fn arguments_of(arguments: &SyntaxNode) -> impl Iterator<Item = (usize, SyntaxNode)> {
+    arguments.child_nodes(ARG).enumerate()
 }
 
 /// The position of the formal that `argument`, written at `position`, is for.

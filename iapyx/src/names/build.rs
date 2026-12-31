@@ -475,9 +475,11 @@ pub(crate) struct Builder {
     /// The components reached through a virtual interface, checked once every
     /// scope is resolved.
     pub(super) virtual_components: std::cell::RefCell<Vec<resolve::VirtualComponent>>,
-    /// The `always_comb` and `always_latch` procedures, found when a
-    /// component of a virtual interface is first checked.
-    pub(super) inferred_procedures: std::cell::OnceCell<Vec<resolve::InferredProcedure>>,
+    /// The constructor each `new` expression calls, when its class is known.
+    pub(super) constructors: resolve::SubprogramCalls,
+    /// The resolved calls and inferred procedure lists used to check virtual
+    /// interface components in sensitivity lists.
+    pub(super) sensitivity_lists: std::cell::OnceCell<resolve::SensitivityLists>,
     /// The member scopes declared by a union, where a virtual interface
     /// is not a member (§25.9).
     pub(super) union_members: BTreeSet<ScopeId>,
@@ -555,6 +557,11 @@ pub(crate) struct Builder {
     /// The declaration reached by a path in each instance and the parameters
     /// in which to read its type when the path is assigned a `new` (§8.7).
     pub(super) member_bindings: BTreeMap<resolve::Use, Vec<(SymbolId, ClassBindings)>>,
+    /// The same, with the instance each was read in: instances share the
+    /// declaration of a member and give its class different arguments.
+    /// Held only for the names a `new` is assigned to.
+    pub(super) instance_bindings:
+        BTreeMap<resolve::Use, BTreeMap<InstanceId, Vec<(SymbolId, ClassBindings)>>>,
     pub(super) member_qualifiers: HashMap<SymbolId, MemberQualifiers>,
     /// The declarations whose type is written `event` (IEEE 1800 §6.17),
     /// other than the items of an event declaration, which are events by
@@ -756,7 +763,8 @@ impl Builder {
             named_types: BTreeMap::new(),
             virtual_interfaces: BTreeMap::new(),
             virtual_components: std::cell::RefCell::new(Vec::new()),
-            inferred_procedures: std::cell::OnceCell::new(),
+            constructors: Default::default(),
+            sensitivity_lists: std::cell::OnceCell::new(),
             union_members: BTreeSet::new(),
             forward_typedefs: BTreeMap::new(),
             typedef_ranges: BTreeSet::new(),
@@ -770,6 +778,7 @@ impl Builder {
             dependent_scopes: BTreeMap::new(),
             dependent_bases: Vec::new(),
             member_bindings: BTreeMap::new(),
+            instance_bindings: BTreeMap::new(),
             class_type_uses: BTreeMap::new(),
             nettype_declarations: BTreeSet::new(),
             procedural_instantiations: BTreeMap::new(),

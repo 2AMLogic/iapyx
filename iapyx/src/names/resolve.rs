@@ -27,7 +27,7 @@ use specialization::{ConstructorTarget, HandlePath, MemberPrefix};
 pub(super) use specialization::{
     DependentBase, DependentMember, DependentNew, DependentScope, ScopedMember,
 };
-pub(super) use virtual_interface_context::{InferredProcedure, VirtualComponent};
+pub(super) use virtual_interface_context::{SensitivityLists, SubprogramCalls, VirtualComponent};
 
 use iapyx_syntax::ast::{self, AstNode, ClassDecl, DataType};
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode, SyntaxNodeChildren};
@@ -8808,6 +8808,7 @@ impl Builder {
             CONSTRAINT_DECL if build::completes_constraint(&child) => {}
             IMPORT_DECL | EXPORT_DECL | NAME | MACRO_ITEM | ATTRIBUTE => {}
             DECL_ITEM | BLOCKING_ASSIGN | NONBLOCKING_ASSIGN => {
+                self.note_constructed(file, &child);
                 self.walk(scope, file, &child);
                 self.check_new(scope, file, &child);
             }
@@ -10110,7 +10111,11 @@ impl Builder {
         let mut failures: Vec<(super::Diagnostic, Vec<InstanceId>)> = Vec::new();
         for receiver in receivers.iter_mut() {
             let before = self.diagnostics.len();
+            let recorded = self.virtual_components.borrow().len();
             self.select_result_member(receiver, step, scope, file, text);
+            if let Some(site) = receiver.site {
+                self.read_components_in(recorded, &[site.instance]);
+            }
             if let Some(site) = &mut receiver.site {
                 site.target = receiver.value.as_ref().and_then(result_target);
                 if multiple_sites {
@@ -10673,7 +10678,9 @@ impl Builder {
         let read_in = self.enclosing_classes(scope, file, &allocated);
         let mut deferred = Vec::new();
         let mut hidden = BTreeSet::new();
-        for (declared, bindings) in self.new_targets(scope, file, context) {
+        let targets = self.new_targets(scope, file, context);
+        self.note_constructors(scope, file, context, &allocated, &targets);
+        for (declared, bindings) in targets {
             let Some(reference) = self.named_types.get(&declared) else {
                 continue;
             };
@@ -10743,6 +10750,141 @@ impl Builder {
                 },
             );
         }
+    }
+
+    /// Marks the name `context` assigns a `new` to, before it is resolved:
+    /// only such a name records what it denotes in each instance.
+    fn note_constructed(&mut self, file: FileId, context: &SyntaxNode) {
+        let constructs = context
+            .child_node(EXPR)
+            .is_some_and(|expression| expression.child_node(NEW_EXPR).is_some());
+        if !constructs {
+            return;
+        }
+        if let Some(last) = context
+            .child_node(LVALUE)
+            .and_then(|lvalue| lvalue.child_node(PATH_EXPR))
+            .and_then(|path| path::parse(&path).segments.pop())
+        {
+            self.instance_bindings
+                .entry(Use::at(file, &last.node))
+                .or_default();
+        }
+    }
+
+    /// Notes that the name at `at` denotes `symbol` in `instance`, its class
+    /// taking `bindings` there, when a `new` is assigned to it.
+    fn bind_in_instance(
+        &mut self,
+        at: Use,
+        instance: InstanceId,
+        symbol: SymbolId,
+        bindings: &ClassBindings,
+    ) {
+        let Some(instances) = self.instance_bindings.get_mut(&at) else {
+            return;
+        };
+        let seen = instances.entry(instance).or_default();
+        let target = (symbol, bindings.clone());
+        if !seen.contains(&target) {
+            seen.push(target);
+        }
+    }
+
+    /// Records the constructors the `new` at `allocated` calls, for the
+    /// direction of its arguments. A name that resolves to its own target in
+    /// each instance calls the constructor of that target's class there.
+    fn note_constructors(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        context: &SyntaxNode,
+        allocated: &SyntaxNode,
+        targets: &[(SymbolId, ClassBindings)],
+    ) {
+        let assigned = context
+            .child_node(LVALUE)
+            .and_then(|lvalue| lvalue.child_node(PATH_EXPR));
+        let sites = assigned
+            .as_ref()
+            .and_then(|path| {
+                self.references
+                    .iter()
+                    .rev()
+                    .find(|reference| reference.node == *path)
+            })
+            .map_or(&[][..], |reference| &reference.sites);
+        let mut found = Vec::new();
+        let bound = assigned
+            .as_ref()
+            .and_then(|path| path::parse(path).segments.pop())
+            .and_then(|last| self.instance_bindings.get(&Use::at(file, &last.node)))
+            .filter(|instances| !instances.is_empty());
+        let in_instances = bound.into_iter().flatten().flat_map(|(instance, seen)| {
+            seen.iter()
+                .map(move |(declared, bindings)| (instance, declared, bindings))
+        });
+        for (instance, declared, bindings) in in_instances {
+            let constructor = self
+                .named_types
+                .get(declared)
+                .and_then(|reference| self.constructor_called(reference, bindings, scope));
+            found.extend(constructor.map(|constructor| (Some(*instance), constructor)));
+        }
+        let targets = if bound.is_some() { &[] } else { targets };
+        for (declared, bindings) in targets {
+            let Some(constructor) = self
+                .named_types
+                .get(declared)
+                .and_then(|reference| self.constructor_called(reference, bindings, scope))
+            else {
+                continue;
+            };
+            if sites.is_empty() {
+                found.push((None, constructor));
+                continue;
+            }
+            found.extend(
+                sites
+                    .iter()
+                    .filter(|site| {
+                        matches!(
+                            site.target,
+                            Some(Target::Symbol(symbol) | Target::Member(symbol))
+                                if symbol == *declared
+                        )
+                    })
+                    .map(|site| (Some(site.instance), constructor)),
+            );
+        }
+        if !found.is_empty() {
+            self.constructors
+                .entry(source_loc(file, allocated))
+                .or_default()
+                .extend(found);
+        }
+    }
+
+    /// The constructor a `new` of the type `reference` calls, unless a type
+    /// parameter still decides the class (§8.7, §8.25).
+    fn constructor_called(
+        &self,
+        reference: &TypeRef,
+        bindings: &ClassBindings,
+        scope: ScopeId,
+    ) -> Option<SymbolId> {
+        if !self
+            .type_parameters_read(reference, bindings, scope, 0)
+            .is_empty()
+        {
+            return None;
+        }
+        let (members, _) = self.denoted(reference, bindings)?;
+        let class = self.scopes[members].element?;
+        self.scopes[self.elements[class].scope]
+            .symbols
+            .get("new")
+            .copied()
     }
 
     /// A declaration initializer has one target. An assignment path can
@@ -14152,6 +14294,38 @@ impl Builder {
     fn follow_from(
         &mut self,
         first: usize,
+        start: PathStart,
+        parsed: &Path,
+        node: &SyntaxNode,
+        file: FileId,
+        text: &str,
+        usage: PathUse,
+        read_in: ReadIn<'_>,
+        scope_arguments: ClassBindings,
+        enclosing: Option<&ClassBindings>,
+    ) -> Resolved {
+        let recorded = self.virtual_components.borrow().len();
+        let readers = read_in.sites;
+        let resolved = self.follow_names(
+            first,
+            start,
+            parsed,
+            node,
+            file,
+            text,
+            usage,
+            read_in,
+            scope_arguments,
+            enclosing,
+        );
+        self.read_components_in(recorded, readers);
+        resolved
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn follow_names(
+        &mut self,
+        first: usize,
         (head, upward_owner): PathStart,
         parsed: &Path,
         node: &SyntaxNode,
@@ -14686,6 +14860,9 @@ impl Builder {
             let target = (*symbol, bindings.clone());
             if !seen.contains(&target) {
                 seen.push(target);
+            }
+            for &instance in read_in.sites {
+                self.bind_in_instance(Use::at(file, &last.node), instance, *symbol, &bindings);
             }
         }
         let target = cursor.as_ref().map(|cursor| match cursor {

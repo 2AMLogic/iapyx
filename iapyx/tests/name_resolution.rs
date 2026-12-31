@@ -30652,12 +30652,527 @@ fn a_component_of_a_virtual_interface_is_not_in_an_implicit_sensitivity_list() {
         "always @* begin @(vif.a); x = c; end",
         "always @* y = vif.W;",
         "always @* x = vif.f();",
-        // A known gap, not the standard's verdict: §9.4.2.2 gives this `@*`
-        // a list too.
-        "initial @* x = vif.a;",
         "bus u(); always @* x = u.a;",
     ] {
         clean(&resolve(&top(body)));
+    }
+}
+
+#[test]
+fn an_implicit_event_control_checks_only_its_controlled_statement() {
+    // The implicit list belongs to the controlled statement (§9.4.2.2),
+    // wherever the control appears. Report the member at the read (§25.9).
+    let top = |body: &str| {
+        format!(
+            "interface bus; logic ready, b; endinterface\n\
+             module top; virtual bus vif; logic x, c; logic [3:0] y;\n{body}\nendmodule\n"
+        )
+    };
+    for body in [
+        "initial @* x = vif.ready;",
+        "initial begin x = vif.b; @(*) x = vif.ready; x = vif.b; end",
+        "always @(c) if (c) @* x = vif.ready; else x = vif.b;",
+        "task t; repeat (2) @(*) y[vif.ready] = c; endtask",
+        "initial @* begin @(vif.b); wait (vif.b) x = vif.ready; end",
+        "initial @* wait (c ? vif.b : x) x = vif.ready;",
+        "initial @* @(vif.b) x = vif.ready;",
+    ] {
+        one_error_at(
+            &top(body),
+            3,
+            "ready",
+            &[in_a_sensitivity_list("ready", "vif.ready")],
+        );
+    }
+    for body in [
+        "initial begin @* vif.ready <= c; x = vif.b; end",
+        "initial forever @(*) begin wait (vif.ready) x = c; @(vif.b); end",
+        "initial @* wait (c ? vif.ready : x) x = c;",
+        "function logic f(); return vif.ready; endfunction initial @* x = f() & c;",
+    ] {
+        clean(&resolve(&top(body)));
+    }
+}
+
+#[test]
+fn a_wildcard_event_control_reads_inputs_inouts_and_output_indices() {
+    let top = |call: &str| {
+        format!(
+            "interface bus; logic ready; logic [1:0] data; endinterface\n\
+             module top; virtual bus vif; logic d;\n\
+             task transfer(output logic dst, input logic src, inout logic both); dst = src; endtask\n\
+             initial @* {call}\nendmodule\n"
+        )
+    };
+    clean(&resolve(&top("transfer(vif.data[0], d, d);")));
+    for call in [
+        "transfer(vif.data[0], vif.ready, d);",
+        "transfer(.src(d), .both(vif.ready), .dst(vif.data[0]));",
+        "transfer(.both(d), .dst(vif.data[vif.ready]), .src(d));",
+    ] {
+        one_error_at(
+            &top(call),
+            4,
+            "ready",
+            &[in_a_sensitivity_list("ready", "vif.ready")],
+        );
+    }
+
+    // A method called on a function result has the same copy-out semantics.
+    let program = with_virtual_bus(
+        "class Writer; function logic put(output logic dst); dst = 1; return 1; endfunction endclass\n\
+         Writer w; function Writer get(); return w; endfunction\n\
+         initial @* x = get().put(vif.d[vif.a]);",
+    );
+    one_error_at(&program, 4, "a]", &[in_a_sensitivity_list("a", "vif.a")]);
+}
+
+#[test]
+fn a_wildcard_event_control_uses_the_formal_at_each_call_site() {
+    // The upward task name can resolve to different tasks in each instance
+    // (§23.8). An input at either site puts the component in the list.
+    let program = |direction: &str| {
+        format!(
+            "interface bus; logic data; endinterface\n\
+             module writer; task t(output logic dst); endtask endmodule\n\
+             module peer; task t({direction} logic dst); endtask endmodule\n\
+             module child; virtual bus vif; initial @* s.t(vif.data); endmodule\n\
+             module a; writer s(); child c(); endmodule\n\
+             module b; peer s(); child c(); endmodule\n\
+             module top; a u(); b v(); endmodule\n"
+        )
+    };
+    clean(&resolve(&program("output")));
+    one_error_at(
+        &program("input"),
+        4,
+        "data",
+        &[in_a_sensitivity_list("data", "vif.data")],
+    );
+}
+
+#[test]
+fn a_wildcard_event_control_keeps_the_formal_and_actual_of_one_instance() {
+    // Each instance of `child` calls the `t` its own `s` names (§23.8), with
+    // the `h` of that `s`: virtual under `writer`, and not under `reader`.
+    let program = |written: &str, read: &str| {
+        format!(
+            "interface bus; logic data; endinterface\n\
+             module writer; bus backing(); virtual bus h = backing; task t({written} logic x); endtask endmodule\n\
+             module reader; bus h(); task t({read} logic x); endtask endmodule\n\
+             module child; initial @* s.t(s.h.data); endmodule\n\
+             module a; writer s(); child c(); endmodule\n\
+             module b; reader s(); child c(); endmodule\n\
+             module top; a u(); b v(); endmodule\n"
+        )
+    };
+    clean(&resolve(&program("output", "input")));
+    one_error_at(
+        &program("input", "output"),
+        4,
+        "data",
+        &[in_a_sensitivity_list("data", "s.h.data")],
+    );
+}
+
+#[test]
+fn a_wildcard_event_control_checks_the_formals_of_a_constructor() {
+    // Both spellings call one constructor (§8.7), whose `output` argument
+    // only copies out (§13.5.1).
+    for constructor in ["new", "Box::new"] {
+        let top = |arguments: &str| {
+            format!(
+                "interface bus; logic data, ready; endinterface\n\
+                 class Box; function new(output logic dst, input logic src); dst = src; endfunction endclass\n\
+                 module top; virtual bus vif; Box obj; logic d;\n\
+                 initial @* obj = {constructor}({arguments});\nendmodule\n"
+            )
+        };
+        clean(&resolve(&top("vif.data, d")));
+        one_error_at(
+            &top("vif.data, vif.ready"),
+            4,
+            "ready",
+            &[in_a_sensitivity_list("ready", "vif.ready")],
+        );
+    }
+}
+
+#[test]
+fn a_wildcard_event_control_reads_no_value_for_a_query_of_a_fixed_size() {
+    // The size of a fixed-size type does not depend on its value (§20.6.2,
+    // §20.7), so only `ready` is in the list.
+    let top = |statement: &str| {
+        format!(
+            "interface bus; logic ready; logic [3:0] payload; logic [3:0] words [2];\n\
+             struct {{ logic a; logic [1:0] b; }} pair; string text; int queue[$]; endinterface\n\
+             module top; virtual bus vif; int width;\n\
+             initial @* {statement}\nendmodule\n"
+        )
+    };
+    for query in [
+        "$bits(vif.payload)",
+        "$bits((vif.payload + 1'b1))",
+        "$bits(vif.words)",
+        "$size(vif.words, 1)",
+        "$bits(vif.pair)",
+        "$bits(vif.queue[0])",
+    ] {
+        clean(&resolve(&top(&format!("width = {query};"))));
+        one_error_at(
+            &top(&format!("width = {query} + vif.ready;")),
+            4,
+            "ready",
+            &[in_a_sensitivity_list("ready", "vif.ready")],
+        );
+    }
+    for (query, member) in [("$bits(vif.text)", "text"), ("$size(vif.queue)", "queue")] {
+        one_error_at(
+            &top(&format!("width = {query};")),
+            4,
+            member,
+            &[in_a_sensitivity_list(member, &format!("vif.{member}"))],
+        );
+    }
+}
+
+#[test]
+fn a_wildcard_event_control_reads_the_value_a_query_depends_on() {
+    // How many elements an array method returns depends on the values it
+    // reads (§7.12.1), whatever the size of the array it is called on.
+    let top = |statement: &str| {
+        format!(
+            "interface bus; int words[3]; int limit; endinterface\n\
+             module top; virtual bus vif; int n; int plain[3];\n\
+             \n\
+             initial @* {statement}\nendmodule\n"
+        )
+    };
+    for (query, member, text) in [
+        (
+            "$size(vif.words.find() with (item > 0))",
+            "words",
+            "vif.words.find",
+        ),
+        (
+            "$size(vif.words.find with (item > 0))",
+            "words",
+            "vif.words.find",
+        ),
+        (
+            "$size((vif.words).find() with (item > 0))",
+            "words",
+            "vif.words",
+        ),
+        (
+            "$size(plain.find() with (item > vif.limit))",
+            "limit",
+            "vif.limit",
+        ),
+        (
+            "$size(plain.find with (item > vif.limit))",
+            "limit",
+            "vif.limit",
+        ),
+    ] {
+        one_error_at(
+            &top(&format!("n = {query};")),
+            4,
+            member,
+            &[in_a_sensitivity_list(member, text)],
+        );
+    }
+}
+
+#[test]
+fn a_wildcard_event_control_reads_no_value_for_a_query_of_a_type_alone() {
+    // A number of dimensions is that of the type (§20.7), and a field of a
+    // fixed size has that size whatever the other fields are.
+    let top = |statement: &str| {
+        format!(
+            "interface bus; logic ready; int queue[$]; string text;\n\
+             struct {{ logic [3:0] fixed; int queue[$]; string text; }} record; endinterface\n\
+             module top; virtual bus vif; int n;\n\
+             initial @* {statement}\nendmodule\n"
+        )
+    };
+    for query in [
+        "$dimensions(vif.queue)",
+        "$unpacked_dimensions(vif.queue)",
+        "$dimensions(vif.text)",
+        "$bits(vif.record.fixed)",
+        "$dimensions(vif.record.queue)",
+    ] {
+        clean(&resolve(&top(&format!("n = {query};"))));
+        one_error_at(
+            &top(&format!("n = {query} + vif.ready;")),
+            4,
+            "ready",
+            &[in_a_sensitivity_list("ready", "vif.ready")],
+        );
+    }
+    for (query, member) in [
+        ("$size(vif.queue)", "queue"),
+        ("$size(vif.record.queue)", "record"),
+        ("$bits(vif.record)", "record"),
+        ("$bits(vif.record.text)", "record"),
+    ] {
+        let text = query
+            .split_once('(')
+            .map_or("", |(_, operand)| operand.trim_end_matches(')'));
+        one_error_at(
+            &top(&format!("n = {query};")),
+            4,
+            member,
+            &[in_a_sensitivity_list(member, text)],
+        );
+    }
+}
+
+#[test]
+fn a_wildcard_event_control_keeps_the_formals_of_each_constructed_class() {
+    let program = |written: &str, read: &str| {
+        format!(
+            "interface bus; logic data; endinterface\n\
+             class Put; function new(output logic x); x = 1; endfunction endclass\n\
+             class Get; function new(input logic x); endfunction endclass\n\
+             module writer; bus backing(); virtual bus h = backing; {written} obj; endmodule\n\
+             module reader; bus h(); {read} obj; endmodule\n\
+             module child; initial @* s.obj = new(s.h.data); endmodule\n\
+             module a; writer s(); child c(); endmodule\n\
+             module b; reader s(); child c(); endmodule\n\
+             module top; a u(); b v(); endmodule\n"
+        )
+    };
+    clean(&resolve(&program("Put", "Get")));
+    one_error_at(
+        &program("Get", "Put"),
+        6,
+        "data",
+        &[in_a_sensitivity_list("data", "s.h.data")],
+    );
+}
+
+#[test]
+fn a_wildcard_event_control_types_the_whole_operand_of_a_size_query() {
+    let top = |statement: &str| {
+        format!(
+            "interface bus; logic ready, flag; int payload, copies; string text; endinterface\n\
+             module top; virtual bus vif; int n; string letter = \"A\"; typedef string word;\n\
+             typedef int num;\n\
+             initial @* {statement}\nendmodule\n"
+        )
+    };
+    for (query, member) in [
+        ("$bits(string'(vif.payload))", "payload"),
+        ("$bits(word'(vif.payload))", "payload"),
+        ("$bits({vif.copies{letter}})", "copies"),
+        ("$bits({string'(vif.payload), letter})", "payload"),
+        ("$bits(vif.flag ? letter : \"b\")", "flag"),
+    ] {
+        one_error_at(
+            &top(&format!("n = {query};")),
+            4,
+            member,
+            &[in_a_sensitivity_list(member, &format!("vif.{member}"))],
+        );
+    }
+    for query in [
+        "$bits(vif.flag ? 1 : 2)",
+        "$bits(vif.flag ? n : 2)",
+        "$bits(int'(vif.payload))",
+        "$bits(num'(vif.payload))",
+        "$bits(signed'(vif.payload))",
+        "$bits(vif.text == letter)",
+        "$bits({2{vif.payload}})",
+    ] {
+        clean(&resolve(&top(&format!("n = {query};"))));
+        one_error_at(
+            &top(&format!("n = {query} + vif.ready;")),
+            4,
+            "ready",
+            &[in_a_sensitivity_list("ready", "vif.ready")],
+        );
+    }
+}
+
+#[test]
+fn a_wildcard_event_control_keeps_the_specialization_of_each_instance() {
+    let program = |written: &str, read: &str| {
+        format!(
+            "interface bus; logic data; endinterface\n\
+             class Put; function new(output logic x); x = 1; endfunction endclass\n\
+             class Get; function new(input logic x); endfunction endclass\n\
+             class Holder #(type T = Put); T obj; endclass\n\
+             module writer; bus backing(); virtual bus h = backing; Holder#({written}) box = new; endmodule\n\
+             module reader; bus h(); Holder#({read}) box = new; endmodule\n\
+             module child; initial @* s.box.obj = new(s.h.data); endmodule\n\
+             module a; writer s(); child c(); endmodule\n\
+             module b; reader s(); child c(); endmodule\n\
+             module top; a u(); b v(); endmodule\n"
+        )
+    };
+    clean(&resolve(&program("Put", "Get")));
+    one_error_at(
+        &program("Get", "Put"),
+        7,
+        "data",
+        &[in_a_sensitivity_list("data", "s.h.data")],
+    );
+}
+
+#[test]
+fn a_wildcard_event_control_reads_no_value_for_a_static_initializer() {
+    // A static local is initialized before the processes start (§6.21).
+    let top = |lifetime: &str, declaration: &str| {
+        format!(
+            "interface bus; logic data; endinterface\n\
+             module {lifetime} top; virtual bus vif; logic y, d;\n\
+             initial @* begin {declaration} logic sample = vif.data; y = sample ^ d; end\n\
+             endmodule\n"
+        )
+    };
+    for (lifetime, declaration) in [("", "static"), ("automatic", "static")] {
+        clean(&resolve(&top(lifetime, declaration)));
+    }
+    for (lifetime, declaration) in [("", "automatic"), ("automatic", "")] {
+        one_error_at(
+            &top(lifetime, declaration),
+            3,
+            "data",
+            &[in_a_sensitivity_list("data", "vif.data")],
+        );
+    }
+}
+
+#[test]
+fn a_wildcard_event_control_reads_what_initializes_a_for_loop() {
+    // The header of a loop initializes its variable each time the loop is
+    // entered (§12.7.1), whatever the lifetime of the variable.
+    let top = |lifetime: &str, statement: &str| {
+        format!(
+            "interface bus; int start; endinterface\n\
+             module {lifetime} top; virtual bus vif; int y;\n\
+             {statement}\n\
+             endmodule\n"
+        )
+    };
+    for lifetime in ["", "automatic"] {
+        for statement in [
+            "initial @* for (int i = vif.start; i < 4; ++i) y = i;",
+            "always @* for (int i = vif.start; i < 4; ++i) y = i;",
+            "initial @* begin int i; for (i = vif.start; i < 4; ++i) y = i; end",
+        ] {
+            one_error_at(
+                &top(lifetime, statement),
+                3,
+                "start",
+                &[in_a_sensitivity_list("start", "vif.start")],
+            );
+        }
+    }
+}
+
+#[test]
+fn a_wildcard_event_control_sizes_a_query_in_each_instance() {
+    // `s.x` and `s.y` are integers in one hierarchy and strings in another,
+    // where the condition decides the number of bits (§20.6.2).
+    let program = |hierarchies: &str| {
+        format!(
+            "interface bus; logic flag; endinterface\n\
+             module nums; int x, y; endmodule\n\
+             module strs; string x = \"A\", y = \"ABC\"; endmodule\n\
+             module child; bus b(); virtual bus vif = b; int n;\n\
+             initial @* n = $bits(vif.flag ? s.x : s.y); endmodule\n\
+             {hierarchies}\n"
+        )
+    };
+    let nums = "module a; nums s(); child c(); endmodule";
+    let strs = "module btop; strs s(); child c(); endmodule";
+    clean(&resolve(&program(&format!(
+        "{nums} module top; a u(); endmodule"
+    ))));
+    for hierarchies in [
+        format!("{strs} module top; btop v(); endmodule"),
+        format!("{nums} {strs} module top; a u(); btop v(); endmodule"),
+        format!("{nums} {strs} module top; btop v(); a u(); endmodule"),
+    ] {
+        one_error_at(
+            &program(&hierarchies),
+            5,
+            "flag",
+            &[in_a_sensitivity_list("flag", "vif.flag")],
+        );
+    }
+}
+
+#[test]
+fn a_wildcard_event_control_reads_the_queried_dimension_of_a_queue() {
+    // A queue or a dynamic array is indexed from 0 upward at every size, and
+    // the dimensions of its elements are fixed (§20.7).
+    let top = |statement: &str| {
+        format!(
+            "interface bus; typedef int list_t[$]; logic ready; int q[$], d[], m[$][4];\n\
+             list_t named; struct {{ int q[$]; }} record; endinterface\n\
+             module top; virtual bus vif; int n;\n\
+             initial @* {statement}\nendmodule\n"
+        )
+    };
+    for query in [
+        "$left(vif.q)",
+        "$low(vif.q, 1)",
+        "$increment(vif.q)",
+        "$left(vif.d)",
+        "$low(vif.named)",
+        "$left(vif.record.q)",
+        "$size(vif.q, 2)",
+        "$right(vif.d, 2)",
+        "$high((vif.q), 2)",
+        "$size(vif.m, 2)",
+    ] {
+        clean(&resolve(&top(&format!("n = {query};"))));
+        one_error_at(
+            &top(&format!("n = {query} + vif.ready;")),
+            4,
+            "ready",
+            &[in_a_sensitivity_list("ready", "vif.ready")],
+        );
+    }
+    for (query, member) in [
+        ("$size(vif.q)", "q"),
+        ("$right(vif.q)", "q"),
+        ("$high(vif.d, 1)", "d"),
+        ("$size(vif.named)", "named"),
+        ("$size(vif.m)", "m"),
+        ("$bits(vif.q)", "q"),
+    ] {
+        let text = format!("vif.{member}");
+        one_error_at(
+            &top(&format!("n = {query};")),
+            4,
+            member,
+            &[in_a_sensitivity_list(member, &text)],
+        );
+    }
+}
+
+#[test]
+fn a_wildcard_event_control_excludes_release_and_deassign_destinations() {
+    for operation in ["release", "deassign"] {
+        let top = |read: &str| {
+            format!(
+                "interface bus; logic data, ready; endinterface\n\
+                 module top; virtual bus vif; logic q, d;\n\
+                 initial @* begin q = {read}; {operation} vif.data; end\nendmodule\n"
+            )
+        };
+        clean(&resolve(&top("d")));
+        one_error_at(
+            &top("vif.ready"),
+            3,
+            "ready",
+            &[in_a_sensitivity_list("ready", "vif.ready")],
+        );
     }
 }
 

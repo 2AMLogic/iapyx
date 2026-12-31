@@ -2,12 +2,13 @@
 //! in a procedural statement alone, not in a continuous assignment, the
 //! implicit one of a port or gate terminal connection and the procedural one
 //! of §10.6 included, and not in a sensitivity list, the implicit one of
-//! `always @*` and the inferred one of `always_comb` and `always_latch`
+//! an `@*` statement and the inferred one of `always_comb` and `always_latch`
 //! included.
 
+mod query;
 mod written;
 
-pub(in crate::names) use written::InferredProcedure;
+pub(in crate::names) use written::{Callees as SubprogramCalls, SensitivityLists};
 
 /// A component reached through a virtual interface, and where it is named.
 pub(in crate::names) struct VirtualComponent {
@@ -15,19 +16,26 @@ pub(in crate::names) struct VirtualComponent {
     node: SyntaxNode,
     /// Whether it is a net or a variable.
     signal: bool,
+    /// The declaration of the component in its interface.
+    member: Option<SymbolId>,
+    /// The instances this read of the name was resolved for; empty when it
+    /// was read once for all of them.
+    readers: Vec<InstanceId>,
     name: String,
     text: String,
 }
 
 use super::{Builder, Cursor, ValueMembers, VirtualMember};
-use crate::names::{path, ElementKind, FileId, SymbolKind};
+use crate::names::{path, ElementKind, FileId, InstanceId, SymbolId, SymbolKind};
+use iapyx_syntax::ast::{is_expr, AstNode, EventControl};
 use iapyx_syntax::syntax::SyntaxNode;
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::SyntaxKind;
 use iapyx_syntax::SyntaxKind::{
-    KW_always_comb, KW_always_latch, KW_assign, KW_force, ALWAYS, BLOCKING_ASSIGN, CONT_ASSIGN,
-    DECL_ITEM, EQ, EVENT_CONTROL, EVENT_EXPR, EXPR, INSTANTIATION, LVALUE, NET_DECL,
-    NONBLOCKING_ASSIGN, PATH_EXPR, PORT_CONNECTION, PROCD_ASSIGN, SELECT, STAR, VAR_DECL,
+    KW_always_comb, KW_always_latch, KW_assign, KW_automatic, KW_force, KW_static, ALWAYS,
+    ARG_LIST, BLOCKING_ASSIGN, CALL, CLASS_DECL, CONT_ASSIGN, DECL_ITEM, EQ, EVENT_CONTROL,
+    FOR_SPEC, INITIAL, INSTANTIATION, LVALUE, MEMBER_EXPR, MODULE_HEADER, NET_DECL, NEW_EXPR,
+    NONBLOCKING_ASSIGN, PATH_EXPR, PORT_CONNECTION, PROCD_ASSIGN, SELECT, STMT, VAR_DECL,
     WAIT_STMT,
 };
 
@@ -59,9 +67,24 @@ impl Builder {
             file,
             node: node.clone(),
             signal: self.is_signal(&member),
+            member: match member {
+                Cursor::Symbol(symbol) | Cursor::Member(symbol) => Some(symbol),
+                _ => None,
+            },
+            readers: Vec::new(),
             name: name.to_owned(),
             text: text.to_owned(),
         });
+    }
+
+    /// Notes that the components recorded since there were `first` of them
+    /// were read for the instances `readers`, unless a narrower read said so.
+    pub(super) fn read_components_in(&self, first: usize, readers: &[InstanceId]) {
+        for component in self.virtual_components.borrow_mut().iter_mut().skip(first) {
+            if component.readers.is_empty() {
+                component.readers = readers.to_vec();
+            }
+        }
     }
 
     /// Reports each component of a virtual interface used where the standard
@@ -70,17 +93,17 @@ impl Builder {
     /// depends on what a procedure calls, wherever that is declared.
     pub(super) fn report_virtual_components(&mut self) {
         for component in self.virtual_components.take() {
+            let Some(used_in) = self.non_procedural_context(&component) else {
+                continue;
+            };
             let VirtualComponent {
                 file,
                 node,
-                signal,
                 name,
                 text,
+                ..
             } = component;
             let range = node.text_range();
-            let Some(used_in) = self.non_procedural_context(file, range, signal) else {
-                continue;
-            };
             let message = format!(
                 "`{name}` is reached through a virtual interface, whose components shall not be used in {used_in} (§25.9) ({text})"
             );
@@ -137,27 +160,24 @@ impl Builder {
         )
     }
 
-    /// What the text at `range` is part of, when that is a continuous
+    /// What the name of `component` is part of, when that is a continuous
     /// assignment, a net declaration assignment (§10.3) and a port or gate
     /// terminal connection included, a procedural continuous assignment
-    /// (§10.6), or the sensitivity list of an `always` procedure: the event
-    /// control written before its statement. An event control within a
-    /// statement is a procedural one.
+    /// (§10.6), or a sensitivity list. An explicit event control is checked
+    /// here when it introduces an `always` procedure.
     ///
-    /// The list of `@*` is what the statement reads, when `signal` says the
-    /// text names a net or a variable: not what is read only in a `wait` or
-    /// an event control, and not the target of an assignment, whose indices
-    /// are read (§9.4.2.2).
+    /// The list of `@*` includes nets and variables the statement reads. It
+    /// excludes a query that needs only a type (§20.6, §20.7), reads confined to a `wait`
+    /// condition or an event control. A destination, including an output
+    /// argument (§13.5.1), contributes the reads in its indices (§9.4.2.2).
     ///
     /// The list of `always_comb` and `always_latch` is moreover without what
     /// the procedure writes, anywhere in it or in a function it calls, and
     /// holds what such a function reads (§9.2.2.2.1, §9.2.2.3).
-    fn non_procedural_context(
-        &self,
-        file: FileId,
-        range: TextRange,
-        signal: bool,
-    ) -> Option<&'static str> {
+    fn non_procedural_context(&self, component: &VirtualComponent) -> Option<&'static str> {
+        let (file, signal) = (component.file, component.signal);
+        let range = component.node.text_range();
+        let readers = &component.readers;
         let holds = |node: &SyntaxNode| {
             let outer = node.text_range();
             outer.start <= range.start && range.end <= outer.end
@@ -165,10 +185,12 @@ impl Builder {
         let mut node = self.files[file].parse.syntax();
         // The innermost instantiation around the text.
         let mut instantiation = None;
-        // Whether the text is in the statement of `always @*`, and whether
-        // it is the target an assignment writes without reading it.
+        // Whether an implicit list includes reads here, and whether this
+        // occurrence only designates a destination.
         let mut implicit = false;
         let mut target = false;
+        // The operand of the innermost array or bit query around the text.
+        let mut queried = None;
         // The `always_comb` or `always_latch` around the text, and the nodes
         // the text is part of.
         let mut inferred = None;
@@ -177,21 +199,31 @@ impl Builder {
             match (node.kind(), child.kind()) {
                 (_, CONT_ASSIGN) => return Some("a continuous assignment"),
                 (ALWAYS, EVENT_CONTROL) => return Some("a sensitivity list"),
-                (ALWAYS, _) => {
-                    if has_token(&node, KW_always_comb) || has_token(&node, KW_always_latch) {
-                        inferred = Some(node.clone());
-                    }
-                    implicit = signal && (inferred.is_some() || has_implicit_list(&node));
+                (ALWAYS, STMT)
+                    if has_token(&node, KW_always_comb) || has_token(&node, KW_always_latch) =>
+                {
+                    inferred = Some(node.clone());
+                    implicit = signal;
                 }
+                // A leading control is a child of the process. A nested
+                // timing statement holds the control beside its body.
+                (ALWAYS | INITIAL | STMT, STMT) if has_implicit_list(&node) => implicit = signal,
                 (_, EVENT_CONTROL) => implicit = false,
-                (WAIT_STMT, EXPR) => implicit = false,
+                (WAIT_STMT, _) if is_expr(&child) => implicit = false,
                 (_, PROCD_ASSIGN) if is_continuous(&child) => {
                     return Some("a procedural continuous assignment");
                 }
                 // A compound assignment and `++` read their target; their
                 // operators are tokens other than a plain `=`.
                 (BLOCKING_ASSIGN, LVALUE) => target = has_token(&node, EQ),
-                (NONBLOCKING_ASSIGN, LVALUE) => target = true,
+                // The remaining procedural assignment forms release or
+                // deassign their destination without reading it (§10.6).
+                (NONBLOCKING_ASSIGN | PROCD_ASSIGN, LVALUE) => target = true,
+                (CALL | MEMBER_EXPR | NEW_EXPR, ARG_LIST) if signal => {
+                    target = self.output_actual(file, &node, &child, range, readers);
+                    let operand = query::operand(&node, &child);
+                    queried = operand.filter(|operand| holds(&operand.node)).or(queried);
+                }
                 (_, SELECT) => target = false,
                 // The value of a net, not its dimensions before the `=`.
                 (NET_DECL, DECL_ITEM) | (VAR_DECL, DECL_ITEM)
@@ -200,12 +232,22 @@ impl Builder {
                             .nettype_declarations
                             .contains(&(file, child.text_range().start)) =>
                 {
-                    let assigned = child.children_with_tokens().any(|element| {
-                        element.kind() == EQ && element.text_range().end <= range.start
-                    });
-                    if assigned {
+                    if follows_equals(&child, range) {
                         return Some("a continuous assignment");
                     }
+                }
+                // A static variable is initialized once, before the
+                // processes start, not when the statement runs (§6.21). The
+                // header of a `for` loop initializes its variable each time
+                // the loop is entered (§12.7.1).
+                (VAR_DECL, DECL_ITEM)
+                    if follows_equals(&child, range)
+                        && ancestors
+                            .last()
+                            .is_none_or(|parent: &SyntaxNode| parent.kind() != FOR_SPEC)
+                        && is_static_local(&ancestors, &node) =>
+                {
+                    implicit = false;
                 }
                 (INSTANTIATION, _) => instantiation = Some(node.clone()),
                 _ => {}
@@ -223,6 +265,11 @@ impl Builder {
         }
         ancestors.push(node);
         let read = written::read_expression(&ancestors);
+        if queried.is_some_and(|operand| {
+            self.only_typed_by(component.member, &operand, &ancestors, range, readers)
+        }) {
+            return None;
+        }
         let listed = implicit
             && !target
             && !inferred.zip(read).is_some_and(|(procedure, read)| {
@@ -235,18 +282,45 @@ impl Builder {
     }
 }
 
+/// Whether `range` is in the value `item` assigns, after its `=`.
+fn follows_equals(item: &SyntaxNode, range: TextRange) -> bool {
+    item.children_with_tokens()
+        .any(|element| element.kind() == EQ && element.text_range().end <= range.start)
+}
+
+/// Whether the variables `declaration` declares within `ancestors`, inside a
+/// procedure or a subroutine, are static: as it says, and otherwise unless
+/// what encloses it is `automatic` or a class (§6.21, §8.6).
+fn is_static_local(ancestors: &[SyntaxNode], declaration: &SyntaxNode) -> bool {
+    std::iter::once(declaration)
+        .chain(ancestors.iter().rev())
+        .find_map(|node| {
+            if has_token(node, KW_static) && node == declaration {
+                Some(true)
+            } else if has_token(node, KW_automatic)
+                || node
+                    .child_node(MODULE_HEADER)
+                    .is_some_and(|header| has_token(&header, KW_automatic))
+                || node.kind() == CLASS_DECL
+            {
+                Some(false)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(true)
+}
+
 /// Whether `node` has a token of `kind` as a child of its own.
 fn has_token(node: &SyntaxNode, kind: SyntaxKind) -> bool {
     node.children_with_tokens()
         .any(|element| element.kind() == kind)
 }
 
-/// Whether the `always` procedure `node` is written `always @*` or
-/// `always @(*)`.
+/// Whether `@*` or `@(*)` controls the statement directly inside `node`.
 fn has_implicit_list(node: &SyntaxNode) -> bool {
-    node.child_node(EVENT_CONTROL).is_some_and(|control| {
-        has_token(&control, STAR) && control.child_node(EVENT_EXPR).is_none()
-    })
+    node.child_node(EVENT_CONTROL)
+        .is_some_and(|control| EventControl::from_syntax(control).is_implicit())
 }
 
 /// Whether a procedural assignment is `assign` or `force`, which drive their
