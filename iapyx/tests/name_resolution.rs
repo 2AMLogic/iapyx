@@ -38639,3 +38639,126 @@ fn a_prototype_default_hides_no_read_of_a_body_in_another_file() {
         .collect();
     assert_eq!(reported, [in_a_sensitivity_list("a", "v.a")]);
 }
+
+/// The programs of the override rule: a base class `B` that declares `base`
+/// and a class `C` derived from it that declares `derived` on line 2.
+fn overriding(base: &str, derived: &str) -> String {
+    format!("class B; {base} endclass\nclass C extends B; {derived} endclass\nmodule top; C c; endmodule\n")
+}
+
+#[test]
+fn a_virtual_method_override_matches_the_method_it_overrides() {
+    let function = "virtual function void f(input int a, int b = 1); endfunction";
+    for (derived, difference) in [
+        (
+            "function void f(int a); endfunction",
+            "has 1 arguments where the method it overrides has 2",
+        ),
+        (
+            "function void f(int a, int c = 1); endfunction",
+            "names an argument `c` where the method it overrides names it `b`",
+        ),
+        (
+            "function void f(int a, output int b = 1); endfunction",
+            "has argument `b` with direction `output` where the method it overrides has `input`",
+        ),
+        (
+            "function void f(const ref int a, input int b = 1); endfunction",
+            "has argument `a` with direction `const ref` where the method it overrides has `input`",
+        ),
+        (
+            "function void f(int a = 1, int b = 1); endfunction",
+            "gives argument `a` a default where the method it overrides gives none",
+        ),
+        (
+            "virtual function void f(int a, int b); endfunction",
+            "gives argument `b` no default where the method it overrides gives one",
+        ),
+        (
+            "task f(int a, int b = 1); endtask",
+            "is a task where the method it overrides is a function",
+        ),
+    ] {
+        one_error_at(
+            &overriding(function, derived),
+            2,
+            "f(",
+            &[format!("`C::f` {difference}"), "`B::f` (§8.20)".into()],
+        );
+    }
+    // A default may differ.
+    clean(&resolve(&overriding(
+        function,
+        "function void f(int a, int b = 2); endfunction",
+    )));
+    // Ports the body declares are compared as a header's are.
+    clean(&resolve(&overriding(
+        "virtual function void f(input int a); endfunction",
+        "function void f; input int a; endfunction",
+    )));
+}
+
+#[test]
+fn only_a_virtual_method_is_held_to_its_overrides() {
+    for base in [
+        "function void f(int a); endfunction",
+        "local virtual function void f(int a); endfunction",
+    ] {
+        clean(&resolve(&overriding(
+            base,
+            "function void f(int x, int y); endfunction",
+        )));
+    }
+    // A constructor is not a virtual method.
+    clean(&resolve(&overriding(
+        "function new(int a); endfunction",
+        "function new(); super.new(1); endfunction",
+    )));
+}
+
+#[test]
+fn an_override_inherits_virtual_dispatch_through_each_base() {
+    let program = "class A; virtual function void f(int a); endfunction endclass\n\
+                   class B extends A; function void f(int a); endfunction endclass\n\
+                   class C extends B; function void f(int b); endfunction endclass\n\
+                   module top; C c; endmodule\n";
+    one_error_at(program, 3, "f(", &["`B::f` (§8.20)".into()]);
+}
+
+#[test]
+fn an_implementation_of_an_interface_class_matches_its_prototype() {
+    let interface = "interface class I; pure virtual function void f(int a); endclass\n";
+    let difference = "names an argument `b` where the method it overrides names it `a`";
+    let own = format!(
+        "{interface}class C implements I; virtual function void f(int b); endfunction endclass\nmodule top; C c; endmodule\n"
+    );
+    one_error_at(
+        &own,
+        2,
+        "f(",
+        &[
+            format!("`C::f` {difference}"),
+            "`I::f` (§8.20, §8.26)".into(),
+        ],
+    );
+    // The method a base class provides is compared at the clause, and
+    // once for the classes derived from the one that implements it.
+    let inherited = format!(
+        "{interface}class B; virtual function void f(int b); endfunction endclass\n\
+         class C extends B implements I; endclass\nclass D extends C; endclass\nmodule top; D d; endmodule\n"
+    );
+    one_error_at(&inherited, 3, "I;", &[format!("`B::f` {difference}")]);
+    let extended = format!(
+        "{interface}interface class J extends I; pure virtual function void f(int b); endclass\nmodule top; endmodule\n"
+    );
+    one_error_at(&extended, 2, "f(", &[format!("`J::f` {difference}")]);
+    let task = format!(
+        "{interface}class C implements I; virtual task f(int a); endtask endclass\nmodule top; C c; endmodule\n"
+    );
+    one_error_at(&task, 2, "f(", &["is a task where".into()]);
+    // A method that is not virtual implements nothing, reported alone.
+    let not_virtual = format!(
+        "{interface}class C implements I; function void f(int b); endfunction endclass\nmodule top; C c; endmodule\n"
+    );
+    one_error(&resolve(&not_virtual), &["is not a virtual method in it"]);
+}

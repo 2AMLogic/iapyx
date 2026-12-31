@@ -2480,6 +2480,7 @@ impl Builder {
         self.check_extern_prototypes();
         self.check_base_cycles(&bases);
         self.check_implementations();
+        self.check_overrides();
         for &scope in &other {
             self.resolve_types(scope);
             if let Some(element) = self.scopes[scope].element {
@@ -7968,7 +7969,8 @@ impl Builder {
     /// class that implements the interface class through a base class is
     /// reported at its own name, unless a base class is reported for the
     /// same method. Whether an implementation has the prototype's
-    /// arguments and return value (§8.20) is the typing's. A concrete class
+    /// arguments and return value has their types (§8.20) is the typing's;
+    /// `check_overrides` compares the rest. A concrete class
     /// must also implement pure virtual methods independently of any interface
     /// it implements (§8.21).
     fn check_implementations(&mut self) {
@@ -8052,6 +8054,281 @@ impl Builder {
                 self.error(file, site, message);
             }
         }
+    }
+
+    /// The method `name` the class `class` declares itself.
+    fn declared_method(&self, class: ElementId, name: &str) -> Option<SymbolId> {
+        let scope = self.elements[class].scope;
+        let symbol = *self.scopes[scope].symbols.get(name)?;
+        (self.symbols[symbol].scope == scope && self.is_subprogram(symbol)).then_some(symbol)
+    }
+
+    /// The virtual method that `name`, declared in a class derived from
+    /// those of `bases`, overrides: the nearest declaration of the name,
+    /// when it or a method it overrides is `virtual` (§8.20). A `local`
+    /// method is not visible to the derived class and is not read.
+    fn overridden_method(&self, bases: &[ElementId], name: &str) -> Option<(ElementId, SymbolId)> {
+        let index = bases.iter().position(|&class| {
+            self.scopes[self.elements[class].scope]
+                .symbols
+                .contains_key(name)
+        })?;
+        let symbol = self.declared_method(bases[index], name)?;
+        let qualifiers = self.member_qualifiers.get(&symbol)?;
+        let hidden = qualifiers.visibility == Some("local");
+        let virtual_method = self
+            .methods_named(&bases[index..], name)
+            .iter()
+            .any(|&(is_virtual, _)| is_virtual);
+        (!hidden && !qualifiers.is_static && virtual_method).then_some((bases[index], symbol))
+    }
+
+    /// The prototypes of `name` that the interface class declares, or else
+    /// inherits from the interface classes it extends (§8.26.3).
+    fn prototypes_named(&self, interface: ElementId, name: &str) -> Vec<(ElementId, SymbolId)> {
+        let mut found = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![interface];
+        while let Some(class) = pending.pop() {
+            if !seen.insert(class) {
+                continue;
+            }
+            match self.declared_method(class, name) {
+                Some(symbol) => found.push((class, symbol)),
+                None => pending.extend(self.elements[class].bases()),
+            }
+        }
+        found
+    }
+
+    /// Report a method that overrides a virtual method, or implements a
+    /// pure virtual method of an interface class, without matching it
+    /// (IEEE 1800 §8.20, §8.26): one is a function and the other a task, or
+    /// they differ in the number, names or directions of their arguments or
+    /// in which arguments have a default. The defaults themselves may
+    /// differ. The types of the arguments and of the return value are the
+    /// typing's to compare.
+    fn check_overrides(&mut self) {
+        for element in 0..self.elements.len() {
+            if self.elements[element].kind != ElementKind::Class {
+                continue;
+            }
+            if self.elements[element].interface_class {
+                self.check_interface_overrides(element);
+                continue;
+            }
+            let chain = self.class_chain(element);
+            let scope = self.elements[element].scope;
+            let methods: Vec<SymbolId> = self.scopes[scope].symbols.values().copied().collect();
+            let mut reported = BTreeSet::new();
+            for method in methods {
+                let name = self.symbols[method].name.clone();
+                if name == "new" || self.declared_method(element, &name) != Some(method) {
+                    continue;
+                }
+                if self
+                    .member_qualifiers
+                    .get(&method)
+                    .is_none_or(|qualifiers| qualifiers.is_static)
+                {
+                    continue;
+                }
+                let Some((base, overridden)) = self.overridden_method(&chain[1..], &name) else {
+                    continue;
+                };
+                // A concrete class that declares a function for a pure
+                // virtual task, or the other way, does not implement it,
+                // which is reported under §8.21.
+                let unimplemented = self.symbols[method].node.kind()
+                    != self.symbols[overridden].node.kind()
+                    && !self.is_virtual_class(element)
+                    && self.method_qualifiers(overridden) == Some((true, true));
+                if unimplemented {
+                    continue;
+                }
+                if let Some(difference) = self.override_difference(method, overridden) {
+                    let base = &self.elements[base].name;
+                    let message = format!(
+                        "`{}::{name}` {difference}; a virtual method override shall match the method it overrides, `{base}::{name}` (§8.20)",
+                        self.elements[element].name
+                    );
+                    let site = build::named_range(&self.symbols[method].node);
+                    self.error(self.symbols[method].file, site, message);
+                    reported.insert(name);
+                }
+            }
+            self.check_implementation_signatures(element, &chain, reported);
+        }
+    }
+
+    /// The methods of an interface class that override the prototypes of the
+    /// interface classes it extends (§8.26.3).
+    fn check_interface_overrides(&mut self, element: ElementId) {
+        let scope = self.elements[element].scope;
+        let methods: Vec<SymbolId> = self.scopes[scope].symbols.values().copied().collect();
+        let bases: Vec<ElementId> = self.elements[element].bases().collect();
+        for method in methods {
+            let name = self.symbols[method].name.clone();
+            if self.declared_method(element, &name) != Some(method) {
+                continue;
+            }
+            for &interface in &bases {
+                let difference = self
+                    .prototypes_named(interface, &name)
+                    .into_iter()
+                    .find_map(|(base, prototype)| {
+                        Some((base, self.override_difference(method, prototype)?))
+                    });
+                if let Some((base, difference)) = difference {
+                    let base = &self.elements[base].name;
+                    let message = format!(
+                        "`{}::{name}` {difference}; a virtual method override shall match the method it overrides, `{base}::{name}` (§8.20, §8.26)",
+                        self.elements[element].name
+                    );
+                    let site = build::named_range(&self.symbols[method].node);
+                    self.error(self.symbols[method].file, site, message);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Compare the implementation the class `element` has of each prototype
+    /// of the interface classes it implements (§8.26). A method `reported`
+    /// as not matching a base class method is not reported again, and an
+    /// implementation a base class already answers for is compared there.
+    fn check_implementation_signatures(
+        &mut self,
+        element: ElementId,
+        chain: &[ElementId],
+        mut reported: BTreeSet<String>,
+    ) {
+        let mut implemented: Vec<(ElementId, TextRange, usize)> = Vec::new();
+        for (index, &class) in chain.iter().enumerate() {
+            for &(interface, _, site) in &self.elements[class].implemented {
+                if !implemented.iter().any(|&(other, _, _)| other == interface) {
+                    implemented.push((interface, site, index));
+                }
+            }
+        }
+        for &(interface, clause, _) in &implemented {
+            for name in self.interface_prototypes(interface) {
+                let Some((owner, method)) = chain
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, &class)| Some((index, self.declared_method(class, &name)?)))
+                else {
+                    continue;
+                };
+                // A base class that implements the interface class and
+                // reaches the same method has compared it.
+                let compared = chain[1..].iter().take(owner).any(|&class| {
+                    self.elements[class]
+                        .implemented
+                        .iter()
+                        .any(|&(other, _, _)| other == interface)
+                });
+                // One that is not virtual implements nothing, which
+                // `check_implementations` reports.
+                let virtual_method = self
+                    .methods_named(&chain[owner..], &name)
+                    .iter()
+                    .any(|&(is_virtual, _)| is_virtual);
+                if compared || !virtual_method || reported.contains(&name) {
+                    continue;
+                }
+                let difference = self
+                    .prototypes_named(interface, &name)
+                    .into_iter()
+                    .find_map(|(base, prototype)| {
+                        Some((base, self.override_difference(method, prototype)?))
+                    });
+                let Some((base, difference)) = difference else {
+                    continue;
+                };
+                let base = &self.elements[base].name;
+                let declaring = &self.elements[chain[owner]].name;
+                let message = format!(
+                    "`{declaring}::{name}` {difference}; the implementation of a pure virtual method of an interface class shall match its prototype, `{base}::{name}` (§8.20, §8.26)"
+                );
+                // An inherited method is reported at the clause or, when a
+                // base class writes that, at the name of this class.
+                let (file, site) = if owner == 0 {
+                    let symbol = &self.symbols[method];
+                    (symbol.file, build::named_range(&symbol.node))
+                } else if self.elements[element]
+                    .implemented
+                    .iter()
+                    .any(|&(other, _, _)| other == interface)
+                {
+                    (self.elements[element].file, clause)
+                } else {
+                    (self.elements[element].file, self.class_name_site(element))
+                };
+                self.error(file, site, message);
+                reported.insert(name);
+            }
+        }
+    }
+
+    /// How the method `method` differs from `overridden` in what §8.20
+    /// requires to match and name resolution can read.
+    fn override_difference(&self, method: SymbolId, overridden: SymbolId) -> Option<String> {
+        let (method, overridden) = (&self.symbols[method], &self.symbols[overridden]);
+        let task = |symbol: &Symbol| matches!(symbol.kind, SymbolKind::Task);
+        if task(method) != task(overridden) {
+            let written = |symbol: &Symbol| if task(symbol) { "a task" } else { "a function" };
+            return Some(format!(
+                "is {} where the method it overrides is {}",
+                written(method),
+                written(overridden)
+            ));
+        }
+        // A prototype may leave an argument unnamed (A.2.7), and the list
+        // read here holds the named ones alone.
+        let unnamed = |node: &SyntaxNode| {
+            node.children()
+                .filter(|n| matches!(n.kind(), ARG_LIST | BLOCK_ITEM))
+                .flat_map(|list| list.child_nodes(TF_PORT).collect::<Vec<_>>())
+                .any(|port| ast::TfPort::from_syntax(port).name().is_none())
+        };
+        if unnamed(&method.node) || unnamed(&overridden.node) {
+            return None;
+        }
+        let given = method_arguments(&method.node);
+        let declared = method_arguments(&overridden.node);
+        if given.len() != declared.len() {
+            return Some(format!(
+                "has {} arguments where the method it overrides has {}",
+                given.len(),
+                declared.len()
+            ));
+        }
+        given.iter().zip(&declared).find_map(|(given, declared)| {
+            let name = &given.name;
+            if *name != declared.name {
+                Some(format!(
+                    "names an argument `{name}` where the method it overrides names it `{}`",
+                    declared.name
+                ))
+            } else if given.direction != declared.direction {
+                Some(format!(
+                    "has argument `{name}` with direction `{}` where the method it overrides has `{}`",
+                    given.direction, declared.direction
+                ))
+            } else if given.default.is_some() != declared.default.is_some() {
+                let (has, lacks) = if given.default.is_some() {
+                    ("a default", "none")
+                } else {
+                    ("no default", "one")
+                };
+                Some(format!(
+                    "gives argument `{name}` {has} where the method it overrides gives {lacks}"
+                ))
+            } else {
+                None
+            }
+        })
     }
 
     /// Reads one class type of the `extends` or the `implements` clause of
