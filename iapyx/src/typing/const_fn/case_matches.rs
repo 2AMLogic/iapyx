@@ -126,6 +126,23 @@ struct Matched {
     ty: DataType,
 }
 
+impl Matched {
+    /// A whole constant compares at the comparison width. Every other pattern
+    /// takes the value at the operand's own width.
+    fn matches(
+        &self,
+        pattern: &Resolved,
+        dont_cares: DontCares,
+        bound: &mut Vec<(SyntaxNode, DataType, Value)>,
+    ) -> Option<bool> {
+        let value = match pattern {
+            Pattern::Constant(_) => &self.value,
+            _ => &self.binding,
+        };
+        pattern.matches(value, &self.ty, dont_cares, bound)
+    }
+}
+
 /// A constant of a pattern and how it compares with the value it matches.
 pub(super) type Resolved = Pattern<(Value, CaseComparison), Field>;
 
@@ -548,6 +565,59 @@ fn resolve_pattern<R: PatternReader>(
     })
 }
 
+/// Checks one `operand matches pattern` term (§12.6) and collects the names
+/// it binds for later terms and the first branch.
+fn resolve_predicate_pattern<R: PatternReader>(
+    reader: &R,
+    evaluator: &mut Evaluator<'_>,
+    operand: &SyntaxNode,
+    ty: DataType,
+    pattern: &SyntaxNode,
+) -> Result<(PredicatePattern, Vec<(SyntaxNode, DataType)>), ()> {
+    if ty == DataType::Void {
+        return report(
+            evaluator,
+            operand.text_range(),
+            "a `matches` needs an expression with a value",
+        );
+    }
+    let pattern = Written::at(pattern)
+        .and_then(|pattern| pattern.against(&ty))
+        .map_err(|error| error.report(evaluator.diags))?;
+    let comparison = match &pattern {
+        Pattern::Constant(expr) => {
+            if ty.bit_width().is_none() {
+                return report(
+                    evaluator,
+                    expr.text_range(),
+                    format!("a constant pattern requires an integral expression, found {ty}"),
+                );
+            }
+            let found = pattern_constant_type(reader, evaluator, expr)?;
+            let Ok(comparison) = CaseComparison::of(&[ty.clone(), found]) else {
+                return report(
+                    evaluator,
+                    expr.text_range(),
+                    "this pattern cannot be compared with its expression",
+                );
+            };
+            Some(comparison)
+        }
+        _ => None,
+    };
+    let mut variables = Vec::new();
+    pattern.variables(&ty, &mut variables);
+    let pattern = resolve_pattern(reader, evaluator, pattern, &ty, comparison)?;
+    Ok((
+        PredicatePattern {
+            pattern,
+            ty,
+            comparison,
+        },
+        variables,
+    ))
+}
+
 /// Reads the expression patterns are matched against. Where a constant
 /// pattern is longer, it is read at that width for the comparison, and a
 /// pattern variable takes the bits of it that its own type holds.
@@ -681,51 +751,12 @@ impl Frame<'_> {
         if ty == DataType::Error {
             return Err(());
         }
-        if ty == DataType::Void {
-            return report(
-                evaluator,
-                operand.text_range(),
-                "a `matches` needs an expression with a value",
-            );
-        }
-        let pattern = Written::at(pattern)
-            .and_then(|pattern| pattern.against(&ty))
-            .map_err(|error| error.report(evaluator.diags))?;
-        let comparison = match &pattern {
-            Pattern::Constant(expr) => {
-                if ty.bit_width().is_none() {
-                    return report(
-                        evaluator,
-                        expr.text_range(),
-                        format!("a constant pattern requires an integral expression, found {ty}"),
-                    );
-                }
-                let found = pattern_constant_type(self, evaluator, expr)?;
-                let Ok(comparison) = CaseComparison::of(&[ty.clone(), found]) else {
-                    return report(
-                        evaluator,
-                        expr.text_range(),
-                        "this pattern cannot be compared with its expression",
-                    );
-                };
-                Some(comparison)
-            }
-            _ => None,
-        };
-        let mut variables = Vec::new();
-        pattern.variables(&ty, &mut variables);
-        let resolved = resolve_pattern(self, evaluator, pattern, &ty, comparison)?;
+        let (resolved, variables) =
+            resolve_predicate_pattern(self, evaluator, operand, ty, pattern)?;
         if mode == FrameMode::CheckDeclarations {
             Rc::make_mut(&mut self.declarations)
                 .predicate_patterns
-                .insert(
-                    node.text_range(),
-                    PredicatePattern {
-                        pattern: resolved,
-                        ty,
-                        comparison,
-                    },
-                );
+                .insert(node.text_range(), resolved);
         }
         for (name, ty) in variables {
             self.bind_pattern_variable(&name, &ty, None);
@@ -815,15 +846,8 @@ impl Frame<'_> {
         matched: &Matched,
         dont_cares: DontCares,
     ) -> Result<bool, ()> {
-        // A whole constant compares with the value as it was read, wider than
-        // its type where a constant is. A structure and a variable take the
-        // bits the type holds.
-        let value = match pattern {
-            Pattern::Constant(_) => &matched.value,
-            _ => &matched.binding,
-        };
         let mut bound = Vec::new();
-        let Some(holds) = pattern.matches(value, &matched.ty, dont_cares, &mut bound) else {
+        let Some(holds) = matched.matches(pattern, dont_cares, &mut bound) else {
             return report(
                 evaluator,
                 node.text_range(),
@@ -1174,40 +1198,8 @@ impl Evaluator<'_> {
         if ty == DataType::Error {
             return Err(());
         }
-        if ty == DataType::Void {
-            return report(
-                self,
-                operand.text_range(),
-                "a `matches` needs an expression with a value",
-            );
-        }
-        let pattern = Written::at(pattern)
-            .and_then(|pattern| pattern.against(&ty))
-            .map_err(|error| error.report(self.diags))?;
-        let comparison = match &pattern {
-            Pattern::Constant(expr) => {
-                if ty.bit_width().is_none() {
-                    return report(
-                        self,
-                        expr.text_range(),
-                        format!("a constant pattern requires an integral expression, found {ty}"),
-                    );
-                }
-                let found = pattern_constant_type(&InScope, self, expr)?;
-                let Ok(comparison) = CaseComparison::of(&[ty.clone(), found]) else {
-                    return report(
-                        self,
-                        expr.text_range(),
-                        "this pattern cannot be compared with its expression",
-                    );
-                };
-                Some(comparison)
-            }
-            _ => None,
-        };
-        let mut variables = Vec::new();
-        pattern.variables(&ty, &mut variables);
-        let resolved = resolve_pattern(&InScope, self, pattern, &ty, comparison)?;
+        let (resolved, variables) =
+            resolve_predicate_pattern(&InScope, self, operand, ty, pattern)?;
         let unbound = |variables: Vec<(SyntaxNode, DataType)>| {
             let unbound = variables.into_iter().map(|(name, ty)| (name, ty, None));
             unbound.collect::<Vec<_>>()
@@ -1216,7 +1208,7 @@ impl Evaluator<'_> {
             return Ok((None, unbound(variables)));
         }
         let errors = self.diags.error_count();
-        let matched = read_matched(&InScope, self, operand, comparison);
+        let matched = read_matched(&InScope, self, operand, resolved.comparison);
         let Ok(matched) = matched else {
             // What is no constant gives the predicate no value.
             return if self.diags.error_count() == errors {
@@ -1226,12 +1218,8 @@ impl Evaluator<'_> {
             };
         };
         let dont_cares = DontCares::of_keyword("case");
-        let value = match resolved {
-            Pattern::Constant(_) => &matched.value,
-            _ => &matched.binding,
-        };
         let mut bound = Vec::new();
-        let Some(holds) = resolved.matches(value, &matched.ty, dont_cares, &mut bound) else {
+        let Some(holds) = matched.matches(&resolved.pattern, dont_cares, &mut bound) else {
             return report(
                 self,
                 node.text_range(),
