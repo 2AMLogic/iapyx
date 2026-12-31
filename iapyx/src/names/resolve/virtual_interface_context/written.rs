@@ -365,7 +365,9 @@ impl Builder {
                 }
                 let symbol = &self.symbols[subprogram];
                 if let Some(arguments) = &call.arguments {
-                    for output in copy_out_arguments(&symbol.node, arguments) {
+                    for output in
+                        arguments_with_directions(&symbol.node, arguments, &["output", "inout"])
+                    {
                         written_names(&output, true, &mut written);
                     }
                 }
@@ -628,17 +630,19 @@ fn formal_of(formals: &[MethodArgument], position: usize, argument: &SyntaxNode)
     }
 }
 
-/// Actual arguments copied back on return, matched by position or name
-/// against the subprogram's output and inout formals (§13.5.1).
-pub(in crate::names::resolve) fn copy_out_arguments(
+/// Actuals whose formal has one of the requested directions, matched by
+/// position or name (§13.5). A mutable reference and a const reference
+/// have distinct directions here.
+pub(in crate::names::resolve) fn arguments_with_directions(
     subprogram: &SyntaxNode,
     arguments: &SyntaxNode,
+    directions: &'static [&str],
 ) -> impl Iterator<Item = SyntaxNode> + use<> {
     let formals = method_arguments(subprogram);
     arguments_of(arguments)
         .filter(move |(position, argument)| {
             formal_of(&formals, *position, argument)
-                .is_some_and(|at| matches!(formals[at].direction, "output" | "inout"))
+                .is_some_and(|at| directions.contains(&formals[at].direction))
         })
         .map(|(_, argument)| argument)
 }

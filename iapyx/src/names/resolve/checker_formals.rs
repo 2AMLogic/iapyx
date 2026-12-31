@@ -24,6 +24,26 @@ fn destination_paths(node: SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
     })
 }
 
+/// Only a bare system identifier has a built-in signature. Argument slots
+/// include any omissions, so later destinations keep their positions.
+fn system_output_arguments(
+    call: &SyntaxNode,
+    arguments: &SyntaxNode,
+) -> impl Iterator<Item = SyntaxNode> + use<> {
+    let callee = ast::Call::cast(call.clone()).and_then(|call| call.callee());
+    let bare_name = callee.and_then(|path| only_child(path.syntax()));
+    let slots = bare_name
+        .as_ref()
+        .and_then(SyntaxNode::first_token_text)
+        .and_then(|name| name.strip_prefix('$'))
+        .map(crate::typing::system::written_argument_positions)
+        .unwrap_or_default();
+    arguments
+        .child_nodes(ARG)
+        .skip(slots.start)
+        .take(slots.len())
+}
+
 impl Builder {
     /// An input checker formal is read-only. Resolve the root of a written
     /// path where the destination occurs, so a local declaration can hide
@@ -70,8 +90,9 @@ impl Builder {
         );
     }
 
-    /// Direct assignments and the actuals of copy-out subroutine arguments
-    /// (§13.5.1). A call can denote different methods in different instances.
+    /// Direct assignments and call arguments that require writable storage
+    /// (§13.5.1, §13.5.2). A call can denote different methods in different
+    /// instances.
     pub(super) fn check_checker_input_writes(&mut self) {
         let mut written = HashSet::new();
         for checker in self
@@ -88,17 +109,20 @@ impl Builder {
                     ),
                     CALL | MEMBER_EXPR | NEW_EXPR | TASK_ENABLE => {
                         if let Some(arguments) = node.child_node(ARG_LIST) {
-                            for &(_, target) in self.call_targets(file, &node) {
-                                let outputs = virtual_interface_context::copy_out_arguments(
+                            let targets = self.call_targets(file, &node);
+                            let writable = targets.iter().flat_map(|&(_, target)| {
+                                virtual_interface_context::arguments_with_directions(
                                     &self.symbols[target].node,
                                     &arguments,
-                                );
-                                written.extend(
-                                    outputs
-                                        .flat_map(destination_paths)
-                                        .map(|path| source_loc(file, &path)),
-                                );
-                            }
+                                    &["output", "inout", "ref"],
+                                )
+                            });
+                            written.extend(
+                                system_output_arguments(&node, &arguments)
+                                    .chain(writable)
+                                    .flat_map(destination_paths)
+                                    .map(|path| source_loc(file, &path)),
+                            );
                         }
                     }
                     _ => {}
