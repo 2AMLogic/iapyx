@@ -9,6 +9,9 @@
 //! names (§8.25). The interface-class cases pair a specialization that
 //! gives the parameter an interface class with one that gives it a legal base.
 
+use crate::via_typedef;
+pub use crate::via_typedef::DIMENSIONS;
+
 /// One way a clause names the typedef `Via`.
 pub struct Form {
     pub name: &'static str,
@@ -35,15 +38,12 @@ pub struct Form {
 impl Form {
     /// `Via` declares `dimension`, and names the class when it is empty.
     pub fn typedef(&self, dimension: &str) -> String {
-        (self.program)(&format!("typedef {} Via{dimension};", self.element))
+        (self.program)(&via_typedef::typedef(self.element, dimension))
     }
 
     /// `Via` is a second typedef, of a typedef that declares `dimension`.
     pub fn second_typedef(&self, dimension: &str) -> String {
-        (self.program)(&format!(
-            "typedef {} Arr{dimension}; typedef Arr Via;",
-            self.element
-        ))
+        (self.program)(&via_typedef::second_typedef(self.element, dimension))
     }
 
     /// What name resolution reports of `program`, a program of this form
@@ -90,10 +90,6 @@ fn position(program: &str, text: &str, offset: usize) -> String {
         line.find(text).expect("the text") + offset + 1
     )
 }
-
-/// The dimension of a fixed-size array, of a queue, of a dynamic array and
-/// of an associative array (§7.4, §7.5, §7.8, §7.10).
-pub const DIMENSIONS: [&str; 4] = ["[2]", "[$]", "[]", "[int]"];
 
 /// The module that constructs a `D` and reads the member `k` through it.
 const READS_MEMBER: &str = "module top; D d = new; int v = d.k; endmodule\n";

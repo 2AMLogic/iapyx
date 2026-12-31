@@ -4,6 +4,9 @@
 //! written, and reads its program with the typedef `Via` declared as an
 //! array or as the scalar typedef that does name the class.
 
+use crate::via_typedef;
+pub use crate::via_typedef::DIMENSIONS;
+
 const B: &str = "class B; int b; endclass\n";
 const BOX: &str = "class Box #(type X = int); typedef X TD; endclass\n";
 
@@ -24,21 +27,14 @@ pub struct Form {
 impl Form {
     /// `Via` declares `dimension`, and names the class when it is empty.
     pub fn typedef(&self, dimension: &str) -> String {
-        (self.program)(&format!("typedef {} Via{dimension};", self.element))
+        (self.program)(&via_typedef::typedef(self.element, dimension))
     }
 
     /// `Via` is a second typedef, of a typedef that declares `dimension`.
     pub fn second_typedef(&self, dimension: &str) -> String {
-        (self.program)(&format!(
-            "typedef {} Arr{dimension}; typedef Arr Via;",
-            self.element
-        ))
+        (self.program)(&via_typedef::second_typedef(self.element, dimension))
     }
 }
-
-/// The dimension of a fixed-size array, of a queue, of a dynamic array and
-/// of an associative array (§7.4, §7.5, §7.8, §7.10).
-pub const DIMENSIONS: [&str; 4] = ["[2]", "[$]", "[]", "[int]"];
 
 /// The path is the type a module gives the type parameter of a child.
 pub const TYPE_OVERRIDE: Form = Form {
