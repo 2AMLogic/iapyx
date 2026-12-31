@@ -19,6 +19,7 @@ use iapyx_syntax::text::TextSize;
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{Parse, SyntaxKind};
 
+use super::patterns::Step;
 use super::symbol::{
     Direction, Element, ElementKind, Export, Instance, Modport, Scope, ScopeKind, Symbol,
     SymbolKind, WildcardImport,
@@ -694,6 +695,8 @@ pub(crate) struct Builder {
     pub(super) constraint_loops: BTreeMap<ReadAt, ScopeId>,
     /// Successful pattern scopes, reused by the declaration and reference walks.
     pub(super) pattern_scopes: BTreeMap<ReadAt, ScopeId>,
+    /// The pattern variables whose matched value has a type not computed.
+    pub(super) untyped_pattern_variables: BTreeSet<SymbolId>,
     /// Each call of the `randomize` built into every object, by where its
     /// name is written (IEEE 1800 §18.11): the scope of the class of the
     /// object, and whether the type of the object depends on a type
@@ -827,6 +830,7 @@ impl Builder {
             depth_reported: false,
             constraint_loops: BTreeMap::new(),
             pattern_scopes: BTreeMap::new(),
+            untyped_pattern_variables: BTreeSet::new(),
             randomized: BTreeMap::new(),
             scope_randomize: BTreeSet::new(),
         };
@@ -3432,8 +3436,11 @@ impl Builder {
     ) {
         let mut levels = vec![self.scoped_children(scope, file, node)];
         while let Some(children) = levels.last_mut() {
-            let Some((scope, child)) = children.next() else {
+            let Some(step) = children.next() else {
                 levels.pop();
+                continue;
+            };
+            let Step::Read((scope, child)) = step else {
                 continue;
             };
             // The scope the children of `child` are read in, with `child`.

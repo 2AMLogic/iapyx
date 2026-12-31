@@ -20857,6 +20857,24 @@ fn pattern_variable_scopes_follow_section_12_6() {
                 verilator: "Unsupported: matches operator",
                 ours: &[],
             },
+            Typed {
+                name: "bound_members",
+                program: "module top; typedef struct packed { int field; } rec_t;
+                function automatic int f(rec_t arg);
+                case (arg) matches .p &&& p.field > 0: return p.field; default: return 0; endcase
+                endfunction endmodule",
+                iverilog: "syntax error",
+                verilator: "syntax error, unexpected &&&",
+                ours: &[],
+            },
+            Typed {
+                name: "hidden_iterator",
+                program: "module top; int a[$], q[$], u;
+                initial q = a.find(x) with ((u matches .x &&& x > 0 ? x : x)); endmodule",
+                iverilog: "syntax error",
+                verilator: "Unsupported",
+                ours: &[],
+            },
         ],
     );
 }

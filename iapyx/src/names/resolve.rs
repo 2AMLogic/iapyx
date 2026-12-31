@@ -42,6 +42,7 @@ use super::build::{
 };
 use super::instances::{ActiveBody, Declaration};
 use super::path::{Link, Path, Segment};
+use super::patterns::Step;
 use super::symbol::{
     Direction, Element as DesignElement, ElementKind, Export, Instance, Scope, ScopeKind, Symbol,
     SymbolKind, WildcardImport,
@@ -618,6 +619,8 @@ struct ResultStep {
 pub(super) struct ArrayIterator {
     file: FileId,
     range: TextRange,
+    /// Where the call is written.
+    scope: ScopeId,
     name: String,
     receivers: Vec<ResultReceiver>,
     /// Zero-based dimension of the array on which the locator was invoked.
@@ -8934,12 +8937,21 @@ impl Builder {
     /// queues.
     fn read_queued(&mut self, file: FileId, pending: &mut Vec<Level>) {
         while let Some(level) = pending.last_mut() {
-            let Some((scope, child)) = level.children.next() else {
+            let Some(step) = level.children.next() else {
                 pending.pop();
                 continue;
             };
             let conditional = level.conditional;
-            self.read_child(scope, file, conditional, child, pending);
+            match step {
+                Step::Read((scope, child)) => {
+                    self.read_child(scope, file, conditional, child, pending);
+                }
+                // The wildcard pass only records the names used.
+                Step::Bind(binding) if self.wildcard_uses.is_none() => {
+                    self.bind_pattern_types(file, binding);
+                }
+                Step::Bind(_) => {}
+            }
         }
     }
 
@@ -9772,7 +9784,7 @@ impl Builder {
         let path = call.child_node(PATH_EXPR);
         if let Some(path) = &path {
             let parsed = path::parse(path);
-            if let Some((receivers, selects)) = self.iterator_receiver(file, path, &parsed) {
+            if let Some((receivers, selects)) = self.iterator_receiver(scope, file, path, &parsed) {
                 if selects.index_dimension.is_some() {
                     return (written.to_owned(), receivers, None, selects);
                 }
@@ -9871,7 +9883,7 @@ impl Builder {
                 ReceiverSelects::default(),
             );
         };
-        if let Some((receivers, selects)) = self.iterator_receiver(file, path, &parsed) {
+        if let Some((receivers, selects)) = self.iterator_receiver(scope, file, path, &parsed) {
             return (written.to_owned(), receivers, None, selects);
         }
         if parsed.segments.len() == 1 && matches!(last.keyword, Some("this" | "super")) {
@@ -9903,11 +9915,12 @@ impl Builder {
     /// being iterated, with the implicit selection of the element or key.
     fn iterator_receiver(
         &self,
+        scope: ScopeId,
         file: FileId,
         path: &SyntaxNode,
         parsed: &Path,
     ) -> Option<(Vec<ResultReceiver>, ReceiverSelects)> {
-        let iterator = self.iterator_at(file, path.text_range().start, parsed)?;
+        let iterator = self.iterator_at(scope, file, path.text_range().start, parsed)?;
         let (prefix, mut selects) = iterator.receiver_prefix(parsed);
         if parsed.segments.len() != prefix {
             return None;
@@ -10100,6 +10113,7 @@ impl Builder {
         self.array_iterators.push(ArrayIterator {
             file,
             range: filter.text_range(),
+            scope,
             name,
             receivers,
             dimension,
@@ -13512,7 +13526,7 @@ impl Builder {
         // the selects and the members after it are the value's.
         let head = identifier_head(&parsed);
         let at = node.text_range().start;
-        let iterator = self.iterator_at(file, at, &parsed);
+        let iterator = self.iterator_at(scope, file, at, &parsed);
         if let Some(iterator) = iterator {
             if self.wildcard_uses.is_some() {
                 return (None, Vec::new());
@@ -13674,13 +13688,25 @@ impl Builder {
         (target, calls)
     }
 
-    fn iterator_at(&self, file: FileId, at: TextSize, path: &Path) -> Option<&ArrayIterator> {
+    fn iterator_at(
+        &self,
+        scope: ScopeId,
+        file: FileId,
+        at: TextSize,
+        path: &Path,
+    ) -> Option<&ArrayIterator> {
         // Scope qualifiers refer to lexical declarations, even when a package
         // or class has the same name as the locator iterator.
         let head = identifier_head(path).filter(|_| !path.links.contains(&Link::Scope))?;
-        self.array_iterators.iter().rev().find(|iterator| {
+        let iterator = self.array_iterators.iter().rev().find(|iterator| {
             iterator.file == file && iterator.range.contains(at) && iterator.name == head.text
-        })
+        })?;
+        // A declaration inside the filter, such as a pattern variable, hides
+        // the iterator (§12.6, §23.9).
+        let shadowed = std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
+            .take_while(|&id| id != iterator.scope)
+            .any(|id| self.scopes[id].symbols.contains_key(&head.text));
+        (!shadowed).then_some(iterator)
     }
 
     fn lexical_path_use(
@@ -19268,7 +19294,7 @@ impl Builder {
     /// what the specialization gives it, and an aggregate written in place
     /// its own members. `None` for a built-in type and a type
     /// parameter nothing gives a type.
-    fn denoted(
+    pub(super) fn denoted(
         &self,
         reference: &TypeRef,
         enclosing: &[(SymbolId, ClassArgument)],
@@ -19744,6 +19770,9 @@ impl Builder {
             // A member of an untyped formal argument has the type of the
             // actual at each use, which is not read here (§11.12, §16.8).
             Err(None) if self.untyped_formal(symbol) => return None,
+            // Nor is that of a value a pattern matched, where it is not
+            // computed (§12.6).
+            Err(None) if self.untyped_pattern_variables.contains(&symbol) => return None,
             Err(_) if held => return None,
             Err(members) => members,
         };

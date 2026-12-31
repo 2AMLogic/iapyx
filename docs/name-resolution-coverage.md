@@ -803,15 +803,19 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Each non-default arm of a pattern-matching `case`, `casez` or `casex` has its own scope. The arm's `&&&` guard and statement can use the variables its pattern binds. A nested block can declare its own names.
 - In an `if` or conditional expression, each successful `matches` term brings its pattern variables into scope for subsequent `&&&` terms and the true branch. The false branch and the next statement use the enclosing scope.
 - Structure and tagged patterns bind variables recursively. A constant expression in a pattern is read where the match is written.
+- A pattern variable has the members of the part of the matched value it binds, when that value is named by a variable, a field or a selected array element.
+- A pattern variable hides an array method iterator of the same name.
 
 **What is not resolved**
 
 - Checking a structure key or a tagged member against the type of the matched value requires type information.
+- The type of any other matched expression, such as a call or a cast, is not computed, so a member of a variable bound to it is not checked.
 
 **Read by**
 
 - `scoped_children`
 - `match_pattern`
+- `bind_pattern_types`
 
 **Tests**
 
@@ -819,6 +823,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::nested_case_patterns_bind_variables_and_read_constants`
 - `tests/name_resolution.rs::matches_predicates_expose_bindings_to_later_terms_and_the_true_branch`
 - `tests/name_resolution.rs::matches_bindings_are_absent_before_the_match_and_on_false_paths`
+- `tests/name_resolution.rs::pattern_variables_keep_the_members_of_the_matched_value`
+- `tests/name_resolution.rs::nested_pattern_variables_take_the_types_of_the_parts_they_match`
+- `tests/name_resolution.rs::a_pattern_variable_hides_the_iterator_of_an_array_method`
 
 ### §13
 

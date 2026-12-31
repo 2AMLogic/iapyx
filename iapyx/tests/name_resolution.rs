@@ -305,6 +305,81 @@ endmodule",
     );
 }
 
+#[test]
+fn pattern_variables_keep_the_members_of_the_matched_value() {
+    let design = resolve(
+        "module top;
+  typedef struct packed { int field; } rec_t;
+  function automatic int f(rec_t arg);
+    case (arg) matches
+      .p &&& p.field > 0: return p.field;
+      default: return arg.field;
+    endcase
+  endfunction
+endmodule",
+    );
+    clean(&design);
+    let fields: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text().to_string().ends_with(".field"))
+        .map(|reference| reference.target)
+        .collect();
+    assert_eq!(fields.len(), 3, "{}", design.render());
+    assert!(fields[0].is_some(), "{}", design.render());
+    assert!(fields.iter().all(|field| *field == fields[0]));
+}
+
+#[test]
+fn nested_pattern_variables_take_the_types_of_the_parts_they_match() {
+    let design = resolve(
+        "module top;
+  typedef struct packed { int field; } rec_t;
+  typedef struct packed { rec_t first; rec_t second; } pair_t;
+  typedef union tagged { pair_t Valid; void Invalid; } tag_t;
+  rec_t list[2];
+  function automatic int f(tag_t u, pair_t pair);
+    case (u) matches
+      tagged Valid '{first: .a, second: .b}: return a.field + b.field;
+      tagged Valid .w: return w.second.field;
+      default: ;
+    endcase
+    if (pair matches '{.c, '{.d}}) return c.field + d + c.absent;
+    if (list[1] matches .e) return e.field;
+    if (f(u, pair) matches .g) return g.anything;
+    return 0;
+  endfunction
+endmodule",
+    );
+    reports(&design, &["`c` is a variable and has no member `absent`"]);
+}
+
+#[test]
+fn a_pattern_variable_hides_the_iterator_of_an_array_method() {
+    let source = "module top;
+  int a[$], q[$], u;
+  initial q = a.find(x) with ((u matches .x &&& x > 0 ? x : x));
+endmodule";
+    let design = resolve(source);
+    clean(&design);
+    let targets: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == "x")
+        .map(|reference| reference.target)
+        .collect();
+    let [Some(Target::Symbol(guard)), Some(Target::Symbol(yes)), Some(Target::Builtin)] =
+        targets[..]
+    else {
+        panic!("{targets:?}: {}", design.render());
+    };
+    assert_eq!(guard, yes);
+    assert_eq!(
+        design.symbol(guard).node.text_range().start.as_usize(),
+        source.find(".x &&&").unwrap() + 1
+    );
+}
+
 // ---- scopes (§23.8, §23.9)
 
 #[test]
