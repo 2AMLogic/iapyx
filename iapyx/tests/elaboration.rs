@@ -49742,6 +49742,11 @@ fn a_clocking_block_is_held_with_its_event_its_skews_and_its_signals() {
         .iter()
         .zip(["top.a", "top.q", "top.b", "top.r", "top.w"])
     {
+        // `b` is bound to its expression, so it names no object.
+        if signal.name == "b" {
+            assert_eq!(signal.signal, None);
+            continue;
+        }
         assert!(matches!(
             expr(&found, signal.signal.expect("a signal")).kind,
             Ref(named) if named == object(&found, object_name)
@@ -49762,7 +49767,9 @@ fn a_clocking_block_is_held_with_its_event_its_skews_and_its_signals() {
     ));
     assert_eq!(b.output_skew, None);
     assert_eq!(
-        found.design.expr_text(b.default.expect("a default value")),
+        found
+            .design
+            .expr_text(b.default.expect("a bound expression")),
         "8'd18"
     );
     assert_eq!(r.direction, ClockingDirection::Inout);

@@ -115,8 +115,9 @@ impl Elaborator<'_> {
     /// of a process; its `default` item gives the default skews; each other
     /// item gives its signals a direction and the skews written after it,
     /// `input #1step output #0 a;` being a signal of both directions, with
-    /// a skew for each. A signal names a net or a variable of the scope, and
-    /// its default value is an expression of the instance. A name the block
+    /// a skew for each. A signal is bound to the expression of the instance
+    /// written after `=`, and otherwise names a net or a variable of the
+    /// scope (IEEE 1800 §14.5). A name the block
     /// declares twice, and a block whose name another declaration of the
     /// scope has, are errors at the later one. A concurrent assertion, a
     /// `property`, a `sequence` or a `let` written among the items is
@@ -195,10 +196,17 @@ impl Elaborator<'_> {
                     );
                     continue;
                 }
-                let signal = self
-                    .resolve(ctx, name, name_loc)
-                    .map(|object| self.signal_reference(object, name_loc));
-                let default = written.value().map(|value| {
+                // With `= expression` the expression is what the block
+                // samples or drives, and the name needs no object of the
+                // scope (IEEE 1800 §14.5).
+                let value = written.value();
+                let signal = match value {
+                    Some(_) => None,
+                    None => self
+                        .resolve(ctx, name, name_loc)
+                        .map(|object| self.signal_reference(object, name_loc)),
+                };
+                let default = value.map(|value| {
                     let expr = self.lower_expr(ctx, &value);
                     let binding = Binding {
                         expr,
