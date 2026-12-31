@@ -55,7 +55,8 @@ has a diagnostic.
 IEEE 1800-2017 §21.2.1.7 allows implementation choices in the spelling
 of a pattern. iapyx prints unpacked arrays positionally in declaration
 order and writes each structure field as `name:value`. Associative arrays
-print their keys in index order, followed by the explicit default if present.
+print their keys in the declared index order, followed by the explicit default
+if present. Wildcard indices sort by their unsigned, zero-extended bit values.
 An empty array prints as `'{}`. An unpacked aggregate left over after the
 format string uses the same representation.
 
@@ -64,6 +65,8 @@ Other known integral values print in decimal at the top level of `%p` and
 in hexadecimal inside a pattern or under `%0p`. A value containing X or Z
 prints as a sized binary literal so each unknown bit survives. A string
 literal passed directly to the formatter has its packed integral value.
+Whole-valued finite reals keep a decimal point, and infinities print as
+`1e999` or `-1e999`, so those values can be read back as reals.
 
 Verilator 5.054 agrees on the scalar and ascending-array constants in
 `sformat_differential`. It prints a descending unpacked array from its

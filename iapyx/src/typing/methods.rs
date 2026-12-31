@@ -1687,15 +1687,21 @@ pub(super) fn deferred_array_method(ty: &DataType, name: &str) -> Option<String>
 /// by their characters as `compare` orders them (§6.16.6) and two integral
 /// values by their size, read with the signedness of their index type. A
 /// key that is not known orders after every other.
-pub(crate) fn key_before(earlier: &Value, later: &Value) -> std::cmp::Ordering {
+fn key_before(earlier: &Value, later: &Value) -> std::cmp::Ordering {
+    compare_assoc_keys(earlier, later, earlier.sign().unwrap_or(Sign::Unsigned))
+}
+
+/// Compare stored associative-array keys (§7.8). Both typed integral keys
+/// have the declared width. Wildcard integral keys are zero-extended across
+/// widths (§7.8.1), so callers use `Sign::Unsigned` for their order.
+pub(crate) fn compare_assoc_keys(earlier: &Value, later: &Value, sign: Sign) -> std::cmp::Ordering {
     use std::cmp::Ordering;
 
     match (earlier, later) {
         (Value::Str(x), Value::Str(y)) => return x.cmp(y),
-        // Stored keys and iterator arguments both have the declared index width and sign.
-        (Value::Int(x, sign), Value::Int(y, _)) => match x.lt(y, *sign) {
+        (Value::Int(x, _), Value::Int(y, _)) => match x.lt(y, sign) {
             Bit::One => return Ordering::Less,
-            Bit::Zero if x == y => return Ordering::Equal,
+            Bit::Zero if Value::key_names(earlier, later) => return Ordering::Equal,
             Bit::Zero => return Ordering::Greater,
             Bit::X | Bit::Z => {}
         },

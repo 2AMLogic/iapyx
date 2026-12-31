@@ -1809,6 +1809,26 @@ impl Design {
         }
     }
 
+    /// Append the source spelling for a finite real or an infinity.
+    pub(crate) fn write_real(out: &mut String, value: f64) {
+        if value.is_infinite() {
+            // No literal spells an infinity (IEEE 1364-2005 A.8.7),
+            // and `inf` is a name: it prints as the literal Icarus
+            // Verilog 13.0 and Verilator 5.054 overflow to one.
+            if value.is_sign_negative() {
+                out.push('-');
+            }
+            out.push_str("1e999");
+        } else {
+            // A real keeps its decimal point, or `1.0` reads as an integer.
+            let text = value.to_string();
+            out.push_str(&text);
+            if text.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                out.push_str(".0");
+            }
+        }
+    }
+
     /// Append a string literal whose escapes decode to exactly these bytes (§5.9).
     pub(crate) fn write_quoted(out: &mut String, bytes: &[u8]) {
         out.push('"');
@@ -2095,24 +2115,7 @@ impl Design {
                 out.push('\'');
                 out.push(bit.as_char());
             }
-            Const::Real(value) => {
-                if value.is_infinite() {
-                    // No literal spells an infinity (IEEE 1364-2005 A.8.7),
-                    // and `inf` is a name: it prints as the literal Icarus
-                    // Verilog 13.0 and Verilator 5.054 overflow to one.
-                    if value.is_sign_negative() {
-                        out.push('-');
-                    }
-                    out.push_str("1e999");
-                } else {
-                    // A real keeps its decimal point, or `1.0` reads as an integer.
-                    let text = value.to_string();
-                    out.push_str(&text);
-                    if text.chars().all(|c| c.is_ascii_digit() || c == '-') {
-                        out.push_str(".0");
-                    }
-                }
-            }
+            Const::Real(value) => Self::write_real(out, *value),
             Const::Str(bytes) => Self::write_quoted(out, bytes),
             Const::Time { value, unit } => {
                 if value.is_infinite() {

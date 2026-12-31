@@ -250,6 +250,65 @@ endmodule"#,
 }
 
 #[test]
+fn pattern_format_orders_wildcard_keys_as_unsigned_and_typed_keys_by_their_type() {
+    let found = systemverilog(
+        r#"module top;
+  function automatic string tables(bit reverse);
+    int wildcard_keys[*];
+    int signed_keys[byte];
+    if (reverse) begin
+      wildcard_keys[8'shff] = 10;
+      wildcard_keys[8'd1] = 20;
+    end else begin
+      wildcard_keys[8'd1] = 20;
+      wildcard_keys[8'shff] = 10;
+    end
+    wildcard_keys[129'h100000000000000000000000000000000] = 40;
+    wildcard_keys[16'd256] = 30;
+    signed_keys[1] = 20;
+    signed_keys[-1] = 10;
+    return $sformatf("%p|%0p|%p", wildcard_keys, wildcard_keys, signed_keys);
+  endfunction
+  localparam string FORWARD = tables(0);
+  localparam string REVERSE = tables(1);
+endmodule"#,
+    );
+    assert!(!found.has_errors(), "{}", found.render());
+    let wildcard = "'{'h1:'h14, 'hff:'ha, 'h100:'h1e, 'h100000000000000000000000000000000:'h28}";
+    let expected = format!("{wildcard}|{wildcard}|'{{'hff:'ha, 'h1:'h14}}");
+    assert_string(&found, "top.FORWARD", &expected);
+    assert_string(&found, "top.REVERSE", &expected);
+}
+
+#[test]
+fn pattern_format_round_trips_real_array_elements() {
+    for real in ["4294967296.0", "1e999", "-1e999"] {
+        let original = systemverilog(&format!(
+            "module top;
+  localparam real A[1] = '{{{real}}};
+  localparam string TEXT = $sformatf(\"%p\", A);
+  localparam string SCALAR = $sformatf(\"%0p\", A[0]);
+endmodule"
+        ));
+        assert!(!original.has_errors(), "{}", original.render());
+        let Const::Str(pattern) = parameter(&original, "top.TEXT") else {
+            panic!("expected a formatted pattern for {real}");
+        };
+        let pattern = std::str::from_utf8(&pattern).unwrap();
+        let restored = systemverilog(&format!(
+            "module top; localparam real A[1] = {pattern}; endmodule"
+        ));
+        assert!(!restored.has_errors(), "{}", restored.render());
+        assert_eq!(
+            parameter(&restored, "top.A"),
+            parameter(&original, "top.A"),
+            "{pattern}"
+        );
+        assert_string(&original, "top.SCALAR", real);
+    }
+}
+
+#[test]
 fn a_constant_sformatf_that_cannot_be_evaluated_says_why() {
     let cases = [
         ("$sformatf(\"%0d\", v)", "`v` is a variable"),

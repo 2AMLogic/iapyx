@@ -7,7 +7,7 @@ use iapyx_value::{Sign, Vec4};
 
 use super::{decimal, digits, Argument, Base, Problem};
 use crate::design::Design;
-use crate::typing::methods::key_before;
+use crate::typing::methods::compare_assoc_keys;
 use crate::typing::{ArrayDimension, DataType, EnumType, Value};
 
 pub(super) fn render(
@@ -21,7 +21,7 @@ pub(super) fn render(
         Argument::Aggregate(value, ty) => write_value(&mut out, value, Some(ty))?,
         Argument::Enum(bits, ty) => write_integer(&mut out, bits, sign, Some(ty), compact),
         Argument::Str(bytes) => Design::write_quoted(&mut out, bytes),
-        Argument::Real(real) | Argument::Realtime(real) => out.push_str(&real.to_string()),
+        Argument::Real(real) | Argument::Realtime(real) => Design::write_real(&mut out, *real),
         _ => write_integer(
             &mut out,
             bits.ok_or(Problem::Incompatible)?,
@@ -58,7 +58,7 @@ fn write_value(out: &mut String, value: &Value, ty: Option<&DataType>) -> Result
             };
             write_integer(out, bits, *sign, enumeration, true);
         }
-        (Value::Real(real), _) => out.push_str(&real.to_string()),
+        (Value::Real(real), _) => Design::write_real(out, *real),
         (Value::Str(bytes), _) => Design::write_quoted(out, bytes),
         (Value::Array(values), Some(DataType::Array(array))) => {
             let element = array.element_type();
@@ -87,9 +87,10 @@ fn write_value(out: &mut String, value: &Value, ty: Option<&DataType>) -> Result
                 Some(ArrayDimension::Any) => None,
                 _ => return Err(Problem::Incompatible),
             };
+            let sign = index.and_then(DataType::sign).unwrap_or(Sign::Unsigned);
             let element = array.element_type();
             let mut ordered: Vec<_> = entries.iter().collect();
-            ordered.sort_by(|a, b| key_before(&a.0, &b.0));
+            ordered.sort_by(|a, b| compare_assoc_keys(&a.0, &b.0, sign));
             out.push_str("'{");
             for (i, (key, value)) in ordered.into_iter().enumerate() {
                 separator(out, i);
