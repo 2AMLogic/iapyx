@@ -999,18 +999,30 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 **Rules**
 
 - Packed unions: members of equal width, all at bit 0
+- Packed tagged unions (§7.3.2): members of any widths, `void` among them, all at bit 0, under a tag that numbers them in the order written, in as few bits as hold the last number, at the most significant end; `$bits` is the tag and the widest member. The bits between a narrower member and the tag, which the standard leaves undefined, are `0`.
+- `tagged Member value` (§11.9) takes its union from an assignment-like context: an initializer, an assignment, an argument, a `return`, an entry of an assignment pattern or the value of an enclosing `tagged` expression or `tagged` pattern constant.
+- A member of a tagged union is read and written only while the union holds it: another member, or a tag with an unknown bit, is an error at the select, and a `void` member is never read. A variable whose members are all two-state starts with every bit `0`, which is the tag of the first member.
+- In a pattern-matching case (§12.6, §12.6.1), `tagged Member` matches by the tag, and `tagged Member pattern` matches the member's value too. A union with an unknown tag matches no `tagged` pattern. Neither reference reads tagged unions (Icarus Verilog 13.0 reports a syntax error; Verilator 5.050, the build on the measuring host, reports them unsupported), so the standard alone decides these rules.
 
 **What is not done**
 
-- `tagged` unions
+- a `tagged union that is not packed`
+- a `tagged union expression` whose type would come from an operator beside it or a cast
 
 **Implemented by**
 
 - `record`
+- `tagged_value`
+- `check_tags`
+- `tagged_against`
 
 **Tests**
 
 - `tests/typing_sv.rs::packed_unions_require_equal_member_widths`
+- `tests/typing_sv.rs::a_packed_tagged_union_holds_its_tag_above_its_member`
+- `tests/typing_sv.rs::case_matches_selects_a_tagged_member_and_binds_its_value`
+- `tests/typing_sv.rs::a_constant_function_builds_and_writes_a_tagged_union`
+- `tests/typing_sv.rs::misuses_of_a_tagged_union_are_reported_where_they_are_written`
 - `tests/typing_sv.rs::unsupported_types_report_a_diagnostic_with_their_location`
 
 ### 1800-2017 §7.4
@@ -1771,7 +1783,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **What is not done**
 
-- a `tagged union pattern` in a pattern-matching case
+- a `matches` expression, as in the condition of a conditional statement (§12.6.2)
 
 **Implemented by**
 
@@ -1842,7 +1854,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::structure_patterns_match_member_by_member`
 - `tests/typing_sv.rs::structure_patterns_are_checked_against_the_selectors_type`
 - `tests/typing_sv.rs::a_signed_member_does_not_make_its_packed_struct_signed`
-- `tests/typing_sv.rs::unsupported_case_patterns_are_reported_at_the_pattern`
+- `tests/typing_sv.rs::a_tagged_pattern_of_no_tagged_union_is_an_error_at_the_pattern`
 - `tests/typing_differential.rs::case_patterns_against_the_pinned_references`
 - `tests/typing_differential.rs::cases_of_strings_match_verilator`
 - `tests/typing_sv.rs::a_call_of_a_function_is_a_statement_of_a_constant_function`

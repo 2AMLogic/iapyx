@@ -722,10 +722,17 @@ compound assignment or increment, a select after the slice on the
 left-hand side or a slice on which a writing method is called, a
 `foreach` over a dynamic array, a queue or an associative array in a
 dimension that follows an empty loop variable,
-tagged union patterns in a pattern-matching case, classes, interfaces, tagged unions, randomize,
+`matches` outside a case, classes, interfaces, tagged unions that are not packed, randomize,
 and any name or type in another scope. A packed struct can be returned and
 selected from directly, as in `mk(7).a`, and so can a string, an unpacked
 struct or an array.
+
+A packed tagged union (IEEE 1800-2017 §7.3.2) is an integral type: its
+tag is in the most significant bits and the member it holds in the least.
+`tagged Member value` makes one where an assignment gives it its type, a
+member is read or written only while the union holds it, and a
+pattern-matching case selects on the tag (§12.6). The rules are in the
+§7.3 section of [`typing-coverage.md`](typing-coverage.md).
 
 ## Tests
 

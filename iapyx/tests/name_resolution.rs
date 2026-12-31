@@ -38764,3 +38764,24 @@ fn an_implementation_of_an_interface_class_matches_its_prototype() {
     );
     one_error(&resolve(&not_virtual), &["is not a virtual method in it"]);
 }
+
+/// The name after `tagged` is a member of the union the context gives the
+/// expression or pattern, so it names nothing in the scope (IEEE 1800-2017
+/// §11.9, §12.6). The value after it is read in the scope.
+#[test]
+fn the_member_name_of_a_tagged_union_is_not_looked_up_in_the_scope() {
+    let program = |value: &str| {
+        format!(
+            "module m;\n\
+             typedef union tagged packed {{ void None; int Word; }} u_t;\n\
+             localparam int K = 3;\n\
+             function automatic int f(u_t u);\n\
+             u = tagged Word {value};\n\
+             case (u) matches tagged None: return 0; tagged Word 1: return 1; endcase\n\
+             endfunction\n\
+             endmodule\n"
+        )
+    };
+    clean(&resolve(&program("K")));
+    one_error(&resolve(&program("absent")), &["t.sv:5:17", "absent"]);
+}

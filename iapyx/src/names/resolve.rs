@@ -8992,6 +8992,13 @@ impl Builder {
                     queue(pending, scope, child);
                 }
             }
+            // The name after `tagged` is a member of the union its context
+            // gives the expression (IEEE 1800 §11.9), not one of this scope.
+            TAGGED_EXPR => {
+                for value in child.children().skip(1) {
+                    self.read_child(scope, file, conditional, value, pending);
+                }
+            }
             // A member following a call, parentheses or a cast (IEEE 1800 A.8.1).
             MEMBER_EXPR => self.result_member(scope, file, &child),
             CALL => {

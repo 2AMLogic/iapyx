@@ -326,6 +326,9 @@ pub struct Member {
 pub struct StructType {
     pub packed: bool,
     pub union: bool,
+    /// A `union tagged`, which holds which of its members it was given
+    /// (§7.3.2).
+    pub tagged: bool,
     pub sign: Sign,
     /// A declaration owns one member list. Its typedef aliases share it.
     pub members: Arc<[Member]>,
@@ -333,17 +336,30 @@ pub struct StructType {
 
 impl StructType {
     /// The bits of a packed struct, the sum of its members' widths, or of a
-    /// packed union, the common width of its members.
+    /// packed union, the common width of its members. A packed tagged union
+    /// holds its tag above the widest of its members (§7.3.2).
     pub fn width(&self) -> u32 {
         let mut widths = self
             .members
             .iter()
             .filter_map(|member| member.ty.bit_width());
-        if self.union {
+        if self.tagged {
+            widths.max().unwrap_or(0).saturating_add(self.tag_bits())
+        } else if self.union {
             widths.next().unwrap_or(0)
         } else {
             widths.fold(0, |sum, width| sum.saturating_add(width))
         }
+    }
+
+    /// The bits of the tag of a tagged union: as few as number its members,
+    /// none for a union of one (§7.3.2).
+    pub(super) fn tag_bits(&self) -> u32 {
+        if !self.tagged {
+            return 0;
+        }
+        let last = self.members.len().saturating_sub(1);
+        usize::BITS - last.leading_zeros()
     }
 
     /// The member of a name.
@@ -1042,6 +1058,9 @@ impl fmt::Display for DataType {
             Self::Void => write!(f, "void"),
             Self::Struct(record) => {
                 write!(f, "{}", if record.union { "union" } else { "struct" })?;
+                if record.tagged {
+                    f.write_str(" tagged")?;
+                }
                 if record.packed {
                     f.write_str(" packed")?;
                 }
@@ -1106,6 +1125,7 @@ mod tests {
         DataType::Struct(StructType {
             packed,
             union,
+            tagged: false,
             sign: Sign::Unsigned,
             members,
         })
