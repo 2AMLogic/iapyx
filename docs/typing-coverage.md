@@ -3304,8 +3304,10 @@ valid context for assignment pattern`. For an enum, Verilator 5.054 gives
 the pattern the bits of the base type and reports `Implicit conversion to
 enum ... (IEEE 1800-2023 6.19.3)`, and Icarus Verilog 13.0 reports `sorry: I
 do not know how to elaborate assignment_pattern expressions for ... type
-yet`. For `string S = '{"a"}`, measured on 2026-12-31 with Verilator 5.050
-and Icarus Verilog 13.0, each rejects the pattern too. A pattern for a union
+yet`. For `string S = '{"a"}`, measured on 2026-12-31, Verilator 5.054
+reports `Unsupported: Assignment pattern applies against non-struct/union data
+type: 'string'` and Icarus Verilog 13.0 `sorry: I don't know how to elaborate
+assignment_pattern expressions for string type yet`. A pattern for a union
 is still reported as unsupported where it is written.
 
 ### An array assigned to an array of other bounds
