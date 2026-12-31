@@ -2163,16 +2163,6 @@ impl Elaborator<'_> {
         writable
     }
 
-    /// The `const ref` argument an expression names or selects from.
-    fn const_ref_name(&self, expr: ExprId) -> Option<String> {
-        match self.design().expr(self.select_base(expr)).kind {
-            ExprKind::Ref(id) if self.const_ref_formals.contains(&id) => {
-                Some(self.design().object(id).name.clone())
-            }
-            _ => None,
-        }
-    }
-
     /// Follow the bases of nested selects, leaving their index expressions alone.
     fn select_base(&self, mut expr: ExprId) -> ExprId {
         while let ExprKind::Select { base, .. } = self.design().expr(expr).kind {

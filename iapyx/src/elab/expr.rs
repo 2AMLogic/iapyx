@@ -858,10 +858,7 @@ impl Elaborator<'_> {
         }
         let expr = self.written(ctx, written);
         if writes_argument(name, position) {
-            if let Some(formal) = self.const_ref_name(expr) {
-                let message = format!("`{formal}` is a `const ref` argument and cannot be written");
-                self.error(Code::Assignment, self.design().expr(expr).loc, message);
-            }
+            self.check_writable_target(expr);
         }
         let message = match (name, position) {
             ("cast", 0) => "the first argument of `$cast` must be a writable variable",

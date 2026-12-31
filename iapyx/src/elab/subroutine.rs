@@ -301,11 +301,11 @@ impl Elaborator<'_> {
             self.report(diagnostic);
         }
         match declared {
-            Some((id, initializers, startup)) => {
+            Some((id, initializers, unconditional)) => {
                 self.deferred.insert(id, waiting);
-                // What a startup initializer needs is reported whether or
-                // not a call reaches the subroutine.
-                for diagnostic in startup {
+                // Lifetime violations and startup initializers are checked
+                // even when no call reaches the subroutine.
+                for diagnostic in unconditional {
                     self.report(diagnostic);
                 }
                 Some(PendingInitializers {
@@ -634,6 +634,23 @@ impl Elaborator<'_> {
                     .drain(..signature_diagnostics),
             );
         }
+        let mut unconditional = startup;
+        if !automatic {
+            for arg in formals
+                .arguments
+                .iter()
+                .filter(|arg| arg.direction == Direction::Ref)
+            {
+                unconditional.push(Diagnostic::error(
+                    Code::Port,
+                    arg.loc,
+                    format!(
+                        "reference argument `{}` requires an automatic subroutine (IEEE 1800 §13.5.2)",
+                        arg.name
+                    ),
+                ));
+            }
+        }
         let Formals {
             mut arguments,
             defaults,
@@ -671,7 +688,7 @@ impl Elaborator<'_> {
                 loc,
             },
         );
-        Some((id, initializers, startup))
+        Some((id, initializers, unconditional))
     }
 
     /// Lowers the initializer expressions of one subroutine where it is
@@ -2207,17 +2224,6 @@ impl Elaborator<'_> {
             }
             Direction::Ref => {
                 if !self.const_ref_formals.contains(&argument.object) {
-                    if let Some(name) = self.const_ref_name(expr) {
-                        self.actual_error(
-                            expr,
-                            Code::Call,
-                            format!(
-                                "{of} cannot be `{name}`, a `const ref` argument (IEEE 1800 \
-                                 §13.5.2)"
-                            ),
-                        );
-                        return false;
-                    }
                     self.pass_by_ref(expr);
                 }
                 // The object of a hierarchical name is known later.
@@ -2236,30 +2242,57 @@ impl Elaborator<'_> {
     /// no parameter, specparam or net. `of` names the actual. Says whether
     /// it stands.
     pub(super) fn check_ref_object(&mut self, expr: ExprId, formal: ObjectId, of: &str) -> bool {
-        let ExprKind::Ref(id) = self.design().expr(expr).kind else {
-            return true;
-        };
-        let actual = self.design().object(id);
-        let message = match actual.kind {
-            ObjKind::Param { .. } | ObjKind::Specparam { .. } | ObjKind::Net(_) => {
+        let expected = self.design().r#type(self.design().object(formal).ty);
+        let message = match &self.design().expr(expr).kind {
+            ExprKind::Ref(id) if !self.design().object(*id).kind.is_variable() => {
                 format!("{of} shall be a variable (IEEE 1800 §13.5.2)")
             }
-            ObjKind::Var => {
-                let expected = self.design().r#type(self.design().object(formal).ty);
-                let supplied = self.design().r#type(actual.ty);
-                if expected.is_error() || supplied.is_error() || expected.equivalent(supplied) {
-                    return true;
-                }
+            ExprKind::Ref(id)
+                if self.const_ref_formals.contains(id)
+                    && !self.const_ref_formals.contains(&formal) =>
+            {
                 format!(
-                    "{of} requires a type equivalent to `{expected}`, and `{}` has type \
-                     `{supplied}` (IEEE 1800 §13.5.2, §6.22.2)",
-                    actual.name
+                    "{of} cannot be `{}`, a `const ref` argument (IEEE 1800 §13.5.2)",
+                    self.design().object(*id).name
                 )
             }
-            ObjKind::Event => return true,
+            _ => {
+                let Some(supplied) = self.inequivalent_ref_type(expr, expected) else {
+                    return true;
+                };
+                let name = self.design().expr_text(expr);
+                format!(
+                    "{of} requires a type equivalent to `{expected}`, and `{name}` has type \
+                     `{supplied}` (IEEE 1800 §13.5.2, §6.22.2)"
+                )
+            }
         };
         self.actual_error(expr, Code::Call, message);
         false
+    }
+
+    /// The type to report for a mismatched reference. Clockvars take the
+    /// type of their binding after all hierarchical names have resolved.
+    fn inequivalent_ref_type(&self, expr: ExprId, expected: &Type) -> Option<String> {
+        if expected.is_error() {
+            return None;
+        }
+        let mismatch =
+            |ty: &Type| (!ty.is_error() && !expected.equivalent(ty)).then(|| ty.to_string());
+        match self.design().expr(expr).kind {
+            ExprKind::Ref(id) => mismatch(self.design().r#type(self.design().object(id).ty)),
+            ExprKind::Clockvar(_) => {
+                let bound = self.stored_type(expr)?;
+                match plan::elaborated_type(&bound) {
+                    Some(ty) => mismatch(&ty),
+                    // A binding can have a type only the typing layer represents.
+                    None => (!plan::data_type(expected).equivalent_element(&bound))
+                        .then(|| bound.to_string()),
+                }
+            }
+            // A name which failed to resolve has already been diagnosed.
+            _ => None,
+        }
     }
 
     /// A `return` statement (IEEE 1800 §12.8, §9.3.2): it ends the

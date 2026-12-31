@@ -17,6 +17,8 @@ fn a_const_ref_argument_is_read_and_not_written_as_verilator_reads_it() {
         ("r(n);", "v", true),
         ("$sformat(n, \"a\");", "v", true),
         ("$swrite(n, \"a\");", "v", true),
+        ("$swrite({v, n}, \"ok\");", "v", true),
+        ("$swrite({v[n], b}, \"ok\");", "v", false),
         ("void'($sscanf(\"1\", \"%d\", n));", "v", true),
         ("show(n);", "P", true),
         ("show(n);", "u.v", false),
@@ -46,17 +48,7 @@ fn a_const_ref_argument_is_read_and_not_written_as_verilator_reads_it() {
             found.render()
         );
         let source = work.path().join(format!("case{index}.sv"));
-        fs::write(&source, &program).expect("the source");
-        for (simulator, _path, version) in &references {
-            let model = work.path().join(format!("case{index}.vvp"));
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
-            assert_eq!(
-                accepted,
-                *simulator != "iverilog" && !*refused,
-                "{statement} with `{actual}`: {simulator} {version}: {printed}"
-            );
-        }
+        check_references(&source, &program, &references, !refused);
     }
 }
 
@@ -91,16 +83,75 @@ fn a_net_as_a_ref_actual_is_checked_against_both_references() {
         );
 
         let source = work.path().join("top.sv");
-        fs::write(&source, &program).expect("the source");
-        let model = work.path().join("top.vvp");
-        for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
-            assert_eq!(
-                accepted,
-                *simulator == "verilator" && verilator_accepts,
-                "{simulator} {version}: {program}{printed}"
-            );
-        }
+        check_references(&source, &program, &references, verilator_accepts);
+    }
+}
+
+/// Resolved reference actuals use the event or sampled clockvar type. An
+/// unused static subroutine with a reference formal violates §13.5.2 even
+/// where Verilator accepts its declaration.
+#[test]
+fn reference_types_and_static_lifetime_are_checked_against_both_references() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "ref-types-lifetime");
+    let clock = "bit clk; logic [7:0] a; clocking cb @(posedge clk); input a; endclocking";
+    for (i, (decl, port, actual, accepts)) in [
+        ("event e;", "ref int", "e", false),
+        ("event e;", "const ref int", "e", false),
+        ("event e;", "ref event", "e", true),
+        ("event e;", "const ref event", "e", true),
+        (clock, "const ref int", "cb.a", false),
+        (clock, "const ref logic [7:0]", "cb.a", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let program = format!(
+            "module top; {decl} task automatic t({port} n); endtask initial t({actual}); endmodule"
+        );
+        let errors = errors_without_notes(&program, Language::SystemVerilog).unwrap();
+        assert_eq!(errors.is_empty(), accepts, "{program}: {errors:?}");
+        check_references(
+            &work.path().join(format!("case{i}.sv")),
+            &program,
+            &references,
+            accepts,
+        );
+    }
+    for (i, direction) in ["ref", "const ref"].into_iter().enumerate() {
+        let program = format!("module top; task static t({direction} int n); endtask endmodule");
+        let errors = errors_without_notes(&program, Language::SystemVerilog).unwrap();
+        assert_eq!(errors.len(), 1, "{program}: {errors:?}");
+        assert!(
+            errors[0].1.contains("requires an automatic subroutine"),
+            "{errors:?}"
+        );
+        check_references(
+            &work.path().join(format!("static{i}.sv")),
+            &program,
+            &references,
+            true,
+        );
+    }
+}
+
+/// Icarus 13.0 rejects these reference declarations. Each case records
+/// whether Verilator accepts the program.
+fn check_references(
+    source: &Path,
+    program: &str,
+    references: &[(&str, PathBuf, String)],
+    verilator_accepts: bool,
+) {
+    fs::write(source, program).expect("the source");
+    let model = source.with_extension("vvp");
+    for (simulator, _, version) in references {
+        let flags = reference_flags(simulator, Language::SystemVerilog);
+        let (accepted, printed) = reference_stderr(simulator, &flags, source, &model);
+        assert_eq!(
+            accepted,
+            *simulator == "verilator" && verilator_accepts,
+            "{simulator} {version}: {program}\n{printed}"
+        );
     }
 }

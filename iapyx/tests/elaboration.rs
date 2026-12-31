@@ -50406,7 +50406,7 @@ fn the_rules_of_a_clocking_drive_and_a_read_are_errors_with_the_code_clocking() 
         "    t(cb.q);\n",
         "  end\n",
         "  assign cb.q = 1;\n",
-        "  task r(ref logic [7:0] v, w);\n",
+        "  task automatic r(ref logic [7:0] v, w);\n",
         "  endtask\n",
         "  initial begin\n",
         "    cb.q++;\n",
@@ -50462,7 +50462,7 @@ fn an_input_clockvar_passed_to_a_const_ref_argument_is_not_written() {
         "  clocking cb @(posedge clk);\n",
         "    input a;\n",
         "  endclocking\n",
-        "  task k(const ref logic [7:0] v, w);\n",
+        "  task automatic k(const ref logic [7:0] v, w);\n",
         "  endtask\n",
         "  initial k(cb.a, cb.a);\n",
         "endmodule\n",
@@ -50605,6 +50605,10 @@ fn a_ref_actual_is_a_variable_of_an_equivalent_type() {
     for direction in ["ref", "const ref"] {
         for (formal, actual, refused) in [
             ("int", "v", false),
+            ("event", "e", false),
+            ("int", "e", true),
+            ("event", "u.e", false),
+            ("int", "u.e", true),
             ("int", "u.v", false),
             ("int", "u.P", true),
             ("int", "b", true),
@@ -50613,8 +50617,8 @@ fn a_ref_actual_is_a_variable_of_an_equivalent_type() {
             ("logic", "u.w", true),
         ] {
             let found = systemverilog(&format!(
-                "module child;\n  parameter int P = 1;\n  int v;\n  byte b;\n  wire w;\n\
-                 endmodule\nmodule top;\n  child u();\n  int v;\n  byte b;\n  wire w;\n  \
+                "module child;\n  parameter int P = 1;\n  int v;\n  byte b;\n  wire w;\n  event e;\n\
+                 endmodule\nmodule top;\n  child u();\n  int v;\n  byte b;\n  wire w;\n  event e;\n  \
                  task automatic t({direction} {formal} x);\n  endtask\n  \
                  initial t({actual});\nendmodule\n"
             ));
@@ -50649,6 +50653,95 @@ fn a_system_call_writes_a_const_ref_argument_at_its_output_positions() {
             found.render()
         );
     }
+}
+
+/// A system call writes the leaves of a concatenation, including selects.
+/// An index into a writable leaf can still read a const reference.
+#[test]
+fn a_system_call_checks_the_destinations_of_a_concatenation() {
+    for (direction, destination, bad) in [
+        ("const ref", "{v, {b, n[0]}}", true),
+        ("const ref", "{v[n], b}", false),
+        ("ref", "{v, {b, n[0]}}", false),
+    ] {
+        let source = format!(
+            "module top; int x;\n  task automatic t({direction} int n); int v, b;\n    \
+             $swrite({destination}, \"ok\");\n  endtask\n  initial t(x); endmodule"
+        );
+        let found = systemverilog(&source);
+        let expected = if bad {
+            vec!["top.sv:3:21: `n` is a `const ref` argument and cannot be written"]
+        } else {
+            vec![]
+        };
+        assert_eq!(errors_of(&found), expected, "{source}\n{}", found.render());
+    }
+}
+
+/// The bound expression determines the type of a clockvar, including when
+/// the binding itself needs hierarchical resolution.
+#[test]
+fn a_clockvar_ref_actual_has_the_type_of_its_binding() {
+    for (signal, bound) in [("a", "a"), ("tap", "tap = u.a")] {
+        for (formal, bad) in [("int", true), ("logic [0:7]", false)] {
+            let source = format!(
+                "module leaf; logic [7:0] a; endmodule\n\
+                 module top; bit clk; logic tap; logic [7:0] a; leaf u();\n  \
+                 clocking cb @(posedge clk); input {bound}; endclocking\n  \
+                 task automatic t(const ref {formal} n); endtask\n  \
+                 initial t(cb.{signal}); endmodule"
+            );
+            let found = systemverilog(&source);
+            let expected = bad.then(|| format!(
+                "top.sv:5:13: the actual of a `ref` argument `n` of the task `t` requires a type \
+                 equivalent to `int`, and `cb.{signal}` has type `logic [7:0]` (IEEE 1800 §13.5.2, §6.22.2)"
+            ));
+            assert_eq!(
+                errors_of(&found),
+                expected.as_slice(),
+                "{source}\n{}",
+                found.render()
+            );
+        }
+    }
+}
+
+/// IEEE 1800 §13.5.2 requires automatic lifetime for a reference argument.
+/// Check at its declaration even if no call reaches the task or function.
+#[test]
+fn ref_arguments_require_an_automatic_subroutine() {
+    let found = systemverilog(concat!(
+        "module automatic top;\n",
+        "  child u();\n",
+        "  task inherits(ref int ok); endtask\n",
+        "  function static int f; const ref int n; endfunction\n",
+        "endmodule\n",
+        "module child;\n",
+        "  task t(ref int v); endtask\n",
+        "  function automatic int g; const ref int ok; endfunction\n",
+        "endmodule\n",
+    ));
+    let mut errors = errors_of(&found);
+    errors.sort();
+    assert_eq!(errors, [
+        "top.sv:4:40: reference argument `n` requires an automatic subroutine (IEEE 1800 §13.5.2)",
+        "top.sv:7:18: reference argument `v` requires an automatic subroutine (IEEE 1800 §13.5.2)",
+    ], "{}", found.render());
+}
+
+#[test]
+fn a_qualified_const_ref_cannot_be_passed_as_a_writable_reference() {
+    let found = systemverilog(concat!(
+        "module top; int x;\n",
+        "  task automatic overwrite(ref int v); v = 42; endtask\n",
+        "  task static t(const ref int n); overwrite(t.n); endtask\n",
+        "  initial t(x); endmodule",
+    ));
+    assert_eq!(errors_of(&found), [
+        "top.sv:3:31: reference argument `n` requires an automatic subroutine (IEEE 1800 §13.5.2)",
+        "top.sv:3:45: the actual of a `ref` argument `v` of the task `overwrite` cannot be `n`, a \
+         `const ref` argument (IEEE 1800 §13.5.2)",
+    ], "{}", found.render());
 }
 
 #[test]
