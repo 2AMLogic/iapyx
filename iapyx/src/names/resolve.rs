@@ -27,7 +27,7 @@ use specialization::{ConstructorTarget, HandlePath, MemberPrefix};
 pub(super) use specialization::{
     DependentBase, DependentMember, DependentNew, DependentScope, ScopedMember,
 };
-pub(super) use virtual_interface_context::{SensitivityLists, VirtualComponent};
+pub(super) use virtual_interface_context::{SensitivityLists, SubprogramCalls, VirtualComponent};
 
 use iapyx_syntax::ast::{self, AstNode, ClassDecl, DataType};
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode, SyntaxNodeChildren};
@@ -10110,7 +10110,11 @@ impl Builder {
         let mut failures: Vec<(super::Diagnostic, Vec<InstanceId>)> = Vec::new();
         for receiver in receivers.iter_mut() {
             let before = self.diagnostics.len();
+            let recorded = self.virtual_components.borrow().len();
             self.select_result_member(receiver, step, scope, file, text);
+            if let Some(site) = receiver.site {
+                self.read_components_in(recorded, &[site.instance]);
+            }
             if let Some(site) = &mut receiver.site {
                 site.target = receiver.value.as_ref().and_then(result_target);
                 if multiple_sites {
@@ -10677,6 +10681,12 @@ impl Builder {
             let Some(reference) = self.named_types.get(&declared) else {
                 continue;
             };
+            if let Some(constructor) = self.constructor_called(reference, &bindings, scope) {
+                self.constructors
+                    .entry(source_loc(file, &allocated))
+                    .or_default()
+                    .push((None, constructor));
+            }
             // A type parameter of the enclosing class is known only once
             // the specializations used by the design are known (§8.25).
             let reader = if self
@@ -10743,6 +10753,28 @@ impl Builder {
                 },
             );
         }
+    }
+
+    /// The constructor a `new` of the type `reference` calls, unless a type
+    /// parameter still decides the class (§8.7, §8.25).
+    fn constructor_called(
+        &self,
+        reference: &TypeRef,
+        bindings: &ClassBindings,
+        scope: ScopeId,
+    ) -> Option<SymbolId> {
+        if !self
+            .type_parameters_read(reference, bindings, scope, 0)
+            .is_empty()
+        {
+            return None;
+        }
+        let (members, _) = self.denoted(reference, bindings)?;
+        let class = self.scopes[members].element?;
+        self.scopes[self.elements[class].scope]
+            .symbols
+            .get("new")
+            .copied()
     }
 
     /// A declaration initializer has one target. An assignment path can
@@ -14150,6 +14182,38 @@ impl Builder {
     /// already denotes that prefix in the enclosing specialization (§8.25.1).
     #[allow(clippy::too_many_arguments)]
     fn follow_from(
+        &mut self,
+        first: usize,
+        start: PathStart,
+        parsed: &Path,
+        node: &SyntaxNode,
+        file: FileId,
+        text: &str,
+        usage: PathUse,
+        read_in: ReadIn<'_>,
+        scope_arguments: ClassBindings,
+        enclosing: Option<&ClassBindings>,
+    ) -> Resolved {
+        let recorded = self.virtual_components.borrow().len();
+        let readers = read_in.sites;
+        let resolved = self.follow_names(
+            first,
+            start,
+            parsed,
+            node,
+            file,
+            text,
+            usage,
+            read_in,
+            scope_arguments,
+            enclosing,
+        );
+        self.read_components_in(recorded, readers);
+        resolved
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn follow_names(
         &mut self,
         first: usize,
         (head, upward_owner): PathStart,

@@ -5,9 +5,10 @@
 //! an `@*` statement and the inferred one of `always_comb` and `always_latch`
 //! included.
 
+mod query;
 mod written;
 
-pub(in crate::names) use written::SensitivityLists;
+pub(in crate::names) use written::{Callees as SubprogramCalls, SensitivityLists};
 
 /// A component reached through a virtual interface, and where it is named.
 pub(in crate::names) struct VirtualComponent {
@@ -15,21 +16,25 @@ pub(in crate::names) struct VirtualComponent {
     node: SyntaxNode,
     /// Whether it is a net or a variable.
     signal: bool,
+    /// The declaration of the component in its interface.
+    member: Option<SymbolId>,
+    /// The instances this read of the name was resolved for; empty when it
+    /// was read once for all of them.
+    readers: Vec<InstanceId>,
     name: String,
     text: String,
 }
 
 use super::{Builder, Cursor, ValueMembers, VirtualMember};
-use crate::names::{path, ElementKind, FileId, SymbolKind};
+use crate::names::{path, ElementKind, FileId, InstanceId, SymbolId, SymbolKind};
 use iapyx_syntax::ast::{is_expr, AstNode, EventControl};
 use iapyx_syntax::syntax::SyntaxNode;
-use iapyx_syntax::text::TextRange;
 use iapyx_syntax::SyntaxKind;
 use iapyx_syntax::SyntaxKind::{
     KW_always_comb, KW_always_latch, KW_assign, KW_force, ALWAYS, ARG_LIST, BLOCKING_ASSIGN, CALL,
     CONT_ASSIGN, DECL_ITEM, EQ, EVENT_CONTROL, INITIAL, INSTANTIATION, LVALUE, MEMBER_EXPR,
-    NET_DECL, NONBLOCKING_ASSIGN, PATH_EXPR, PORT_CONNECTION, PROCD_ASSIGN, SELECT, STMT, VAR_DECL,
-    WAIT_STMT,
+    NET_DECL, NEW_EXPR, NONBLOCKING_ASSIGN, PATH_EXPR, PORT_CONNECTION, PROCD_ASSIGN, SELECT, STMT,
+    VAR_DECL, WAIT_STMT,
 };
 
 impl Builder {
@@ -60,9 +65,24 @@ impl Builder {
             file,
             node: node.clone(),
             signal: self.is_signal(&member),
+            member: match member {
+                Cursor::Symbol(symbol) | Cursor::Member(symbol) => Some(symbol),
+                _ => None,
+            },
+            readers: Vec::new(),
             name: name.to_owned(),
             text: text.to_owned(),
         });
+    }
+
+    /// Notes that the components recorded since there were `first` of them
+    /// were read for the instances `readers`, unless a narrower read said so.
+    pub(super) fn read_components_in(&self, first: usize, readers: &[InstanceId]) {
+        for component in self.virtual_components.borrow_mut().iter_mut().skip(first) {
+            if component.readers.is_empty() {
+                component.readers = readers.to_vec();
+            }
+        }
     }
 
     /// Reports each component of a virtual interface used where the standard
@@ -71,17 +91,17 @@ impl Builder {
     /// depends on what a procedure calls, wherever that is declared.
     pub(super) fn report_virtual_components(&mut self) {
         for component in self.virtual_components.take() {
+            let Some(used_in) = self.non_procedural_context(&component) else {
+                continue;
+            };
             let VirtualComponent {
                 file,
                 node,
-                signal,
                 name,
                 text,
+                ..
             } = component;
             let range = node.text_range();
-            let Some(used_in) = self.non_procedural_context(file, range, signal) else {
-                continue;
-            };
             let message = format!(
                 "`{name}` is reached through a virtual interface, whose components shall not be used in {used_in} (§25.9) ({text})"
             );
@@ -138,26 +158,24 @@ impl Builder {
         )
     }
 
-    /// What the text at `range` is part of, when that is a continuous
+    /// What the name of `component` is part of, when that is a continuous
     /// assignment, a net declaration assignment (§10.3) and a port or gate
     /// terminal connection included, a procedural continuous assignment
     /// (§10.6), or a sensitivity list. An explicit event control is checked
     /// here when it introduces an `always` procedure.
     ///
-    /// The list of `@*` includes nets and variables the statement reads,
-    /// as indicated by `signal`. It excludes reads confined to a `wait`
+    /// The list of `@*` includes nets and variables the statement reads. It
+    /// excludes a query of a fixed-size type (§20.6, §20.7), reads confined to a `wait`
     /// condition or an event control. A destination, including an output
     /// argument (§13.5.1), contributes the reads in its indices (§9.4.2.2).
     ///
     /// The list of `always_comb` and `always_latch` is moreover without what
     /// the procedure writes, anywhere in it or in a function it calls, and
     /// holds what such a function reads (§9.2.2.2.1, §9.2.2.3).
-    fn non_procedural_context(
-        &self,
-        file: FileId,
-        range: TextRange,
-        signal: bool,
-    ) -> Option<&'static str> {
+    fn non_procedural_context(&self, component: &VirtualComponent) -> Option<&'static str> {
+        let (file, signal) = (component.file, component.signal);
+        let range = component.node.text_range();
+        let readers = &component.readers;
         let holds = |node: &SyntaxNode| {
             let outer = node.text_range();
             outer.start <= range.start && range.end <= outer.end
@@ -169,6 +187,8 @@ impl Builder {
         // occurrence only designates a destination.
         let mut implicit = false;
         let mut target = false;
+        // The operand of the innermost array or bit query around the text.
+        let mut queried = None;
         // The `always_comb` or `always_latch` around the text, and the nodes
         // the text is part of.
         let mut inferred = None;
@@ -197,8 +217,10 @@ impl Builder {
                 // The remaining procedural assignment forms release or
                 // deassign their destination without reading it (§10.6).
                 (NONBLOCKING_ASSIGN | PROCD_ASSIGN, LVALUE) => target = true,
-                (CALL | MEMBER_EXPR, ARG_LIST) if signal => {
-                    target = self.output_actual(file, &node, &child, range);
+                (CALL | MEMBER_EXPR | NEW_EXPR, ARG_LIST) if signal => {
+                    target = self.output_actual(file, &node, &child, range, readers);
+                    let operand = query::operand(&node, &child);
+                    queried = operand.filter(|operand| holds(operand)).or(queried);
                 }
                 (_, SELECT) => target = false,
                 // The value of a net, not its dimensions before the `=`.
@@ -231,6 +253,11 @@ impl Builder {
         }
         ancestors.push(node);
         let read = written::read_expression(&ancestors);
+        if queried.is_some_and(|operand| {
+            self.only_typed_by(component.member, &operand, &ancestors, range)
+        }) {
+            return None;
+        }
         let listed = implicit
             && !target
             && !inferred.zip(read).is_some_and(|(procedure, read)| {

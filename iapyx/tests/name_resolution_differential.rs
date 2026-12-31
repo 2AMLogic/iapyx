@@ -15997,6 +15997,45 @@ fn wildcard_controls_exclude_procedural_destinations() {
 }
 
 #[test]
+fn wildcard_controls_read_no_constructor_output_and_no_fixed_size_query() {
+    let constructed = |control: &str| {
+        format!(
+            "interface bus; logic data; logic [3:0] payload; logic ready; endinterface\n\
+             class Box; function new(output logic dst, input logic src); dst = src; endfunction endclass\n\
+             module top; bus b(); virtual bus vif = b; Box obj; int width;\n\
+             {control} @* begin obj = new(vif.data, vif.ready); width = $bits(vif.payload); end\n\
+             endmodule\n"
+        )
+    };
+    let instances = "interface bus; logic data; endinterface\n\
+        module writer; bus backing(); virtual bus h = backing; task t(output logic x); x = 1; endtask endmodule\n\
+        module reader; bus h(); task t(input logic x); endtask endmodule\n\
+        module child; initial @* s.t(s.h.data); endmodule\n\
+        module a; writer s(); child c(); endmodule\n\
+        module b; reader s(); child c(); endmodule\n\
+        module top; a u(); b v(); endmodule\n";
+    check_typed(
+        "wildcard-constructor-query",
+        &[
+            Typed {
+                name: "only_the_constructor_input_is_read",
+                program: &constructed("initial"),
+                verilator: "Unsupported: Event control with implicit sensitivity (@*) in this context",
+                iverilog: "syntax error",
+                ours: &["`ready` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.ready)"],
+            },
+            Typed {
+                name: "each_instance_calls_its_own_task",
+                program: instances,
+                verilator: "Can't find varpin scope of 'data' in dotted signal: 's.h.data'",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+        ],
+    );
+}
+
+#[test]
 fn virtual_interface_disagreements_with_verilator_follow_the_standard() {
     // A virtual interface shall not be used as an interface item or as a
     // member of a union (§25.9), which Verilator 5.054 accepts. An alias of

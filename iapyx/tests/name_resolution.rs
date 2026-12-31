@@ -30752,6 +30752,91 @@ fn a_wildcard_event_control_uses_the_formal_at_each_call_site() {
 }
 
 #[test]
+fn a_wildcard_event_control_keeps_the_formal_and_actual_of_one_instance() {
+    // Each instance of `child` calls the `t` its own `s` names (§23.8), with
+    // the `h` of that `s`: virtual under `writer`, and not under `reader`.
+    let program = |written: &str, read: &str| {
+        format!(
+            "interface bus; logic data; endinterface\n\
+             module writer; bus backing(); virtual bus h = backing; task t({written} logic x); endtask endmodule\n\
+             module reader; bus h(); task t({read} logic x); endtask endmodule\n\
+             module child; initial @* s.t(s.h.data); endmodule\n\
+             module a; writer s(); child c(); endmodule\n\
+             module b; reader s(); child c(); endmodule\n\
+             module top; a u(); b v(); endmodule\n"
+        )
+    };
+    clean(&resolve(&program("output", "input")));
+    one_error_at(
+        &program("input", "output"),
+        4,
+        "data",
+        &[in_a_sensitivity_list("data", "s.h.data")],
+    );
+}
+
+#[test]
+fn a_wildcard_event_control_checks_the_formals_of_a_constructor() {
+    // Both spellings call one constructor (§8.7), whose `output` argument
+    // only copies out (§13.5.1).
+    for constructor in ["new", "Box::new"] {
+        let top = |arguments: &str| {
+            format!(
+                "interface bus; logic data, ready; endinterface\n\
+                 class Box; function new(output logic dst, input logic src); dst = src; endfunction endclass\n\
+                 module top; virtual bus vif; Box obj; logic d;\n\
+                 initial @* obj = {constructor}({arguments});\nendmodule\n"
+            )
+        };
+        clean(&resolve(&top("vif.data, d")));
+        one_error_at(
+            &top("vif.data, vif.ready"),
+            4,
+            "ready",
+            &[in_a_sensitivity_list("ready", "vif.ready")],
+        );
+    }
+}
+
+#[test]
+fn a_wildcard_event_control_reads_no_value_for_a_query_of_a_fixed_size() {
+    // The size of a fixed-size type does not depend on its value (§20.6.2,
+    // §20.7), so only `ready` is in the list.
+    let top = |statement: &str| {
+        format!(
+            "interface bus; logic ready; logic [3:0] payload; logic [3:0] words [2];\n\
+             struct {{ logic a; logic [1:0] b; }} pair; string text; int queue[$]; endinterface\n\
+             module top; virtual bus vif; int width;\n\
+             initial @* {statement}\nendmodule\n"
+        )
+    };
+    for query in [
+        "$bits(vif.payload)",
+        "$bits((vif.payload + 1'b1))",
+        "$bits(vif.words)",
+        "$size(vif.words, 1)",
+        "$bits(vif.pair)",
+        "$bits(vif.queue[0])",
+    ] {
+        clean(&resolve(&top(&format!("width = {query};"))));
+        one_error_at(
+            &top(&format!("width = {query} + vif.ready;")),
+            4,
+            "ready",
+            &[in_a_sensitivity_list("ready", "vif.ready")],
+        );
+    }
+    for (query, member) in [("$bits(vif.text)", "text"), ("$size(vif.queue)", "queue")] {
+        one_error_at(
+            &top(&format!("width = {query};")),
+            4,
+            member,
+            &[in_a_sensitivity_list(member, &format!("vif.{member}"))],
+        );
+    }
+}
+
+#[test]
 fn a_wildcard_event_control_excludes_release_and_deassign_destinations() {
     for operation in ["release", "deassign"] {
         let top = |read: &str| {

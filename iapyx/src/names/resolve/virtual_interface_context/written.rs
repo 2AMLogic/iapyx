@@ -28,13 +28,13 @@ use super::super::{
     constant_cast_operand, exported, lookup, method_arguments, source_loc, Builder, MethodArgument,
 };
 use super::has_token;
-use crate::names::{path, FileId, ScopeId, ScopeKind, SymbolId, SymbolKind, Target};
+use crate::names::{path, FileId, InstanceId, ScopeId, ScopeKind, SymbolId, SymbolKind, Target};
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode};
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::SyntaxKind::{
     KW_always_comb, KW_always_latch, ALWAYS, ARG, ARG_LIST, CALL, CAST_EXPR, COLON, DASH_COLON,
-    DOT, EXPR, LBRACKET, LVALUE, MEMBER_EXPR, NAME, PAREN_EXPR, PATH_EXPR, PATH_NAME, PLUS_COLON,
-    RBRACKET, SELECT, SELECT_EXPR, TASK_ENABLE,
+    DOT, EXPR, LBRACKET, LVALUE, MEMBER_EXPR, NAME, NEW_EXPR, PAREN_EXPR, PATH_EXPR, PATH_NAME,
+    PLUS_COLON, RBRACKET, SELECT, SELECT_EXPR, TASK_ENABLE,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -54,8 +54,10 @@ struct InferredProcedure {
     reach: Reach,
 }
 
-/// The tasks or functions a name denotes across its instances.
-type Callees = BTreeMap<crate::design::Loc, Vec<SymbolId>>;
+/// The tasks or functions a call denotes, each with the instance it denotes
+/// it in; `None` when the name is the same in every instance.
+pub(in crate::names) type Callees =
+    BTreeMap<crate::design::Loc, Vec<(Option<InstanceId>, SymbolId)>>;
 
 pub(in crate::names) struct SensitivityLists {
     callees: Callees,
@@ -155,11 +157,14 @@ impl Builder {
     fn callees(&self) -> Callees {
         let mut callees = Callees::new();
         for reference in &self.references {
-            for target in reference
-                .target
-                .into_iter()
-                .chain(reference.sites.iter().filter_map(|site| site.target))
-            {
+            // The first site repeats `target`.
+            let once = reference.target.filter(|_| reference.sites.is_empty());
+            for (instance, target) in once.map(|target| (None, target)).into_iter().chain(
+                reference
+                    .sites
+                    .iter()
+                    .filter_map(|site| Some((Some(site.instance), site.target?))),
+            ) {
                 let (Target::Symbol(symbol) | Target::Member(symbol)) = target else {
                     continue;
                 };
@@ -167,8 +172,8 @@ impl Builder {
                     let found = callees
                         .entry(source_loc(reference.file, &reference.node))
                         .or_default();
-                    if !found.contains(&symbol) {
-                        found.push(symbol);
+                    if !found.contains(&(instance, symbol)) {
+                        found.push((instance, symbol));
                     }
                 }
             }
@@ -176,25 +181,34 @@ impl Builder {
         callees
     }
 
-    /// An output argument only copies out (§13.5.1). If the call binds to
-    /// different declarations, an input or inout at any site is a read.
+    /// An output argument only copies out (§13.5.1). The formal is that of
+    /// the call in the instances `readers` that read the argument; an input
+    /// or inout in any of them is a read. A `new` calls the constructor of
+    /// the class it constructs (§8.7).
     pub(super) fn output_actual(
         &self,
         file: FileId,
         call: &SyntaxNode,
         arguments: &SyntaxNode,
         component: TextRange,
+        readers: &[InstanceId],
     ) -> bool {
-        let callee = if call.kind() == MEMBER_EXPR {
-            PATH_NAME
-        } else {
-            PATH_EXPR
+        let targets = match call.kind() {
+            NEW_EXPR => self.constructors.get(&source_loc(file, call)),
+            kind => {
+                let callee = if kind == MEMBER_EXPR {
+                    PATH_NAME
+                } else {
+                    PATH_EXPR
+                };
+                call.child_node(callee).and_then(|node| {
+                    self.sensitivity_lists()
+                        .callees
+                        .get(&source_loc(file, &node))
+                })
+            }
         };
-        let Some(targets) = call.child_node(callee).and_then(|node| {
-            self.sensitivity_lists()
-                .callees
-                .get(&source_loc(file, &node))
-        }) else {
+        let Some(targets) = targets else {
             return false;
         };
         let Some((position, argument)) =
@@ -202,11 +216,18 @@ impl Builder {
         else {
             return false;
         };
-        targets.iter().all(|&target| {
-            let formals = method_arguments(&self.symbols[target].node);
-            formal_of(&formals, position, &argument)
-                .is_some_and(|at| formals[at].direction == "output")
-        })
+        let mut read_in = targets
+            .iter()
+            .filter(|(instance, _)| {
+                readers.is_empty() || instance.is_none_or(|instance| readers.contains(&instance))
+            })
+            .peekable();
+        read_in.peek().is_some()
+            && read_in.all(|&(_, target)| {
+                let formals = method_arguments(&self.symbols[target].node);
+                formal_of(&formals, position, &argument)
+                    .is_some_and(|at| formals[at].direction == "output")
+            })
     }
 
     /// Whether `procedure` writes all of what `read`, an expression, reads
@@ -330,6 +351,7 @@ impl Builder {
                 let Some(&subprogram) = callees
                     .get(&source_loc(file, &call.callee))
                     .and_then(|targets| targets.first())
+                    .map(|(_, target)| target)
                 else {
                     continue;
                 };
