@@ -38986,6 +38986,9 @@ const NONMATCHING: &[(&str, &str)] = &[
     ("int a[*]", "int a[int]"),
     ("int a[string][2]", "int a[string][3]"),
     ("int a[4294967297:4294967297]", "int a[1:1]"),
+    ("int a[(4294967297):(4294967297)]", "int a[1:1]"),
+    // A cast to `int` is 32 bits wide in every scale of time.
+    ("int a[$bits(int'(1ns))]", "int a[31]"),
 ];
 
 /// Pairs that match though they are written differently.
@@ -39010,6 +39013,12 @@ const MATCHING: &[(&str, &str)] = &[
     ("int a[string][2+2]", "int a[string][4]"),
     ("int a[*]", "int a[*]"),
     ("int a[$:W]", "int a[$]"),
+    (
+        "int a[4294967297:4294967297]",
+        "int a[(4294967297):((4294967297))]",
+    ),
+    ("int a[-4294967297:0]", "int a[(-(4294967297)):0]"),
+    ("int a[$bits(int'(1ns))]", "int a[32]"),
     // `var` declares a new argument, `logic` when it writes no type.
     ("int b, logic a", "int b, var a"),
     // A named type or bound needs its declaration scope.
@@ -39054,6 +39063,12 @@ fn a_built_in_argument_type_matches_the_prototype() {
         "module top; timeunit 1ps; timeprecision 1ps;\n\
          class C; extern function void f(int a[int'(1ns)]); endclass\n\
          function void C::f(int a[1000]); endfunction endmodule\n",
+    ));
+    // `%0t` writes 1 in this module's scale and 1000 in the default one.
+    clean(&resolve(
+        "module top; timeunit 1ns; timeprecision 1ns;\n\
+         class C; extern function void f(int a[1 + ($sformatf(\"%0t\", 1) == \"1\")]); endclass\n\
+         function void C::f(int a[2]); endfunction endmodule\n",
     ));
 }
 

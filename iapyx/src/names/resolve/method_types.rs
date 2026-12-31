@@ -5,11 +5,13 @@
 //! from the header alone. Other types wait for their declaration scope.
 
 use super::*;
+use crate::design::TimeScale;
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, Range, RealType, VectorType,
 };
-use crate::typing::{Diagnostics, Evaluator, MapScope};
+use crate::typing::{Binding, Diagnostics, Evaluator, Resolver};
 use iapyx_value::Sign;
+use std::cell::Cell;
 
 /// A type as written, and what it is matched by.
 #[derive(Clone)]
@@ -28,21 +30,34 @@ impl Written {
     }
 }
 
+/// The scope a header is read in: no names, and a record of whether the
+/// reading asked for the scale of time, which only the declaring scope has.
+#[derive(Default)]
+struct HeaderScope {
+    time_scale_read: Cell<bool>,
+}
+
+impl Resolver for HeaderScope {
+    fn lookup(&self, _path: &[&str]) -> Option<Binding> {
+        None
+    }
+
+    fn time_scale(&self) -> TimeScale {
+        self.time_scale_read.set(true);
+        TimeScale::DEFAULT
+    }
+}
+
 /// Read a dimension without assuming values for names or a time scale for
 /// the declaring scope. An incomplete evaluation cannot establish a mismatch.
 fn dimension<T>(
     node: &SyntaxNode,
     read: impl FnOnce(&mut Evaluator<'_>, &SyntaxNode) -> Option<T>,
 ) -> Option<T> {
-    if node
-        .descendant_tokens()
-        .any(|token| token.kind() == TIME_UNIT)
-    {
-        return None;
-    }
-    let scope = MapScope::new();
+    let scope = HeaderScope::default();
     let mut diagnostics = Diagnostics::new();
-    read(&mut Evaluator::new(&scope, &mut diagnostics), node).filter(|_| diagnostics.is_empty())
+    let value = read(&mut Evaluator::new(&scope, &mut diagnostics), node);
+    value.filter(|_| diagnostics.is_empty() && !scope.time_scale_read.get())
 }
 
 fn unpacked(node: &SyntaxNode) -> Option<ArrayDimension> {

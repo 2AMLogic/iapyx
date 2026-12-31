@@ -708,7 +708,7 @@ impl Evaluator<'_> {
     fn eval_node(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         let kind = ast::expr_kind(node.clone());
         match &kind {
-            Some(ExprKind::Number(number)) => self.number(number, ctx),
+            Some(ExprKind::Number(number)) => self.number(number, ctx, want),
             // `$root.top.a` is a name, not a call of a system function.
             Some(ExprKind::Path(path))
                 if path.is_system()
@@ -1064,7 +1064,7 @@ impl Evaluator<'_> {
         )
     }
 
-    fn number(&mut self, number: &ast::Number, ctx: Context) -> Evaluated {
+    fn number(&mut self, number: &ast::Number, ctx: Context, want: bool) -> Evaluated {
         let node = number.syntax();
         let unbased = node
             .first_token()
@@ -1073,7 +1073,7 @@ impl Evaluator<'_> {
             return self.unbased(node, ctx);
         }
         if number.is_time_literal() {
-            return self.time_literal(number);
+            return self.time_literal(number, want);
         }
         if number.is_real() {
             let text = node.first_token_text().unwrap_or_default();
@@ -1119,7 +1119,7 @@ impl Evaluator<'_> {
 
     /// A time literal `10ns`: a realtime, in the unit of the scope's scale of
     /// time and rounded to its precision (IEEE 1800-2017 §5.8).
-    fn time_literal(&mut self, number: &ast::Number) -> Evaluated {
+    fn time_literal(&mut self, number: &ast::Number, want: bool) -> Evaluated {
         let node = number.syntax();
         let Some(unit_text) = number.time_unit() else {
             return self.error(node.text_range(), "the time literal has no unit");
@@ -1137,8 +1137,9 @@ impl Evaluator<'_> {
         // A time literal is a realtime value in the unit of the scope, rounded
         // to its precision (IEEE 1800-2017 §5.8): `time` and integer targets
         // round it again when they take it.
-        let value = self.time_scale().in_unit(amount, unit);
-        Evaluated::new(DataType::realtime(), Some(Value::Real(value)))
+        // Typing the literal alone does not depend on the scale.
+        let value = want.then(|| Value::Real(self.time_scale().in_unit(amount, unit)));
+        Evaluated::new(DataType::realtime(), value)
     }
 
     /// A string literal: an unsigned constant of eight bits a character,

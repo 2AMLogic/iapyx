@@ -953,12 +953,10 @@ impl Evaluator<'_> {
     /// Direct decimal bounds use the full design index, as in elaboration.
     /// Operators inside a bound keep their ordinary expression sizing.
     fn dimension_bound(&mut self, expr: &SyntaxNode) -> Index {
-        if let Unwrapped::Node(node) = Self::unwrap(expr) {
-            if let Some(wide) = literal::decimal_index(&node) {
-                return Index::Known {
-                    number: wide.into(),
-                };
-            }
+        if let Some(wide) = literal::decimal_index(expr) {
+            return Index::Known {
+                number: wide.into(),
+            };
         }
         self.index(expr)
     }
