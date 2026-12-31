@@ -647,6 +647,26 @@ pub(in crate::names::resolve) fn arguments_with_directions(
         .map(|(_, argument)| argument)
 }
 
+/// The default expressions that stand for the actuals a call omits, of the
+/// formals with one of the requested directions (§13.5.3). Each is written
+/// in the declaration of `subprogram`, not at the call. A call written
+/// without an argument list omits them all.
+pub(in crate::names::resolve) fn defaults_with_directions(
+    subprogram: &SyntaxNode,
+    arguments: Option<&SyntaxNode>,
+    directions: &'static [&str],
+) -> impl Iterator<Item = SyntaxNode> + use<> {
+    let formals = method_arguments(subprogram);
+    let supplied = supplied_formals(&formals, arguments);
+    formals
+        .into_iter()
+        .enumerate()
+        .filter(move |(position, formal)| {
+            directions.contains(&formal.direction) && !supplied.contains(position)
+        })
+        .filter_map(|(_, formal)| formal.default)
+}
+
 /// The names the assignments under `node` write; the names in the indices of
 /// their targets are read.
 fn written_names(node: &SyntaxNode, target: bool, names: &mut Vec<SyntaxNode>) {

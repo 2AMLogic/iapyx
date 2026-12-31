@@ -8,7 +8,7 @@
 mod query;
 mod written;
 
-pub(super) use written::arguments_with_directions;
+pub(super) use written::{arguments_with_directions, defaults_with_directions};
 pub(in crate::names) use written::{Callees as SubprogramCalls, SensitivityLists};
 
 /// A component reached through a virtual interface, and where it is named.
