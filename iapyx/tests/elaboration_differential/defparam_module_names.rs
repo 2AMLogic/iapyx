@@ -80,6 +80,12 @@ fn a_module_name_in_a_defparam_is_unindexed_and_only_searched_upward() {
             "instance top.middle.u never declared",
         ),
         (
+            "wire \\middle ; ",
+            "middle.u.N",
+            7,
+            "instance middle.u never declared",
+        ),
+        (
             "empty_scope middle[1:0](); ",
             "middle.u.N",
             7,

@@ -190,8 +190,7 @@ pub struct Scope {
     pub specparams: Vec<Specparam>,
     /// The genvars declared directly in this scope.
     pub genvars: Vec<String>,
-    /// The names the scope's own items declare: variables, nets, events,
-    /// parameters, genvars and ports.
+    /// Names declared directly in this scope, stored by their identifier keys.
     pub declared_names: std::collections::HashSet<String>,
     /// The processes (`initial`, `always`, `final`) declared directly in
     /// this scope, their nodes.
