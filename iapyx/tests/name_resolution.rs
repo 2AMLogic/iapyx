@@ -38957,6 +38957,161 @@ fn a_virtual_method_override_matches_the_method_it_overrides() {
     )));
 }
 
+/// Pairs of an argument type of a prototype and a different one that does
+/// not match it (§6.22.1).
+const NONMATCHING: &[(&str, &str)] = &[
+    ("int a", "byte a"),
+    ("int a", "integer a"),
+    ("int a", "int unsigned a"),
+    ("int a", "bit [31:0] a"),
+    ("bit [7:0] a", "logic [7:0] a"),
+    ("logic [7:0] a", "logic [3:0] a"),
+    ("byte a", "bit signed [0:7] a"),
+    ("logic a", "logic [0:0] a"),
+    ("real a", "shortreal a"),
+    ("string a", "int a"),
+    ("int a[4]", "int a[]"),
+    ("int a[4]", "int a[3:0]"),
+    ("int a[]", "int a[$]"),
+    ("int a", "int a[1]"),
+    ("event a", "int a"),
+    ("logic [4'h7:0] a", "logic [3:0] a"),
+    ("int a[$:3]", "int a[]"),
+    ("byte a[$:3]", "int a[$:3]"),
+];
+
+/// Pairs that match though they are written differently.
+const MATCHING: &[(&str, &str)] = &[
+    ("int a", "bit signed [31:0] a"),
+    ("integer a", "logic signed [31:0] a"),
+    ("time a", "logic [63:0] a"),
+    ("byte a", "byte signed a"),
+    ("logic [7:0] a", "reg [7:0] a"),
+    ("real a", "realtime a"),
+    ("logic a", "a"),
+    ("logic [1:0] a", "[1:0] a"),
+    ("int a[4]", "int a[0:3]"),
+    ("event a", "input event a"),
+    ("logic [4'h7:0] a", "logic [7:0] a"),
+    ("int a[3'd4]", "int a[0:3]"),
+    ("int a[$:3]", "int a[$]"),
+    // `var` declares a new argument, `logic` when it writes no type.
+    ("int b, logic a", "int b, var a"),
+    // A named type and a bound that is no literal are not read.
+    ("int a", "T a"),
+    ("int a", "bit [W-1:0] a"),
+];
+
+#[test]
+fn a_built_in_argument_type_matches_the_prototype() {
+    let programs = |given: &str, declared: &str| {
+        [
+            (
+                overriding(
+                    &format!("virtual function void f({given}); endfunction"),
+                    &format!("function void f({declared}); endfunction"),
+                ),
+                2,
+                "f(",
+            ),
+            (
+                format!(
+                    "class C; extern function void f({given});\nendclass function void C::f({declared}); endfunction\nmodule top; endmodule\n"
+                ),
+                2,
+                "C::f",
+            ),
+        ]
+    };
+    let prelude = "typedef int T; parameter W = 32;\n";
+    for (given, declared) in NONMATCHING {
+        for (program, line, site) in programs(given, declared) {
+            one_error_at(&program, line, site, &["argument `a`".to_owned()]);
+        }
+    }
+    for (given, declared) in MATCHING {
+        for (program, _, _) in programs(given, declared) {
+            clean(&resolve(&format!("{prelude}{program}")));
+        }
+    }
+}
+
+#[test]
+fn a_port_with_no_type_takes_the_type_the_header_gives_it() {
+    let program = |derived: &str| {
+        overriding(
+            "virtual function void f(int a, int b, output logic c); endfunction",
+            derived,
+        )
+    };
+    clean(&resolve(&program(
+        "function void f(int a, b, output c); endfunction",
+    )));
+    one_error_at(
+        &program("function void f(int a, input b, output c); endfunction"),
+        2,
+        "f(",
+        &["argument `b` of type `logic`".to_owned()],
+    );
+    // Each name of a declaration in the body has its type.
+    one_error_at(
+        "class C; extern function void f(int a, byte b);\nendclass function void C::f; input int a, b; endfunction\nmodule top; endmodule\n",
+        2,
+        "C::f",
+        &["argument `b` of type `int`".to_owned()],
+    );
+    clean(&resolve(
+        "class C; extern function void f(int a, int b);\nendclass function void C::f; input int a, b; endfunction\nmodule top; endmodule\n",
+    ));
+    // A later declaration may complete a port the body declares.
+    clean(&resolve(&program(
+        "function void f; input a; input b; output c; endfunction",
+    )));
+}
+
+#[test]
+fn a_built_in_return_type_matches_the_prototype() {
+    one_error_at(
+        &overriding(
+            "virtual function int f(); return 0; endfunction",
+            "function byte f(); return 0; endfunction",
+        ),
+        2,
+        "f(",
+        &["returns `byte` where the method it overrides returns `int`".to_owned()],
+    );
+    one_error_at(
+        "class C; extern function f();\nendclass function int C::f(); return 0; endfunction\nmodule top; endmodule\n",
+        2,
+        "C::f",
+        &["the return type `int` where the prototype of `f` declares `logic`".to_owned()],
+    );
+    clean(&resolve(&overriding(
+        "virtual function int f(); return 0; endfunction",
+        "function bit signed [31:0] f(); return 0; endfunction",
+    )));
+    one_error_at(
+        "class C; extern function void f();\nendclass function logic C::f(); return 0; endfunction\nmodule top; endmodule\n",
+        2,
+        "C::f",
+        &["the return type `logic` where the prototype of `f` declares `void`".to_owned()],
+    );
+    one_error_at(
+        &overriding(
+            "virtual function void f(); endfunction",
+            "function int f(); return 0; endfunction",
+        ),
+        2,
+        "f(",
+        &["returns `int` where the method it overrides returns `void`".to_owned()],
+    );
+    // A class return type may be a derived one, and is not compared.
+    clean(&resolve(&overriding(
+        "virtual function B f(); return null; endfunction",
+        "function C f(); return null; endfunction",
+    )));
+}
+
 #[test]
 fn only_a_virtual_method_is_held_to_its_overrides() {
     for base in [

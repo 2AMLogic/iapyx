@@ -9,6 +9,7 @@
 //! object, whether it can be written and what type it has, wait with it.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::ops::Range;
 
 use iapyx_syntax::ast::{self, AstNode, Item};
@@ -1186,43 +1187,17 @@ impl Elaborator<'_> {
         ) else {
             return;
         };
-        let id = match target {
-            Target::Node(Node::Scope(scope)) => match tree.subroutines.get(&scope) {
-                Some(&id) => id,
-                None => {
-                    let (what, _) = self.called_node(tree, Node::Scope(scope));
-                    self.error(
-                        Code::Undeclared,
-                        loc,
-                        format!("`{name}` names a {what} and cannot be called"),
-                    );
-                    return;
-                }
-            },
-            Target::Node(Node::Instance(_)) => {
-                self.error(
-                    Code::Undeclared,
-                    loc,
-                    format!("`{name}` names an instance and cannot be called"),
-                );
-                return;
+        let message = match target {
+            Target::Node(Node::Scope(scope)) if let Some(&id) = tree.subroutines.get(&scope) => {
+                return self.bind_held_call(id, &name, held, expr);
             }
-            target @ (Target::Node(Node::Clocking(_)) | Target::Clockvar(_)) => {
-                let what = self.called_target(tree, &target);
-                self.error(
-                    Code::Undeclared,
-                    loc,
-                    format!("`{name}` names {what} and cannot be called"),
-                );
-                return;
-            }
-            Target::Object(object) => {
-                let message = self.object_not_callable(object, &name);
-                self.error(Code::Undeclared, loc, message);
-                return;
+            Target::Object(object) => self.object_not_callable(object, &name),
+            target => {
+                let what = self.target_description(tree, target);
+                format!("`{name}` names {what} and cannot be called")
             }
         };
-        self.bind_held_call(id, &name, held, expr);
+        self.error(Code::Undeclared, loc, message);
     }
 
     /// A `disable` through a hierarchy, of a task by its name, or of a
@@ -1260,52 +1235,27 @@ impl Elaborator<'_> {
             return;
         };
         let found = match target {
-            Target::Node(Node::Scope(scope)) => {
-                if let Some(&id) = tree.subroutines.get(&scope) {
-                    let subroutine = self.design().subroutine(id);
-                    if subroutine.kind != SubroutineKind::Task {
-                        self.error(
-                            Code::Undeclared,
-                            loc,
-                            format!(
-                                "`{name}` names a function and cannot be disabled (IEEE 1800 \
-                                 §9.6.2)"
-                            ),
-                        );
-                        return;
-                    }
-                    let Some(body) = subroutine.body else {
-                        return;
-                    };
-                    body
-                } else if let Some(&block) = self.block_statements.get(&scope) {
-                    block
-                } else {
-                    let (what, _) = self.called_node(tree, Node::Scope(scope));
+            Target::Node(Node::Scope(scope)) if let Some(&id) = tree.subroutines.get(&scope) => {
+                let subroutine = self.design().subroutine(id);
+                if subroutine.kind != SubroutineKind::Task {
                     self.error(
                         Code::Undeclared,
                         loc,
-                        format!("`{name}` names a {what} and cannot be disabled"),
+                        format!(
+                            "`{name}` names a function and cannot be disabled (IEEE 1800 §9.6.2)"
+                        ),
                     );
                     return;
                 }
+                let Some(body) = subroutine.body else {
+                    return;
+                };
+                body
             }
-            Target::Node(Node::Instance(_)) => {
-                self.error(
-                    Code::Undeclared,
-                    loc,
-                    format!("`{name}` names an instance and cannot be disabled"),
-                );
-                return;
-            }
-            target @ (Target::Node(Node::Clocking(_)) | Target::Clockvar(_)) => {
-                let what = self.called_target(tree, &target);
-                self.error(
-                    Code::Undeclared,
-                    loc,
-                    format!("`{name}` names {what} and cannot be disabled"),
-                );
-                return;
+            Target::Node(Node::Scope(scope))
+                if let Some(&block) = self.block_statements.get(&scope) =>
+            {
+                block
             }
             Target::Object(object) => {
                 let declared = self.design().object(object).loc;
@@ -1316,6 +1266,15 @@ impl Elaborator<'_> {
                         format!("`{name}` does not name a block or a task for `disable`"),
                     )
                     .with_note(declared, "declared here"),
+                );
+                return;
+            }
+            target => {
+                let what = self.target_description(tree, target);
+                self.error(
+                    Code::Undeclared,
+                    loc,
+                    format!("`{name}` names {what} and cannot be disabled"),
                 );
                 return;
             }
@@ -1368,11 +1327,7 @@ impl Elaborator<'_> {
                 .selects
                 .get(usize::from(reference.index.is_some()))
             {
-                let the = match node {
-                    Node::Instance(_) => "an instance".to_owned(),
-                    Node::Scope(_) => format!("a {}", self.called_node(tree, node).0),
-                    Node::Clocking(_) => "a clocking block".to_owned(),
-                };
+                let the = self.target_description(tree, Target::Node(node));
                 self.error(
                     Code::Undeclared,
                     reference.select_loc(select),
@@ -1398,11 +1353,7 @@ impl Elaborator<'_> {
             }
             return;
         }
-        let the = match node {
-            Node::Instance(_) => "an instance".to_owned(),
-            Node::Scope(_) => format!("a {}", self.called_node(tree, node).0),
-            Node::Clocking(_) => "a clocking block".to_owned(),
-        };
+        let the = self.target_description(tree, Target::Node(node));
         self.error(
             Code::Undeclared,
             loc,
@@ -1418,8 +1369,8 @@ impl Elaborator<'_> {
     fn clocking_block_named(&mut self, tree: &Tree, reference: &Reference, block: ClockingId) {
         let loc = self.design().expr(reference.expr).loc;
         let name = reference_text(reference.root, &reference.segments);
+        let what = self.target_description(tree, Target::Node(Node::Clocking(block)));
         let Some(event) = reference.event else {
-            let what = self.called_node(tree, Node::Clocking(block)).0;
             self.error(
                 Code::Undeclared,
                 loc,
@@ -1431,7 +1382,7 @@ impl Elaborator<'_> {
             self.error(
                 Code::Undeclared,
                 reference.select_loc(select),
-                format!("`{name}` names a clocking block, and a select of it names no variable"),
+                format!("`{name}` names {what}, and a select of it names no variable"),
             );
             return;
         }
@@ -1440,8 +1391,7 @@ impl Elaborator<'_> {
                 Code::EventControl,
                 loc,
                 format!(
-                    "`{}` requires an integral expression, and `{name}` names a clocking block \
-                     (IEEE 1800 §9.4.2)",
+                    "`{}` requires an integral expression, and `{name}` names {what} (IEEE 1800 §9.4.2)",
                     edge.keyword()
                 ),
             );
@@ -1882,10 +1832,7 @@ impl Elaborator<'_> {
                         Some(genvar @ NonValueName::Genvar) => {
                             self.value_error(genvar, &segment.name)
                         }
-                        _ => {
-                            let (what, name) = self.called_node(tree, node);
-                            format!("the {what} `{name}` declares no `{}`", segment.name)
-                        }
+                        _ => self.missing_member(tree, node, &segment.name),
                     };
                     return Err(Miss::Fault(Diagnostic::error(
                         Code::Undeclared,
@@ -1931,20 +1878,31 @@ impl Elaborator<'_> {
         }
     }
 
-    /// What a diagnostic calls what a path leads to besides an object.
-    fn called_target(&self, tree: &Tree, target: &Target) -> &'static str {
-        match target {
-            Target::Node(node) => self.called_node(tree, *node).0,
-            Target::Clockvar(_) => "a signal of a clocking block",
-            Target::Object(_) => "an object",
+    fn scope_kind(&self, tree: &Tree, scope: ScopeId) -> &'static str {
+        match tree.subroutines.get(&scope) {
+            Some(&id) if self.design().subroutine(id).kind == SubroutineKind::Task => "task",
+            Some(_) => "function",
+            None if self.plan_scopes.contains_key(&scope) => "generate block",
+            None => "block",
         }
     }
 
-    /// What a diagnostic calls a node: a module by its definition's name, so
-    /// each instance of it reports the same, and a block by its own.
-    fn called_node(&self, tree: &Tree, node: Node) -> (&'static str, String) {
+    /// The kind of target with its indefinite article, as in `names an instance`.
+    fn target_description(&self, tree: &Tree, target: Target) -> impl fmt::Display {
+        let (article, kind) = match target {
+            Target::Node(Node::Instance(_)) => ("an", "instance"),
+            Target::Node(Node::Scope(scope)) => ("a", self.scope_kind(tree, scope)),
+            Target::Node(Node::Clocking(_)) => ("a", "clocking block"),
+            Target::Clockvar(_) => ("a", "signal of a clocking block"),
+            Target::Object(_) => ("an", "object"),
+        };
+        fmt::from_fn(move |f| write!(f, "{article} {kind}"))
+    }
+
+    /// Report an instance by its definition's name and a block by its own.
+    fn missing_member(&self, tree: &Tree, node: Node, member: &str) -> String {
         let design = self.design();
-        match node {
+        let (kind, name) = match node {
             Node::Instance(instance) => {
                 let def = design.def(design.instance(instance).def);
                 let what = match def.kind {
@@ -1954,31 +1912,19 @@ impl Elaborator<'_> {
                     DefKind::Gate(_) => "gate",
                     DefKind::Udp => "user-defined primitive",
                 };
-                (what, def.name.clone())
+                (what, def.name.as_str())
             }
             Node::Scope(scope) => {
-                let what = match tree.subroutines.get(&scope) {
-                    Some(&id) if design.subroutine(id).kind == SubroutineKind::Task => "task",
-                    Some(_) => "function",
-                    None if self.plan_scopes.contains_key(&scope) => "generate block",
-                    None => "block",
-                };
                 let name = &design.scope(scope).name;
                 let name = match path_segments(name).as_deref() {
-                    Some([segment]) => segment.identifier.to_owned(),
-                    _ => name.clone(),
+                    Some([segment]) => segment.identifier,
+                    _ => name,
                 };
-                (what, name)
+                (self.scope_kind(tree, scope), name)
             }
-            Node::Clocking(block) => (
-                "a clocking block",
-                design
-                    .clocking_block(block)
-                    .name
-                    .clone()
-                    .unwrap_or_default(),
-            ),
-        }
+            Node::Clocking(_) => unreachable!("clockvar_of reports missing clocking signals"),
+        };
+        format!("the {kind} `{name}` declares no `{member}`")
     }
 
     // ---- what elaboration did not read ----------------------------------
