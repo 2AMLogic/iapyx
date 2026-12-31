@@ -1089,8 +1089,9 @@ impl fmt::Display for DataType {
             Self::Array(array) => {
                 // The standard's spelling of a data type without a name:
                 // `int $ [2:0]`, the `$` standing where a name would.
-                write!(f, "{} $", array.element)?;
-                for dim in &array.dims {
+                let (dimensions, element) = array.shape();
+                write!(f, "{element} $")?;
+                for dim in dimensions {
                     write!(f, " {dim}")?;
                 }
                 Ok(())

@@ -94,7 +94,13 @@ call. An invalid bound is diagnosed where it appears.
 The operand and the members are read as elements, nodes or string-literal
 tokens, since the parser wraps a literal operand in no node. `$bits` of a
 value of the string type reads the value, 8 for each of its characters
-(§20.6); the type alone has no size.
+(§20.6); the type alone has no size. `$typename` returns the resolved
+type's name as a string (§20.6.1). Its operand can be a data type or an
+expression, including a variable whose value is known only at run time.
+In a process call, a written type must also have an elaborated design
+representation. For example, a parameter can query an inline struct, while
+a process call with that type reports the unsupported operand
+(see [elaboration coverage](elaboration-coverage.md)).
 
 Three things the differential run settled, and the code follows:
 

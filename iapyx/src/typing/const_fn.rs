@@ -45,7 +45,7 @@ use crate::typing::methods::{
 };
 use crate::typing::operators::Operand;
 use crate::typing::scope::{identifier_key, Binding, ConstantName, FunctionScope, Resolver};
-use crate::typing::system::{constant_function, is_size_query};
+use crate::typing::system::{constant_function, queries_type};
 use crate::typing::value::Value;
 
 /// A call of a method that writes a dynamic array or a queue in a constant
@@ -1003,14 +1003,14 @@ impl<'a> Evaluator<'a> {
                             // A query reads types alone, except that the
                             // size of a string or a dynamically sized value
                             // is that of its value (§20.6.2, §20.7).
-                            if name == "typename" || (name != "clog2" && is_size_query(name)) {
+                            if queries_type(name) {
                                 follows = false;
                                 let args = call
                                     .args()
                                     .into_iter()
                                     .flat_map(|list| list.syntax().child_nodes(ARG))
                                     .flat_map(|arg| ast::exprs(&arg).collect::<Vec<_>>());
-                                if follows_calls {
+                                if follows_calls && name != "typename" {
                                     for arg in args {
                                         let ty = self.type_query_operand(&arg).ty;
                                         let sized_by_value = match &ty {
@@ -6490,7 +6490,7 @@ fn dotted_name(node: &SyntaxNode) -> Option<SyntaxNode> {
 /// Every path of `expression` that ends in the name of a method that writes
 /// an array, the expression itself included, outside the operand of a type
 /// query, which is not evaluated: of `type( ... )`, and the first argument
-/// of `$bits` and of an array query function (IEEE 1800-2017 §6.23, §20.6.2,
+/// of `$typename`, `$bits` and an array query function (IEEE 1800-2017 §6.23, §20.6,
 /// §20.7).
 fn bare_writes(expression: &SyntaxNode) -> Vec<ast::PathExpr> {
     let mut found = Vec::new();
@@ -6514,16 +6514,9 @@ fn bare_writes(expression: &SyntaxNode) -> Vec<ast::PathExpr> {
     found
 }
 
-/// Whether `call` is of `$bits` or of an array query function, whose first
-/// argument is read for its type alone.
+/// Whether the first argument of `call` is a type query operand.
 fn queries_a_type(call: &ast::Call) -> bool {
-    call.callee().is_some_and(|callee| {
-        callee.is_system()
-            && callee
-                .name()
-                .and_then(|name| name.strip_prefix('$'))
-                .is_some_and(|name| name == "bits" || crate::typing::system::is_array_query(name))
-    })
+    call.callee().as_ref().is_some_and(validate::is_type_query)
 }
 
 /// Reports and fails.

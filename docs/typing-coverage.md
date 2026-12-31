@@ -89,7 +89,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 | 1800-2017 | §11.4.13 | done |
 | 1800-2017 | §11.4.14 | partial |
 | 1800-2017 | Annex A.8.1, A.8.4; §11.4.12, §11.5.1 | done |
-| 1800-2017 | §5.6.3, §20.6.2, §20.9 | done |
+| 1800-2017 | §5.6.3, §20.6.1, §20.6.2, §20.9 | done |
 | 1800-2017 | §13.4 | done |
 | 1800-2017 | §6.23 | done |
 | 1800-2017 | §8, §25 | not started |
@@ -1716,19 +1716,22 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::computed_operands_without_a_value_take_their_state_from_their_types`
 - `tests/typing_differential.rs::known_expressions_match_both_references`
 
-### 1800-2017 §5.6.3, §20.6.2, §20.9
+### 1800-2017 §5.6.3, §20.6.1, §20.6.2, §20.9
 
 **Rules**
 
+- `$typename` returns a string describing the resolved type of its argument (§20.6.1). A type parameter reflects its instance override. Variables, array indices, queue methods and function calls supply their types without being evaluated, including when the result type is `string`.
+- iapyx uses the spelling of its resolved data types, including signing, dimensions and aggregate members. For example, `typedef logic [5:0] word_t` gives `logic [5:0]` for both the type and a variable declared with it. Verilator 5.054 prints `logic[5:0]` and uses scoped names for enum and struct typedefs. Icarus Verilog 13.0 rejects a parameter initialized by `$typename(4'd7)` and reports an undefined system function when called at run time.
 - `$bits` of a fixed-size bit-stream expression or type, a net or a variable among them by its declared type, and of a value of the string type, 8 for each of its characters, reading the value where the type alone has no size, and of a type parameter written with a packed dimension as a packed array of it (A.2.2.1);
 - a pop that is the argument of `$bits` is read for its type, and its value only where the width depends on it: of a queue of strings the element is read for its characters and removed, and of a queue of `int`, whose type has its width, nothing is read and the queue keeps its element, as Verilator 5.054 reads it at run time (§7.10.2);
 - `$countones`, `$onehot`, `$onehot0`, `$isunknown`, of an integral value or of an unpacked value of bit-stream types, of a fixed size or dynamically sized: the elements of a fixed-size array from the left bound of the outermost range on, of a dynamic array or a queue from index 0 on and the stored values of an associative array, the members of a struct as declared and the characters of a string, eight bits each, give the bits of the stream, a bit that is `x` or `z` being none of them one (§6.24.3);
 - `$countbits` with the control bits `'0`, `'1`, `'x` and `'z`, a control expression read by its least significant bit, and an `int` for the count;
-- a named argument, an omitted one and a data type keyword are refused (Annex A.8.2), and a control of `$countbits` that is no integral value is an error at the control;
+- the bit-vector queries refuse named arguments, omitted arguments and data type keywords (Annex A.8.2), and a control of `$countbits` that is no integral value is an error at the control;
 - each name is matched as written, and a name in another case is rejected at the call, in a constant function whether or not the statement runs
 
 **Implemented by**
 
+- `typename`
 - `bits_function`
 - `bit_query`
 - `evaluate_parts`
@@ -1740,6 +1743,12 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **Tests**
 
+- `tests/typing_sv.rs::typename_of_a_type_or_expression`
+- `tests/typing_sv.rs::typename_does_not_evaluate_its_operand`
+- `tests/typing_sv.rs::typename_reports_bad_calls_at_the_source`
+- `tests/typing_sv.rs::typename_bounds_the_expansion_of_nested_aggregate_names`
+- `tests/typing_differential.rs::typename_queries_match_verilator`
+- `tests/elaboration.rs::typename_uses_the_operand_type_of_each_instance`
 - `tests/typing_sv.rs::bits_requires_a_bit_stream_type`
 - `tests/typing_sv.rs::bits_of_a_net_or_a_variable_reads_the_declared_type`
 - `tests/typing_sv.rs::bits_of_a_string_value_count_its_characters`

@@ -81,6 +81,124 @@ fn integer_atom_types_have_their_widths_and_signs() {
     );
 }
 
+/// A type name depends on the declared or inferred type alone (§20.6.1).
+#[test]
+fn typename_of_a_type_or_expression() {
+    let scope = scope_of_sv_params(
+        "parameter type T = logic signed [2:5]",
+        "",
+        r#"typedef T word_t; word_t signal; int idx; bit flags[2:4];
+           typedef struct packed { byte a; word_t b; } pair_t;
+           typedef enum { Idle, Busy } state_t;
+           typedef bit row_t[3:2]; row_t matrix[4:6];
+           string words[$]; int by_name[string]; shortint samples[];
+           function automatic string sampled(input int n); return $sformatf("%d", n); endfunction
+           localparam NAME = $typename(sampled(idx));"#,
+    );
+    for (arg, expected) in [
+        ("int unsigned", "int unsigned"),
+        ("event", "event"),
+        ("logic signed [4:1]", "logic signed [4:1]"),
+        (
+            "struct packed { bit a; bit b; }",
+            "struct packed { bit a, bit b }",
+        ),
+        ("T", "logic signed [2:5]"),
+        ("word_t", "logic signed [2:5]"),
+        ("type(signal)", "logic signed [2:5]"),
+        ("signal[idx]", "logic"),
+        ("idx > idx", "bit"),
+        ("flags", "bit $ [2:4]"),
+        ("matrix", "bit $ [4:6] [3:2]"),
+        ("words", "string $ [$]"),
+        ("samples", "shortint $ []"),
+        ("by_name", "int $ [string]"),
+        ("pair_t", "struct packed { byte a, logic signed [2:5] b }"),
+        ("state_t", "enum int { Idle, Busy }"),
+        ("$typename(signal)", "string"),
+    ] {
+        let expr = format!("$typename({arg})");
+        assert_eq!(typed_sv(&scope, &expr), DataType::String, "{expr}");
+        assert_eq!(
+            eval_sv(&scope, &expr),
+            Value::Str(expected.as_bytes().to_vec()),
+            "{expr}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "NAME"), Value::Str(b"string".to_vec()));
+}
+
+#[test]
+fn typename_does_not_evaluate_its_operand() {
+    let scope = scope_of_sv(
+        r#"string runtime_text;
+           function automatic string runtime_name(); return runtime_text; endfunction
+           function automatic int check();
+             string q[$] = '{"first", "second"};
+             string a = $typename(q.pop_front());
+             string b = $typename(q.pop_back);
+             return q.size() == 2 && a == "string" && b == $typename(runtime_name());
+           endfunction
+           localparam PASS = check();"#,
+    );
+    assert_eq!(eval_sv(&scope, "PASS").to_i128(), Some(1));
+}
+
+#[test]
+fn typename_bounds_the_expansion_of_nested_aggregate_names() {
+    let mut decls = String::from("typedef int t0;");
+    for level in 1..=14 {
+        let inner = level - 1;
+        decls.push_str(&format!("typedef struct {{ t{inner} a, b; }} t{level};"));
+    }
+    let scope = scope_of_sv(&decls);
+    let mut diagnostics = Diagnostics::new();
+    let node = expr_sv("$typename(t14)");
+    assert!(Evaluator::new(&scope, &mut diagnostics)
+        .evaluate(&node, None)
+        .is_none());
+    let [error] = diagnostics.errors() else {
+        panic!("{:?}", diagnostics.all())
+    };
+    assert_eq!(node.text_at(error.range).trim(), "t14");
+    assert!(error.message.contains("constant width limit"));
+}
+
+#[test]
+fn typename_reports_bad_calls_at_the_source() {
+    for (call, at, message) in [
+        ("$typename()", "$typename()", "takes one argument"),
+        ("$typename(1, 2)", "$typename(1, 2)", "takes one argument"),
+        ("$typename(1,)", "$typename(1,)", "takes one argument"),
+        ("$typename(.arg(1))", ".arg(1)", "takes no named argument"),
+        ("$TypeName(1)", "$TypeName(1)", "did you mean `$typename`"),
+        (
+            "$typename(missing)",
+            "missing",
+            "not a name this scope knows",
+        ),
+    ] {
+        let node = expr_sv(call);
+        let mut diagnostics = Diagnostics::new();
+        assert!(Evaluator::new(&MapScope::new(), &mut diagnostics)
+            .evaluate(&node, None)
+            .is_none());
+        let [error] = diagnostics.errors() else {
+            panic!("{call}: {:?}", diagnostics.all())
+        };
+        assert!(error.message.contains(message), "{call}: {}", error.message);
+        assert_eq!(node.text_at(error.range).trim(), at, "{call}");
+    }
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_diags(&MapScope::new(), "$typename(1)", &mut diagnostics),
+        DataType::Error
+    );
+    assert!(diagnostics.errors()[0]
+        .message
+        .contains("requires SystemVerilog"));
+}
+
 #[test]
 fn type_references_use_the_operand_type_without_reading_its_value() {
     let scope = scope_of_sv(
