@@ -738,8 +738,6 @@ impl DataType {
         }
     }
 
-    /// An unmatched member of this type can require recursive application
-    /// of type and default keys (§10.9.2). A simple bit vector is a leaf.
     /// The type with no bound on any of its unpacked queue dimensions, or
     /// `None` when none has a bound. Types that match may differ in these
     /// bounds (IEEE 1800-2017 §7.10), so a value they share is read without
@@ -766,27 +764,24 @@ impl DataType {
         Some(DataType::Array(array))
     }
 
-    /// How many dynamic arrays and queues a value holds when each of its
-    /// own is empty: one per element or member that is one.
-    pub(crate) fn variable_size_slots(&self) -> u128 {
+    /// Whether a value can hold an array that takes no bits when empty.
+    pub(crate) fn has_variable_size_array(&self) -> bool {
         match self {
-            DataType::Array(array) => match array.dims.first() {
-                Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => 1,
-                Some(ArrayDimension::Fixed(range)) => array
-                    .element_type()
-                    .variable_size_slots()
-                    .saturating_mul(range.checked_len().unwrap_or(u128::MAX)),
-                Some(ArrayDimension::Any | ArrayDimension::Associative(_)) | None => 0,
-            },
-            DataType::Struct(record) if !record.packed && !record.union => {
-                record.members.iter().fold(0, |total, member| {
-                    total.saturating_add(member.ty.variable_size_slots())
-                })
+            Self::Array(array) => {
+                let (mut dims, base) = array.shape();
+                dims.any(|dim| !matches!(dim, ArrayDimension::Fixed(_)))
+                    || base.has_variable_size_array()
             }
-            _ => 0,
+            Self::Struct(record) if !record.packed && !record.union => record
+                .members
+                .iter()
+                .any(|member| member.ty.has_variable_size_array()),
+            _ => false,
         }
     }
 
+    /// An unmatched member of this type can require recursive application
+    /// of type and default keys (§10.9.2). A simple bit vector is a leaf.
     pub(crate) fn has_pattern_subparts(&self) -> bool {
         match self {
             Self::Struct(record) => !record.union,

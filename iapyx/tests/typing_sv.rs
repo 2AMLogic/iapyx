@@ -8893,7 +8893,7 @@ fn type_keys_written_with_dimensions_report_what_breaks_a_rule_where_it_is_writt
 fn array_pattern_defaults_convert_to_whole_elements() {
     let scope = scope_of_sv(
         "typedef struct packed { logic [3:0] h, l; } octet_t;
-         localparam octet_t B[2] = '{default: 8'ha5};
+         localparam octet_t B[2] = '{default: octet_t'(8'ha5)};
          typedef logic [1:0][3:0] pair_t;
          localparam pair_t C[2] = '{0: 8'h12, default: 8'ha5};
          typedef int row_t[1:0];
@@ -9026,7 +9026,7 @@ fn type_keys_reach_into_packed_elements_of_array_patterns() {
             "typedef struct packed { byte h, l; } word_t;",
             "'{default: 8'h12, 0: 8'ha5}",
             0xa5,
-            0x12,
+            0x1212,
         ),
     ] {
         let scope = scope_of_sv(&format!(
@@ -33029,6 +33029,68 @@ fn a_default_reaches_into_associative_arrays() {
         );
     }
     assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(143));
+}
+
+/// A packed structure takes a scalar default member by member. A default
+/// of the structure's own type supplies the whole value (§6.11.1, §10.9.1,
+/// §10.9.2, §7.9.11).
+#[test]
+fn associative_defaults_match_packed_struct_members() {
+    let scope = scope_of_sv(
+        "typedef struct packed { byte hi; byte lo; } pair_t;
+         typedef struct { pair_t m[string]; } holder_t;
+         localparam pair_t word = 16'h1234;
+         localparam pair_t rows[1][string] = '{default: 1};
+         localparam holder_t record = '{default: 1};
+         localparam pair_t direct[string] = '{default: 1};
+         localparam pair_t whole[1][string] = '{byte: 7, default: word};
+         localparam pair_t typed[string] = '{default: word};",
+    );
+    for (expression, expected) in [
+        ("rows[0][\"absent\"]", 0x0101),
+        ("record.m[\"absent\"]", 0x0101),
+        ("direct[\"absent\"]", 0x0101),
+        ("whole[0][\"absent\"]", 0x1234),
+        ("typed[\"absent\"]", 0x1234),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn empty_associative_arrays_share_the_pattern_element_limit() {
+    // A type key alone leaves each map empty, with no default payload.
+    // Two rows of 524288 maps plus the two rows themselves exceed the limit.
+    for (index, pattern) in [
+        ("[string]", "'{a: row, int: 42}"),
+        ("[*]", "'{a: row, default: row}"),
+        ("[string]", "'{row_t: row}"),
+    ] {
+        one_error_at(
+            &format!(
+                "typedef int row_t[524288]{index};
+                 typedef struct {{ row_t a; row_t b; }} pair_t;
+                 localparam row_t row = '{{int: 42}};
+                 localparam pair_t pair = {pattern};"
+            ),
+            pattern,
+            "the array has too many elements",
+        );
+    }
+
+    // One fewer map per row leaves exactly 1048576 retained values.
+    let scope = scope_of_sv(
+        "typedef int row_t[524287][string];
+         typedef struct { row_t a; row_t b; } pair_t;
+         localparam row_t row = '{int: 42};
+         localparam pair_t pair = '{a: row, int: 42};
+         localparam int size = pair.a[0].num() + pair.b[524286].num();",
+    );
+    assert_eq!(eval_sv(&scope, "size").to_i128(), Some(0));
 }
 
 /// Where the type keys alone give the element of an associative array its

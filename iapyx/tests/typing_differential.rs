@@ -3295,6 +3295,42 @@ fn keyed_and_replicated_patterns_of_packed_values_match_verilator() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+/// The structure rules apply to each packed struct in an array (§6.11.1,
+/// §10.9.1, §10.9.2). Verilator 5.054 converts the scalar to the whole
+/// element. Both evaluators take a default of the struct's type as a whole.
+#[test]
+fn packed_struct_array_defaults_are_matched_member_by_member() {
+    let declarations = "typedef struct packed { byte hi; byte lo; } pair_t;
+        typedef struct packed { logic [3:0] h, l; } octet_t;
+        localparam pair_t word = 16'h1234;
+        localparam pair_t a[1] = '{default: 1};
+        localparam pair_t b[2] = '{default: 8'h12, 0: 8'ha5};
+        localparam pair_t c[1] = '{default: word};
+        localparam octet_t d[2] = '{default: 8'ha5};";
+    let scope = typing_common::scope_of_sv(declarations);
+    for (expression, expected) in [
+        ("a[0]", 0x0101),
+        ("b[1]", 0x1212),
+        ("c[0]", 0x1234),
+        ("d[0]", 0x55),
+    ] {
+        let value = typing_common::eval_sv(&scope, expression);
+        assert_eq!(value.to_i128(), Some(expected), "{expression}");
+    }
+    if have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 rejects the unpacked array parameters",
+    ) {
+        let source = format!(
+            "module top; {declarations}
+             initial $display(\"%h %h %h %h\", a[0], b[1], c[0], d[0]); endmodule"
+        );
+        let dir = Scratch::new("iapyx-typing-differential", "packed-struct-defaults");
+        let output = run_verilator(&dir, "packed_defaults", &source);
+        assert_eq!(output.lines().next(), Some("0001 0012 1234 a5"));
+    }
+}
+
 #[test]
 fn size_casts_in_constant_functions_match_verilator() {
     if !have_reference(
