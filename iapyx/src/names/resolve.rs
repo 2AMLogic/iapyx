@@ -8808,6 +8808,7 @@ impl Builder {
             CONSTRAINT_DECL if build::completes_constraint(&child) => {}
             IMPORT_DECL | EXPORT_DECL | NAME | MACRO_ITEM | ATTRIBUTE => {}
             DECL_ITEM | BLOCKING_ASSIGN | NONBLOCKING_ASSIGN => {
+                self.note_constructed(file, &child);
                 self.walk(scope, file, &child);
                 self.check_new(scope, file, &child);
             }
@@ -10751,8 +10752,28 @@ impl Builder {
         }
     }
 
+    /// Marks the name `context` assigns a `new` to, before it is resolved:
+    /// only such a name records what it denotes in each instance.
+    fn note_constructed(&mut self, file: FileId, context: &SyntaxNode) {
+        let constructs = context
+            .child_node(EXPR)
+            .is_some_and(|expression| expression.child_node(NEW_EXPR).is_some());
+        if !constructs {
+            return;
+        }
+        if let Some(last) = context
+            .child_node(LVALUE)
+            .and_then(|lvalue| lvalue.child_node(PATH_EXPR))
+            .and_then(|path| path::parse(&path).segments.pop())
+        {
+            self.instance_bindings
+                .entry(Use::at(file, &last.node))
+                .or_default();
+        }
+    }
+
     /// Notes that the name at `at` denotes `symbol` in `instance`, its class
-    /// taking `bindings` there.
+    /// taking `bindings` there, when a `new` is assigned to it.
     fn bind_in_instance(
         &mut self,
         at: Use,
@@ -10760,8 +10781,11 @@ impl Builder {
         symbol: SymbolId,
         bindings: &ClassBindings,
     ) {
-        let seen = self.instance_bindings.entry(at).or_default();
-        let target = (instance, symbol, bindings.clone());
+        let Some(instances) = self.instance_bindings.get_mut(&at) else {
+            return;
+        };
+        let seen = instances.entry(instance).or_default();
+        let target = (symbol, bindings.clone());
         if !seen.contains(&target) {
             seen.push(target);
         }
@@ -10794,8 +10818,13 @@ impl Builder {
         let bound = assigned
             .as_ref()
             .and_then(|path| path::parse(path).segments.pop())
-            .and_then(|last| self.instance_bindings.get(&Use::at(file, &last.node)));
-        for (instance, declared, bindings) in bound.into_iter().flatten() {
+            .and_then(|last| self.instance_bindings.get(&Use::at(file, &last.node)))
+            .filter(|instances| !instances.is_empty());
+        let in_instances = bound.into_iter().flatten().flat_map(|(instance, seen)| {
+            seen.iter()
+                .map(move |(declared, bindings)| (instance, declared, bindings))
+        });
+        for (instance, declared, bindings) in in_instances {
             let constructor = self
                 .named_types
                 .get(declared)

@@ -31046,6 +31046,117 @@ fn a_wildcard_event_control_reads_no_value_for_a_static_initializer() {
 }
 
 #[test]
+fn a_wildcard_event_control_reads_what_initializes_a_for_loop() {
+    // The header of a loop initializes its variable each time the loop is
+    // entered (§12.7.1), whatever the lifetime of the variable.
+    let top = |lifetime: &str, statement: &str| {
+        format!(
+            "interface bus; int start; endinterface\n\
+             module {lifetime} top; virtual bus vif; int y;\n\
+             {statement}\n\
+             endmodule\n"
+        )
+    };
+    for lifetime in ["", "automatic"] {
+        for statement in [
+            "initial @* for (int i = vif.start; i < 4; ++i) y = i;",
+            "always @* for (int i = vif.start; i < 4; ++i) y = i;",
+            "initial @* begin int i; for (i = vif.start; i < 4; ++i) y = i; end",
+        ] {
+            one_error_at(
+                &top(lifetime, statement),
+                3,
+                "start",
+                &[in_a_sensitivity_list("start", "vif.start")],
+            );
+        }
+    }
+}
+
+#[test]
+fn a_wildcard_event_control_sizes_a_query_in_each_instance() {
+    // `s.x` and `s.y` are integers in one hierarchy and strings in another,
+    // where the condition decides the number of bits (§20.6.2).
+    let program = |hierarchies: &str| {
+        format!(
+            "interface bus; logic flag; endinterface\n\
+             module nums; int x, y; endmodule\n\
+             module strs; string x = \"A\", y = \"ABC\"; endmodule\n\
+             module child; bus b(); virtual bus vif = b; int n;\n\
+             initial @* n = $bits(vif.flag ? s.x : s.y); endmodule\n\
+             {hierarchies}\n"
+        )
+    };
+    let nums = "module a; nums s(); child c(); endmodule";
+    let strs = "module btop; strs s(); child c(); endmodule";
+    clean(&resolve(&program(&format!(
+        "{nums} module top; a u(); endmodule"
+    ))));
+    for hierarchies in [
+        format!("{strs} module top; btop v(); endmodule"),
+        format!("{nums} {strs} module top; a u(); btop v(); endmodule"),
+        format!("{nums} {strs} module top; btop v(); a u(); endmodule"),
+    ] {
+        one_error_at(
+            &program(&hierarchies),
+            5,
+            "flag",
+            &[in_a_sensitivity_list("flag", "vif.flag")],
+        );
+    }
+}
+
+#[test]
+fn a_wildcard_event_control_reads_the_queried_dimension_of_a_queue() {
+    // A queue or a dynamic array is indexed from 0 upward at every size, and
+    // the dimensions of its elements are fixed (§20.7).
+    let top = |statement: &str| {
+        format!(
+            "interface bus; typedef int list_t[$]; logic ready; int q[$], d[], m[$][4];\n\
+             list_t named; struct {{ int q[$]; }} record; endinterface\n\
+             module top; virtual bus vif; int n;\n\
+             initial @* {statement}\nendmodule\n"
+        )
+    };
+    for query in [
+        "$left(vif.q)",
+        "$low(vif.q, 1)",
+        "$increment(vif.q)",
+        "$left(vif.d)",
+        "$low(vif.named)",
+        "$left(vif.record.q)",
+        "$size(vif.q, 2)",
+        "$right(vif.d, 2)",
+        "$high((vif.q), 2)",
+        "$size(vif.m, 2)",
+    ] {
+        clean(&resolve(&top(&format!("n = {query};"))));
+        one_error_at(
+            &top(&format!("n = {query} + vif.ready;")),
+            4,
+            "ready",
+            &[in_a_sensitivity_list("ready", "vif.ready")],
+        );
+    }
+    for (query, member) in [
+        ("$size(vif.q)", "q"),
+        ("$right(vif.q)", "q"),
+        ("$high(vif.d, 1)", "d"),
+        ("$size(vif.named)", "named"),
+        ("$size(vif.m)", "m"),
+        ("$bits(vif.q)", "q"),
+    ] {
+        let text = format!("vif.{member}");
+        one_error_at(
+            &top(&format!("n = {query};")),
+            4,
+            member,
+            &[in_a_sensitivity_list(member, &text)],
+        );
+    }
+}
+
+#[test]
 fn a_wildcard_event_control_excludes_release_and_deassign_destinations() {
     for operation in ["release", "deassign"] {
         let top = |read: &str| {

@@ -34,7 +34,7 @@ use iapyx_syntax::SyntaxKind;
 use iapyx_syntax::SyntaxKind::{
     KW_always_comb, KW_always_latch, KW_assign, KW_automatic, KW_force, KW_static, ALWAYS,
     ARG_LIST, BLOCKING_ASSIGN, CALL, CLASS_DECL, CONT_ASSIGN, DECL_ITEM, EQ, EVENT_CONTROL,
-    INITIAL, INSTANTIATION, LVALUE, MEMBER_EXPR, MODULE_HEADER, NET_DECL, NEW_EXPR,
+    FOR_SPEC, INITIAL, INSTANTIATION, LVALUE, MEMBER_EXPR, MODULE_HEADER, NET_DECL, NEW_EXPR,
     NONBLOCKING_ASSIGN, PATH_EXPR, PORT_CONNECTION, PROCD_ASSIGN, SELECT, STMT, VAR_DECL,
     WAIT_STMT,
 };
@@ -237,9 +237,15 @@ impl Builder {
                     }
                 }
                 // A static variable is initialized once, before the
-                // processes start, not when the statement runs (§6.21).
+                // processes start, not when the statement runs (§6.21). The
+                // header of a `for` loop initializes its variable each time
+                // the loop is entered (§12.7.1).
                 (VAR_DECL, DECL_ITEM)
-                    if follows_equals(&child, range) && is_static_local(&ancestors, &node) =>
+                    if follows_equals(&child, range)
+                        && ancestors
+                            .last()
+                            .is_none_or(|parent: &SyntaxNode| parent.kind() != FOR_SPEC)
+                        && is_static_local(&ancestors, &node) =>
                 {
                     implicit = false;
                 }
@@ -260,7 +266,7 @@ impl Builder {
         ancestors.push(node);
         let read = written::read_expression(&ancestors);
         if queried.is_some_and(|operand| {
-            self.only_typed_by(component.member, &operand, &ancestors, range)
+            self.only_typed_by(component.member, &operand, &ancestors, range, readers)
         }) {
             return None;
         }

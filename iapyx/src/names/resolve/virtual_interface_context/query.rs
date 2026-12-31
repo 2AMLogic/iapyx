@@ -1,11 +1,12 @@
 //! Array, bit and type queries whose result does not depend on the value of
 //! the operand, so that they read none for the implicit list of `@*` (IEEE
-//! 1800 §9.4.2.2, §20.6, §20.7): the rank of any type, and the size or a bound
-//! of a type of a fixed size.
+//! 1800 §9.4.2.2, §20.6, §20.7): the rank of any type, the size or a bound of
+//! a dimension of a fixed size, and the left or low bound and the direction of
+//! a dynamic array or a queue.
 
 use super::super::Builder;
 use crate::names::build::{TypeName, TypeRef, UnpackedDimension};
-use crate::names::{path, ScopeId, SymbolId, Target};
+use crate::names::{path, InstanceId, ScopeId, SymbolId, Target};
 use crate::typing::ArrayDimension;
 use iapyx_syntax::ast::{AstNode, DataType};
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode};
@@ -33,6 +34,10 @@ pub(super) struct Operand {
     /// Whether the type alone gives the result, however many elements a value
     /// of it holds: a number of dimensions or the name of the type.
     of_type_alone: bool,
+    /// The dimension an array query asks for, counted from 1, and whether a
+    /// dynamic array or a queue gives the same result for it at every size.
+    /// `None` for `$bits` and for a dimension not written as a literal.
+    dimension: Option<(usize, bool)>,
 }
 
 /// The operand of `call` when it queries the type of its first argument: the
@@ -42,14 +47,24 @@ pub(super) fn operand(call: &SyntaxNode, arguments: &SyntaxNode) -> Option<Opera
         return None;
     }
     let callee = path::parse(&call.child_node(PATH_EXPR)?);
-    let of_type_alone = match callee.segments.first()?.text.as_str() {
-        "$dimensions" | "$unpacked_dimensions" | "$typename" => true,
-        "$bits" | "$size" | "$left" | "$right" | "$low" | "$high" | "$increment" => false,
+    let name = callee.segments.first()?.text.as_str();
+    // Elements are indexed from 0 upward at every size (§7.5.1, §7.10.1),
+    // and the direction is then -1 (§20.7).
+    let (of_type_alone, at_every_size) = match name {
+        "$dimensions" | "$unpacked_dimensions" | "$typename" => (true, None),
+        "$left" | "$low" | "$increment" => (false, Some(true)),
+        "$size" | "$right" | "$high" => (false, Some(false)),
+        "$bits" => (false, None),
         _ => return None,
+    };
+    let dimension = match arguments.child_nodes(ARG).nth(1) {
+        None => Some(1),
+        Some(argument) => argument.text().to_string().trim().parse().ok(),
     };
     Some(Operand {
         node: arguments.child_node(ARG)?,
         of_type_alone,
+        dimension: dimension.zip(at_every_size),
     })
 }
 
@@ -64,6 +79,7 @@ impl Builder {
         operand: &Operand,
         ancestors: &[SyntaxNode],
         component: TextRange,
+        readers: &[InstanceId],
     ) -> bool {
         let outer = operand.node.text_range();
         let within = |node: &SyntaxNode| {
@@ -82,7 +98,50 @@ impl Builder {
         if valued {
             return false;
         }
-        operand.of_type_alone || !self.sizes(member, &operand.node, ancestors, component)
+        if operand.of_type_alone {
+            return true;
+        }
+        match self.dimension_of_type_alone(member, operand, ancestors, component) {
+            Some(of_type_alone) => of_type_alone,
+            None => !self.sizes(member, &operand.node, ancestors, component, readers),
+        }
+    }
+
+    /// Whether the dimension an array query asks for gives its result by the
+    /// type alone, when the operand is the name read through `member` and
+    /// that dimension is an unpacked one, or one of an element of a fixed
+    /// size. `None` leaves it to the size of the operand.
+    fn dimension_of_type_alone(
+        &self,
+        member: Option<SymbolId>,
+        operand: &Operand,
+        ancestors: &[SyntaxNode],
+        component: TextRange,
+    ) -> Option<bool> {
+        let (queried, at_every_size) = operand.dimension?;
+        let mut node = operand.node.clone();
+        while matches!(node.kind(), ARG | EXPR | PAREN_EXPR) {
+            node = node.children().next()?;
+        }
+        if !matches!(node.kind(), PATH_EXPR | MEMBER_EXPR) || !holds(&node, component) {
+            return None;
+        }
+        let (symbol, selected) = self.member_read(member?, ancestors, component)?;
+        let (_, mut dimensions) = self.declared_shape(symbol);
+        dimensions.truncate(dimensions.len().saturating_sub(selected));
+        // The outermost dimension, the first a query counts, is last.
+        let Some(index) = dimensions.len().checked_sub(queried) else {
+            return self
+                .has_fixed_size(symbol, selected + dimensions.len(), 0)
+                .then_some(true);
+        };
+        match dimensions.get(index)? {
+            UnpackedDimension::Evaluated(ArrayDimension::Fixed(_)) => Some(true),
+            UnpackedDimension::Evaluated(
+                ArrayDimension::Dynamic | ArrayDimension::Queue { .. },
+            ) => Some(at_every_size),
+            _ => None,
+        }
     }
 
     /// Whether the value read at `component` can change the number of bits
@@ -94,6 +153,7 @@ impl Builder {
         node: &SyntaxNode,
         ancestors: &[SyntaxNode],
         component: TextRange,
+        readers: &[InstanceId],
     ) -> bool {
         if !holds(node, component) {
             return false;
@@ -101,7 +161,7 @@ impl Builder {
         let any = |skipped: usize| {
             node.children()
                 .skip(skipped)
-                .any(|child| self.sizes(member, &child, ancestors, component))
+                .any(|child| self.sizes(member, &child, ancestors, component, readers))
         };
         match node.kind() {
             INSIDE_EXPR => false,
@@ -124,13 +184,15 @@ impl Builder {
                     !node
                         .children()
                         .skip(1)
-                        .all(|branch| self.is_sized(member, &branch, ancestors, component))
+                        .all(|branch| self.is_sized(member, &branch, ancestors, component, readers))
                 } else {
                     any(1)
                 }
             }
-            CAST_EXPR => match self.cast_size(node) {
-                CastSize::Operand(operand) => self.sizes(member, &operand, ancestors, component),
+            CAST_EXPR => match self.cast_size(node, readers) {
+                CastSize::Operand(operand) => {
+                    self.sizes(member, &operand, ancestors, component, readers)
+                }
                 CastSize::Target => false,
                 CastSize::Value => true,
             },
@@ -145,50 +207,66 @@ impl Builder {
         node: &SyntaxNode,
         ancestors: &[SyntaxNode],
         component: TextRange,
+        readers: &[InstanceId],
     ) -> bool {
         let all = |skipped: usize| {
             node.children()
                 .skip(skipped)
-                .all(|child| self.is_sized(member, &child, ancestors, component))
+                .all(|child| self.is_sized(member, &child, ancestors, component, readers))
         };
         match node.kind() {
             NUMBER | INSIDE_EXPR => true,
             UNARY_EXPR | BINARY_EXPR if gives_one_bit(node) => true,
             EXPR | PAREN_EXPR | UNARY_EXPR | BINARY_EXPR | CONCAT => all(0),
             REPLICATION | CONDITIONAL_EXPR => all(1),
-            CAST_EXPR => match self.cast_size(node) {
-                CastSize::Operand(operand) => self.is_sized(member, &operand, ancestors, component),
+            CAST_EXPR => match self.cast_size(node, readers) {
+                CastSize::Operand(operand) => {
+                    self.is_sized(member, &operand, ancestors, component, readers)
+                }
                 CastSize::Target => true,
                 CastSize::Value => false,
             },
             _ if holds(node, component) => {
                 member.is_some_and(|member| self.reads_fixed_size(member, ancestors, component))
             }
-            PATH_EXPR => self.names_fixed_size(node),
+            PATH_EXPR => self.names_fixed_size(node, readers),
             _ => false,
         }
     }
 
-    /// Whether the name `read` denotes something of a fixed size.
-    fn names_fixed_size(&self, read: &SyntaxNode) -> bool {
+    /// Whether the name `read` denotes something of a fixed size in each of
+    /// the instances `readers` it is read for, or in all of them when that is
+    /// empty: it can denote a different declaration in each.
+    fn names_fixed_size(&self, read: &SyntaxNode, readers: &[InstanceId]) -> bool {
         let selected = path::parse(read)
             .segments
             .last()
             .map_or(0, |segment| indices(&segment.selects));
-        self.references
+        let fixed = |target: Option<Target>| match target {
+            Some(Target::Symbol(symbol) | Target::Member(symbol)) => {
+                self.has_fixed_size(symbol, selected, 0)
+            }
+            _ => false,
+        };
+        let Some(reference) = self
+            .references
             .iter()
             .rev()
             .find(|reference| reference.node == *read)
-            .and_then(|reference| reference.target)
-            .is_some_and(|target| match target {
-                Target::Symbol(symbol) | Target::Member(symbol) => {
-                    self.has_fixed_size(symbol, selected, 0)
-                }
-                _ => false,
-            })
+        else {
+            return false;
+        };
+        if reference.sites.is_empty() {
+            return fixed(reference.target);
+        }
+        reference
+            .sites
+            .iter()
+            .filter(|site| readers.is_empty() || readers.contains(&site.instance))
+            .all(|site| fixed(site.target))
     }
 
-    fn cast_size(&self, cast: &SyntaxNode) -> CastSize {
+    fn cast_size(&self, cast: &SyntaxNode, readers: &[InstanceId]) -> CastSize {
         let target = cast
             .children_with_tokens()
             .take_while(|element| element.kind() != APOSTROPHE)
@@ -204,7 +282,7 @@ impl Builder {
                 .map_or(CastSize::Value, CastSize::Operand),
             (Some(KW_string), _) => CastSize::Value,
             (_, Some(SyntaxElement::Node(name)))
-                if name.kind() == PATH_EXPR && !self.names_fixed_size(&name) =>
+                if name.kind() == PATH_EXPR && !self.names_fixed_size(&name, readers) =>
             {
                 CastSize::Value
             }
@@ -213,14 +291,26 @@ impl Builder {
     }
 
     /// Whether what the path naming `member` at `component` reads has a size
-    /// its type alone gives. Only fields of a structure or union may follow
-    /// the component: any other name is that of a method (§13.5.5).
+    /// its type alone gives.
     fn reads_fixed_size(
+        &self,
+        member: SymbolId,
+        ancestors: &[SyntaxNode],
+        component: TextRange,
+    ) -> bool {
+        self.member_read(member, ancestors, component)
+            .is_some_and(|(member, selected)| self.has_fixed_size(member, selected, 0))
+    }
+
+    /// What the path naming `member` at `component` reads, and how many
+    /// indices select within it. Only fields of a structure or union may
+    /// follow the component: any other name is that of a method (§13.5.5).
+    fn member_read(
         &self,
         mut member: SymbolId,
         ancestors: &[SyntaxNode],
         component: TextRange,
-    ) -> bool {
+    ) -> Option<(SymbolId, usize)> {
         let segments = ancestors
             .iter()
             .rev()
@@ -236,16 +326,13 @@ impl Builder {
             .next()
             .map_or(0, |segment| indices(&segment.selects));
         for segment in following {
-            let Some(field) = self
+            let field = self
                 .fields_of(member, selected, 0)
-                .and_then(|fields| self.scopes[fields].symbols.get(&segment.text))
-            else {
-                return false;
-            };
+                .and_then(|fields| self.scopes[fields].symbols.get(&segment.text))?;
             member = *field;
             selected = indices(&segment.selects);
         }
-        self.has_fixed_size(member, selected, 0)
+        Some((member, selected))
     }
 
     /// The type `symbol` is declared with and its unpacked dimensions.

@@ -559,8 +559,9 @@ pub(crate) struct Builder {
     pub(super) member_bindings: BTreeMap<resolve::Use, Vec<(SymbolId, ClassBindings)>>,
     /// The same, with the instance each was read in: instances share the
     /// declaration of a member and give its class different arguments.
+    /// Held only for the names a `new` is assigned to.
     pub(super) instance_bindings:
-        BTreeMap<resolve::Use, Vec<(InstanceId, SymbolId, ClassBindings)>>,
+        BTreeMap<resolve::Use, BTreeMap<InstanceId, Vec<(SymbolId, ClassBindings)>>>,
     pub(super) member_qualifiers: HashMap<SymbolId, MemberQualifiers>,
     /// The declarations whose type is written `event` (IEEE 1800 §6.17),
     /// other than the items of an event declaration, which are events by
