@@ -140,15 +140,11 @@ def record(markdown):
     """The record a report carries between its marker lines."""
     lines = markdown.splitlines()
     start = lines.index("<!-- iapyx-status")
-    end = index_after(lines, start, "-->")
+    try:
+        end = lines.index("-->", start + 1)
+    except ValueError:
+        raise ValueError("no '-->' line closes the record") from None
     return json.loads("\n".join(lines[start + 1 : end]))
-
-
-def index_after(lines, start, line):
-    for number in range(start + 1, len(lines)):
-        if lines[number] == line:
-            return number
-    raise ValueError(f"no {line!r} line closes the record")
 
 
 def table(markdown, header):
