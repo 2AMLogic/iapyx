@@ -82,10 +82,7 @@ impl Builder {
         readers: &[InstanceId],
     ) -> bool {
         let outer = operand.node.text_range();
-        let within = |node: &SyntaxNode| {
-            let inner = node.text_range();
-            outer.start <= inner.start && inner.end <= outer.end
-        };
+        let within = |node: &SyntaxNode| outer.contains_range(node.text_range());
         // The result of a method, as that of `find`, may hold as many
         // elements as the value it is called on decides (§7.12).
         let valued = ancestors.iter().filter(|node| within(node)).any(|node| {
@@ -123,7 +120,9 @@ impl Builder {
         while matches!(node.kind(), ARG | EXPR | PAREN_EXPR) {
             node = node.children().next()?;
         }
-        if !matches!(node.kind(), PATH_EXPR | MEMBER_EXPR) || !holds(&node, component) {
+        if !matches!(node.kind(), PATH_EXPR | MEMBER_EXPR)
+            || !node.text_range().contains_range(component)
+        {
             return None;
         }
         let (symbol, selected) = self.member_read(member?, ancestors, component)?;
@@ -155,7 +154,7 @@ impl Builder {
         component: TextRange,
         readers: &[InstanceId],
     ) -> bool {
-        if !holds(node, component) {
+        if !node.text_range().contains_range(component) {
             return false;
         }
         let any = |skipped: usize| {
@@ -171,7 +170,7 @@ impl Builder {
             REPLICATION => {
                 node.children()
                     .next()
-                    .is_some_and(|count| holds(&count, component))
+                    .is_some_and(|count| count.text_range().contains_range(component))
                     || any(1)
             }
             // The condition picks between the sizes of the branches.
@@ -179,7 +178,7 @@ impl Builder {
                 if node
                     .children()
                     .next()
-                    .is_some_and(|condition| holds(&condition, component))
+                    .is_some_and(|condition| condition.text_range().contains_range(component))
                 {
                     !node
                         .children()
@@ -226,7 +225,7 @@ impl Builder {
                 CastSize::Target => true,
                 CastSize::Value => false,
             },
-            _ if holds(node, component) => {
+            _ if node.text_range().contains_range(component) => {
                 member.is_some_and(|member| self.reads_fixed_size(member, ancestors, component))
             }
             PATH_EXPR => self.names_fixed_size(node, readers),
@@ -368,10 +367,7 @@ impl Builder {
     fn declares_fixed_type(&self, symbol: SymbolId, depth: usize) -> bool {
         let declaration = &self.symbols[symbol];
         let range = declaration.node.text_range();
-        let holds = |node: &SyntaxNode| {
-            let outer = node.text_range();
-            outer.start <= range.start && range.end <= outer.end
-        };
+        let holds = |node: &SyntaxNode| node.text_range().contains_range(range);
         let mut around = self.files[declaration.file].parse.syntax();
         while let Some(child) = around.children().find(|child| holds(child)) {
             if child.kind() == declaration.node.kind() && child.text_range() == range {
@@ -467,11 +463,6 @@ fn indices(selects: &[SyntaxNode]) -> usize {
                 .any(|element| matches!(element.kind(), COLON | PLUS_COLON | DASH_COLON))
         })
         .count()
-}
-
-fn holds(node: &SyntaxNode, range: TextRange) -> bool {
-    let outer = node.text_range();
-    outer.start <= range.start && range.end <= outer.end
 }
 
 /// Whether the operator of `node` gives one bit whatever its operands are:
