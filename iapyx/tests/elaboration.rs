@@ -50469,7 +50469,7 @@ fn the_rules_of_a_clocking_drive_and_a_read_are_errors_with_the_code_clocking() 
         "    t(cb.q);\n",
         "  end\n",
         "  assign cb.q = 1;\n",
-        "  task r(ref logic [7:0] v, w);\n",
+        "  task automatic r(ref logic [7:0] v, w);\n",
         "  endtask\n",
         "  initial begin\n",
         "    cb.q++;\n",
@@ -50515,7 +50515,7 @@ fn the_rules_of_a_clocking_drive_and_a_read_are_errors_with_the_code_clocking() 
 }
 
 /// A `const ref` argument reads its actual, so an input clockvar passed to
-/// one is no write: the declaration, not elaborated yet, is all there is.
+/// one is no write.
 #[test]
 fn an_input_clockvar_passed_to_a_const_ref_argument_is_not_written() {
     let found = systemverilog(concat!(
@@ -50525,17 +50525,286 @@ fn an_input_clockvar_passed_to_a_const_ref_argument_is_not_written() {
         "  clocking cb @(posedge clk);\n",
         "    input a;\n",
         "  endclocking\n",
-        "  task k(const ref logic [7:0] v, w);\n",
+        "  task automatic k(const ref logic [7:0] v, w);\n",
         "  endtask\n",
         "  initial k(cb.a, cb.a);\n",
         "endmodule\n",
     ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+/// A `const ref` argument, of a header and of a body, is read in its
+/// subroutine and passed on to another `const ref` argument (IEEE 1800
+/// §13.5.2).
+#[test]
+fn a_const_ref_argument_is_elaborated_and_read() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int v = 3;\n",
+        "  int a[2];\n",
+        "  task automatic show(const ref int x);\n",
+        "    $display(x);\n",
+        "  endtask\n",
+        "  task automatic t(const ref int x, y, const ref int q[2]);\n",
+        "    int z;\n",
+        "    z = x + y + q[1];\n",
+        "    show(x);\n",
+        "  endtask\n",
+        "  task automatic u;\n",
+        "    const ref int r;\n",
+        "    show(r);\n",
+        "  endtask\n",
+        "  initial begin t(v, v, a); u(v); end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+}
+
+/// The callee writes no `const ref` argument and passes none on by `ref`
+/// (IEEE 1800 §13.5.2).
+#[test]
+fn a_write_to_a_const_ref_argument_is_an_error() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int v;\n",
+        "  task automatic r(ref int a);\n",
+        "  endtask\n",
+        "  task automatic t(const ref int n);\n",
+        "    n = 1;\n",
+        "    n[0] = 1;\n",
+        "    n++;\n",
+        "    n <= 1;\n",
+        "    r(n);\n",
+        "    $sformat(n, \"a\");\n",
+        "    $swrite(n, \"a\");\n",
+        "    void'($sscanf(\"1\", \"%d\", n));\n",
+        "  endtask\n",
+        "  initial t(v);\n",
+        "endmodule\n",
+    ));
+    let written = "`n` is a `const ref` argument and cannot be written";
+    let mut expected: Vec<String> = [(6, 5), (7, 5), (8, 5), (9, 5), (11, 14), (12, 13), (13, 30)]
+        .iter()
+        .map(|(line, column)| format!("top.sv:{line}:{column}: {written}"))
+        .collect();
+    expected.insert(
+        4,
+        "top.sv:10:7: the actual of a `ref` argument `a` of the task `r` cannot be `n`, a \
+         `const ref` argument (IEEE 1800 §13.5.2)"
+            .to_owned(),
+    );
+    let mut errors = errors_of(&found);
+    errors.sort();
+    expected.sort();
+    assert_eq!(errors, expected, "{}", found.render());
+}
+
+/// A parameter is no variable, so no `ref` argument takes one (IEEE 1800
+/// §13.5.2).
+#[test]
+fn a_parameter_is_no_actual_of_a_ref_argument() {
+    for direction in ["ref", "const ref"] {
+        let found = systemverilog(&format!(
+            "module top;\n  parameter P = 1;\n  task automatic t({direction} int x);\n  \
+             endtask\n  initial t(P);\nendmodule\n"
+        ));
+        assert_eq!(
+            errors_of(&found),
+            [
+                "top.sv:5:13: the actual of a `ref` argument `x` of the task `t` shall be a \
+              variable (IEEE 1800 §13.5.2)"
+            ],
+            "{direction}: {}",
+            found.render()
+        );
+    }
+}
+
+/// A name of a body declaration inherits `const` with the direction of the
+/// name before it (IEEE 1800 §13.5.2).
+#[test]
+fn every_name_of_a_const_ref_body_declaration_is_read_only() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int v;\n",
+        "  task automatic t;\n",
+        "    const ref int x, y;\n",
+        "    y = 42;\n",
+        "  endtask\n",
+        "  initial t(v, v);\n",
+        "endmodule\n",
+    ));
     assert_eq!(
-        problems(&found, Severity::Error),
-        ["top.sv:7:10: a const variable (IEEE 1800 clause 6) is not elaborated yet"],
+        errors_of(&found),
+        ["top.sv:5:5: `y` is a `const ref` argument and cannot be written"],
         "{}",
         found.render()
     );
+}
+
+/// A bound that names what the body declares is read later, where `const` is
+/// still a part of the direction.
+#[test]
+fn a_const_ref_body_port_bounded_by_a_body_declaration_is_read() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  logic [2:0] v;\n",
+        "  task automatic t;\n",
+        "    localparam int W = 3;\n",
+        "    const ref logic [W-1:0] n;\n",
+        "    $display(n);\n",
+        "  endtask\n",
+        "  initial t(v);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+/// The actual of a `ref` argument, hierarchical or not, is a variable of an
+/// equivalent type (IEEE 1800 §13.5.2, §6.22.2).
+#[test]
+fn a_ref_actual_is_a_variable_of_an_equivalent_type() {
+    for direction in ["ref", "const ref"] {
+        for (formal, actual, refused) in [
+            ("int", "v", false),
+            ("event", "e", false),
+            ("int", "e", true),
+            ("event", "u.e", false),
+            ("int", "u.e", true),
+            ("int", "u.v", false),
+            ("int", "u.P", true),
+            ("int", "b", true),
+            ("int", "u.b", true),
+            ("logic", "w", true),
+            ("logic", "u.w", true),
+        ] {
+            let found = systemverilog(&format!(
+                "module child;\n  parameter int P = 1;\n  int v;\n  byte b;\n  wire w;\n  event e;\n\
+                 endmodule\nmodule top;\n  child u();\n  int v;\n  byte b;\n  wire w;\n  event e;\n  \
+                 task automatic t({direction} {formal} x);\n  endtask\n  \
+                 initial t({actual});\nendmodule\n"
+            ));
+            assert_eq!(
+                !errors_of(&found).is_empty(),
+                refused,
+                "{direction} {formal} with `{actual}`: {}",
+                found.render()
+            );
+        }
+    }
+}
+
+/// `$countdrivers` writes each argument after its net, and the standard
+/// distribution functions alone write their seed.
+#[test]
+fn a_system_call_writes_a_const_ref_argument_at_its_output_positions() {
+    for (statement, refused) in [
+        ("void'($countdrivers(w, n));", true),
+        ("void'($countdrivers(w, f, n));", true),
+        ("void'($dist_uniform(n, 0, 1));", true),
+        ("void'($dist_observe(n));", false),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  wire w;\n  int v;\n  task automatic t(const ref int n);\n    \
+             int f;\n    {statement}\n  endtask\n  initial t(v);\nendmodule\n"
+        ));
+        assert_eq!(
+            !errors_of(&found).is_empty(),
+            refused,
+            "{statement}: {}",
+            found.render()
+        );
+    }
+}
+
+/// A system call writes the leaves of a concatenation, including selects.
+/// An index into a writable leaf can still read a const reference.
+#[test]
+fn a_system_call_checks_the_destinations_of_a_concatenation() {
+    for (direction, destination, bad) in [
+        ("const ref", "{v, {b, n[0]}}", true),
+        ("const ref", "{v[n], b}", false),
+        ("ref", "{v, {b, n[0]}}", false),
+    ] {
+        let source = format!(
+            "module top; int x;\n  task automatic t({direction} int n); int v, b;\n    \
+             $swrite({destination}, \"ok\");\n  endtask\n  initial t(x); endmodule"
+        );
+        let found = systemverilog(&source);
+        let expected = if bad {
+            vec!["top.sv:3:21: `n` is a `const ref` argument and cannot be written"]
+        } else {
+            vec![]
+        };
+        assert_eq!(errors_of(&found), expected, "{source}\n{}", found.render());
+    }
+}
+
+/// The bound expression determines the type of a clockvar, including when
+/// the binding itself needs hierarchical resolution.
+#[test]
+fn a_clockvar_ref_actual_has_the_type_of_its_binding() {
+    for (signal, bound) in [("a", "a"), ("tap", "tap = u.a")] {
+        for (formal, bad) in [("int", true), ("logic [0:7]", false)] {
+            let source = format!(
+                "module leaf; logic [7:0] a; endmodule\n\
+                 module top; bit clk; logic tap; logic [7:0] a; leaf u();\n  \
+                 clocking cb @(posedge clk); input {bound}; endclocking\n  \
+                 task automatic t(const ref {formal} n); endtask\n  \
+                 initial t(cb.{signal}); endmodule"
+            );
+            let found = systemverilog(&source);
+            let expected = bad.then(|| format!(
+                "top.sv:5:13: the actual of a `ref` argument `n` of the task `t` requires a type \
+                 equivalent to `int`, and `cb.{signal}` has type `logic [7:0]` (IEEE 1800 §13.5.2, §6.22.2)"
+            ));
+            assert_eq!(
+                errors_of(&found),
+                expected.as_slice(),
+                "{source}\n{}",
+                found.render()
+            );
+        }
+    }
+}
+
+/// IEEE 1800 §13.5.2 requires automatic lifetime for a reference argument.
+/// Check at its declaration even if no call reaches the task or function.
+#[test]
+fn ref_arguments_require_an_automatic_subroutine() {
+    let found = systemverilog(concat!(
+        "module automatic top;\n",
+        "  child u();\n",
+        "  task inherits(ref int ok); endtask\n",
+        "  function static int f; const ref int n; endfunction\n",
+        "endmodule\n",
+        "module child;\n",
+        "  task t(ref int v); endtask\n",
+        "  function automatic int g; const ref int ok; endfunction\n",
+        "endmodule\n",
+    ));
+    let mut errors = errors_of(&found);
+    errors.sort();
+    assert_eq!(errors, [
+        "top.sv:4:40: reference argument `n` requires an automatic subroutine (IEEE 1800 §13.5.2)",
+        "top.sv:7:18: reference argument `v` requires an automatic subroutine (IEEE 1800 §13.5.2)",
+    ], "{}", found.render());
+}
+
+#[test]
+fn a_qualified_const_ref_cannot_be_passed_as_a_writable_reference() {
+    let found = systemverilog(concat!(
+        "module top; int x;\n",
+        "  task automatic overwrite(ref int v); v = 42; endtask\n",
+        "  task static t(const ref int n); overwrite(t.n); endtask\n",
+        "  initial t(x); endmodule",
+    ));
+    assert_eq!(errors_of(&found), [
+        "top.sv:3:31: reference argument `n` requires an automatic subroutine (IEEE 1800 §13.5.2)",
+        "top.sv:3:45: the actual of a `ref` argument `v` of the task `overwrite` cannot be `n`, a \
+         `const ref` argument (IEEE 1800 §13.5.2)",
+    ], "{}", found.render());
 }
 
 #[test]
@@ -51285,4 +51554,99 @@ fn a_cast_to_void_in_a_function_reports_the_same_error_at_each_kind_of_call_site
     let errors = errors_of(&found);
     assert_eq!(errors.len(), 1, "{}", found.render());
     assert!(errors[0].contains("`x`"), "{}", found.render());
+}
+
+/// The queue status, the queue outputs and the destination of a PLA task are
+/// written (IEEE 1800 clause 20); the operands before them are only read.
+#[test]
+fn a_stochastic_queue_or_pla_output_cannot_be_a_const_ref_argument() {
+    let found = errors_of(&systemverilog(concat!(
+        "module top;\n",
+        "  int v;\n",
+        "  reg [1:0] m [0:1];\n",
+        "  task automatic t(const ref int n, ref int w);\n",
+        "    $q_initialize(1, 1, 4, n);\n",
+        "    $q_remove(1, n, w, w);\n",
+        "    $async$and$array(m, w, n);\n",
+        "    $q_initialize(n, n, n, w);\n",
+        "    $q_remove(n, w, w, w);\n",
+        "  endtask\n",
+        "  initial t(v, v);\n",
+        "endmodule\n",
+    )));
+    let written = "`n` is a `const ref` argument and cannot be written";
+    let expected: Vec<String> = [(5, 28), (6, 18), (7, 28)]
+        .iter()
+        .map(|(line, column)| format!("top.sv:{line}:{column}: {written}"))
+        .collect();
+    assert_eq!(found, expected);
+}
+
+/// A `join_any` or `join_none` block can outlive the call, so only the
+/// initializers of its own declarations use a reference argument
+/// (IEEE 1800-2017 §9.3.2).
+#[test]
+fn a_reference_argument_is_not_used_in_a_detached_fork() {
+    for direction in ["ref", "const ref"] {
+        for join in ["join_any", "join_none"] {
+            let found = errors_of(&systemverilog(&format!(
+                "module top;\n\
+                 int v;\n\
+                 task automatic t({direction} int n);\n\
+                 fork #1 $display(n); {join}\n\
+                 fork begin fork #1 $display(n); join end {join}\n\
+                 fork int saved = n; #1 $display(saved); {join}\n\
+                 endtask\n\
+                 initial t(v);\n\
+                 endmodule\n"
+            )));
+            let message = format!(
+                "`n` is passed by reference and cannot be used in a `fork ... {join}` \
+                 block (IEEE 1800 §9.3.2)"
+            );
+            assert_eq!(found.len(), 2, "{direction} {join}: {found:?}");
+            assert!(
+                found.iter().all(|line| line.ends_with(&message)),
+                "{found:?}"
+            );
+        }
+        let found = errors_of(&systemverilog(&format!(
+            "module top;\n\
+             int v;\n\
+             task automatic t({direction} int n);\n\
+             fork #1 $display(n); join\n\
+             endtask\n\
+             initial t(v);\n\
+             endmodule\n"
+        )));
+        assert!(found.is_empty(), "{found:?}");
+    }
+}
+
+/// A mismatch of signedness or of packing names what differs.
+#[test]
+fn a_reference_type_mismatch_shows_signing_and_packing() {
+    let found = errors_of(&systemverilog(concat!(
+        "module top;\n",
+        "  int unsigned u;\n",
+        "  logic [3:0] p;\n",
+        "  task automatic t(const ref int n);\n",
+        "  endtask\n",
+        "  task automatic s(const ref logic n[3:0]);\n",
+        "  endtask\n",
+        "  initial t(u);\n",
+        "  initial s(p);\n",
+        "endmodule\n",
+    )));
+    let text = found.join("\n");
+    assert_eq!(found.len(), 2, "{text}");
+    assert!(
+        text.contains("`signed int`") && text.contains("`unsigned int`"),
+        "{text}"
+    );
+    assert!(
+        text.contains("`unsigned logic unpacked [3:0]`")
+            && text.contains("`unsigned logic packed [3:0]`"),
+        "{text}"
+    );
 }

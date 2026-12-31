@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| `fork #1 $display(n); join_none` or `join_any` in an automatic task with `const ref int n` | Reports a syntax error at the `const ref` declaration. | Accepts both join kinds. | Reports an error at `n`. | IEEE 1800-2017 §9.3.2 forbids a by-reference formal in such a block, except in the initializer of a variable the fork declares. The regressions are `tests/elaboration_differential/const_ref.rs::a_reference_in_a_detached_fork_is_recorded_against_both_references` and `tests/elaboration.rs::a_reference_argument_is_not_used_in_a_detached_fork`. |

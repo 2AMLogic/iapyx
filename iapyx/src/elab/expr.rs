@@ -21,7 +21,8 @@ use crate::design::{
 use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::literal::{self, LiteralError, MAX_WIDTH};
 use crate::typing::system::{
-    dynamic_bit_stream_operand, is_array_query, is_standard_function, is_system_task, BitQuery,
+    dynamic_bit_stream_operand, is_array_query, is_standard_function, is_system_task,
+    written_argument_positions, BitQuery,
 };
 
 /// The assignment rules to apply now or once a hierarchical name resolves.
@@ -866,6 +867,9 @@ impl Elaborator<'_> {
             }
         }
         let expr = self.written(ctx, written);
+        if writes_argument(name, position) {
+            self.check_writable_target(expr);
+        }
         let message = match (name, position) {
             ("cast", 0) => "the first argument of `$cast` must be a writable variable",
             ("value$plusargs", 1) => {
@@ -1554,6 +1558,14 @@ pub(super) fn is_timing_check(name: &str) -> bool {
 /// A name the standard does not have may be a function of the user's.
 pub(super) fn returns_no_value(name: &str) -> bool {
     is_system_task(name) || is_timing_check(name)
+}
+
+/// Whether the writability check applies to the argument at `position` of a
+/// system task or function (see [`written_argument_positions`]). `$cast` and
+/// `$value$plusargs` check their destinations on their own.
+fn writes_argument(name: &str, position: usize) -> bool {
+    !matches!(name, "cast" | "value$plusargs")
+        && written_argument_positions(name).contains(&position)
 }
 
 /// Whether an explicit slot can be empty in a call without a fixed list

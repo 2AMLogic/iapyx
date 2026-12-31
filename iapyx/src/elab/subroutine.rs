@@ -8,7 +8,7 @@ use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxNode};
 
-use super::decl::View;
+use super::decl::{Scan, View};
 use super::expr::AssignmentKind;
 use super::hierarchical::Typed;
 use super::{direction_of, plan, Ctx, Elaborator, NonValueName};
@@ -63,6 +63,8 @@ pub(crate) enum CallSite {
 /// them until its path resolves to a subroutine.
 #[derive(Clone, Debug)]
 pub(super) struct HeldCall {
+    /// Where the call is written.
+    ctx: Ctx,
     actuals: Vec<Actual>,
     with_clause: Option<Loc>,
     site: CallSite,
@@ -115,7 +117,7 @@ struct Formals {
     incomplete: HashMap<ObjectId, View>,
     /// The ports of the body, each with a name it declares, whose types
     /// elaboration has not read, for [`Elaborator::check_port_types`].
-    unchecked: Vec<(SyntaxNode, SyntaxNode)>,
+    unchecked: Vec<(SyntaxNode, SyntaxNode, Direction)>,
 }
 
 /// What the ports of one declaration of the body write, which a port that
@@ -123,6 +125,9 @@ struct Formals {
 #[derive(Clone)]
 struct PortHeader {
     direction: Direction,
+    /// Whether the direction is `const ref`; a name that writes no
+    /// direction inherits it.
+    constant: bool,
     /// The written type, with no dimensions after a name.
     view: View,
     /// Whether elaboration read the dimensions of the type. It does not
@@ -297,11 +302,11 @@ impl Elaborator<'_> {
             self.report(diagnostic);
         }
         match declared {
-            Some((id, initializers, startup)) => {
+            Some((id, initializers, unconditional)) => {
                 self.deferred.insert(id, waiting);
-                // What a startup initializer needs is reported whether or
-                // not a call reaches the subroutine.
-                for diagnostic in startup {
+                // Lifetime violations and startup initializers are checked
+                // even when no call reaches the subroutine.
+                for diagnostic in unconditional {
                     self.report(diagnostic);
                 }
                 Some(PendingInitializers {
@@ -630,6 +635,23 @@ impl Elaborator<'_> {
                     .drain(..signature_diagnostics),
             );
         }
+        let mut unconditional = startup;
+        if !automatic {
+            for arg in formals
+                .arguments
+                .iter()
+                .filter(|arg| arg.direction == Direction::Ref)
+            {
+                unconditional.push(Diagnostic::error(
+                    Code::Port,
+                    arg.loc,
+                    format!(
+                        "reference argument `{}` requires an automatic subroutine (IEEE 1800 §13.5.2)",
+                        arg.name
+                    ),
+                ));
+            }
+        }
         let Formals {
             mut arguments,
             defaults,
@@ -667,7 +689,7 @@ impl Elaborator<'_> {
                 loc,
             },
         );
-        Some((id, initializers, startup))
+        Some((id, initializers, unconditional))
     }
 
     /// Lowers the initializer expressions of one subroutine where it is
@@ -1083,6 +1105,9 @@ impl Elaborator<'_> {
         if constant {
             self.const_ref_formals.insert(object);
         }
+        if direction == Direction::Ref {
+            self.ref_formals.insert(object);
+        }
         formals.arguments.push(Argument {
             name,
             direction,
@@ -1135,7 +1160,7 @@ impl Elaborator<'_> {
             let base = match &previous {
                 Some((_, view)) if port.inherits_type() => view.clone(),
                 _ => {
-                    let scan = self.scan(node);
+                    let scan = self.port_scan(node, direction);
                     self.view(ctx, node, &scan, None)
                 }
             };
@@ -1236,14 +1261,19 @@ impl Elaborator<'_> {
             .and_then(direction_of)
             .or(previous.as_ref().map(|header| header.direction))
             .unwrap_or(Direction::Input);
+        let constant = match port.direction() {
+            Some(_) => port.is_const(),
+            None => previous.as_ref().is_some_and(|header| header.constant),
+        };
         let inherited = previous.filter(|_| port.inherits_type());
         let header = match inherited {
             Some(header) => PortHeader {
                 direction,
+                constant,
                 ..header
             },
             None => {
-                let scan = self.scan(&syntax);
+                let scan = self.port_scan(&syntax, direction);
                 let written = syntax
                     .children()
                     .filter(|part| !matches!(part.kind(), DECL_ITEM | REJECTED_PORT_DEFAULT));
@@ -1261,6 +1291,7 @@ impl Elaborator<'_> {
                         .any(|part| part.kind() == KW_var);
                 PortHeader {
                     direction,
+                    constant,
                     view,
                     evaluated,
                     can_complete,
@@ -1280,7 +1311,9 @@ impl Elaborator<'_> {
             let view = if header.evaluated && !self.names_undeclared(ctx, dimensions, body) {
                 self.with_unpacked(ctx, &header.view, &decl)
             } else {
-                formals.unchecked.push((syntax.clone(), decl.clone()));
+                formals
+                    .unchecked
+                    .push((syntax.clone(), decl.clone(), direction));
                 let ty = self.typed_argument(types.declared.as_ref());
                 View {
                     ty,
@@ -1305,11 +1338,21 @@ impl Elaborator<'_> {
                 completed,
                 can_complete: header.can_complete,
                 default: None,
-                constant: port.is_const(),
+                constant,
             };
             self.declare_formal(ctx, formal, formals);
         }
         header
+    }
+
+    /// What a port writes of its type. The `const` of `const ref` is part
+    /// of the direction (IEEE 1800 §13.5.2): it declares no const variable.
+    fn port_scan(&mut self, port: &SyntaxNode, direction: Direction) -> Scan {
+        let mut scan = self.scan(port);
+        if direction == Direction::Ref {
+            scan.read_const_as_direction();
+        }
+        scan
     }
 
     /// Reads the type of each port that named what was not declared yet,
@@ -1317,8 +1360,8 @@ impl Elaborator<'_> {
     /// that is not a constant, or a range on a type that takes none. The
     /// argument keeps the type it was declared with.
     fn check_port_types(&mut self, ctx: Ctx, formals: &Formals) {
-        for (port, decl) in &formals.unchecked {
-            let scan = self.scan(port);
+        for (port, decl, direction) in &formals.unchecked {
+            let scan = self.port_scan(port, *direction);
             let view = self.view(ctx, port, &scan, None);
             self.with_unpacked(ctx, &view, decl);
         }
@@ -1827,6 +1870,7 @@ impl Elaborator<'_> {
         self.called.insert(id);
         // A `with` clause of a call by name is refused before it is lowered.
         let call = HeldCall {
+            ctx,
             actuals: self.actuals(ctx, list),
             with_clause: None,
             site,
@@ -1900,6 +1944,7 @@ impl Elaborator<'_> {
         verilog_2005: bool,
     ) -> HeldCall {
         HeldCall {
+            ctx,
             actuals: self.actuals(ctx, call.and_then(ast::Call::args)),
             with_clause: call
                 .and_then(|call| call.syntax().child_node(WITH_CLAUSE))
@@ -1950,6 +1995,7 @@ impl Elaborator<'_> {
         loc: Loc,
     ) -> ExprKind {
         let HeldCall {
+            ctx,
             actuals,
             with_clause: _,
             site,
@@ -1989,7 +2035,7 @@ impl Elaborator<'_> {
             );
         }
         let args = self
-            .bind_arguments(id, called, &actuals, loc)
+            .bind_arguments(ctx, id, called, &actuals, loc)
             .unwrap_or_else(|| {
                 actuals
                     .iter()
@@ -2018,6 +2064,7 @@ impl Elaborator<'_> {
     /// `called` is how the call writes the subroutine.
     fn bind_arguments(
         &mut self,
+        ctx: Ctx,
         id: SubroutineId,
         called: &str,
         actuals: &[Actual],
@@ -2120,7 +2167,7 @@ impl Elaborator<'_> {
             // checked as §13.5 gives it, the one the call writes and the
             // default the call passes alike: the compiler inserts the
             // default where the call leaves the argument out (§13.5.3).
-            if !self.check_driven_actual(argument, expr, supplied.is_some(), the, name) {
+            if !self.check_driven_actual(ctx, argument, expr, supplied.is_some(), the, name) {
                 valid = false;
             }
             ordered.push(expr);
@@ -2140,6 +2187,7 @@ impl Elaborator<'_> {
     /// 1800 §13.5.2). `called` is how the call writes the subroutine.
     fn check_driven_actual(
         &mut self,
+        ctx: Ctx,
         argument: &Argument,
         expr: ExprId,
         written: bool,
@@ -2195,9 +2243,82 @@ impl Elaborator<'_> {
                 if !self.const_ref_formals.contains(&argument.object) {
                     self.pass_by_ref(expr);
                 }
-                true
+                // The object of a hierarchical name is known later.
+                if self.is_name_reference(expr) {
+                    self.check_ref_object_later(ctx, expr, argument.object, of);
+                    return true;
+                }
+                self.check_ref_object(expr, argument.object, &of)
             }
             Direction::Input => true,
+        }
+    }
+
+    /// The object the actual of a `ref` argument names is a variable of a
+    /// type equivalent to that of the argument (IEEE 1800 §13.5.2, §6.22.2):
+    /// no parameter, specparam or net. `of` names the actual. Says whether
+    /// it stands.
+    pub(super) fn check_ref_object(&mut self, expr: ExprId, formal: ObjectId, of: &str) -> bool {
+        let expected = self.design().r#type(self.design().object(formal).ty);
+        let message = match &self.design().expr(expr).kind {
+            ExprKind::Ref(id) if !self.design().object(*id).kind.is_variable() => {
+                format!("{of} shall be a variable (IEEE 1800 §13.5.2)")
+            }
+            ExprKind::Ref(id)
+                if self.const_ref_formals.contains(id)
+                    && !self.const_ref_formals.contains(&formal) =>
+            {
+                format!(
+                    "{of} cannot be `{}`, a `const ref` argument (IEEE 1800 §13.5.2)",
+                    self.design().object(*id).name
+                )
+            }
+            _ => {
+                let Some((required, supplied)) = self.inequivalent_ref_type(expr, expected) else {
+                    return true;
+                };
+                let name = self.design().expr_text(expr);
+                format!(
+                    "{of} requires a type equivalent to `{required}`, and `{name}` has type \
+                     `{supplied}` (IEEE 1800 §13.5.2, §6.22.2)"
+                )
+            }
+        };
+        self.actual_error(expr, Code::Call, message);
+        false
+    }
+
+    /// The required and the supplied type to report for a mismatched reference. Clockvars take the
+    /// type of their binding after all hierarchical names have resolved.
+    fn inequivalent_ref_type(&self, expr: ExprId, expected: &Type) -> Option<(String, String)> {
+        if expected.is_error() {
+            return None;
+        }
+        let mismatch = |ty: &Type| {
+            if ty.is_error() || expected.equivalent(ty) {
+                return None;
+            }
+            let (required, supplied) = (expected.to_string(), ty.to_string());
+            // Types can differ only in what their short names leave out.
+            Some(if required == supplied {
+                (detailed_type(expected), detailed_type(ty))
+            } else {
+                (required, supplied)
+            })
+        };
+        match self.design().expr(expr).kind {
+            ExprKind::Ref(id) => mismatch(self.design().r#type(self.design().object(id).ty)),
+            ExprKind::Clockvar(_) => {
+                let bound = self.stored_type(expr)?;
+                match plan::elaborated_type(&bound) {
+                    Some(ty) => mismatch(&ty),
+                    // A binding can have a type only the typing layer represents.
+                    None => (!plan::data_type(expected).equivalent_element(&bound))
+                        .then(|| (expected.to_string(), bound.to_string())),
+                }
+            }
+            // A name which failed to resolve has already been diagnosed.
+            _ => None,
         }
     }
 
@@ -2280,4 +2401,18 @@ fn argument_count(count: usize) -> String {
         1 => "1 argument".to_owned(),
         count => format!("{count} arguments"),
     }
+}
+
+/// A type named with its signedness and with each dimension as packed or
+/// unpacked.
+fn detailed_type(ty: &Type) -> String {
+    let signing = if ty.signed { "signed" } else { "unsigned" };
+    let mut text = format!("{signing} {}", ty.element.name());
+    for dim in &ty.packed {
+        text.push_str(&format!(" packed {dim}"));
+    }
+    for dim in &ty.unpacked {
+        text.push_str(&format!(" unpacked {dim}"));
+    }
+    text
 }

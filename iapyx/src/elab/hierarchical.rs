@@ -264,6 +264,12 @@ enum Check {
         destination: ExprId,
         message: &'static str,
     },
+    /// The actual of a `ref` argument is a variable of an equivalent type.
+    RefActual {
+        actual: ExprId,
+        formal: ObjectId,
+        of: String,
+    },
     /// A `foreach` over an array named through a hierarchy: its loop
     /// variables take the dimensions of the array its path names.
     Foreach {
@@ -577,6 +583,16 @@ impl Elaborator<'_> {
                 message,
             },
         );
+    }
+
+    pub(super) fn check_ref_object_later(
+        &mut self,
+        ctx: Ctx,
+        actual: ExprId,
+        formal: ObjectId,
+        of: String,
+    ) {
+        self.check_later(ctx, Check::RefActual { actual, formal, of });
     }
 
     pub(super) fn check_foreach_later(
@@ -2086,6 +2102,9 @@ impl Elaborator<'_> {
                 message,
             } => {
                 self.check_system_destination(destination, message);
+            }
+            Check::RefActual { actual, formal, of } => {
+                self.check_ref_object(actual, formal, &of);
             }
             Check::Foreach {
                 stmt,
