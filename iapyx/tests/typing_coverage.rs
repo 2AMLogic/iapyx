@@ -153,7 +153,7 @@ const PROBES: [Probe; 14] = [
     Probe {
         section: "§13.4",
         construct: "matches",
-        source: "function automatic int f(int p); if (p matches 1) return 1; return 0; endfunction \
+        source: "function automatic int f(int p); return p matches 1 ? 1 : 0; endfunction \
                  localparam P = f(0);",
     },
     Probe {

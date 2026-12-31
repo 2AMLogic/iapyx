@@ -687,6 +687,11 @@ member name, and binds the variables inside it; a constant inside it compares
 with its member alone. A false or unknown `&&&` guard continues the search. With no eligible arm,
 the default runs if present.
 
+The condition of an `if` in a constant function may hold `matches` terms
+joined by `&&&` (§12.6.2), with the same patterns. The terms are read in order
+up to the first that does not hold. A pattern's variables are read by the
+terms after it and by the first branch, not by the `else` branch.
+
 A statement that calls a method of a string that writes it, `s.putc(i, c);`
 or `void'(s.itoa(n));` (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15),
 gives the string it names, a variable of the function, an argument it
@@ -722,7 +727,7 @@ compound assignment or increment, a select after the slice on the
 left-hand side or a slice on which a writing method is called, a
 `foreach` over a dynamic array, a queue or an associative array in a
 dimension that follows an empty loop variable,
-`matches` outside a case, classes, interfaces, tagged unions that are not packed, randomize,
+`matches` outside a case and the condition of an `if`, classes, interfaces, tagged unions that are not packed, randomize,
 and any name or type in another scope. A packed struct can be returned and
 selected from directly, as in `mk(7).a`, and so can a string, an unpacked
 struct or an array.
