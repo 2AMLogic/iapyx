@@ -6,7 +6,7 @@ use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxNode};
 
 use super::build::Builder;
-use super::resolve::{source_loc, PatternValue};
+use super::resolve::{source_loc, PatternField, PatternValue};
 use super::{path, FileId, ScopeId, ScopeKind, SymbolKind};
 
 type ScopedNode = (ScopeId, SyntaxNode);
@@ -145,7 +145,7 @@ impl Builder {
         reads: &mut Vec<Step>,
     ) -> ScopeId {
         let key = (source_loc(file, &pattern), scope);
-        let names = self.pattern_bindings(pattern.clone(), None, |expr| {
+        let names = self.pattern_bindings(pattern.clone(), None, scope, |expr| {
             reads.push(Step::Read((scope, expr)));
         });
         let inner = match self.pattern_scopes.get(&key) {
@@ -153,6 +153,8 @@ impl Builder {
             None => {
                 let inner = self.new_scope(ScopeKind::Block, None, Some(scope), None, file);
                 self.pattern_scopes.insert(key, inner);
+                self.pattern_starts
+                    .insert(inner, pattern.text_range().start);
                 for (name, _) in names {
                     if let Some(key) = path::identifier(&name) {
                         self.declare(inner, &key, SymbolKind::Var, name, file);
@@ -176,7 +178,7 @@ impl Builder {
     /// type, so that no member of it is reported missing.
     pub(super) fn bind_pattern_types(&mut self, file: FileId, binding: PatternBinding) {
         let source = self.pattern_value(file, binding.value);
-        for (name, ty) in self.pattern_bindings(binding.pattern, source, |_| {}) {
+        for (name, ty) in self.pattern_bindings(binding.pattern, source, binding.scope, |_| {}) {
             if let Some(&variable) = path::identifier(&name)
                 .and_then(|name| self.scopes[binding.scope].symbols.get(&name))
             {
@@ -192,6 +194,7 @@ impl Builder {
         &self,
         node: SyntaxNode,
         source: Option<PatternValue>,
+        scope: ScopeId,
         mut constant: impl FnMut(SyntaxNode),
     ) -> Vec<(SyntaxNode, Option<PatternValue>)> {
         let mut names = Vec::new();
@@ -207,23 +210,13 @@ impl Builder {
                     let mut parts = node.children();
                     let tag = parts.next().and_then(|tag| path::identifier(&tag));
                     let member = tag.and_then(|tag| {
-                        let (scope, bindings) = self.pattern_fields(source.as_ref()?)?;
-                        let field = *self.scopes[scope].symbols.get(&tag)?;
-                        Some(PatternValue::new(field, &bindings))
+                        let tag = PatternField::Named(tag);
+                        self.pattern_field(source.as_ref()?, tag, scope)
                     });
                     pending.extend(parts.next().map(|value| (value, member)));
                 }
                 ASSIGN_PATTERN => {
                     let start = pending.len();
-                    let fields = source
-                        .as_ref()
-                        .and_then(|source| self.pattern_fields(source));
-                    // Positional items follow declaration order (§10.9.2).
-                    let mut ordered = Vec::new();
-                    if let Some((scope, _)) = &fields {
-                        ordered.extend(self.scopes[*scope].symbols.values().copied());
-                        ordered.sort_by_key(|&field| self.symbols[field].node.text_range().start);
-                    }
                     for (position, item) in node.child_nodes(PATTERN_ITEM).enumerate() {
                         let Some(value) = item.children().last() else {
                             continue;
@@ -232,15 +225,14 @@ impl Builder {
                         // A positional `.name` is the item's only child. A
                         // keyed item has a separate subpattern after the key.
                         let shorthand = key.as_ref() == Some(&value);
-                        let member = fields.as_ref().and_then(|(scope, bindings)| {
-                            let field = match key.filter(|_| !shorthand) {
-                                Some(key) => {
-                                    self.scopes[*scope].symbols.get(&path::identifier(&key)?)?
-                                }
-                                None => ordered.get(position)?,
-                            };
-                            Some(PatternValue::new(*field, bindings))
-                        });
+                        let field = match key.filter(|_| !shorthand) {
+                            Some(key) => path::identifier(&key).map(PatternField::Named),
+                            // Positional items follow declaration order
+                            // (§10.9.2).
+                            None => Some(PatternField::Position(position)),
+                        };
+                        let member = field
+                            .and_then(|field| self.pattern_field(source.as_ref()?, field, scope));
                         pending.push((if shorthand { item } else { value }, member));
                     }
                     pending[start..].reverse();

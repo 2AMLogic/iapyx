@@ -691,6 +691,9 @@ pub(crate) struct Builder {
     pub(super) constraint_loops: BTreeMap<ReadAt, ScopeId>,
     /// Successful pattern scopes, reused by the declaration and reference walks.
     pub(super) pattern_scopes: BTreeMap<ReadAt, ScopeId>,
+    /// Where the pattern of each such scope is written. The scope has no
+    /// node, as its uses span terms and branches.
+    pub(super) pattern_starts: BTreeMap<ScopeId, TextSize>,
     /// The value each pattern variable binds, or `None` when the matched
     /// expression's type is unknown.
     pub(super) pattern_values: BTreeMap<SymbolId, Option<resolve::PatternValue>>,
@@ -826,6 +829,7 @@ impl Builder {
             depth_reported: false,
             constraint_loops: BTreeMap::new(),
             pattern_scopes: BTreeMap::new(),
+            pattern_starts: BTreeMap::new(),
             pattern_values: BTreeMap::new(),
             randomized: BTreeMap::new(),
             scope_randomize: BTreeSet::new(),

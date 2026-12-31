@@ -39198,3 +39198,78 @@ fn an_implementation_of_an_interface_class_matches_its_prototype() {
     );
     one_error(&resolve(&not_virtual), &["is not a virtual method in it"]);
 }
+
+#[test]
+fn inline_constraints_keep_the_scopes_of_successful_patterns() {
+    let design = resolve(
+        "class packet; rand int u, x; endclass
+module top;
+  packet p;
+  initial void'(p.randomize() with {
+    (u matches .v &&& v > 0 ? v : 0) > 0;
+    (u matches .x &&& x > 0 ? x : x) > 0;
+  });
+endmodule",
+    );
+    clean(&design);
+    let targets: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text().to_string().trim() == "x")
+        .map(|reference| reference.target)
+        .collect();
+    assert_eq!(targets.len(), 3, "{}", design.render());
+    assert!(targets[0].is_some(), "{}", design.render());
+    assert_eq!(targets[0], targets[1]);
+    assert_ne!(targets[1], targets[2], "{}", design.render());
+}
+
+#[test]
+fn structure_patterns_take_fields_from_the_used_specialization() {
+    let design = resolve(
+        "typedef struct packed { int first; } intrec_t;
+typedef struct packed { int field; } elem_t;
+typedef struct packed { elem_t first; } pair_t;
+class box #(type T = intrec_t);
+  T data;
+  function int f();
+    if (data matches '{first: .x}) return x.field;
+    if (data matches '{.y}) return y.field;
+    return data.first.field;
+  endfunction
+endclass
+module top;
+  box #(pair_t) b;
+  int i;
+  initial i = b.f();
+endmodule",
+    );
+    clean(&design);
+    let field = target(&design, "data.first.field");
+    for path in ["x.field", "y.field"] {
+        assert_eq!(target(&design, path), field, "{}", design.render());
+    }
+}
+
+#[test]
+fn a_selected_subarray_keeps_the_key_type_of_its_iterator() {
+    let design = resolve(
+        "module top;
+  typedef struct packed { int field; } key_t;
+  typedef struct packed { int val; } val_t;
+  val_t source[3][key_t];
+  val_t q[$];
+  initial begin
+    q = source[0].find(x) with (x.index.field == x.val);
+    if (source[0] matches .p) q = p.find(y) with (y.index.field == y.val);
+  end
+endmodule",
+    );
+    clean(&design);
+    assert_eq!(
+        target(&design, "y.index.field"),
+        target(&design, "x.index.field"),
+        "{}",
+        design.render()
+    );
+}

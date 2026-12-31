@@ -684,7 +684,19 @@ pub(super) struct InlineConstraint {
 pub(super) struct PatternValue {
     declaration: SymbolId,
     bindings: ClassBindings,
+    /// The fields taken from a value whose type a type parameter gives, each
+    /// after the selects written before it. They are looked up in each
+    /// specialization (§8.25).
+    fields: Vec<(ReceiverSelects, PatternField)>,
+    /// The selects written after the last of `fields`.
     selects: ReceiverSelects,
+}
+
+/// A part of a structure or tagged union that a subpattern matches.
+#[derive(Clone)]
+pub(super) enum PatternField {
+    Named(String),
+    Position(usize),
 }
 
 impl PatternValue {
@@ -692,6 +704,7 @@ impl PatternValue {
         Self {
             declaration,
             bindings: bindings.to_vec(),
+            fields: Vec::new(),
             selects: ReceiverSelects::default(),
         }
     }
@@ -14157,14 +14170,15 @@ impl Builder {
         name: &str,
     ) -> bool {
         std::iter::successors(Some(scope), |&scope| self.scopes[scope].parent)
-            .map(|scope| &self.scopes[scope])
-            .take_while(|scope| {
-                scope
+            .take_while(|&scope| {
+                self.scopes[scope]
                     .node
                     .as_ref()
-                    .is_some_and(|node| constraint.range.contains(node.text_range().start))
+                    .map(|node| node.text_range().start)
+                    .or_else(|| self.pattern_starts.get(&scope).copied())
+                    .is_some_and(|start| constraint.range.contains(start))
             })
-            .any(|scope| scope.symbols.contains_key(name))
+            .any(|scope| self.scopes[scope].symbols.contains_key(name))
     }
 
     /// A name read where the call of the first of `contexts` is written: in
@@ -20024,17 +20038,57 @@ impl Builder {
         Some(value)
     }
 
-    /// Read an aggregate's members in the specialization of the matched
-    /// value. Only a whole struct or union supplies fields to a subpattern.
-    pub(super) fn pattern_fields(&self, value: &PatternValue) -> Option<(ScopeId, ClassBindings)> {
+    /// The part `field` of the matched value `source`, matched in `scope`.
+    /// Only a whole struct or union supplies fields to a subpattern. Where a
+    /// type parameter gives the type of the value, its default need not have
+    /// the field a specialization does, so the field is kept by name or
+    /// position until the value is read.
+    pub(super) fn pattern_field(
+        &self,
+        source: &PatternValue,
+        field: PatternField,
+        scope: ScopeId,
+    ) -> Option<PatternValue> {
+        let dependent = !source.fields.is_empty()
+            || self.named_types.get(&source.declaration).is_some_and(|ty| {
+                let ty = self.substitute_type(ty, &source.bindings, 0, Substitution::Forwarding);
+                !self.type_parameters_read(&ty, &[], scope, 0).is_empty()
+            });
+        if dependent {
+            let mut value = source.clone();
+            let selects = std::mem::take(&mut value.selects);
+            value.fields.push((selects, field));
+            return Some(value);
+        }
         let ty = self
-            .value_members(value.declaration, &value.bindings, None)
-            .selected(&value.selects);
+            .value_members(source.declaration, &source.bindings, None)
+            .selected(&source.selects);
+        let (symbol, bindings) = self.field_of(&ty, &field)?;
+        Some(PatternValue::new(symbol, &bindings))
+    }
+
+    fn field_of(
+        &self,
+        ty: &ValueMembers,
+        field: &PatternField,
+    ) -> Option<(SymbolId, ClassBindings)> {
         let scope = ty.scope?;
-        (ty.unpacked_rank == 0
-            && ty.packed_rank == 0
-            && self.scopes[scope].kind == ScopeKind::Struct)
-            .then_some((scope, ty.bindings))
+        if ty.unpacked_rank != 0
+            || ty.packed_rank != 0
+            || self.scopes[scope].kind != ScopeKind::Struct
+        {
+            return None;
+        }
+        let symbols = &self.scopes[scope].symbols;
+        let symbol = match field {
+            PatternField::Named(name) => *symbols.get(name)?,
+            PatternField::Position(position) => {
+                let mut ordered: Vec<_> = symbols.values().copied().collect();
+                ordered.sort_by_key(|&field| self.symbols[field].node.text_range().start);
+                *ordered.get(*position)?
+            }
+        };
+        Some((symbol, ty.bindings.clone()))
     }
 
     /// Record the type in the ordinary type table so a parameter of an
@@ -20068,7 +20122,12 @@ impl Builder {
         let mut shape = reference
             .map(|ty| self.substituted(ty, bindings, 0).shape)
             .unwrap_or_default();
-        if let Some(dimension) = index_dimension {
+        // The dimensions a pattern variable's value was indexed by are not
+        // dimensions of the variable.
+        let index_dimension = index_dimension
+            .map(|dimension| dimension + value.map_or(0, |value| value.selects.indices));
+        let fields = value.map_or(&[][..], |value| &value.fields);
+        if let Some(dimension) = index_dimension.filter(|_| fields.is_empty()) {
             shape
                 .unpacked
                 .extend(self.declared_dimensions(declaration, bindings, 0));
@@ -20090,6 +20149,16 @@ impl Builder {
             unpacked_rank: shape.unpacked.len() + self.hierarchy_rank(declaration),
             packed_rank: shape.packed.len(),
         };
+        for (position, (selects, field)) in fields.iter().enumerate() {
+            let Some((symbol, bindings)) = self.field_of(&ty.selected(selects), field) else {
+                return ValueMembers::default();
+            };
+            let dimension = index_dimension.filter(|_| position + 1 == fields.len());
+            ty = self.value_members(symbol, &bindings, dimension);
+            if dimension.is_some() {
+                return ty;
+            }
+        }
         if let Some(value) = value {
             ty = ty.selected(&value.selects);
         }
