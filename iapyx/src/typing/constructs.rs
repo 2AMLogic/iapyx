@@ -1871,28 +1871,35 @@ impl Evaluator<'_> {
         keys: &mut Keys<'_, '_>,
         want: bool,
     ) -> Result<Filled, Evaluated> {
-        let (bits, parts) = (keys.bits, keys.parts);
-        // The declared width of the target holds no bit of an associative
-        // array, so the value of its `default` is charged as it is read.
-        let declared = std::mem::replace(&mut keys.declared, false);
+        // Whether the value is kept is known only once the element has been
+        // matched, so it is first checked without being evaluated or charged.
+        let unstored = std::mem::replace(&mut keys.unstored, true);
         let outer = std::mem::replace(&mut keys.defaulted, false);
-        let filled = self.filled_from_keys(node, element, keys, accepts_array_default, want)?;
+        let checked = self.filled_from_keys(node, element, keys, accepts_array_default, false)?;
+        keys.unstored = unstored;
         let defaulted = keys.defaulted;
         keys.defaulted |= outer;
-        keys.declared = declared;
-        let Filled::Given(value) = filled else {
+        if matches!(checked, Filled::Missing) {
             return Ok(Filled::Missing);
-        };
-        if !defaulted {
-            // Nothing of the element is kept.
-            (keys.bits, keys.parts) = (bits, parts);
+        }
+        let mut value = None;
+        if want && defaulted {
+            // The declared width of the target holds no bit of an associative
+            // array, so the value of its `default` is charged as it is read.
+            let declared = std::mem::replace(&mut keys.declared, false);
+            let filled = self.filled_from_keys(node, element, keys, accepts_array_default, true)?;
+            keys.declared = declared;
+            let Filled::Given(filled) = filled else {
+                return Ok(Filled::Missing);
+            };
+            value = filled;
         }
         if want {
             self.retain(node, keys, 1)?;
         }
-        Ok(Filled::Given(want.then(|| {
-            Value::Assoc(Vec::new(), value.filter(|_| defaulted).map(Box::new))
-        })))
+        Ok(Filled::Given(
+            want.then(|| Value::Assoc(Vec::new(), value.map(Box::new))),
+        ))
     }
 
     /// The value of a type with pattern subparts, part by part, each part

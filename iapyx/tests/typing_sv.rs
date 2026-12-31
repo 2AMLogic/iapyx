@@ -33030,3 +33030,28 @@ fn a_default_reaches_into_associative_arrays() {
     }
     assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(143));
 }
+
+/// Where the type keys alone give the element of an associative array its
+/// value, nothing of it is kept: it is checked without being executed or
+/// charged (IEEE 1800-2017 §10.9.2).
+#[test]
+fn a_discarded_element_of_an_associative_array_is_not_evaluated() {
+    let scope = scope_of_sv(
+        "typedef bit [524288:0] W; \
+         typedef struct { W saved[1]; W spare[string]; } after_t; \
+         typedef struct { W spare[string]; W saved[1]; } before_t; \
+         localparam after_t P = '{W: '0}; \
+         localparam before_t Q = '{W: '0}; \
+         localparam int N = P.spare.num() + Q.spare.num(); \
+         function automatic int f(); \
+           int q[$] = '{7}; \
+           struct { int m[string]; } s = '{int: q.pop_back()}; \
+           return q.size() * 10 + s.m.num(); \
+         endfunction",
+    );
+    assert_eq!(
+        scope.get("N").and_then(Binding::value),
+        Some(&Value::int(0, 32, Sign::Signed))
+    );
+    assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(10));
+}

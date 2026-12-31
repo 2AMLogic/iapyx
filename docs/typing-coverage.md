@@ -4856,9 +4856,14 @@ A `default` that reaches an associative array it does not take as a whole,
 `'{default: 3}` written for that array: the array has no entry, and 3 is
 what a key without an entry reads (§7.9.11). Where type keys alone give the
 element its value, as in `'{int: 3}`, the array is empty and has no
-`default` of its own. No pinned reference checks this: Icarus Verilog 13.0
-reads no associative array, and Verilator 5.050 fails to build the model of
-the struct-member form and refuses the array form.
+`default` of its own, and the value of the key is checked but not
+evaluated. No pinned reference checks the value read: Icarus Verilog 13.0
+reads neither form (it rejects the array declaration as a syntax error and
+does not support unpacked structs), and Verilator 5.054 fails to build the
+model of either, where the C++ assigns the value to the whole array. The
+expected value rests on the standard alone: §10.9.1 and §10.9.2 apply a
+`default` recursively to an unmatched array or structure, and §7.9.11
+makes it the value of a nonexistent entry.
 
 `first`, `last`, `next` and `prev` find a key in the order of the index
 type and write it into the variable that is their argument, giving 1, or
