@@ -108,3 +108,105 @@ module top; stage s(); defparam s.SELECT=1; endmodule
         }
     }
 }
+
+#[test]
+fn a_newly_generated_defparam_does_not_leave_its_hierarchy() {
+    let source = r#"module leaf #(parameter P=0);
+  initial $display("%m P=%0d", P);
+endmodule
+module chain #(parameter EN1=0, EN2=0);
+  generate if (EN1) begin : b
+    defparam chain.EN2 = 1;
+  end
+  if (EN2) begin : c
+    leaf v();
+  end endgenerate
+endmodule
+module outer #(parameter EN=0);
+  leaf w();
+  generate if (EN) begin : b
+    defparam w.P = 3;
+  end endgenerate
+endmodule
+module top;
+  chain c();
+  outer o();
+  defparam c.EN1=1, o.EN=1;
+endmodule
+"#;
+    let expected = ["top.o.w P=0"];
+    let work = Scratch::new("iapyx-elab", "outward-defparam");
+    let file = work.path().join("top.v");
+    fs::write(&file, source).unwrap();
+    for (language, generation) in [
+        (Language::Verilog2005, "-g2005"),
+        (Language::SystemVerilog, "-g2012"),
+    ] {
+        assert_eq!(ours(source, language).unwrap(), expected, "{language:?}");
+        for (simulator, _, version) in &references() {
+            // Verilator applies the override of `w` from inside the block.
+            if *simulator == "iverilog" {
+                let output = run_iverilog_as(generation, &file, work.path(), 0).unwrap();
+                assert_eq!(lines(&output), expected, "{version}, {language:?}");
+            } else {
+                let standard = match language {
+                    Language::Verilog2005 => "1364-2005",
+                    _ => "1800-2017",
+                };
+                let output = run_verilator_as(Some(standard), &file, work.path(), 0)
+                    .unwrap_or_else(|error| panic!("{version}: {error}"));
+                assert_eq!(lines(&output), ["top.o.w P=3"], "{version}, {language:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_newly_generated_defparam_does_not_reach_a_sibling_iteration() {
+    let source = r#"module leaf #(parameter P=0);
+  initial $display("%m P=%0d", P);
+endmodule
+module stage #(parameter N=0);
+  genvar i;
+  generate for (i=0; i<N; i=i+1) begin : g
+    leaf w();
+    if (i==0) begin : k
+      defparam g[1].w.P = 4;
+    end
+  end endgenerate
+endmodule
+module top; stage s(); defparam s.N=2; endmodule
+"#;
+    let expected = ["top.s.g[0].w P=0", "top.s.g[1].w P=0"];
+    let work = Scratch::new("iapyx-elab", "sibling-defparam");
+    let file = work.path().join("top.v");
+    fs::write(&file, source).unwrap();
+    let references = references();
+    for (language, generation) in [
+        (Language::Verilog2005, "-g2005"),
+        (Language::SystemVerilog, "-g2012"),
+    ] {
+        assert_eq!(ours(source, language).unwrap(), expected, "{language:?}");
+        for (simulator, _, version) in &references {
+            if *simulator == "iverilog" {
+                let output = run_iverilog_as(generation, &file, work.path(), 0).unwrap();
+                assert_eq!(
+                    lines(&output),
+                    ["top.s.g[0].w P=0", "top.s.g[1].w P=4"],
+                    "{version}"
+                );
+            } else {
+                let (accepted, message) = reference_stderr(
+                    simulator,
+                    &reference_flags(simulator, language),
+                    &file,
+                    &work.path().join("top.vvp"),
+                );
+                assert!(
+                    !accepted && message.contains("Unsupported: defparam with arrayed instance"),
+                    "{version}: {message}"
+                );
+            }
+        }
+    }
+}

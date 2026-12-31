@@ -182,6 +182,9 @@ struct Defparam {
     /// Whether the target starts at `$root` (IEEE 1800 §23.3.1): its first
     /// name is a top-level instance, and no scope is searched upward.
     from_root: bool,
+    /// Whether the statement was first read after the initial walk, in a
+    /// scope that overrides added.
+    late: bool,
     segments: Vec<ScopeSegment>,
     /// Where each name of the target is written, one for each segment.
     names: Vec<TextRange>,
@@ -340,21 +343,14 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
             let has_cycle = !recursive.is_empty();
             if !has_cycle {
                 if again == values {
-                    let Some((level, at)) = builder.pending_defparam else {
+                    let Some(level) = builder.pending_defparam else {
                         break;
                     };
                     // Once known values settle, collect the next level of
                     // generate blocks and instance arrays (IEEE 1800 §23.10.4).
-                    // An override there may expose deeper scopes. Reopening a
-                    // completed level would let a loop keep expanding itself.
+                    // An override there may expose deeper scopes. A completed
+                    // level is not reopened, so that elaboration terminates.
                     if level <= last_collected_level {
-                        let message = format!(
-                            "the set of defparams at generate or instance array level {level} \
-                             changed after that level was elaborated"
-                        );
-                        builder
-                            .diagnostics
-                            .push(Diagnostic::error(Code::Parameter, at, message));
                         break;
                     }
                     last_collected_level = level;
@@ -365,7 +361,7 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
                 builder.collect_level = None;
                 // Allow one pass per defparam to propagate an acyclic chain
                 // and one more to check that its assignments have settled.
-                if rounds <= builder.defparams.len() {
+                if rounds <= builder.active_defparams.len() {
                     values = again;
                     continue;
                 }
@@ -836,8 +832,9 @@ struct Builder {
     active_defparams: Vec<usize>,
     /// After the initial walk, collect new statements only at a settled level.
     collect_level: Option<usize>,
-    /// The shallowest uncollected statement in the current hierarchy.
-    pending_defparam: Option<(usize, Loc)>,
+    /// The level of the shallowest uncollected statement in the current
+    /// hierarchy.
+    pending_defparam: Option<usize>,
     /// Declarations along the last resolved target path. A replacement
     /// under the same path does not inherit a discarded scope's override.
     defparam_targets: HashMap<usize, ScopeSites>,
@@ -2698,7 +2695,7 @@ impl Builder {
         {
             collected
         } else {
-            if self.defer_new_defparam(scope, at) {
+            if self.defer_new_defparam(scope) {
                 return;
             }
             let start = self.defparams.len();
@@ -2725,26 +2722,39 @@ impl Builder {
 
     /// During value propagation, remember the first level that still has
     /// statements to collect. Ordinary module instances do not raise the level.
-    fn defer_new_defparam(&mut self, scope: ScopeId, at: Loc) -> bool {
+    fn defer_new_defparam(&mut self, scope: ScopeId) -> bool {
         if !self.applying {
             return false;
         }
-        let level = std::iter::successors(Some(scope), |&id| self.scopes[id].scope.parent)
-            .filter(|&id| {
-                let scope = &self.scopes[id].scope;
-                matches!(scope.kind, ScopeKind::Generate { .. }) || scope.element.is_some()
-            })
-            .count();
+        let level = self.generate_and_array_scopes(scope).count();
         if self.collect_level == Some(level) {
             return false;
         }
-        if self
-            .pending_defparam
-            .is_none_or(|(pending, _)| level < pending)
-        {
-            self.pending_defparam = Some((level, at));
+        if self.pending_defparam.is_none_or(|pending| level < pending) {
+            self.pending_defparam = Some(level);
         }
         true
+    }
+
+    /// The generate block instances and instance array elements `scope` is
+    /// or stands under, the nearest first.
+    fn generate_and_array_scopes(&self, scope: ScopeId) -> impl Iterator<Item = ScopeId> + '_ {
+        std::iter::successors(Some(scope), |&id| self.scopes[id].scope.parent).filter(|&id| {
+            let scope = &self.scopes[id].scope;
+            matches!(scope.kind, ScopeKind::Generate { .. }) || scope.element.is_some()
+        })
+    }
+
+    /// Whether `target` is outside the hierarchy a `defparam` in `scope` may
+    /// change: that of the nearest generate block instance or instance array
+    /// element it is in or under (IEEE 1364-2005 §12.2.1).
+    fn leaves_its_hierarchy(&self, scope: ScopeId, target: ScopeId) -> bool {
+        self.generate_and_array_scopes(scope)
+            .next()
+            .is_some_and(|boundary| {
+                !std::iter::successors(Some(target), |&id| self.scopes[id].scope.parent)
+                    .any(|id| id == boundary)
+            })
     }
 
     fn read_defparam(&mut self, design: &super::Plan, scope: ScopeId, dp: &ast::Defparam) {
@@ -2779,6 +2789,7 @@ impl Builder {
                 gone: false,
                 reads: BTreeSet::new(),
                 from_root,
+                late: self.applying,
                 segments,
                 names,
                 expr: value_node,
@@ -3078,7 +3089,10 @@ impl Builder {
             reads.extend(target_reads);
             defparam.reads = self.parameters_read(reads);
             diagnostics.extend(self.diagnostics.drain(before..));
-            if !matches!(value, Value::Error) {
+            // A statement collected after overrides changed the hierarchy has
+            // no effect outside its own, so it cannot undo what selected it.
+            let ignored = defparam.late && self.leaves_its_hierarchy(defparam.scope, target);
+            if !ignored && !matches!(value, Value::Error) {
                 targets.insert(index, self.scope_sites(target));
                 found
                     .entry(self.scope_key(target))

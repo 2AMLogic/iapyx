@@ -2773,7 +2773,7 @@ module top; holder h(); defparam h.K=2; endmodule",
 }
 
 #[test]
-fn a_generated_defparam_cannot_keep_replacing_its_own_loop_iteration() {
+fn a_generated_defparam_replacing_its_own_loop_iteration_is_not_an_error() {
     let plan = design(
         "module top;
   parameter N=0;
@@ -2782,10 +2782,10 @@ fn a_generated_defparam_cannot_keep_replacing_its_own_loop_iteration() {
   end
 endmodule",
     );
-    assert_eq!(
-        plan.render_diagnostics(),
-        "top.sv:4:5: error: the set of defparams at generate or instance array level 1 changed after that level was elaborated\n"
-    );
+    // The references accept it. The value of `N` is not pinned: the
+    // statement is read on the first walk, which does not yet keep it inside
+    // its generate block as IEEE 1364-2005 §12.2.1 requires.
+    assert!(plan.diagnostics.is_empty(), "{}", plan.render_diagnostics());
 }
 
 #[test]
