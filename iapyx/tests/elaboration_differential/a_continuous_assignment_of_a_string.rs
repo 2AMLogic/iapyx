@@ -6,7 +6,7 @@ fn module(packed_kind: &str, statement: &str) -> String {
         "module child;
   string s;
   int v;
-  wire [7:0] p;
+  {packed_kind} [7:0] p;
 endmodule
 module top;
   child u();
@@ -99,6 +99,7 @@ fn a_string_assigned_to_a_packed_select_or_concatenation_in_a_procedure_is_refus
         "initial {p, q} = s;",
         "initial w[7:0] = s;",
         "initial {dst[0], q} = s;",
+        "initial {q, s[0]} = s;",
     ] {
         assert_refused("logic", statement, "s");
     }
