@@ -14,7 +14,7 @@ use crate::typing::evaluator::{
     checked_total, checked_width, Context, Evaluated, Evaluator, PatternOrigin, Unwrapped, SELF,
 };
 use crate::typing::expr::operands;
-use crate::typing::expr::{integral_bits, signs_together, wildcard_eq, Index, Tag};
+use crate::typing::expr::{index_number, integral_bits, signs_together, wildcard_eq, Index, Tag};
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::operators::{
     can_order_strings, compare_strings, is_unbounded_endpoint, operands_of, string_of,
@@ -39,6 +39,28 @@ pub(crate) fn bit_or(first: Bit, second: Bit) -> Bit {
         (Bit::One, _) | (_, Bit::One) => Bit::One,
         (Bit::Zero, Bit::Zero) => Bit::Zero,
         _ => Bit::X,
+    }
+}
+
+/// The number of bits a type contributes as a streaming slice size (§11.4.14.2).
+/// A variable-size member makes the width of the whole type unknown.
+fn stream_slice_bits(ty: &DataType) -> Option<u128> {
+    match ty {
+        DataType::Array(array) => array
+            .element_count()?
+            .checked_mul(stream_slice_bits(&array.element)?),
+        DataType::Struct(record) if !record.packed => {
+            record.members.iter().try_fold(0u128, |width, member| {
+                let bits = stream_slice_bits(&member.ty)?;
+                if record.union {
+                    Some(width.max(bits))
+                } else {
+                    width.checked_add(bits)
+                }
+            })
+        }
+        ty if ty.is_integral() || ty.is_real() => ty.value_bits(),
+        _ => None,
     }
 }
 
@@ -590,6 +612,57 @@ impl Evaluator<'_> {
         None
     }
 
+    /// Resolve a slice size before reading the stream (§11.4.14.2). A type
+    /// parameter supplies its width and a value parameter supplies its value.
+    fn stream_slice_size(&mut self, size: &SyntaxNode) -> Result<u32, Evaluated> {
+        let range = size.text_range();
+        let ty = if let Some(expr) = ast::exprs(size).next() {
+            let evaluated = self.in_constant_scope().eval(&expr, SELF, true);
+            if evaluated.ty == DataType::Error {
+                return Err(Self::poison());
+            }
+            if !evaluated.is_type {
+                let number = match evaluated.value {
+                    Some(Value::Int(bits, sign)) => index_number(&bits, sign).unwrap_or_else(Some),
+                    _ => None,
+                };
+                return match number {
+                    Some(n @ 1..) => u32::try_from(n).map_err(|_| {
+                        self.error(range, format!(
+                            "the slice size of a streaming concatenation is too wide: the widest is {}",
+                            u32::MAX
+                        ))
+                    }),
+                    _ => Err(self.error(range,
+                        "the slice size of a streaming concatenation shall be a positive constant integer")),
+                };
+            }
+            // A type identifier is a simple_type in Annex A.2.2.1. A select
+            // on that identifier or a type reference is not a simple_type.
+            let simple_name = matches!(Self::unwrap(&expr), Unwrapped::Node(path)
+                if path.kind() == SyntaxKind::PATH_EXPR && !path.children_with_tokens()
+                    .any(|part| matches!(part.kind(), SyntaxKind::SELECT | SyntaxKind::DOT)));
+            if !simple_name {
+                return Err(self.error(
+                    range,
+                    "a streaming slice size that names a type must be a simple type",
+                ));
+            }
+            evaluated.ty
+        } else {
+            // The parser stores a built-in type keyword directly in SLICE_SIZE.
+            self.data_type(size)
+        };
+        match stream_slice_bits(&ty) {
+            Some(bits @ 1..) => u32::try_from(bits).map_err(|_| {
+                self.error(range, format!("the streaming slice size of {bits} bits is too wide"))
+            }),
+            _ => Err(self.error(range, format!(
+                "the streaming slice size requires a type with a fixed positive width, and this is `{ty}`"
+            ))),
+        }
+    }
+
     /// A streaming concatenation `{<< [size] { ... }}` or `{>> [size] { ... }}`:
     /// every operand is self-determined and the width is their sum; `<<`
     /// reverses the order of the slices and `>>` keeps it (IEEE 1800-2017
@@ -597,59 +670,35 @@ impl Evaluator<'_> {
     pub(crate) fn streaming(&mut self, streaming: &ast::StreamConcat, want: bool) -> Evaluated {
         let node = streaming.syntax();
         let slice = match streaming.slice_size() {
-            Some(size) => {
-                let exprs: Vec<SyntaxNode> = ast::exprs(&size).collect();
-                match exprs.first() {
-                    Some(width) => match self.index(width) {
-                        Index::Known { number, .. } if number > 0 && number <= u32::MAX as i128 => {
-                            number as u32
-                        }
-                        Index::Known { number, .. } if number > 0 => {
-                            return self.error(
-                                size.text_range(),
-                                format!(
-                                    "the slice size of a streaming concatenation is {number}, which is too wide: the widest is {}",
-                                    u32::MAX
-                                ),
-                            );
-                        }
-                        _ => {
-                            return self.error(
-                                size.text_range(),
-                                "the slice size of a streaming concatenation shall be a positive constant",
-                            );
-                        }
-                    },
-                    None => {
-                        return self.unsupported(
-                            size.text_range(),
-                            "a type as the slice size of a streaming concatenation",
-                        );
-                    }
-                }
-            }
+            Some(size) => match self.stream_slice_size(&size) {
+                Ok(width) => width,
+                Err(reported) => return reported,
+            },
             None => 1,
         };
+        if let Some(with) = node.child_node(SyntaxKind::WITH_CLAUSE) {
+            return self.unsupported(
+                with.text_range(),
+                "a `with` clause of a streaming concatenation",
+            );
+        }
         let mut stream = Vec4::zero(0);
         for expression in streaming.expressions() {
-            if expression.kind() == SyntaxKind::WITH_CLAUSE {
-                return self.unsupported(
-                    expression.text_range(),
-                    "a `with` clause of a streaming concatenation",
-                );
-            }
             let evaluated = self.value_of_node(&expression, SELF, want);
             if evaluated.ty == DataType::Error {
                 return Self::poison();
             }
             let Some(width) = evaluated.ty.bit_width() else {
-                return self.error(
-                    expression.text_range(),
-                    format!(
-                        "an operand of a streaming concatenation shall be integral, and this is a {}",
-                        evaluated.ty
-                    ),
-                );
+                if super::system::is_bit_stream(&evaluated.ty) {
+                    return self.unsupported(
+                        expression.text_range(),
+                        "a nonintegral bit-stream operand of a streaming concatenation",
+                    );
+                }
+                return self.error(expression.text_range(), format!(
+                    "an operand of a streaming concatenation must have a bit-stream type, and this is `{}`",
+                    evaluated.ty
+                ));
             };
             let part = integral_bits(
                 &evaluated
@@ -666,7 +715,7 @@ impl Evaluator<'_> {
         // `>>` keeps the order of the slices, so the stream is the result. `<<`
         // takes slices from the right: the first is the least significant, and
         // the last, the most significant, is short when the width is not a
-        // multiple of the slice size (IEEE 1800-2017 §11.4.14.1).
+        // multiple of the slice size (IEEE 1800-2017 §11.4.14.2).
         let value = if streaming.operator() == Some(">>") {
             stream
         } else {

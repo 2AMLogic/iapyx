@@ -13623,7 +13623,7 @@ fn streaming_concatenation() {
     assert_eq!(eval_sv(&scope, "$bits({<<4{h}})").to_i128(), Some(16));
     // A width that is not a multiple of the slice size ends in a short slice:
     // `<<` takes slices from the right, so the short one is the most
-    // significant and comes last (IEEE 1800-2017 §11.4.14.1).
+    // significant and comes last (IEEE 1800-2017 §11.4.14.2).
     assert_eq!(
         eval_sv(&scope, "{<<6{16'h3a04}}").to_string(),
         "16'b0001001010000011"
@@ -13632,6 +13632,85 @@ fn streaming_concatenation() {
         eval_sv(&scope, "{>>6{16'h3a04}}").to_string(),
         "16'b0011101000000100"
     );
+}
+
+/// A simple type gives the block width in bits (IEEE 1800-2017 §11.4.14.2).
+/// Reordering preserves the bits of a short leftmost block.
+#[test]
+fn streaming_slice_sizes_use_the_bits_of_a_type() {
+    let scope = scope_of_sv_params(
+        "parameter type T = logic [4:0], parameter N = 3",
+        "",
+        "typedef struct { bit a; logic [3:0] b; } row_t; \
+         typedef bit cols_t[5]; typedef union { byte a; shortint b; } u_t; \
+         typedef T alias_t; localparam logic [71:0] D = 72'h1234_5678_9abc_def1_23; \
+         function automatic logic [12:0] swap(input logic [12:0] v); \
+           typedef logic [3:0] word_t; return {<<word_t{v}}; \
+         endfunction",
+    );
+    for (size, width) in [
+        ("bit", 1),
+        ("logic", 1),
+        ("reg", 1),
+        ("byte", 8),
+        ("shortint", 16),
+        ("integer", 32),
+        ("time", 64),
+        ("shortreal", 32),
+        ("real", 64),
+        ("realtime", 64),
+        ("T", 5),
+        ("alias_t", 5),
+        ("row_t", 5),
+        ("cols_t", 5),
+        ("u_t", 16),
+        ("N", 3),
+        ("N + 1", 4),
+    ] {
+        let expression = format!("{{<< {size} {{D}}}}");
+        assert_eq!(
+            eval_sv(&scope, &expression),
+            eval_sv(&scope, &format!("{{<< {width} {{D}}}}")),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "{>>byte{D}}"), eval_sv(&scope, "D"));
+    assert_eq!(eval_sv(&scope, "swap(13'h1234)").to_i128(), Some(0x865));
+    assert_eq!(
+        eval_sv(&scope, "{<< byte {12'b1xz0_1010_01zx}}").to_string(),
+        "12'b101001zx1xz0"
+    );
+}
+
+/// A type with a variable-size part cannot supply a fixed block width.
+#[test]
+fn invalid_streaming_slice_sizes_are_reported_at_the_size() {
+    let scope = scope_of_sv(
+        "typedef string text_t; typedef bit dyn_t[]; \
+         typedef struct { byte b; text_t s; } row_t; typedef row_t rows_t[2]; \
+         typedef logic [7:0] octet_t; typedef byte huge_t[536870912];",
+    );
+    for (size, problem) in [
+        ("text_t", "fixed positive width"),
+        ("dyn_t", "fixed positive width"),
+        ("rows_t", "fixed positive width"),
+        ("huge_t", "too wide"),
+        ("octet_t[0]", "simple type"),
+        ("0", "positive constant integer"),
+        ("-2", "positive constant integer"),
+        ("2'bx0", "positive constant integer"),
+        ("1.5", "positive constant integer"),
+    ] {
+        let node = expr_sv(&format!("{{<< {size} {{8'h12}}}}"));
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
+        assert!(value.is_none(), "{size}: {value:?}");
+        let [error] = diagnostics.errors() else {
+            panic!("{size}: {:?}", diagnostics.all())
+        };
+        assert!(error.message.contains(problem), "{size}: {}", error.message);
+        assert_eq!(node.text_at(error.range).trim(), size);
+    }
 }
 
 /// A `shortreal` is a real; an operation of two of them gives a `shortreal`,
