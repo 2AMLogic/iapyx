@@ -1546,6 +1546,17 @@ fn scalar(value: &Const) -> Value {
 }
 
 impl Elaborator<'_> {
+    /// Keep the name of an unread typedef in its scope. A cast of the form
+    /// `T'(x)` needs to distinguish a type name from a constant size.
+    pub(super) fn declare_typedef_name(&mut self, ctx: Ctx, decl: &ast::TypedefDecl) {
+        if let Some(name) = decl.name() {
+            self.non_value_names.entry(ctx.scope).or_default().insert(
+                identifier_key(name).to_owned(),
+                super::NonValueName::Typedef,
+            );
+        }
+    }
+
     /// The declaration visible to the typing evaluator at a procedural use site.
     pub(super) fn procedural_declaration(
         &self,
@@ -1579,6 +1590,9 @@ impl Elaborator<'_> {
             }
             // A task or a function is the plan's to declare, with its body.
             LexicalDeclaration::NonValue(super::NonValueName::Subroutine(_)) => None,
+            LexicalDeclaration::NonValue(super::NonValueName::Typedef) => {
+                Some(super::plan::Declaration::Typedef)
+            }
             LexicalDeclaration::NonValue(kind) => Some(super::plan::Declaration::NoValue(
                 self.value_error(kind, name),
             )),

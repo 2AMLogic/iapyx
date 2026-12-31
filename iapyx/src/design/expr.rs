@@ -203,6 +203,24 @@ pub enum CastForm {
     Task,
 }
 
+/// What a static cast converts its operand to (IEEE 1800 §6.24.1), as the
+/// cast writes it. The operand is converted as an assignment to a value of
+/// the resulting type converts it, so it is evaluated at least as wide as
+/// that type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CastTarget {
+    /// A written type, `int'(x)`, `logic'(x)`, `real'(x)`.
+    Type(super::TypeId),
+    /// A size, `8'(x)`: a vector of that many bits with the signedness of
+    /// the operand.
+    Size(u32),
+    /// `signed'(x)` or `unsigned'(x)`: the bits of the operand, at its
+    /// width, with the signedness written.
+    Signing { signed: bool },
+    /// `const'(x)`: the operand's own value and type.
+    Const,
+}
+
 /// What an expression does.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExprKind {
@@ -265,6 +283,11 @@ pub enum ExprKind {
     /// §17.1.1; IEEE 1800 §21.2.1, A.8.2). It has no value, and it holds
     /// its place among the arguments.
     Omitted,
+    /// A static cast, `type'(operand)`. It is no lvalue.
+    Cast {
+        target: CastTarget,
+        operand: ExprId,
+    },
     /// `min:typ:max`.
     MinTypMax {
         min: ExprId,
@@ -294,7 +317,7 @@ impl Expr {
             | ExprKind::ClockingEvent(_)
             | ExprKind::Omitted
             | ExprKind::Unsupported => Vec::new(),
-            ExprKind::Unary { operand, .. } => vec![*operand],
+            ExprKind::Unary { operand, .. } | ExprKind::Cast { operand, .. } => vec![*operand],
             ExprKind::Binary { lhs, rhs, .. } => vec![*lhs, *rhs],
             ExprKind::Conditional {
                 cond,

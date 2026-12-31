@@ -47,7 +47,7 @@ pub use clocking::{
     ClockingBlock, ClockingDirection, ClockingSignal, ClockingSkew, ClockingVar, SkewDelay,
 };
 pub use diagnostic::{render_all, Code, Diagnostic, Note, Section, Severity};
-pub use expr::{BinaryOp, Callee, CastForm, Const, Expr, ExprKind, Select, UnaryOp};
+pub use expr::{BinaryOp, Callee, CastForm, CastTarget, Const, Expr, ExprKind, Select, UnaryOp};
 pub use source::{Expansion, Loc, Place, Position, SourceUnit, Sources};
 pub use specify::{
     DataSource, EdgeTransition, ModulePath, PathCondition, PathConnection, Polarity, PulseLimits,
@@ -1893,6 +1893,7 @@ impl Design {
             | ExprKind::Clockvar(_)
             | ExprKind::ClockingEvent(_)
             | ExprKind::Call { .. }
+            | ExprKind::Cast { .. }
             | ExprKind::Omitted
             | ExprKind::Unsupported => 14,
         }
@@ -2024,6 +2025,18 @@ impl Design {
                     self.write_list(out, args, 1);
                     out.push(')');
                 }
+            }
+            ExprKind::Cast { target, operand } => {
+                match target {
+                    CastTarget::Type(ty) => out.push_str(&self.r#type(*ty).name()),
+                    CastTarget::Size(width) => out.push_str(&width.to_string()),
+                    CastTarget::Signing { signed: true } => out.push_str("signed"),
+                    CastTarget::Signing { signed: false } => out.push_str("unsigned"),
+                    CastTarget::Const => out.push_str("const"),
+                }
+                out.push_str("'(");
+                self.write_expr(out, *operand, 1);
+                out.push(')');
             }
             ExprKind::MinTypMax { min, typ, max } => {
                 self.write_expr(out, *min, 1);
@@ -2510,7 +2523,8 @@ impl Design {
                 Const::Time { value, .. } => value.is_sign_positive(),
                 Const::Fill(_) | Const::Str(_) | Const::Type(_) | Const::Array(_) => false,
             },
-            ExprKind::Unary { .. }
+            ExprKind::Cast { .. }
+            | ExprKind::Unary { .. }
             | ExprKind::Binary { .. }
             | ExprKind::Conditional { .. }
             | ExprKind::Concat(_)
