@@ -232,7 +232,8 @@ pub struct Scope {
     pub name: Option<String>,
     pub parent: Option<ScopeId>,
     /// The construct whose names are written in the scope; `None` for the
-    /// compilation unit, whose items are walked file by file.
+    /// compilation unit and for the bindings of a successful pattern, whose
+    /// uses span individual terms and branches.
     pub node: Option<SyntaxNode>,
     pub file: FileId,
     /// The design element the scope is the body of.

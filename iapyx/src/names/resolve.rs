@@ -2388,21 +2388,10 @@ fn shortest_cycle(set: &[ElementId], bases: &[BaseList]) -> Vec<ElementId> {
 /// reported, not read, in place of overflowing the stack.
 pub(super) const MAX_WALK_DEPTH: usize = 256;
 
-/// A node whose children the walk is still reading, in `scope`.
+/// The children still to read and how to interpret a nested generate item.
 struct Level {
-    scope: ScopeId,
-    node: SyntaxNode,
-    children: SyntaxNodeChildren,
-}
-
-/// Queues the children of `node`, to be read in order before what was
-/// queued earlier.
-fn queue(pending: &mut Vec<Level>, scope: ScopeId, node: SyntaxNode) {
-    pending.push(Level {
-        scope,
-        children: node.children(),
-        node,
-    });
+    conditional: bool,
+    children: super::patterns::ScopedChildren,
 }
 
 /// Whether a name of `names`, which are in source order, is written under
@@ -8877,6 +8866,20 @@ impl Builder {
         matches!((lexical_head(declared), lexical_head(defined)), (Some(a), Some(b)) if a != b)
     }
 
+    /// Queue the children in source order, including the lexical scopes of
+    /// pattern expressions first encountered outside a statement walk.
+    fn queue(&mut self, pending: &mut Vec<Level>, scope: ScopeId, file: FileId, node: &SyntaxNode) {
+        let before = self.scopes.len();
+        let children = self.scoped_children(scope, file, node);
+        for inner in before..self.scopes.len() {
+            self.index_lexical_scope(inner);
+        }
+        pending.push(Level {
+            conditional: Self::is_generate_conditional(node),
+            children,
+        });
+    }
+
     /// Resolves every name under `node` as written in `scope`, and does not
     /// enter a construct that opens a scope: that scope is walked on its
     /// own.
@@ -8905,7 +8908,7 @@ impl Builder {
         }
         self.walk_depth += 1;
         let mut pending = Vec::new();
-        queue(&mut pending, scope, node.clone());
+        self.queue(&mut pending, scope, file, node);
         self.read_queued(file, &mut pending);
         self.walk_depth -= 1;
         if self.walk_depth == 0 {
@@ -8931,12 +8934,11 @@ impl Builder {
     /// queues.
     fn read_queued(&mut self, file: FileId, pending: &mut Vec<Level>) {
         while let Some(level) = pending.last_mut() {
-            let Some(child) = level.children.next() else {
+            let Some((scope, child)) = level.children.next() else {
                 pending.pop();
                 continue;
             };
-            let conditional = Self::is_generate_conditional(&level.node);
-            let scope = level.scope;
+            let conditional = level.conditional;
             self.read_child(scope, file, conditional, child, pending);
         }
     }
@@ -8989,7 +8991,7 @@ impl Builder {
                         self.resolution_function(scope, file, path);
                     }
                 } else {
-                    queue(pending, scope, child);
+                    self.queue(pending, scope, file, &child);
                 }
             }
             // A member following a call, parentheses or a cast (IEEE 1800 A.8.1).
@@ -9005,30 +9007,30 @@ impl Builder {
                     .filter(|node| matches!(node.kind(), GENERATE_IF | GENERATE_CASE))
                     .collect();
                 for conditional in nested.into_iter().rev() {
-                    queue(pending, scope, conditional);
+                    self.queue(pending, scope, file, &conditional);
                 }
             }
             GENERATE_FOR => {
                 if let Some(inner) = self.loop_scope(&child) {
-                    queue(pending, inner, child);
+                    self.queue(pending, inner, file, &child);
                 }
             }
             // The `foreach` of a constraint declares its loop variables for
             // its body (IEEE 1800 §18.5.8.1), as the statement does.
             PROPERTY_IF if is_constraint_foreach(&child) => {
                 let inner = self.constraint_loop(scope, file, &child);
-                queue(pending, inner, child);
+                self.queue(pending, inner, file, &child);
             }
             TYPE_EXPR if self.wildcard_uses.is_none() => {
                 self.read_type_operand(scope, file, &child);
-                queue(pending, scope, child);
+                self.queue(pending, scope, file, &child);
             }
             UNPACKED_DIMENSION => {
                 if let Some(path) = dimension_path(&child) {
                     self.actual_uses
                         .insert((file, path.text_range()), PathUse::TypeQuery);
                 }
-                queue(pending, scope, child);
+                self.queue(pending, scope, file, &child);
             }
             MODULE_HEADER => self.walk_header(scope, file, &child),
             NET_ASSIGN if self.wildcard_uses.is_none() => {
@@ -9089,7 +9091,7 @@ impl Builder {
                 self.walk(scope, file, &child);
                 self.check_new(scope, file, &child);
             }
-            _ => queue(pending, scope, child),
+            _ => self.queue(pending, scope, file, &child),
         }
     }
 
@@ -13402,6 +13404,16 @@ impl Builder {
         })
     }
 
+    /// A lexical scope first declared during name resolution belongs to
+    /// the same instances as its parent, including after the tree is built.
+    fn index_lexical_scope(&mut self, inner: ScopeId) {
+        self.index_scope(inner);
+        if self.instances_built() {
+            let parent = self.scopes[inner].parent.expect("a nested lexical scope");
+            self.sites_of.push(self.sites_of[parent].clone());
+        }
+    }
+
     /// The scope of the loop variables of the `foreach` of a constraint
     /// `node`, written in `scope` (IEEE 1800 §18.5.8.1), a block scope of
     /// its own as the one of the statement is. The third pass declares it
@@ -13421,13 +13433,7 @@ impl Builder {
             file,
         );
         self.constraint_loops.insert(at, inner);
-        self.index_scope(inner);
-        // `sites_of` has one list per scope, and a scope nested in another
-        // exists in each instance the other does.
-        if self.instances_built() {
-            let sites = self.sites_of[scope].clone();
-            self.sites_of.push(sites);
-        }
+        self.index_lexical_scope(inner);
         for name in node.child_nodes(NAME) {
             self.declare(inner, name.text(), SymbolKind::Var, node.clone(), file);
         }

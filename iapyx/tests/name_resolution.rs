@@ -157,6 +157,154 @@ fn top_and_child(design: &Design) -> (usize, usize) {
     (tops[0], children[0])
 }
 
+// ---- pattern matching (§12.6)
+
+/// The declaration reached by each use of a variable, in source order.
+fn variable_declarations(design: &Design, name: &str) -> Vec<usize> {
+    let mut uses: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == name)
+        .collect();
+    uses.sort_by_key(|reference| reference.node.text_range().start);
+    uses.into_iter()
+        .map(|reference| {
+            let Some(Target::Symbol(id)) = reference.target else {
+                panic!("unresolved {name}: {}", design.render());
+            };
+            let symbol = design.symbol(id);
+            assert_eq!(symbol.kind, SymbolKind::Var);
+            symbol.node.text_range().start.as_usize()
+        })
+        .collect()
+}
+
+#[test]
+fn case_matches_bindings_shadow_only_within_their_arm() {
+    for keyword in ["case", "casez", "casex"] {
+        let source = format!(
+            "module top;
+  int n, r;
+  initial begin
+    {keyword} (n) matches
+      .n &&& (n > 0): begin : arm int v; v = n; end
+      .n: begin : arm int v; v = n; end
+      default: r = n;
+    endcase
+    r = n;
+  end
+endmodule"
+        );
+        let design = resolve(&source);
+        clean(&design);
+        let outer = source.find("n, r").unwrap();
+        let first = source.find(".n &&&").unwrap() + 1;
+        let second = source.find(".n:").unwrap() + 1;
+        assert_eq!(
+            variable_declarations(&design, "n"),
+            [outer, first, first, second, outer, outer]
+        );
+    }
+}
+
+#[test]
+fn nested_case_patterns_bind_variables_and_read_constants() {
+    let design = resolve(
+        "module top;
+  parameter P = 1;
+  typedef struct packed { int hi, lo; } pair_t;
+  typedef struct packed { pair_t a; int b, c; } payload_t;
+  typedef union tagged { payload_t Valid; void Invalid; } tag_t;
+  function automatic int f(tag_t u);
+    case (u) matches
+      tagged Valid '{a: '{.p, .*}, b: .q, c: P} &&& (p > q): return p + q;
+      tagged Valid '{a: '{.leaked, Missing}, b: .*, c: .*}: return leaked;
+      tagged Invalid: return leaked;
+      default: return leaked;
+    endcase
+    return leaked;
+  endfunction
+endmodule",
+    );
+    reports(
+        &design,
+        &[
+            "`Missing` is not declared",
+            "10:30: error: `leaked` is not declared",
+            "11:23: error: `leaked` is not declared",
+            "13:12: error: `leaked` is not declared",
+        ],
+    );
+    assert!(
+        matches!(target(&design, "P"), Target::Symbol(id) if matches!(design.symbol(id).kind, SymbolKind::Param { .. }))
+    );
+    for name in ["p", "q"] {
+        assert_eq!(variable_declarations(&design, name).len(), 2);
+    }
+    assert!(!design.symbols().iter().any(|symbol| symbol.name == "."));
+}
+
+#[test]
+fn matches_predicates_expose_bindings_to_later_terms_and_the_true_branch() {
+    let source = "module top;
+  int u, x, r;
+  int y = (x matches .x) ? x : x;
+  initial begin
+    if (u &&& x matches .x &&& x matches .v &&& v > 0) begin : yes
+      int local_value; local_value = x + v;
+    end else r = x;
+    r = x;
+    r = u matches .a &&& a matches .b &&& b > 0 ? a + b : 0;
+  end
+endmodule";
+    let design = resolve(source);
+    clean(&design);
+    let outer = source.find("x, r").unwrap();
+    let conditional = source.find(".x)").unwrap() + 1;
+    let statement = source.find(".x &&&").unwrap() + 1;
+    assert_eq!(
+        variable_declarations(&design, "x"),
+        [
+            outer,
+            conditional,
+            outer,
+            outer,
+            statement,
+            statement,
+            outer,
+            outer
+        ]
+    );
+}
+
+#[test]
+fn matches_bindings_are_absent_before_the_match_and_on_false_paths() {
+    let design = resolve(
+        "module top;
+  int u, r;
+  initial begin
+    if (early &&& u matches .early) r = early; else r = early;
+    r = early;
+    r = u matches .a &&& late &&& a matches .late ? late : a;
+    r = late;
+    if (!(u matches .negated)) r = negated;
+  end
+endmodule",
+    );
+    reports(
+        &design,
+        &[
+            "4:9: error: `early` is not declared",
+            "4:57: error: `early` is not declared",
+            "5:9: error: `early` is not declared",
+            "6:26: error: `late` is not declared",
+            "6:60: error: `a` is not declared",
+            "7:9: error: `late` is not declared",
+            "8:36: error: `negated` is not declared",
+        ],
+    );
+}
+
 // ---- scopes (§23.8, §23.9)
 
 #[test]

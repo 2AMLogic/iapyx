@@ -692,6 +692,8 @@ pub(crate) struct Builder {
     /// written in. The third pass declares it where it reads the loop, and
     /// a later pass reads the same scope.
     pub(super) constraint_loops: BTreeMap<ReadAt, ScopeId>,
+    /// Successful pattern scopes, reused by the declaration and reference walks.
+    pub(super) pattern_scopes: BTreeMap<ReadAt, ScopeId>,
     /// Each call of the `randomize` built into every object, by where its
     /// name is written (IEEE 1800 §18.11): the scope of the class of the
     /// object, and whether the type of the object depends on a type
@@ -824,6 +826,7 @@ impl Builder {
             walk_depth_limit: resolve::MAX_WALK_DEPTH,
             depth_reported: false,
             constraint_loops: BTreeMap::new(),
+            pattern_scopes: BTreeMap::new(),
             randomized: BTreeMap::new(),
             scope_randomize: BTreeSet::new(),
         };
@@ -3427,13 +3430,12 @@ impl Builder {
         node: &SyntaxNode,
         procedure: Option<SyntaxKind>,
     ) {
-        let mut levels = vec![(scope, node.children())];
-        while let Some((scope, children)) = levels.last_mut() {
-            let Some(child) = children.next() else {
+        let mut levels = vec![self.scoped_children(scope, file, node)];
+        while let Some(children) = levels.last_mut() {
+            let Some((scope, child)) = children.next() else {
                 levels.pop();
                 continue;
             };
-            let scope = *scope;
             // The scope the children of `child` are read in, with `child`.
             let next = match child.kind() {
                 PRODUCTION_ITEM if opens_scope(&child) => {
@@ -3483,7 +3485,7 @@ impl Builder {
                 _ => Some((scope, child)),
             };
             if let Some((scope, node)) = next {
-                levels.push((scope, node.children()));
+                levels.push(self.scoped_children(scope, file, &node));
             }
         }
     }

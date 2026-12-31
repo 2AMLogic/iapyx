@@ -52,6 +52,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §23.6, §27.4 | partial |
 | §3.13, §23.3 | partial |
 | §9.3 | done |
+| §12.6 | partial |
 | §13 | done |
 | §23.2.2.3, §25.3, §25.5, §25.7 | partial |
 | §25.8, Clause 27 | done |
@@ -794,6 +795,30 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::randsequence_code_blocks_keep_their_labels_local`
 - `tests/name_resolution.rs::a_for_loop_header_declares_its_variables_for_its_body`
 - `tests/name_resolution.rs::the_names_of_a_for_loop_that_declares_no_variable_are_resolved`
+
+### §12.6
+
+**Rules**
+
+- Each non-default arm of a pattern-matching `case`, `casez` or `casex` has its own scope. The arm's `&&&` guard and statement can use the variables its pattern binds. A nested block can declare its own names.
+- In an `if` or conditional expression, each successful `matches` term brings its pattern variables into scope for subsequent `&&&` terms and the true branch. The false branch and the next statement use the enclosing scope.
+- Structure and tagged patterns bind variables recursively. A constant expression in a pattern is read where the match is written.
+
+**What is not resolved**
+
+- Checking a structure key or a tagged member against the type of the matched value requires type information.
+
+**Read by**
+
+- `scoped_children`
+- `match_pattern`
+
+**Tests**
+
+- `tests/name_resolution.rs::case_matches_bindings_shadow_only_within_their_arm`
+- `tests/name_resolution.rs::nested_case_patterns_bind_variables_and_read_constants`
+- `tests/name_resolution.rs::matches_predicates_expose_bindings_to_later_terms_and_the_true_branch`
+- `tests/name_resolution.rs::matches_bindings_are_absent_before_the_match_and_on_false_paths`
 
 ### §13
 
@@ -2281,7 +2306,22 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 ## Totals
 
-35 rows: 16 done, 18 partial, 1 not started.
+36 rows: 16 done, 19 partial, 1 not started.
+
+## Pattern variable probes against the pinned simulators
+
+`tests/name_resolution_differential.rs::pattern_variable_scopes_follow_section_12_6`
+checks five programs. Icarus Verilog 13.0 reports a syntax error in each.
+Verilator 5.054 and the resolver give the following results. IEEE 1800-2017
+§12.6.1–§12.6.3 supply the scope rules where the references stop at the syntax.
+
+| Probe | Verilator 5.054 | iapyx name resolution |
+|---|---|---|
+| A function returns the variable bound by a guarded case arm | Syntax error at `&&&` | The guard and return read the arm's variable. |
+| A keyed structure pattern binds `.v` in a case arm | Unsupported case matches | The statement reads `v`. |
+| An `if` matches a tagged member with payload pattern `.v` | Unsupported tagged pattern | The true branch reads `v`. |
+| An `if` with a `&&&` guard uses `v` in both branches | Unsupported `&&&` expression | Only the use in the false branch is undeclared. |
+| A conditional expression uses `v` in its true operand | Unsupported `matches` operator | The true operand reads `v`. |
 
 ## Package probes against the pinned simulators
 
