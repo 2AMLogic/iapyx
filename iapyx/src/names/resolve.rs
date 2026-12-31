@@ -10061,17 +10061,26 @@ impl Builder {
             return (receivers, None, selects);
         }
         if parsed.segments.len() == 1 && matches!(last.keyword, Some("this" | "super")) {
-            let value = self.class_context(
-                scope,
-                file,
-                last,
-                &compact(chain),
-                last.keyword == Some("super"),
-            );
-            receivers.push(ResultReceiver {
-                value,
-                ..ResultReceiver::default()
-            });
+            let base = last.keyword == Some("super");
+            // A bare object in a match denotes the same receiver as
+            // `this.member` or `super.member` in the innermost constraint.
+            let object = self
+                .inline_constraints_at(file, path)
+                .next()
+                .filter(|constraint| !constraint.receivers.is_empty())
+                .map(|constraint| (constraint.receivers.clone(), constraint.selects.clone()));
+            if let Some((objects, selects)) = object {
+                if !base {
+                    return (objects, None, selects);
+                }
+                receivers = self.base_receivers(&objects, file, last, &compact(chain));
+            } else {
+                let value = self.class_context(scope, file, last, &compact(chain), base);
+                receivers.push(ResultReceiver {
+                    value,
+                    ..ResultReceiver::default()
+                });
+            }
         }
         for receiver in &mut receivers {
             receiver.previous = Some(last.clone());
@@ -10870,12 +10879,7 @@ impl Builder {
     ) -> Option<(&PatternValue, SymbolId, &TypeRef)> {
         let dimension = selects.index_dimension?;
         let value = self.pattern_values.get(&symbol)?.as_ref()?.at(site)?;
-        let PatternSource::Declaration(declaration) = value.source else {
-            return None;
-        };
-        if !value.fields.is_empty() {
-            return None;
-        }
+        let (declaration, _) = self.pattern_declaration(value, &[])?;
         let key = self.declared_index_key(declaration, dimension + value.selects.indices)?;
         Some((value, declaration, key))
     }
@@ -10893,15 +10897,19 @@ impl Builder {
         scope: ScopeId,
     ) -> bool {
         let owner = self.symbols[symbol].scope;
+        declared
+            .into_iter()
+            .any(|ty| !self.type_parameters_read(ty, &[], owner, 0).is_empty())
+            && self.path_forwards_type(path, scope)
+    }
+
+    fn path_forwards_type(&self, path: &HandlePath, scope: ScopeId) -> bool {
         let types = path
             .handles
             .iter()
             .filter_map(|id| self.named_types.get(id))
             .chain(path.arguments.iter().filter_map(|(_, arg)| arg.as_type()));
-        declared
-            .into_iter()
-            .any(|ty| !self.type_parameters_read(ty, &[], owner, 0).is_empty())
-            && self.uses_type_parameter(types, scope)
+        self.uses_type_parameter(types, scope)
     }
 
     /// Whether a handle or scope qualifier forwards a lexical type parameter,
@@ -20271,7 +20279,7 @@ impl Builder {
         let mut values = if let Some(member) = held {
             PatternValues::Shared(self.held_pattern_value(member)?)
         } else {
-            self.receiver_pattern_values(&receivers, &selects, scope)?
+            self.receiver_pattern_values(&receivers, scope)?
         };
         values.select(&selects);
         Some(values)
@@ -20280,7 +20288,6 @@ impl Builder {
     fn receiver_pattern_values(
         &self,
         receivers: &[ResultReceiver],
-        selects: &ReceiverSelects,
         scope: ScopeId,
     ) -> Option<PatternValues> {
         // A lexical pattern variable already carries the sources for all
@@ -20301,20 +20308,10 @@ impl Builder {
             let value = receiver.value.as_ref().and_then(|cursor| match *cursor {
                 Cursor::Symbol(symbol) | Cursor::Member(symbol) => {
                     let mut value = self.symbol_pattern_value(symbol, &receiver.bindings, site)?;
+                    // A later subpattern or locator can read a type parameter
+                    // absent from the element type (e.g. a field's array key).
                     if let Some(path) = &receiver.qualifier {
-                        // A whole array can have any of its keys read
-                        // later, through the variable bound to it.
-                        let keys = match selects.index_dimension {
-                            Some(_) => self
-                                .selected_key_type(symbol, selects)
-                                .into_iter()
-                                .collect::<Vec<_>>(),
-                            None => (0..self.declared_dimensions(symbol, &[], 0).len())
-                                .filter_map(|dimension| self.declared_index_key(symbol, dimension))
-                                .collect(),
-                        };
-                        let types = self.named_types.get(&symbol).into_iter().chain(keys);
-                        if self.forwards_parameters(symbol, types, path, scope) {
+                        if self.path_forwards_type(path, scope) {
                             value.qualifier = Some(path.clone());
                         }
                     }
@@ -20507,33 +20504,18 @@ impl Builder {
         enclosing: &[(SymbolId, ClassArgument)],
         index_dimension: Option<usize>,
     ) -> ValueMembers {
-        let mut declaration = match value.source {
-            PatternSource::Declaration(declaration) => declaration,
-            PatternSource::Object(class) => {
-                return ValueMembers {
-                    scope: Some(class),
-                    bindings: enclosing.to_vec(),
-                    copied: true,
-                    ..ValueMembers::default()
-                }
-                .selected(&value.selects);
+        if let PatternSource::Object(class) = value.source {
+            return ValueMembers {
+                scope: Some(class),
+                bindings: enclosing.to_vec(),
+                copied: true,
+                ..ValueMembers::default()
             }
-        };
-        // A read held for one specialization is given what the handles of
-        // the match denote there, which replaces what they gave as written.
-        let mut bindings = if value.qualifier.is_some() && !enclosing.is_empty() {
-            Vec::new()
-        } else {
-            self.substitute_bindings(&value.bindings, enclosing, 0, Substitution::Forwarding)
-        };
-        bindings.extend_from_slice(enclosing);
-        for (selects, field) in &value.fields {
-            let ty = self.declared_value_members(declaration, &bindings, selects.index_dimension);
-            let Some(next) = self.field_of(&ty.selected(selects), field) else {
-                return ValueMembers::default();
-            };
-            (declaration, bindings) = next;
+            .selected(&value.selects);
         }
+        let Some((declaration, bindings)) = self.pattern_declaration(value, enclosing) else {
+            return ValueMembers::default();
+        };
         let selects = &value.selects;
         let ty = match index_dimension {
             // The locator operates on the subarray left after the match.
@@ -20547,6 +20529,30 @@ impl Builder {
                 .selected(selects),
         };
         ValueMembers { copied: true, ..ty }
+    }
+
+    /// Follow the same projections for a matched value and its declared key.
+    fn pattern_declaration(
+        &self,
+        value: &PatternValue,
+        enclosing: &[(SymbolId, ClassArgument)],
+    ) -> Option<(SymbolId, ClassBindings)> {
+        let PatternSource::Declaration(mut declaration) = value.source else {
+            return None;
+        };
+        // A read held for one specialization is given what the handles of
+        // the match denote there, which replaces what they gave as written.
+        let mut bindings = if value.qualifier.is_some() && !enclosing.is_empty() {
+            Vec::new()
+        } else {
+            self.substitute_bindings(&value.bindings, enclosing, 0, Substitution::Forwarding)
+        };
+        bindings.extend_from_slice(enclosing);
+        for (selects, field) in &value.fields {
+            let ty = self.declared_value_members(declaration, &bindings, selects.index_dimension);
+            (declaration, bindings) = self.field_of(&ty.selected(selects), field)?;
+        }
+        Some((declaration, bindings))
     }
 
     fn declared_value_members(

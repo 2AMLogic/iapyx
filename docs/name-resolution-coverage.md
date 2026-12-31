@@ -835,6 +835,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::pattern_members_follow_different_declarations_in_the_enclosing_instances`
 - `tests/name_resolution.rs::pattern_variables_bound_to_iterator_indices_keep_the_key_type`
 - `tests/name_resolution.rs::an_iterator_index_pattern_uses_the_specialized_key_type`
+- `tests/name_resolution.rs::array_patterns_keep_forwarded_keys_through_typedefs_and_fields`
+- `tests/name_resolution.rs::matching_this_in_an_inline_constraint_binds_the_randomized_object`
 - `tests/name_resolution.rs::pattern_variables_preserve_builtin_and_unknown_types_across_matches`
 - `tests/name_resolution.rs::pattern_scopes_in_cross_filters_preserve_and_shadow_coverpoints`
 - `tests/name_resolution.rs::a_pattern_variable_hides_the_candidate_in_a_coverpoint_filter`

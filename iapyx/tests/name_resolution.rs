@@ -819,6 +819,77 @@ module top; reader #({given}) r; initial r.f(); endmodule"
 }
 
 #[test]
+fn array_patterns_keep_forwarded_keys_through_typedefs_and_fields() {
+    for (declaration, direct, pattern) in [
+        (
+            "typedef int table_t[K]; table_t data;",
+            "link.data",
+            "link.data matches .whole",
+        ),
+        (
+            "typedef struct { int tab[K]; } book_t; book_t book;",
+            "link.book.tab",
+            "link.book matches '{tab: .whole}",
+        ),
+    ] {
+        let program = |default: &str, given: &str, body: &str| {
+            format!(
+                "typedef struct packed {{ int field; }} key_t;
+class box #(type K = int); {declaration} endclass
+class reader #(type U = {default});
+  box #(U) link;
+  int q[$];
+  function void f();
+    {body}.find(i) with (i.index.field);
+  endfunction
+endclass
+module top; reader #({given}) r; initial r.f(); endmodule"
+            )
+        };
+        for body in [format!("q = {direct}"), format!("if ({pattern}) q = whole")] {
+            let design = resolve(&program("int", "key_t", &body));
+            clean(&design);
+            assert_eq!(
+                target(&design, "i.index.field"),
+                Target::Member(members_of(&design, "key_t")["field"])
+            );
+            reports(
+                &resolve(&program("key_t", "int", &body)),
+                &["the iterator index has no member `field` where `K` is `int`"],
+            );
+        }
+    }
+}
+
+#[test]
+fn matching_this_in_an_inline_constraint_binds_the_randomized_object() {
+    let call = "p.randomize() with {
+      (this matches .v &&& v.field == this.field ? v.caller_only : 0);
+    }";
+    for caller in [
+        format!(
+            "class caller;
+  int caller_only;
+  packet p = new;
+  function int f(); return {call}; endfunction
+endclass
+module top; caller c = new; initial void'(c.f()); endmodule"
+        ),
+        format!("module top; packet p = new; initial void'({call}); endmodule"),
+    ] {
+        let program = format!("class packet; rand int field; endclass\n{caller}");
+        let design = resolve(&program);
+        one_error(
+            &design,
+            &["`v` is a variable and has no member `caller_only`"],
+        );
+        let field = symbol_of(&design, "packet", "field");
+        assert_eq!(target(&design, "v.field"), Target::Member(field));
+        assert_eq!(target(&design, "this.field"), Target::Member(field));
+    }
+}
+
+#[test]
 fn an_array_pattern_keeps_the_key_type_of_its_own_class() {
     let program = |default: &str, given: &str| {
         format!(
