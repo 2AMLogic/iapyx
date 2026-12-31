@@ -1099,8 +1099,11 @@ impl Evaluator<'_> {
             .any(|child| child.first_token_text() == Some("signed"))
             || keywords.contains(&SyntaxKind::KW_signed);
         let sign = if signed { Sign::Signed } else { Sign::Unsigned };
-        if keywords.contains(&SyntaxKind::KW_tagged) {
-            return self.unsupported(node.text_range(), "a tagged union").ty;
+        let tagged = keywords.contains(&SyntaxKind::KW_tagged);
+        if tagged && !(union && packed) {
+            return self
+                .unsupported(node.text_range(), "a tagged union that is not packed")
+                .ty;
         }
         let mut members = Vec::new();
         let mut union_width = None;
@@ -1134,12 +1137,21 @@ impl Evaluator<'_> {
                 }
                 let item_type = self.with_dimensions(&member_type, &item);
                 let width = item_type.bit_width().unwrap_or(0);
-                if packed && !item_type.is_integral() {
+                let void = item_type == DataType::Void;
+                if void && !tagged {
+                    return self
+                        .error(
+                            name.text_range(),
+                            format!("only a tagged union has a `void` member, and `{text}` is one"),
+                        )
+                        .ty;
+                }
+                if packed && !void && !item_type.is_integral() {
                     return self.error(name.text_range(), format!(
                         "a member of a packed struct or union shall be integral, and `{text}` is a {item_type}"
                     )).ty;
                 }
-                if packed && union {
+                if packed && union && !tagged {
                     let expected = *union_width.get_or_insert(width);
                     if width != expected {
                         let message = format!(
@@ -1174,12 +1186,18 @@ impl Evaluator<'_> {
                 member.offset = after;
             }
         }
-        DataType::Struct(StructType {
+        let record = StructType {
             packed,
             union,
+            tagged,
             sign,
             members: members.into(),
-        })
+        };
+        // The tag of a tagged union widens its widest member.
+        if tagged && checked_total(u128::from(record.width()), "the type").is_err() {
+            return self.error(node.text_range(), "the type is too wide").ty;
+        }
+        DataType::Struct(record)
     }
 
     /// An `enum`: its base type, `int` when none is written, and its names

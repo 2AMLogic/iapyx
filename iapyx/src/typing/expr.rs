@@ -10,7 +10,8 @@ use iapyx_value::{Bit, Sign, Vec4};
 use crate::design::TimeUnit;
 use crate::typing::constructs::MISPLACED_NEW;
 use crate::typing::data_type::{
-    ArrayDimension, ArrayType, DataType, ElementType, PackedArrayType, Range, VectorType,
+    ArrayDimension, ArrayType, DataType, ElementType, PackedArrayType, Range, StructType,
+    VectorType,
 };
 use crate::typing::declaration::TYPE_AS_VALUE;
 use crate::typing::diagnostics::Diagnostics;
@@ -256,6 +257,12 @@ impl Selected {
     ) -> Evaluated {
         match self {
             Self::Bits(selection, ty) => {
+                let held = value.as_ref().and_then(Value::bits);
+                if let (true, Some(tag), Some(base)) = (want, &selection.tag, held) {
+                    if let Err(message) = tag.check(base) {
+                        return evaluator.error(range, message);
+                    }
+                }
                 let selected = value
                     .as_ref()
                     .and_then(Value::bits)
@@ -430,6 +437,63 @@ pub(crate) struct Selection {
     width: u32,
     sign: Sign,
     two_state: bool,
+    tag: Option<Tag>,
+}
+
+/// The tag a member of a packed tagged union needs: the union holds it in
+/// `width` bits from `lsb`, its most significant ones (IEEE 1800-2017
+/// §7.3.2).
+pub(crate) struct Tag {
+    lsb: u32,
+    width: u32,
+    value: u32,
+    member: String,
+}
+
+impl Tag {
+    pub(super) fn of(record: &StructType, index: usize) -> Self {
+        let width = record.tag_bits();
+        Self {
+            lsb: record.width() - width,
+            width,
+            value: u32::try_from(index).unwrap_or(u32::MAX),
+            member: record.members[index].name.clone(),
+        }
+    }
+
+    /// The bits that name this member.
+    pub(super) fn bits(&self) -> Vec4 {
+        Vec4::from_u128(self.width, u128::from(self.value))
+    }
+
+    pub(super) fn lsb(&self) -> u32 {
+        self.lsb
+    }
+
+    /// Whether the union `base` holds this member; the error of reading or
+    /// writing a member it does not hold (§11.9).
+    pub(super) fn check(&self, base: &Vec4) -> Result<(), String> {
+        let expected = self.bits();
+        let mut known = true;
+        let mut same = true;
+        for bit in 0..self.width {
+            let held = base.bit(self.lsb + bit);
+            known &= matches!(held, Bit::Zero | Bit::One);
+            same &= held == expected.bit(bit);
+        }
+        let member = &self.member;
+        if !known {
+            Err(format!(
+                "the tagged union has no known tag, and `{member}` is read or written through it"
+            ))
+        } else if !same {
+            Err(format!(
+                "the tagged union holds another member than `{member}`"
+            ))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 impl Selection {
@@ -452,7 +516,27 @@ impl Selection {
             width: ty.bit_width().unwrap_or(0),
             sign: ty.sign().unwrap_or_default(),
             two_state: ty.is_two_state(),
+            tag: None,
         }
+    }
+
+    /// Checks the tags of the tagged unions the selections of `path` pass
+    /// through, from the value `base` they start at.
+    pub(crate) fn check_tags(path: &[Self], base: &Vec4) -> Result<(), String> {
+        if path.iter().all(|selection| selection.tag.is_none()) {
+            return Ok(());
+        }
+        let mut held = base.clone();
+        for selection in path {
+            if let Some(tag) = &selection.tag {
+                tag.check(&held)?;
+            }
+            let Value::Int(next, _) = selection.read(&held) else {
+                break;
+            };
+            held = next;
+        }
+        Ok(())
     }
 
     pub(crate) fn read(&self, base: &Vec4) -> Value {
@@ -460,7 +544,10 @@ impl Selection {
         let mut selected = Vec4::filled(self.width, fill);
         for bit in 0..self.width {
             if let Some(index) = self.position(bit).filter(|&i| i < base.width()) {
-                selected.set_bit(bit, base.bit(index));
+                let value = base.bit(index);
+                if !self.two_state || !value.is_unknown() {
+                    selected.set_bit(bit, value);
+                }
             }
         }
         Value::Int(selected, self.sign)
@@ -1538,8 +1625,15 @@ impl Evaluator<'_> {
         };
         let member = &record.members[index];
         let member_type = member.ty.clone();
+        if member_type == DataType::Void {
+            return Err(self.error(
+                node.text_range(),
+                format!("`{segment}` is a `void` member, which holds no value"),
+            ));
+        }
         if record.packed {
-            let selection = Selection::member(member.offset, &member_type);
+            let mut selection = Selection::member(member.offset, &member_type);
+            selection.tag = record.tagged.then(|| Tag::of(record, index));
             Ok(Selected::Bits(selection, member_type))
         } else {
             Ok(Selected::Member(index, member_type))
@@ -1991,6 +2085,7 @@ impl Evaluator<'_> {
             width,
             sign: selected_type.sign().unwrap_or_default(),
             two_state: ty.is_two_state(),
+            tag: None,
         };
         Ok(Selected::Bits(selection, selected_type))
     }

@@ -651,6 +651,7 @@ impl PatternOrigin {
 enum Top {
     Pattern(ast::AssignPattern),
     New(ast::NewExpr, SyntaxNode),
+    Tagged(ast::TaggedExpr),
 }
 
 /// Types and evaluates expressions in a scope.
@@ -984,6 +985,11 @@ impl<'a> Evaluator<'a> {
             }
             let top = match node.kind() {
                 SyntaxKind::ASSIGN_PATTERN => ast::AssignPattern::cast(node).map(Top::Pattern),
+                // Without a target the expression is reported where it is
+                // evaluated on its own.
+                SyntaxKind::TAGGED_EXPR if target.is_some() => {
+                    ast::TaggedExpr::cast(node).map(Top::Tagged)
+                }
                 SyntaxKind::NEW_EXPR if with_new && depth == start_depth => {
                     ast::NewExpr::cast(node)
                         .and_then(|new| new.size().map(|size| Top::New(new, size)))
@@ -994,6 +1000,7 @@ impl<'a> Evaluator<'a> {
             let evaluated = match top {
                 Top::Pattern(pattern) => self.evaluate_pattern(&pattern, target, want, origin),
                 Top::New(new, size) => self.new_elements(&new, &size, target, want),
+                Top::Tagged(tagged) => self.tagged_value(&tagged, target, want, origin),
             };
             self.spendings.depth.set(start_depth);
             return Some(evaluated);

@@ -105,7 +105,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 13] = [
+const PROBES: [Probe; 14] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
@@ -113,8 +113,14 @@ const PROBES: [Probe; 13] = [
     },
     Probe {
         section: "§7.3",
-        construct: "tagged",
+        construct: "tagged union that is not packed",
         source: "typedef union tagged { int a; bit b; } u_t;",
+    },
+    Probe {
+        section: "§7.3",
+        construct: "tagged union expression",
+        source: "typedef union tagged packed { int a; bit b; } u_t; localparam u_t U = tagged a 1; \
+                 localparam P = U == (tagged a 1);",
     },
     Probe {
         section: "§10.9",
@@ -146,9 +152,9 @@ const PROBES: [Probe; 13] = [
     },
     Probe {
         section: "§13.4",
-        construct: "tagged union pattern",
-        source: "function automatic int f(int p); case (p) matches tagged Word .v: return v; \
-                 default: return 0; endcase endfunction localparam P = f(0);",
+        construct: "matches",
+        source: "function automatic int f(int p); if (p matches 1) return 1; return 0; endfunction \
+                 localparam P = f(0);",
     },
     Probe {
         section: "§8, §25",
