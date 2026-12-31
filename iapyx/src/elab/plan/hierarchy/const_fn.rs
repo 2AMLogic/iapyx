@@ -1818,9 +1818,15 @@ fn dispatch(
     node: &SyntaxNode,
     typed: impl FnOnce(SyntaxNode) -> ExpressionResult,
 ) -> ExpressionResult {
-    match bare(node) {
-        Bare::Name(path) => read_name(scopes, id, &path),
-        Bare::Expression(top) => typed(top),
+    let top = through_paren(node);
+    // A path of one name and no select is a bare name.
+    if top.kind() == PATH_EXPR
+        && top.child_nodes(PATH_NAME).count() == 1
+        && top.child_node(SELECT).is_none()
+    {
+        read_name(scopes, id, &top)
+    } else {
+        typed(top)
     }
 }
 
@@ -2013,16 +2019,6 @@ fn finish(
     }
 }
 
-/// The expression inside any `EXPR` wrapper and grouping parentheses.
-enum Bare {
-    /// A path of one name and no select.
-    Name(SyntaxNode),
-    /// Anything else, a call of a constant function included, which the
-    /// evaluator reads whole: the node through the wrapper and grouping
-    /// parentheses.
-    Expression(SyntaxNode),
-}
-
 /// The node an expression stands for through the `EXPR` wrapper and the
 /// parentheses. An attribute instance the parser attached to the wrapper
 /// stands before the operand, which it reports; the operand is what
@@ -2052,17 +2048,5 @@ pub(in crate::elab::plan) fn through_paren(node: &SyntaxNode) -> SyntaxNode {
             }
             _ => return node,
         }
-    }
-}
-
-fn bare(node: &SyntaxNode) -> Bare {
-    let node = through_paren(node);
-    if node.kind() == PATH_EXPR
-        && node.child_nodes(PATH_NAME).count() == 1
-        && node.child_node(SELECT).is_none()
-    {
-        Bare::Name(node)
-    } else {
-        Bare::Expression(node)
     }
 }
