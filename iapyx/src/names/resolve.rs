@@ -10777,10 +10777,7 @@ impl Builder {
         }
         let cast_type = receiver.cast.as_ref().and_then(|cast| cast.ty.named());
         let array_type = cast_type.or_else(|| self.named_types.get(&symbol));
-        let key_type = step
-            .selects
-            .index_dimension
-            .and_then(|dimension| self.declared_index_key(symbol, dimension));
+        let key_type = self.selected_key_type(symbol, &step.selects);
         let parameters_read = |bindings: &[(SymbolId, ClassArgument)], scope| {
             array_type
                 .into_iter()
@@ -10790,7 +10787,20 @@ impl Builder {
         };
         let mut parameters = parameters_read(&receiver.bindings, scope);
         let mut qualified = None;
-        if let Some(path) = &receiver.qualifier {
+        let site = receiver.site.map(|site| site.instance);
+        if let Some((value, declaration, key)) = self.matched_key_type(symbol, &step.selects, site)
+        {
+            // The parameters of the class declaring the matched array, read
+            // through the handle it was matched through, if one forwards them.
+            if let Some(path) = &value.qualifier {
+                let owner = self.symbols[declaration].scope;
+                parameters = self.type_parameters_read(key, &[], owner, 0);
+                qualified = Some(path.clone());
+            } else {
+                let key = self.substitute_type(key, &value.bindings, 0, Substitution::Forwarding);
+                parameters = self.type_parameters_read(&key, &receiver.bindings, scope, 0);
+            }
+        } else if let Some(path) = &receiver.qualifier {
             let types = array_type.into_iter().chain(key_type);
             if self.forwards_parameters(symbol, types, path, scope) {
                 parameters = parameters_read(&[], self.symbols[symbol].scope);
@@ -10838,6 +10848,36 @@ impl Builder {
             },
         );
         true
+    }
+
+    /// The declared type of the associative key `selects` reads. A member
+    /// reached through it depends on the parameters this type names, which
+    /// the type of the array's elements need not.
+    fn selected_key_type(&self, symbol: SymbolId, selects: &ReceiverSelects) -> Option<&TypeRef> {
+        selects
+            .index_dimension
+            .and_then(|dimension| self.declared_index_key(symbol, dimension))
+    }
+
+    /// The key `selects` reads of an array a pattern variable holds. The
+    /// variable has no dimensions of its own: they are those of the
+    /// declaration it matched, after the selects written in the match.
+    fn matched_key_type(
+        &self,
+        symbol: SymbolId,
+        selects: &ReceiverSelects,
+        site: Option<InstanceId>,
+    ) -> Option<(&PatternValue, SymbolId, &TypeRef)> {
+        let dimension = selects.index_dimension?;
+        let value = self.pattern_values.get(&symbol)?.as_ref()?.at(site)?;
+        let PatternSource::Declaration(declaration) = value.source else {
+            return None;
+        };
+        if !value.fields.is_empty() {
+            return None;
+        }
+        let key = self.declared_index_key(declaration, dimension + value.selects.indices)?;
+        Some((value, declaration, key))
     }
 
     /// Whether the types `declared` of `symbol` read a type parameter that
@@ -20231,7 +20271,7 @@ impl Builder {
         let mut values = if let Some(member) = held {
             PatternValues::Shared(self.held_pattern_value(member)?)
         } else {
-            self.receiver_pattern_values(&receivers, scope)?
+            self.receiver_pattern_values(&receivers, &selects, scope)?
         };
         values.select(&selects);
         Some(values)
@@ -20240,6 +20280,7 @@ impl Builder {
     fn receiver_pattern_values(
         &self,
         receivers: &[ResultReceiver],
+        selects: &ReceiverSelects,
         scope: ScopeId,
     ) -> Option<PatternValues> {
         // A lexical pattern variable already carries the sources for all
@@ -20261,8 +20302,19 @@ impl Builder {
                 Cursor::Symbol(symbol) | Cursor::Member(symbol) => {
                     let mut value = self.symbol_pattern_value(symbol, &receiver.bindings, site)?;
                     if let Some(path) = &receiver.qualifier {
-                        let ty = self.named_types.get(&symbol);
-                        if self.forwards_parameters(symbol, ty, path, scope) {
+                        // A whole array can have any of its keys read
+                        // later, through the variable bound to it.
+                        let keys = match selects.index_dimension {
+                            Some(_) => self
+                                .selected_key_type(symbol, selects)
+                                .into_iter()
+                                .collect::<Vec<_>>(),
+                            None => (0..self.declared_dimensions(symbol, &[], 0).len())
+                                .filter_map(|dimension| self.declared_index_key(symbol, dimension))
+                                .collect(),
+                        };
+                        let types = self.named_types.get(&symbol).into_iter().chain(keys);
+                        if self.forwards_parameters(symbol, types, path, scope) {
                             value.qualifier = Some(path.clone());
                         }
                     }

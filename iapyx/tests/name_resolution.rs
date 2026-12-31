@@ -779,6 +779,72 @@ module top; box b = new; int r; initial r = b.f(); endmodule",
 }
 
 #[test]
+fn an_iterator_index_pattern_follows_a_forwarded_key_type() {
+    // `selector` is matched by `.k`; `.whole` holds the array before any
+    // index is selected.
+    let program = |default: &str, given: &str, body: &str| {
+        format!(
+            "typedef struct packed {{ int field; }} key_t;
+class box #(type K = int); int data[K]; endclass
+class reader #(type U = {default});
+  box #(U) link;
+  int q[$];
+  function void f();
+    {body};
+  endfunction
+endclass
+module top; reader #({given}) r; initial r.f(); endmodule"
+        )
+    };
+    let direct = "q = link.data.find(i) with
+      ((i.index matches .k &&& k.field == i.index.field ? 1 : 0))";
+    let whole = "if (link.data matches .whole) q = whole.find(i) with
+      ((i.index matches .k &&& k.field == i.index.field ? 1 : 0))";
+    for body in [direct, whole] {
+        let design = resolve(&program("int", "key_t", body));
+        clean(&design);
+        let field = Target::Member(members_of(&design, "key_t")["field"]);
+        assert_eq!(target(&design, "k.field"), field, "{body}");
+        assert_eq!(target(&design, "i.index.field"), field, "{body}");
+
+        let design = resolve(&program("key_t", "int", body));
+        reports(
+            &design,
+            &[
+                "`k` is a variable and has no member `field` where `K` is `int`",
+                "the iterator index has no member `field` where `K` is `int`",
+            ],
+        );
+    }
+}
+
+#[test]
+fn an_array_pattern_keeps_the_key_type_of_its_own_class() {
+    let program = |default: &str, given: &str| {
+        format!(
+            "typedef struct packed {{ int field; }} key_t;
+class reader #(type U = {default});
+  int data[U], q[$];
+  function void f();
+    if (data matches .whole) q = whole.find(i) with (i.index.field);
+  endfunction
+endclass
+module top; reader #({given}) r; initial r.f(); endmodule"
+        )
+    };
+    let design = resolve(&program("int", "key_t"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "i.index.field"),
+        Target::Member(members_of(&design, "key_t")["field"])
+    );
+    reports(
+        &resolve(&program("key_t", "int")),
+        &["the iterator index has no member `field` where `U` is `int`"],
+    );
+}
+
+#[test]
 fn a_pattern_variable_is_not_the_random_property_it_matched() {
     let design = resolve(
         "class C;
