@@ -30674,6 +30674,7 @@ fn an_implicit_event_control_checks_only_its_controlled_statement() {
         "always @(c) if (c) @* x = vif.ready; else x = vif.b;",
         "task t; repeat (2) @(*) y[vif.ready] = c; endtask",
         "initial @* begin @(vif.b); wait (vif.b) x = vif.ready; end",
+        "initial @* wait (c ? vif.b : x) x = vif.ready;",
         "initial @* @(vif.b) x = vif.ready;",
     ] {
         one_error_at(
@@ -30686,6 +30687,7 @@ fn an_implicit_event_control_checks_only_its_controlled_statement() {
     for body in [
         "initial begin @* vif.ready <= c; x = vif.b; end",
         "initial forever @(*) begin wait (vif.ready) x = c; @(vif.b); end",
+        "initial @* wait (c ? vif.ready : x) x = c;",
         "function logic f(); return vif.ready; endfunction initial @* x = f() & c;",
     ] {
         clean(&resolve(&top(body)));

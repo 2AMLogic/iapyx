@@ -16039,6 +16039,12 @@ fn virtual_interface_disagreements_with_verilator_follow_the_standard() {
             &[],
         ),
         (
+            "an_implicit_list_counts_reads_in_the_wait_body",
+            "interface bus; logic ready, data; endinterface\nmodule top; bus b(); virtual bus vif = b; logic c, y; initial @* wait (c ? vif.ready : y) y = vif.data; endmodule\n",
+            &["Unsupported: Event control with implicit sensitivity (@*) in this context"],
+            &["`data` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.data)"],
+        ),
+        (
             "a_component_read_in_always_comb",
             "interface bus; logic x; logic [3:0] d; endinterface\nmodule top; bus b(); virtual bus vif = b; logic c, y; logic [3:0] z; always_comb y = vif.x; endmodule\n",
             &[],

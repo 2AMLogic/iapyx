@@ -4316,10 +4316,12 @@ row has rule tests only.
 
 For `initial @* y = vif.x;`, iapyx reports `x` in the implicit sensitivity
 list (§9.4.2.2, §25.9). In `initial begin @(*) vif.x = c; y = vif.x; end`,
-the controlled statement only writes `vif.x`, and the later read is legal. Verilator 5.054
-rejects the event control itself in both cases as unsupported.
+the controlled statement only writes `vif.x`, and the later read is legal.
+In `initial @* wait (c ? vif.ready : y) y = vif.data;`, iapyx reports
+`data` in the body and excludes the entire wait condition from the list.
+Verilator 5.054 rejects the event control itself in all three cases as unsupported.
 `virtual_interface_disagreements_with_verilator_follow_the_standard` checks
-both programs.
+all three programs.
 
 ## Interface class probes against the pinned simulators
 

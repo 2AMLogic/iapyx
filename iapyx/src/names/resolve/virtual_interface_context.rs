@@ -21,15 +21,14 @@ pub(in crate::names) struct VirtualComponent {
 
 use super::{Builder, Cursor, ValueMembers, VirtualMember};
 use crate::names::{path, ElementKind, FileId, SymbolKind};
-use iapyx_syntax::ast::{AstNode, EventControl};
+use iapyx_syntax::ast::{is_expr, AstNode, EventControl};
 use iapyx_syntax::syntax::SyntaxNode;
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::SyntaxKind;
 use iapyx_syntax::SyntaxKind::{
     KW_always_comb, KW_always_latch, KW_assign, KW_force, ALWAYS, BLOCKING_ASSIGN, CONT_ASSIGN,
-    DECL_ITEM, EQ, EVENT_CONTROL, EXPR, INITIAL, INSTANTIATION, LVALUE, NET_DECL,
-    NONBLOCKING_ASSIGN, PATH_EXPR, PORT_CONNECTION, PROCD_ASSIGN, SELECT, STMT, VAR_DECL,
-    WAIT_STMT,
+    DECL_ITEM, EQ, EVENT_CONTROL, INITIAL, INSTANTIATION, LVALUE, NET_DECL, NONBLOCKING_ASSIGN,
+    PATH_EXPR, PORT_CONNECTION, PROCD_ASSIGN, SELECT, STMT, VAR_DECL, WAIT_STMT,
 };
 
 impl Builder {
@@ -144,10 +143,10 @@ impl Builder {
     /// (§10.6), or a sensitivity list. An explicit event control is checked
     /// here when it introduces an `always` procedure.
     ///
-    /// The list of `@*` is what the statement reads, when `signal` says the
-    /// text names a net or a variable: not what is read only in a `wait` or
-    /// an event control, and not the target of an assignment, whose indices
-    /// are read (§9.4.2.2).
+    /// The list of `@*` includes nets and variables the statement reads,
+    /// as indicated by `signal`. It excludes reads confined to a `wait`
+    /// condition or an event control and write-only assignment targets.
+    /// Target indices are reads (§9.4.2.2).
     ///
     /// The list of `always_comb` and `always_latch` is moreover without what
     /// the procedure writes, anywhere in it or in a function it calls, and
@@ -187,7 +186,7 @@ impl Builder {
                 // timing statement holds the control beside its body.
                 (ALWAYS | INITIAL | STMT, STMT) if has_implicit_list(&node) => implicit = signal,
                 (_, EVENT_CONTROL) => implicit = false,
-                (WAIT_STMT, EXPR) => implicit = false,
+                (WAIT_STMT, _) if is_expr(&child) => implicit = false,
                 (_, PROCD_ASSIGN) if is_continuous(&child) => {
                     return Some("a procedural continuous assignment");
                 }
