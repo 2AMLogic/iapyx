@@ -94,16 +94,6 @@ pub(crate) fn integral_bits(value: &Value) -> Option<Vec4> {
     }
 }
 
-/// The real of an operand: a real's, or an integral value's by its sign.
-pub(crate) fn real_of(value: &Value) -> Option<f64> {
-    value.as_real()
-}
-
-/// The truth of an operand (§5.1.4): `None` when an unknown bit decides it.
-pub(crate) fn truth_of(value: &Value) -> Option<bool> {
-    value.truth()
-}
-
 /// Wildcard equality `a ==? b`: an `x`, `z` or `?` bit of `b` matches any bit
 /// of `a`; otherwise the bits compare, and an `x` or `z` bit of `a` against a
 /// known bit of `b` leaves the result unknown (IEEE 1800-2017 §11.4.6).

@@ -15,9 +15,7 @@ use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
     checked_total, checked_width, Context, Evaluated, Evaluator, OperandState, SELF,
 };
-use crate::typing::expr::{
-    class_of, integral_bits, real_of, signs_together, truth_of, wildcard_eq, Class, Index,
-};
+use crate::typing::expr::{class_of, integral_bits, signs_together, wildcard_eq, Class, Index};
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::compare;
 use crate::typing::value::Value;
@@ -112,7 +110,7 @@ fn bits_of(value: &Option<Value>) -> Option<Vec4> {
 fn real_number(value: &Option<Value>) -> Option<f64> {
     value
         .as_ref()
-        .map(|value| real_of(value).unwrap_or(f64::NAN))
+        .map(|value| value.as_real().unwrap_or(f64::NAN))
 }
 
 /// The value of an integral `+ - * / % & | ^ ~^ ^~` over two evaluated
@@ -148,7 +146,7 @@ fn integral_arithmetic_value(
 
 /// The result determined by the left operand alone, if any.
 fn short_circuit(kind: SyntaxKind, left: &Evaluated) -> Option<bool> {
-    match (kind, left.value.as_ref().and_then(truth_of)) {
+    match (kind, left.value.as_ref().and_then(Value::truth)) {
         (SyntaxKind::AND2 | SyntaxKind::ARROW, Some(false)) | (SyntaxKind::OR2, Some(true)) => {
             Some(kind != SyntaxKind::AND2)
         }
@@ -316,7 +314,7 @@ impl Evaluator<'_> {
             evaluated
                 .value
                 .as_ref()
-                .map(|value| truth_of(value).map_or(Bit::X, |truth| Bit::from_bool(!truth))),
+                .map(|value| value.truth().map_or(Bit::X, |truth| Bit::from_bool(!truth))),
             evaluated.operand_two_state(),
         )
     }
@@ -913,8 +911,8 @@ impl Evaluator<'_> {
         }
         let two_state = left.operand_two_state() && right.operand_two_state();
         let (left, right) = (
-            left.value.as_ref().and_then(truth_of),
-            right.value.as_ref().and_then(truth_of),
+            left.value.as_ref().and_then(Value::truth),
+            right.value.as_ref().and_then(Value::truth),
         );
         let decided: Option<bool> = match kind {
             SyntaxKind::AND2 => match (left, right) {
@@ -949,7 +947,7 @@ impl Evaluator<'_> {
         };
         self.skipped_value(|probe| probe.eval(condition, SELF, true).value)
             .as_ref()
-            .and_then(truth_of)
+            .and_then(Value::truth)
     }
 
     // ---- conditional (IEEE 1364-2005 §5.1.8; IEEE 1800-2017 §11.4.11) ----
@@ -992,7 +990,7 @@ impl Evaluator<'_> {
             self.value_of_element(if_false, SELF, false);
             return Self::poison();
         }
-        let early_truth = condition_operand.value.as_ref().and_then(truth_of);
+        let early_truth = condition_operand.value.as_ref().and_then(Value::truth);
         // A branch that is a tagged union expression takes the type of the
         // other (IEEE 1800-2017 §11.9). Either may read the variables of a
         // pattern, as the first does below.
@@ -1073,7 +1071,7 @@ impl Evaluator<'_> {
         if condition.ty == DataType::Error {
             return Self::poison();
         }
-        let truth = condition.value.as_ref().and_then(truth_of);
+        let truth = condition.value.as_ref().and_then(Value::truth);
         if let Some(take_true) = truth {
             let skipped = if take_true { if_false } else { if_true };
             let checked = if take_true {

@@ -1598,7 +1598,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `ambiguous_branches`
 - `arms_agree`
 - `string_branches`
-- `truth_of`
+- `truth`
 
 **Tests**
 
