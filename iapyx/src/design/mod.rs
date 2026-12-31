@@ -1809,9 +1809,12 @@ impl Design {
         }
     }
 
-    /// Append the source spelling for a finite real or an infinity.
+    /// Append a SystemVerilog expression that reproduces the real value.
     pub(crate) fn write_real(out: &mut String, value: f64) {
-        if value.is_infinite() {
+        if value.is_nan() {
+            // Preserve the sign and payload of the NaN (IEEE 1800-2017 §20.4).
+            out.push_str(&format!("$bitstoreal(64'h{:016x})", value.to_bits()));
+        } else if value.is_infinite() {
             // No literal spells an infinity (IEEE 1364-2005 A.8.7),
             // and `inf` is a name: it prints as the literal Icarus
             // Verilog 13.0 and Verilator 5.054 overflow to one.
@@ -2502,9 +2505,9 @@ impl Design {
             ExprKind::MinTypMax { .. } => true,
             ExprKind::Const(constant) => match constant {
                 Const::Int { value, signed } => Self::is_plain_decimal(value, *signed),
-                Const::Real(number) | Const::Time { value: number, .. } => {
-                    number.is_sign_positive()
-                }
+                // A NaN is written as a system function call.
+                Const::Real(number) => number.is_sign_positive() && !number.is_nan(),
+                Const::Time { value, .. } => value.is_sign_positive(),
                 Const::Fill(_) | Const::Str(_) | Const::Type(_) | Const::Array(_) => false,
             },
             ExprKind::Unary { .. }

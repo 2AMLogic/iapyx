@@ -282,10 +282,18 @@ endmodule"#,
 
 #[test]
 fn pattern_format_round_trips_real_array_elements() {
-    for real in ["4294967296.0", "1e999", "-1e999"] {
+    for real in [
+        "4294967296.0",
+        "-0.0",
+        "1e999",
+        "-1e999",
+        "$bitstoreal(64'h7ff8000000001234)",
+        "$bitstoreal(64'hfff0000000004321)",
+    ] {
         let original = systemverilog(&format!(
             "module top;
   localparam real A[1] = '{{{real}}};
+  localparam bit [63:0] BITS = $realtobits(A[0]);
   localparam string TEXT = $sformatf(\"%p\", A);
   localparam string SCALAR = $sformatf(\"%0p\", A[0]);
 endmodule"
@@ -296,12 +304,16 @@ endmodule"
         };
         let pattern = std::str::from_utf8(&pattern).unwrap();
         let restored = systemverilog(&format!(
-            "module top; localparam real A[1] = {pattern}; endmodule"
+            "module top;
+  localparam real NaN = 17.0;
+  localparam real A[1] = {pattern};
+  localparam bit [63:0] BITS = $realtobits(A[0]);
+endmodule"
         ));
         assert!(!restored.has_errors(), "{}", restored.render());
         assert_eq!(
-            parameter(&restored, "top.A"),
-            parameter(&original, "top.A"),
+            parameter(&restored, "top.BITS"),
+            parameter(&original, "top.BITS"),
             "{pattern}"
         );
         assert_string(&original, "top.SCALAR", real);

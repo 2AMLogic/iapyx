@@ -66,7 +66,8 @@ in hexadecimal inside a pattern or under `%0p`. A value containing X or Z
 prints as a sized binary literal so each unknown bit survives. A string
 literal passed directly to the formatter has its packed integral value.
 Whole-valued finite reals keep a decimal point, and infinities print as
-`1e999` or `-1e999`, so those values can be read back as reals.
+`1e999` or `-1e999`, so those values can be read back as reals. NaNs print
+as `$bitstoreal` calls with their original 64-bit encodings.
 
 Verilator 5.054 agrees on the scalar and ascending-array constants in
 `sformat_differential`. It prints a descending unpacked array from its
@@ -74,7 +75,8 @@ lowest index first, whereas iapyx uses the declaration order that a positional
 assignment pattern takes (§10.9.1). In an array of enums, Verilator prints
 the numeric encodings and iapyx prints the enum names. Icarus Verilog 13.0
 warns that `%p` is unknown when formatting an integer at runtime and refuses
-constant `$sformatf` calls.
+constant `$sformatf` calls. Its constant evaluator also refuses
+`$bitstoreal` in real parameter initializers.
 
 ## Widths and flags
 
