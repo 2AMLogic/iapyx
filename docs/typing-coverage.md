@@ -87,7 +87,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 | 1800-2017 | §11.4.7 | done |
 | 1800-2017 | §11.4.11 | done |
 | 1800-2017 | §11.4.13 | done |
-| 1800-2017 | §11.4.14 | done |
+| 1800-2017 | §11.4.14 | partial |
 | 1800-2017 | Annex A.8.1, A.8.4; §11.4.12, §11.5.1 | done |
 | 1800-2017 | §5.6.3, §20.6.2, §20.9 | done |
 | 1800-2017 | §13.4 | done |
@@ -1656,15 +1656,24 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **Rules**
 
-- The streaming concatenation
+- A constant streaming concatenation packs integral operands in source order. `>>` preserves their bit order. `<<` reverses the blocks and preserves the bits within each block, including a short final block (§11.4.14.2).
+- The default block size is one bit. An explicit size is a positive constant integral expression or the width in bits of a simple type. A typedef or type parameter can name a packed type, a real type, or an unpacked aggregate with a fixed width.
+
+**What is not done**
+
+- A `nonintegral bit-stream operand`, including strings and unpacked arrays, and the `with` range of a stream expression.
 
 **Implemented by**
 
 - `streaming`
+- `stream_slice_size`
 
 **Tests**
 
 - `tests/typing_sv.rs::streaming_concatenation`
+- `tests/typing_sv.rs::streaming_slice_sizes_use_the_bits_of_a_type`
+- `tests/typing_sv.rs::invalid_streaming_slice_sizes_are_reported_at_the_size`
+- `tests/elaboration.rs::streaming_uses_the_slice_type_of_each_instance`
 - `tests/typing_differential.rs::known_expressions_match_both_references`
 
 ### 1800-2017 Annex A.8.1, A.8.4; §11.4.12, §11.5.1
@@ -1960,7 +1969,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 ## Totals
 
-58 rows: 51 done, 4 partial, 3 not started.
+58 rows: 50 done, 5 partial, 3 not started.
 
 ## Reference disagreements
 
@@ -5263,6 +5272,16 @@ its own differential test,
 `functions_that_return_an_aggregate_match_verilator_at_runtime`. Icarus
 Verilog 13.0 reports a syntax error for `s.substr(0, 1).len()`.
 
+### Streaming slice sizes
+
+For `{<< byte {16'h1234}}`, iapyx and Verilator 5.054 produce `16'h3412`.
+Icarus Verilog 13.0 rejects streaming concatenations at parse time. Verilator
+also matches the widths of packed typedefs, enums, fixed arrays, unpacked
+structs and `real`. For `shortreal`, it warns that it promotes the type to
+`real` and streams in 64-bit blocks. iapyx uses 32-bit blocks, the declared
+width of `shortreal` (IEEE 1800-2017 §6.12 and §11.4.14.2). Measured on
+2026-12-31.
+
 ## How the table is kept true
 
 - On 2026-12-26,
@@ -5287,8 +5306,8 @@ Verilog 13.0 reports a syntax error for `s.substr(0, 1).len()`.
   probe in the test: a module text where it is written, which must report
   it as unsupported, at the construct.
 - On 2026-12-18, Icarus Verilog 13.0 matched all 556 four-state expressions.
-  On 2026-12-30, across 982 distinct known-value expressions, Icarus Verilog
-  13.0 and Verilator 5.054 made 1,632 comparisons with zero mismatches.
+  On 2026-12-31, across 988 distinct known-value expressions, Icarus Verilog
+  13.0 and Verilator 5.054 made 1,638 comparisons with zero mismatches.
   On 2026-12-19, the 18 calls
   of `array_element_assignments_match_both_references` made 36 more, the 14
   calls of `struct_member_assignments_match_both_references` 28 more, and

@@ -105,7 +105,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 13] = [
+const PROBES: [Probe; 15] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
@@ -149,6 +149,16 @@ const PROBES: [Probe; 13] = [
         construct: "a $ as an operand",
         source: "function automatic int f(); int q[$] = '{3, 7, 9}; q[$-1] = q.pop_back(); return 1; \
                  endfunction localparam P = f();",
+    },
+    Probe {
+        section: "§11.4.14",
+        construct: "nonintegral bit-stream operand",
+        source: "localparam byte A[2] = '{1, 2}; localparam P = {<< byte {A}};",
+    },
+    Probe {
+        section: "§11.4.14",
+        construct: "with",
+        source: "localparam byte A[2] = '{1, 2}; localparam P = {<< {A with [0:1]}};",
     },
     Probe {
         section: "§8, §25",

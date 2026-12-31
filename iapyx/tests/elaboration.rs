@@ -30244,6 +30244,23 @@ fn inside_and_streaming_concatenation_are_read_where_a_constant_is_read() {
     );
 }
 
+#[test]
+fn streaming_uses_the_slice_type_of_each_instance() {
+    let found = systemverilog(
+        "module child #(parameter type T = byte); \
+           localparam P = {<< T {16'h1234}}; \
+         endmodule \
+         module top; child bytes(); child #(.T(logic [3:0])) nibbles(); endmodule",
+    );
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (name, expected) in [("bytes.P", 0x3412), ("nibbles.P", 0x4321)] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(expected, 16, false))
+        );
+    }
+}
+
 /// A `matches` expression (IEEE 1800-2017 §11.4.13), an assignment pattern
 /// (§10.9) and `type(...)` as a value (§6.23) are refused by the typing
 /// layer's evaluator, in its words, wherever elaboration reads a constant

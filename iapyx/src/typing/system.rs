@@ -546,7 +546,7 @@ pub(crate) fn bits_of(ty: &DataType) -> Option<u32> {
 /// are. Test the types of the parts without computing their widths: an
 /// aggregate can qualify even if its total width exceeds a representable
 /// bit count.
-fn is_bit_stream(ty: &DataType) -> bool {
+pub(super) fn is_bit_stream(ty: &DataType) -> bool {
     match ty {
         DataType::Array(array) => is_bit_stream(&array.element),
         DataType::Struct(record) if !record.packed && !record.union => record
