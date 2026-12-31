@@ -15,6 +15,7 @@ use crate::typing::data_type::{
 };
 use crate::typing::declaration::TYPE_AS_VALUE;
 use crate::typing::diagnostics::Diagnostics;
+use crate::typing::evaluator::PatternOrigin;
 use crate::typing::evaluator::{
     checked_width, Context, Evaluated, Evaluator, LookupSite, OperandState, SelectorRead,
     Unwrapped, ValueProbe, SELF,
@@ -740,6 +741,12 @@ impl Evaluator<'_> {
             Some(ExprKind::MinTypMax(min_typ_max)) => self.min_typ_max(min_typ_max, ctx, want),
             Some(ExprKind::Cast(cast)) => self.cast(cast, want),
             Some(ExprKind::TypedPattern(typed)) => self.typed_pattern(typed, want),
+            Some(ExprKind::Tagged(tagged)) if self.tagged_type(tagged.syntax()).is_some() => {
+                let target = self.tagged_type(tagged.syntax());
+                let evaluated =
+                    self.tagged_value(tagged, target.as_ref(), want, PatternOrigin::Expression);
+                self.leaf(evaluated.ty, evaluated.value, ctx)
+            }
             Some(ExprKind::Type(reference)) if self.in_type_reference => Evaluated {
                 is_type: true,
                 ..Evaluated::new(self.type_reference(reference.syntax()), None)

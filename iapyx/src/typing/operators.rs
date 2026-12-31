@@ -658,6 +658,12 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         let range = lhs.text_range().cover(rhs.text_range());
+        if matches!(
+            kind,
+            SyntaxKind::EQ2 | SyntaxKind::NE | SyntaxKind::EQ3 | SyntaxKind::NE3
+        ) {
+            self.type_tagged_pair(lhs, rhs);
+        }
         let first_operand = self.value_of_element(lhs, SELF, false);
         let second_operand = self.value_of_element(rhs, SELF, false);
         let (first, second) = (&first_operand.ty, &second_operand.ty);
@@ -987,6 +993,12 @@ impl Evaluator<'_> {
             return Self::poison();
         }
         let early_truth = condition_operand.value.as_ref().and_then(truth_of);
+        // A branch that is a tagged union expression takes the type of the
+        // other (IEEE 1800-2017 §11.9). Either may read the variables of a
+        // pattern, as the first does below.
+        self.with_pattern_names(&names, |inner| {
+            inner.type_tagged_pair(if_true, if_false);
+        });
         let true_operand =
             self.with_pattern_names(&names, |inner| inner.value_of_element(if_true, SELF, false));
         let false_operand = self.value_of_element(if_false, SELF, false);
