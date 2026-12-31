@@ -68,13 +68,7 @@ def note(message):
     print(f"{PROGRAM}: {message}", file=sys.stderr)
 
 
-def pinned_module():
-    """tools/pinned.py, loaded as a module: the pin-file line reader, and the
-    pinned-archive fetch and extract, that the fetching tools share."""
-    return load_module("pinned", HERE.parent / "pinned.py")
-
-
-PINNED = pinned_module()
+PINNED = load_module("pinned", HERE.parent / "pinned.py")
 
 
 def load_pins(text):
