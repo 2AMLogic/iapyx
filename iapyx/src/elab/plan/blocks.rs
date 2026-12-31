@@ -244,7 +244,7 @@ impl Plan {
         if spaces.iter().any(|space| !space.anonymous.is_empty()) {
             spaces[0]
                 .occupied
-                .extend(scope.declared_names.iter().map(|name| simple_name(name)));
+                .extend(scope.declared_names.iter().cloned());
             spaces[0].occupied.extend(objects.map(simple_name));
             spaces[0].occupied.extend(
                 scope

@@ -1551,13 +1551,10 @@ impl Builder {
                         state.declared_names.extend(
                             node.child_nodes(DECL_ITEM)
                                 .filter_map(ast::DeclItem::cast)
-                                .filter_map(|decl| decl.name().map(str::to_owned)),
+                                .filter_map(|decl| decl.name().map(super::simple_name)),
                         );
-                        if let Some(name) = node
-                            .child_node(NAME)
-                            .and_then(|name| name.first_token_text().map(str::to_owned))
-                        {
-                            state.declared_names.insert(name);
+                        if let Some(name) = node.child_text(NAME) {
+                            state.declared_names.insert(super::simple_name(name));
                         }
                     }
                 },
