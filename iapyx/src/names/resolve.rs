@@ -709,6 +709,12 @@ impl PatternValue {
             selects: ReceiverSelects::default(),
         }
     }
+
+    /// Read `field` of the value after the selects written so far.
+    fn push_field(&mut self, field: PatternField) {
+        let selects = std::mem::take(&mut self.selects);
+        self.fields.push((selects, field));
+    }
 }
 
 /// The type on which a member lookup operates. An iterator index has a type
@@ -20015,40 +20021,148 @@ impl Builder {
             .map(|(_, key)| key)
     }
 
-    /// The matched path's last name records the type arguments supplied by
-    /// its receiver (§12.6). A path with several distinct receivers has no
-    /// single type here.
-    pub(super) fn pattern_value(&self, file: FileId, value: SyntaxNode) -> Option<PatternValue> {
-        let node = enclosed(value);
-        if node.kind() != PATH_EXPR {
-            return None;
+    /// The type of the matched value `value`, written in `scope` and already
+    /// read, through the receiver information member lookup keeps: what each
+    /// name resolved to, the array an iterator is an element of, and the
+    /// member held for the specializations of a generic class (§12.6).
+    pub(super) fn pattern_value(
+        &self,
+        scope: ScopeId,
+        file: FileId,
+        value: SyntaxNode,
+    ) -> Option<PatternValue> {
+        let mut node = enclosed(value);
+        while let Some(operand) = constant_cast_operand(&node) {
+            node = operand;
         }
+        match node.kind() {
+            PATH_EXPR => self.pattern_path_value(scope, file, &node),
+            MEMBER_EXPR | SELECT_EXPR => {
+                let receiver = node.children().next()?;
+                let name = node.child_node(PATH_NAME);
+                let mut value = match &name {
+                    Some(name) => match self.dependent_members.get(&Use::at(file, name)) {
+                        Some(member) => self.held_pattern_value(member)?,
+                        None => match self.pattern_value(scope, file, receiver) {
+                            // A field of a value a specialization gives is
+                            // read with it.
+                            Some(mut value) if !value.fields.is_empty() => {
+                                let field = PatternField::Named(identifier_key(name.text()).into());
+                                value.push_field(field);
+                                value
+                            }
+                            _ => self.referenced_pattern_value(file, name, name)?,
+                        },
+                    },
+                    None => self.pattern_value(scope, file, receiver)?,
+                };
+                for select in node.child_nodes(SELECT) {
+                    value.selects.push(&select);
+                }
+                Some(value)
+            }
+            _ => None,
+        }
+    }
+
+    fn pattern_path_value(
+        &self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+    ) -> Option<PatternValue> {
+        let path = path::parse(node);
+        let last = path.segments.last()?;
+        let held = path
+            .segments
+            .iter()
+            .enumerate()
+            .find_map(|(index, segment)| {
+                let member = self.dependent_members.get(&Use::at(file, &segment.node))?;
+                Some((index, member))
+            });
+        let mut value = if let Some((index, member)) = held {
+            let mut value = self.held_pattern_value(member)?;
+            for pair in path.segments[index..].windows(2) {
+                for select in &pair[0].selects {
+                    value.selects.push(select);
+                }
+                value.push_field(PatternField::Named(pair[1].text.clone()));
+            }
+            value
+        } else if let Some(iterator) = self
+            .iterator_at(scope, file, node.text_range().start, &path)
+            .filter(|_| path.segments.len() == 1)
+        {
+            let [receiver] = iterator.receivers.as_slice() else {
+                return None;
+            };
+            let (Cursor::Symbol(array) | Cursor::Member(array)) = *receiver.value.as_ref()? else {
+                return None;
+            };
+            let mut value = self.symbol_pattern_value(array, &receiver.bindings)?;
+            value.selects.indices += iterator.dimension + 1;
+            value
+        } else {
+            self.referenced_pattern_value(file, node, &last.node)?
+        };
+        for select in &last.selects {
+            value.selects.push(select);
+        }
+        Some(value)
+    }
+
+    /// The value the reference written as `node` denotes, its last name
+    /// `last` recording the type arguments its receiver supplies. A name
+    /// with several distinct receivers has no single type here.
+    fn referenced_pattern_value(
+        &self,
+        file: FileId,
+        node: &SyntaxNode,
+        last: &SyntaxNode,
+    ) -> Option<PatternValue> {
         let reference = self
             .references
             .iter()
             .rev()
-            .find(|reference| reference.file == file && reference.node == node)?;
+            .find(|reference| reference.file == file && reference.node == *node)?;
         let (Target::Symbol(symbol) | Target::Member(symbol)) = reference.target? else {
             return None;
         };
-        let path = path::parse(&node);
-        let last = path.segments.last()?;
         let bindings = match self
             .member_bindings
-            .get(&Use::at(file, &last.node))
+            .get(&Use::at(file, last))
             .map(Vec::as_slice)
         {
             Some([(id, bindings)]) if *id == symbol => bindings.as_slice(),
             Some(_) => return None,
             None => &[],
         };
-        let mut value = match self.pattern_values.get(&symbol) {
-            Some(previous) => previous.clone()?,
-            None => PatternValue::new(symbol, bindings),
-        };
-        for select in &last.selects {
-            value.selects.push(select);
+        self.symbol_pattern_value(symbol, bindings)
+    }
+
+    fn symbol_pattern_value(
+        &self,
+        symbol: SymbolId,
+        bindings: &[(SymbolId, ClassArgument)],
+    ) -> Option<PatternValue> {
+        match self.pattern_values.get(&symbol) {
+            Some(previous) => previous.clone(),
+            None => Some(PatternValue::new(symbol, bindings)),
         }
+    }
+
+    /// A member held for the specializations of a generic class has no one
+    /// declaration: the value is that member of its receiver in each.
+    fn held_pattern_value(&self, member: &DependentMember) -> Option<PatternValue> {
+        let bindings = member
+            .qualifier
+            .as_ref()
+            .map_or(&[][..], |path| path.arguments.as_slice());
+        let mut value = self.symbol_pattern_value(member.handle, bindings)?;
+        value.selects.indices += member.selects.indices;
+        value.selects.ranges.extend(&member.selects.ranges);
+        value.push_field(PatternField::Named(member.name.clone()));
         Some(value)
     }
 
@@ -20070,8 +20184,7 @@ impl Builder {
             });
         if dependent {
             let mut value = source.clone();
-            let selects = std::mem::take(&mut value.selects);
-            value.fields.push((selects, field));
+            value.push_field(field);
             return Some(value);
         }
         let ty = self
@@ -20087,10 +20200,19 @@ impl Builder {
         field: &PatternField,
     ) -> Option<(SymbolId, ClassBindings)> {
         let scope = ty.scope?;
-        if ty.unpacked_rank != 0
-            || ty.packed_rank != 0
-            || self.scopes[scope].kind != ScopeKind::Struct
-        {
+        if ty.unpacked_rank != 0 || ty.packed_rank != 0 {
+            return None;
+        }
+        // A held member can be a property of a class object.
+        if let (ScopeKind::Class, PatternField::Named(name)) = (self.scopes[scope].kind, field) {
+            let Ok(Cursor::Member(symbol) | Cursor::Symbol(symbol)) =
+                self.value_member(ty, name, false, 0)
+            else {
+                return None;
+            };
+            return Some((symbol, ty.bindings.clone()));
+        }
+        if self.scopes[scope].kind != ScopeKind::Struct {
             return None;
         }
         let symbols = &self.scopes[scope].symbols;

@@ -484,6 +484,102 @@ endmodule",
 }
 
 #[test]
+fn pattern_variables_follow_a_selector_into_each_specialization() {
+    let program = |default: &str, actual: &str| {
+        resolve(&format!(
+            "typedef struct packed {{ int first; }} ints_t;
+typedef struct packed {{ int field; }} elem_t;
+typedef struct packed {{ elem_t first; }} pair_t;
+class box #(type T = {default});
+  T data;
+  function int f();
+    if (data.first matches .x) return x.field;
+    if ((data).first matches .y) return y.field;
+    return data.first.field;
+  endfunction
+endclass
+module top;
+  box #({actual}) b;
+  int r;
+  initial r = b.f();
+endmodule"
+        ))
+    };
+    let design = program("ints_t", "pair_t");
+    clean(&design);
+    let field = target(&design, "data.first.field");
+    assert_eq!(target(&design, "x.field"), field);
+    assert_eq!(target(&design, "y.field"), field);
+
+    reports(
+        &program("pair_t", "ints_t"),
+        &[
+            "`x` is a variable and has no member `field`",
+            "`y` is a variable and has no member `field`",
+            "`first` is a variable and has no member `field`",
+        ],
+    );
+}
+
+#[test]
+fn pattern_variables_follow_a_selector_to_a_class_property() {
+    let design = resolve(
+        "typedef struct packed { int field; } elem_t;
+class one; int first; endclass
+class two; elem_t first; endclass
+class box #(type T = one);
+  T data;
+  function int f();
+    if (data.first matches .x) return x.field;
+    return data.first.field;
+  endfunction
+endclass
+module top;
+  box #(two) b;
+  int r;
+  initial r = b.f();
+endmodule",
+    );
+    clean(&design);
+    assert_eq!(
+        target(&design, "x.field"),
+        target(&design, "data.first.field")
+    );
+}
+
+#[test]
+fn pattern_variables_keep_members_through_parentheses_and_iterators() {
+    let design = resolve(
+        "module top;
+  typedef struct packed { int field; } rec_t;
+  typedef struct packed { rec_t part; } outer_t;
+  outer_t data;
+  outer_t many [2];
+  rec_t q[$], result[$];
+  int r;
+  initial begin
+    if ((data).part matches .b) r = b.field + b.absent;
+    if ((many[0]).part matches .m) r = m.field;
+    if ((q[0]) matches .e) r = e.field;
+    result = q.find(x) with ((x matches .v &&& v.field == x.field ? v.absent : 0));
+    result = q.find(x) with (((x) matches .w &&& w.field > 0 ? 1 : 0));
+  end
+endmodule",
+    );
+    reports(
+        &design,
+        &[
+            "`b` is a variable and has no member `absent`",
+            "`v` is a variable and has no member `absent`",
+        ],
+    );
+    let field = target(&design, "x.field");
+    for read in ["b.field", "m.field", "e.field", "v.field", "w.field"] {
+        assert_eq!(target(&design, read), field, "{read}");
+    }
+}
+
+#[test]
 fn pattern_variables_preserve_builtin_and_unknown_types_across_matches() {
     let design = resolve(
         "module top;

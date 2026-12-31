@@ -24,6 +24,8 @@ pub(super) struct PatternBinding {
     value: SyntaxNode,
     pattern: SyntaxNode,
     scope: ScopeId,
+    /// Where the matched value is written, outside the bindings it gives.
+    written_in: ScopeId,
 }
 
 /// Most children share their parent's scope. A match instead visits its
@@ -168,6 +170,7 @@ impl Builder {
                 value,
                 pattern,
                 scope: inner,
+                written_in: scope,
             })
         }));
         inner
@@ -177,7 +180,7 @@ impl Builder {
     /// been read. A variable whose type is not determined here has an unknown
     /// type, so that no member of it is reported missing.
     pub(super) fn bind_pattern_types(&mut self, file: FileId, binding: PatternBinding) {
-        let source = self.pattern_value(file, binding.value);
+        let source = self.pattern_value(binding.written_in, file, binding.value);
         for (name, ty) in self.pattern_bindings(binding.pattern, source, binding.scope, |_| {}) {
             if let Some(&variable) = path::identifier(&name)
                 .and_then(|name| self.scopes[binding.scope].symbols.get(&name))
