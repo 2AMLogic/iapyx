@@ -1198,6 +1198,52 @@ fn a_recursive_instantiation_and_an_endless_loop_are_reported_not_followed() {
 }
 
 #[test]
+fn recursive_instantiation_extended_by_generated_defparams_hits_the_depth_limit() {
+    // The planner walks to the instantiation limit on the caller's stack.
+    let rendered = std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(|| {
+            design(
+                "module leaf; endmodule
+module rec #(parameter N=0);
+  leaf u();
+  if (N>0) begin : b
+    rec #(N-1) r();
+    defparam r.N=N;
+  end
+endmodule
+module top; rec t(); defparam t.N=1; endmodule",
+            )
+            .render_diagnostics()
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(
+        rendered
+            .contains("top.sv:5:16: error: `r` instantiates a module more than 200 levels deep"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn bounded_recursion_applies_generated_defparams_at_each_level() {
+    let plan = design(
+        "module rec #(parameter N=0);
+  if (N>0) begin : b
+    rec #(0) r();
+    defparam r.N=N-1;
+  end
+endmodule
+module top; rec t(); defparam t.N=3; endmodule",
+    );
+    assert!(plan.diagnostics.is_empty(), "{}", plan.render_diagnostics());
+    assert_eq!(decimal(&plan, "top.t.b.r.b.r", "N"), "1");
+    assert_eq!(decimal(&plan, "top.t.b.r.b.r.b.r", "N"), "0");
+    assert!(plan.find("top.t.b.r.b.r.b.r.b").is_none());
+}
+
+#[test]
 fn a_design_read_as_verilog_2005_elaborates_the_same_hierarchy() {
     let source = concat!(
         "module leaf; initial $display(\"%m\"); endmodule\n",

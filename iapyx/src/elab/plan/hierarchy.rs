@@ -348,8 +348,9 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
                     };
                     // Once known values settle, collect the next level of
                     // generate blocks and instance arrays (IEEE 1800 §23.10.4).
-                    // An override there may expose deeper scopes. A completed
-                    // level is not reopened, so that elaboration terminates.
+                    // The instantiation depth limit bounds hierarchy growth,
+                    // and each declaration bounds its generate nesting.
+                    // Each level is collected at most once.
                     if level <= last_collected_level {
                         break;
                     }
@@ -1062,13 +1063,17 @@ impl Builder {
                 ..
             }) => {
                 if let Some((displaced, scope)) = displaced {
-                    let mut cx = Context {
-                        builder: &mut *cx.builder,
-                        design,
-                        scope,
-                        in_specparam: false,
-                    };
-                    param::evaluate(&mut cx, &displaced, &ty, of);
+                    // Check the displaced override for errors and constant
+                    // calls. Its reads cannot affect the defparam's value.
+                    cx.builder.collect_reads(|builder| {
+                        let mut cx = Context {
+                            builder,
+                            design,
+                            scope,
+                            in_specparam: false,
+                        };
+                        param::evaluate(&mut cx, &displaced, &ty, of);
+                    });
                 }
                 let value = param::convert(&mut cx, value, &ty, &decl);
                 Some((value, inferred))
@@ -3133,15 +3138,6 @@ impl Builder {
     /// (IEEE 1364-2005 §12.2.2), as `P` and `Q` are in
     /// `defparam P = Q + 1; defparam Q = P + 1;`.
     fn recursive_defparams(&self) -> Vec<usize> {
-        let setters: BTreeMap<_, usize> = self
-            .defparam_values
-            .iter()
-            .flat_map(|(key, params)| {
-                params
-                    .iter()
-                    .map(move |(name, (index, _, _))| ((key.clone(), name.clone()), *index))
-            })
-            .collect();
         let setters_of: Vec<Vec<usize>> = self
             .defparams
             .iter()
@@ -3149,10 +3145,16 @@ impl Builder {
                 defparam
                     .reads
                     .iter()
-                    .filter_map(|read| setters.get(read).copied())
+                    .filter_map(|(path, name)| {
+                        self.defparam_values
+                            .get(path)?
+                            .get(name)
+                            .map(|value| value.0)
+                    })
                     .collect()
             })
             .collect();
+        let mut acyclic = vec![false; setters_of.len()];
         (0..self.defparams.len())
             .filter(|&index| {
                 let mut reached = HashSet::new();
@@ -3161,10 +3163,13 @@ impl Builder {
                     if setter == index {
                         return true;
                     }
-                    if reached.insert(setter) {
+                    // A checked assignment outside any cycle cannot be on a
+                    // path that returns to this one.
+                    if !acyclic[setter] && reached.insert(setter) {
                         pending.extend(setters_of[setter].iter().copied());
                     }
                 }
+                acyclic[index] = true;
                 false
             })
             .collect()
