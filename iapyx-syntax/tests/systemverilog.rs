@@ -363,6 +363,12 @@ fn every_keyword_of_ieee_1800_is_one_only_when_the_text_is_read_as_ieee_1800() {
     for keyword in shared {
         let kind = SyntaxKind::from_keyword(keyword).expect(keyword);
         assert!(!kind.is_systemverilog_keyword(), "{keyword}");
+        // A diagnostic names both spellings of a module declaration `module`.
+        let name = match keyword {
+            "module" | "macromodule" => "`module`",
+            _ => keyword,
+        };
+        assert_eq!(kind.name(), name);
         assert_eq!(
             kinds(keyword, Language::SystemVerilog),
             vec![kind],
