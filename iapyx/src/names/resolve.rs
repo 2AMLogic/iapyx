@@ -22,6 +22,7 @@ use std::rc::Rc;
 
 mod checker_formals;
 mod interface_names;
+mod method_types;
 mod specialization;
 mod virtual_interface_context;
 use specialization::{ConstructorTarget, HandlePath, MemberPrefix};
@@ -1951,17 +1952,46 @@ struct MethodArgument {
     name: String,
     direction: &'static str,
     default: Option<SyntaxNode>,
+    /// The type, when the header spells out a built-in one.
+    data_type: Option<method_types::Written>,
 }
 
 fn method_arguments(node: &SyntaxNode) -> Vec<MethodArgument> {
     let mut arguments = Vec::new();
     let mut direction = "input";
+    // A port that writes nothing before its name takes the type of the one
+    // before it (§13.3).
+    let mut inherited = None;
     for list in node
         .children()
         .filter(|n| matches!(n.kind(), ARG_LIST | BLOCK_ITEM))
     {
-        for port in list.child_nodes(TF_PORT).map(ast::TfPort::from_syntax) {
-            if let Some(explicit) = port.direction().and_then(Direction::parse) {
+        let ports = list.child_nodes(TF_PORT).map(ast::TfPort::from_syntax);
+        for (index, port) in ports.enumerate() {
+            let explicit = port.direction().and_then(Direction::parse);
+            // In a body, only the names of one declaration share its type.
+            let inherits = port.inherits_type()
+                && if list.kind() == BLOCK_ITEM {
+                    index > 0
+                } else {
+                    !arguments.is_empty()
+                };
+            let own = match method_types::port_type(port.syntax()) {
+                method_types::Header::Read(written) => Some(written),
+                method_types::Header::Unread => None,
+                method_types::Header::Omitted if inherits => inherited.clone(),
+                // A later declaration in the body may complete the type of a
+                // port declared there.
+                method_types::Header::Omitted if list.kind() == BLOCK_ITEM => None,
+                method_types::Header::Omitted => {
+                    match method_types::default_port_type(port.syntax()) {
+                        method_types::Header::Read(written) => Some(written),
+                        _ => None,
+                    }
+                }
+            };
+            inherited.clone_from(&own);
+            if let Some(explicit) = explicit {
                 direction = if port.is_const() {
                     "const ref"
                 } else {
@@ -1973,6 +2003,8 @@ fn method_arguments(node: &SyntaxNode) -> Vec<MethodArgument> {
                     name: identifier_key(name).to_owned(),
                     direction,
                     default: port.default_value(),
+                    data_type: own
+                        .and_then(|own| method_types::with_dimensions(&own, port.syntax())),
                 });
             }
         }
@@ -2001,6 +2033,18 @@ fn method_argument_mismatch(
 
     let declared = method_arguments(prototype);
     let given = method_arguments(definition);
+    if let (Some(declared), Some(given)) = (
+        method_types::return_type(prototype),
+        method_types::return_type(definition),
+    ) {
+        if !given.matches(&declared) {
+            return Some(format!(
+                "declares the return type `{}` where the prototype of `{method}` declares `{}`",
+                given.text(),
+                declared.text()
+            ));
+        }
+    }
     if given.len() != declared.len() {
         return Some(format!(
             "declares {} arguments where the prototype of `{method}` declares {}",
@@ -2021,6 +2065,15 @@ fn method_argument_mismatch(
                 "declares argument `{name}` with direction `{}` where the prototype declares `{}`",
                 given.direction, declared.direction
             ));
+        }
+        if let (Some(given), Some(declared)) = (&given.data_type, &declared.data_type) {
+            if !given.matches(declared) {
+                return Some(format!(
+                    "declares argument `{name}` of type `{}` where the prototype declares `{}`",
+                    given.text(),
+                    declared.text()
+                ));
+            }
         }
         if let Some(default) = &given.default {
             if !declared
@@ -8108,8 +8161,8 @@ impl Builder {
     /// (IEEE 1800 §8.20, §8.26): one is a function and the other a task, or
     /// they differ in the number, names or directions of their arguments or
     /// in which arguments have a default. The defaults themselves may
-    /// differ. The types of the arguments and of the return value are the
-    /// typing's to compare.
+    /// differ. Built-in argument and return types shall match
+    /// ([`method_types`]).
     fn check_overrides(&mut self) {
         for element in 0..self.elements.len() {
             if self.elements[element].kind != ElementKind::Class {
@@ -8286,6 +8339,18 @@ impl Builder {
                 written(overridden)
             ));
         }
+        if let (Some(given), Some(declared)) = (
+            method_types::return_type(&method.node),
+            method_types::return_type(&overridden.node),
+        ) {
+            if !given.matches(&declared) {
+                return Some(format!(
+                    "returns `{}` where the method it overrides returns `{}`",
+                    given.text(),
+                    declared.text()
+                ));
+            }
+        }
         // A prototype may leave an argument unnamed (A.2.7), and the list
         // read here holds the named ones alone.
         let unnamed = |node: &SyntaxNode| {
@@ -8317,6 +8382,17 @@ impl Builder {
                 Some(format!(
                     "has argument `{name}` with direction `{}` where the method it overrides has `{}`",
                     given.direction, declared.direction
+                ))
+            } else if let Some((given, declared)) = given
+                .data_type
+                .as_ref()
+                .zip(declared.data_type.as_ref())
+                .filter(|(given, declared)| !given.matches(declared))
+            {
+                Some(format!(
+                    "has argument `{name}` of type `{}` where the method it overrides has `{}`",
+                    given.text(),
+                    declared.text()
                 ))
             } else if given.default.is_some() != declared.default.is_some() {
                 let (has, lacks) = if given.default.is_some() {
