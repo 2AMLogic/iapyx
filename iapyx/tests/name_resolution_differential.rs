@@ -620,6 +620,8 @@ mod array_qualifier;
 mod differential_common;
 #[path = "common/nested_type_actual.rs"]
 mod nested_type_actual;
+#[path = "common/via_typedef.rs"]
+mod via_typedef;
 
 #[path = "../../tools/oracle/scratch.rs"]
 mod oracle_scratch;

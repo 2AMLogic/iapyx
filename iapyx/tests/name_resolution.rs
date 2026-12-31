@@ -8,6 +8,8 @@ mod array_base;
 mod array_qualifier;
 #[path = "common/nested_type_actual.rs"]
 mod nested_type_actual;
+#[path = "common/via_typedef.rs"]
+mod via_typedef;
 
 use std::sync::mpsc;
 use std::thread;
