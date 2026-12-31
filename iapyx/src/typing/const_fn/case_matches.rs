@@ -46,6 +46,13 @@ pub(super) struct Field {
     tag: Option<Rc<Tag>>,
 }
 
+#[derive(Clone)]
+pub(super) struct PredicatePattern {
+    pattern: Resolved,
+    ty: DataType,
+    comparison: Option<CaseComparison>,
+}
+
 /// A term of a predicate that holds a `matches` (§12.6.2).
 #[derive(Clone)]
 pub(super) enum Term {
@@ -645,7 +652,14 @@ impl Frame<'_> {
         if mode == FrameMode::CheckDeclarations {
             Rc::make_mut(&mut self.declarations)
                 .predicate_patterns
-                .insert(node.text_range(), (resolved, comparison));
+                .insert(
+                    node.text_range(),
+                    PredicatePattern {
+                        pattern: resolved,
+                        ty,
+                        comparison,
+                    },
+                );
         }
         for (name, ty) in variables {
             self.bind_pattern_variable(&name, &ty, None);
@@ -685,32 +699,45 @@ impl Frame<'_> {
         terms: &[Term],
     ) -> Result<bool, ()> {
         let declarations = Rc::clone(&self.declarations);
+        let mut holds = true;
         for term in terms {
             let (node, operand) = match term {
                 Term::Match { node, operand, .. } => (node, operand),
                 Term::Truth(expr) => {
-                    if self.truth_of(evaluator, expr)? != Some(true) {
-                        return Ok(false);
+                    if holds {
+                        holds = self.truth_of(evaluator, expr)? == Some(true);
+                    } else {
+                        self.check_skipped_calls(evaluator, expr)?;
                     }
                     continue;
                 }
             };
-            let Some((pattern, comparison)) =
-                declarations.predicate_patterns.get(&node.text_range())
-            else {
+            let Some(resolved) = declarations.predicate_patterns.get(&node.text_range()) else {
                 return report(
                     evaluator,
                     node.text_range(),
                     "internal error: the pattern was not resolved",
                 );
             };
-            let matched = self.read_matched(evaluator, operand, *comparison)?;
-            let dont_cares = DontCares::of_keyword("case");
-            if !self.match_pattern(evaluator, node, pattern, &matched, dont_cares)? {
-                return Ok(false);
+            if holds {
+                let matched = self.read_matched(evaluator, operand, resolved.comparison)?;
+                let dont_cares = DontCares::of_keyword("case");
+                holds =
+                    self.match_pattern(evaluator, node, &resolved.pattern, &matched, dont_cares)?;
+            } else {
+                self.check_skipped_calls(evaluator, operand)?;
+            }
+            // Even a failed or skipped pattern hides outer names in later
+            // terms and the skipped first branch. Only its types are needed.
+            if !holds {
+                let mut variables = Vec::new();
+                resolved.pattern.variables(&resolved.ty, &mut variables);
+                for (name, ty) in variables {
+                    self.bind_pattern_variable(&name, &ty, None);
+                }
             }
         }
-        Ok(true)
+        Ok(holds)
     }
 
     /// Reads the expression patterns are matched against. Where a constant

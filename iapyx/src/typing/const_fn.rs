@@ -97,7 +97,7 @@ pub(super) struct BodyDeclarations {
     parameters: HashMap<TextRange, Vec<(String, Binding)>>,
     case_patterns: HashMap<TextRange, case_matches::Resolved>,
     /// The patterns of the `matches` terms of conditional statements.
-    predicate_patterns: HashMap<TextRange, (case_matches::Resolved, Option<CaseComparison>)>,
+    predicate_patterns: HashMap<TextRange, case_matches::PredicatePattern>,
     /// The comparison of each pattern-matching case with a constant pattern.
     case_comparisons: HashMap<TextRange, CaseComparison>,
 }
@@ -2586,7 +2586,14 @@ impl Frame<'_> {
         let Some(skipped) = skipped else {
             return Ok(());
         };
-        let node = skipped.syntax();
+        self.check_skipped_calls(evaluator, skipped.syntax())
+    }
+
+    fn check_skipped_calls(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        node: &SyntaxNode,
+    ) -> Result<(), ()> {
         let bodies = self.read_declarations(evaluator, |inner| {
             validate::typed_call_tree(node, inner.scope, Some(&self.name), false)
         });
@@ -3349,17 +3356,16 @@ impl Frame<'_> {
                     // and the first branch.
                     let ran = self.scoped(|frame| {
                         if !frame.predicate_holds(evaluator, &terms)? {
+                            frame.check_skipped_arm(evaluator, statement.then_branch())?;
                             return Ok(None);
                         }
-                        frame.check_skipped_arm(evaluator, statement.else_branch())?;
                         frame.body(evaluator, statement.then_branch()).map(Some)
                     })?;
-                    match ran {
-                        Some(flow) => Ok(flow),
-                        None => {
-                            self.check_skipped_arm(evaluator, statement.then_branch())?;
-                            self.body(evaluator, statement.else_branch())
-                        }
+                    if let Some(flow) = ran {
+                        self.check_skipped_arm(evaluator, statement.else_branch())?;
+                        Ok(flow)
+                    } else {
+                        self.body(evaluator, statement.else_branch())
                     }
                 } else {
                     // A condition that is `false` or has an unknown bit is not

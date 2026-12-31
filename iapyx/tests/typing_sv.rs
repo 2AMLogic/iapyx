@@ -33454,6 +33454,24 @@ fn misuses_of_a_matches_condition_are_errors() {
     }
 }
 
+#[test]
+fn skipped_calls_in_a_matches_condition_and_its_branches_check_the_callee_body() {
+    for body in [
+        "if (p matches .bad) return bad; else return bad();",
+        "if (p matches .v) return v; else return bad();",
+        "if (p matches 0 &&& bad()) return 1;",
+        "if (p == 0 &&& bad() matches .v) return v;",
+    ] {
+        let source = format!(
+            "module m;
+             function automatic int bad(); return absent; endfunction
+             function automatic int f(input int p); {body} return p; endfunction
+             localparam int R = f(7); endmodule"
+        );
+        assert_call_diagnostic(&source, "absent", "`absent` is not a name this scope knows");
+    }
+}
+
 /// A pattern variable is passed to a function, from a branch that runs and
 /// one that does not, and a `matches` condition is read where the function
 /// that holds it is skipped or called by itself.
@@ -33466,6 +33484,8 @@ fn a_matches_condition_stands_in_recursive_and_skipped_calls() {
            return -1; \
          endfunction \
          function automatic int skipped(input int x); \
+           if (x matches 0 &&& skipped(x)) return 0; \
+           if (x == 0 &&& skipped(x) matches .v) return v; \
            if (0) begin if (x matches .n) return down(n); end \
            return (0 && down(x) == 0) ? 1 : 2; \
          endfunction",
