@@ -9,6 +9,7 @@ use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxNode};
 
 use super::decl::View;
+use super::expr::AssignmentKind;
 use super::hierarchical::Typed;
 use super::{direction_of, plan, Ctx, Elaborator, NonValueName};
 use crate::body_rules::{self, Body, Rule};
@@ -790,7 +791,14 @@ impl Elaborator<'_> {
         };
         if self.awaits_type(value) {
             let (target, source) = (Typed::Known(target), Typed::Awaited(value));
-            self.check_assignment_later(ctx, target, Some(source), false, node);
+            self.check_assignment_later(
+                ctx,
+                AssignmentKind::Procedural,
+                target,
+                Some(source),
+                false,
+                node,
+            );
             return;
         }
         // A resolved object or function has a declared type even if typing
@@ -798,7 +806,13 @@ impl Elaborator<'_> {
         let Some(source) = self.checked_slice_type(value).or(queried) else {
             return;
         };
-        self.compare_assignment_types(&target, &source, loc, node.text());
+        self.compare_assignment_types(
+            AssignmentKind::Procedural,
+            &target,
+            &source,
+            loc,
+            node.text(),
+        );
     }
 
     /// Query an initializer, array connection or bound in its lexical scope.

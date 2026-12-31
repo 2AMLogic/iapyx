@@ -10,7 +10,7 @@ use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxNode, SyntaxToken};
 use iapyx_value::Vec4;
 
-use super::expr::binary_op;
+use super::expr::{binary_op, AssignmentKind};
 use super::hierarchical::{AwaitedVariable, DriveControl};
 use super::plan;
 use super::subroutine::CallSite;
@@ -1458,7 +1458,7 @@ impl Elaborator<'_> {
             (Some(op), value) => return self.stands_for(ctx, node, lhs, &operator, op, value),
             (None, Some(value)) => {
                 let rhs = self.lower_expr(ctx, &value);
-                self.check_assignment_type(ctx, lhs, &value, rhs);
+                self.check_assignment_type(ctx, AssignmentKind::Procedural, lhs, &value, rhs);
                 rhs
             }
             (None, None) => {

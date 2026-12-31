@@ -815,6 +815,11 @@ impl<'a> Evaluator<'a> {
         ty
     }
 
+    /// Whether a walk of this evaluator stopped at the depth limit.
+    pub(crate) fn depth_limited(&self) -> bool {
+        self.spendings.depth_reported.get()
+    }
+
     /// The value of the constant expression `expr`. With a `target`, the
     /// expression is evaluated in the width of the target and its value is
     /// converted to the target's type, as an assignment does (§5.4.1); with
