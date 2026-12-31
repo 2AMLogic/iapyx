@@ -30837,6 +30837,123 @@ fn a_wildcard_event_control_reads_no_value_for_a_query_of_a_fixed_size() {
 }
 
 #[test]
+fn a_wildcard_event_control_reads_the_value_a_query_depends_on() {
+    // How many elements an array method returns depends on the values it
+    // reads (§7.12.1), whatever the size of the array it is called on.
+    let top = |statement: &str| {
+        format!(
+            "interface bus; int words[3]; int limit; endinterface\n\
+             module top; virtual bus vif; int n; int plain[3];\n\
+             \n\
+             initial @* {statement}\nendmodule\n"
+        )
+    };
+    for (query, member, text) in [
+        (
+            "$size(vif.words.find() with (item > 0))",
+            "words",
+            "vif.words.find",
+        ),
+        (
+            "$size(vif.words.find with (item > 0))",
+            "words",
+            "vif.words.find",
+        ),
+        (
+            "$size((vif.words).find() with (item > 0))",
+            "words",
+            "vif.words",
+        ),
+        (
+            "$size(plain.find() with (item > vif.limit))",
+            "limit",
+            "vif.limit",
+        ),
+        (
+            "$size(plain.find with (item > vif.limit))",
+            "limit",
+            "vif.limit",
+        ),
+    ] {
+        one_error_at(
+            &top(&format!("n = {query};")),
+            4,
+            member,
+            &[in_a_sensitivity_list(member, text)],
+        );
+    }
+}
+
+#[test]
+fn a_wildcard_event_control_reads_no_value_for_a_query_of_a_type_alone() {
+    // A number of dimensions is that of the type (§20.7), and a field of a
+    // fixed size has that size whatever the other fields are.
+    let top = |statement: &str| {
+        format!(
+            "interface bus; logic ready; int queue[$]; string text;\n\
+             struct {{ logic [3:0] fixed; int queue[$]; string text; }} record; endinterface\n\
+             module top; virtual bus vif; int n;\n\
+             initial @* {statement}\nendmodule\n"
+        )
+    };
+    for query in [
+        "$dimensions(vif.queue)",
+        "$unpacked_dimensions(vif.queue)",
+        "$dimensions(vif.text)",
+        "$bits(vif.record.fixed)",
+        "$dimensions(vif.record.queue)",
+    ] {
+        clean(&resolve(&top(&format!("n = {query};"))));
+        one_error_at(
+            &top(&format!("n = {query} + vif.ready;")),
+            4,
+            "ready",
+            &[in_a_sensitivity_list("ready", "vif.ready")],
+        );
+    }
+    for (query, member) in [
+        ("$size(vif.queue)", "queue"),
+        ("$size(vif.record.queue)", "record"),
+        ("$bits(vif.record)", "record"),
+        ("$bits(vif.record.text)", "record"),
+    ] {
+        let text = query
+            .split_once('(')
+            .map_or("", |(_, operand)| operand.trim_end_matches(')'));
+        one_error_at(
+            &top(&format!("n = {query};")),
+            4,
+            member,
+            &[in_a_sensitivity_list(member, text)],
+        );
+    }
+}
+
+#[test]
+fn a_wildcard_event_control_keeps_the_formals_of_each_constructed_class() {
+    let program = |written: &str, read: &str| {
+        format!(
+            "interface bus; logic data; endinterface\n\
+             class Put; function new(output logic x); x = 1; endfunction endclass\n\
+             class Get; function new(input logic x); endfunction endclass\n\
+             module writer; bus backing(); virtual bus h = backing; {written} obj; endmodule\n\
+             module reader; bus h(); {read} obj; endmodule\n\
+             module child; initial @* s.obj = new(s.h.data); endmodule\n\
+             module a; writer s(); child c(); endmodule\n\
+             module b; reader s(); child c(); endmodule\n\
+             module top; a u(); b v(); endmodule\n"
+        )
+    };
+    clean(&resolve(&program("Put", "Get")));
+    one_error_at(
+        &program("Get", "Put"),
+        6,
+        "data",
+        &[in_a_sensitivity_list("data", "s.h.data")],
+    );
+}
+
+#[test]
 fn a_wildcard_event_control_excludes_release_and_deassign_destinations() {
     for operation in ["release", "deassign"] {
         let top = |read: &str| {

@@ -16014,6 +16014,20 @@ fn wildcard_controls_read_no_constructor_output_and_no_fixed_size_query() {
         module a; writer s(); child c(); endmodule\n\
         module b; reader s(); child c(); endmodule\n\
         module top; a u(); b v(); endmodule\n";
+    let constructors = "interface bus; logic data; endinterface\n\
+        class Put; function new(output logic x); x = 1; endfunction endclass\n\
+        class Get; function new(input logic x); endfunction endclass\n\
+        module writer; bus backing(); virtual bus h = backing; Put obj; endmodule\n\
+        module reader; bus h(); Get obj; endmodule\n\
+        module child; initial @* s.obj = new(s.h.data); endmodule\n\
+        module a; writer s(); child c(); endmodule\n\
+        module b; reader s(); child c(); endmodule\n\
+        module top; a u(); b v(); endmodule\n";
+    let queries = "interface bus; int words[3]; int queue[$]; endinterface\n\
+        module top; bus b(); virtual bus vif = b; int n, m;\n\
+        always @* n = $size(vif.words.find() with (item > 0));\n\
+        initial @* m = $dimensions(vif.queue);\n\
+        endmodule\n";
     check_typed(
         "wildcard-constructor-query",
         &[
@@ -16030,6 +16044,20 @@ fn wildcard_controls_read_no_constructor_output_and_no_fixed_size_query() {
                 verilator: "Can't find varpin scope of 'data' in dotted signal: 's.h.data'",
                 iverilog: "syntax error",
                 ours: &[],
+            },
+            Typed {
+                name: "each_instance_calls_its_own_constructor",
+                program: constructors,
+                verilator: "Can't find varpin scope of 'data' in dotted signal: 's.h.data'",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "a_method_result_is_read_and_a_rank_is_not",
+                program: queries,
+                verilator: "Unsupported: Event control with implicit sensitivity (@*) in this context",
+                iverilog: "syntax error",
+                ours: &["`words` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.words.find)"],
             },
         ],
     );

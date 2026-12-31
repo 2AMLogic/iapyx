@@ -165,7 +165,7 @@ impl Builder {
     /// here when it introduces an `always` procedure.
     ///
     /// The list of `@*` includes nets and variables the statement reads. It
-    /// excludes a query of a fixed-size type (§20.6, §20.7), reads confined to a `wait`
+    /// excludes a query that needs only a type (§20.6, §20.7), reads confined to a `wait`
     /// condition or an event control. A destination, including an output
     /// argument (§13.5.1), contributes the reads in its indices (§9.4.2.2).
     ///
@@ -220,7 +220,7 @@ impl Builder {
                 (CALL | MEMBER_EXPR | NEW_EXPR, ARG_LIST) if signal => {
                     target = self.output_actual(file, &node, &child, range, readers);
                     let operand = query::operand(&node, &child);
-                    queried = operand.filter(|operand| holds(operand)).or(queried);
+                    queried = operand.filter(|operand| holds(&operand.node)).or(queried);
                 }
                 (_, SELECT) => target = false,
                 // The value of a net, not its dimensions before the `=`.

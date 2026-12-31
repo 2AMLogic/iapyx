@@ -1026,7 +1026,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - a member of a struct is allowed.
 - A virtual interface is not connected to an interface port, being a variable (§25.3).
 - The components reached through a virtual interface are used in procedural statements alone (§25.9): one read or written in a continuous assignment, a net declaration assignment, a port or gate terminal connection (§23.3.3) and a procedural `assign` or `force` (§10.6) included, or in the sensitivity list of an `always` procedure, the event control written before its statement, is reported at the member.
-- Wherever `@*` or `@(*)` introduces a statement, its implicit sensitivity list holds the nets and variables that statement reads (§9.4.2.2). The list excludes wait conditions, explicit event expressions, write-only targets, parameters, methods and array or bit queries of fixed-size types (§20.6.2, §20.7). A task or function reads its `input` and `inout` actuals. Its `output` destinations (§13.5.1) and the targets of `release` and `deassign` (§10.6) are excluded. A read in the body of a wait or in a target index counts. A checker instance can take the component as an actual (§17.3).
+- Wherever `@*` or `@(*)` introduces a statement, its implicit sensitivity list holds the nets and variables that statement reads (§9.4.2.2). The list excludes wait conditions, explicit event expressions, write-only targets, parameters, methods and array, bit or type queries that need only the type of their operand (§20.6, §20.7). A task or function reads its `input` and `inout` actuals. Its `output` destinations (§13.5.1) and the targets of `release` and `deassign` (§10.6) are excluded. A read in the body of a wait or in a target index counts. A checker instance can take the component as an actual (§17.3).
 - The inferred lists of `always_comb` and `always_latch` hold the nets and variables the procedure reads, without what it also writes, anywhere in it or in a function it calls, by longest static prefix (§9.2.2.2.1, §9.2.2.3, §11.5.3): a component read is reported unless the procedure writes all of what is read. Only an integer literal is read as the value of an index; any other index is taken as possibly selecting the same part, so it reports nothing against a write of a part. An `output` or `inout` actual is written; the body of a task is not read for writes (§9.2.2.2.1). A write counts when its first name is the declaration the read's first name is. The list also holds what a function the procedure calls reads, the functions that one calls in turn included, without what the function declares, its formals included; it is reported at the member in the function, once. The calls followed are those that name a function, simply or after `::`, as for the writes, a method of a class called without parentheses included (§13.5.5). The body of a method declared outside its class is the one followed (§8.24), and a default argument is read only where a call uses it (§13.5.3). Verilator 5.054 accepts a component read in these procedures, which §25.9 prohibits.
 - An instance the interface declares is reached through a virtual interface by its definition, as a virtual interface denotes no one instance of it. An element of an instance array it declares is reached the same way once indexed, `vo.sub[0].x`; a missing index, one too many and a range select before a member are reported. Verilator 5.054 reads `vo.sub.x` and refuses `vo.sub[0].x`, `Member 'sub' not found in interface`.
 
@@ -4336,12 +4336,15 @@ rejects the virtual interface declaration in both programs.
 The formal of a call is that of the instance that reads the actual (§23.8),
 and an unqualified `new` calls the constructor of the class it constructs
 (§8.7). A query such as `$bits` or `$size` of a fixed-size type reads no value
-(§20.6.2, §20.7); one of a `string`, a queue or a dynamic array does.
+(§20.6.2, §20.7); one of a `string`, a queue or a dynamic array does, as does
+one of what a method such as `find` returns (§7.12). `$dimensions`,
+`$unpacked_dimensions` and `$typename` need only the type.
 `wildcard_controls_read_no_constructor_output_and_no_fixed_size_query` checks
-a constructor output, a fixed-width query and two instances whose tasks differ
-in direction. Verilator 5.054 rejects the event control in the first program
-and the upward reference `s.h.data` in the second, and Icarus Verilog 13.0
-rejects the virtual interface declaration.
+a constructor output, a fixed-width query, a queue's rank, the size of a `find`
+result, and two instances whose tasks or constructors differ in direction.
+Verilator 5.054 rejects the event control in the programs with one module and
+the upward reference `s.h.data` in the others, and Icarus Verilog 13.0 rejects
+the virtual interface declaration.
 
 ## Interface class probes against the pinned simulators
 

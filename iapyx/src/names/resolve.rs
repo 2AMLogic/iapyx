@@ -10677,16 +10677,12 @@ impl Builder {
         let read_in = self.enclosing_classes(scope, file, &allocated);
         let mut deferred = Vec::new();
         let mut hidden = BTreeSet::new();
-        for (declared, bindings) in self.new_targets(scope, file, context) {
+        let targets = self.new_targets(scope, file, context);
+        self.note_constructors(scope, file, context, &allocated, &targets);
+        for (declared, bindings) in targets {
             let Some(reference) = self.named_types.get(&declared) else {
                 continue;
             };
-            if let Some(constructor) = self.constructor_called(reference, &bindings, scope) {
-                self.constructors
-                    .entry(source_loc(file, &allocated))
-                    .or_default()
-                    .push((None, constructor));
-            }
             // A type parameter of the enclosing class is known only once
             // the specializations used by the design are known (§8.25).
             let reader = if self
@@ -10752,6 +10748,62 @@ impl Builder {
                     text: Self::context_text(context),
                 },
             );
+        }
+    }
+
+    /// Records the constructors the `new` at `allocated` calls, for the
+    /// direction of its arguments. A name that resolves to its own target in
+    /// each instance calls the constructor of that target's class there.
+    fn note_constructors(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        context: &SyntaxNode,
+        allocated: &SyntaxNode,
+        targets: &[(SymbolId, ClassBindings)],
+    ) {
+        let assigned = context
+            .child_node(LVALUE)
+            .and_then(|lvalue| lvalue.child_node(PATH_EXPR));
+        let sites = assigned
+            .and_then(|path| {
+                self.references
+                    .iter()
+                    .rev()
+                    .find(|reference| reference.node == path)
+            })
+            .map_or(&[][..], |reference| &reference.sites);
+        let mut found = Vec::new();
+        for (declared, bindings) in targets {
+            let Some(constructor) = self
+                .named_types
+                .get(declared)
+                .and_then(|reference| self.constructor_called(reference, bindings, scope))
+            else {
+                continue;
+            };
+            if sites.is_empty() {
+                found.push((None, constructor));
+                continue;
+            }
+            found.extend(
+                sites
+                    .iter()
+                    .filter(|site| {
+                        matches!(
+                            site.target,
+                            Some(Target::Symbol(symbol) | Target::Member(symbol))
+                                if symbol == *declared
+                        )
+                    })
+                    .map(|site| (Some(site.instance), constructor)),
+            );
+        }
+        if !found.is_empty() {
+            self.constructors
+                .entry(source_loc(file, allocated))
+                .or_default()
+                .extend(found);
         }
     }
 
