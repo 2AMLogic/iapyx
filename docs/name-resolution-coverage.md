@@ -1439,6 +1439,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A concrete class must implement each pure virtual function or task from its abstract bases (§8.21). An override can inherit the `virtual` qualifier (§8.20). A pure prototype in the concrete class is reported at the method name, and an inherited prototype at the concrete class name. An interface implementation diagnostic for the same prototype covers both rules.
 - Verilator 5.054 accepts a virtual method override or an interface class implementation that differs from §8.20 in these ways, and Icarus Verilog 13.0 reads no class, so the standard decides: see `virtual_method_overrides_follow_the_standard_where_verilator_differs` in `tests/name_resolution_differential.rs`.
 - A method that overrides a virtual method is a function where that is a function and a task where it is a task, has as many arguments, names them the same, gives them the same directions, `const ref` apart from `ref`, and gives a default to the same ones; the defaults themselves may differ (§8.20). A method that overrides an override inherits the rule, and a `local` method, a constructor and a method that is not virtual are not held to it. The method an interface class is implemented by, one a base class provides included, and a method that overrides a prototype in an interface class that extends it, are held to the prototype (§8.26). The report is at the method, and for an inherited implementation at the `implements` clause.
+- The built-in argument and return types of a method shall match those of the method it overrides or implements (§8.20), and those of the `extern` prototype that a declaration outside the class completes (§8.24), as §6.22.1 matches types: `reg` is `logic`, `realtime` is `real`, and `int` is `bit signed [31:0]`. Unpacked dimensions are of the same kind, and fixed ones have the same bounds. Verilator 5.054 compares the types outside the class and not those of an override, and holds `int` and `bit signed [31:0]` to differ there; see `built_in_method_types_are_matched_as_the_standard_matches_types` in `tests/name_resolution_differential.rs`.
 - An object of a `virtual` class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21);
 - an object of an interface class shall not be constructed (§8.26.5).
 - A `new` or `new(...)` without a class name and a typed constructor call `C::new`, which constructs an object of the class its scope names (§8.8), are each reported at `new` where they construct one, wherever the class is named, by its name, through a typedef, a package, a nested class and a parameter assignment, and wherever the `new` is written;
@@ -1474,7 +1475,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 **What is not resolved**
 
-- The types of the arguments and of the return value of a declaration outside the class are not compared with the prototype's, which needs the type system.
+- A method type that is not spelled with built-in types and integer literal bounds is not compared with its prototype's: a type named by a typedef, a type parameter or a class, a `struct`, an `enum`, a bound written as an expression, an associative dimension, and a port the body declares with no type keyword (§8.20, §8.24).
 - Neither reference reads a method declared outside its class named through `$unit`, so that form has no agreeing reference and the standard decides.
 - A method built into every object is not read after the name of the class, `C::randomize()` written in a method of `C`, which Verilator 5.054 accepts and Icarus Verilog 13.0 refuses at syntax;
 - whether the standard reads it is not checked.
@@ -1504,7 +1505,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A specialization of a generic interface class that no handle, typedef, constructor call, base, `implements` clause or instantiation names is read for what every specialization inherits alone; a collision that arises in it alone is not reported.
 - An actual the resolver cannot read tells no specializations apart: a packed dimension written in the size form, `int [2]`, which the plan does not evaluate, and a value that is not constant. Nor does a type parameter of the generic class or of the element it is declared in, which no specialization of its own gives, so that collision is not reported.
 - Whether one method can implement the prototypes of one name of several interface classes, which compares their arguments and return values (§8.26.6.1), is not read.
-- Comparing the types of the arguments and of the return value of a virtual method override with those of the method it overrides, or of an implementation with its interface class prototype, requires the type system (§8.20). A method that leaves an argument unnamed, as a prototype may (A.2.7), and the method it is compared with have their argument lists left uncompared.
+- Method types outside the built-in ones are not compared between a virtual method override and the method it overrides, or an implementation and its interface class prototype, so a return type of a derived class is not checked either (§8.20). A method that leaves an argument unnamed, as a prototype may (A.2.7), and the method it is compared with have their argument lists left uncompared.
 - Verilator 5.054 reads a `new` and a typed constructor call that construct an abstract class written in the abstract class itself and in a class derived from it, which the resolver refuses;
 - see the abstract class probes below.
 - A type parameter that declares no default is reported at its use in the compilation unit, in a package and in the body of a module;
@@ -1825,6 +1826,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::an_inline_constraint_through_a_type_parameter_is_read_in_each_specialization`
 - `tests/name_resolution.rs::a_mode_method_is_not_called_in_an_inline_constraint_on_a_handle`
 - `tests/name_resolution.rs::a_virtual_method_override_matches_the_method_it_overrides`
+- `tests/name_resolution.rs::a_built_in_argument_type_matches_the_prototype`
+- `tests/name_resolution.rs::a_port_with_no_type_takes_the_type_the_header_gives_it`
+- `tests/name_resolution.rs::a_built_in_return_type_matches_the_prototype`
 - `tests/name_resolution.rs::only_a_virtual_method_is_held_to_its_overrides`
 - `tests/name_resolution.rs::an_override_inherits_virtual_dispatch_through_each_base`
 - `tests/name_resolution.rs::an_implementation_of_an_interface_class_matches_its_prototype`

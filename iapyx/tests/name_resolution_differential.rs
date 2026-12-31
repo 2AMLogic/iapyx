@@ -21047,3 +21047,87 @@ fn virtual_method_overrides_follow_the_standard_where_verilator_differs() {
     ];
     check_with_verilator("virtual-method-overrides", programs);
 }
+
+#[test]
+fn built_in_method_types_are_matched_as_the_standard_matches_types() {
+    // An out-of-block declaration "shall match the prototype declaration
+    // exactly" (§8.24), and a virtual method override has matching argument
+    // types and a matching return type (§8.20, §6.22.1). Verilator 5.054
+    // compares the former and not the latter; Icarus Verilog 13.0 reads
+    // neither.
+    let outside = |prototype: &str, definition: &str| {
+        format!("module top;\n class C; extern function {prototype}; endclass\n function {definition}; endfunction\n initial begin C c; c = new; end\nendmodule\n")
+    };
+    let derived = |base: &str, derived: &str| {
+        format!("module top;\n class B; virtual function {base}; endfunction endclass\n class C extends B; virtual function {derived}; endfunction endclass\n initial begin C c; c = new; end\nendmodule\n")
+    };
+    let returns = outside("int f()", "byte C::f()");
+    let argument = outside("void f(logic [3:0] a)", "void C::f(logic [7:0] a)");
+    let unpacked = outside("void f(int a[])", "void C::f(int a[4])");
+    let synonyms = outside("void f(logic b, real c)", "void C::f(reg b, realtime c)");
+    // `int` and `bit signed [31:0]` are matching types (§6.22.1 e).
+    // Verilator holds the two to be different.
+    let vector = outside(
+        "int f(bit signed [31:0] a)",
+        "bit signed [31:0] C::f(int a)",
+    );
+    let override_return = derived("int f()", "byte f()");
+    let override_argument = derived("void f(int a)", "void f(byte a)");
+    let prototype = "the declaration outside the class shall match the prototype (C::f)".to_owned();
+    let returns_report = format!(
+        "`C::f` declares the return type `byte` where the prototype of `f` declares `int`; {prototype}"
+    );
+    let argument_report = format!(
+        "`C::f` declares argument `a` of type `logic [7:0]` where the prototype declares `logic [3:0]`; {prototype}"
+    );
+    let unpacked_report = format!(
+        "`C::f` declares argument `a` of type `int[4]` where the prototype declares `int[]`; {prototype}"
+    );
+    let overridden =
+        "a virtual method override shall match the method it overrides, `B::f` (§8.20)";
+    let override_return_report =
+        format!("`C::f` returns `byte` where the method it overrides returns `int`; {overridden}");
+    let override_argument_report = format!(
+        "`C::f` has argument `a` of type `byte` where the method it overrides has `int`; {overridden}"
+    );
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_return_type_that_differs_outside_the_class",
+            &returns,
+            &["PROTOTYPEMIS", "return data type"],
+            &[&returns_report],
+        ),
+        (
+            "an_argument_type_that_differs_outside_the_class",
+            &argument,
+            &["PROTOTYPEMIS", "argument 'a' data-type"],
+            &[&argument_report],
+        ),
+        (
+            "an_unpacked_dimension_that_differs_outside_the_class",
+            &unpacked,
+            &["PROTOTYPEMIS", "argument 'a' data-type"],
+            &[&unpacked_report],
+        ),
+        ("synonyms_of_the_types", &synonyms, &[], &[]),
+        (
+            "a_vector_that_matches_int",
+            &vector,
+            &["PROTOTYPEMIS", "return data type"],
+            &[],
+        ),
+        (
+            "an_override_of_another_return_type",
+            &override_return,
+            &[],
+            &[&override_return_report],
+        ),
+        (
+            "an_override_of_another_argument_type",
+            &override_argument,
+            &[],
+            &[&override_argument_report],
+        ),
+    ];
+    check_with_verilator("built-in-method-types", programs);
+}
