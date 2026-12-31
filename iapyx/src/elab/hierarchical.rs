@@ -2033,11 +2033,12 @@ impl Elaborator<'_> {
                 value,
             } => {
                 let target = match target {
-                    Typed::Awaited(expr) => match self.stored_type(expr) {
-                        Some(ty) => Typed::Known(ty),
-                        None if self.is_packed_lvalue(expr) => Typed::Packed,
-                        None => return,
-                    },
+                    Typed::Awaited(expr) => {
+                        let Some(target) = self.assignment_target_type(expr) else {
+                            return;
+                        };
+                        target
+                    }
                     target => target,
                 };
                 if matches!(target, Typed::Known(DataType::Array(_))) && braces {

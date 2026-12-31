@@ -1,17 +1,28 @@
 use super::*;
 
 /// A module around `statement`, with a string of its own and one of a child.
-fn module(statement: &str) -> String {
+fn module(packed_kind: &str, statement: &str) -> String {
     format!(
-        "module child;\n  string s;\nendmodule\nmodule top;\n  child u();\n  string s;\n  \
-         int i, v;\n  wire [23:0] good, w;\n  wire [7:0] a, p, q;\n  wire [1:0] y;\n  \
-         {statement}\nendmodule\n"
+        "module child;
+  string s;
+  wire [7:0] p;
+endmodule
+module top;
+  child u();
+  string s, dst;
+  int i, v;
+  {packed_kind} [23:0] good, w;
+  {packed_kind} [7:0] a, p, q;
+  {packed_kind} [1:0] y;
+  {statement}
+endmodule
+"
     )
 }
 
 /// Checks that iapyx reports `statement` once, at the last `value` in it.
-fn assert_refused(statement: &str, value: &str) -> String {
-    let source = module(statement);
+fn assert_refused(packed_kind: &str, statement: &str, value: &str) -> String {
+    let source = module(packed_kind, statement);
     let parsed = Language::SystemVerilog.parse(&source);
     let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
     let [diagnostic] = &found.diagnostics[..] else {
@@ -46,12 +57,14 @@ fn a_string_assigned_to_a_packed_net_is_refused() {
         [
             "assign good = \"abc\", w = s;",
             "assign w[7:0] = s;",
+            "assign {p} = s;",
             "assign {p, q} = s;",
+            "assign {u.p, q[7:0]} = s;",
         ]
         .map(|statement| (statement.to_owned(), "s")),
     );
     for (index, (statement, value)) in cases.iter().enumerate() {
-        let source = assert_refused(statement, value);
+        let source = assert_refused("wire", statement, value);
         let path = work.path().join(format!("refused{index}.sv"));
         fs::write(&path, &source).expect("the source");
         for (simulator, _, version) in &references {
@@ -73,13 +86,17 @@ fn a_string_assigned_to_a_packed_net_is_refused() {
     }
 }
 
-/// A concatenation target takes no string in a procedure either. Icarus
-/// Verilog 13.0 stops on an assertion of its own there, so no reference is
-/// asked.
+/// Packed selects and concatenations also require a cast in a procedure.
+/// Icarus Verilog 13.0 aborts on the procedural concatenation, so these
+/// checks assert the iapyx diagnostic and its span.
 #[test]
 fn a_string_assigned_to_a_packed_select_or_concatenation_in_a_procedure_is_refused() {
-    for statement in ["initial {p, q} = s;", "initial w[7:0] = s;"] {
-        assert_refused(statement, "s");
+    for statement in [
+        "initial {p, q} = s;",
+        "initial w[7:0] = s;",
+        "initial {dst[0], q} = s;",
+    ] {
+        assert_refused("logic", statement, "s");
     }
 }
 
@@ -87,21 +104,54 @@ fn a_string_assigned_to_a_packed_select_or_concatenation_in_a_procedure_is_refus
 /// (IEEE 1800-2017 §6.16, §11.5.1), and a packed net takes each.
 #[test]
 fn an_integral_value_beside_a_string_is_assigned_to_a_packed_net() {
+    assert_accepted(
+        "continuous-integral-assignment",
+        "wire",
+        &[
+            "assign w = \"abc\";",
+            "assign w = s[0];",
+            "assign w = a;",
+            "assign y = a[i+:2];",
+        ],
+    );
+}
+
+#[test]
+fn a_braced_string_target_takes_a_string_in_either_assignment() {
+    assert_accepted(
+        "braced-string-target",
+        "logic",
+        &[
+            "initial {dst} = s;",
+            "assign {dst} = s;",
+            "initial {{u.s}} = s;",
+            "string names[2]; initial {names[0]} = s;",
+            "assign {dst} = u.s;",
+        ],
+    );
+}
+
+#[test]
+fn packed_procedural_targets_take_an_integral_value() {
+    assert_accepted(
+        "packed-variable-targets",
+        "logic",
+        &["initial {p, q} = 16'd42;", "initial w[7:0] = 8'd42;"],
+    );
+}
+
+fn assert_accepted(tag: &str, packed_kind: &str, statements: &[&str]) {
     let references = references();
-    let work = Scratch::new("iapyx-elab", "continuous-integral-assignment");
-    for (index, statement) in [
-        "assign w = \"abc\";",
-        "assign w = s[0];",
-        "assign w = a;",
-        "assign y = a[i+:2];",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let source = module(statement);
+    let work = Scratch::new("iapyx-elab", tag);
+    for (index, statement) in statements.iter().enumerate() {
+        let source = module(packed_kind, statement);
         let parsed = Language::SystemVerilog.parse(&source);
         let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
-        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(
+            found.diagnostics.is_empty(),
+            "{statement}: {}",
+            found.render()
+        );
 
         let path = work.path().join(format!("accepted{index}.sv"));
         fs::write(&path, &source).expect("the source");

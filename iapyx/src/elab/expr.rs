@@ -1124,16 +1124,7 @@ impl Elaborator<'_> {
     /// array takes (IEEE 1800 §7.6). A chain of selects is read from its
     /// name outwards, without a frame per select.
     pub(crate) fn stored_type(&self, expr: ExprId) -> Option<DataType> {
-        let mut selects = Vec::new();
-        let mut base = expr;
-        while let ExprKind::Select {
-            base: inner,
-            select,
-        } = &self.design().expr(base).kind
-        {
-            selects.push(select);
-            base = *inner;
-        }
+        let (base, selects) = self.base_and_selects(expr);
         let mut stored = match &self.design().expr(base).kind {
             // A clockvar has the type of the expression its block samples
             // or drives.
@@ -1149,10 +1140,25 @@ impl Elaborator<'_> {
             } => Some(self.object_type(self.function_result(*id)?)),
             _ => None,
         };
-        for select in selects.into_iter().rev() {
+        for select in selects {
             stored = self.selected_type(stored?, select);
         }
         stored
+    }
+
+    /// The unselected expression and its selects, from the base outwards.
+    fn base_and_selects(&self, expr: ExprId) -> (ExprId, impl Iterator<Item = &Select>) {
+        let mut selects = Vec::new();
+        let mut base = expr;
+        while let ExprKind::Select {
+            base: inner,
+            select,
+        } = &self.design().expr(base).kind
+        {
+            selects.push(select);
+            base = *inner;
+        }
+        (base, selects.into_iter().rev())
     }
 
     /// The type a select of a value of the unpacked array type `stored`
@@ -1246,14 +1252,8 @@ impl Elaborator<'_> {
         {
             return;
         }
-        // The type of a hierarchical name, or of a select of one, is known
-        // when the name is resolved.
-        let target = match self.stored_type(lhs) {
-            Some(DataType::Error) => return,
-            Some(ty) => Typed::Known(ty),
-            None if self.awaits_type(lhs) => Typed::Awaited(lhs),
-            None if self.is_packed_lvalue(lhs) => Typed::Packed,
-            None => return,
+        let Some(target) = self.assignment_target_type(lhs) else {
+            return;
         };
         let loc = self.loc(value);
         // The braces give the elements of an unpacked array (§10.10), which
@@ -1425,32 +1425,40 @@ impl Elaborator<'_> {
         false
     }
 
-    /// Whether a target with no stored type is known to be packed: a
-    /// concatenation, or a select that reaches into a packed value.
-    pub(super) fn is_packed_lvalue(&self, expr: ExprId) -> bool {
-        let mut selects = Vec::new();
-        let mut base = expr;
-        while let ExprKind::Select {
-            base: inner,
-            select,
-        } = &self.design().expr(base).kind
-        {
-            selects.push(select);
-            base = *inner;
-        }
-        if selects.is_empty() {
-            return matches!(self.design().expr(base).kind, ExprKind::Concat(_));
-        }
-        let Some(mut ty) = self.stored_type(base) else {
-            return false;
+    /// The target type used for assignment compatibility. A concatenation of
+    /// integral operands is packed, and a string operand makes it a string
+    /// (IEEE 1800 §6.16, §11.4.12). A hierarchical operand can decide which
+    /// rule applies only after its name resolves.
+    pub(super) fn assignment_target_type(&self, expr: ExprId) -> Option<Typed> {
+        let (base, selects) = self.base_and_selects(expr);
+        let mut target = match &self.design().expr(base).kind {
+            ExprKind::Concat(parts) => {
+                let mut joined = Typed::Packed;
+                for &part in parts.iter() {
+                    match self.assignment_target_type(part)? {
+                        Typed::Known(DataType::String) => joined = Typed::Known(DataType::String),
+                        Typed::Known(ty) if ty.is_integral() => {}
+                        Typed::Packed => {}
+                        Typed::Awaited(_) => return Some(Typed::Awaited(expr)),
+                        _ => return None,
+                    }
+                }
+                joined
+            }
+            _ if self.is_reference(base) => return Some(Typed::Awaited(expr)),
+            _ => Typed::Known(self.stored_type(base)?),
         };
-        for select in selects.into_iter().rev() {
-            ty = match (&ty, select) {
-                (DataType::Array(array), Select::Bit(_)) => array.element_type(),
-                _ => break,
+        for select in selects {
+            let Typed::Known(ty) = target else { break };
+            target = match ty {
+                DataType::Array(array) if matches!(select, Select::Bit(_)) => {
+                    Typed::Known(array.element_type())
+                }
+                ty if ty.is_integral() || ty == DataType::String => Typed::Packed,
+                ty => Typed::Known(self.selected_type(ty, select)?),
             };
         }
-        !ty.is_aggregate()
+        (!matches!(target, Typed::Known(DataType::Error))).then_some(target)
     }
 
     /// Reports a value that is not assignment-compatible with its target,
