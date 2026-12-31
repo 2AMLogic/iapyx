@@ -34,9 +34,9 @@ endmodule
 /// An unpacked array connected to a port of an array of instances is split
 /// by its elements, the left one to the left one, and one with the
 /// dimensions of the port is given to each element whole (IEEE 1800-2017
-/// §23.3.3.5). Verilator 5.054 reads it so; Icarus Verilog 13.0 refuses the
-/// array as an actual. The connections elaboration gives are pinned beside
-/// what Verilator prints through them.
+/// §23.3.3.5). The connections elaboration gives are pinned beside what
+/// Verilator prints through them. The Icarus cases run separately so an
+/// error at one connection cannot hide an abort at another.
 #[test]
 fn an_unpacked_array_of_an_instance_array_is_split_as_verilator_splits_it() {
     let references = references();
@@ -75,13 +75,6 @@ fn an_unpacked_array_of_an_instance_array_is_split_as_verilator_splits_it() {
     fs::write(&source, PROGRAM).expect("the source");
     for (simulator, _, version) in &references {
         if *simulator == "iverilog" {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let model = work.path().join("case0.vvp");
-            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
-            assert!(
-                !accepted && printed.contains("needs an array index here"),
-                "{simulator} {version} reads it now; make the record again: {printed}"
-            );
             continue;
         }
         let printed = run_verilator(&source, work.path(), 0)
@@ -115,6 +108,129 @@ fn an_unpacked_array_of_an_instance_array_is_split_as_verilator_splits_it() {
             ],
             "{simulator} {version}"
         );
+    }
+}
+
+/// Run each instantiation on its own. Icarus 13.0 diagnoses the missing
+/// index on a packed port but aborts during elaboration of an unpacked port.
+#[test]
+fn unpacked_instance_array_actuals_at_the_references() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "instance-array-unpacked-ports");
+    let packed = "module leaf(input [3:0] p); endmodule
+                  module top; wire [3:0] d[0:2]; leaf u[2:0](d); endmodule
+";
+    let unpacked = "module up(input [3:0] a [2]); endmodule";
+    let missing = "needs an array index here";
+    let abort = "failed assertion prts.size()==1";
+    let sv = Language::SystemVerilog;
+    // The two simulators' outcomes and the error, if any, in iapyx.
+    let cases = [
+        (
+            Language::Verilog2005,
+            packed.to_owned(),
+            missing,
+            true,
+            Some(missing),
+        ),
+        (sv, packed.to_owned(), missing, true, None),
+        (
+            sv,
+            "module leaf(p[0]); input [0:0] p; endmodule
+             module top; wire d[2]; leaf u[2](d); endmodule
+"
+            .to_owned(),
+            missing,
+            true,
+            None,
+        ),
+        (
+            sv,
+            format!(
+                "{unpacked}
+module top; logic [3:0] pair[2]; up both[2](pair); endmodule
+"
+            ),
+            abort,
+            true,
+            None,
+        ),
+        (
+            sv,
+            format!(
+                "{unpacked}
+module top; logic [3:0] two[3][2]; up each[3](two); endmodule
+"
+            ),
+            abort,
+            true,
+            None,
+        ),
+        (
+            sv,
+            format!(
+                "{unpacked}
+module top; logic [7:0] d[2]; up u[3](d); endmodule
+"
+            ),
+            abort,
+            false,
+            Some("incompatible element type"),
+        ),
+        (
+            sv,
+            format!(
+                "{unpacked}
+module top; logic [7:0] d[3][2]; up u[3](d); endmodule
+"
+            ),
+            abort,
+            false,
+            Some("incompatible element type"),
+        ),
+        (
+            sv,
+            "module leaf(input [3:0] p[3]); endmodule
+             module top; logic [3:0] d[6]; int k; leaf u[3](d[k +: 3]); endmodule
+"
+            .to_owned(),
+            abort,
+            false,
+            None,
+        ),
+    ];
+    for (index, (language, program, icarus, verilator_accepts, expected)) in
+        cases.into_iter().enumerate()
+    {
+        let errors =
+            errors_without_notes(&program, language).expect("the parser reads the program");
+        if let Some(message) = expected {
+            assert_eq!(errors.len(), 1, "{program}: {errors:?}");
+            assert_eq!(errors[0].0, place(&program, "d);"));
+            assert!(errors[0].1.contains(message), "{program}: {errors:?}");
+        } else {
+            assert!(errors.is_empty(), "{program}: {errors:?}");
+        }
+        let source = work.path().join(format!("case{index}.v"));
+        fs::write(&source, &program).expect("the source");
+        let model = work.path().join(format!("case{index}.vvp"));
+        for (simulator, _, version) in &references {
+            let flags = reference_flags(simulator, language);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            if *simulator == "iverilog" {
+                assert!(
+                    !accepted && printed.contains(icarus),
+                    "{version}: {program}
+{printed}"
+                );
+            } else {
+                assert_eq!(
+                    accepted, verilator_accepts,
+                    "{version}: {program}
+{printed}"
+                );
+            }
+        }
     }
 }
 

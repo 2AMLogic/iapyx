@@ -417,7 +417,7 @@ impl ArrayDimension {
         }
     }
 
-    fn equivalent(&self, from: &Self) -> bool {
+    pub(crate) fn equivalent(&self, from: &Self) -> bool {
         match (self, from) {
             (Self::Fixed(a), Self::Fixed(b)) => {
                 a.left.abs_diff(a.right) == b.left.abs_diff(b.right)
