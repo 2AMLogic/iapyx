@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::string::Undefined;
 use iapyx_syntax::SyntaxKind::{
-    self, ATTRIBUTE, CALL, CONCAT, EXPR, PAREN_EXPR, PATH_EXPR, PATH_NAME, REPLICATION, SELECT,
+    self, ATTRIBUTE, CONCAT, EXPR, PAREN_EXPR, PATH_EXPR, PATH_NAME, REPLICATION, SELECT,
 };
 use iapyx_syntax::{SyntaxElement, SyntaxNode, SyntaxToken, TextRange};
 use iapyx_value::Sign;
@@ -1809,10 +1809,9 @@ fn read(
     })
 }
 
-/// [`read`] with the two readings of a construct on its own kept for it:
-/// a name by [`read_name`] and a call of a `shortreal` conversion by
-/// [`unread_function`], anything else by `typed`, which the two readers of
-/// a scope give for the evaluator's own walk.
+/// [`read`] with the reading of a bare name kept for it: a name goes to
+/// [`read_name`], anything else to `typed`, which the two readers of a
+/// scope give for the evaluator's own walk.
 fn dispatch(
     scopes: Scopes<'_, '_>,
     id: ScopeId,
@@ -1821,49 +1820,7 @@ fn dispatch(
 ) -> ExpressionResult {
     match bare(node) {
         Bare::Name(path) => read_name(scopes, id, &path),
-        Bare::Expression(top) => match shortreal_conversion(&top) {
-            Some(name) => unread_function(scopes, id, &top, &name),
-            None => typed(top),
-        },
-    }
-}
-
-/// A call, on its own, of a conversion of a `shortreal` (IEEE 1364-2005
-/// §17.4; IEEE 1800-2017 §20), by its name as written. A standalone call
-/// is reported as unsupported. Calls inside an assignment pattern are read
-/// with the whole pattern by the typing evaluator.
-fn shortreal_conversion(node: &SyntaxNode) -> Option<String> {
-    if node.kind() != CALL {
-        return None;
-    }
-    let callee = ast::Call::from_syntax(node.clone()).callee()?;
-    if !callee.is_system() {
-        return None;
-    }
-    let name = callee.name()?;
-    let bare = name.strip_prefix('$')?;
-    matches!(bare, "shortrealtobits" | "bitstoshortreal").then(|| name.to_owned())
-}
-
-/// A call of a system function elaboration does not read, reported where it
-/// stands as not elaborated yet.
-fn unread_function(
-    scopes: Scopes<'_, '_>,
-    id: ScopeId,
-    node: &SyntaxNode,
-    name: &str,
-) -> ExpressionResult {
-    let file = scopes.with_scope(id, |scope| scope.file);
-    ExpressionResult {
-        value: Value::Error,
-        ty: DataType::Error,
-        diagnostics: vec![Diagnostic::error(
-            Code::Unsupported,
-            loc(file, node.text_range()),
-            format!("not supported yet in a constant expression: the system function `{name}`"),
-        )
-        .in_section(Section::Typing)],
-        ran: HashSet::new(),
+        Bare::Expression(top) => typed(top),
     }
 }
 

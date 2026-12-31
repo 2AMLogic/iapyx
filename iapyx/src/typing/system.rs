@@ -1818,14 +1818,18 @@ impl Evaluator<'_> {
                     Value::Int(Vec4::from_u128(64, real.to_bits() as u128), Sign::Unsigned)
                 }),
             ),
+            // An integral argument is rounded to `shortreal` once: by way of
+            // a `real` it can land on a midpoint of two `shortreal` values.
             "shortrealtobits" => Evaluated::new(
                 DataType::vector(32, Sign::Unsigned),
-                real.map(|real| {
-                    Value::Int(
-                        Vec4::from_u128(32, (real as f32).to_bits() as u128),
-                        Sign::Unsigned,
-                    )
-                }),
+                value
+                    .and_then(|value| value.convert_to(&DataType::shortreal()).as_real())
+                    .map(|single| {
+                        Value::Int(
+                            Vec4::from_u128(32, u128::from((single as f32).to_bits())),
+                            Sign::Unsigned,
+                        )
+                    }),
             ),
             _ => unreachable!("a conversion of a number"),
         }
