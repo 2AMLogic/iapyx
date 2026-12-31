@@ -702,10 +702,11 @@ fn known_ones(bits: &Vec4) -> u64 {
 }
 
 /// Collect the integral parts and string bytes of a bit-stream value for
-/// the bit queries (IEEE 1800-2017 §20.9, §6.24.3). Counts and predicates
-/// are independent of bit position, so associative array values can be
-/// visited in storage order. Returns `None` for a non-bit-stream part.
-fn stream_parts(value: &Value) -> Option<Vec<Vec4>> {
+/// the bit queries (IEEE 1800-2017 §20.9, §6.24.3) and a streaming
+/// concatenation (§11.4.14.1). Counts and predicates are independent of bit
+/// position, so associative array values can be visited in storage order; a
+/// stream takes no associative array. Returns `None` for a non-bit-stream part.
+pub(super) fn stream_parts(value: &Value) -> Option<Vec<Vec4>> {
     fn collect(value: &Value, stream: &mut Vec<Vec4>) -> Option<()> {
         match value {
             Value::Int(..) | Value::Str(..) => stream.push(integral_bits(value)?),

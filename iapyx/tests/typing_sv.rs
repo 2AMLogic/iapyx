@@ -13634,6 +13634,125 @@ fn streaming_concatenation() {
     );
 }
 
+/// An unpacked array or struct of a fixed width is a stream of its parts:
+/// elements from the left bound and members in the order declared, each
+/// taken apart in turn (IEEE 1800-2017 §11.4.14.1).
+#[test]
+fn streaming_takes_fixed_size_unpacked_aggregates_apart() {
+    let scope = scope_of_sv_params(
+        "",
+        "",
+        "typedef struct { byte a; logic [3:0] b[2]; } row_t; \
+         localparam byte UP[2] = '{8'h12, 8'h34}; \
+         localparam byte DOWN[1:0] = '{8'h12, 8'h34}; \
+         localparam logic [3:0] GRID[2][2] = '{'{1, 2}, '{3, 4'bx}}; \
+         localparam row_t ROW = '{8'hab, '{4'hc, 4'hd}}; \
+         localparam row_t ROWS[2] = '{'{1, '{2, 3}}, '{4, '{5, 6}}}; \
+         function automatic logic [23:0] local_array(); \
+           byte v[2]; logic [3:0] w[2]; v[0] = 8'h56; v[1] = 8'h78; \
+           return {>>{v, w}}; \
+         endfunction",
+    );
+    for (expression, same) in [
+        ("{>>{UP}}", "16'h1234"),
+        ("{>>{DOWN}}", "16'h1234"),
+        ("{<< byte {UP}}", "16'h3412"),
+        ("{>>{GRID}}", "16'b0001_0010_0011_xxxx"),
+        ("{>>{ROW}}", "16'habcd"),
+        ("{>>{ROWS}}", "32'h01230456"),
+        ("{>>{4'h9, ROW, UP}}", "36'h9abcd1234"),
+        ("{<< 4 {ROW}}", "16'hdcba"),
+        ("local_array()", "24'b0101_0110_0111_1000_xxxx_xxxx"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression),
+            eval_sv(&scope, same),
+            "{expression}"
+        );
+    }
+    assert_eq!(
+        typed_sv(&scope, "{>>{ROWS}}"),
+        DataType::vector(32, Sign::Unsigned)
+    );
+}
+
+/// A stream assigned to a wider target is left-justified and filled with
+/// zeros on the right, where an integral value is extended on the left
+/// (IEEE 1800-2017 §11.4.14). A cast is not such an assignment.
+#[test]
+fn a_stream_is_left_justified_in_a_wider_assignment_target() {
+    let scope = scope_of_sv_params(
+        "",
+        "",
+        "typedef struct packed { byte x; byte y; byte z; } three_t; \
+         function automatic logic [23:0] assigned(input byte first); \
+           byte a[2]; logic [23:0] result; a[0] = first; a[1] = 8'h34; \
+           result = ({>>{a}}); return result; \
+         endfunction \
+         function automatic logic [23:0] returned(input byte first); \
+           return {>>{first}}; \
+         endfunction \
+         function automatic logic [23:0] initialized(input byte first); \
+           logic [23:0] result = {>>{first}}; return result; \
+         endfunction \
+         function automatic logic [23:0] passed(input logic [23:0] x); \
+           return x; \
+         endfunction \
+         function automatic logic [23:0] defaulted(input logic [23:0] x = {>>{8'h12}}); \
+           return x; \
+         endfunction \
+         localparam logic [23:0] DECLARED = {>>{8'h12}}; \
+         localparam three_t PACKED = {>>{8'h12}}; \
+         localparam logic [23:0] ENTRIES[1] = '{{>>{8'h12}}};",
+    );
+    for (expression, same) in [
+        ("assigned(8'h12)", "24'h123400"),
+        ("returned(8'h12)", "24'h120000"),
+        ("initialized(8'h12)", "24'h120000"),
+        ("passed({>>{8'h12}})", "24'h120000"),
+        ("defaulted()", "24'h120000"),
+        ("DECLARED", "24'h120000"),
+        ("PACKED", "24'h120000"),
+        ("ENTRIES[0]", "24'h120000"),
+        ("24'({>>{8'h12}})", "24'h000012"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            eval_sv(&scope, same).to_string(),
+            "{expression}"
+        );
+    }
+}
+
+/// An operand with a part of a variable size is not read yet, one that is
+/// no bit-stream is an error, and so is a stream wider than a value may be.
+#[test]
+fn streaming_operands_that_are_not_read_are_reported_at_the_operand() {
+    let scope = scope_of_sv(
+        "localparam string S = \"ab\"; localparam real R[2] = '{1.0, 2.0}; \
+         localparam string T[2] = '{\"a\", \"b\"};",
+    );
+    for (operand, problem) in [
+        ("S", "dynamically sized bit-stream operand"),
+        ("T", "dynamically sized bit-stream operand"),
+        ("R", "must have a bit-stream type"),
+    ] {
+        let node = expr_sv(&format!("{{>>{{{operand}}}}}"));
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
+        assert!(value.is_none(), "{operand}: {value:?}");
+        let [error] = diagnostics.all()[..] else {
+            panic!("{operand}: {:?}", diagnostics.all())
+        };
+        assert!(
+            error.message.contains(problem),
+            "{operand}: {}",
+            error.message
+        );
+        assert_eq!(node.text_at(error.range).trim(), operand);
+    }
+}
+
 /// A simple type gives the block width in bits (IEEE 1800-2017 §11.4.14.2).
 /// Reordering preserves the bits of a short leftmost block.
 #[test]

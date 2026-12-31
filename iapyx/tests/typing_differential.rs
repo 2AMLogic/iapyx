@@ -1198,6 +1198,38 @@ fn icarus_diverges(text: &str) -> bool {
 /// expression on its own, and the four of the assignment contexts.
 const OWN_FIELDS: usize = 3;
 
+fn is_stream(text: &str) -> bool {
+    text.starts_with("{<<") || text.starts_with("{>>")
+}
+
+/// Verilator 5.054 extends a stream on the left in the value of a wider
+/// `localparam`, where the standard left-justifies it (IEEE 1800-2017
+/// §11.4.14). Moves the zeros of each such field of its line to the right.
+/// A field of any other shape is left as printed, to be compared as it is.
+fn left_justified(line: &str) -> String {
+    let mut fields: Vec<String> = line.split(' ').map(str::to_owned).collect();
+    let Some(own) = fields.get(2).cloned() else {
+        return line.to_owned();
+    };
+    // The values in the 12-bit and the 20-bit constants.
+    for (index, width) in [(4, 12), (6, 20)] {
+        let Some(zeros) = width_above(width, own.len()) else {
+            continue;
+        };
+        if let Some(field) = fields.get_mut(index) {
+            if *field == format!("{zeros}{own}") {
+                *field = format!("{own}{zeros}");
+            }
+        }
+    }
+    fields.join(" ")
+}
+
+/// The zeros that fill a value of `own` bits to `width`, when it is wider.
+fn width_above(width: usize, own: usize) -> Option<String> {
+    width.checked_sub(own).map(|count| "0".repeat(count))
+}
+
 /// Compares a reference's output with this crate's, returning the
 /// mismatches and the number of expressions compared. With `own_width`
 /// false, an expression where the reference diverges from the standard on
@@ -1243,6 +1275,11 @@ fn compare(
         let differs = match actual {
             None => true,
             Some(actual) => {
+                let actual = if name == "verilator" && is_stream(&case.text) {
+                    left_justified(actual)
+                } else {
+                    actual.clone()
+                };
                 let mine: Vec<&str> = own.split(' ').collect();
                 let theirs: Vec<&str> = actual.split(' ').collect();
                 mine.len() != theirs.len()
@@ -2190,6 +2227,91 @@ fn case_equality_of_strings_matches_verilator() {
     );
     eprintln!("string case equality: {count} comparisons with Verilator");
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// Unpacked arrays and structs for the streams taken from them.
+const STREAM_OPERANDS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "typedef struct { byte a; logic [3:0] b[2]; } row_t; \
+        localparam byte UP[2] = '{8'h12, 8'h34}; localparam byte DOWN[1:0] = '{8'h56, 8'h78}; \
+        localparam logic [3:0] GRID[2][2] = '{'{1, 2}, '{3, 4}}; \
+        localparam row_t ROW = '{8'hab, '{4'hc, 4'hd}};",
+    functions: "",
+};
+
+/// Verilator 5.054 folds no stream of an unpacked operand into a constant
+/// (`Unknown node type in emitInitializerBody`), so it reads the streams
+/// from variables at run time.
+#[test]
+fn streams_of_unpacked_operands_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 rejects a streaming concatenation",
+    ) {
+        return;
+    }
+    let cases = cases_of(&[
+        "{>>{UP}}",
+        "{>>{DOWN}}",
+        "{<<byte{UP}}",
+        "{<<4{DOWN}}",
+        "{>>{GRID}}",
+        "{>>{ROW}}",
+        "{<<4{ROW}}",
+    ]);
+    let source = module(&STREAM_OPERANDS, &cases);
+    let (scope, expressions, reported) = read_module(&source, STREAM_OPERANDS.language);
+    assert!(reported.is_empty(), "{reported:?}");
+    let mut runtime = String::from(
+        "module top; typedef struct { byte a; logic [3:0] b[2]; } row_t; \
+         byte UP[2] = '{8'h12, 8'h34}; byte DOWN[1:0] = '{8'h56, 8'h78}; \
+         logic [3:0] GRID[2][2] = '{'{1, 2}, '{3, 4}}; \
+         row_t ROW = '{8'hab, '{4'hc, 4'hd}};\n",
+    );
+    for case in &cases {
+        runtime.push_str(&format!("logic [15:0] R{};\n", case.id));
+    }
+    runtime.push_str("initial begin\n#1;\n");
+    for case in &cases {
+        let Case { id, text } = case;
+        runtime.push_str(&format!("R{id} = {text}; $display(\"{id} %b\", R{id});\n"));
+    }
+    runtime.push_str("$finish;\nend\nendmodule\n");
+    let dir = Scratch::new("iapyx-typing-differential", "stream-unpacked");
+    let seen = parse_output(&run_verilator(&dir, "stream_unpacked", &runtime));
+    for case in &cases {
+        let mut diagnostics = Diagnostics::new();
+        let own = expected(
+            &mut Evaluator::new(&scope, &mut diagnostics),
+            &expressions,
+            case,
+        )
+        .unwrap_or_else(|| panic!("{}: {:?}", case.text, diagnostics.messages()));
+        let mut fields = own.split_whitespace();
+        assert_eq!(fields.next(), Some("16"), "{}", case.text);
+        let bits = fields.nth(1).expect("the bits");
+        assert_eq!(bits, seen[&case.id], "{}", case.text);
+    }
+    // A wider destination takes the stream at its left, in an assignment
+    // of a constant function too (IEEE 1800-2017 §11.4.14). Verilator runs
+    // the same body at run time.
+    let body = "function automatic logic [23:0] wide(input byte first); \
+        byte a[2]; logic [23:0] result; a[0] = first; a[1] = 8'h34; \
+        result = {>>{a}}; return result; endfunction";
+    let scope = typing_common::scope_of_sv(body);
+    let own = typing_common::eval_sv(&scope, "wide(8'h12)");
+    assert_eq!(own, typing_common::eval_sv(&scope, "24'h123400"));
+    let runtime = format!(
+        "module top; {body}\ninitial begin\nbyte first = 8'h12;\n\
+         $display(\"0 %h\", wide(first));\n$finish;\nend\nendmodule\n"
+    );
+    let dir = Scratch::new("iapyx-typing-differential", "stream-wider");
+    let seen = parse_output(&run_verilator(&dir, "stream_wider", &runtime));
+    assert_eq!(seen[&0], "123400");
+    eprintln!(
+        "streams of unpacked operands: {} comparisons with Verilator",
+        cases.len()
+    );
 }
 
 #[test]

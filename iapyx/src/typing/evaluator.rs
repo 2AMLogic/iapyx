@@ -37,7 +37,7 @@ use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::string::Undefined;
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
-use iapyx_value::Sign;
+use iapyx_value::{Sign, Vec4};
 
 use crate::design::TimeScale;
 use crate::typing::const_fn::{CheckedBodyDeclarations, ResolvedFormals};
@@ -137,6 +137,24 @@ impl Context {
             width: ty.bit_width(),
             sign: None,
             zero_replication: false,
+        }
+    }
+}
+
+/// Whether `expr` is a streaming concatenation, in any grouping parentheses.
+fn is_stream(expr: &SyntaxNode) -> bool {
+    let mut expr = expr.clone();
+    loop {
+        let Unwrapped::Node(node) = Evaluator::unwrap(&expr) else {
+            return false;
+        };
+        match node.kind() {
+            SyntaxKind::STREAM_CONCAT => return true,
+            SyntaxKind::PAREN_EXPR => match ast::ParenExpr::from_syntax(node).inner() {
+                Some(inner) => expr = inner,
+                None => return false,
+            },
+            _ => return false,
         }
     }
 }
@@ -873,7 +891,7 @@ impl<'a> Evaluator<'a> {
             return evaluated.value;
         }
         let context = target.map_or(SELF, Context::of_target);
-        let result = self.eval(expr, context, true);
+        let result = self.assignment_source(expr, context, true);
         let Some(target) = target else {
             return result.value;
         };
@@ -882,6 +900,37 @@ impl<'a> Evaluator<'a> {
             return None;
         }
         result.value.map(|value| value.convert_to(target))
+    }
+
+    /// Read the source of an assignment or of an assignment-like context
+    /// (IEEE 1800-2017 §10.8) whose target gives `ctx`. A streaming
+    /// concatenation at the top of `expr`, through any parentheses, does not
+    /// extend as an integral value does: in a wider target it is
+    /// left-justified and filled with zeros on the right (§11.4.14). Any
+    /// other expression is read by [`Self::eval`].
+    pub(super) fn assignment_source(
+        &mut self,
+        expr: &SyntaxNode,
+        ctx: Context,
+        want: bool,
+    ) -> Evaluated {
+        let mut evaluated = self.eval(expr, ctx, want);
+        let Some(target) = ctx.width else {
+            return evaluated;
+        };
+        let Some(stream) = evaluated.ty.bit_width().filter(|_| is_stream(expr)) else {
+            return evaluated;
+        };
+        if stream < target {
+            evaluated.ty = DataType::vector(target, Sign::Unsigned);
+            evaluated.value = evaluated.value.map(|value| match value {
+                Value::Int(bits, sign) => {
+                    Value::Int(Vec4::concat(&[&bits, &Vec4::zero(target - stream)]), sign)
+                }
+                other => other,
+            });
+        }
+        evaluated
     }
 
     /// An assignment pattern or a `new` with a size at the top of `expr`,
@@ -915,7 +964,7 @@ impl<'a> Evaluator<'a> {
         if self.pattern_or_new(expr, Some(target), false).is_some() {
             return;
         }
-        let result = self.eval(expr, Context::of_target(target), false);
+        let result = self.assignment_source(expr, Context::of_target(target), false);
         if result.incompatible_assignment(target, false) {
             self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
         }
