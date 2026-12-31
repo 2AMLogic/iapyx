@@ -8,6 +8,7 @@
 mod query;
 mod written;
 
+pub(super) use written::copy_out_arguments;
 pub(in crate::names) use written::{Callees as SubprogramCalls, SensitivityLists};
 
 /// A component reached through a virtual interface, and where it is named.
