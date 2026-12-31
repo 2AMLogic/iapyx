@@ -3056,9 +3056,7 @@ impl Frame<'_> {
             // already typed by the path check has already reported.
             let at = node.text_range();
             if node.kind() == SyntaxKind::TYPE_EXPR
-                || reported
-                    .iter()
-                    .any(|receiver| receiver.start <= at.start && at.end <= receiver.end)
+                || reported.iter().any(|receiver| receiver.contains_range(at))
             {
                 continue;
             }

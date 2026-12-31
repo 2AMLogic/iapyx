@@ -89,6 +89,13 @@ impl TextRange {
         self.start.0 <= offset.0 && offset.0 < self.end.0
     }
 
+    /// Whether `other` starts no earlier and ends no later than this range.
+    /// Unlike [`contains`](Self::contains) the bounds are inclusive: a range
+    /// contains itself, and an empty range at either of its bounds.
+    pub const fn contains_range(&self, other: TextRange) -> bool {
+        self.start.0 <= other.start.0 && other.end.0 <= self.end.0
+    }
+
     pub fn cover(&self, other: TextRange) -> TextRange {
         TextRange::new(self.start.min(other.start), self.end.max(other.end))
     }
@@ -182,4 +189,22 @@ pub fn slice(source: &str, range: TextRange) -> &str {
         source.len()
     );
     text.unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TextRange, TextSize};
+
+    #[test]
+    fn a_range_contains_the_ranges_within_its_inclusive_bounds() {
+        let range = TextRange::at(2, 3);
+        for inner in [range, TextRange::at(2, 0), TextRange::at(5, 0)] {
+            assert!(range.contains_range(inner), "{inner:?}");
+        }
+        for outer in [TextRange::at(1, 2), TextRange::at(4, 2)] {
+            assert!(!range.contains_range(outer), "{outer:?}");
+        }
+        // The end is no offset of the range, though an empty range there is in it.
+        assert!(!range.contains(TextSize::new(5)));
+    }
 }

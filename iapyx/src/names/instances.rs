@@ -33,7 +33,7 @@ impl ActiveBody {
         } else if self
             .incomplete_generates
             .iter()
-            .any(|range| range.start <= source.start && source.end <= range.end)
+            .any(|range| range.contains_range(source))
         {
             None
         } else {

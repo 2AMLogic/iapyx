@@ -726,7 +726,7 @@ fn tokens_before_value(node: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> +
             let at = token.text_range();
             !attributes
                 .iter()
-                .any(|attribute| attribute.start <= at.start && at.end <= attribute.end)
+                .any(|attribute| attribute.contains_range(at))
         })
         .take_while(|token| token.kind() != EQ)
 }
