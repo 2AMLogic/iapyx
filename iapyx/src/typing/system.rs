@@ -18,7 +18,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 use crate::format::{self, Argument};
 use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
-use crate::typing::expr::{integral_bits, real_of};
+use crate::typing::expr::integral_bits;
 use crate::typing::value::{convert_bits, narrow_single, widen_single, Value};
 
 /// The type `$clog2`, `$bits` and the array query functions give: `int`.
@@ -1388,7 +1388,7 @@ impl Evaluator<'_> {
             evaluated
                 .value
                 .as_ref()
-                .and_then(real_of)
+                .and_then(Value::as_real)
                 .map(clog2_of_real)
         } else {
             let Some(bits) = self.integral_argument("clog2", &evaluated, range) else {
@@ -1782,7 +1782,7 @@ impl Evaluator<'_> {
                 format!("`${name}` {need}, and this is {other}"),
             ));
         }
-        let real = |value: &Option<Value>| value.as_ref().and_then(real_of);
+        let real = |value: &Option<Value>| value.as_ref().and_then(Value::as_real);
         Ok(match values.as_slice() {
             [value] if is_conversion(name) => Self::conversion_function(name, value.as_ref()),
             [value] => Evaluated::new(
@@ -1800,7 +1800,7 @@ impl Evaluator<'_> {
     }
 
     fn conversion_function(name: &str, value: Option<&Value>) -> Evaluated {
-        let real = value.and_then(real_of);
+        let real = value.and_then(Value::as_real);
         match name {
             "itor" => Evaluated::new(DataType::real(), real.map(Value::Real)),
             "rtoi" => Evaluated::new(
@@ -1809,7 +1809,7 @@ impl Evaluator<'_> {
                     Value::Int(
                         match value {
                             Value::Int(bits, sign) => rtoi_integral(bits, *sign),
-                            value => rtoi(real_of(value).unwrap_or(f64::NAN)),
+                            value => rtoi(value.as_real().unwrap_or(f64::NAN)),
                         },
                         Sign::Signed,
                     )

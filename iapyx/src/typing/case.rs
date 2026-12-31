@@ -8,7 +8,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::DataType;
 use crate::typing::evaluator::{Context, SELF};
-use crate::typing::expr::{integral_bits, real_of};
+use crate::typing::expr::integral_bits;
 use crate::typing::value::{bytes_of, convert_string_bits, Value};
 
 /// The comparison of one `case`. The types of the selector and of all the
@@ -100,7 +100,7 @@ impl CaseComparison {
                 &integral_bits(item)?,
                 at.sign.unwrap_or_default(),
             ),
-            (Self::Real, selector, item) => real_of(selector)? == real_of(item)?,
+            (Self::Real, selector, item) => selector.as_real()? == item.as_real()?,
             (Self::String, Value::Str(selector), Value::Str(item)) => selector == item,
             (Self::String, Value::Int(selector, _), Value::Int(item, _)) => {
                 dont_cares.equal(selector, item, Sign::Unsigned)
