@@ -1629,7 +1629,7 @@ table, under a heading that names the row: `What is not elaborated` and
 
 **What is not elaborated**
 
-- A static cast in a process or a continuous assignment is held, `ExprKind::Cast` with the size, the signing, `const` or the type it writes (IEEE 1800 §6.24.1), a size read with the parameters of the instance. A cast to a type the design does not hold, a named type among them, and a cast of an unpacked array or struct are reported.
+- A static cast in a process or a continuous assignment is held, `ExprKind::Cast` with the size, the signing, `const` or the type it writes (IEEE 1800 §6.24.1), a size read with the parameters of the instance. A cast to a type the design does not hold, including a typedef name, is reported as not elaborated yet. A cast of an unpacked array or struct to an integral type is also reported as not elaborated yet.
 - Every other expression of IEEE 1800 in a process expression, `inside`, `matches`, patterns, streaming concatenation, `new`, tagged unions, postfix and `dist`, and `let`.
 - A constant expression reads a cast, `inside` and a streaming concatenation through the typing layer (the row of the expressions says where).
 
@@ -1637,6 +1637,7 @@ table, under a heading that names the row: `What is not elaborated` and
 
 - `tests/elaboration_coverage.rs::sv_expressions`
 - `tests/elaboration.rs::a_static_cast_is_held_with_the_target_it_writes`
+- `tests/elaboration.rs::a_static_cast_distinguishes_unsupported_targets_from_invalid_ones`
 - `tests/elaboration.rs::a_static_cast_reports_what_it_cannot_convert`
 - `tests/elaboration_differential/static_casts_in_processes.rs::static_casts_in_processes_are_read_as_the_references_read_them`
 - `tests/elaboration_differential/static_casts_in_processes.rs::static_casts_the_references_refuse_are_refused`

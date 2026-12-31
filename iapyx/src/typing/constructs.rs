@@ -205,22 +205,8 @@ impl Evaluator<'_> {
     /// is what was reported.
     pub(crate) fn written_cast(&mut self, cast: &ast::CastExpr) -> Result<WrittenCast, Evaluated> {
         let node = cast.syntax();
-        if keeps_operand_type(node) {
-            let signed = node
-                .children_with_tokens()
-                .take_while(|element| element.kind() != SyntaxKind::APOSTROPHE)
-                .find_map(|element| {
-                    let token = match element {
-                        SyntaxElement::Token(token) => Some(token),
-                        SyntaxElement::Node(node) => node.first_token(),
-                    };
-                    match token?.kind() {
-                        SyntaxKind::KW_signed => Some(true),
-                        SyntaxKind::KW_unsigned => Some(false),
-                        _ => None,
-                    }
-                });
-            return Ok(signed.map_or(WrittenCast::Const, WrittenCast::Signing));
+        if let Some(target) = operand_cast(node) {
+            return Ok(target);
         }
         if let Some(size) = self.cast_size_written(cast) {
             return self.cast_width(&size).map(WrittenCast::Size);
@@ -257,7 +243,7 @@ impl Evaluator<'_> {
         // 1800-2017 §11.9), which is read first. A signing cast and a
         // `const` cast write none.
         let tagged = match size {
-            None if !keeps_operand_type(node) => {
+            None if operand_cast(node).is_none() => {
                 Self::untyped_tagged(&SyntaxElement::Node(inner.clone()))
             }
             _ => Vec::new(),
@@ -298,49 +284,13 @@ impl Evaluator<'_> {
             }
             return Evaluated::new(DataType::Void, None);
         }
-        // The call of a function declared `void` gives no value to convert
-        // (IEEE 1800-2017 §13.4.1), whether or not one is asked for here.
-        if operand_type == DataType::Void {
-            return self.error(
-                inner.text_range(),
-                format!(
-                    "the operand of a cast to `{cast_type}` shall be an integral value, a real or \
-                     a string, and this is a void"
-                ),
-            );
-        }
-        // Static casts convert as an assignment to the target type does
-        // (IEEE 1800-2017 §6.24.1). A string can be assigned a string or
-        // integral value (§6.16), and real and string are not cast-compatible
-        // types (§6.22.4).
-        if cast_type == DataType::String
-            && !operand_type.is_integral()
-            && operand_type != DataType::String
-        {
-            return self.error(
-                inner.text_range(),
-                format!(
-                    "the operand of a cast to `string` shall be an integral value or a string, and this is {}",
-                    operand_type
-                ),
-            );
+        if let Some(message) = cast_type.cast_operand_error(&operand_type) {
+            return self.error(inner.text_range(), message);
         }
         if operand_type.is_aggregate() {
             // Streaming an aggregate into an integral type is not read yet;
             // it would otherwise keep its aggregate value under the scalar
-            // type. A real type takes no aggregate
-            // (IEEE 1800-2017 §6.24), as Verilator 5.054 refuses the cast:
-            // an error at the operand.
-            if cast_type.is_real() {
-                return self.error(
-                    inner.text_range(),
-                    format!(
-                        "the operand of a cast to `{cast_type}` shall be an integral value, a \
-                         real or a string, and this is {}",
-                        operand_type
-                    ),
-                );
-            }
+            // type.
             return self.unsupported(node.text_range(), "a cast of an unpacked array or struct");
         }
         if !cast_type.is_integral() && !cast_type.is_real() && cast_type != DataType::String {
@@ -3164,19 +3114,20 @@ pub(crate) enum WrittenCast {
     Type(DataType),
 }
 
-/// Whether the cast `node` writes `signed`, `unsigned` or `const`, which
-/// keep the type of the operand rather than name one.
-fn keeps_operand_type(node: &SyntaxNode) -> bool {
+/// A signing or `const` cast takes its width or type from its operand.
+fn operand_cast(node: &SyntaxNode) -> Option<WrittenCast> {
     node.children_with_tokens()
         .take_while(|element| element.kind() != SyntaxKind::APOSTROPHE)
-        .any(|element| {
-            let kind = match &element {
-                SyntaxElement::Token(token) => Some(token.kind()),
-                SyntaxElement::Node(node) => node.first_token().map(|token| token.kind()),
+        .find_map(|element| {
+            let kind = match element {
+                SyntaxElement::Token(token) => token.kind(),
+                SyntaxElement::Node(node) => node.first_token()?.kind(),
             };
-            matches!(
-                kind,
-                Some(SyntaxKind::KW_const | SyntaxKind::KW_signed | SyntaxKind::KW_unsigned)
-            )
+            match kind {
+                SyntaxKind::KW_signed => Some(WrittenCast::Signing(true)),
+                SyntaxKind::KW_unsigned => Some(WrittenCast::Signing(false)),
+                SyntaxKind::KW_const => Some(WrittenCast::Const),
+                _ => None,
+            }
         })
 }

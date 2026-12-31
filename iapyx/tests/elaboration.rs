@@ -51657,7 +51657,7 @@ fn a_reference_type_mismatch_shows_signing_and_packing() {
 #[test]
 fn a_static_cast_is_held_with_the_target_it_writes() {
     let found = systemverilog(concat!(
-        "module sub; int x; logic signed [7:0] s; endmodule\n",
+        "module sub; int x; logic signed [7:0] s; string text; endmodule\n",
         "module top; parameter W = 4;\n",
         "  logic [7:0] a, b; logic signed [7:0] s; logic [15:0] w; real r; string str; int i;\n",
         "  sub u();\n",
@@ -51666,6 +51666,7 @@ fn a_static_cast_is_held_with_the_target_it_writes() {
         "    i = int'(r); w = (W + 1)'(a); i = signed'(a); i = unsigned'(s); w = const'(a);\n",
         "    r = real'(a); i = shortreal'(a); i = bit'(a); i = longint'(a); str = string'(a);\n",
         "    w = {8'(a), byte'(b)}; i = int'(u.x + 1); i = signed'(u.s); i = int'($time);\n",
+        "    r = real'(str); r = real'(u.text);\n",
         "    #(int'(r)) if (signed'(a) < 0) i = 1;\n",
         "  end\n",
         "endmodule\n",
@@ -51710,7 +51711,58 @@ fn a_static_cast_is_held_with_the_target_it_writes() {
             "int'(u.x + 1)",
             "signed'(u.s)",
             "int'($time)",
+            "real'(str)",
+            "real'(u.text)",
         ]
+    );
+}
+
+/// A casting type the design cannot hold is a gap in elaboration (IEEE 1800
+/// §6.24.1). A cast to void cannot supply a value for an assignment.
+#[test]
+fn a_static_cast_distinguishes_unsupported_targets_from_invalid_ones() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  typedef enum {A, B} e_t;\n",
+        "  typedef struct packed { logic [7:0] bits; } s_t;\n",
+        "  typedef logic [1:0][7:0] pa_t;\n",
+        "  int i; event e;\n",
+        "  initial begin\n",
+        "    i = e_t'(1);\n",
+        "    i = s_t'(i);\n",
+        "    i = pa_t'(i);\n",
+        "    i = type(enum {C, D})'(1);\n",
+        "    i = void'(i);\n",
+        "    i = chandle'(i);\n",
+        "    i = type(e)'(i);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let casts: Vec<_> = found
+        .diagnostics
+        .iter()
+        .filter(|d| d.section != Some(Section::AggregateTypes))
+        .collect();
+    let expected = [
+        ("e_t", Code::Unsupported),
+        ("s_t", Code::Unsupported),
+        ("pa_t", Code::Unsupported),
+        ("type(enum {C, D})", Code::Unsupported),
+        ("void", Code::Assignment),
+        ("chandle", Code::Assignment),
+        ("event", Code::Assignment),
+    ];
+    assert_eq!(casts.len(), expected.len(), "{}", found.render());
+    for (diagnostic, (target, code)) in casts.iter().zip(expected) {
+        assert_eq!(diagnostic.code, code, "{}", found.render());
+        assert!(diagnostic.message.contains(target), "{}", found.render());
+    }
+    assert_eq!(
+        found
+            .unsupported()
+            .filter(|&s| s == Section::SvExpressions)
+            .count(),
+        4
     );
 }
 
@@ -51735,6 +51787,9 @@ fn a_static_cast_reports_what_it_cannot_convert() {
         "    i = signed'(u.r);\n",
         "    i = 8'(u.s);\n",
         "    t(int'(i));\n",
+        "    s = string'(r);\n",
+        "    s = string'(u.r);\n",
+        "    r = real'(u.arr);\n",
         "  end\n",
         "endmodule\n",
     ));
@@ -51747,7 +51802,7 @@ fn a_static_cast_reports_what_it_cannot_convert() {
     sorted.sort_by_key(|line| line.parse::<u32>().unwrap());
     assert_eq!(
         sorted,
-        ["6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"],
+        ["6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19"],
         "{errors:#?}"
     );
 }

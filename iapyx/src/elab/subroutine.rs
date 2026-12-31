@@ -1521,11 +1521,14 @@ impl Elaborator<'_> {
                     self.declare_block_parameters(ctx, &decl);
                     declarations.extend(self.take_diagnostics_from(held));
                 }
-                TYPEDEF_DECL => self.unsupported(
-                    Section::AggregateTypes,
-                    loc,
-                    "a typedef in a task or a function",
-                ),
+                TYPEDEF_DECL => {
+                    self.declare_typedef_name(ctx, &ast::TypedefDecl::from_syntax(decl));
+                    self.unsupported(
+                        Section::AggregateTypes,
+                        loc,
+                        "a typedef in a task or a function",
+                    );
+                }
                 IMPORT_DECL => {
                     self.unsupported(Section::Packages, loc, "an import in a task or a function")
                 }
@@ -1809,6 +1812,7 @@ impl Elaborator<'_> {
                     NonValueName::Clocking(_) => {
                         format!("`{name}` names a clocking block and cannot be called")
                     }
+                    NonValueName::Typedef => format!("`{name}` names a type and cannot be called"),
                     NonValueName::Subroutine(_) => unreachable!(),
                 };
                 return Err(message);

@@ -162,12 +162,12 @@ impl Elaborator<'_> {
             self.unsupported(Section::SvExpressions, loc, "a cast with no operand");
             return self.unread_expr(loc);
         };
-        self.operator_operands += 1;
-        let operand = self.lower_expr(ctx, &written);
-        self.operator_operands -= 1;
         let Some(target) = self.cast_target(ctx, &cast, loc) else {
             return self.unread_expr(loc);
         };
+        self.operator_operands += 1;
+        let operand = self.lower_expr(ctx, &written);
+        self.operator_operands -= 1;
         let kind = ExprKind::Cast { target, operand };
         let expr = self.builder.add_expr(Expr { kind, loc });
         if self.awaits_type(operand) {
@@ -182,10 +182,17 @@ impl Elaborator<'_> {
     /// The rules of a cast (IEEE 1800 §6.24.1) for an operand named
     /// through a hierarchy, whose type is known once the name resolves.
     pub(super) fn check_cast_operand(&mut self, target: CastTarget, ty: &DataType, loc: Loc) {
+        if let CastTarget::Type(id) = target {
+            let target_type = plan::data_type(self.design().r#type(id));
+            if let Some(message) = target_type.cast_operand_error(ty) {
+                self.error(Code::Assignment, loc, message);
+                return;
+            }
+        }
         let message = match (target, ty) {
             (_, DataType::Error) => return,
             (CastTarget::Const, _) => return,
-            (_, DataType::Array(_)) => {
+            (_, ty) if ty.is_aggregate() => {
                 let what = "a cast of an unpacked array or struct";
                 self.unsupported(Section::Typing, loc, what);
                 return;
@@ -234,11 +241,21 @@ impl Elaborator<'_> {
             WrittenCast::Size(width) => CastTarget::Size(width),
             WrittenCast::Signing(signed) => CastTarget::Signing { signed },
             WrittenCast::Const => CastTarget::Const,
+            WrittenCast::Type(DataType::Error) => return None,
             WrittenCast::Type(ty) => {
-                let scalar = ty.is_integral() || ty.is_real() || ty == DataType::String;
-                let Some(held) = plan::elaborated_type(&ty).filter(|_| scalar) else {
-                    let message = format!("a value cannot be cast to `{ty}`");
-                    self.error(Code::Assignment, loc, message);
+                if matches!(ty, DataType::Void | DataType::Chandle | DataType::Event) {
+                    self.error(
+                        Code::Assignment,
+                        loc,
+                        format!("a value cannot be cast to `{ty}`"),
+                    );
+                    return None;
+                }
+                let Some(held) = plan::elaborated_type(&ty).filter(|_| !ty.is_aggregate()) else {
+                    let name = cast
+                        .type_text()
+                        .map_or_else(|| ty.to_string(), str::to_owned);
+                    self.unsupported(Section::SvExpressions, loc, &format!("a cast to `{name}`"));
                     return None;
                 };
                 CastTarget::Type(self.builder.add_type(held))
@@ -1020,7 +1037,9 @@ impl Elaborator<'_> {
                     super::NonValueName::Subroutine(id) => {
                         self.design().subroutine(id).kind == SubroutineKind::Task
                     }
-                    super::NonValueName::Genvar | super::NonValueName::Clocking(_) => false,
+                    super::NonValueName::Genvar
+                    | super::NonValueName::Clocking(_)
+                    | super::NonValueName::Typedef => false,
                 },
                 (None, None) => self.is_module_scope(ctx, name),
                 _ => false,
