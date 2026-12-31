@@ -20741,3 +20741,70 @@ fn wildcard_controls_read_what_a_size_depends_on_and_no_static_initializer() {
         }],
     );
 }
+
+#[test]
+fn virtual_method_overrides_follow_the_standard_where_verilator_differs() {
+    // "Virtual method overrides in subclasses shall have matching argument
+    // types, identical argument names, identical qualifiers, and identical
+    // directions", and the presence of a default shall match (§8.20).
+    // Verilator 5.054 reads each of these programs, and Icarus Verilog 13.0
+    // reads no class.
+    let derived = |base: &str, derived: &str| {
+        format!("class B; {base} endclass\nclass C extends B; {derived} endclass\nmodule top; C c; initial c = new; endmodule\n")
+    };
+    let report = |difference: &str| {
+        format!("`C::f` {difference}; a virtual method override shall match the method it overrides, `B::f` (§8.20)")
+    };
+    const F: &str = "virtual function void f(int a); endfunction";
+    let count = derived(F, "function void f(); endfunction");
+    let name = derived(F, "function void f(int b); endfunction");
+    let direction = derived(F, "function void f(output int a); endfunction");
+    let default = derived(F, "function void f(int a = 1); endfunction");
+    let kind = derived(F, "task f(int a); endtask");
+    let implementation = "interface class I; pure virtual function void f(int a); endclass\nclass C implements I; virtual function void f(int b); endfunction endclass\nmodule top; C c; initial c = new; endmodule\n";
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "an_override_with_fewer_arguments",
+            &count,
+            &[],
+            &[&report("has 0 arguments where the method it overrides has 1")],
+        ),
+        (
+            "an_override_that_renames_an_argument",
+            &name,
+            &[],
+            &[&report(
+                "names an argument `b` where the method it overrides names it `a`",
+            )],
+        ),
+        (
+            "an_override_of_another_direction",
+            &direction,
+            &[],
+            &[&report(
+                "has argument `a` with direction `output` where the method it overrides has `input`",
+            )],
+        ),
+        (
+            "an_override_that_adds_a_default",
+            &default,
+            &[],
+            &[&report(
+                "gives argument `a` a default where the method it overrides gives none",
+            )],
+        ),
+        (
+            "a_task_that_overrides_a_function",
+            &kind,
+            &[],
+            &[&report("is a task where the method it overrides is a function")],
+        ),
+        (
+            "an_implementation_that_renames_an_argument",
+            implementation,
+            &[],
+            &["`C::f` names an argument `b` where the method it overrides names it `a`; the implementation of a pure virtual method of an interface class shall match its prototype, `I::f` (§8.20, §8.26)"],
+        ),
+    ];
+    check_with_verilator("virtual-method-overrides", programs);
+}
