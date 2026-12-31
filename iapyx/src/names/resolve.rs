@@ -677,6 +677,26 @@ pub(super) struct InlineConstraint {
     listed: Option<Vec<String>>,
 }
 
+/// A pattern variable binds a value with its receiver's type arguments and
+/// selections. Keep the declaration so lookup can still specialize a type
+/// parameter and recognize a built-in type written directly on the variable.
+#[derive(Clone)]
+pub(super) struct PatternValue {
+    declaration: SymbolId,
+    bindings: ClassBindings,
+    selects: ReceiverSelects,
+}
+
+impl PatternValue {
+    pub(super) fn new(declaration: SymbolId, bindings: &[(SymbolId, ClassArgument)]) -> Self {
+        Self {
+            declaration,
+            bindings: bindings.to_vec(),
+            selects: ReceiverSelects::default(),
+        }
+    }
+}
+
 /// The type on which a member lookup operates. An iterator index has a type
 /// of its own, independent of the declaration supplying the array.
 #[derive(Default)]
@@ -723,6 +743,20 @@ impl ValueMembers {
         ranges
             .iter()
             .any(|&before| before >= self.unpacked_rank + self.packed_rank)
+    }
+
+    /// Consume element indices from the outside in. Slices retain their
+    /// dimension, except for a select of the element's bits (§11.5.1).
+    fn selected(mut self, selects: &ReceiverSelects) -> Self {
+        if self.bits_selected(&selects.ranges)
+            || selects.indices > self.unpacked_rank + self.packed_rank
+        {
+            return Self::default();
+        }
+        let packed = selects.indices.saturating_sub(self.unpacked_rank);
+        self.unpacked_rank = self.unpacked_rank.saturating_sub(selects.indices);
+        self.packed_rank -= packed;
+        self
     }
 }
 
@@ -11619,17 +11653,10 @@ impl Builder {
         expression: &SyntaxNode,
         coverpoint: Option<SymbolId>,
     ) {
-        let before = (self.item_in, self.crossed_in);
-        let range = expression.text_range();
-        self.item_in = None;
-        self.crossed_in = None;
-        match coverpoint.map(|symbol| &self.symbols[symbol].kind) {
-            Some(SymbolKind::Coverpoint) => self.item_in = Some(range),
-            Some(SymbolKind::Cross) => self.crossed_in = coverpoint.map(|cross| (range, cross)),
-            _ => {}
-        }
+        let before = self.coverage_filter;
+        self.coverage_filter = coverpoint.map(|owner| (expression.text_range(), owner));
         self.walk(scope, file, expression);
-        (self.item_in, self.crossed_in) = before;
+        self.coverage_filter = before;
     }
 
     /// A coverage option of a covergroup, a coverpoint or a cross (IEEE
@@ -13579,25 +13606,13 @@ impl Builder {
                 return self.read_result_steps(scope, file, iterator.receivers, tail);
             }
         }
-        let bound = head.and_then(|head| {
-            if iterator.is_some()
-                || (self.item_in.is_some_and(|range| range.contains(at)) && head.text == "item")
-            {
-                return Some(Target::Builtin);
-            }
-            let (range, cross) = self.crossed_in?;
-            if !range.contains(at)
-                || !build::cross_items(&self.symbols[cross].node)
-                    .iter()
-                    .any(|item| path::identifier(item).as_deref() == Some(head.text.as_str()))
-            {
-                return None;
-            }
-            match self.scopes[scope].coverage.get(&head.text) {
-                Some(&coverpoint) if parsed.segments.len() == 1 => Some(Target::Symbol(coverpoint)),
-                _ => Some(Target::Builtin),
-            }
-        });
+        let bound = if iterator.is_some() {
+            Some(Target::Builtin)
+        } else {
+            head.and_then(|head| {
+                self.coverage_filter_target(scope, at, &head.text, parsed.segments.len() == 1)
+            })
+        };
         if let Some(target) = bound {
             if self.wildcard_uses.is_some() {
                 return (None, Vec::new());
@@ -13701,12 +13716,46 @@ impl Builder {
         let iterator = self.array_iterators.iter().rev().find(|iterator| {
             iterator.file == file && iterator.range.contains(at) && iterator.name == head.text
         })?;
-        // A declaration inside the filter, such as a pattern variable, hides
-        // the iterator (§12.6, §23.9).
-        let shadowed = std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
-            .take_while(|&id| id != iterator.scope)
-            .any(|id| self.scopes[id].symbols.contains_key(&head.text));
-        (!shadowed).then_some(iterator)
+        (!self.shadowed_in_filter(scope, iterator.scope, &head.text)).then_some(iterator)
+    }
+
+    /// A bin filter reads the candidate value or a listed coverpoint in
+    /// the owning covergroup, even inside a successful pattern (§19.5.1.1,
+    /// §19.6.1.2).
+    fn coverage_filter_target(
+        &self,
+        scope: ScopeId,
+        at: TextSize,
+        name: &str,
+        bare: bool,
+    ) -> Option<Target> {
+        let (range, owner) = self.coverage_filter?;
+        let owner = &self.symbols[owner];
+        if !range.contains(at) || self.shadowed_in_filter(scope, owner.scope, name) {
+            return None;
+        }
+        if owner.kind == SymbolKind::Coverpoint {
+            return (name == "item").then_some(Target::Builtin);
+        }
+        if !build::cross_items(&owner.node)
+            .iter()
+            .any(|item| path::identifier(item).as_deref() == Some(name))
+        {
+            return None;
+        }
+        let coverpoint = self.scopes[owner.scope].coverage.get(name);
+        Some(match coverpoint {
+            Some(&id) if bare => Target::Symbol(id),
+            _ => Target::Builtin,
+        })
+    }
+
+    /// A declaration inside a filter, such as a pattern variable, hides its
+    /// iterator or coverage name. The filter itself hides outer declarations.
+    fn shadowed_in_filter(&self, scope: ScopeId, filter: ScopeId, name: &str) -> bool {
+        std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
+            .take_while(|&id| id != filter)
+            .any(|id| self.scopes[id].symbols.contains_key(name))
     }
 
     fn lexical_path_use(
@@ -19294,7 +19343,7 @@ impl Builder {
     /// what the specialization gives it, and an aggregate written in place
     /// its own members. `None` for a built-in type and a type
     /// parameter nothing gives a type.
-    pub(super) fn denoted(
+    fn denoted(
         &self,
         reference: &TypeRef,
         enclosing: &[(SymbolId, ClassArgument)],
@@ -19682,8 +19731,12 @@ impl Builder {
     ) -> Option<Cursor> {
         let owner = self.symbols[symbol].name.clone();
         let what = self.symbols[symbol].kind.as_str();
-        let mut ty = self.value_members(symbol, bindings, None);
-        ty.scope = ty.scope.or(self.symbols[symbol].members);
+        // A match of an expression whose type is unknown leaves member
+        // lookup to typing, including when another pattern binds it (§12.6).
+        if matches!(self.pattern_values.get(&symbol), Some(None)) {
+            return None;
+        }
+        let ty = self.value_members(symbol, bindings, None);
         // What members the value has depends on what a type parameter of
         // the generic class is given (§8.25): the read is held until the
         // specializations the design uses are known.
@@ -19770,9 +19823,6 @@ impl Builder {
             // A member of an untyped formal argument has the type of the
             // actual at each use, which is not read here (§11.12, §16.8).
             Err(None) if self.untyped_formal(symbol) => return None,
-            // Nor is that of a value a pattern matched, where it is not
-            // computed (§12.6).
-            Err(None) if self.untyped_pattern_variables.contains(&symbol) => return None,
             Err(_) if held => return None,
             Err(members) => members,
         };
@@ -19937,12 +19987,83 @@ impl Builder {
             .map(|(_, key)| key)
     }
 
+    /// The matched path's last name records the type arguments supplied by
+    /// its receiver (§12.6). A path with several distinct receivers has no
+    /// single type here.
+    pub(super) fn pattern_value(&self, file: FileId, value: SyntaxNode) -> Option<PatternValue> {
+        let node = enclosed(value);
+        if node.kind() != PATH_EXPR {
+            return None;
+        }
+        let reference = self
+            .references
+            .iter()
+            .rev()
+            .find(|reference| reference.file == file && reference.node == node)?;
+        let (Target::Symbol(symbol) | Target::Member(symbol)) = reference.target? else {
+            return None;
+        };
+        let path = path::parse(&node);
+        let last = path.segments.last()?;
+        let bindings = match self
+            .member_bindings
+            .get(&Use::at(file, &last.node))
+            .map(Vec::as_slice)
+        {
+            Some([(id, bindings)]) if *id == symbol => bindings.as_slice(),
+            Some(_) => return None,
+            None => &[],
+        };
+        let mut value = match self.pattern_values.get(&symbol) {
+            Some(previous) => previous.clone()?,
+            None => PatternValue::new(symbol, bindings),
+        };
+        for select in &last.selects {
+            value.selects.push(select);
+        }
+        Some(value)
+    }
+
+    /// Read an aggregate's members in the specialization of the matched
+    /// value. Only a whole struct or union supplies fields to a subpattern.
+    pub(super) fn pattern_fields(&self, value: &PatternValue) -> Option<(ScopeId, ClassBindings)> {
+        let ty = self
+            .value_members(value.declaration, &value.bindings, None)
+            .selected(&value.selects);
+        let scope = ty.scope?;
+        (ty.unpacked_rank == 0
+            && ty.packed_rank == 0
+            && self.scopes[scope].kind == ScopeKind::Struct)
+            .then_some((scope, ty.bindings))
+    }
+
+    /// Record the type in the ordinary type table so a parameter of an
+    /// enclosing class can still be read in each used specialization.
+    pub(super) fn bind_pattern_variable(
+        &mut self,
+        variable: SymbolId,
+        value: Option<PatternValue>,
+    ) {
+        if let Some(value) = &value {
+            if let Some(ty) = self.named_types.get(&value.declaration) {
+                let ty = self.substitute_type(ty, &value.bindings, 0, Substitution::Forwarding);
+                self.named_types.insert(variable, ty);
+            }
+        }
+        self.pattern_values.insert(variable, value);
+        let ty = self.value_members(variable, &[], None);
+        self.symbols[variable].members = ty.scope;
+        self.symbols[variable].array = ty.unpacked_rank > 0;
+    }
+
     fn value_members(
         &self,
         handle: SymbolId,
         bindings: &[(SymbolId, ClassArgument)],
         index_dimension: Option<usize>,
     ) -> ValueMembers {
+        let value = self.pattern_values.get(&handle).and_then(Option::as_ref);
+        let declaration = value.map_or(handle, |value| value.declaration);
         let reference = self.named_types.get(&handle);
         let mut shape = reference
             .map(|ty| self.substituted(ty, bindings, 0).shape)
@@ -19950,19 +20071,29 @@ impl Builder {
         if let Some(dimension) = index_dimension {
             shape
                 .unpacked
-                .extend(self.declared_dimensions(handle, bindings, 0));
+                .extend(self.declared_dimensions(declaration, bindings, 0));
             return self.index_members(shape.unpacked, dimension, bindings);
         }
         let (scope, denoted) = reference.and_then(|ty| self.denoted(ty, bindings)).unzip();
-        ValueMembers {
+        // Inline aggregates have their members on the declaration. Apply
+        // selections afterwards so a bit select cannot recover that scope.
+        let mut ty = ValueMembers {
             written: reference.and_then(|ty| self.written_type(scope, ty, bindings)),
-            declaration: Some(handle),
-            virtual_interface: self.virtual_interface_of(handle).cloned(),
-            scope,
+            declaration: Some(declaration),
+            virtual_interface: self.virtual_interface_of(declaration).cloned(),
+            scope: scope.or_else(|| {
+                self.symbols[declaration]
+                    .members
+                    .filter(|_| !self.is_subprogram(declaration))
+            }),
             bindings: denoted.unwrap_or_default(),
-            unpacked_rank: shape.unpacked.len() + self.hierarchy_rank(handle),
+            unpacked_rank: shape.unpacked.len() + self.hierarchy_rank(declaration),
             packed_rank: shape.packed.len(),
+        };
+        if let Some(value) = value {
+            ty = ty.selected(&value.selects);
         }
+        ty
     }
 
     /// The virtual interface the declared type of `symbol` is (IEEE 1800

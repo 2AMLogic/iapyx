@@ -556,7 +556,7 @@ pub(crate) struct Builder {
     /// each specialization of the class the design uses.
     pub(super) dependent_bases: Vec<resolve::DependentBase>,
     /// The declaration reached by a path in each instance and the parameters
-    /// in which to read its type when the path is assigned a `new` (§8.7).
+    /// in which to read its type for `new` or a pattern binding (§8.7, §12.6).
     pub(super) member_bindings: BTreeMap<resolve::Use, Vec<(SymbolId, ClassBindings)>>,
     /// The same, with the instance each was read in: instances share the
     /// declaration of a member and give its class different arguments.
@@ -656,18 +656,14 @@ pub(crate) struct Builder {
     /// written, while its connections are read in its target (§17.3,
     /// §23.11).
     pub(super) checker_scope: Option<ScopeId>,
-    /// The range of the expression of a `with` filter of a coverpoint bin,
-    /// in which `item` is the candidate value (IEEE 1800 §19.5.1.1).
-    pub(super) item_in: Option<TextRange>,
+    /// The expression of a bin's `with` filter and its owner. A coverpoint
+    /// supplies `item`, a cross its listed coverpoints (§19.5.1.1, §19.6.1.2).
+    pub(super) coverage_filter: Option<(TextRange, SymbolId)>,
     /// Lexically nested iterator names of array method predicates (§7.12).
     pub(super) array_iterators: Vec<resolve::ArrayIterator>,
     /// The inline constraints whose constraint blocks are being read, the
     /// innermost last (§18.7).
     pub(super) inline_constraints: Vec<resolve::InlineConstraint>,
-    /// The range of the expression of a `with` filter of a cross's bin,
-    /// and the cross: the coverpoints it lists stand for the crossed values
-    /// in it (IEEE 1800 §19.6.1.2).
-    pub(super) crossed_in: Option<(TextRange, SymbolId)>,
     /// The coverpoint or the cross whose bins are being read (IEEE 1800
     /// §19.5.1.1, §19.6.1): a bin's selection names it, and the `binsof` of
     /// a cross's bin names the coverpoints the cross lists.
@@ -695,8 +691,9 @@ pub(crate) struct Builder {
     pub(super) constraint_loops: BTreeMap<ReadAt, ScopeId>,
     /// Successful pattern scopes, reused by the declaration and reference walks.
     pub(super) pattern_scopes: BTreeMap<ReadAt, ScopeId>,
-    /// The pattern variables whose matched value has a type not computed.
-    pub(super) untyped_pattern_variables: BTreeSet<SymbolId>,
+    /// The value each pattern variable binds, or `None` when the matched
+    /// expression's type is unknown.
+    pub(super) pattern_values: BTreeMap<SymbolId, Option<resolve::PatternValue>>,
     /// Each call of the `randomize` built into every object, by where its
     /// name is written (IEEE 1800 §18.11): the scope of the class of the
     /// object, and whether the type of the object depends on a type
@@ -818,10 +815,9 @@ impl Builder {
             bind_sites: None,
             config_lens: None,
             checker_scope: None,
-            item_in: None,
+            coverage_filter: None,
             array_iterators: Vec::new(),
             inline_constraints: Vec::new(),
-            crossed_in: None,
             in_bins: None,
             coverage_options: BTreeSet::new(),
             coverage_owner: BTreeMap::new(),
@@ -830,7 +826,7 @@ impl Builder {
             depth_reported: false,
             constraint_loops: BTreeMap::new(),
             pattern_scopes: BTreeMap::new(),
-            untyped_pattern_variables: BTreeSet::new(),
+            pattern_values: BTreeMap::new(),
             randomized: BTreeMap::new(),
             scope_randomize: BTreeSet::new(),
         };

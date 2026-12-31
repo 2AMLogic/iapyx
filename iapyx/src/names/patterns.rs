@@ -6,7 +6,8 @@ use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxNode};
 
 use super::build::Builder;
-use super::{path, resolve::source_loc, FileId, ScopeId, ScopeKind, SymbolId, SymbolKind, Target};
+use super::resolve::{source_loc, PatternValue};
+use super::{path, FileId, ScopeId, ScopeKind, SymbolKind};
 
 type ScopedNode = (ScopeId, SyntaxNode);
 
@@ -144,7 +145,7 @@ impl Builder {
         reads: &mut Vec<Step>,
     ) -> ScopeId {
         let key = (source_loc(file, &pattern), scope);
-        let names = pattern_bindings(pattern.clone(), |expr| {
+        let names = self.pattern_bindings(pattern.clone(), None, |expr| {
             reads.push(Step::Read((scope, expr)));
         });
         let inner = match self.pattern_scopes.get(&key) {
@@ -152,7 +153,7 @@ impl Builder {
             None => {
                 let inner = self.new_scope(ScopeKind::Block, None, Some(scope), None, file);
                 self.pattern_scopes.insert(key, inner);
-                for name in names {
+                for (name, _) in names {
                     if let Some(key) = path::identifier(&name) {
                         self.declare(inner, &key, SymbolKind::Var, name, file);
                     }
@@ -174,128 +175,80 @@ impl Builder {
     /// been read. A variable whose type is not determined here has an unknown
     /// type, so that no member of it is reported missing.
     pub(super) fn bind_pattern_types(&mut self, file: FileId, binding: PatternBinding) {
-        let source = self.value_declaration(file, binding.value);
-        let mut pending = vec![(binding.pattern, source)];
-        while let Some((node, source)) = pending.pop() {
-            match node.kind() {
-                PATTERN => {
-                    if let Some(name) = node.child_node(PATH_EXPR) {
-                        self.type_pattern_variable(binding.scope, &name, source);
-                    }
-                }
-                TAGGED_EXPR => {
-                    let mut parts = node.children();
-                    let member = parts
-                        .next()
-                        .and_then(|tag| path::identifier(&tag))
-                        .and_then(|tag| self.field(source, &tag));
-                    pending.extend(parts.next().map(|value| (value, member)));
-                }
-                ASSIGN_PATTERN => {
-                    for (position, item) in node.child_nodes(PATTERN_ITEM).enumerate() {
-                        let Some(value) = item.children().last() else {
-                            continue;
-                        };
-                        let key = PatternItem::from_syntax(item).key();
-                        let positional = key.as_ref().is_none_or(|key| *key == value);
-                        let member = if positional {
-                            self.field_at(source, position)
-                        } else {
-                            key.and_then(|key| path::identifier(&key))
-                                .and_then(|key| self.field(source, &key))
-                        };
-                        if value.kind() == PATH_EXPR && positional {
-                            self.type_pattern_variable(binding.scope, &value, member);
-                        } else {
-                            pending.push((value, member));
-                        }
-                    }
-                }
-                _ => {}
+        let source = self.pattern_value(file, binding.value);
+        for (name, ty) in self.pattern_bindings(binding.pattern, source, |_| {}) {
+            if let Some(&variable) = path::identifier(&name)
+                .and_then(|name| self.scopes[binding.scope].symbols.get(&name))
+            {
+                self.bind_pattern_variable(variable, ty);
             }
         }
     }
 
-    /// The declaration whose type a matched value has: that of the variable
-    /// or field it names, with every dimension of an array selected. The type
-    /// of any other expression is not computed.
-    fn value_declaration(&self, file: FileId, mut node: SyntaxNode) -> Option<SymbolId> {
-        while matches!(node.kind(), EXPR | PAREN_EXPR) {
-            node = node.children().find(|child| child.kind() != ATTRIBUTE)?;
+    /// Declaration and type binding use the same distinction between names
+    /// introduced by a dot and constant expressions read in the outer scope.
+    /// Only the second walk has the type of the matched value.
+    fn pattern_bindings(
+        &self,
+        node: SyntaxNode,
+        source: Option<PatternValue>,
+        mut constant: impl FnMut(SyntaxNode),
+    ) -> Vec<(SyntaxNode, Option<PatternValue>)> {
+        let mut names = Vec::new();
+        let mut pending = vec![(node, source)];
+        while let Some((node, source)) = pending.pop() {
+            match node.kind() {
+                PATTERN | PATTERN_ITEM => {
+                    if let Some(name) = node.child_node(PATH_EXPR) {
+                        names.push((name, source));
+                    }
+                }
+                TAGGED_EXPR => {
+                    let mut parts = node.children();
+                    let tag = parts.next().and_then(|tag| path::identifier(&tag));
+                    let member = tag.and_then(|tag| {
+                        let (scope, bindings) = self.pattern_fields(source.as_ref()?)?;
+                        let field = *self.scopes[scope].symbols.get(&tag)?;
+                        Some(PatternValue::new(field, &bindings))
+                    });
+                    pending.extend(parts.next().map(|value| (value, member)));
+                }
+                ASSIGN_PATTERN => {
+                    let start = pending.len();
+                    let fields = source
+                        .as_ref()
+                        .and_then(|source| self.pattern_fields(source));
+                    // Positional items follow declaration order (§10.9.2).
+                    let mut ordered = Vec::new();
+                    if let Some((scope, _)) = &fields {
+                        ordered.extend(self.scopes[*scope].symbols.values().copied());
+                        ordered.sort_by_key(|&field| self.symbols[field].node.text_range().start);
+                    }
+                    for (position, item) in node.child_nodes(PATTERN_ITEM).enumerate() {
+                        let Some(value) = item.children().last() else {
+                            continue;
+                        };
+                        let key = PatternItem::from_syntax(item.clone()).key();
+                        // A positional `.name` is the item's only child. A
+                        // keyed item has a separate subpattern after the key.
+                        let shorthand = key.as_ref() == Some(&value);
+                        let member = fields.as_ref().and_then(|(scope, bindings)| {
+                            let field = match key.filter(|_| !shorthand) {
+                                Some(key) => {
+                                    self.scopes[*scope].symbols.get(&path::identifier(&key)?)?
+                                }
+                                None => ordered.get(position)?,
+                            };
+                            Some(PatternValue::new(*field, bindings))
+                        });
+                        pending.push((if shorthand { item } else { value }, member));
+                    }
+                    pending[start..].reverse();
+                }
+                _ => constant(node),
+            }
         }
-        if node.kind() != PATH_EXPR {
-            return None;
-        }
-        let target = self
-            .references
-            .iter()
-            .rev()
-            .find(|reference| reference.file == file && reference.node == node)?
-            .target?;
-        let (Target::Symbol(symbol) | Target::Member(symbol)) = target else {
-            return None;
-        };
-        let selects = path::parse(&node).segments.last()?.selects.len();
-        (selects == self.hierarchy_rank(symbol)).then_some(symbol)
-    }
-
-    fn fields(&self, source: Option<SymbolId>) -> Option<ScopeId> {
-        let symbol = source?;
-        let named = self.named_types.get(&symbol);
-        named
-            .and_then(|ty| self.denoted(ty, &[]))
-            .map(|(scope, _)| scope)
-            .or(self.symbols[symbol].members)
-            .filter(|&scope| self.scopes[scope].kind == ScopeKind::Struct)
-    }
-
-    fn field(&self, source: Option<SymbolId>, name: &str) -> Option<SymbolId> {
-        let field = self.scopes[self.fields(source)?]
-            .symbols
-            .get(name)
-            .copied()?;
-        self.whole_value(field)
-    }
-
-    /// The field at `position` in declaration order (§10.9.2).
-    fn field_at(&self, source: Option<SymbolId>, position: usize) -> Option<SymbolId> {
-        let mut fields: Vec<_> = self.scopes[self.fields(source)?]
-            .symbols
-            .values()
-            .copied()
-            .collect();
-        fields.sort_by_key(|&field| self.symbols[field].node.text_range().start);
-        self.whole_value(*fields.get(position)?)
-    }
-
-    /// An array keeps its dimensions on its declarator, which a variable
-    /// bound to the whole array does not share.
-    fn whole_value(&self, field: SymbolId) -> Option<SymbolId> {
-        (self.hierarchy_rank(field) == 0).then_some(field)
-    }
-
-    fn type_pattern_variable(
-        &mut self,
-        scope: ScopeId,
-        name: &SyntaxNode,
-        source: Option<SymbolId>,
-    ) {
-        let Some(&variable) =
-            path::identifier(name).and_then(|name| self.scopes[scope].symbols.get(&name))
-        else {
-            return;
-        };
-        let Some(source) = source else {
-            self.untyped_pattern_variables.insert(variable);
-            return;
-        };
-        self.symbols[variable].members = self.symbols[source].members;
-        if let Some(ty) = self.named_types.get(&source).cloned() {
-            self.named_types.insert(variable, ty);
-        }
-        if let Some(virtual_interface) = self.virtual_interfaces.get(&source).cloned() {
-            self.virtual_interfaces.insert(variable, virtual_interface);
-        }
+        names
     }
 }
 
@@ -315,40 +268,4 @@ fn matching_predicate(mut node: SyntaxNode) -> Option<SyntaxNode> {
             _ => return None,
         }
     }
-}
-
-/// Collect binders and visit constant expressions. A structure key and the
-/// first name of a tagged pattern identify members of the matched value.
-fn pattern_bindings(node: SyntaxNode, mut constant: impl FnMut(SyntaxNode)) -> Vec<SyntaxNode> {
-    let mut names = Vec::new();
-    let mut pending = vec![node];
-    while let Some(node) = pending.pop() {
-        match node.kind() {
-            PATTERN => {
-                if let Some(name) = node.child_node(PATH_EXPR) {
-                    names.push(name);
-                }
-            }
-            TAGGED_EXPR => pending.extend(node.children().nth(1)),
-            ASSIGN_PATTERN => {
-                let start = pending.len();
-                pending.extend(node.child_nodes(PATTERN_ITEM));
-                pending[start..].reverse();
-            }
-            PATTERN_ITEM => {
-                let Some(value) = node.children().last() else {
-                    continue;
-                };
-                // The parser keeps a positional `.name` directly on the
-                // item. In a keyed item the last child is its subpattern.
-                if PatternItem::from_syntax(node).key().as_ref() == Some(&value) {
-                    names.push(value);
-                } else {
-                    pending.push(value);
-                }
-            }
-            _ => constant(node),
-        }
-    }
-    names
 }

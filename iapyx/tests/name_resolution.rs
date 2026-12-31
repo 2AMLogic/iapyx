@@ -355,6 +355,217 @@ endmodule",
 }
 
 #[test]
+fn a_positional_constant_keeps_its_outer_declaration_and_cannot_retype_a_binder() {
+    let design = resolve(
+        "module top;
+  typedef struct packed { int first_field; } first_t;
+  typedef struct packed { int other_field; } other_t;
+  typedef struct packed { first_t a; other_t b; } pair_t;
+  localparam other_t K = '0;
+  function automatic int f(pair_t pair);
+    case (pair) matches
+      '{.K, K}: return K.first_field;
+      default: return pair.a.first_field;
+    endcase
+  endfunction
+endmodule",
+    );
+    clean(&design);
+    let parameter = design.symbols_of(body(&design, "top"))["K"];
+    assert_eq!(target(&design, "K"), Target::Symbol(parameter));
+    assert_eq!(
+        target(&design, "K.first_field"),
+        target(&design, "pair.a.first_field")
+    );
+}
+
+#[test]
+fn pattern_variables_preserve_slices_and_consume_array_dimensions() {
+    let design = resolve(
+        "module top;
+  typedef struct packed { int field; } rec_t;
+  typedef rec_t records_t[2];
+  rec_t arr[4];
+  records_t records;
+  int r;
+  initial begin
+    if (arr[1:2] matches .s) r = s[1].field + s.field;
+    if (records[0] matches .p) r = p.field + p.absent;
+    if (records matches .whole &&& whole[0] matches .element) r = element.field;
+    r = records[0].field;
+  end
+endmodule",
+    );
+    reports(
+        &design,
+        &[
+            "`s` is a variable and has no member `field`",
+            "`p` is a variable and has no member `absent`",
+        ],
+    );
+    let field = target(&design, "records[0].field");
+    for path in ["s[1].field", "p.field", "element.field"] {
+        assert_eq!(target(&design, path), field);
+    }
+}
+
+#[test]
+fn pattern_variables_distinguish_packed_slices_from_bit_selects() {
+    let design = resolve(
+        "module top;
+  typedef struct packed { int field; } rec_t;
+  rec_t [3:0] records;
+  int r;
+  initial begin
+    if (records[2:1] matches .slice) r = slice[1].field + slice.field;
+    if (records[0] matches .element) r = element.field;
+    if (records[0][3:0] matches .bits) r = bits.field;
+    if (records[0][0] matches .bit_value) r = bit_value.field;
+    r = records[0].field;
+  end
+endmodule",
+    );
+    reports(
+        &design,
+        &[
+            "`slice` is a variable and has no member `field`",
+            "`bits` is a variable and has no member `field`",
+            "`bit_value` is a variable and has no member `field`",
+        ],
+    );
+    let field = target(&design, "records[0].field");
+    assert_eq!(target(&design, "slice[1].field"), field);
+    assert_eq!(target(&design, "element.field"), field);
+}
+
+#[test]
+fn pattern_variables_in_a_generic_class_use_the_instantiated_type() {
+    let design = resolve(
+        "typedef struct packed { int field; } rec_t;
+class box_t #(type T = int);
+  T data;
+  function int f();
+    if (data matches .p) return p.field;
+    return 0;
+  endfunction
+endclass
+module top;
+  box_t #(rec_t) obj;
+  int r;
+  initial r = obj.data.field;
+endmodule",
+    );
+    clean(&design);
+    assert_eq!(
+        target(&design, "p.field"),
+        target(&design, "obj.data.field")
+    );
+}
+
+#[test]
+fn pattern_variables_keep_the_specialization_of_their_receiver() {
+    let design = resolve(
+        "typedef struct packed { int field; } rec_t;
+class box_t #(type T = int); T data; endclass
+module top;
+  box_t #(rec_t) obj;
+  int r;
+  initial begin
+    if (obj.data matches .p) r = p.field;
+    if (obj matches .b &&& b.data matches .q) r = q.field;
+    r = obj.data.field;
+  end
+endmodule",
+    );
+    clean(&design);
+    let field = target(&design, "obj.data.field");
+    assert_eq!(target(&design, "p.field"), field);
+    assert_eq!(target(&design, "q.field"), field);
+}
+
+#[test]
+fn pattern_variables_preserve_builtin_and_unknown_types_across_matches() {
+    let design = resolve(
+        "module top;
+  typedef struct packed { int field; } rec_t;
+  function automatic rec_t make(); return '0; endfunction
+  string s;
+  int r;
+  initial begin
+    if (s matches .v) r = v.strlen();
+    if (make() matches .p &&& p matches .q) r = q.field;
+  end
+endmodule",
+    );
+    one_error(&design, &["`v` is a variable and has no member `strlen`"]);
+    assert_eq!(reference(&design, "q.field").target, None);
+}
+
+#[test]
+fn pattern_scopes_in_cross_filters_preserve_and_shadow_coverpoints() {
+    let design = resolve(
+        "module top;
+  int a, b;
+  covergroup cg;
+    ca: coverpoint a;
+    cb: coverpoint b;
+    X: cross ca, cb {
+      bins one = X with ((ca matches .v &&& cb > 0 ? cb > v : cb > 0));
+      bins two = X with ((ca matches .cb &&& cb > 0 ? cb : cb));
+    }
+  endgroup
+endmodule",
+    );
+    clean(&design);
+    let reads: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == "cb")
+        .map(|reference| reference.target)
+        .collect();
+    let [Some(Target::Symbol(coverpoint)), guard, yes, no, Some(Target::Symbol(variable)), shadow, otherwise] =
+        reads[..]
+    else {
+        panic!("{reads:?}");
+    };
+    assert_eq!(design.symbol(coverpoint).kind, SymbolKind::Coverpoint);
+    assert_eq!(design.symbol(variable).kind, SymbolKind::Var);
+    assert_eq!(
+        [guard, yes, no, otherwise],
+        [Some(Target::Symbol(coverpoint)); 4]
+    );
+    assert_eq!(shadow, Some(Target::Symbol(variable)));
+}
+
+#[test]
+fn a_pattern_variable_hides_the_candidate_in_a_coverpoint_filter() {
+    let design = resolve(
+        "module top;
+  int a;
+  covergroup cg;
+    ca: coverpoint a {
+      bins one[] = ca with ((item matches .item &&& item > 0 ? item : item));
+    }
+  endgroup
+endmodule",
+    );
+    clean(&design);
+    let targets: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == "item")
+        .map(|reference| reference.target)
+        .collect();
+    let [Some(Target::Builtin), Some(Target::Symbol(guard)), Some(Target::Symbol(yes)), Some(Target::Builtin)] =
+        targets[..]
+    else {
+        panic!("{targets:?}");
+    };
+    assert_eq!(guard, yes);
+    assert_eq!(design.symbol(guard).kind, SymbolKind::Var);
+}
+
+#[test]
 fn a_pattern_variable_hides_the_iterator_of_an_array_method() {
     let source = "module top;
   int a[$], q[$], u;
