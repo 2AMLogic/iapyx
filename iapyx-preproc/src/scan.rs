@@ -214,15 +214,6 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    pub fn eat_str(&mut self, token: &str) -> bool {
-        if self.starts_with(token) {
-            self.pos += token.len();
-            true
-        } else {
-            false
-        }
-    }
-
     /// Skips horizontal whitespace.
     pub fn skip_space(&mut self) {
         self.pos += space_len(&self.text[self.pos..]);
