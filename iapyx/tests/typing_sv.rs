@@ -10266,8 +10266,8 @@ fn nested_assignment_patterns_of_struct_constants() {
 /// the pattern, a wrong index or a missing value of a keyed one is an error
 /// at the index or at the pattern, and a value that cannot take its type is
 /// an error at the value, as they are at the top of an initializer (IEEE
-/// 1800-2017 §10.9). A pattern written for an element of a type a pattern
-/// does not initialize, as a `real`, is unsupported where it is written,
+/// 1800-2017 §10.9). A pattern written for an element that is neither an
+/// array nor a structure, as a `real`, is an error where it is written,
 /// and a pattern that mixes values with keys and values without is an
 /// error. A
 /// pattern for a packed member or element has that packed type and gives it
@@ -10355,6 +10355,30 @@ fn nested_assignment_pattern_errors_point_at_the_nested_pattern_or_its_value() {
             "'{1, 2}",
             "error",
             "the assignment pattern has 2 values, and `int` has 32 elements",
+        ),
+        (
+            "localparam string S = '{\"a\"};",
+            "'{\"a\"}",
+            "error",
+            "an assignment pattern constructs an array or a structure, and `string` is neither",
+        ),
+        (
+            "localparam bit B = '{1'b1};",
+            "'{1'b1}",
+            "error",
+            "an assignment pattern constructs an array or a structure, and `bit` is neither",
+        ),
+        (
+            "localparam real R[2] = '{'{1.5}, 2.5};",
+            "'{1.5}",
+            "error",
+            "an assignment pattern constructs an array or a structure, and `real` is neither",
+        ),
+        (
+            "localparam logic L[2] = '{1'b0, '{1'b1}};",
+            "'{1'b1}",
+            "error",
+            "an assignment pattern constructs an array or a structure, and `logic` is neither",
         ),
     ];
     for (declarations, construct, kind, message) in rows {
@@ -11700,28 +11724,95 @@ fn indexed_dynamic_patterns_check_discarded_values_and_evaluate_defaults_once() 
     assert_eq!(eval_sv(&scope, "Q[1]").to_i128(), Some(4));
 }
 
-/// The other forms of assignment pattern are not read yet: a pattern for a value of a type that
-/// has no parts, as a `real`, an enum or a scalar of one bit, a pattern for
-/// a union, and a pattern with no type from its context. Each is reported
-/// as unsupported where it is written.
+/// A pattern constructs an array or a structure, so one for a `real`, a
+/// `string`, a `chandle`, an `event`, an enum or a scalar of one bit is an
+/// error at the pattern, typed by a declaration or by its own prefix, in a
+/// parameter and in a constant function alike (IEEE 1800-2017 §10.9).
 #[test]
-fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
-    for (declarations, construct, message) in [
-        (
-            "localparam real R = '{1.5};",
-            "'{1.5}",
-            "an assignment pattern for a value of type `real`",
-        ),
+fn a_pattern_for_neither_an_array_nor_a_structure_is_an_error() {
+    let scope = scope_of_sv("chandle c; event e; typedef bit b_t;");
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    for (pattern, target) in [
+        ("'{1}", DataType::String),
+        ("'{}", DataType::String),
+        ("'{default: 1}", DataType::logic()),
+        ("'{1{1}}", DataType::bit()),
+        ("'{1}", ty("c")),
+        ("'{1}", ty("e")),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value =
+            Evaluator::new(&scope, &mut diagnostics).evaluate(&expr_sv(pattern), Some(&target));
+        assert!(value.is_none(), "{pattern} for `{target}`");
+        assert!(diagnostics.unsupported_constructs().is_empty());
+        assert_eq!(
+            diagnostics.errors().len(),
+            1,
+            "{:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            diagnostics.errors()[0]
+                .message
+                .contains(&format!("`{target}` is neither")),
+            "{:?}",
+            diagnostics.messages()
+        );
+    }
+    for (declarations, construct, ty) in [
+        ("localparam real R = '{1.5};", "'{1.5}", "real"),
+        ("localparam logic V = '{1'b1};", "'{1'b1}", "logic"),
         (
             "typedef enum logic [1:0] { E0, E1 } e_t; localparam e_t E = '{1'b01};",
             "'{1'b01}",
-            "an assignment pattern for a value of type `enum logic [1:0] { E0, E1 }`",
+            "enum logic [1:0] { E0, E1 }",
         ),
         (
-            "localparam logic V = '{1'b1};",
+            "typedef bit b_t; localparam int P = b_t'{1'b1};",
             "'{1'b1}",
-            "an assignment pattern for a value of type `logic`",
+            "bit",
         ),
+        (
+            "function automatic int f(); real r; r = '{1}; return 1; endfunction \
+             localparam int P = f();",
+            "'{1}",
+            "real",
+        ),
+    ] {
+        let source = format!("module m;\n{declarations}\nendmodule\n");
+        let (_, diagnostics) = module_reporting_sv(&source);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        let errors = diagnostics.errors();
+        assert_eq!(
+            errors.len(),
+            1,
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(
+            errors[0].message,
+            format!(
+                "an assignment pattern constructs an array or a structure, and `{ty}` is neither"
+            )
+        );
+        assert_eq!(
+            &source[errors[0].range.start.as_usize()..errors[0].range.end.as_usize()],
+            construct,
+            "{declarations}: the range is not `{construct}`"
+        );
+    }
+}
+
+/// The other forms of assignment pattern are not read yet: a pattern for a
+/// union, and a pattern with no type from its context. Each is reported as
+/// unsupported where it is written.
+#[test]
+fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
+    for (declarations, construct, message) in [
         (
             "typedef union { int a; bit b; } u_t; localparam u_t U = '{1, 0};",
             "'{1, 0}",

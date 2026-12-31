@@ -1292,7 +1292,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **What is not done**
 
-- a pattern whose `default` reaches into the elements of an associative array it does not take as a whole, a pattern for a `real`, an `enum`, a `scalar of one bit` or a `union`, and an unprefixed pattern with `no type from its context`
+- a pattern whose `default` reaches into the elements of an associative array it does not take as a whole, a pattern for a `union`, and an unprefixed pattern with `no type from its context`
 
 **Implemented by**
 
@@ -3294,15 +3294,19 @@ value at the left bound, as this crate does by §10.9 and §7.4.1; Verilator
 default: 1'b0}` it gives `0001` where an index key names the left bound
 here. The 4 comparisons of `U` are made with Icarus Verilog 13.0 alone.
 
-A pattern for a `real`, an enum, a union or a scalar of one bit is still
-reported as unsupported where it is written. For a real Verilator 5.054
-reports `Unsupported: Assignment pattern applies against non-struct/union
-data type: 'real'` and Icarus Verilog 13.0 aborts; for a scalar of one bit
-`... data type: 'logic'` and `scalar type is not a valid context for
-assignment pattern`. For an enum, Verilator 5.054 gives the pattern the bits
-of the base type and reports `Implicit conversion to enum ... (IEEE
-1800-2023 6.19.3)`, and Icarus Verilog 13.0 reports `sorry: I do not know
-how to elaborate assignment_pattern expressions for ... type yet`.
+A pattern constructs an array or a structure (IEEE 1800-2017 §10.9), so a
+pattern for a `real`, a `string`, a `chandle`, an `event`, an enum or a
+scalar of one bit is an error at the pattern.
+For a real Verilator 5.054 reports `Unsupported: Assignment pattern applies
+against non-struct/union data type: 'real'` and Icarus Verilog 13.0 aborts;
+for a scalar of one bit `... data type: 'logic'` and `scalar type is not a
+valid context for assignment pattern`. For an enum, Verilator 5.054 gives
+the pattern the bits of the base type and reports `Implicit conversion to
+enum ... (IEEE 1800-2023 6.19.3)`, and Icarus Verilog 13.0 reports `sorry: I
+do not know how to elaborate assignment_pattern expressions for ... type
+yet`. For `string S = '{"a"}`, measured on 2026-12-31 with Verilator 5.050
+and Icarus Verilog 13.0, each rejects the pattern too. A pattern for a union
+is still reported as unsupported where it is written.
 
 ### An array assigned to an array of other bounds
 
