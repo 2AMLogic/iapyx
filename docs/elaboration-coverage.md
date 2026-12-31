@@ -419,7 +419,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - Both references reject the tested multi-element width mismatches on module and gate arrays. Verilator 5.054 checks the width of a UDP array terminal. Icarus Verilog 13.0 reports every UDP range as unsupported.
 - For a three-bit actual on a one-element module array with a scalar port, Icarus Verilog 13.0 warns and truncates.
 - Elaboration follows Verilator 5.054 and rejects the mismatch (§23.3.3).
-- A packed actual connected to an unpacked formal is reported as unsupported and left unconnected.
+- A packed actual connected to an unpacked formal is an error at the connection and left unconnected.
 - An explicit select of a scalar is an error.
 - A declared one-bit vector can be selected.
 - A gate or module array can drive a packed select of an array word. For `wire [7:4] words [0:1]`, the elements of `buf b[1:0](words[0][6:5], a)` drive `words[0][6]` and `words[0][5]` respectively. Both indices of a two-dimensional array can also select the destination word, as in `buf p[1:0](plane[0][1], a)` for `wire [1:0] plane [0:1][0:1]`.
@@ -462,7 +462,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::instance_arrays_drive_nested_selects_of_array_words`
 - `tests/elaboration.rs::instance_arrays_keep_a_partly_out_of_range_word_select_on_an_input`
 - `tests/elaboration.rs::instance_arrays_size_select_bounds_and_replication_counts_in_the_parent_scope`
-- `tests/elaboration.rs::instance_arrays_leave_an_unpacked_formal_unconnected`
+- `tests/elaboration.rs::instance_arrays_refuse_a_packed_actual_of_an_unpacked_formal`
 - `tests/elaboration.rs::instance_arrays_distinguish_scalars_from_one_bit_vectors`
 - `tests/elaboration.rs::instance_arrays_split_an_unpacked_array_along_the_dimension_before_the_ports`
 - `tests/elaboration.rs::instance_arrays_check_the_type_received_by_each_unpacked_port`
@@ -522,6 +522,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - An instantiation that mixes positional and named connections is refused with one error at the first connection written in the other form than the first, and a connection of a mixed list connects nothing (IEEE 1800 §23.3.2), as both references refuse it.
 - An instance that writes `.*` more than once in its connections is refused with one error at each `.*` after the first: that one connects nothing, and the first connects as it does alone (IEEE 1800 §23.3.2.4; Annex A, footnote 29), as Verilator 5.054 refuses it where Icarus Verilog 13.0 accepts it.
 - The connections of an instantiation are matched to the ports of its definition once, by `match_connections`, for elaboration and for name resolution.
+- A port and its actual agree on their unpacked dimensions, as many on each side and each of the same size, and on an equivalent element type (IEEE 1800-2017 §6.22, §7.6, §23.3.3.5). Another shape or element type, an unpacked array on a packed port, and a value that is no array on an unpacked port (a literal, a parameter, a variable, a word, a select or an operator expression) are each an error at the connection with the code `connection`, which leaves the port unconnected. A concatenation, a conditional, a call, a string literal, a dimension that is not fixed and a hierarchical name resolved after the ports are bound are not checked.
 
 **Tests**
 
@@ -573,6 +574,10 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential.rs::an_ansi_port_named_apart_from_its_object_is_refused_as_the_references_refuse_it`
 - `tests/elaboration.rs::a_port_that_is_not_a_name_in_a_header_of_port_declarations_is_reported`
 - `tests/elaboration_differential.rs::a_concatenation_in_a_header_of_port_declarations_is_reported_as_icarus_refuses_it`
+- `tests/elaboration.rs::a_port_and_its_actual_agree_on_their_unpacked_dimensions`
+- `tests/elaboration.rs::a_port_refuses_an_actual_of_another_unpacked_shape_or_element_type`
+- `tests/elaboration_differential/a_port_connection_of_an_unpacked_array.rs::a_matching_unpacked_connection_is_read_as_the_references_read_it`
+- `tests/elaboration_differential/a_port_connection_of_an_unpacked_array.rs::a_mismatched_unpacked_connection_is_refused_as_the_references_refuse_it`
 
 ### Parameters, localparams, overrides and defparam
 

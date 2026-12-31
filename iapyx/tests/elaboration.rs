@@ -4576,7 +4576,7 @@ fn instance_arrays_size_select_bounds_and_replication_counts_in_the_parent_scope
 }
 
 #[test]
-fn instance_arrays_leave_an_unpacked_formal_unconnected() {
+fn instance_arrays_refuse_a_packed_actual_of_an_unpacked_formal() {
     let found = systemverilog(
         "module leaf(input wire [1:0] a[0:1], input b); endmodule
          module top; wire [3:0] x; wire [1:0] y; leaf u[1:0](x, y); endmodule",
@@ -4585,7 +4585,7 @@ fn instance_arrays_leave_an_unpacked_formal_unconnected() {
     assert_eq!(errors.len(), 1, "{}", found.render());
     assert!(errors[0].contains("port `a`"), "{}", found.render());
     assert!(errors[0].contains("unpacked"), "{}", found.render());
-    assert!(!found.design.is_complete());
+    assert!(found.design.is_complete(), "{}", found.render());
     assert_eq!(connected(&found, "top.u[1]"), ["<unconnected>", "y[1]"]);
     assert_eq!(connected(&found, "top.u[0]"), ["<unconnected>", "y[0]"]);
 }
@@ -4647,6 +4647,95 @@ fn instance_arrays_check_the_type_received_by_each_unpacked_port() {
             assert_eq!(connection.expr, None, "{path}");
         }
     }
+}
+
+#[test]
+fn a_port_and_its_actual_agree_on_their_unpacked_dimensions() {
+    // IEEE 1800 §23.3.3.5: as many unpacked dimensions on each side, each
+    // of the same size, whichever way their ranges run.
+    let found = systemverilog(
+        "module leaf(input wire [3:0] a [0:1]); endmodule
+         module drive(output logic [3:0] a [2]); endmodule
+         module wide(input integer a [2]); endmodule
+         module top;
+           wire [0:3] a [5:4];
+           wire [3:0] rows [3][2];
+           logic [3:0] q [2], e [2];
+           logic signed [31:0] s [2];
+           logic pick;
+           leaf named(.a(a));
+           leaf short(.a);
+           leaf star(.*);
+           leaf word(.a(rows[1]));
+           leaf either(.a(pick ? q : e));
+           leaf parts(.a({4'h1, 4'h2}));
+           leaf open(.a());
+           drive out(.a(q));
+           wide same(.a(s));
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (name, actual) in [("named", "a"), ("word", "rows[1]"), ("out", "q")] {
+        assert_eq!(connected(&found, &format!("top.{name}")), [actual]);
+    }
+}
+
+#[test]
+fn a_port_refuses_an_actual_of_another_unpacked_shape_or_element_type() {
+    let header = "module leaf(input wire [3:0] a [0:1]); endmodule
+                  module drive(output wire [3:0] a [0:1]); endmodule
+                  module one(input wire [3:0] a); endmodule
+                  module two(a); input [3:0] a; endmodule\n";
+    let dims = "takes an actual with the unpacked dimensions `[0:1]`";
+    let none = "is an unpacked array and takes an array";
+    let element = "incompatible element type";
+    let packed = "takes an actual with no unpacked dimension";
+    for (declarations, instance, expected) in [
+        ("wire [7:0] p;", "leaf u(.a(p));", none),
+        ("wire [7:0] p;", "drive u(.a(p));", none),
+        ("", "leaf u(.a(8'h5a));", none),
+        ("wire p;", "leaf u(p);", none),
+        ("wire [3:0] p;", "leaf u(.a(p + p));", none),
+        ("parameter [3:0] P = 1;", "leaf u(.a(P));", none),
+        ("wire [3:0] d [2];", "leaf u(.a(d[0]));", none),
+        ("wire [3:0] d [3];", "leaf u(.a(d));", dims),
+        ("wire [3:0] d [2][2];", "leaf u(.a(d));", dims),
+        ("wire [7:0] d [2];", "leaf u(.a(d));", element),
+        ("wire signed [3:0] d [2];", "leaf u(.a(d));", element),
+        ("bit [3:0] d [2];", "leaf u(.a(d));", element),
+        ("wire [3:0] d [2];", "one u(.a(d));", packed),
+        ("wire [3:0] d [2];", "two u(.a(d));", packed),
+        ("wire [3:0] p;", "leaf u[1:0](.a(p));", none),
+        ("wire [3:0] p;", "leaf u[1:0](.a(~p));", none),
+        ("wire [3:0] d [2];", "leaf u[1:0](.a(d[0]));", none),
+    ] {
+        let text = format!("{header}module top; {declarations} {instance} endmodule\n");
+        let found = systemverilog(&text);
+        assert_eq!(found.diagnostics.len(), 1, "{text}{}", found.render());
+        let diagnostic = &found.diagnostics[0];
+        assert_eq!(diagnostic.code, Code::Connection, "{text}");
+        assert!(diagnostic.loc.is_some(), "{text}");
+        assert!(
+            diagnostic.message.contains(expected),
+            "{text}{}",
+            found.render()
+        );
+    }
+    // An operand that is not read is reported alone.
+    let found = systemverilog(&format!(
+        "{header}module top; leaf u(.a(nope + 1)); endmodule\n"
+    ));
+    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+    assert!(found.diagnostics[0].message.contains("nope"));
+    // Verilog-2005 reads no array as a whole (IEEE 1364-2005 §3.10).
+    let found = plain(&format!(
+        "{header}module top; reg [3:0] m [0:1]; two u(.a(m)); endmodule\n"
+    ));
+    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+    assert!(found.diagnostics[0]
+        .message
+        .contains("needs an array index"));
 }
 
 #[test]
