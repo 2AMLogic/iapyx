@@ -17,6 +17,7 @@ use iapyx_syntax::SyntaxNode;
 
 use super::clocking::Binding;
 use super::decl::ConstantSite;
+use super::expr::AssignmentKind;
 use super::stmt::{
     foreach_dimensions, foreach_no_dimension, foreach_past_dimensions, EventOperand,
 };
@@ -234,14 +235,12 @@ enum Check {
     /// is written as a concatenation, which gives an unpacked array its
     /// elements (IEEE 1800 §10.10).
     Assignment {
+        kind: AssignmentKind,
         target: Typed,
         source: Option<Typed>,
         braces: bool,
         loc: Loc,
         value: String,
-        /// Set for a net in a continuous assignment, which compares only
-        /// where a side is an aggregate.
-        aggregates_only: bool,
     },
     /// An edge is detected on an integral expression.
     Edge { edge: Edge, expr: ExprId, loc: Loc },
@@ -495,23 +494,23 @@ impl Elaborator<'_> {
     pub(super) fn check_assignment_later(
         &mut self,
         ctx: Ctx,
+        kind: AssignmentKind,
         target: Typed,
         source: Option<Typed>,
         braces: bool,
         value: &SyntaxNode,
-        aggregates_only: bool,
     ) {
         let loc = self.loc(value);
         let value = value.text().to_owned();
         self.check_later(
             ctx,
             Check::Assignment {
+                kind,
                 target,
                 source,
                 braces,
                 loc,
                 value,
-                aggregates_only,
             },
         );
     }
@@ -2081,12 +2080,12 @@ impl Elaborator<'_> {
     fn check(&mut self, check: Check) {
         match check {
             Check::Assignment {
+                kind,
                 target,
                 source,
                 braces,
                 loc,
                 value,
-                aggregates_only,
             } => {
                 let known = |typed| match typed {
                     Typed::Known(ty) => Some(ty),
@@ -2104,10 +2103,7 @@ impl Elaborator<'_> {
                     return;
                 }
                 if let Some(source) = source.and_then(known) {
-                    if aggregates_only && !target.is_aggregate() && !source.is_aggregate() {
-                        return;
-                    }
-                    self.compare_assignment_types(&target, &source, loc, &value);
+                    self.compare_assignment_types(kind, &target, &source, loc, &value);
                 }
             }
             Check::Edge { edge, expr, loc } => {

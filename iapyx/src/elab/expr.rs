@@ -24,6 +24,15 @@ use crate::typing::system::{
     dynamic_bit_stream_operand, is_array_query, is_standard_function, is_system_task, BitQuery,
 };
 
+/// The assignment rules to apply now or once a hierarchical name resolves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AssignmentKind {
+    /// A statement or a variable initializer.
+    Procedural,
+    /// A continuous assignment, explicit or in a net declaration (§10.3).
+    Net,
+}
+
 impl Elaborator<'_> {
     /// Lowers an expression node to an expression of the design.
     pub(crate) fn lower_expr(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
@@ -1221,43 +1230,17 @@ impl Elaborator<'_> {
             .is_some_and(|at| self.reversed_part_selects.contains(&at))
     }
 
-    /// A variable takes a value assignment-compatible with its type (IEEE
-    /// 1800 §6.22, §7.6), in a statement and in an initializer. The type of
-    /// the target is read from what lowering holds, and the type of the
-    /// value from the typing layer's evaluator in the scope of the target,
-    /// which also finds the type errors inside the value that lowering
-    /// does not. Only a known type of the value is compared.
-    pub(crate) fn check_assignment_type(
+    /// Read the target type from lowering and the value type from the
+    /// evaluator in the scope of the assignment (IEEE 1800 §6.22, §7.6).
+    /// The evaluator also finds errors inside the value, independently
+    /// of whether the two types can be compared.
+    pub(super) fn check_assignment_type(
         &mut self,
         ctx: Ctx,
+        kind: AssignmentKind,
         lhs: ExprId,
         value: &SyntaxNode,
         rhs: ExprId,
-    ) {
-        self.check_value_type(ctx, lhs, value, rhs, true);
-    }
-
-    /// The same compatibility for a net in a continuous assignment, explicit
-    /// or in its declaration (§10.3), where either side is an unpacked array
-    /// or another aggregate. Only the types are compared: what the typing
-    /// layer finds inside the value is not reported here.
-    pub(crate) fn check_net_assignment_type(
-        &mut self,
-        ctx: Ctx,
-        lhs: ExprId,
-        value: &SyntaxNode,
-        rhs: ExprId,
-    ) {
-        self.check_value_type(ctx, lhs, value, rhs, false);
-    }
-
-    fn check_value_type(
-        &mut self,
-        ctx: Ctx,
-        lhs: ExprId,
-        value: &SyntaxNode,
-        rhs: ExprId,
-        procedural: bool,
     ) {
         if matches!(self.design().expr(rhs).kind, ExprKind::Unsupported) && !self.is_reference(rhs)
         {
@@ -1288,16 +1271,34 @@ impl Elaborator<'_> {
             declaration: &|name| self.procedural_declaration(ctx, name, loc),
         };
         let lowered = self.lowered();
-        let queried =
-            plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, value, site, lowered);
+        let queried = plan::query_expression_resolved(
+            self.hierarchy,
+            ctx.plan_scope,
+            site,
+            lowered,
+            |evaluator| {
+                // Lowering builds a binary chain iteratively (§11.3.2).
+                // Its result cannot be an unpacked aggregate, so for a
+                // scalar or packed net this query is optional. A depth
+                // limit alone must not reject a chain lowering can read
+                // (a_continuous_assignment_of_a_long_binary_chain_elaborates_on_a_small_stack).
+                if kind == AssignmentKind::Net
+                    && matches!(&target, Typed::Known(ty) if !ty.is_aggregate())
+                    && matches!(self.design().expr(rhs).kind, ExprKind::Binary { .. })
+                {
+                    evaluator.probe_type_of(value)
+                } else {
+                    evaluator.type_of(value)
+                }
+            },
+        );
         // Lowering reports a name that resolves to nothing and a construct
         // it does not read. A slice of an unpacked array is typed from what
         // is lowered, and what the evaluator says of its expression is not
         // an error of the source. A reversed part select the layer finds is
         // lowering's report already.
         if let Err(found) = &queried {
-            if procedural && !self.has_array_slice(rhs) && !self.reported_in_apart_from_selects(loc)
-            {
+            if !self.has_array_slice(rhs) && !self.reported_in_apart_from_selects(loc) {
                 for diagnostic in found {
                     // A call the evaluator reads as a constant function
                     // reports what the callee declares; that is the
@@ -1324,16 +1325,12 @@ impl Elaborator<'_> {
         };
         match (target, source) {
             (Typed::Known(target), Some(Typed::Known(source))) => {
-                // A net is compared only where a side is an aggregate.
-                if !procedural && !target.is_aggregate() && !source.is_aggregate() {
-                    return;
-                }
-                self.compare_assignment_types(&target, &source, loc, value.text());
+                self.compare_assignment_types(kind, &target, &source, loc, value.text());
             }
             (Typed::Known(_), None) => {}
             (target, source) => {
                 let braces = self.is_concatenation(rhs);
-                self.check_assignment_later(ctx, target, source, braces, value, !procedural);
+                self.check_assignment_later(ctx, kind, target, source, braces, value);
             }
         }
     }
@@ -1341,11 +1338,16 @@ impl Elaborator<'_> {
     /// Reports a value that is not assignment-compatible with its target.
     pub(super) fn compare_assignment_types(
         &mut self,
+        kind: AssignmentKind,
         target: &DataType,
         source: &DataType,
         loc: Loc,
         value: &str,
     ) {
+        // For nets only the aggregate cases are checked so far (#1385).
+        if kind == AssignmentKind::Net && !target.is_aggregate() && !source.is_aggregate() {
+            return;
+        }
         if target.incompatible_assignment_from(source) {
             self.error(
                 Code::Assignment,
