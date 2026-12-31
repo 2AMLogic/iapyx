@@ -4591,6 +4591,181 @@ fn instance_arrays_leave_an_unpacked_formal_unconnected() {
 }
 
 #[test]
+fn instance_arrays_split_an_unpacked_array_along_the_dimension_before_the_ports() {
+    // IEEE 1800 §23.3.3.5: the dimensions of the port are matched after
+    // the one of the array of instances, and an actual with those of the
+    // port alone goes to every element.
+    let found = systemverilog(
+        "module leaf(input [1:0] a [2]); endmodule
+         module top;
+           logic [1:0] all [0:2][5:4], one [7:8];
+           leaf split[3](all);
+           leaf whole[3](one);
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for index in 0..3 {
+        assert_eq!(
+            connected(&found, &format!("top.split[{index}]")),
+            [format!("all[{index}]")]
+        );
+        assert_eq!(connected(&found, &format!("top.whole[{index}]")), ["one"]);
+    }
+}
+
+#[test]
+fn instance_arrays_check_the_type_received_by_each_unpacked_port() {
+    let found = systemverilog(
+        "module leaf(input [3:0] p[2]); endmodule
+         module top;
+           logic [7:0] wide[2], rows[3][2];
+           bit [3:0] bits[2];
+           logic signed [3:0] signed_rows[3][2];
+           leaf whole[3](.p(wide));
+           leaf split[3](.p(rows));
+           leaf states[3](.p(bits));
+           leaf sign[3](.p(signed_rows));
+         endmodule",
+    );
+    assert_eq!(found.diagnostics.len(), 4, "{}", found.render());
+    for (diagnostic, name) in found
+        .diagnostics
+        .iter()
+        .zip(["whole", "split", "states", "sign"])
+    {
+        assert_eq!(diagnostic.code, Code::Connection);
+        assert!(
+            diagnostic.message.contains("element type"),
+            "{}",
+            found.render()
+        );
+        for index in 0..3 {
+            let path = format!("top.{name}[{index}]");
+            let connection = &found.design.instance(instance(&found, &path)).connections[0];
+            assert_eq!(diagnostic.loc, Some(connection.loc));
+            assert_eq!(connection.expr, None, "{path}");
+        }
+    }
+}
+
+#[test]
+fn instance_arrays_use_the_language_of_the_instantiation() {
+    let header = "module leaf(input [3:0] p); endmodule\n";
+    let parent = "module top; wire [3:0] d[0:2]; leaf u[2:0](d); endmodule\n";
+    let text = format!("{header}{parent}");
+    let verilog = plain(&text);
+    let systemverilog = systemverilog(&text);
+    let mixed = |child, top| {
+        elaborate(
+            vec![SourceFile::new("leaf", child), SourceFile::new("top", top)],
+            None,
+        )
+    };
+    let v_parent = mixed(Language::SystemVerilog.parse(header), parse(parent));
+    let sv_parent = mixed(parse(header), Language::SystemVerilog.parse(parent));
+    for found in [&verilog, &v_parent] {
+        assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+        let error = &found.diagnostics[0];
+        assert_eq!(error.code, Code::Connection);
+        assert!(error.message.contains("array index"), "{}", found.render());
+        for index in 0..3 {
+            let path = format!("top.u[{index}]");
+            let connection = &found.design.instance(instance(found, &path)).connections[0];
+            assert_eq!(error.loc, Some(connection.loc));
+            assert_eq!(connection.expr, None, "{path}");
+        }
+    }
+    for found in [&systemverilog, &sv_parent] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        for index in 0..3 {
+            assert_eq!(
+                connected(found, &format!("top.u[{index}]")),
+                [format!("d[{}]", 2 - index)]
+            );
+        }
+    }
+}
+
+#[test]
+fn instance_arrays_use_the_bound_non_ansi_port_expression() {
+    for header in ["p[0]", "p"] {
+        let found = systemverilog(&format!(
+            "module leaf({header}); input [0:0] p; endmodule
+             module top; wire d[2]; leaf u[2](d); endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(connected(&found, "top.u[0]"), ["d[0]"]);
+        assert_eq!(connected(&found, "top.u[1]"), ["d[1]"]);
+    }
+}
+
+#[test]
+fn instance_arrays_broadcast_an_input_slice_with_a_runtime_base() {
+    let found = systemverilog(
+        "module leaf(input [3:0] p[3]); endmodule
+         module top;
+           logic [3:0] d[6];
+           int k;
+           leaf up[3](d[k +: 3]);
+           leaf down[2](d[k -: 3]);
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    for index in 0..3 {
+        assert_eq!(
+            connected(&found, &format!("top.up[{index}]")),
+            ["d[k +: 3]"]
+        );
+    }
+    for index in 0..2 {
+        assert_eq!(
+            connected(&found, &format!("top.down[{index}]")),
+            ["d[k -: 3]"]
+        );
+    }
+}
+
+#[test]
+fn instance_arrays_do_not_broadcast_a_statically_out_of_range_slice() {
+    let found = systemverilog(
+        "module leaf(input [3:0] p[3]); endmodule
+         module top;
+           logic [3:0] d[6];
+           leaf u[3](d[4 +: 3]);
+         endmodule",
+    );
+    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+    assert!(!found.design.is_complete());
+    for index in 0..3 {
+        assert_eq!(
+            connected(&found, &format!("top.u[{index}]")),
+            ["<unconnected>"]
+        );
+    }
+}
+
+#[test]
+fn an_unpacked_slice_with_no_readable_bounds_of_an_instance_array_is_reported() {
+    let found = systemverilog(
+        "module leaf(input a); endmodule
+         module top;
+           logic d [4];
+           int k;
+           leaf unknown[2](d[k +: 2]);
+           leaf outside[2](d[3 +: 2]);
+         endmodule",
+    );
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 2, "{}", found.render());
+    assert!(!found.design.is_complete());
+    for path in ["top.unknown[0]", "top.outside[1]"] {
+        assert_eq!(connected(&found, path), ["<unconnected>"]);
+    }
+}
+
+#[test]
 fn instance_arrays_distinguish_scalars_from_one_bit_vectors() {
     let found = systemverilog(
         "module leaf(input a); endmodule
@@ -4931,12 +5106,9 @@ fn an_operator_expression_as_an_actual_of_an_instance_array_of_another_width_is_
 
 #[test]
 fn an_actual_of_an_instance_array_that_is_not_read_is_reported_once() {
-    // An unpacked array, whole or with a dimension left unindexed, has no
-    // bits to split: the connection is reported where it stands and left
-    // unconnected, once for the whole array. A call and a select of an
-    // array word are read by their bits, as the tests named after this one
-    // give.
-    let found = plain(concat!(
+    // A module port takes an unpacked element in SystemVerilog. A gate
+    // terminal with a dimension left unindexed is reported once.
+    let found = systemverilog(concat!(
         "module leaf(input [1:0] a, output y);\n",
         "  assign y = |a;\n",
         "endmodule\n",
@@ -4956,16 +5128,14 @@ fn an_actual_of_an_instance_array_that_is_not_read_is_reported_once() {
         " (IEEE 1364-2005 clauses 7, 8, §12.1; IEEE 1800 clauses 23, 28, 29) is not elaborated yet";
     assert_eq!(
         problems(&found, Severity::Error),
-        [
-            format!(
-                "top.v:11:16: an actual of an instance array of another kind, `words`{section}"
-            ),
-            format!("top.v:12:20: an actual of an instance array of another kind, `m[1]`{section}"),
-        ]
+        [format!(
+            "top.sv:12:20: an actual of an instance array of another kind, `m[1]`{section}"
+        ),]
     );
     assert!(!found.design.is_complete());
-    assert_eq!(connected(&found, "top.l[1]"), ["<unconnected>", "c[1]"]);
-    assert_eq!(connected(&found, "top.l[0]"), ["<unconnected>", "c[0]"]);
+    // A port of a module takes an element of an unpacked array.
+    assert_eq!(connected(&found, "top.l[1]"), ["words[1]", "c[1]"]);
+    assert_eq!(connected(&found, "top.l[0]"), ["words[0]", "c[0]"]);
     assert_eq!(
         connected(&found, "top.g[1]"),
         ["two[1]", "<unconnected>", "a[1]"]
