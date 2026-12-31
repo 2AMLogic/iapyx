@@ -96,6 +96,8 @@ enum FrameMode {
 pub(super) struct BodyDeclarations {
     parameters: HashMap<TextRange, Vec<(String, Binding)>>,
     case_patterns: HashMap<TextRange, case_matches::Resolved>,
+    /// The patterns of the `matches` terms of conditional statements.
+    predicate_patterns: HashMap<TextRange, case_matches::PredicatePattern>,
     /// The comparison of each pattern-matching case with a constant pattern.
     case_comparisons: HashMap<TextRange, CaseComparison>,
 }
@@ -1515,6 +1517,7 @@ impl<'a> Evaluator<'a> {
                     | SyntaxKind::MEMBER_EXPR
             ) || bare_write(&node).is_some()
                 || dotted_name(&node).is_some()
+                || predicate_of(&node).is_some()
                 || ast::CaseStmt::cast(node).is_some_and(|case| case.is_matches())
         }) {
             // Nested calls made while checking declarations share the same
@@ -2573,6 +2576,34 @@ impl Frame<'_> {
         Ok(read.value.and_then(|value| value.truth()))
     }
 
+    /// The arm of a branch not taken still has its calls' bodies
+    /// type-checked without being run, as the operand of `?:` has.
+    fn check_skipped_arm(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        skipped: Option<ast::Stmt>,
+    ) -> Result<(), ()> {
+        let Some(skipped) = skipped else {
+            return Ok(());
+        };
+        self.check_skipped_calls(evaluator, skipped.syntax())
+    }
+
+    fn check_skipped_calls(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        node: &SyntaxNode,
+    ) -> Result<(), ()> {
+        let bodies = self.read_declarations(evaluator, |inner| {
+            validate::typed_call_tree(node, inner.scope, Some(&self.name), false)
+        });
+        if evaluator.check_call_bodies(bodies) {
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
     fn result(&self) -> Option<Value> {
         self.value(&self.name)
     }
@@ -2657,6 +2688,7 @@ impl Frame<'_> {
             Node(SyntaxNode),
             MemberStatement(SyntaxNode),
             MatchArm(ast::CaseItem, DataType),
+            PredicateTerm(case_matches::Term),
             LeaveScope,
         }
         let mut pending: Vec<_> = function
@@ -2680,6 +2712,10 @@ impl Frame<'_> {
                     }
                     continue;
                 }
+                Visit::PredicateTerm(term) => {
+                    self.check_predicate_term(evaluator, mode, &term)?;
+                    continue;
+                }
                 Visit::LeaveScope => {
                     self.leave_scope();
                     continue;
@@ -2701,6 +2737,23 @@ impl Frame<'_> {
                 }
             }
             match node.kind() {
+                IF_STMT if predicate_of(&node).is_some() => {
+                    if let Some(reads) = &evaluator.skipped_reads {
+                        reads.borrow_mut().has_deferred_predicate = true;
+                    }
+                    let statement = ast::IfStmt::from_syntax(node.clone());
+                    // The scope of the pattern variables holds the terms and
+                    // the first branch, and ends before the `else` branch.
+                    // Visits run from the end of the list.
+                    let branch = |arm: ast::Stmt| Visit::Node(arm.syntax().clone());
+                    pending.extend(statement.else_branch().map(branch));
+                    pending.push(Visit::LeaveScope);
+                    pending.extend(statement.then_branch().map(branch));
+                    let terms = predicate_of(&node).unwrap_or_default();
+                    pending.extend(terms.into_iter().rev().map(Visit::PredicateTerm));
+                    self.shadowed.push(Vec::new());
+                    continue;
+                }
                 CASE_STMT if ast::CaseStmt::from_syntax(node.clone()).is_matches() => {
                     let case = ast::CaseStmt::from_syntax(node);
                     let selector = case.selector().ok_or(())?;
@@ -3298,32 +3351,33 @@ impl Frame<'_> {
                 let Some(condition) = statement.condition() else {
                     return fail(evaluator, range, "`if` has no condition");
                 };
-                let truth = self.truth_of(evaluator, &condition)?;
-                // The arm not taken still has its calls' bodies type-checked
-                // without being run, as the operand of `?:` has.
-                let skipped = if truth == Some(true) {
-                    statement.else_branch()
-                } else {
-                    statement.then_branch()
-                };
-                if let Some(skipped) = skipped {
-                    let node = skipped.syntax();
-                    let bodies = self.read_declarations(evaluator, |inner| {
-                        validate::typed_call_tree(node, inner.scope, Some(&self.name), false)
-                    });
-                    if !evaluator.check_call_bodies(bodies) {
-                        return Err(());
+                if let Some(terms) = case_matches::predicate_terms(&condition) {
+                    // The variables of the patterns live in the condition
+                    // and the first branch.
+                    let ran = self.scoped(|frame| {
+                        if !frame.predicate_holds(evaluator, &terms)? {
+                            frame.check_skipped_arm(evaluator, statement.then_branch())?;
+                            return Ok(None);
+                        }
+                        frame.body(evaluator, statement.then_branch()).map(Some)
+                    })?;
+                    if let Some(flow) = ran {
+                        self.check_skipped_arm(evaluator, statement.else_branch())?;
+                        Ok(flow)
+                    } else {
+                        self.body(evaluator, statement.else_branch())
                     }
-                }
-                match truth {
-                    Some(true) => statement
-                        .then_branch()
-                        .map_or(Ok(Flow::Next), |branch| self.execute(evaluator, &branch)),
+                } else {
                     // A condition that is `false` or has an unknown bit is not
                     // true: the else branch runs (IEEE 1800-2017 §12.4).
-                    Some(false) | None => statement
-                        .else_branch()
-                        .map_or(Ok(Flow::Next), |branch| self.execute(evaluator, &branch)),
+                    let truth = self.truth_of(evaluator, &condition)?;
+                    let (taken, skipped) = if truth == Some(true) {
+                        (statement.then_branch(), statement.else_branch())
+                    } else {
+                        (statement.else_branch(), statement.then_branch())
+                    };
+                    self.check_skipped_arm(evaluator, skipped)?;
+                    taken.map_or(Ok(Flow::Next), |branch| self.execute(evaluator, &branch))
                 }
             }
             ast::StmtKind::Case(statement) => self.case(evaluator, statement, range),
@@ -6397,6 +6451,12 @@ fn is_constant_system_call(call: &ast::Call) -> bool {
                 name.starts_with('$') && !matches!(constant_function(name), Ok(None))
             })
         })
+}
+
+/// The terms of the condition of an `if` that holds a `matches` (§12.6.2).
+fn predicate_of(node: &SyntaxNode) -> Option<Vec<case_matches::Term>> {
+    let statement = ast::IfStmt::cast(node.clone())?;
+    case_matches::predicate_terms(&statement.condition()?)
 }
 
 /// The path `node` is when it ends in the name of a method that writes an

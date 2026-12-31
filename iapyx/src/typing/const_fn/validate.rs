@@ -83,12 +83,40 @@ enum Local {
     Port(TextRange),
 }
 
+use super::case_matches::{Term, Written as Pattern};
+
 enum Visit {
     Node(SyntaxNode, Access),
     MatchArm(ast::CaseItem, Access),
+    /// One term of the condition of a conditional statement that holds a
+    /// `matches`.
+    PredicateTerm(super::case_matches::Term, Access),
     Declare(String, Local, TextRange),
     LeaveScope(usize),
     LeaveEnum,
+}
+
+/// Declares the variables of a pattern and reads its constants.
+fn visit_pattern(pattern: Pattern, access: Access, pending: &mut Vec<Visit>) {
+    // Pushed in reverse, so the names are declared as written.
+    let mut patterns = vec![pattern];
+    while let Some(pattern) = patterns.pop() {
+        match pattern {
+            Pattern::Variable(name) => pending.push(Visit::Declare(
+                name.text().into(),
+                Local::Variable,
+                name.text_range(),
+            )),
+            Pattern::Constant(expr) => pending.push(Visit::Node(expr, access)),
+            Pattern::Structure(_, fields) => {
+                patterns.extend(fields.into_iter().map(|(_, pattern)| pattern));
+            }
+            Pattern::Tagged(_, _, held) => {
+                patterns.extend(held.map(|pattern| *pattern));
+            }
+            Pattern::Wildcard => {}
+        }
+    }
 }
 
 /// What a statement uses a name for, which decides what the name needs.
@@ -704,8 +732,22 @@ fn walk_on(
     while let Some(visit) = pending.pop() {
         let (node, mut access) = match visit {
             Visit::Node(node, access) => (node, access),
+            Visit::PredicateTerm(term, access) => {
+                match term {
+                    Term::Truth(expr) => pending.push(Visit::Node(expr, access)),
+                    Term::Match {
+                        operand, pattern, ..
+                    } => {
+                        // Each pattern opens a scope of its own, which ends
+                        // where the first branch does.
+                        blocks.push(locals.len());
+                        visit_pattern(Pattern::at(&pattern)?, access, &mut pending);
+                        pending.push(Visit::Node(operand, access));
+                    }
+                }
+                continue;
+            }
             Visit::MatchArm(item, access) => {
-                use super::case_matches::Written as Pattern;
                 let start = locals.len();
                 blocks.push(start);
                 pending.push(Visit::LeaveScope(start));
@@ -716,25 +758,7 @@ fn walk_on(
                 if let Some(guard) = item.guard() {
                     pending.push(Visit::Node(guard, access));
                 }
-                // Pushed in reverse, so the names are declared as written.
-                let mut patterns = vec![Pattern::of(&item)?];
-                while let Some(pattern) = patterns.pop() {
-                    match pattern {
-                        Pattern::Variable(name) => pending.push(Visit::Declare(
-                            name.text().into(),
-                            Local::Variable,
-                            name.text_range(),
-                        )),
-                        Pattern::Constant(expr) => pending.push(Visit::Node(expr, access)),
-                        Pattern::Structure(_, fields) => {
-                            patterns.extend(fields.into_iter().map(|(_, pattern)| pattern));
-                        }
-                        Pattern::Tagged(_, _, held) => {
-                            patterns.extend(held.map(|pattern| *pattern));
-                        }
-                        Pattern::Wildcard => {}
-                    }
-                }
+                visit_pattern(Pattern::of(&item)?, access, &mut pending);
                 continue;
             }
             Visit::Declare(name, kind, at) => {
@@ -912,6 +936,25 @@ fn walk_on(
                 };
                 Visit::Node(child, access)
             })),
+            IF_STMT if super::predicate_of(&node).is_some() => {
+                let statement = ast::IfStmt::from_syntax(node.clone());
+                let terms = super::predicate_of(&node).unwrap_or_default();
+                let start = locals.len();
+                let opened = terms
+                    .iter()
+                    .filter(|term| matches!(term, Term::Match { .. }))
+                    .count();
+                // Pushed in the order they run.
+                pending.extend(
+                    terms
+                        .into_iter()
+                        .map(|term| Visit::PredicateTerm(term, access)),
+                );
+                let branch = |arm: ast::Stmt| Visit::Node(arm.syntax().clone(), access);
+                pending.extend(statement.then_branch().map(branch));
+                pending.extend((0..opened).map(|_| Visit::LeaveScope(start)));
+                pending.extend(statement.else_branch().map(branch));
+            }
             CASE_STMT if ast::CaseStmt::from_syntax(node.clone()).is_matches() => {
                 let case = ast::CaseStmt::from_syntax(node);
                 pending.extend(case.selector().map(|expr| Visit::Node(expr, access)));
