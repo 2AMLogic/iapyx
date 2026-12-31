@@ -246,7 +246,7 @@ pub(super) struct Retype {
 }
 
 #[derive(Clone, Debug)]
-enum Check {
+pub(super) enum Check {
     /// The value is assignment-compatible with the target. `braces` says it
     /// is written as a concatenation, which gives an unpacked array its
     /// elements (IEEE 1800 §10.10).
@@ -259,6 +259,8 @@ enum Check {
         /// Reads the type of the value again, where `source` has none.
         retype: Option<Retype>,
     },
+    /// An operand of a concatenation target is no `real`.
+    TargetOperand(ExprId),
     /// An edge is detected on an integral expression.
     Edge { edge: Edge, expr: ExprId, loc: Loc },
     /// A weight of a `randcase` is an integral expression.
@@ -649,7 +651,7 @@ impl Elaborator<'_> {
         );
     }
 
-    fn check_later(&mut self, ctx: Ctx, check: Check) {
+    pub(super) fn check_later(&mut self, ctx: Ctx, check: Check) {
         let held = self.deferring.is_some();
         self.references.checks.push((ctx.scope, held, check));
     }
@@ -2114,6 +2116,7 @@ impl Elaborator<'_> {
                     self.compare_assigned(&target, &source, loc, &value);
                 }
             }
+            Check::TargetOperand(operand) => self.check_target_operand(operand),
             Check::Edge { edge, expr, loc } => {
                 if let Some(ty) = self.stored_type(expr) {
                     self.check_edge_type(edge, loc, &ty);

@@ -10,7 +10,7 @@ use iapyx_syntax::SyntaxKind::{self, *};
 use iapyx_syntax::{SyntaxNode, SyntaxToken};
 use iapyx_value::{Bit, Sign, Vec4};
 
-use super::hierarchical::{HierarchicalNames, Typed};
+use super::hierarchical::{Check, HierarchicalNames, Typed};
 use super::subroutine::CallSite;
 use super::{plan, Ctx, Elaborator};
 use crate::design::{
@@ -1319,6 +1319,39 @@ impl Elaborator<'_> {
             self.check_assignment_later(ctx, target, source, braces, value, retype);
         } else if let Some(source) = source {
             self.compare_assigned(&target, &source, loc, value.text());
+        }
+    }
+
+    /// Reports each `real` operand of a concatenation that is assigned to,
+    /// at the operand (IEEE 1800 §11.4.12). The operands are read one by
+    /// one: what one of them is does not wait for the others. A
+    /// hierarchical name is checked once it resolves.
+    pub(super) fn check_concatenation_target(&mut self, ctx: Ctx, lhs: ExprId) {
+        let ExprKind::Concat(parts) = &self.design().expr(lhs).kind else {
+            return;
+        };
+        let mut pending: Vec<ExprId> = parts.iter().rev().copied().collect();
+        while let Some(part) = pending.pop() {
+            match &self.design().expr(part).kind {
+                ExprKind::Concat(parts) => pending.extend(parts.iter().rev().copied()),
+                _ if self.awaits_type(part) => self.check_later(ctx, Check::TargetOperand(part)),
+                _ => self.check_target_operand(part),
+            }
+        }
+    }
+
+    /// Reports the operand of a concatenation target if it is a `real`.
+    pub(super) fn check_target_operand(&mut self, operand: ExprId) {
+        let Some(ty) = self.stored_type(operand) else {
+            return;
+        };
+        if ty.is_real() {
+            let loc = self.design().expr(operand).loc;
+            self.error(
+                Code::Assignment,
+                loc,
+                format!("an operand of a concatenation shall be integral, and this is a {ty}"),
+            );
         }
     }
 

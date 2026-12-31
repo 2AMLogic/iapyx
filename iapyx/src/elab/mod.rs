@@ -2086,6 +2086,7 @@ impl Elaborator<'_> {
         let expr = self.lvalue(ctx, node, implicit);
         self.check_writable_target(expr);
         self.check_target_selects(expr);
+        self.check_concatenation_target(ctx, expr);
         expr
     }
 
