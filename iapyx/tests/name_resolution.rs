@@ -14077,6 +14077,48 @@ fn a_member_of_an_untyped_formal_of_a_let_a_property_or_a_sequence_is_not_report
     }
 }
 
+/// An input formal of a checker is not modified by it (IEEE 1800 §17.2):
+/// each form of assignment is reported at the formal, in the checker, in a
+/// function it declares and in a checker nested in it. A formal inherits the
+/// direction of the one before it, so only the input ones are reported.
+#[test]
+fn a_write_of_an_input_formal_of_a_checker_is_reported() {
+    let expected = |name: &str| {
+        vec![format!(
+            "`{name}` is an input formal argument of a checker, which the checker shall not modify (§17.2)"
+        )]
+    };
+    for write in [
+        "initial a = 1;",
+        "initial a <= 1;",
+        "assign a = 1;",
+        "initial a += 1;",
+        "initial ++a;",
+        "initial force a = 1;",
+        "initial {f, a} = 0;",
+        "function void g(); a = 1; endfunction",
+        "checker inner; initial a = 1; endchecker",
+    ] {
+        let program = format!(
+            "checker c(int a, output int f);\n  {write}\nendchecker\nmodule top; endmodule\n"
+        );
+        one_error(&resolve(&program), &[expected("a")[0].as_str()]);
+    }
+    for clean_body in [
+        "initial f = a;",
+        "initial g = a;",
+        "int v; initial v = a;",
+        "int v[2]; initial v[a] = 1;",
+        "function void h(int a); a = 1; endfunction",
+        "initial begin : n int a; a = 1; end",
+        "initial for (int a = 0; a < 2; a++) f = a;",
+    ] {
+        clean(&resolve(&format!(
+            "checker c(int a, output int f, g);\n  {clean_body}\nendchecker\nmodule top; endmodule\n"
+        )));
+    }
+}
+
 /// A formal of a checker that writes no type is untyped (IEEE 1800 §17.2,
 /// §16.8): the direction alone writes none, as do `untyped`, a first bare
 /// formal and a formal after an untyped one. It has the type of the actual

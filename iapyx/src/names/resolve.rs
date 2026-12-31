@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
+mod checker_formals;
 mod interface_names;
 mod specialization;
 mod virtual_interface_context;
@@ -2518,6 +2519,7 @@ impl Builder {
         self.check_forward_typedefs();
         self.report_virtual_components();
         self.check_genvar_references();
+        self.check_checker_input_writes();
     }
 
     /// "A genvar shall not be referenced anywhere other than in a loop

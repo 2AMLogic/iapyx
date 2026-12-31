@@ -1835,6 +1835,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - A checker is a scope: its formal arguments and what its body declares are its names, and a name used in it is resolved in the checker, then in the scope the checker is declared in, a module, an interface, a program, a checker, a package, a generate block or `$unit` included.
 - Under §17.2 an omitted direction inherits from the preceding formal and defaults to `input` for the first formal.
+- An input formal of a checker is not modified by it (§17.2): an assignment whose target is the formal, a select or a member of it is reported, in the checker, in a function it declares and in a checker nested in it. A modification through an `output` or `inout` argument of a call, or through an output formal of a checker instantiated in the checker, is not reported.
 - If both direction and type are omitted, the first formal is `input untyped` and later formals inherit the preceding type (§16.8, §16.12).
 - A formal that writes no type, the direction alone included, is untyped, and a formal after a typed one has its type (§16.8): a member of an untyped formal is not read in the checker, since it has the type of the actual at each instance, and a member of a typed one is read in the type or reported.
 - The default of a formal is read in the checker.
@@ -3802,6 +3803,8 @@ Verilator agrees with the resolver on these probes:
 | `checker c(input logic a, output bit f)` with `assign f = a;`, instantiated as `c ck(x)` | The explicitly declared output formal is left unconnected (§17.2, §17.3). | Accept, `PINMISSING` |
 | `checker c(pair_t p, pair_t q)` reading `p.hi` and `q.lo`, where `pair_t` is a packed struct | Both formals explicitly declare `pair_t` (§17.2). | Accept |
 | `checker c(input logic a, output bit f, output bit g)` assigning to `f` and `g` | Both assigned formals are explicitly outputs (§17.2). | Accept |
+| `checker c(logic a)` with `initial a = 1;`, and `assign`, `++`, a select in a concatenation and a struct member written to an input formal | An input checker formal argument is not modified by the checker (§17.2). | `ASSIGNIN` |
+| A block variable or a property local variable named as an input formal, and assigned | The assignment names the declaration that hides the formal (§17.2, §23.9). | Accept |
 | A checker declaring `default clocking @clock`, a function and a property, with `assert property (@clock a \|-> f(a))` | A clocking event, a function and a property declared in a checker are its names, and the assertion reads them there (§17.2). | Accept |
 | A checker of the compilation unit reading a variable of the compilation unit | A name used in a checker is resolved in the scope the checker is declared in (§17.2). | Accept |
 | `checker c(logic a, b)` reading `q` | A name no scope declares is reported where it is used. | Reject, `Can't find definition of variable: 'q'` |
