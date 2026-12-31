@@ -851,6 +851,28 @@ impl DataType {
         }
     }
 
+    /// Type errors for an operand of a static cast to this type (IEEE 1800
+    /// §6.24.1). A void call gives no value (§13.4.1). A string takes a
+    /// string or an integral value (§6.16, §6.22.4). A real takes no
+    /// unpacked aggregate, as Verilator 5.054 also reports.
+    pub(crate) fn cast_operand_error(&self, operand: &Self) -> Option<String> {
+        let found = match operand {
+            Self::Error => return None,
+            Self::Void => "a void".to_owned(),
+            ty if self.is_real() && ty.is_aggregate() => ty.to_string(),
+            ty if *self == Self::String && !ty.is_integral() && *ty != Self::String => {
+                return Some(format!(
+                    "the operand of a cast to `string` shall be an integral value or a string, and this is {ty}"
+                ));
+            }
+            _ => return None,
+        };
+        Some(format!(
+            "the operand of a cast to `{self}` shall be an integral value, a real or \
+             a string, and this is {found}"
+        ))
+    }
+
     /// Assignment compatibility of the types before conversion (IEEE
     /// 1800-2017 §6.16, §6.19.3, §6.22).
     pub(crate) fn incompatible_assignment_from(&self, source: &Self) -> bool {

@@ -1205,6 +1205,20 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `-g2005`, and refuses `{a, b}++`, which
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
   records.
+- **Static casts.** A cast in a process or a continuous assignment,
+  `type'(x)`, is `ExprKind::Cast` of the operand and of the target the cast
+  writes (IEEE 1800 §6.24.1): a written type, a size, read with the
+  parameters of the instance, a signing or `const`. A size takes the
+  signedness of the operand and a signing its width, which the node does
+  not restate. The operand is converted as an assignment to a value of the
+  resulting type converts it, so it is evaluated at least as wide as that
+  type: `16'(a + b)` of two bytes keeps the carry. A size must be a
+  positive constant integer. A cast to a type the design cannot hold is
+  reported as not elaborated yet. For an operand named through a hierarchy,
+  elaboration checks its stored type once the name resolves. A signing
+  requires an integral operand, a size cast rejects a string, and a cast
+  to `string` takes a string or an integral value. A cast to a real type
+  rejects an unpacked aggregate. A cast is no lvalue.
 - **The `do` loop.** `do statement while (condition);` is held as it is
   written, `StmtKind::DoWhile` with its statement and its condition: the
   statement runs once, and again while the condition holds (IEEE 1800

@@ -90,6 +90,8 @@ pub(in crate::elab) enum Declaration {
     /// A genvar outside its loop iteration (IEEE 1800-2017 §27.4), which
     /// names no value either.
     Genvar,
+    /// A typedef known by name alone at the use site.
+    Typedef,
     /// A name the site declares that is no value to read here: a block, a
     /// generate block, an instance, or a parameter of a block whose value the
     /// lowered design does not hold. The string is the error of reading it.
@@ -99,7 +101,7 @@ pub(in crate::elab) enum Declaration {
 
 impl Declaration {
     pub(in crate::elab::plan) fn is_value_name(&self) -> bool {
-        !matches!(self, Self::Other | Self::NoValue(_))
+        !matches!(self, Self::Other | Self::NoValue(_) | Self::Typedef)
     }
 }
 
@@ -754,6 +756,7 @@ impl Resolver for ScopeView<'_, '_> {
             Declaration::Parameter(index) => scopes.parameter(id, index),
             Declaration::Specparam { index, .. } => scopes.specparam(id, index),
             Declaration::Function { function, .. } => Some(Binding::Function(function)),
+            Declaration::Typedef => Some(Binding::Type(DataType::Named(vec![name.to_owned()]))),
             Declaration::LoweredVariable(ty) | Declaration::FunctionResult(ty) => {
                 Some(Binding::variable(ty))
             }

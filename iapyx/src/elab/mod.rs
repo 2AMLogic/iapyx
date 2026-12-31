@@ -169,6 +169,7 @@ enum NonValueName {
     GenerateBlock,
     Instance,
     Genvar,
+    Typedef,
     /// A task or a function of the scope.
     Subroutine(SubroutineId),
     /// A clocking block of the scope, where its name is written.
@@ -183,6 +184,7 @@ impl Elaborator<'_> {
             NonValueName::GenerateBlock => "a generate block".to_owned(),
             NonValueName::Instance => "an instance".to_owned(),
             NonValueName::Genvar => return genvar_value_error(name),
+            NonValueName::Typedef => "a type".to_owned(),
             NonValueName::Clocking(_) => "a clocking block".to_owned(),
             NonValueName::Subroutine(id) => match self.design().subroutine(id).kind {
                 crate::design::SubroutineKind::Task => "a task".to_owned(),
@@ -2244,6 +2246,7 @@ impl Elaborator<'_> {
                 }
             }
             Item::Clocking(decl) => self.declare_clocking_name(ctx, &decl),
+            Item::Typedef(decl) => self.declare_typedef_name(ctx, &decl),
             _ => {}
         }
     }

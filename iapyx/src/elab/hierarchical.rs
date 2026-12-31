@@ -24,9 +24,10 @@ use super::stmt::{
 use super::subroutine::{CallSite, HeldCall};
 use super::{plan, Ctx, Elaborator, LexicalDeclaration, NonValueName};
 use crate::design::{
-    path_segments, ClockingDirection, ClockingId, ClockingVar, Code, DefKind, Design, Diagnostic,
-    Edge, Element, ExprId, ExprKind, Found, InstanceId, Loc, LoopDimension, LoopVariable, ObjKind,
-    ObjectId, ScopeId, Section, StmtId, StmtKind, SubroutineId, SubroutineKind,
+    path_segments, CastTarget, ClockingDirection, ClockingId, ClockingVar, Code, DefKind, Design,
+    Diagnostic, Edge, Element, ExprId, ExprKind, Found, InstanceId, Loc, LoopDimension,
+    LoopVariable, ObjKind, ObjectId, ScopeId, Section, StmtId, StmtKind, SubroutineId,
+    SubroutineKind,
 };
 use crate::typing::data_type::DataType;
 use crate::typing::scope::{hierarchical_name_error, identifier_key};
@@ -261,6 +262,12 @@ pub(super) enum Check {
     },
     /// An operand of a concatenation target is no `real`.
     TargetOperand(ExprId),
+    /// The operand of a cast is a value the cast converts.
+    Cast {
+        target: CastTarget,
+        operand: ExprId,
+        loc: Loc,
+    },
     /// An edge is detected on an integral expression.
     Edge { edge: Edge, expr: ExprId, loc: Loc },
     /// A weight of a `randcase` is an integral expression.
@@ -557,6 +564,23 @@ impl Elaborator<'_> {
                 loc,
                 value,
                 retype,
+            },
+        );
+    }
+
+    pub(super) fn check_cast_later(
+        &mut self,
+        ctx: Ctx,
+        target: CastTarget,
+        operand: ExprId,
+        loc: Loc,
+    ) {
+        self.check_later(
+            ctx,
+            Check::Cast {
+                target,
+                operand,
+                loc,
             },
         );
     }
@@ -2117,6 +2141,15 @@ impl Elaborator<'_> {
                 }
             }
             Check::TargetOperand(operand) => self.check_target_operand(operand),
+            Check::Cast {
+                target,
+                operand,
+                loc,
+            } => {
+                if let Some(ty) = self.stored_type(operand) {
+                    self.check_cast_operand(target, &ty, loc);
+                }
+            }
             Check::Edge { edge, expr, loc } => {
                 if let Some(ty) = self.stored_type(expr) {
                     self.check_edge_type(edge, loc, &ty);
