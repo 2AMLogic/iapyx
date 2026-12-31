@@ -213,3 +213,37 @@ endmodule"#
     assert_eq!(ours(&source, language).unwrap(), ["top N=0", "top.g.u N=7"]);
     check_warnings(&source, language, "$root.top.N=5", &["top.g"]);
 }
+
+#[test]
+fn writers_sharing_a_boundary_are_each_warned_once() {
+    let work = Scratch::new("iapyx-elab", "defparam-shared-boundary");
+    let source = |items: &str| {
+        format!(
+            r#"module writer;
+  defparam top.N = 5;
+endmodule
+module top;
+  parameter N = 0;
+  {items}
+  initial $display("%m N=%0d", N);
+endmodule
+"#
+        )
+    };
+    // The second case enables the block on a later pass.
+    for items in [
+        "if (1) begin : g writer a(); writer b(); end",
+        "parameter EN = 0; defparam top.EN = 1;
+  if (EN) begin : g writer a(); writer b(); end",
+    ] {
+        check_case(
+            work.path(),
+            &source(items),
+            "top.N = 5",
+            // Each entry is the boundary, then the instance that writes.
+            &["top.g` from `top.g.a", "top.g` from `top.g.b"],
+            &[("top", 0, 0)],
+            Some("Internal Error"),
+        );
+    }
+}

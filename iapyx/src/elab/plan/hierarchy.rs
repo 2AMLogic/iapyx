@@ -3091,14 +3091,20 @@ impl Builder {
             defparam.reads = self.parameters_read(reads);
             diagnostics.extend(self.diagnostics.drain(before..));
             if let Some(boundary) = self.crossed_defparam_boundary(defparam.scope, target) {
+                let mut message = format!(
+                    "ignoring defparam target `{}` outside the hierarchy of `{}`",
+                    render_path(&defparam.segments),
+                    self.path(boundary),
+                );
+                // Instances below one boundary share the statement, so name
+                // the writer to keep their warnings distinct.
+                if defparam.scope != boundary {
+                    message.push_str(&format!(" from `{}`", self.path(defparam.scope)));
+                }
                 let mut ignored = Diagnostic::error(
                     Code::Parameter,
                     loc(defparam.file, defparam.node.text_range()),
-                    format!(
-                        "ignoring defparam target `{}` outside the hierarchy of `{}`",
-                        render_path(&defparam.segments),
-                        self.path(boundary),
-                    ),
+                    message,
                 );
                 ignored.severity = Severity::Warning;
                 diagnostics.push(ignored);
