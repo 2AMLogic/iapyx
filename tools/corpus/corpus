@@ -585,10 +585,10 @@ def run_verilog(design, path, sim, build, env, jobs, timeout, repeat):
     return {"build": build_seconds, "runs": runs, "code": code, "output": output}
 
 
-def run_cocotb(
-    design, path, sim, build, env, jobs, timeout, repeat, python, dump=False, extra_env=None
-):
-    recipe = {
+def cocotb_recipe(design, path, sim):
+    """The part of a cocotb recipe that comes from the manifest, its paths under
+    the fetched design at `path`. tools/cocotb-profile builds its recipe on this too."""
+    return {
         "sim": sim,
         "sources": [str(path / s) for s in design["sources"]],
         "includes": [str(path / i) for i in design.get("includes", [])],
@@ -599,6 +599,14 @@ def run_cocotb(
         "test_module": design["test_module"],
         "testcase": design.get("testcase", ""),
         "python_search": [str(path / p) for p in design.get("python_path", [])],
+    }
+
+
+def run_cocotb(
+    design, path, sim, build, env, jobs, timeout, repeat, python, dump=False, extra_env=None
+):
+    recipe = {
+        **cocotb_recipe(design, path, sim),
         "repeat": repeat,
         "timeout": timeout,
         "jobs": jobs,

@@ -854,9 +854,11 @@ impl Evaluator<'_> {
     /// first packed dimension or per bit of the atom (§6.3.2, §7.4), and the
     /// parts are assembled into one packed value. An associative array
     /// takes a keyed pattern, which gives each `key: value` entry's key an
-    /// entry (§7.8), and the empty pattern. A pattern for a value of
-    /// another type, and the other forms of pattern, are reported as
-    /// unsupported where they are written.
+    /// entry (§7.8), and the empty pattern. A pattern for a value that is
+    /// neither an array nor a structure, a `real`, a `string`, an enum or a
+    /// scalar, is an error (§10.9). A pattern for a value of another type,
+    /// and the other forms of pattern, are reported as unsupported where
+    /// they are written.
     fn assign_pattern(
         &mut self,
         pattern: &ast::AssignPattern,
@@ -965,17 +967,30 @@ impl Evaluator<'_> {
                             want,
                         )
                     }
-                    None => self.unsupported(
-                        node.text_range(),
-                        format!("an assignment pattern for a value of type `{integral}`"),
-                    ),
+                    None => self.no_pattern_parts(node.text_range(), integral),
                 }
             }
+            other @ (DataType::Real(_)
+            | DataType::String
+            | DataType::Chandle
+            | DataType::Event
+            | DataType::Enum(_)) => self.no_pattern_parts(node.text_range(), other),
             other => self.unsupported(
                 node.text_range(),
                 format!("an assignment pattern for a value of type `{other}`"),
             ),
         }
+    }
+
+    /// The error of an assignment pattern for a value of type `ty`, which
+    /// is neither an array nor a structure (IEEE 1800-2017 §10.9).
+    fn no_pattern_parts(&mut self, range: TextRange, ty: &DataType) -> Evaluated {
+        self.error(
+            range,
+            format!(
+                "an assignment pattern constructs an array or a structure, and `{ty}` is neither"
+            ),
+        )
     }
 
     /// A keyed assignment pattern for a fixed-size unpacked array, a

@@ -105,7 +105,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 18] = [
+const PROBES: [Probe; 15] = [
     Probe {
         section: "§21.3.3",
         construct: "%p",
@@ -125,21 +125,6 @@ const PROBES: [Probe; 18] = [
         section: "§10.9",
         construct: "default",
         source: "localparam int A[2][string] = '{default: 0};",
-    },
-    Probe {
-        section: "§10.9",
-        construct: "real",
-        source: "localparam real R = '{1.5};",
-    },
-    Probe {
-        section: "§10.9",
-        construct: "enum",
-        source: "typedef enum logic [1:0] { E0, E1 } e_t; localparam e_t E = '{1'b01};",
-    },
-    Probe {
-        section: "§10.9",
-        construct: "scalar of one bit",
-        source: "localparam logic V = '{1'b1};",
     },
     Probe {
         section: "§10.9",

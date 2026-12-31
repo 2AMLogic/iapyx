@@ -191,9 +191,11 @@ element is diagnosed at the whole pattern. The count of a replication is a
 constant, known, nonnegative integer, read before any value as the count of
 a replicated concatenation is (§11.4.12), and a count of zero gives no value
 where another entry gives one. A value of its list is read once for each
-type its copies give a value to, and each copy is charged. The other forms of pattern, and
-a pattern for a value of another type, are reported as unsupported at the
-element that has the form.
+type its copies give a value to, and each copy is charged. A pattern for a
+value that is neither an array nor a structure, a `real`, a `string`, an
+enum or a scalar, is an error at the pattern (§10.9). The other forms of
+pattern, and a pattern for a value of another type, are reported as
+unsupported at the element that has the form.
 
 In a keyed pattern for an unpacked struct, an explicit member name wins.
 Each remaining member takes the value of the last matching type key, or
