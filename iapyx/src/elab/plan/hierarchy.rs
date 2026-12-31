@@ -20,6 +20,7 @@ use super::{
     GenerateConstruct, Loc, Origin, Parameter, Plan, Scope, ScopeId, ScopeKind, ScopeSegment,
     Section, Specparam, ValueSource,
 };
+use crate::design::Severity;
 use crate::typing::data_type::{ArrayDimension, DataType};
 use crate::typing::{CaseComparison, DontCares, SELF};
 
@@ -182,9 +183,6 @@ struct Defparam {
     /// Whether the target starts at `$root` (IEEE 1800 §23.3.1): its first
     /// name is a top-level instance, and no scope is searched upward.
     from_root: bool,
-    /// Whether the statement was first read after the initial walk, in a
-    /// scope that overrides added.
-    late: bool,
     segments: Vec<ScopeSegment>,
     /// Where each name of the target is written, one for each segment.
     names: Vec<TextRange>,
@@ -2750,13 +2748,12 @@ impl Builder {
         })
     }
 
-    /// Whether `target` is outside the hierarchy a `defparam` in `scope` may
-    /// change: that of the nearest generate block instance or instance array
-    /// element it is in or under (IEEE 1364-2005 §12.2.1).
-    fn leaves_its_hierarchy(&self, scope: ScopeId, target: ScopeId) -> bool {
+    /// The nearest enclosing generate block or array element, if the target
+    /// falls outside it (IEEE 1364-2005 §12.2.1, IEEE 1800-2017 §23.10.1).
+    fn crossed_defparam_boundary(&self, scope: ScopeId, target: ScopeId) -> Option<ScopeId> {
         self.generate_and_array_scopes(scope)
             .next()
-            .is_some_and(|boundary| {
+            .filter(|&boundary| {
                 !std::iter::successors(Some(target), |&id| self.scopes[id].scope.parent)
                     .any(|id| id == boundary)
             })
@@ -2794,7 +2791,6 @@ impl Builder {
                 gone: false,
                 reads: BTreeSet::new(),
                 from_root,
-                late: self.applying,
                 segments,
                 names,
                 expr: value_node,
@@ -3094,10 +3090,19 @@ impl Builder {
             reads.extend(target_reads);
             defparam.reads = self.parameters_read(reads);
             diagnostics.extend(self.diagnostics.drain(before..));
-            // A statement collected after overrides changed the hierarchy has
-            // no effect outside its own, so it cannot undo what selected it.
-            let ignored = defparam.late && self.leaves_its_hierarchy(defparam.scope, target);
-            if !ignored && !matches!(value, Value::Error) {
+            if let Some(boundary) = self.crossed_defparam_boundary(defparam.scope, target) {
+                let mut ignored = Diagnostic::error(
+                    Code::Parameter,
+                    loc(defparam.file, defparam.node.text_range()),
+                    format!(
+                        "ignoring defparam target `{}` outside the hierarchy of `{}`",
+                        render_path(&defparam.segments),
+                        self.path(boundary),
+                    ),
+                );
+                ignored.severity = Severity::Warning;
+                diagnostics.push(ignored);
+            } else if !matches!(value, Value::Error) {
                 targets.insert(index, self.scope_sites(target));
                 found
                     .entry(self.scope_key(target))

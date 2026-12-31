@@ -436,13 +436,18 @@ fn lower(
 /// Renders the hierarchy differential tests' display probes.
 pub mod probe {
     use super::{plan, SourceFile};
+    use crate::design::Severity;
 
     pub fn lines(files: Vec<SourceFile>, top: Option<&str>) -> Result<Vec<String>, String> {
         let hierarchy = plan::build(files, top);
-        if hierarchy.diagnostics.is_empty() {
-            hierarchy.probe_lines()
-        } else {
+        if hierarchy
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error)
+        {
             Err(hierarchy.render_diagnostics())
+        } else {
+            hierarchy.probe_lines()
         }
     }
 }

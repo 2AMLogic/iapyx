@@ -2819,7 +2819,7 @@ module top; holder h(); defparam h.K=2; endmodule",
 }
 
 #[test]
-fn a_generated_defparam_replacing_its_own_loop_iteration_is_not_an_error() {
+fn a_generated_defparam_cannot_replace_its_own_loop_iteration() {
     let plan = design(
         "module top;
   parameter N=0;
@@ -2828,10 +2828,11 @@ fn a_generated_defparam_replacing_its_own_loop_iteration_is_not_an_error() {
   end
 endmodule",
     );
-    // The references accept it. The value of `N` is not pinned: the
-    // statement is read on the first walk, which does not yet keep it inside
-    // its generate block as IEEE 1364-2005 §12.2.1 requires.
-    assert!(plan.diagnostics.is_empty(), "{}", plan.render_diagnostics());
+    assert_eq!(decimal(&plan, "top", "N"), "0");
+    assert_eq!(
+        plan.render_diagnostics(),
+        "top.sv:4:14: warning: ignoring defparam target `top.N` outside the hierarchy of `top.g[0]`\n"
+    );
 }
 
 #[test]
