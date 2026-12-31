@@ -17,7 +17,6 @@ use iapyx_syntax::SyntaxNode;
 
 use super::clocking::Binding;
 use super::decl::ConstantSite;
-use super::expr::AssignmentKind;
 use super::stmt::{
     foreach_dimensions, foreach_no_dimension, foreach_past_dimensions, EventOperand,
 };
@@ -239,7 +238,6 @@ enum Check {
     /// is written as a concatenation, which gives an unpacked array its
     /// elements (IEEE 1800 §10.10).
     Assignment {
-        kind: AssignmentKind,
         target: Typed,
         source: Option<Typed>,
         braces: bool,
@@ -498,7 +496,6 @@ impl Elaborator<'_> {
     pub(super) fn check_assignment_later(
         &mut self,
         ctx: Ctx,
-        kind: AssignmentKind,
         target: Typed,
         source: Option<Typed>,
         braces: bool,
@@ -509,7 +506,6 @@ impl Elaborator<'_> {
         self.check_later(
             ctx,
             Check::Assignment {
-                kind,
                 target,
                 source,
                 braces,
@@ -2084,7 +2080,6 @@ impl Elaborator<'_> {
     fn check(&mut self, check: Check) {
         match check {
             Check::Assignment {
-                kind,
                 target,
                 source,
                 braces,
@@ -2112,7 +2107,7 @@ impl Elaborator<'_> {
                     source => source,
                 };
                 if let Some(source) = source {
-                    self.compare_assigned(kind, &target, &source, loc, &value);
+                    self.compare_assigned(&target, &source, loc, &value);
                 }
             }
             Check::Edge { edge, expr, loc } => {

@@ -1305,9 +1305,9 @@ impl Elaborator<'_> {
         };
         if matches!(target, Typed::Awaited(_)) || matches!(source, Some(Typed::Awaited(_))) {
             let braces = self.is_concatenation(rhs);
-            self.check_assignment_later(ctx, kind, target, source, braces, value);
+            self.check_assignment_later(ctx, target, source, braces, value);
         } else if let Some(source) = source {
-            self.compare_assigned(kind, &target, &source, loc, value.text());
+            self.compare_assigned(&target, &source, loc, value.text());
         }
     }
 
@@ -1457,7 +1457,6 @@ impl Elaborator<'_> {
     /// from what is known of both.
     pub(super) fn compare_assigned(
         &mut self,
-        kind: AssignmentKind,
         target: &Typed,
         source: &Typed,
         loc: Loc,
@@ -1465,9 +1464,11 @@ impl Elaborator<'_> {
     ) {
         match (target, source) {
             (Typed::Known(target), Typed::Known(source)) => {
-                self.compare_assignment_types(kind, target, source, loc, value);
+                self.compare_assignment_types(target, source, loc, value);
             }
-            (Typed::Packed, Typed::Known(source)) if source.is_aggregate() => {
+            (Typed::Packed, Typed::Known(source))
+                if source.is_aggregate() || *source == DataType::String =>
+            {
                 self.error(
                     Code::Assignment,
                     loc,
@@ -1492,16 +1493,11 @@ impl Elaborator<'_> {
     /// Reports a value that is not assignment-compatible with its target.
     pub(super) fn compare_assignment_types(
         &mut self,
-        kind: AssignmentKind,
         target: &DataType,
         source: &DataType,
         loc: Loc,
         value: &str,
     ) {
-        // For nets only the aggregate cases are checked so far (#1385).
-        if kind == AssignmentKind::Net && !target.is_aggregate() && !source.is_aggregate() {
-            return;
-        }
         if target.incompatible_assignment_from(source) {
             self.error(
                 Code::Assignment,
