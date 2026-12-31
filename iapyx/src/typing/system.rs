@@ -19,7 +19,7 @@ use crate::format::{self, Argument};
 use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
 use crate::typing::expr::{integral_bits, real_of};
-use crate::typing::value::{convert_bits, Value};
+use crate::typing::value::{convert_bits, narrow_single, widen_single, Value};
 
 /// The type `$clog2`, `$bits` and the array query functions give: `int`.
 fn int(number: i128) -> Evaluated {
@@ -1728,7 +1728,12 @@ impl Evaluator<'_> {
         mut read: impl FnMut(&ast::Arg) -> Result<Evaluated, &'static str>,
     ) -> Result<Evaluated, Diagnostic> {
         let written_name = callee.name().unwrap_or_default();
-        BitQuery::validate_bare(callee, call, written_name)?;
+        // The `shortreal` conversions came with the type, in SystemVerilog.
+        if matches!(name, "shortrealtobits" | "bitstoshortreal") {
+            BitQuery::validate_call(callee, call, written_name)?;
+        } else {
+            BitQuery::validate_bare(callee, call, written_name)?;
+        }
         let range = call.map_or_else(
             || callee.syntax().text_range(),
             |call| call.syntax().text_range(),
@@ -1805,7 +1810,7 @@ impl Evaluator<'_> {
                         let real = bits
                             .resized(32, Sign::Unsigned)
                             .to_u128()
-                            .map(|raw| f64::from(f32::from_bits(raw as u32)));
+                            .map(|raw| widen_single(f32::from_bits(raw as u32)));
                         return Value::Real(real.unwrap_or(f64::NAN));
                     }
                     Value::Real(bitstoreal(&bits))
@@ -1826,7 +1831,7 @@ impl Evaluator<'_> {
                     .and_then(|value| value.convert_to(&DataType::shortreal()).as_real())
                     .map(|single| {
                         Value::Int(
-                            Vec4::from_u128(32, u128::from((single as f32).to_bits())),
+                            Vec4::from_u128(32, u128::from(narrow_single(single).to_bits())),
                             Sign::Unsigned,
                         )
                     }),

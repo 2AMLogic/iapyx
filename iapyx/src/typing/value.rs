@@ -466,12 +466,12 @@ impl Value {
             DataType::Real(RealType::Shortreal) => {
                 let rounded = match self {
                     Value::Int(bits, sign) => shortreal_of_bits(&bits_for_real(bits), *sign),
-                    Value::Real(real) => *real as f32,
+                    Value::Real(real) => narrow_single(*real),
                     Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => {
                         f32::NAN
                     }
                 };
-                Value::Real(f64::from(rounded))
+                Value::Real(widen_single(rounded))
             }
             DataType::Real(_) => Value::Real(self.as_real().unwrap_or(f64::NAN)),
             DataType::String => match self {
@@ -743,6 +743,36 @@ fn bits_for_real(bits: &Vec4) -> Cow<'_, Vec4> {
     } else {
         Cow::Owned(collapse_unknown(bits))
     }
+}
+
+/// A `shortreal` in the binary64 that holds its value. A NaN keeps its
+/// sign and its fraction, the bit that makes it signaling among them: the
+/// processor's conversion quiets one, and `$shortrealtobits` gives back the
+/// bits `$bitstoshortreal` was given (IEEE 1800-2017 §20.5).
+pub(crate) fn widen_single(single: f32) -> f64 {
+    if !single.is_nan() {
+        return f64::from(single);
+    }
+    let bits = u64::from(single.to_bits());
+    let sign = (bits >> 31) << 63;
+    let fraction = (bits & 0x007f_ffff) << 29;
+    f64::from_bits(sign | 0x7ff0_0000_0000_0000 | fraction)
+}
+
+/// The `shortreal` nearest a real, and for a NaN the inverse of
+/// [`widen_single`]. A NaN whose fraction has no bit a `shortreal` keeps
+/// becomes a quiet one, so that it stays a NaN.
+pub(crate) fn narrow_single(real: f64) -> f32 {
+    if !real.is_nan() {
+        return real as f32;
+    }
+    let bits = real.to_bits();
+    let sign = ((bits >> 63) as u32) << 31;
+    let fraction = match ((bits >> 29) as u32) & 0x007f_ffff {
+        0 => 0x0040_0000,
+        fraction => fraction,
+    };
+    f32::from_bits(sign | 0x7f80_0000 | fraction)
 }
 
 /// Round a known integer directly to binary32. Rounding via binary64 can lose

@@ -7283,7 +7283,7 @@ endmodule",
 
 #[test]
 fn shortrealtobits_rounds_an_integral_argument_once() {
-    // 2**55 + 2**32 + 1 is just above the midpoint of two `shortreal`
+    // 2**55 + 2**31 + 1 is just above the midpoint of two `shortreal`
     // values, and on it once it is rounded to a `real` (§6.12).
     let found = systemverilog(
         "module top;
@@ -7294,6 +7294,52 @@ endmodule",
     );
     assert!(found.diagnostics.is_empty(), "{}", found.render());
     object(&found, "top.once.ok");
+}
+
+#[test]
+fn a_shortreal_parameter_keeps_the_bits_bitstoshortreal_was_given() {
+    // A signaling NaN of each sign, a quiet one with a payload, a negative
+    // zero, the smallest subnormal and a negative infinity.
+    for bits in [
+        0x7f80_0001_u32,
+        0xffa5_5a5a,
+        0x7fc0_1234,
+        0x8000_0000,
+        0x0000_0001,
+        0xff80_0000,
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+  localparam shortreal S = $bitstoshortreal(32'h{bits:08x});
+  localparam shortreal T = S;
+  localparam B = $shortrealtobits(T);
+  if (B == 32'h{bits:08x}) begin : kept wire ok; end
+endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        object(&found, "top.kept.ok");
+    }
+}
+
+#[test]
+fn shortreal_conversions_require_systemverilog() {
+    for (name, argument) in [
+        ("$shortrealtobits", "1.5"),
+        ("$bitstoshortreal", "32'h3fc00000"),
+    ] {
+        let text = format!("module top; localparam Q = {name}({argument}); endmodule");
+        let verilog = plain(&text);
+        let [diagnostic] = verilog.diagnostics.as_slice() else {
+            panic!("{name}: {}", verilog.render());
+        };
+        assert!(diagnostic.message.contains("requires SystemVerilog"));
+        assert_eq!(
+            verilog.design.sources().text(diagnostic.loc.unwrap()),
+            Some(name)
+        );
+        let sv = systemverilog(&text);
+        assert!(sv.diagnostics.is_empty(), "{}", sv.render());
+    }
 }
 
 #[test]
