@@ -1128,16 +1128,7 @@ impl Elaborator<'_> {
     /// array takes (IEEE 1800 §7.6). A chain of selects is read from its
     /// name outwards, without a frame per select.
     pub(crate) fn stored_type(&self, expr: ExprId) -> Option<DataType> {
-        let mut selects = Vec::new();
-        let mut base = expr;
-        while let ExprKind::Select {
-            base: inner,
-            select,
-        } = &self.design().expr(base).kind
-        {
-            selects.push(select);
-            base = *inner;
-        }
+        let (base, selects) = self.base_and_selects(expr);
         let mut stored = match &self.design().expr(base).kind {
             // A clockvar has the type of the expression its block samples
             // or drives.
@@ -1153,10 +1144,25 @@ impl Elaborator<'_> {
             } => Some(self.object_type(self.function_result(*id)?)),
             _ => None,
         };
-        for select in selects.into_iter().rev() {
+        for select in selects {
             stored = self.selected_type(stored?, select);
         }
         stored
+    }
+
+    /// The unselected expression and its selects, from the base outwards.
+    fn base_and_selects(&self, expr: ExprId) -> (ExprId, impl Iterator<Item = &Select>) {
+        let mut selects = Vec::new();
+        let mut base = expr;
+        while let ExprKind::Select {
+            base: inner,
+            select,
+        } = &self.design().expr(base).kind
+        {
+            selects.push(select);
+            base = *inner;
+        }
+        (base, selects.into_iter().rev())
     }
 
     /// The type a select of a value of the unpacked array type `stored`
@@ -1250,14 +1256,8 @@ impl Elaborator<'_> {
         {
             return;
         }
-        // The type of a hierarchical name, or of a select of one, is known
-        // when the name is resolved.
-        let target = match self.stored_type(lhs) {
-            Some(DataType::Error) => return,
-            Some(ty) => Typed::Known(ty),
-            None if self.awaits_type(lhs) => Typed::Awaited(lhs),
-            None if self.is_packed_lvalue(lhs) => Typed::Packed,
-            None => return,
+        let Some(target) = self.assignment_target_type(lhs) else {
+            return;
         };
         let loc = self.loc(value);
         // The braces give the elements of an unpacked array (§10.10), which
@@ -1307,11 +1307,18 @@ impl Elaborator<'_> {
         } else {
             source.map(Typed::Known)
         };
-        if matches!(target, Typed::Awaited(_)) || matches!(source, Some(Typed::Awaited(_))) {
+        let retype = match source {
+            None => self.retype_later(ctx, rhs, value),
+            Some(_) => None,
+        };
+        if matches!(target, Typed::Awaited(_))
+            || matches!(source, Some(Typed::Awaited(_)))
+            || retype.is_some()
+        {
             let braces = self.is_concatenation(rhs);
-            self.check_assignment_later(ctx, kind, target, source, braces, value);
+            self.check_assignment_later(ctx, target, source, braces, value, retype);
         } else if let Some(source) = source {
-            self.compare_assigned(kind, &target, &source, loc, value.text());
+            self.compare_assigned(&target, &source, loc, value.text());
         }
     }
 
@@ -1429,39 +1436,54 @@ impl Elaborator<'_> {
         false
     }
 
-    /// Whether a target with no stored type is known to be packed: a
-    /// concatenation, or a select that reaches into a packed value.
-    pub(super) fn is_packed_lvalue(&self, expr: ExprId) -> bool {
-        let mut selects = Vec::new();
-        let mut base = expr;
-        while let ExprKind::Select {
-            base: inner,
-            select,
-        } = &self.design().expr(base).kind
-        {
-            selects.push(select);
-            base = *inner;
-        }
-        if selects.is_empty() {
-            return matches!(self.design().expr(base).kind, ExprKind::Concat(_));
-        }
-        let Some(mut ty) = self.stored_type(base) else {
-            return false;
+    /// The target type used for assignment compatibility. A concatenation of
+    /// integral operands is packed, and a string operand makes it a string
+    /// (IEEE 1800 §6.16, §11.4.12). A hierarchical operand can decide which
+    /// rule applies only after its name resolves.
+    pub(super) fn assignment_target_type(&self, expr: ExprId) -> Option<Typed> {
+        let (base, selects) = self.base_and_selects(expr);
+        let mut target = match &self.design().expr(base).kind {
+            ExprKind::Concat(parts) => {
+                let mut joined = Typed::Packed;
+                for &part in parts.iter() {
+                    match self.assignment_target_type(part) {
+                        Some(Typed::Known(DataType::String)) => {
+                            joined = Typed::Known(DataType::String);
+                        }
+                        Some(Typed::Awaited(_)) => return Some(Typed::Awaited(expr)),
+                        // Nothing says what a name that leads nowhere would
+                        // have made the braces.
+                        None | Some(Typed::Unknown) => return Some(Typed::Unknown),
+                        // Braces around any other operand stay packed, so
+                        // that the value is still queried and compared.
+                        Some(Typed::Known(ty)) if ty.is_aggregate() => {
+                            return Some(Typed::Packed);
+                        }
+                        _ => {}
+                    }
+                }
+                joined
+            }
+            _ if self.is_reference(base) => return Some(Typed::Awaited(expr)),
+            _ => Typed::Known(self.stored_type(base)?),
         };
-        for select in selects.into_iter().rev() {
-            ty = match (&ty, select) {
-                (DataType::Array(array), Select::Bit(_)) => array.element_type(),
-                _ => break,
+        for select in selects {
+            let Typed::Known(ty) = target else { break };
+            target = match ty {
+                DataType::Array(array) if matches!(select, Select::Bit(_)) => {
+                    Typed::Known(array.element_type())
+                }
+                ty if !ty.is_aggregate() => Typed::Packed,
+                ty => Typed::Known(self.selected_type(ty, select)?),
             };
         }
-        !ty.is_aggregate()
+        (!matches!(target, Typed::Known(DataType::Error))).then_some(target)
     }
 
     /// Reports a value that is not assignment-compatible with its target,
     /// from what is known of both.
     pub(super) fn compare_assigned(
         &mut self,
-        kind: AssignmentKind,
         target: &Typed,
         source: &Typed,
         loc: Loc,
@@ -1469,9 +1491,11 @@ impl Elaborator<'_> {
     ) {
         match (target, source) {
             (Typed::Known(target), Typed::Known(source)) => {
-                self.compare_assignment_types(kind, target, source, loc, value);
+                self.compare_assignment_types(target, source, loc, value);
             }
-            (Typed::Packed, Typed::Known(source)) if source.is_aggregate() => {
+            (Typed::Packed, Typed::Known(source))
+                if source.is_aggregate() || *source == DataType::String =>
+            {
                 self.error(
                     Code::Assignment,
                     loc,
@@ -1496,14 +1520,13 @@ impl Elaborator<'_> {
     /// Reports a value that is not assignment-compatible with its target.
     pub(super) fn compare_assignment_types(
         &mut self,
-        kind: AssignmentKind,
         target: &DataType,
         source: &DataType,
         loc: Loc,
         value: &str,
     ) {
-        // For nets only the aggregate cases are checked so far (#1385).
-        if kind == AssignmentKind::Net && !target.is_aggregate() && !source.is_aggregate() {
+        // Lowering has already refused a call that returns no value.
+        if *source == DataType::Void && self.reported_in_apart_from_selects(loc) {
             return;
         }
         if target.incompatible_assignment_from(source) {

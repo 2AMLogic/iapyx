@@ -18,7 +18,6 @@ use iapyx_syntax::SyntaxNode;
 
 use super::clocking::Binding;
 use super::decl::ConstantSite;
-use super::expr::AssignmentKind;
 use super::stmt::{
     foreach_dimensions, foreach_no_dimension, foreach_past_dimensions, EventOperand,
 };
@@ -232,6 +231,18 @@ pub(super) enum Typed {
     Packed,
     /// A value an operator gives, of a type that is not known.
     Operator,
+    /// Braces around a part of no known type: nothing is compared with it.
+    Unknown,
+}
+
+/// A value whose type could not be read where it was lowered, because a
+/// hierarchical name inside it had yet to resolve.
+#[derive(Clone, Debug)]
+pub(super) struct Retype {
+    ctx: Ctx,
+    value: SyntaxNode,
+    /// The references inside the value, by their indices in `met`.
+    references: Vec<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -240,12 +251,13 @@ enum Check {
     /// is written as a concatenation, which gives an unpacked array its
     /// elements (IEEE 1800 §10.10).
     Assignment {
-        kind: AssignmentKind,
         target: Typed,
         source: Option<Typed>,
         braces: bool,
         loc: Loc,
         value: String,
+        /// Reads the type of the value again, where `source` has none.
+        retype: Option<Retype>,
     },
     /// An edge is detected on an integral expression.
     Edge { edge: Edge, expr: ExprId, loc: Loc },
@@ -502,26 +514,47 @@ impl Elaborator<'_> {
         }
     }
 
+    /// What it takes to type `value`, lowered as `expr`, once the names
+    /// inside it are resolved; `None` where it holds no such name.
+    pub(super) fn retype_later(
+        &self,
+        ctx: Ctx,
+        expr: ExprId,
+        value: &SyntaxNode,
+    ) -> Option<Retype> {
+        let mut references = Vec::new();
+        let mut pending = vec![expr];
+        while let Some(expr) = pending.pop() {
+            references.extend(self.references.by_expr.get(&expr).copied());
+            pending.extend(self.design().expr(expr).operands());
+        }
+        (!references.is_empty()).then(|| Retype {
+            ctx,
+            value: value.clone(),
+            references,
+        })
+    }
+
     pub(super) fn check_assignment_later(
         &mut self,
         ctx: Ctx,
-        kind: AssignmentKind,
         target: Typed,
         source: Option<Typed>,
         braces: bool,
         value: &SyntaxNode,
+        retype: Option<Retype>,
     ) {
         let loc = self.loc(value);
         let value = value.text().to_owned();
         self.check_later(
             ctx,
             Check::Assignment {
-                kind,
                 target,
                 source,
                 braces,
                 loc,
                 value,
+                retype,
             },
         );
     }
@@ -1039,7 +1072,9 @@ impl Elaborator<'_> {
             }
         }
         for (scope, held, check) in checks {
-            self.in_scope_of(&tree, scope, held, |elaborator| elaborator.check(check));
+            self.in_scope_of(&tree, scope, held, |elaborator| {
+                elaborator.check(check, &met)
+            });
         }
     }
 
@@ -2043,22 +2078,23 @@ impl Elaborator<'_> {
 
     // ---- the checks that waited -----------------------------------------
 
-    fn check(&mut self, check: Check) {
+    fn check(&mut self, check: Check, met: &[Reference]) {
         match check {
             Check::Assignment {
-                kind,
                 target,
                 source,
                 braces,
                 loc,
                 value,
+                retype,
             } => {
                 let target = match target {
-                    Typed::Awaited(expr) => match self.stored_type(expr) {
-                        Some(ty) => Typed::Known(ty),
-                        None if self.is_packed_lvalue(expr) => Typed::Packed,
-                        None => return,
-                    },
+                    Typed::Awaited(expr) => {
+                        let Some(target) = self.assignment_target_type(expr) else {
+                            return;
+                        };
+                        target
+                    }
                     target => target,
                 };
                 if matches!(target, Typed::Known(DataType::Array(_))) && braces {
@@ -2073,8 +2109,9 @@ impl Elaborator<'_> {
                     Some(Typed::Awaited(expr)) => self.stored_type(expr).map(Typed::Known),
                     source => source,
                 };
+                let source = source.or_else(|| self.retyped(&retype?, met).map(Typed::Known));
                 if let Some(source) = source {
-                    self.compare_assigned(kind, &target, &source, loc, &value);
+                    self.compare_assigned(&target, &source, loc, &value);
                 }
             }
             Check::Edge { edge, expr, loc } => {
@@ -2114,6 +2151,39 @@ impl Elaborator<'_> {
                 waiting,
             } => self.check_foreach(stmt, array, array_loc, &path, &waiting),
         }
+    }
+
+    /// The type of a value, read with what each hierarchical name inside it
+    /// turned out to hold. A name that leads nowhere leaves it unknown.
+    fn retyped(&self, retype: &Retype, met: &[Reference]) -> Option<DataType> {
+        let Retype {
+            ctx,
+            ref value,
+            ref references,
+        } = *retype;
+        let hierarchical: Vec<_> = references
+            .iter()
+            .filter_map(|&index| self.resolved_reference_type(&met[index]))
+            .collect();
+        let loc = self.loc(value);
+        let site = plan::Site {
+            reference: Some(loc),
+            in_specparam: true,
+            declaration: &|name| self.procedural_declaration(ctx, name, loc),
+        };
+        let lowered = plan::Lowered {
+            hierarchical: &hierarchical,
+            ..self.lowered()
+        };
+        plan::query_expression_resolved(
+            self.hierarchy,
+            ctx.plan_scope,
+            site,
+            lowered,
+            |evaluator| evaluator.type_of(value),
+        )
+        .ok()
+        .filter(|ty| *ty != DataType::Error)
     }
 
     /// A `foreach` over an array named through a hierarchy, `foreach

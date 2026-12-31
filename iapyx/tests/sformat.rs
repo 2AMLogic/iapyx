@@ -368,7 +368,6 @@ fn sformatf_of_a_variable_elaborates_where_no_constant_is_required() {
   int v;
   string s, r;
   logic [63:0] w;
-  wire [23:0] n = $sformatf("%0d", v);
   initial begin
     s = $sformatf("%0d %s", v, r);
     $sformat(w, r, v);
@@ -382,4 +381,25 @@ endmodule
 "#,
     );
     assert!(!found.has_errors(), "{}", found.render());
+}
+
+/// The result of `$sformatf` is a `string`, which a packed net does not take
+/// without a cast (IEEE 1800 §6.16, §21.3.3).
+#[test]
+fn sformatf_assigned_to_a_packed_net_is_refused() {
+    let found = systemverilog(
+        r#"module top;
+  int v;
+  wire [23:0] n = $sformatf("%0d", v);
+endmodule
+"#,
+    );
+    let [diagnostic] = &found.diagnostics[..] else {
+        panic!("{}", found.render());
+    };
+    assert_eq!(diagnostic.code, iapyx::design::Code::Assignment);
+    assert_eq!(
+        found.design.sources().text(diagnostic.loc.unwrap()),
+        Some(r#"$sformatf("%0d", v)"#)
+    );
 }
