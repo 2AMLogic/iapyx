@@ -2192,6 +2192,75 @@ fn case_equality_of_strings_matches_verilator() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+/// Unpacked arrays and structs for the streams taken from them.
+const STREAM_OPERANDS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "typedef struct { byte a; logic [3:0] b[2]; } row_t; \
+        localparam byte UP[2] = '{8'h12, 8'h34}; localparam byte DOWN[1:0] = '{8'h56, 8'h78}; \
+        localparam logic [3:0] GRID[2][2] = '{'{1, 2}, '{3, 4}}; \
+        localparam row_t ROW = '{8'hab, '{4'hc, 4'hd}};",
+    functions: "",
+};
+
+/// Verilator 5.054 folds no stream of an unpacked operand into a constant
+/// (`Unknown node type in emitInitializerBody`), so it reads the streams
+/// from variables at run time.
+#[test]
+fn streams_of_unpacked_operands_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 rejects a streaming concatenation",
+    ) {
+        return;
+    }
+    let cases = cases_of(&[
+        "{>>{UP}}",
+        "{>>{DOWN}}",
+        "{<<byte{UP}}",
+        "{<<4{DOWN}}",
+        "{>>{GRID}}",
+        "{>>{ROW}}",
+        "{<<4{ROW}}",
+    ]);
+    let source = module(&STREAM_OPERANDS, &cases);
+    let (scope, expressions, reported) = read_module(&source, STREAM_OPERANDS.language);
+    assert!(reported.is_empty(), "{reported:?}");
+    let mut runtime = String::from(
+        "module top; typedef struct { byte a; logic [3:0] b[2]; } row_t; \
+         byte UP[2] = '{8'h12, 8'h34}; byte DOWN[1:0] = '{8'h56, 8'h78}; \
+         logic [3:0] GRID[2][2] = '{'{1, 2}, '{3, 4}}; \
+         row_t ROW = '{8'hab, '{4'hc, 4'hd}};\n",
+    );
+    for case in &cases {
+        runtime.push_str(&format!("logic [15:0] R{};\n", case.id));
+    }
+    runtime.push_str("initial begin\n#1;\n");
+    for case in &cases {
+        let Case { id, text } = case;
+        runtime.push_str(&format!("R{id} = {text}; $display(\"{id} %b\", R{id});\n"));
+    }
+    runtime.push_str("$finish;\nend\nendmodule\n");
+    let dir = Scratch::new("iapyx-typing-differential", "stream-unpacked");
+    let seen = parse_output(&run_verilator(&dir, "stream_unpacked", &runtime));
+    for case in &cases {
+        let mut diagnostics = Diagnostics::new();
+        let own = expected(
+            &mut Evaluator::new(&scope, &mut diagnostics),
+            &expressions,
+            case,
+        )
+        .unwrap_or_else(|| panic!("{}: {:?}", case.text, diagnostics.messages()));
+        let mut fields = own.split_whitespace();
+        assert_eq!(fields.next(), Some("16"), "{}", case.text);
+        let bits = fields.nth(1).expect("the bits");
+        assert_eq!(bits, seen[&case.id], "{}", case.text);
+    }
+    eprintln!(
+        "streams of unpacked operands: {} comparisons with Verilator",
+        cases.len()
+    );
+}
+
 #[test]
 fn equality_of_unpacked_values_match_verilator() {
     if !have_reference(

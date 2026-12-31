@@ -152,8 +152,8 @@ const PROBES: [Probe; 15] = [
     },
     Probe {
         section: "§11.4.14",
-        construct: "nonintegral bit-stream operand",
-        source: "localparam byte A[2] = '{1, 2}; localparam P = {<< byte {A}};",
+        construct: "dynamically sized bit-stream operand",
+        source: "localparam string S = \"ab\"; localparam P = {<< byte {S}};",
     },
     Probe {
         section: "§11.4.14",

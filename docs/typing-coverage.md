@@ -1656,21 +1656,26 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **Rules**
 
-- A constant streaming concatenation packs integral operands in source order. `>>` preserves their bit order. `<<` reverses the blocks and preserves the bits within each block, including a short final block (§11.4.14.2).
+- A constant streaming concatenation packs its operands in source order. An unpacked array of a fixed size gives its elements from the left bound on, and an unpacked struct its members in the order declared, each taken apart in turn (§11.4.14.1). `>>` preserves their bit order. `<<` reverses the blocks and preserves the bits within each block, including a short final block (§11.4.14.2).
+- Verilator 5.054 reads a stream of an unpacked operand at run time and faults where one is the value of a constant (`Unknown node type in emitInitializerBody`); Icarus Verilog 13.0 is not compared.
 - The default block size is one bit. An explicit size is a positive constant integral expression or the width in bits of a simple type. A typedef or type parameter can name a packed type, a real type, or an unpacked aggregate with a fixed width.
 
 **What is not done**
 
-- A `nonintegral bit-stream operand`, including strings and unpacked arrays, and the `with` range of a stream expression.
+- A `dynamically sized bit-stream operand`: a string, a dynamic array, a queue or an associative array, or an aggregate that holds one; and the `with` range of a stream expression.
 
 **Implemented by**
 
 - `streaming`
 - `stream_slice_size`
+- `stream_parts`
 
 **Tests**
 
 - `tests/typing_sv.rs::streaming_concatenation`
+- `tests/typing_sv.rs::streaming_takes_fixed_size_unpacked_aggregates_apart`
+- `tests/typing_sv.rs::streaming_operands_that_are_not_read_are_reported_at_the_operand`
+- `tests/typing_differential.rs::streams_of_unpacked_operands_match_verilator`
 - `tests/typing_sv.rs::streaming_slice_sizes_use_the_bits_of_a_type`
 - `tests/typing_sv.rs::invalid_streaming_slice_sizes_are_reported_at_the_size`
 - `tests/elaboration.rs::streaming_uses_the_slice_type_of_each_instance`

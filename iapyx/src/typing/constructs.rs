@@ -682,36 +682,52 @@ impl Evaluator<'_> {
                 "a `with` clause of a streaming concatenation",
             );
         }
-        let mut stream = Vec4::zero(0);
+        let mut parts: Vec<Vec4> = Vec::new();
+        let mut total = 0u128;
         for expression in streaming.expressions() {
             let evaluated = self.value_of_node(&expression, SELF, want);
             if evaluated.ty == DataType::Error {
                 return Self::poison();
             }
-            let Some(width) = evaluated.ty.bit_width() else {
-                if super::system::is_bit_stream(&evaluated.ty) {
-                    return self.unsupported(
-                        expression.text_range(),
-                        "a nonintegral bit-stream operand of a streaming concatenation",
-                    );
+            // An integral operand is one part. An unpacked array or struct
+            // of a fixed width is the parts of its elements, from the left
+            // bound, and of its members, in the order declared (§11.4.14.1).
+            let integral = evaluated.ty.bit_width();
+            let width = match integral {
+                Some(width) => u128::from(width),
+                None if super::system::is_bit_stream(&evaluated.ty) => {
+                    let Some(width) = stream_slice_bits(&evaluated.ty) else {
+                        return self.unsupported(
+                            expression.text_range(),
+                            "a dynamically sized bit-stream operand of a streaming concatenation",
+                        );
+                    };
+                    width
                 }
-                return self.error(expression.text_range(), format!(
-                    "an operand of a streaming concatenation must have a bit-stream type, and this is `{}`",
-                    evaluated.ty
-                ));
+                None => {
+                    return self.error(expression.text_range(), format!(
+                        "an operand of a streaming concatenation must have a bit-stream type, and this is `{}`",
+                        evaluated.ty
+                    ))
+                }
             };
-            let part = integral_bits(
-                &evaluated
-                    .value
-                    .unwrap_or(Value::unknown(width, Sign::Unsigned)),
-            )
-            .unwrap_or_else(|| Vec4::unknown(width));
-            stream = Vec4::concat(&[&stream, &part]);
+            // Refused before the bits of a wide aggregate are built.
+            total = total.saturating_add(width);
+            if total > u128::from(MAX_WIDTH) {
+                return self.error(node.text_range(), "the streaming concatenation is too wide");
+            }
+            let bits = evaluated.value.as_ref().and_then(|value| match integral {
+                Some(_) => integral_bits(value).map(|bits| vec![bits]),
+                None => super::system::stream_parts(value),
+            });
+            match bits {
+                Some(bits) => parts.extend(bits),
+                None => parts.push(Vec4::unknown(width as u32)),
+            }
         }
+        let references: Vec<&Vec4> = parts.iter().collect();
+        let stream = Vec4::concat(&references);
         let total = stream.width();
-        let Ok(_) = checked_width(total, "the streaming concatenation") else {
-            return self.error(node.text_range(), "the streaming concatenation is too wide");
-        };
         // `>>` keeps the order of the slices, so the stream is the result. `<<`
         // takes slices from the right: the first is the least significant, and
         // the last, the most significant, is short when the width is not a
