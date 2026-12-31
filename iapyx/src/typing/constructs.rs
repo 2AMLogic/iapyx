@@ -1082,10 +1082,8 @@ impl Evaluator<'_> {
         if let Err(reported) = self.type_keyed_slots(node, &mut keyed, want, |_| element) {
             return reported;
         }
-        // A default can initialize a whole element by assignment conversion,
-        // including a packed value or an unpacked row with different bounds;
-        // one that does not, and a type key that matches no element as a
-        // whole, reach into the element part by part.
+        // A default that does not take the element as a whole, and a type
+        // key that matches no whole element, reach into it part by part.
         let at = &element;
         let (missing, reached) = match self.fill_from_keys(
             node,
@@ -1107,7 +1105,6 @@ impl Evaluator<'_> {
             Err(reported) => return reported,
         };
         let mut values = keyed.values;
-        let mut bits = keyed.bits;
         if let Some(item) = keyed.default {
             // A default that reached into the elements was typed as it was
             // applied; nothing else is read for it when no element is left.
@@ -1123,8 +1120,7 @@ impl Evaluator<'_> {
                 }
             };
             if let Some(value) = value {
-                bits += value.unaccounted_bits_of(element, keyed.declared) * missing.len() as u128;
-                if let Err(message) = checked_total(bits, "the constant") {
+                if let Err(message) = keyed.budget.charge_slot(element, &value, missing.len()) {
                     return self.error(node.text_range(), message);
                 }
                 for position in missing {
@@ -1319,19 +1315,22 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Result<Option<Value>, Evaluated> {
         let default = self.pattern_fallback(item, element.has_pattern_subparts())?;
+        let mut budget = PatternBudget {
+            bits: *bits,
+            declared: false,
+            parts: 0,
+        };
         let mut keys = Keys {
             typed: &[],
             default,
-            bits: *bits,
-            declared: false,
+            budget: &mut budget,
             cache: &mut EntryCache::default(),
-            // A value that is not asked for stores no element.
-            unstored: !want,
-            parts: 0,
+            count_parts: element.has_variable_size_array(),
+            defaulted: false,
         };
         match self.filled_from_keys(node, element, &mut keys, accepts_array_default, want)? {
             Filled::Given(value) => {
-                *bits = keys.bits;
+                *bits = budget.bits;
                 Ok(value)
             }
             Filled::Missing => Err(self.error(
@@ -1505,11 +1504,9 @@ impl Evaluator<'_> {
             Err(reported) => return reported,
         };
         let mut members = keyed.values;
-        let mut bits = keyed.bits;
         if let Some(item) = keyed.default {
             // Members of one type read the default once, and each of them
-            // takes its value; the bytes of every string are counted before
-            // any is copied.
+            // takes its value. Charge all copies before making any of them.
             let mut groups: Vec<(&DataType, Vec<usize>)> = Vec::new();
             for index in &missing {
                 let ty = &record.members[*index].ty;
@@ -1528,16 +1525,14 @@ impl Evaluator<'_> {
             for (ty, indices) in &groups {
                 match keyed.cache.read(self, item, ty, ty, want) {
                     Ok(Some(value)) => {
-                        bits +=
-                            value.unaccounted_bits_of(ty, keyed.declared) * indices.len() as u128;
+                        if let Err(message) = keyed.budget.charge_slot(ty, &value, indices.len()) {
+                            return self.error(node.text_range(), message);
+                        }
                         given.push((indices, value));
                     }
                     Ok(None) => {}
                     Err(reported) => return reported,
                 }
-            }
-            if let Err(message) = checked_total(bits, "the constant") {
-                return self.error(node.text_range(), message);
             }
             for (indices, value) in given {
                 for index in indices {
@@ -1586,9 +1581,11 @@ impl Evaluator<'_> {
             typed: Vec::new(),
             cache: EntryCache::default(),
             target: target.clone(),
-            bits,
-            // The declared width already reserves one byte for each string.
-            declared: declared_bits.is_some(),
+            budget: PatternBudget {
+                bits,
+                declared: declared_bits.is_some(),
+                parts: 0,
+            },
         };
         for item in items {
             match key_of(item) {
@@ -1618,10 +1615,10 @@ impl Evaluator<'_> {
                     }
                     keyed.named[slot] = true;
                     if let Some(value) = evaluated.value {
-                        keyed.bits += value.unaccounted_bits_of(ty, keyed.declared);
-                        if let Err(message) = checked_total(keyed.bits, "the constant") {
-                            return Err(self.error(node.text_range(), message));
-                        }
+                        keyed
+                            .budget
+                            .charge_slot(ty, &value, 1)
+                            .map_err(|message| self.error(node.text_range(), message))?;
                         keyed.values[slot] = Some(value);
                     }
                 }
@@ -1681,27 +1678,16 @@ impl Evaluator<'_> {
                 continue;
             }
             keyed.cache.read(self, item, ty, ty, want)?;
-            // Copies of an empty array take no bits, so they are counted
-            // apart from the width.
-            let mut parts = 0;
             for slot in of_type {
                 keyed.named[slot] = true;
                 let destination = slot_type(slot);
                 let Some(value) = keyed.cache.read(self, item, ty, destination, want)? else {
                     continue;
                 };
-                if destination.variable_size_slots() > 0 {
-                    parts += value.allocated_parts();
-                    if parts > u128::from(MAX_WIDTH) {
-                        return Err(
-                            self.error(node.text_range(), "the array has too many elements")
-                        );
-                    }
-                }
-                keyed.bits += value.unaccounted_bits_of(destination, keyed.declared);
-                if let Err(message) = checked_total(keyed.bits, "the constant") {
-                    return Err(self.error(node.text_range(), message));
-                }
+                keyed
+                    .budget
+                    .charge_slot(destination, &value, 1)
+                    .map_err(|message| self.error(node.text_range(), message))?;
                 keyed.values[slot] = Some(value);
             }
         }
@@ -1764,23 +1750,11 @@ impl Evaluator<'_> {
         let mut keys = Keys {
             typed: &keyed.typed,
             default,
-            bits: keyed.bits,
-            declared: keyed.declared,
+            budget: &mut keyed.budget,
             cache: &mut keyed.cache,
-            // A value that is not asked for stores no element.
-            unstored: !want,
-            parts: 0,
+            count_parts: false,
+            defaulted: false,
         };
-        // What the slots already given hold counts toward the same limit as
-        // what is filled here.
-        keys.parts = keyed
-            .values
-            .iter()
-            .enumerate()
-            .filter(|&(slot, _)| of_slot(slot).0.variable_size_slots() > 0)
-            .filter_map(|(_, value)| value.as_ref())
-            .map(Value::allocated_parts)
-            .sum();
         let mut rest = Vec::new();
         let mut filled = Vec::new();
         for &slot in &missing {
@@ -1790,6 +1764,7 @@ impl Evaluator<'_> {
                 rest.push(slot);
                 continue;
             }
+            keys.count_parts = ty.has_variable_size_array();
             match self.filled_from_keys(node, ty, &mut keys, accepts_default, want) {
                 Err(reported) => return Err(reported),
                 Ok(Filled::Missing) => {
@@ -1808,7 +1783,6 @@ impl Evaluator<'_> {
                 Ok(Filled::Given(value)) => filled.push((slot, value)),
             }
         }
-        keyed.bits = keys.bits;
         let reached = !filled.is_empty();
         if want {
             for (slot, value) in filled {
@@ -1844,14 +1818,66 @@ impl Evaluator<'_> {
             ));
         }
         if ty.has_pattern_subparts() && !keys.takes_whole(ty, accepts_default) {
-            return self.fill_parts(node, ty, keys, want);
+            // A recursively assembled value occupies one slot in addition
+            // to its children. Packed parts become a single integral value.
+            if want && keys.count_parts {
+                keys.budget
+                    .retain(1)
+                    .map_err(|message| self.error(node.text_range(), message))?;
+            }
+            let count_parts = keys.count_parts;
+            keys.count_parts &= !ty.is_integral();
+            let result = self.fill_parts(node, ty, keys, want);
+            keys.count_parts = count_parts;
+            return result;
         }
         match keys.default {
-            Fallback::Whole(item) | Fallback::Typed(item, _) => Ok(Filled::Given(
-                self.read_entry(node, item, ty, ty, keys, want)?,
-            )),
+            Fallback::Whole(item) | Fallback::Typed(item, _) => {
+                keys.defaulted = true;
+                Ok(Filled::Given(
+                    self.read_entry(node, item, ty, ty, keys, want)?,
+                ))
+            }
             Fallback::None => Ok(Filled::Missing),
         }
+    }
+
+    /// The value of an associative array the `default` of a pattern reaches
+    /// (IEEE 1800-2017 §10.9.1, §7.9.11): as `'{default: v}` written for it,
+    /// no entry, and what the pattern gives an element is what a read of a
+    /// key without an entry takes. Where the type keys alone give the element
+    /// its value, the array has no such value of its own.
+    fn fill_associative(
+        &mut self,
+        node: &SyntaxNode,
+        element: &DataType,
+        keys: &mut Keys<'_, '_>,
+        want: bool,
+    ) -> Result<Filled, Evaluated> {
+        // Whether the value is kept is known only once the element has been
+        // matched, so it is first checked without being evaluated or charged.
+        let outer = std::mem::replace(&mut keys.defaulted, false);
+        let checked = self.filled_from_keys(node, element, keys, accepts_array_default, false)?;
+        let defaulted = keys.defaulted;
+        keys.defaulted |= outer;
+        if matches!(checked, Filled::Missing) {
+            return Ok(Filled::Missing);
+        }
+        let mut value = None;
+        if want && defaulted {
+            // The declared width of the target holds no bit of an associative
+            // array, so the value of its `default` is charged as it is read.
+            let declared = std::mem::replace(&mut keys.budget.declared, false);
+            let filled = self.filled_from_keys(node, element, keys, accepts_array_default, true)?;
+            keys.budget.declared = declared;
+            let Filled::Given(filled) = filled else {
+                return Ok(Filled::Missing);
+            };
+            value = filled;
+        }
+        Ok(Filled::Given(
+            want.then(|| Value::Assoc(Vec::new(), value.map(Box::new))),
+        ))
     }
 
     /// The value of a type with pattern subparts, part by part, each part
@@ -1874,9 +1900,6 @@ impl Evaluator<'_> {
                     Filled::Missing => return Ok(Filled::Missing),
                 }
             }
-            if want && ty.variable_size_slots() > 0 {
-                self.retain(node, keys, 1)?;
-            }
             let value = if record.packed {
                 want.then(|| packed_parts(parts, record.sign, record.width()))
             } else {
@@ -1890,7 +1913,7 @@ impl Evaluator<'_> {
                     // Every element is held, so the count is bounded as the
                     // bits of a constant are. Where none is stored, the
                     // elements share one type, and one stands for all.
-                    let Some(count) = (if keys.unstored {
+                    let Some(count) = (if !want {
                         Some(1)
                     } else {
                         range
@@ -1907,7 +1930,6 @@ impl Evaluator<'_> {
                 Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
                     // The result is empty. Check the element type without
                     // evaluating the entry or charging a copy to the constant.
-                    let unstored = std::mem::replace(&mut keys.unstored, true);
                     let checked = self.filled_from_keys(
                         node,
                         &array.element_type(),
@@ -1915,21 +1937,15 @@ impl Evaluator<'_> {
                         accepts_array_default,
                         false,
                     )?;
-                    keys.unstored = unstored;
-                    if want && matches!(checked, Filled::Given(_)) {
-                        self.retain(node, keys, 1)?;
-                    }
                     return Ok(match checked {
                         Filled::Given(_) => Filled::Given(want.then(|| Value::Array(Vec::new()))),
                         Filled::Missing => Filled::Missing,
                     });
                 }
-                Some(ArrayDimension::Any | ArrayDimension::Associative(_)) | None => {
-                    return Err(self.unsupported(
-                        node.text_range(),
-                        "an assignment pattern for an associative array",
-                    ));
+                Some(ArrayDimension::Any | ArrayDimension::Associative(_)) => {
+                    return self.fill_associative(node, &array.element_type(), keys, want);
                 }
+                None => return Ok(Filled::Missing),
             },
             DataType::Vector(vector) => (vector.row(), vector.dims[0].width() as usize),
             DataType::PackedArray(array) if !array.dims.is_empty() => {
@@ -1942,9 +1958,6 @@ impl Evaluator<'_> {
                 Filled::Given(value) => parts.push(value),
                 Filled::Missing => return Ok(Filled::Missing),
             }
-        }
-        if want && ty.variable_size_slots() > 0 {
-            self.retain(node, keys, 1)?;
         }
         let value = match ty {
             DataType::Array(_) => want.then(|| Value::Array(parts.into_iter().flatten().collect())),
@@ -1975,31 +1988,11 @@ impl Evaluator<'_> {
     ) -> Result<Option<Value>, Evaluated> {
         let value = keys.cache.read(self, item, ty, destination, want)?;
         if let Some(value) = &value {
-            if destination.variable_size_slots() > 0 {
-                self.retain(node, keys, value.allocated_parts())?;
-            }
-            keys.bits += value.unaccounted_bits_of(destination, keys.declared);
-            if let Err(message) = checked_total(keys.bits, "the constant") {
-                return Err(self.error(node.text_range(), message));
-            }
+            keys.budget
+                .charge(destination, value, 1, keys.count_parts)
+                .map_err(|message| self.error(node.text_range(), message))?;
         }
         Ok(value)
-    }
-
-    /// Counts `parts` more values held by a result with dynamic arrays or
-    /// queues in it. An empty one takes no bits, so the width of the
-    /// constant does not bound how many are held.
-    fn retain(
-        &mut self,
-        node: &SyntaxNode,
-        keys: &mut Keys<'_, '_>,
-        parts: u128,
-    ) -> Result<(), Evaluated> {
-        keys.parts = keys.parts.saturating_add(parts);
-        if keys.parts > u128::from(MAX_WIDTH) {
-            return Err(self.error(node.text_range(), "the array has too many elements"));
-        }
-        Ok(())
     }
 
     /// The error of a pattern without a `default` for the slot `slot`, of
@@ -2499,6 +2492,46 @@ impl<'i> EntryCache<'i> {
     }
 }
 
+/// One budget for all the slots of a keyed pattern, including those filled
+/// recursively. Empty variable-size arrays occupy slots even at zero width.
+struct PatternBudget {
+    /// The width reserved so far, including each entry's unaccounted bits.
+    bits: u128,
+    /// Whether the declared width was reserved before reading the entries.
+    declared: bool,
+    /// The values held by slots containing variable-size arrays.
+    parts: u128,
+}
+
+impl PatternBudget {
+    fn charge_slot(&mut self, ty: &DataType, value: &Value, copies: usize) -> Result<(), String> {
+        self.charge(ty, value, copies, ty.has_variable_size_array())
+    }
+
+    fn charge(
+        &mut self,
+        ty: &DataType,
+        value: &Value,
+        copies: usize,
+        count_parts: bool,
+    ) -> Result<(), String> {
+        self.bits += value.unaccounted_bits_of(ty, self.declared) * copies as u128;
+        checked_total(self.bits, "the constant")?;
+        if count_parts {
+            self.retain(value.allocated_parts() * copies as u128)?;
+        }
+        Ok(())
+    }
+
+    fn retain(&mut self, parts: u128) -> Result<(), String> {
+        self.parts += parts;
+        if self.parts > u128::from(MAX_WIDTH) {
+            return Err("the array has too many elements".into());
+        }
+        Ok(())
+    }
+}
+
 /// The slots read during the entry scan and the entries to apply afterward.
 struct Keyed<'a> {
     /// Whether each slot is named by an entry, whether or not a value is
@@ -2513,10 +2546,7 @@ struct Keyed<'a> {
     cache: EntryCache<'a>,
     /// The type the pattern gives a value to.
     target: DataType,
-    /// The width reserved so far, including each entry's unaccounted bits.
-    bits: u128,
-    /// Whether the declared width was reserved before reading the entries.
-    declared: bool,
+    budget: PatternBudget,
 }
 
 impl Keyed<'_> {
@@ -2623,16 +2653,15 @@ fn selected_name(key: &SyntaxNode) -> Option<(&str, ast::PathExpr)> {
     Some((key.text_at(name.first_token()?.text_range()), path))
 }
 
-/// Whether the value of a `default` of type `source` gives an element of
-/// type `target` of an array pattern a value as an assignment does (IEEE
-/// 1800-2017 §10.8, §10.9): an integral value or a real can initialize an
-/// integral element, and an aggregate takes an element of an equivalent
-/// type.
+/// Whether an array element takes a `default` by assignment conversion
+/// after the exact type match in `takes_whole` has failed. A packed struct
+/// is a structure under §10.9.1 and §10.9.2, not a simple bit vector
+/// (§6.11.1). Its members take the keys individually.
 fn accepts_array_default(target: &DataType, source: &DataType) -> bool {
-    if target.is_integral() {
-        source.is_integral() || source.is_real()
-    } else {
-        target.accepts_aggregate_assignment(source)
+    match target {
+        DataType::Vector(_) | DataType::PackedArray(_) => source.is_integral() || source.is_real(),
+        DataType::Array(_) => target.accepts_aggregate_assignment(source),
+        _ => false,
     }
 }
 
@@ -2663,16 +2692,12 @@ struct Keys<'k, 'i> {
     /// Type keys in source order.
     typed: &'k [(DataType, &'i ast::PatternItem)],
     default: Fallback<'i>,
-    /// The width reserved so far, including each entry's unaccounted bits.
-    bits: u128,
-    /// Whether the declared width was reserved before reading the entries.
-    declared: bool,
+    budget: &'k mut PatternBudget,
     cache: &'k mut EntryCache<'i>,
-    /// Whether the parts being filled are checked and not stored, as those
-    /// of an empty dimension are.
-    unstored: bool,
-    /// The values held by the slots with dynamic arrays or queues in them.
-    parts: u128,
+    /// Whether the slot being filled can hold a variable-size array.
+    count_parts: bool,
+    /// Whether the `default` has given a part its value.
+    defaulted: bool,
 }
 
 impl Keys<'_, '_> {

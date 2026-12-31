@@ -8893,7 +8893,7 @@ fn type_keys_written_with_dimensions_report_what_breaks_a_rule_where_it_is_writt
 fn array_pattern_defaults_convert_to_whole_elements() {
     let scope = scope_of_sv(
         "typedef struct packed { logic [3:0] h, l; } octet_t;
-         localparam octet_t B[2] = '{default: 8'ha5};
+         localparam octet_t B[2] = '{default: octet_t'(8'ha5)};
          typedef logic [1:0][3:0] pair_t;
          localparam pair_t C[2] = '{0: 8'h12, default: 8'ha5};
          typedef int row_t[1:0];
@@ -9026,7 +9026,7 @@ fn type_keys_reach_into_packed_elements_of_array_patterns() {
             "typedef struct packed { byte h, l; } word_t;",
             "'{default: 8'h12, 0: 8'ha5}",
             0xa5,
-            0x12,
+            0x1212,
         ),
     ] {
         let scope = scope_of_sv(&format!(
@@ -32980,4 +32980,140 @@ fn a_skipped_operand_of_a_case_pattern_shall_be_constant() {
         diagnostics.messages()
     );
     assert_eq!(eval_sv(&scope, "g(0)"), Value::int(7, 32, Sign::Signed));
+}
+
+/// A `default` that reaches an associative array gives it no entry and sets
+/// what a key without an entry reads, as the pattern written for that array
+/// would; a type key that takes the elements sets no such value
+/// (IEEE 1800-2017 §10.9.1, §7.9.11).
+#[test]
+fn a_default_reaches_into_associative_arrays() {
+    let scope = scope_of_sv(
+        "typedef int map_t[string]; \
+         typedef struct { int z; map_t m; } rec_t; \
+         typedef struct { int a; byte b; } pair_t; \
+         localparam map_t A[2] = '{default: 3}; \
+         localparam int B = A[0][\"x\"] * 100 + A[1][\"y\"] * 10 + $countones(A[1]); \
+         localparam rec_t R = '{default: 5}; \
+         localparam int C = R.z * 10 + R.m[\"k\"]; \
+         localparam int D[int][string] = '{default: 7}; \
+         localparam int E = D[1][\"q\"]; \
+         localparam rec_t T = '{int: 4}; \
+         localparam int F = T.z * 10 + T.m[\"k\"]; \
+         localparam rec_t U = '{int: 4, default: 6}; \
+         localparam int G = U.z * 10 + U.m[\"k\"]; \
+         localparam pair_t P[2][string] = '{int: 8, default: 2}; \
+         localparam int H = P[1][\"k\"].a * 10 + P[1][\"k\"].b; \
+         localparam int Q[2][2][string] = '{default: 9}; \
+         localparam int I = Q[1][1][\"k\"]; \
+         function automatic int f(); \
+           map_t a[2] = '{default: 3}; \
+           int n = a[0].num(); \
+           a[0][\"x\"]++; \
+           return n * 1000 + a[0].num() * 100 + a[0][\"x\"] * 10 + a[1][\"x\"]; \
+         endfunction",
+    );
+    for (name, expected) in [
+        ("B", 330),
+        ("C", 55),
+        ("E", 7),
+        ("F", 40),
+        ("G", 40),
+        ("H", 82),
+        ("I", 9),
+    ] {
+        assert_eq!(
+            scope.get(name).and_then(Binding::value),
+            Some(&Value::int(expected, 32, Sign::Signed)),
+            "{name}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(143));
+}
+
+/// A packed structure takes a scalar default member by member. A default
+/// of the structure's own type supplies the whole value (§6.11.1, §10.9.1,
+/// §10.9.2, §7.9.11).
+#[test]
+fn associative_defaults_match_packed_struct_members() {
+    let scope = scope_of_sv(
+        "typedef struct packed { byte hi; byte lo; } pair_t;
+         typedef struct { pair_t m[string]; } holder_t;
+         localparam pair_t word = 16'h1234;
+         localparam pair_t rows[1][string] = '{default: 1};
+         localparam holder_t record = '{default: 1};
+         localparam pair_t direct[string] = '{default: 1};
+         localparam pair_t whole[1][string] = '{byte: 7, default: word};
+         localparam pair_t typed[string] = '{default: word};",
+    );
+    for (expression, expected) in [
+        ("rows[0][\"absent\"]", 0x0101),
+        ("record.m[\"absent\"]", 0x0101),
+        ("direct[\"absent\"]", 0x0101),
+        ("whole[0][\"absent\"]", 0x1234),
+        ("typed[\"absent\"]", 0x1234),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn empty_associative_arrays_share_the_pattern_element_limit() {
+    // A type key alone leaves each map empty, with no default payload.
+    // Two rows of 524288 maps plus the two rows themselves exceed the limit.
+    for (index, pattern) in [
+        ("[string]", "'{a: row, int: 42}"),
+        ("[*]", "'{a: row, default: row}"),
+        ("[string]", "'{row_t: row}"),
+    ] {
+        one_error_at(
+            &format!(
+                "typedef int row_t[524288]{index};
+                 typedef struct {{ row_t a; row_t b; }} pair_t;
+                 localparam row_t row = '{{int: 42}};
+                 localparam pair_t pair = {pattern};"
+            ),
+            pattern,
+            "the array has too many elements",
+        );
+    }
+
+    // One fewer map per row leaves exactly 1048576 retained values.
+    let scope = scope_of_sv(
+        "typedef int row_t[524287][string];
+         typedef struct { row_t a; row_t b; } pair_t;
+         localparam row_t row = '{int: 42};
+         localparam pair_t pair = '{a: row, int: 42};
+         localparam int size = pair.a[0].num() + pair.b[524286].num();",
+    );
+    assert_eq!(eval_sv(&scope, "size").to_i128(), Some(0));
+}
+
+/// Where the type keys alone give the element of an associative array its
+/// value, nothing of it is kept: it is checked without being executed or
+/// charged (IEEE 1800-2017 §10.9.2).
+#[test]
+fn a_discarded_element_of_an_associative_array_is_not_evaluated() {
+    let scope = scope_of_sv(
+        "typedef bit [524288:0] W; \
+         typedef struct { W saved[1]; W spare[string]; } after_t; \
+         typedef struct { W spare[string]; W saved[1]; } before_t; \
+         localparam after_t P = '{W: '0}; \
+         localparam before_t Q = '{W: '0}; \
+         localparam int N = P.spare.num() + Q.spare.num(); \
+         function automatic int f(); \
+           int q[$] = '{7}; \
+           struct { int m[string]; } s = '{int: q.pop_back()}; \
+           return q.size() * 10 + s.m.num(); \
+         endfunction",
+    );
+    assert_eq!(
+        scope.get("N").and_then(Binding::value),
+        Some(&Value::int(0, 32, Sign::Signed))
+    );
+    assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(10));
 }

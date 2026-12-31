@@ -1286,13 +1286,14 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - a `default: value` entry of such a pattern gives no key an entry, and its value, in the element type, is what a read of a key without an entry takes;
 - each assignment-compatible value is converted to its destination type.
 - An incompatible value, including a `string` default for an integral element or member, is diagnosed at the value;
-- a type key and a `default` reach recursively into unmatched structures, fixed-size arrays, dynamic arrays and queues, and the parts of a packed value are assembled into it; a dynamic array or queue reached this way has no elements, its element type is checked once whatever the sizes inside it, and the empty arrays a value would hold are bounded in number;
+- a type key and a `default` reach recursively into unmatched structures, fixed-size arrays, dynamic arrays, queues and associative arrays, and the parts of a packed value are assembled into it; a dynamic array or queue reached this way has no elements and its element type is checked once whatever the sizes inside it;
+- a keyed pattern counts the values held by slots containing variable-size arrays against one limit of 1048576, including empty associative arrays and copies of whole values;
 - diagnostics locate invalid counts, indices or member names, repeated names, indices or defaults, and missing values, in a nested pattern as at the top of an initializer;
 - a pattern written as an actual argument of a call, as the default value of an omitted argument, or as an argument of a method, has the type of the formal argument it is passed to (§13.5), as an initializer has the type of what it initializes
 
 **What is not done**
 
-- a pattern whose `default` reaches into the elements of an associative array it does not take as a whole, a pattern for a `union`, and an unprefixed pattern with `no type from its context`
+- a pattern for a `union` and an unprefixed pattern with `no type from its context`
 
 **Implemented by**
 
@@ -1323,8 +1324,12 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 - `tests/typing_differential.rs::keyed_dynamic_patterns_against_the_pinned_references`
 - `tests/typing_differential.rs::defaults_through_variable_size_dimensions_against_the_pinned_references`
+- `tests/typing_differential.rs::packed_struct_array_defaults_are_matched_member_by_member`
 - `tests/typing_sv.rs::indexed_dynamic_patterns_are_checked_in_untaken_statements`
 - `tests/typing_sv.rs::indexed_dynamic_patterns_resolve_a_scoped_index_and_a_scoped_type_key`
+- `tests/typing_sv.rs::a_default_reaches_into_associative_arrays`
+- `tests/typing_sv.rs::associative_defaults_match_packed_struct_members`
+- `tests/typing_sv.rs::empty_associative_arrays_share_the_pattern_element_limit`
 - `tests/typing_sv.rs::indexed_patterns_size_dynamic_arrays_and_queues`
 - `tests/typing_sv.rs::indexed_dynamic_patterns_check_keys_values_and_the_final_size`
 - `tests/typing_sv.rs::indexed_dynamic_patterns_check_discarded_values_and_evaluate_defaults_once`
@@ -3133,11 +3138,22 @@ into its elements as they do into the members of a struct: `localparam int
 A[2][2] = '{int: 7, default: 0};` and `'{default: 7}` give every element
 the one value, and `'{0: R, int: 7}` gives the second row two values of 7.
 A `default` of another array type gives the whole element where its
-elements are equivalent and no type key reaches inside, as before. A
-packed element is reached into the same way: for a packed struct of two
-`byte` members, `'{byte: 1, default: '0}` gives each element `16'h0101`,
-and for `typedef logic [1:0][3:0] word_t;`, `'{nibble_t: 1, default: '0}`,
+elements are equivalent and no type key reaches inside, as before. For
+`typedef logic [1:0][3:0] word_t;`, `'{nibble_t: 1, default: '0}`,
 where `nibble_t` is `logic [3:0]`, gives `8'h11`.
+
+For an array of packed structs, a `default` of the struct's own type
+supplies the whole element. A scalar default reaches each member because
+the struct has its own members (§6.11.1, §10.9.1, §10.9.2). For a packed
+struct of two `byte` members, `'{default: 1}` and
+`'{byte: 1, default: '0}` each give the element `16'h0101`.
+The test `packed_struct_array_defaults_are_matched_member_by_member`
+records the difference from Verilator 5.054. It converts `1` and
+`8'h12` to `16'h0001` and `16'h0012` where iapyx gives `16'h0101`
+and `16'h1212`. For a struct of two `logic [3:0]` members it gives
+`8'ha5` for `default: 8'ha5` where iapyx gives `8'h55`. Both give
+`16'h1234` for a default of the two-byte struct type with that value.
+Icarus Verilog 13.0 rejects these array parameters.
 
 ### A pattern as the value of an entry of a pattern
 
@@ -4849,11 +4865,28 @@ element is matched recursively (§10.9.1). For example,
 the value 7. A whole-entry write charges the key and the assigned value.
 A partial write or array method charges the width of the completed entry.
 
-A `default` that reaches into the elements of an associative array it does
-not take as a whole, `'{default: 3}` for `int a[2][string]`, is reported as
-unsupported at the pattern (#179). The rule that would turn the outer key
-into the inner array's missing-key value (§7.9.11) is not established.
-`'{default: '{default: 3}}` gives each array of the two its `default`.
+A `default` that reaches an associative array it does not take as a whole,
+`'{default: 3}` for `int a[2][string]` or for a struct member
+`int m[string]`, is applied to it recursively (§10.9.1), as
+`'{default: 3}` written for that array: the array has no entry, and 3 is
+what a key without an entry reads (§7.9.11). Where type keys alone give the
+element its value, as in `'{int: 3}`, the array is empty and has no
+`default` of its own, and the value of the key is checked but not
+evaluated. No pinned reference checks the value read: Icarus Verilog 13.0
+reads neither form (it rejects the array declaration as a syntax error and
+does not support unpacked structs), and Verilator 5.054 fails to build the
+model of either, where the C++ assigns the value to the whole array. The
+expected value rests on the standard alone: §10.9.1 and §10.9.2 apply a
+`default` recursively to an unmatched array or structure, and §7.9.11
+makes it the value of a nonexistent entry.
+
+For `typedef struct packed { byte hi; byte lo; } pair_t;` and
+`pair_t rows[1][string] = '{default: 1}`, a missing key reads
+`16'h0101` because each member takes 1. With a `pair_t` default of
+`16'h1234` the key reads `16'h1234`. The same rules apply to an
+associative array held by a struct member. For the variable `rows`
+above, Icarus Verilog 13.0 reports a syntax error and Verilator 5.054
+reports an internal error while building the model.
 
 `first`, `last`, `next` and `prev` find a key in the order of the index
 type and write it into the variable that is their argument, giving 1, or
