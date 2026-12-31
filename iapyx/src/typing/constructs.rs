@@ -200,6 +200,38 @@ impl Evaluator<'_> {
         self.evaluate_pattern(&pattern, Some(&ty), want, PatternOrigin::Expression)
     }
 
+    /// What a cast writes before its apostrophe, read without its operand:
+    /// a size, a signing, `const` or a type (IEEE 1800-2017 §6.24.1). `Err`
+    /// is what was reported.
+    pub(crate) fn written_cast(&mut self, cast: &ast::CastExpr) -> Result<WrittenCast, Evaluated> {
+        let node = cast.syntax();
+        if keeps_operand_type(node) {
+            let signed = node
+                .children_with_tokens()
+                .take_while(|element| element.kind() != SyntaxKind::APOSTROPHE)
+                .find_map(|element| {
+                    let token = match element {
+                        SyntaxElement::Token(token) => Some(token),
+                        SyntaxElement::Node(node) => node.first_token(),
+                    };
+                    match token?.kind() {
+                        SyntaxKind::KW_signed => Some(true),
+                        SyntaxKind::KW_unsigned => Some(false),
+                        _ => None,
+                    }
+                });
+            return Ok(signed.map_or(WrittenCast::Const, WrittenCast::Signing));
+        }
+        if let Some(size) = self.cast_size_written(cast) {
+            return self.cast_width(&size).map(WrittenCast::Size);
+        }
+        let Some(operand) = cast.expression() else {
+            return Err(self.error(node.text_range(), "the cast has no operand"));
+        };
+        let (ty, _) = self.cast_type(cast, &DataType::Error, &operand, None)?;
+        Ok(WrittenCast::Type(ty))
+    }
+
     /// A cast `type'(expression)`: the operand is self-determined and its
     /// value is converted to the type (IEEE 1800-2017 §6.24; Table 11-21:
     /// `L(casting_type)`).
@@ -3121,6 +3153,15 @@ fn flatten_elements<'a>(value: &'a Value, into: &mut Vec<&'a Value>) {
         }
         other => into.push(other),
     }
+}
+
+/// What a cast converts to, as [`Evaluator::written_cast`] reads it.
+pub(crate) enum WrittenCast {
+    Size(u32),
+    /// `signed'` where true, `unsigned'` where false.
+    Signing(bool),
+    Const,
+    Type(DataType),
 }
 
 /// Whether the cast `node` writes `signed`, `unsigned` or `const`, which

@@ -76,7 +76,7 @@ table, under a heading that names the row: `What is not elaborated` and
 | Configurations | IEEE 1364-2005 Annex A.1.5; IEEE 1800 Annex A.1.5 | not started |
 | Bind directives | IEEE 1800 clause 23 | not started |
 | Direct programming interface declarations | IEEE 1800 clause 35 | not started |
-| Casts, `inside`, `matches`, patterns, streaming concatenation, `new`, tagged unions, postfix and `dist` | IEEE 1800 clause 11, clause 16 | not started |
+| Casts, `inside`, `matches`, patterns, streaming concatenation, `new`, tagged unions, postfix and `dist` | IEEE 1800 clause 11, clause 16 | partial |
 | Text macros left unexpanded | IEEE 1364-2005 §19.3.1 | not started |
 | Attribute instances | IEEE 1364-2005 §5.1; IEEE 1800 §5.12 | partial |
 
@@ -1629,12 +1629,18 @@ table, under a heading that names the row: `What is not elaborated` and
 
 **What is not elaborated**
 
-- Every expression of IEEE 1800 in a process expression, and `let`.
+- A static cast in a process or a continuous assignment is held, `ExprKind::Cast` with the size, the signing, `const` or the type it writes (IEEE 1800 §6.24.1), a size read with the parameters of the instance. A cast to a type the design does not hold, a named type among them, and a cast of an unpacked array or struct are reported.
+- Every other expression of IEEE 1800 in a process expression, `inside`, `matches`, patterns, streaming concatenation, `new`, tagged unions, postfix and `dist`, and `let`.
 - A constant expression reads a cast, `inside` and a streaming concatenation through the typing layer (the row of the expressions says where).
 
 **Tests**
 
 - `tests/elaboration_coverage.rs::sv_expressions`
+- `tests/elaboration.rs::a_static_cast_is_held_with_the_target_it_writes`
+- `tests/elaboration.rs::a_static_cast_reports_what_it_cannot_convert`
+- `tests/elaboration_differential/static_casts_in_processes.rs::static_casts_in_processes_are_read_as_the_references_read_them`
+- `tests/elaboration_differential/static_casts_in_processes.rs::static_casts_the_references_refuse_are_refused`
+- `tests/elaboration_differential/static_casts_in_processes.rs::a_cast_as_an_output_actual_is_pinned_as_the_references_read_it`
 - `tests/elaboration.rs::every_construct_elaboration_does_not_read_is_reported_under_its_section`
 - `tests/elaboration_differential.rs::a_negative_real_operand_of_a_size_cast_is_pinned_as_verilator_prints_it`
 
@@ -1681,7 +1687,7 @@ table, under a heading that names the row: `What is not elaborated` and
 
 ## Totals
 
-43 rows: 12 done, 19 partial, 12 not started.
+43 rows: 12 done, 20 partial, 11 not started.
 
 ## How the table is kept true
 

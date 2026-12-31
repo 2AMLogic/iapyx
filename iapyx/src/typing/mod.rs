@@ -52,6 +52,7 @@ mod case;
 pub(crate) use case::{CaseComparison, DontCares};
 pub(crate) mod const_fn;
 mod constructs;
+pub(crate) use constructs::WrittenCast;
 pub mod data_type;
 mod declaration;
 pub(crate) use declaration::{enum_member_names, signing_only, writes_type};

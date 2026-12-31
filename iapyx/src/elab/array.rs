@@ -325,6 +325,7 @@ impl Elaborator<'_> {
             ExprKind::Unary { .. }
             | ExprKind::Binary { .. }
             | ExprKind::Conditional { .. }
+            | ExprKind::Cast { .. }
             | ExprKind::Call { .. } => self.array_types.get(&expr)?.bit_width().map(u64::from),
             _ => None,
         }
@@ -457,6 +458,7 @@ impl Elaborator<'_> {
             ExprKind::Unary { .. }
             | ExprKind::Binary { .. }
             | ExprKind::Conditional { .. }
+            | ExprKind::Cast { .. }
             | ExprKind::Call { .. } => self.vector_share(actual, low, width, loc),
             _ => None,
         }
@@ -820,7 +822,10 @@ impl Elaborator<'_> {
         }
         match &self.design().expr(actual).kind {
             ExprKind::Const(value) => !matches!(value, Const::Str(_)),
-            ExprKind::Unary { .. } | ExprKind::Binary { .. } | ExprKind::Replicate { .. } => true,
+            ExprKind::Unary { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Replicate { .. }
+            | ExprKind::Cast { .. } => true,
             ExprKind::Ref(_) | ExprKind::Select { .. } => {
                 let mut base = actual;
                 while let ExprKind::Select { base: inner, .. } = self.design().expr(base).kind {

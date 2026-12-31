@@ -1870,7 +1870,12 @@ impl Elaborator<'_> {
     /// reading reported what is wrong with the expression, a problem of a
     /// constant expression under `code`; lowering already reports a name
     /// nothing declares and a syntax the expression does not read.
-    fn operand_type(&mut self, ctx: Ctx, operand: &SyntaxNode, code: Code) -> Option<DataType> {
+    pub(super) fn operand_type(
+        &mut self,
+        ctx: Ctx,
+        operand: &SyntaxNode,
+        code: Code,
+    ) -> Option<DataType> {
         let loc = self.loc(operand);
         let site = plan::Site {
             reference: Some(loc),

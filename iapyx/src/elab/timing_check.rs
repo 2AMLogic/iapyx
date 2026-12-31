@@ -645,6 +645,7 @@ impl Elaborator<'_> {
                 self.alike(*min, *typ, systemverilog)?;
                 return self.alike(*typ, *max, systemverilog);
             }
+            ExprKind::Cast { operand, .. } => self.computed(*operand, systemverilog)?,
             ExprKind::Concat(_) | ExprKind::Replicate { .. } => {
                 for operand in found.operands() {
                     self.computed(operand, systemverilog)?;

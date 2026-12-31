@@ -14,9 +14,9 @@ use super::hierarchical::{HierarchicalNames, Typed};
 use super::subroutine::CallSite;
 use super::{plan, Ctx, Elaborator};
 use crate::design::{
-    BinaryOp, Callee, CastForm, Code, Const, Diagnostic, Element, Expr, ExprId, ExprKind, Loc,
-    ObjKind, ObjectId, Section, Select, Severity, SubroutineId, SubroutineKind, TimeUnit,
-    TimingCheckKind, UnaryOp, VectorKind,
+    BinaryOp, Callee, CastForm, CastTarget, Code, Const, Diagnostic, Element, Expr, ExprId,
+    ExprKind, Loc, ObjKind, ObjectId, Section, Select, Severity, SubroutineId, SubroutineKind,
+    TimeUnit, TimingCheckKind, UnaryOp, VectorKind,
 };
 use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::literal::{self, LiteralError, MAX_WIDTH};
@@ -24,6 +24,7 @@ use crate::typing::system::{
     dynamic_bit_stream_operand, is_array_query, is_standard_function, is_system_task,
     written_argument_positions, BitQuery,
 };
+use crate::typing::WrittenCast;
 
 /// The assignment rules to apply now or once a hierarchical name resolves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +134,7 @@ impl Elaborator<'_> {
                 self.array_operand_type(ctx, node, expr);
                 expr
             }
+            CAST_EXPR => self.cast(ctx, node, loc),
             MIN_TYP_MAX => {
                 let operands = self.operands(ctx, node, 3);
                 let kind = ExprKind::MinTypMax {
@@ -148,6 +150,100 @@ impl Elaborator<'_> {
                 self.unread_expr(loc)
             }
         }
+    }
+
+    /// A static cast `type'(operand)` (IEEE 1800 §6.24.1). The target is
+    /// read from what the cast writes, so an operand whose type waits for a
+    /// hierarchical name takes it too; what the operand may be is the typing
+    /// layer's to say.
+    fn cast(&mut self, ctx: Ctx, node: &SyntaxNode, loc: Loc) -> ExprId {
+        let cast = ast::CastExpr::from_syntax(node.clone());
+        let Some(written) = cast.expression() else {
+            self.unsupported(Section::SvExpressions, loc, "a cast with no operand");
+            return self.unread_expr(loc);
+        };
+        self.operator_operands += 1;
+        let operand = self.lower_expr(ctx, &written);
+        self.operator_operands -= 1;
+        let Some(target) = self.cast_target(ctx, &cast, loc) else {
+            return self.unread_expr(loc);
+        };
+        let kind = ExprKind::Cast { target, operand };
+        let expr = self.builder.add_expr(Expr { kind, loc });
+        if self.awaits_type(operand) {
+            self.check_cast_later(ctx, target, operand, loc);
+        } else {
+            self.operand_type(ctx, node, Code::Assignment);
+        }
+        self.array_operand_type(ctx, node, expr);
+        expr
+    }
+
+    /// The rules of a cast (IEEE 1800 §6.24.1) for an operand named
+    /// through a hierarchy, whose type is known once the name resolves.
+    pub(super) fn check_cast_operand(&mut self, target: CastTarget, ty: &DataType, loc: Loc) {
+        let message = match (target, ty) {
+            (_, DataType::Error) => return,
+            (CastTarget::Const, _) => return,
+            (_, DataType::Array(_)) => {
+                let what = "a cast of an unpacked array or struct";
+                self.unsupported(Section::Typing, loc, what);
+                return;
+            }
+            (CastTarget::Size(_), DataType::String) => {
+                "the operand of a size cast shall be an integral value, and this is a string"
+                    .to_owned()
+            }
+            (CastTarget::Signing { .. }, ty) if !ty.is_integral() => {
+                format!("`{ty}` has no bits to sign or to unsign")
+            }
+            _ => return,
+        };
+        self.error(Code::Assignment, loc, message);
+    }
+
+    /// What a cast converts to, in the scope the cast stands in. `None`
+    /// where the reading reported why there is none.
+    fn cast_target(&mut self, ctx: Ctx, cast: &ast::CastExpr, loc: Loc) -> Option<CastTarget> {
+        let site = plan::Site {
+            reference: Some(loc),
+            in_specparam: true,
+            declaration: &|name| self.procedural_declaration(ctx, name, loc),
+        };
+        let lowered = self.lowered();
+        let read = plan::query_expression_resolved(
+            self.hierarchy,
+            ctx.plan_scope,
+            site,
+            lowered,
+            |evaluator| evaluator.written_cast(cast).ok(),
+        );
+        let written = match read {
+            Ok(written) => written?,
+            Err(problems) => {
+                for mut problem in problems {
+                    if problem.code == Code::Parameter {
+                        problem.code = Code::Assignment;
+                    }
+                    self.hierarchy_diagnostic(&problem);
+                }
+                return None;
+            }
+        };
+        Some(match written {
+            WrittenCast::Size(width) => CastTarget::Size(width),
+            WrittenCast::Signing(signed) => CastTarget::Signing { signed },
+            WrittenCast::Const => CastTarget::Const,
+            WrittenCast::Type(ty) => {
+                let scalar = ty.is_integral() || ty.is_real() || ty == DataType::String;
+                let Some(held) = plan::elaborated_type(&ty).filter(|_| scalar) else {
+                    let message = format!("a value cannot be cast to `{ty}`");
+                    self.error(Code::Assignment, loc, message);
+                    return None;
+                };
+                CastTarget::Type(self.builder.add_type(held))
+            }
+        })
     }
 
     /// Lowers an expression as the typed view gives it: a node, a string
@@ -290,6 +386,7 @@ impl Elaborator<'_> {
             | ExprKind::Unary { .. }
             | ExprKind::Binary { .. }
             | ExprKind::Conditional { .. }
+            | ExprKind::Cast { .. }
             | ExprKind::Call {
                 callee: Callee::System(_) | Callee::Cast(_),
                 ..
@@ -1666,7 +1763,6 @@ fn unread_expression(kind: SyntaxKind) -> (Section, &'static str) {
         MATCHES_EXPR => (Section::SvExpressions, "a `matches` expression"),
         ASSIGN_PATTERN | TYPED_ASSIGN_PATTERN => (Section::SvExpressions, "an assignment pattern"),
         STREAM_CONCAT => (Section::SvExpressions, "a streaming concatenation"),
-        CAST_EXPR => (Section::SvExpressions, "a cast"),
         TYPE_EXPR => (Section::SvExpressions, "a `type` expression"),
         NEW_EXPR => (Section::SvExpressions, "a `new` expression"),
         TAGGED_EXPR => (Section::SvExpressions, "a tagged union expression"),
