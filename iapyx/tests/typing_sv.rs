@@ -13676,6 +13676,54 @@ fn streaming_takes_fixed_size_unpacked_aggregates_apart() {
     );
 }
 
+/// A stream assigned to a wider target is left-justified and filled with
+/// zeros on the right, where an integral value is extended on the left
+/// (IEEE 1800-2017 §11.4.14). A cast is not such an assignment.
+#[test]
+fn a_stream_is_left_justified_in_a_wider_assignment_target() {
+    let scope = scope_of_sv_params(
+        "",
+        "",
+        "typedef struct packed { byte x; byte y; byte z; } three_t; \
+         function automatic logic [23:0] assigned(input byte first); \
+           byte a[2]; logic [23:0] result; a[0] = first; a[1] = 8'h34; \
+           result = ({>>{a}}); return result; \
+         endfunction \
+         function automatic logic [23:0] returned(input byte first); \
+           return {>>{first}}; \
+         endfunction \
+         function automatic logic [23:0] initialized(input byte first); \
+           logic [23:0] result = {>>{first}}; return result; \
+         endfunction \
+         function automatic logic [23:0] passed(input logic [23:0] x); \
+           return x; \
+         endfunction \
+         function automatic logic [23:0] defaulted(input logic [23:0] x = {>>{8'h12}}); \
+           return x; \
+         endfunction \
+         localparam logic [23:0] DECLARED = {>>{8'h12}}; \
+         localparam three_t PACKED = {>>{8'h12}}; \
+         localparam logic [23:0] ENTRIES[1] = '{{>>{8'h12}}};",
+    );
+    for (expression, same) in [
+        ("assigned(8'h12)", "24'h123400"),
+        ("returned(8'h12)", "24'h120000"),
+        ("initialized(8'h12)", "24'h120000"),
+        ("passed({>>{8'h12}})", "24'h120000"),
+        ("defaulted()", "24'h120000"),
+        ("DECLARED", "24'h120000"),
+        ("PACKED", "24'h120000"),
+        ("ENTRIES[0]", "24'h120000"),
+        ("24'({>>{8'h12}})", "24'h000012"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            eval_sv(&scope, same).to_string(),
+            "{expression}"
+        );
+    }
+}
+
 /// An operand with a part of a variable size is not read yet, one that is
 /// no bit-stream is an error, and so is a stream wider than a value may be.
 #[test]

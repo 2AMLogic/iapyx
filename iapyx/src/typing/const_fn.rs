@@ -1799,7 +1799,10 @@ impl<'a> Evaluator<'a> {
     fn port_default(&mut self, node: &SyntaxNode, ty: &DataType, want: bool) -> Evaluated {
         let evaluated = self
             .assignment_pattern(node, Some(ty), want)
-            .unwrap_or_else(|| self.value_of_node(node, Context::of_target(ty), want));
+            .unwrap_or_else(|| {
+                let evaluated = self.assignment_source(node, Context::of_target(ty), want);
+                self.only_value(evaluated, node.text_range())
+            });
         // A pattern can produce a value without reading every entry (§10.9).
         // Its unused entries must still satisfy the constant-expression rules
         // for a port default (§13.4.3), just as they do in a skipped call.

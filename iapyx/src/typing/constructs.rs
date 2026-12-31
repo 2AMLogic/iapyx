@@ -155,7 +155,7 @@ impl Evaluator<'_> {
     /// Reads one argument of a call in a context.
     pub(crate) fn argument(&mut self, argument: &ast::Arg, ctx: Context, want: bool) -> Evaluated {
         match argument.expr() {
-            Some(ast::Expr::Node(kind)) => self.eval(kind.syntax(), ctx, want),
+            Some(ast::Expr::Node(kind)) => self.assignment_source(kind.syntax(), ctx, want),
             Some(ast::Expr::Str(token)) => self.string_literal(&token, ctx),
             Some(ast::Expr::Token(token)) => self.token(&token, ctx),
             None => self.unsupported(argument.syntax().text_range(), "an empty argument"),
@@ -2586,7 +2586,10 @@ impl Evaluator<'_> {
 
     fn pattern_expr(&mut self, value: &ast::Expr, ctx: Context, want: bool) -> Evaluated {
         match value {
-            ast::Expr::Node(kind) => self.value_of_node(kind.syntax(), ctx, want),
+            ast::Expr::Node(kind) => {
+                let evaluated = self.assignment_source(kind.syntax(), ctx, want);
+                self.only_value(evaluated, kind.syntax().text_range())
+            }
             ast::Expr::Str(token) => self.string_literal(token, ctx),
             ast::Expr::Token(token) => self.token(token, ctx),
         }
