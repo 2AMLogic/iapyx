@@ -155,7 +155,10 @@ fn an_unpacked_array_concatenation_on_a_net_is_reported_at_the_braces() {
     let references = references();
     let work = Scratch::new("iapyx-elab", "net-array-concatenation");
     for (index, (statement, icarus_error)) in [
-        ("wire [3:0] a [0:1]; assign a = {x, y};", "during elaboration"),
+        (
+            "wire [3:0] a [0:1]; assign a = {x, y};",
+            "during elaboration",
+        ),
         ("wire [3:0] a [0:1] = {x, y};", "syntax error"),
     ]
     .into_iter()
@@ -172,7 +175,10 @@ fn an_unpacked_array_concatenation_on_a_net_is_reported_at_the_braces() {
         };
         assert_eq!(diagnostic.code, Code::Unsupported);
         assert_eq!(diagnostic.section, Some(Section::SvAssignments));
-        assert_eq!(found.design.sources().text(diagnostic.loc.unwrap()), Some("{x, y}"));
+        assert_eq!(
+            found.design.sources().text(diagnostic.loc.unwrap()),
+            Some("{x, y}")
+        );
         assert!(!found.design.is_complete());
 
         let path = work.path().join(format!("braces{index}.sv"));
@@ -182,7 +188,10 @@ fn an_unpacked_array_concatenation_on_a_net_is_reported_at_the_braces() {
                 let flags = reference_flags(simulator, Language::SystemVerilog);
                 let (accepted, stderr) =
                     reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
-                assert!(!accepted && stderr.contains(icarus_error), "{version}: {stderr}");
+                assert!(
+                    !accepted && stderr.contains(icarus_error),
+                    "{version}: {stderr}"
+                );
             } else {
                 let printed = run_verilator(&path, work.path(), index)
                     .unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
@@ -206,9 +215,8 @@ fn a_bad_select_in_the_value_of_a_net_assignment_is_reported() {
     .into_iter()
     .enumerate()
     {
-        let source = format!(
-            "module top;\n  wire [3:0] x, idx; wire q;\n  {statement}\nendmodule\n"
-        );
+        let source =
+            format!("module top;\n  wire [3:0] x, idx; wire q;\n  {statement}\nendmodule\n");
         let parsed = Language::SystemVerilog.parse(&source);
         let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
         let [diagnostic] = &found.diagnostics[..] else {
@@ -225,7 +233,10 @@ fn a_bad_select_in_the_value_of_a_net_assignment_is_reported() {
             let flags = reference_flags(simulator, Language::SystemVerilog);
             let (accepted, stderr) =
                 reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
-            assert!(!accepted, "{simulator} {version} accepted {statement}: {stderr}");
+            assert!(
+                !accepted,
+                "{simulator} {version} accepted {statement}: {stderr}"
+            );
         }
     }
 }
