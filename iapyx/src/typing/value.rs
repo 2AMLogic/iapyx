@@ -703,6 +703,7 @@ fn initial_stored_bits(ty: &DataType) -> Option<u128> {
         DataType::Struct(StructType {
             packed: false,
             union: false,
+            tagged: false,
             members,
             ..
         }) => members.iter().try_fold(0u128, |total, member| {
@@ -726,6 +727,7 @@ fn allocated_parts(ty: &DataType) -> Option<u128> {
         DataType::Struct(StructType {
             packed: false,
             union: false,
+            tagged: false,
             members,
             ..
         }) => members.iter().try_fold(1u128, |total, member| {
@@ -1312,6 +1314,7 @@ mod tests {
         assert!(!converted.fits(&DataType::Struct(StructType {
             packed: false,
             union: false,
+            tagged: false,
             sign: Sign::Unsigned,
             members: vec![].into(),
         })));
@@ -1323,6 +1326,7 @@ mod tests {
         let record = DataType::Struct(StructType {
             packed: false,
             union: false,
+            tagged: false,
             sign: Sign::Unsigned,
             members: vec![
                 Member {

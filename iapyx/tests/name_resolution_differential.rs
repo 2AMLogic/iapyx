@@ -10046,6 +10046,156 @@ fn checker_disagreements_with_verilator_follow_the_standard() {
     );
 }
 
+/// "An input checker formal argument shall not be modified by a checker"
+/// (IEEE 1800 §17.2). A declaration that hides the formal is written in its
+/// place.
+#[test]
+fn a_checker_that_modifies_an_input_formal_is_reported_as_verilator_does() {
+    check_ports(
+        "checker-input-writes",
+        &[
+            Port {
+                name: "a_procedural_assignment_to_an_input_formal",
+                program: concat!(
+                    "checker c(logic a); initial a = 1; endchecker\n",
+                    "module top(input logic x); c ck(x); endmodule\n",
+                ),
+                verilator: "Assigning to input/const variable: 'a'",
+                ours: &["`a` is an input formal argument of a checker"],
+            },
+            Port {
+                name: "a_continuous_assignment_to_an_input_formal",
+                program: concat!(
+                    "checker c(input logic a); assign a = 1; endchecker\n",
+                    "module top(input logic x); c ck(x); endmodule\n",
+                ),
+                verilator: "Assigning to input/const variable: 'a'",
+                ours: &["`a` is an input formal argument of a checker"],
+            },
+            Port {
+                name: "an_increment_of_an_input_formal",
+                program: concat!(
+                    "checker c(int a); initial a++; endchecker\n",
+                    "module top(input int x); c ck(x); endmodule\n",
+                ),
+                verilator: "Assigning to input/const variable: 'a'",
+                ours: &["`a` is an input formal argument of a checker"],
+            },
+            Port {
+                name: "a_select_of_an_input_formal_in_a_concatenation",
+                program: concat!(
+                    "checker c(logic [1:0] a, output bit f); initial {f, a[0]} = 0; endchecker\n",
+                    "module top(input logic [1:0] x); c ck(x); endmodule\n",
+                ),
+                verilator: "Assigning to input/const variable: 'a'",
+                ours: &["`a` is an input formal argument of a checker"],
+            },
+            Port {
+                name: "a_member_of_an_input_formal",
+                program: concat!(
+                    "typedef struct packed { logic b; } s_t;\n",
+                    "checker c(s_t a); assign a.b = 1; endchecker\n",
+                    "module top(input s_t x); c ck(x); endmodule\n",
+                ),
+                verilator: "Assigning to input/const variable: 'a'",
+                ours: &["`a` is an input formal argument of a checker"],
+            },
+            Port {
+                name: "writes_of_an_output_formal_and_of_a_variable_that_hides_an_input",
+                program: concat!(
+                    "checker c(logic a, output bit f); initial begin : n int a; a = 1; f = 1; end endchecker\n",
+                    "module top(input logic x); c ck(x); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_property_local_variable_that_hides_an_input_formal",
+                program: concat!(
+                    "checker c(logic a, logic clock); property p; int a; @(posedge clock) (1, a = 1) |-> a == 1; endproperty endchecker\n",
+                    "module top(input logic x, clk); c ck(x, clk); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+        ],
+    );
+}
+
+/// §17.2 forbids writing an input, including by copying out a task or
+/// function argument (§13.5.1). Verilator diagnoses these writes. It stops
+/// at syntax for a checker instantiated inside another checker (§17.3).
+#[test]
+fn checker_outputs_and_copy_out_arguments_resolve_their_destinations() {
+    macro_rules! in_checker {
+        ($decl:literal, $body:literal) => {
+            concat!(
+                $decl,
+                "\nchecker c(input bit a, output bit b); ",
+                $body,
+                " endchecker\n",
+                "module top(input bit x, output bit y); c ck(x, y); endmodule\n"
+            )
+        };
+    }
+    check_ports("checker-indirect-writes", &[
+        Port {
+            name: "named_inout",
+            program: in_checker!("task automatic change(input bit i, inout bit q); q = i; endtask", "initial change(.q(a), .i(b));"),
+            verilator: "ASSIGNIN",
+            ours: &["`a` is an input formal argument"],
+        },
+        Port {
+            name: "qualified_function",
+            program: in_checker!("package p; function automatic void put(output bit q); q = 1; endfunction endpackage", "initial p::put(a);"),
+            verilator: "ASSIGNIN",
+            ours: &["`a` is an input formal argument"],
+        },
+        Port {
+            name: "method",
+            program: in_checker!("class C; function void put(output bit q); q = 1; endfunction endclass", "C h; initial h.put(a);"),
+            verilator: "ASSIGNIN",
+            ours: &["`a` is an input formal argument"],
+        },
+        Port {
+            name: "constructor",
+            program: in_checker!("class C; function new(output bit q); q = 1; endfunction endclass", "C h; initial h = new(a);"),
+            verilator: "ASSIGNIN",
+            ours: &["`a` is an input formal argument"],
+        },
+        Port {
+            name: "nested_call_in_index",
+            program: in_checker!("function automatic bit idx(output bit q); q = 1; return 0; endfunction", "bit [1:0] tmp; initial tmp[idx(a)] = b;"),
+            verilator: "ASSIGNIN",
+            ours: &["`a` is an input formal argument"],
+        },
+        Port {
+            name: "read_only_index",
+            program: in_checker!("task automatic put(output bit q); q = 1; endtask", "bit [1:0] tmp; initial put(tmp[a]);"),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "hidden_input",
+            program: in_checker!("task automatic put(output bit q); q = 1; endtask", "initial begin : n bit a; put(a); end"),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "child_output_drives_input",
+            program: in_checker!("checker child(output bit q); assign q = 1; endchecker", "child u(.q(a));"),
+            verilator: "syntax error",
+            ours: &["`a` is an input formal argument"],
+        },
+        Port {
+            name: "child_output_drives_output",
+            program: in_checker!("checker child(output bit q); assign q = 1; endchecker", "child u(.q(b));"),
+            verilator: "syntax error",
+            ours: &[],
+        },
+    ]);
+}
+
 /// A checker name in the compilation unit is a lexical declaration
 /// (§3.12.1, §17.3). Verilator accepts a forward reference by simple name,
 /// rejects the explicit unit qualifier and stops at package-local checkers.

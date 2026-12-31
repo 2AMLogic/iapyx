@@ -478,8 +478,9 @@ pub(crate) struct Builder {
     pub(super) virtual_components: std::cell::RefCell<Vec<resolve::VirtualComponent>>,
     /// The constructor each `new` expression calls, when its class is known.
     pub(super) constructors: resolve::SubprogramCalls,
-    /// The resolved calls and inferred procedure lists used to check virtual
-    /// interface components in sensitivity lists.
+    /// Subprogram calls indexed after all references have resolved.
+    pub(super) resolved_callees: std::cell::OnceCell<resolve::SubprogramCalls>,
+    /// Inferred procedure lists used to check virtual interface components.
     pub(super) sensitivity_lists: std::cell::OnceCell<resolve::SensitivityLists>,
     /// The member scopes declared by a union, where a virtual interface
     /// is not a member (§25.9).
@@ -769,6 +770,7 @@ impl Builder {
             virtual_interfaces: BTreeMap::new(),
             virtual_components: std::cell::RefCell::new(Vec::new()),
             constructors: Default::default(),
+            resolved_callees: Default::default(),
             sensitivity_lists: std::cell::OnceCell::new(),
             union_members: BTreeSet::new(),
             forward_typedefs: BTreeMap::new(),

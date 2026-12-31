@@ -1,5 +1,5 @@
 //! The patterns of a pattern-matching case (IEEE 1800-2017 §12.6, §12.6.1):
-//! constants, wildcards, variables and structures of them.
+//! constants, wildcards, variables, and structures and tagged unions of them.
 
 use crate::typing::constructs::member_key;
 
@@ -8,9 +8,9 @@ use crate::typing::{
     case::{CaseComparison, DontCares},
     data_type::{Member, StructType},
     evaluator::SELF,
-    expr::Selection,
+    expr::{Selection, Tag},
     scope::identifier_key,
-    Binding, DataType, Diagnostics, Evaluator, Value,
+    Binding, DataType, Evaluator, Value,
 };
 use iapyx_syntax::{
     ast::{self, AstNode},
@@ -28,6 +28,9 @@ pub(super) enum Pattern<C, M> {
     Wildcard,
     /// A structure pattern and the range it is written at.
     Structure(TextRange, Vec<(M, Pattern<C, M>)>),
+    /// `tagged Member pattern`, or `tagged Member` alone, and the range it is
+    /// written at.
+    Tagged(TextRange, M, Option<Box<Pattern<C, M>>>),
 }
 
 /// The member a written pattern names, or `None` for one given by position.
@@ -38,6 +41,8 @@ pub(super) type Written = Pattern<SyntaxNode, Option<SyntaxNode>>;
 pub(super) struct Field {
     index: usize,
     member: Member,
+    /// The tag a tagged union holds for the member.
+    tag: Option<Rc<Tag>>,
 }
 
 /// A constant of a pattern and how it compares with the value it matches.
@@ -64,17 +69,22 @@ impl Written {
                 None => Ok(Self::Wildcard),
             },
             SyntaxKind::ASSIGN_PATTERN => Self::structure(pattern, names),
-            SyntaxKind::TAGGED_EXPR => {
-                let mut diagnostics = Diagnostics::new();
-                diagnostics.unsupported(
-                    pattern.text_range(),
-                    "a tagged union pattern in a pattern-matching case",
-                );
-                Err(BodyError::Reported(Box::new(diagnostics)))
-            }
+            SyntaxKind::TAGGED_EXPR => Self::tagged(pattern, names),
             SyntaxKind::REPLICATION => invalid(&pattern, "a replication is not a pattern"),
             _ => Ok(Self::Constant(pattern)),
         }
+    }
+
+    fn tagged(pattern: SyntaxNode, names: &mut Vec<String>) -> Result<Self, BodyError> {
+        let mut children = pattern.children();
+        let Some(member) = children.next() else {
+            return invalid(&pattern, "`tagged` names no member");
+        };
+        let held = match children.next() {
+            Some(held) => Some(Box::new(Self::read(held, names)?)),
+            None => None,
+        };
+        Ok(Self::Tagged(pattern.text_range(), Some(member), held))
     }
 
     fn variable(name: SyntaxNode, names: &mut Vec<String>) -> Result<Self, BodyError> {
@@ -147,6 +157,9 @@ impl Written {
             Self::Variable(name) => return Ok(Pattern::Variable(name.clone())),
             Self::Wildcard => return Ok(Pattern::Wildcard),
             Self::Structure(range, fields) => (*range, fields),
+            Self::Tagged(range, name, held) => {
+                return Self::tagged_against(*range, name.as_ref(), held.as_deref(), ty)
+            }
         };
         let fail = |message| Err(BodyError::Invalid(range, message));
         let record: &StructType = match ty {
@@ -183,9 +196,57 @@ impl Written {
             };
             let member = record.members[index].clone();
             let pattern = pattern.against(&member.ty)?;
-            found.push((Field { index, member }, pattern));
+            let field = Field {
+                index,
+                member,
+                tag: None,
+            };
+            found.push((field, pattern));
         }
         Ok(Pattern::Structure(range, found))
+    }
+
+    fn tagged_against(
+        range: TextRange,
+        name: Option<&SyntaxNode>,
+        held: Option<&Self>,
+        ty: &DataType,
+    ) -> Result<Pattern<SyntaxNode, Field>, BodyError> {
+        let record = match ty {
+            DataType::Struct(record) if record.tagged => record,
+            _ => {
+                return Err(BodyError::Invalid(
+                    range,
+                    format!("a `tagged` pattern matches a tagged union, and this is a {ty}"),
+                ))
+            }
+        };
+        let Some(name) = name else {
+            return Err(BodyError::Invalid(range, "`tagged` names no member".into()));
+        };
+        let Some(index) = member_key(name).and_then(|name| record.member_index(name)) else {
+            return invalid(name, format!("`{ty}` has no member `{}`", name.text()));
+        };
+        let member = record.members[index].clone();
+        let held = match held {
+            Some(_) if member.ty == DataType::Void => {
+                return invalid(
+                    name,
+                    format!(
+                        "`{}` is a `void` member, which has no value to match",
+                        name.text()
+                    ),
+                )
+            }
+            Some(held) => Some(Box::new(held.against(&member.ty)?)),
+            None => None,
+        };
+        let field = Field {
+            index,
+            member,
+            tag: Some(Rc::new(Tag::of(record, index))),
+        };
+        Ok(Pattern::Tagged(range, field, held))
     }
 }
 
@@ -198,6 +259,11 @@ impl<C> Pattern<C, Field> {
             Self::Structure(_, fields) => {
                 for (field, pattern) in fields {
                     pattern.variables(&field.member.ty, found);
+                }
+            }
+            Self::Tagged(_, field, held) => {
+                if let Some(held) = held {
+                    held.variables(&field.member.ty, found);
                 }
             }
             Self::Constant(_) | Self::Wildcard => {}
@@ -235,6 +301,20 @@ impl Resolved {
                     if !pattern.matches(&part, &member.ty, dont_cares, bound)? {
                         return Some(false);
                     }
+                }
+            }
+            Self::Tagged(_, field, held) => {
+                let Value::Int(bits, _) = value else {
+                    return None;
+                };
+                // A union with no known tag holds no member.
+                if field.tag.as_ref()?.check(bits).is_err() {
+                    return Some(false);
+                }
+                if let Some(held) = held {
+                    let member = &field.member;
+                    let part = Selection::member(member.offset, &member.ty).read(bits);
+                    return held.matches(&part, &member.ty, dont_cares, bound);
                 }
             }
         }
@@ -308,6 +388,17 @@ impl Frame<'_> {
                     resolved.push((field, pattern));
                 }
                 Pattern::Structure(range, resolved)
+            }
+            Pattern::Tagged(range, field, held) => {
+                let held = match held {
+                    Some(held) => {
+                        let member = field.member.ty.clone();
+                        let held = self.resolve_pattern(evaluator, *held, &member, None)?;
+                        Some(Box::new(held))
+                    }
+                    None => None,
+                };
+                Pattern::Tagged(range, field, held)
             }
             Pattern::Constant(expr) => {
                 let comparison = match whole {

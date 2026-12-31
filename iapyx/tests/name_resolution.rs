@@ -14511,6 +14511,124 @@ fn a_member_of_an_untyped_formal_of_a_let_a_property_or_a_sequence_is_not_report
     }
 }
 
+/// An input formal of a checker is not modified by it (IEEE 1800 §17.2):
+/// each form of assignment is reported at the formal, in the checker, in a
+/// function it declares and in a checker nested in it. A formal inherits the
+/// direction of the one before it, so only the input ones are reported.
+#[test]
+fn a_write_of_an_input_formal_of_a_checker_is_reported() {
+    let expected = |name: &str| {
+        vec![format!(
+            "`{name}` is an input formal argument of a checker, which the checker shall not modify (§17.2)"
+        )]
+    };
+    for write in [
+        "initial a = 1;",
+        "initial a <= 1;",
+        "assign a = 1;",
+        "initial a += 1;",
+        "initial ++a;",
+        "initial force a = 1;",
+        "initial {f, a} = 0;",
+        "function void g(); a = 1; endfunction",
+        "checker inner; initial a = 1; endchecker",
+    ] {
+        let program = format!(
+            "checker c(int a, output int f);\n  {write}\nendchecker\nmodule top; endmodule\n"
+        );
+        one_error(&resolve(&program), &[expected("a")[0].as_str()]);
+    }
+    for clean_body in [
+        "initial f = a;",
+        "initial g = a;",
+        "int v; initial v = a;",
+        "int v[2]; initial v[a] = 1;",
+        "function void h(int a); a = 1; endfunction",
+        "initial begin : n int a; a = 1; end",
+        "initial for (int a = 0; a < 2; a++) f = a;",
+    ] {
+        clean(&resolve(&format!(
+            "checker c(int a, output int f, g);\n  {clean_body}\nendchecker\nmodule top; endmodule\n"
+        )));
+    }
+}
+
+/// Output and inout arguments copy back to the actual (§13.5.1), and a
+/// child checker's output drives its connection (§17.2, §17.3).
+#[test]
+fn indirect_writes_to_checker_inputs_are_reported_at_the_destination() {
+    let declarations = concat!(
+        "function automatic void put(input bit v, output bit q); q = v; endfunction\n",
+        "task automatic swap(inout bit q); q = !q; endtask\n",
+        "checker child(input bit v, output bit q); assign q = v; endchecker\n",
+        "checker outer(input bit [1:0] a, input bit q, output bit v);\n",
+    );
+    let expected = ["is an input formal argument of a checker".to_owned()];
+    for (body, at) in [
+        ("initial put(v, a[q]);", "a["),
+        ("initial put(.q(q), .v(v));", "q)"),
+        ("initial swap(q);", "q)"),
+        ("initial put(q, {v, a[0]});", "a["),
+        ("checker inner; initial swap(q); endchecker", "q)"),
+        ("child u(v, a[q]);", "a["),
+        ("child u(.q(q), .v(v));", "q)"),
+        ("child u(.q, .v);", "q,"),
+        ("child u(.*);", ".*"),
+    ] {
+        let program = format!("{declarations}  {body}\nendchecker\nmodule top; endmodule");
+        one_error_at(&program, 5, at, &expected);
+    }
+    for body in [
+        "bit [1:0] tmp; initial put(q, tmp[a]);",
+        "initial begin : local_block bit q; swap(q); end",
+        "child u(q, v);",
+        "child u(.q(v), .*);",
+        "child u(.q(), .*);",
+        "if (1) begin : n bit q; child u(.*); end",
+    ] {
+        clean(&resolve(&format!(
+            "{declarations}  {body}\nendchecker\nmodule top; endmodule"
+        )));
+    }
+}
+
+#[test]
+fn a_wildcard_reports_each_checker_input_driven_by_a_child_output() {
+    let program = concat!(
+        "checker child(output bit x, y, input bit z); endchecker\n",
+        "checker outer(input bit x, y, z);\n",
+        "  child u(.*);\n",
+        "endchecker\nmodule top; endmodule",
+    );
+    reports(
+        &resolve(program),
+        &[
+            "t.sv:3:11: error: `x` is an input formal argument",
+            "t.sv:3:11: error: `y` is an input formal argument",
+        ],
+    );
+}
+
+#[test]
+fn a_checker_call_checks_the_direction_of_each_upward_callee() {
+    let declarations = concat!(
+        "module reader; task t(input bit v); endtask endmodule\n",
+        "module writer; task t(output bit v); v = 1; endtask endmodule\n",
+        "module mid; checker c(input bit a); initial service.t(a); endchecker c ck(1); endmodule\n",
+        "module r; reader service(); mid m(); endmodule\n",
+        "module w; writer service(); mid m(); endmodule\n",
+    );
+    for top in ["r first(); w second();", "w first(); r second();"] {
+        let program = format!("{declarations}module top; {top} endmodule");
+        one_error_at(
+            &program,
+            3,
+            "a); endchecker",
+            &["`a` is an input formal argument".to_owned()],
+        );
+    }
+}
+
 /// A formal of a checker that writes no type is untyped (IEEE 1800 §17.2,
 /// §16.8): the direction alone writes none, as do `untyped`, a first bare
 /// formal and a formal after an untyped one. It has the type of the actual
@@ -39272,4 +39390,34 @@ endmodule",
         "{}",
         design.render()
     );
+}
+
+/// The name after `tagged` is a member of the union the context gives the
+/// expression or pattern, so it names nothing in the scope (IEEE 1800-2017
+/// §11.9, §12.6). The value after it is read in the scope.
+#[test]
+fn the_member_name_of_a_tagged_union_is_not_looked_up_in_the_scope() {
+    let program = |value: &str| {
+        format!(
+            "module m;\n\
+             typedef union tagged packed {{ void None; int Word; }} u_t;\n\
+             localparam int K = 3, payload = 4;\n\
+             function automatic int f(u_t u);\n\
+             u = tagged Word {value};\n\
+             case (u) matches\n\
+             tagged None: return 0;\n\
+             tagged Word 1: return 1;\n\
+             tagged Word .payload: return payload;\n\
+             endcase\n\
+             endfunction\n\
+             endmodule\n"
+        )
+    };
+    let design = resolve(&program("K"));
+    clean(&design);
+    let Target::Symbol(payload) = target(&design, "payload") else {
+        panic!("expected a pattern variable:\n{}", design.render());
+    };
+    assert_eq!(design.symbol(payload).kind, SymbolKind::Var);
+    one_error(&resolve(&program("absent")), &["t.sv:5:17", "absent"]);
 }

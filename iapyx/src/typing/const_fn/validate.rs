@@ -729,6 +729,9 @@ fn walk_on(
                         Pattern::Structure(_, fields) => {
                             patterns.extend(fields.into_iter().map(|(_, pattern)| pattern));
                         }
+                        Pattern::Tagged(_, _, held) => {
+                            patterns.extend(held.map(|pattern| *pattern));
+                        }
                         Pattern::Wildcard => {}
                     }
                 }
@@ -976,6 +979,12 @@ fn walk_on(
                         .map(|node| Visit::Node(node, access)),
                 );
             }
+            // The name after `tagged` is a member, not one of this scope.
+            TAGGED_EXPR => pending.extend(
+                node.children()
+                    .skip(1)
+                    .map(|value| Visit::Node(value, access)),
+            ),
             DATA_TYPE => {
                 // The name of a type is read as a type: a block of the scope
                 // named the same keeps it a type, as Verilator 5.054 reads
@@ -1120,6 +1129,8 @@ fn check_header(node: &SyntaxNode, locals: &[(String, Local)]) -> Result<(), Bod
                 pending.extend(node.children());
             }
             ATTRIBUTE | REJECTED_PORT_DEFAULT => {}
+            // The name after `tagged` is a member, not one of this scope.
+            TAGGED_EXPR => pending.extend(node.children().skip(1)),
             // A bare key may name a struct member, as in the body.
             PATTERN_ITEM => {
                 let item = ast::PatternItem::from_syntax(node);

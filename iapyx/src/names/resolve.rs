@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
+mod checker_formals;
 mod interface_names;
 mod specialization;
 mod virtual_interface_context;
@@ -2557,6 +2558,7 @@ impl Builder {
         self.check_forward_typedefs();
         self.report_virtual_components();
         self.check_genvar_references();
+        self.check_checker_input_writes();
     }
 
     /// "A genvar shall not be referenced anywhere other than in a loop
@@ -9053,6 +9055,13 @@ impl Builder {
                     self.queue(pending, scope, file, &child);
                 }
             }
+            // The name after `tagged` is a member of the union its context
+            // gives the expression (IEEE 1800 §11.9), not one of this scope.
+            TAGGED_EXPR => {
+                for value in child.children().skip(1) {
+                    self.read_child(scope, file, conditional, value, pending);
+                }
+            }
             // A member following a call, parentheses or a cast (IEEE 1800 A.8.1).
             MEMBER_EXPR => self.result_member(scope, file, &child),
             CALL => {
@@ -12219,6 +12228,11 @@ impl Builder {
             let Some(matches) = self.matched(element, file, &instance) else {
                 continue;
             };
+            if self.elements[element].kind == ElementKind::Checker
+                && self.written_in_a_checker(scope)
+            {
+                self.check_checker_output_connections(scope, file, element, &matches);
+            }
             // Positional and named connections are not mixed in one
             // instantiation (§23.3.2), and the first connection written in
             // the other form is reported.

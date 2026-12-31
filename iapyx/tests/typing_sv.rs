@@ -1846,6 +1846,7 @@ fn packed_structs_sum_their_members() {
     let pair = DataType::Struct(StructType {
         packed: true,
         union: false,
+        tagged: false,
         sign: Sign::Unsigned,
         members: vec![
             Member {
@@ -22934,47 +22935,34 @@ fn structure_patterns_are_checked_against_the_selectors_type() {
     }
 }
 
+/// A `tagged` pattern matches a tagged union alone (IEEE 1800-2017 §12.6),
+/// as a whole pattern and nested in a structure pattern.
 #[test]
-fn unsupported_case_patterns_are_reported_at_the_pattern() {
-    for (pattern, construct) in [
-        ("tagged Word .v", "tagged Word .v"),
-        ("'{tagged Word .v, .*}", "tagged Word .v"),
-    ] {
+fn a_tagged_pattern_of_no_tagged_union_is_an_error_at_the_pattern() {
+    for pattern in ["tagged Word .v", "'{tagged Word .v, .*}"] {
         let source = format!(
             "module m; typedef struct packed {{int a; int b;}} pair_t; \
              function automatic int f(input pair_t s); \
              case (s) matches .*: return 1; {pattern}: return 0; endcase \
              endfunction localparam P = f('0); endmodule"
         );
-        one_unsupported_at(
-            &source,
-            construct,
-            "a tagged union pattern in a pattern-matching case is not supported yet",
+        let (_, diagnostics) = module_reporting_sv(&source);
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{source}");
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert!(
+            errors[0]
+                .message
+                .starts_with("a `tagged` pattern matches a tagged union"),
+            "{source}: {}",
+            errors[0].message
+        );
+        let range = errors[0].range;
+        assert_eq!(
+            &source[range.start.as_usize()..range.end.as_usize()],
+            "tagged Word .v"
         );
     }
-}
-
-fn one_unsupported_at(source: &str, construct: &str, message: &str) {
-    let (_, diagnostics) = module_reporting_sv(source);
-    assert!(
-        diagnostics.errors().is_empty(),
-        "{source}: {:?}",
-        diagnostics.messages()
-    );
-    let unsupported = diagnostics.unsupported_constructs();
-    assert_eq!(
-        unsupported.len(),
-        1,
-        "{source}: {:?}",
-        diagnostics.messages()
-    );
-    assert_eq!(unsupported[0].message, message, "{source}");
-    let range = unsupported[0].range;
-    assert_eq!(
-        &source[range.start.as_usize()..range.end.as_usize()],
-        construct,
-        "{source}"
-    );
 }
 
 #[test]
@@ -33130,4 +33118,256 @@ fn pattern_format_preserves_member_names_and_enum_identity() {
         eval_sv(&scope, "RESULT").as_str(),
         Some(r#"'{'{state:BUSY, text:"a\"b\\c", data:4'b1xz0}}/BUSY/1"#)
     );
+}
+
+// ---- packed tagged unions ----------------------------------------------------------
+
+/// A packed tagged union of a `void` member and two members of unequal
+/// widths, with constants of each member.
+const TAGGED: &str = "typedef union tagged packed { void None; int Word; bit [3:0] Nib; } u_t; \
+    localparam u_t N = tagged None; localparam u_t W = tagged Word (5); \
+    localparam u_t B = tagged Nib 4'ha;";
+
+/// The tag numbers the members in their order, in the most significant bits,
+/// and the value stands in the least, with the bits between `0` (IEEE
+/// 1800-2017 §7.3.2).
+#[test]
+fn a_packed_tagged_union_holds_its_tag_above_its_member() {
+    let scope = scope_of_sv(TAGGED);
+    for (text, expected) in [
+        ("$bits(u_t)", 34),
+        ("N", 0),
+        ("W", 0x1_0000_0005),
+        ("B", 0x2_0000_000a),
+        ("W.Word", 5),
+        ("B.Nib", 10),
+        ("W == tagged_copy", 1),
+    ] {
+        let scope = if text.contains("tagged_copy") {
+            scope_of_sv(&format!("{TAGGED} localparam u_t tagged_copy = W;"))
+        } else {
+            scope.clone()
+        };
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+#[test]
+fn case_matches_selects_a_tagged_member_and_binds_its_value() {
+    let scope = scope_of_sv(&format!(
+        "{TAGGED} \
+         typedef struct packed {{ bit [3:0] a, b; }} pair_t; \
+         typedef union tagged packed {{ pair_t Pair; u_t Inner; }} outer_t; \
+         function automatic int f(input u_t u); \
+           case (u) matches \
+             tagged None: return -1; \
+             tagged Word .n &&& n > 5: return n + 1000; \
+             tagged Word 5: return 55; \
+             tagged Word .n: return n; \
+             tagged Nib .*: return 100; \
+             default: return -2; \
+           endcase \
+         endfunction \
+         function automatic int g(input outer_t o); \
+           case (o) matches \
+             tagged Pair '{{4'd1, .b}}: return b; \
+             tagged Pair: return 50; \
+             tagged Inner tagged Nib .n: return n; \
+             tagged Inner .*: return 60; \
+           endcase \
+         endfunction"
+    ));
+    for (call, expected) in [
+        ("f(N)", -1),
+        ("f(W)", 55),
+        ("f(tagged Word 9)", 1009),
+        ("f(tagged Word 3)", 3),
+        ("f(B)", 100),
+        ("g(tagged Pair '{1, 7})", 7),
+        ("g(tagged Pair '{2, 7})", 50),
+        ("g(tagged Inner tagged Nib 4'd9)", 9),
+        ("g(tagged Inner (tagged None))", 60),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+/// A constant function gives a tagged union a value in an initializer, an
+/// assignment and a `return`, and writes the member it holds.
+#[test]
+fn a_constant_function_builds_and_writes_a_tagged_union() {
+    let scope = scope_of_sv(&format!(
+        "{TAGGED} \
+         typedef struct {{ u_t first; u_t rest[2]; }} box_t; \
+         function automatic u_t make(input int n); \
+           if (n == 0) return tagged None; \
+           return tagged Word n; \
+         endfunction \
+         function automatic int local_writes(); \
+           u_t u = tagged Word 7; \
+           u.Word += 1; \
+           u.Word++; \
+           u.Word[4] = 1'b1; \
+           return u.Word; \
+         endfunction \
+         function automatic int retagged(); \
+           u_t u; \
+           u = tagged Word 7; \
+           u = tagged Nib 4'd3; \
+           return u.Nib; \
+         endfunction \
+         function automatic int inside_aggregates(); \
+           box_t box; \
+           box.first = tagged Word 2; \
+           box.rest = '{{tagged Nib 4'd4, make(6)}}; \
+           box.rest[1].Word = box.rest[1].Word + 1; \
+           return 100 * box.first.Word + 10 * box.rest[0].Nib + box.rest[1].Word; \
+         endfunction"
+    ));
+    for (call, expected) in [
+        ("make(0)", 0),
+        ("make(3).Word", 3),
+        ("local_writes()", 25),
+        ("retagged()", 3),
+        ("inside_aggregates()", 247),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+#[test]
+fn tagged_member_reads_use_the_members_state_type() {
+    let scope = scope_of_sv(
+        "typedef union tagged packed { logic L; bit B; } mixed_t; \
+         function automatic int f(); \
+           mixed_t u = tagged B 1; \
+           u[0] = 1'bx; \
+           if ($isunknown(u.B)) return -1; \
+           case (u) matches \
+             tagged B 0: u.B += 1; \
+             default: return 2; \
+           endcase \
+           if (u.B !== 1'b1) return 3; \
+           u = tagged L 1; \
+           u[0] = 1'bz; \
+           return $isunknown(u.L) ? 0 : 4; \
+         endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(0));
+}
+
+#[test]
+fn a_conditional_keeps_the_common_tagged_union_type() {
+    let scope = scope_of_sv(&format!(
+        "{TAGGED} function automatic int f(input bit pick); \
+           u_t a = tagged Word 5, b = tagged None; \
+           case (pick ? a : b) matches \
+             tagged Word .n: return (pick ? a : b).Word + n; \
+             tagged None: return -1; \
+             default: return 0; \
+           endcase \
+         endfunction"
+    ));
+    assert_eq!(eval_sv(&scope, "f(1)").to_i128(), Some(10));
+    assert_eq!(eval_sv(&scope, "f(0)").to_i128(), Some(-1));
+}
+
+/// Reading or writing a member a tagged union does not hold is an error
+/// (IEEE 1800-2017 §7.3.2, §11.9), and so is a use of `tagged` that names no
+/// value of its union.
+#[test]
+fn misuses_of_a_tagged_union_are_reported_where_they_are_written() {
+    let function = |body: &str| {
+        format!(
+            "{TAGGED} typedef union tagged packed {{ logic L; bit B; }} l_t; \
+             function automatic int f(); u_t u; {body} return 0; endfunction \
+             localparam P = f();"
+        )
+    };
+    for (source, at, message) in [
+        (
+            format!("{TAGGED} localparam P = W.Nib;"),
+            "Nib",
+            "holds another member than `Nib`",
+        ),
+        (
+            function("u = tagged Word 1; u.Nib = 2;"),
+            "u.Nib",
+            "holds another member than `Nib`",
+        ),
+        (
+            function("u = tagged None; u.Word += 2;"),
+            "u.Word",
+            "holds another member than `Word`",
+        ),
+        (
+            function("u = tagged Word 5; if (0) u.None = 1; return u.Word;"),
+            "None",
+            "is a `void` member",
+        ),
+        (function("l_t l; l.L = 1;"), "l.L", "has no known tag"),
+        (function("l_t l; return l.L;"), "L;", "has no known tag"),
+        // Every member of `u_t` is two-state, so a variable starts with
+        // the tag of the first.
+        (
+            function("u.Word = 2;"),
+            "u.Word",
+            "holds another member than `Word`",
+        ),
+        (
+            format!("{TAGGED} localparam P = N.None;"),
+            "None",
+            "is a `void` member",
+        ),
+        (
+            format!("{TAGGED} localparam u_t P = tagged Other 1;"),
+            "Other",
+            "has no member `Other`",
+        ),
+        (
+            format!("{TAGGED} localparam u_t P = tagged None 1;"),
+            "tagged None 1",
+            "takes no value",
+        ),
+        (
+            format!("{TAGGED} localparam u_t P = tagged Word;"),
+            "tagged Word",
+            "needs a value",
+        ),
+        (
+            format!("{TAGGED} localparam int P = tagged Word 1;"),
+            "tagged Word 1",
+            "makes a value of a tagged union",
+        ),
+        (
+            function("case (u) matches tagged None .v: return 1; endcase"),
+            "None .",
+            "which has no value to match",
+        ),
+        (
+            function("case (1) matches tagged Word .v: return v; endcase"),
+            "tagged Word .v",
+            "a `tagged` pattern matches a tagged union",
+        ),
+        (
+            "typedef struct { void a; } s_t; localparam int P = 1;".to_string(),
+            "a; }",
+            "only a tagged union has a `void` member",
+        ),
+    ] {
+        let (_, diagnostics) = module_reporting_sv(&format!("module m; {source} endmodule"));
+        let text = format!("module m; {source} endmodule");
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert!(
+            errors[0].message.contains(message),
+            "{source}: {}",
+            errors[0].message
+        );
+        let written = &text[errors[0].range.start.as_usize()..errors[0].range.end.as_usize()];
+        assert!(
+            written.starts_with(at) || at.starts_with(written),
+            "{source}: reported at `{written}`"
+        );
+    }
 }

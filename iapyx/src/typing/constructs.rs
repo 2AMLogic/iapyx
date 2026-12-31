@@ -13,7 +13,7 @@ use crate::typing::data_type::{ArrayDimension, ArrayType, DataType, Range, Struc
 use crate::typing::evaluator::{
     checked_total, checked_width, Context, Evaluated, Evaluator, PatternOrigin, Unwrapped, SELF,
 };
-use crate::typing::expr::{integral_bits, signs_together, wildcard_eq, Index};
+use crate::typing::expr::{integral_bits, signs_together, wildcard_eq, Index, Tag};
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::operators::{
     can_order_strings, compare_strings, is_unbounded_endpoint, operands_of, string_of,
@@ -816,6 +816,88 @@ impl Evaluator<'_> {
             values.push(value);
         }
         Evaluated::new(ty.clone(), Some(Value::Array(values)))
+    }
+
+    /// A tagged union expression, `tagged Member value`, in the tagged union
+    /// its context gives it (IEEE 1800-2017 §7.3.2, §11.9): the tag in the
+    /// most significant bits, the value of the member in the least, and `0`
+    /// in the bits between, which the standard leaves undefined.
+    pub(super) fn tagged_value(
+        &mut self,
+        tagged: &ast::TaggedExpr,
+        target: Option<&DataType>,
+        want: bool,
+        origin: PatternOrigin,
+    ) -> Evaluated {
+        let node = tagged.syntax();
+        let Some(target) = target.filter(|target| **target != DataType::Error) else {
+            return Self::poison();
+        };
+        let record = match target {
+            DataType::Struct(record) if record.tagged => record,
+            _ => {
+                return self.error(
+                    node.text_range(),
+                    format!(
+                    "`tagged` makes a value of a tagged union, and the target has type `{target}`"
+                ),
+                )
+            }
+        };
+        let Some(name) = tagged.member() else {
+            return self.error(node.text_range(), "`tagged` names no member");
+        };
+        let text = name.syntax().text();
+        let Some(index) = member_key(name.syntax()).and_then(|name| record.member_index(name))
+        else {
+            return self.error(
+                name.syntax().text_range(),
+                format!("`{target}` has no member `{text}`"),
+            );
+        };
+        let member = record.members[index].ty.clone();
+        let held = match (tagged.value(), member == DataType::Void) {
+            (None, true) => None,
+            (Some(_), true) => {
+                return self.error(
+                    node.text_range(),
+                    format!("`{text}` is a `void` member, which takes no value"),
+                )
+            }
+            (None, false) => {
+                return self.error(
+                    node.text_range(),
+                    format!("the member `{text}` needs a value of type `{member}`"),
+                )
+            }
+            (Some(value), false) => {
+                let previous = std::mem::replace(&mut self.pattern_origin, origin);
+                let held = self.value_for(&value, &member, want);
+                self.pattern_origin = previous;
+                if held.ty == DataType::Error {
+                    return held;
+                }
+                if want && held.value.is_none() {
+                    return Evaluated::new(target.clone(), None);
+                }
+                held.value
+            }
+        };
+        let value = want.then(|| {
+            let mut bits = Vec4::filled(record.width(), Bit::Zero);
+            if let Some(Value::Int(held, _)) = &held {
+                for bit in 0..held.width().min(bits.width()) {
+                    bits.set_bit(bit, held.bit(bit));
+                }
+            }
+            let tag = Tag::of(record, index);
+            let tag_bits = tag.bits();
+            for bit in 0..tag_bits.width() {
+                bits.set_bit(tag.lsb() + bit, tag_bits.bit(bit));
+            }
+            Value::Int(bits, record.sign)
+        });
+        Evaluated::new(target.clone(), value)
     }
 
     /// Only a pattern initialized directly by a parameter declaration inherits

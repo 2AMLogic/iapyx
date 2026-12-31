@@ -975,6 +975,11 @@ impl<'a> Evaluator<'a> {
                     }
                     continue;
                 }
+                // The name after `tagged` is a member, not one of this scope.
+                TAGGED_EXPR => {
+                    pending.extend(node.children().skip(1).map(|value| (value, follows_calls)));
+                    continue;
+                }
                 PATH_EXPR => {
                     self.eval(&node, SELF, false);
                 }
@@ -1506,6 +1511,7 @@ impl<'a> Evaluator<'a> {
                     | SyntaxKind::TASK_ENABLE
                     | SyntaxKind::EXPR_STMT
                     | SyntaxKind::ASSIGN_PATTERN
+                    | SyntaxKind::TAGGED_EXPR
                     | SyntaxKind::MEMBER_EXPR
             ) || bare_write(&node).is_some()
                 || dotted_name(&node).is_some()
@@ -1791,7 +1797,7 @@ impl<'a> Evaluator<'a> {
         if want
             && evaluated.value.is_some()
             && self.value_probe.is_none()
-            && node.descendant(SyntaxKind::ASSIGN_PATTERN).is_some()
+            && takes_its_type(node)
             && self.skipped_expression(node, Some(ty), &mut Vec::new()).ty == DataType::Error
         {
             return Self::poison();
@@ -2032,9 +2038,7 @@ impl<'a> Evaluator<'a> {
                 frame.bind(declared_name, Local::Variable(binding, None));
                 if let Some(init) = declared.value() {
                     if mode != FrameMode::Execute {
-                        if mode == FrameMode::CheckDeclarations
-                            && init.descendant(SyntaxKind::ASSIGN_PATTERN).is_none()
-                        {
+                        if mode == FrameMode::CheckDeclarations && !takes_its_type(&init) {
                             frame.check_bare_writes(self, &init);
                         } else {
                             frame.read_for_check(self, mode, |inner| {
@@ -2856,12 +2860,20 @@ impl Frame<'_> {
                     self.check_expression_type(evaluator, mode, &node, false);
                     continue;
                 }
-                // Check a pattern in the context of its assignment or return.
-                // Its keys and element types must be valid even in a branch
-                // the function does not execute (§10.9, §13.4.3).
+                // Check patterns and tagged values in their assignment or
+                // return context, even in an untaken branch (§10.9, §11.9).
                 BLOCKING_ASSIGN | INC_DEC_STMT | RETURN_STMT
-                    if mode == FrameMode::CheckDeclarations
-                        && node.descendant(ASSIGN_PATTERN).is_none() => {}
+                    if mode == FrameMode::CheckDeclarations && !takes_its_type(&node) => {}
+                // A void member has no storage. Type the destination without
+                // reading the active tag, which depends on execution.
+                LVALUE if mode == FrameMode::CheckDeclarations => {
+                    if let Some(target) = ast::Lvalue::from_syntax(node.clone()).expr() {
+                        if target.kind() == MEMBER_EXPR || dotted_name(&target).is_some() {
+                            self.read_declarations(evaluator, |inner| inner.type_of(&target));
+                            continue;
+                        }
+                    }
+                }
                 BLOCKING_ASSIGN | INC_DEC_STMT => {
                     self.read_declarations(evaluator, |inner| inner.check_update(&node));
                     continue;
@@ -2947,14 +2959,14 @@ impl Frame<'_> {
             }
             check_calls_only |= matches!(
                 node.kind(),
-                ASSIGN_PATTERN | TYPE_EXPR | PATTERN_ITEM | NEW_EXPR
+                ASSIGN_PATTERN | TAGGED_EXPR | TYPE_EXPR | PATTERN_ITEM | NEW_EXPR
             );
             pending.extend(node.children());
         }
         if check_calls_only {
             // Calls within an argument are checked by the outer call.
             for call in calls.into_iter().rev() {
-                if call.syntax().descendant(ASSIGN_PATTERN).is_some() {
+                if takes_its_type(call.syntax()) {
                     self.read_for_check(evaluator, mode, |inner| inner.call(&call, false));
                 }
             }
@@ -3214,10 +3226,7 @@ impl Frame<'_> {
             };
             let item_type = self.read(evaluator, |inner| inner.with_dimensions(&ty, &declared));
             let value = match declared.value() {
-                Some(init)
-                    if mode == FrameMode::CheckDeclarations
-                        && init.descendant(SyntaxKind::ASSIGN_PATTERN).is_none() =>
-                {
+                Some(init) if mode == FrameMode::CheckDeclarations && !takes_its_type(&init) => {
                     self.check_expression_type(evaluator, mode, &init, false);
                     None
                 }
@@ -5784,12 +5793,12 @@ impl Frame<'_> {
                 }
                 (Part::StringByte(index), Value::Str(bytes)) => {
                     let (bits, sign) = string_byte(bytes, *index);
-                    return path.read_bits(Value::Int(bits, sign));
+                    return path.read_bits(evaluator, range, Value::Int(bits, sign));
                 }
                 _ => return Err(()),
             };
         }
-        path.read_bits(value.clone())
+        path.read_bits(evaluator, range, value.clone())
     }
 
     /// `++` or `--` as a statement: the left-hand side takes its value plus
@@ -5874,6 +5883,8 @@ impl Frame<'_> {
                 let Some(Value::Int(base, _)) = slot else {
                     return Err(());
                 };
+                Selection::check_tags(&path.bits, base)
+                    .map_err(|message| evaluator.diags.error(range, message))?;
                 Selection::store(&path.bits, base, value.bits().ok_or(())?);
             }
             return Ok(Flow::Next);
@@ -5926,6 +5937,8 @@ impl Frame<'_> {
                     let Value::Int(base, _) = current else {
                         return Err(());
                     };
+                    Selection::check_tags(&path.bits, base)
+                        .map_err(|message| evaluator.diags.error(range, message))?;
                     Selection::store(&path.bits, base, value.bits().ok_or(())?);
                 }
                 break;
@@ -6260,6 +6273,14 @@ fn foreach_dimensions(ty: &DataType) -> Vec<Iterated> {
     dimensions
 }
 
+/// Whether `node` writes a value that takes its type from its context, an
+/// assignment pattern or a tagged union expression, which is checked where
+/// its target is known (IEEE 1800-2017 §10.9, §11.9).
+fn takes_its_type(node: &SyntaxNode) -> bool {
+    node.descendant(SyntaxKind::ASSIGN_PATTERN).is_some()
+        || node.descendant(SyntaxKind::TAGGED_EXPR).is_some()
+}
+
 /// The selects of the left-hand side of an assignment in a constant
 /// function: the elements of the unpacked arrays and the members of the
 /// unpacked structs it descends through, in source order, then the bits of
@@ -6322,7 +6343,18 @@ impl Part {
 }
 
 impl Target {
-    fn read_bits(&self, mut value: Value) -> Result<Value, ()> {
+    fn read_bits(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        range: TextRange,
+        mut value: Value,
+    ) -> Result<Value, ()> {
+        if self.bits.is_empty() {
+            return Ok(value);
+        }
+        let base = value.bits().ok_or(())?;
+        Selection::check_tags(&self.bits, base)
+            .map_err(|message| evaluator.diags.error(range, message))?;
         for selection in &self.bits {
             value = selection.read(value.bits().ok_or(())?);
         }

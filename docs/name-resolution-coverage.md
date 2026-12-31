@@ -1875,6 +1875,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - A checker is a scope: its formal arguments and what its body declares are its names, and a name used in it is resolved in the checker, then in the scope the checker is declared in, a module, an interface, a program, a checker, a package, a generate block or `$unit` included.
 - Under §17.2 an omitted direction inherits from the preceding formal and defaults to `input` for the first formal.
+- An input formal of a checker is not modified by it (§17.2): an assignment whose target is the formal, a select or a member of it is reported, in the checker, in a function it declares and in a checker nested in it. The same rule applies when a resolved task, function, method or constructor copies back to an `output` or `inout` actual (§13.5.1). An input used to index another destination is a read.
+- A child checker's output drives the connected destination (§17.3). Positional, named, implicit and wildcard connections report a write to an enclosing checker input at the actual name, or at `.*` for a wildcard. An explicitly open port overrides the wildcard.
 - If both direction and type are omitted, the first formal is `input untyped` and later formals inherit the preceding type (§16.8, §16.12).
 - A formal that writes no type, the direction alone included, is untyped, and a formal after a typed one has its type (§16.8): a member of an untyped formal is not read in the checker, since it has the type of the actual at each instance, and a member of a typed one is read in the type or reported.
 - The default of a formal is read in the checker.
@@ -1904,7 +1906,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Forward references to checker declarations outside the compilation unit remain unchecked when no wildcard import competes for the name.
 - A checker instance is not in the static instance tree, so a generate construct of a checker has no instance to search a hierarchical name from.
 - A member of an untyped formal is not read against the actual of its instance (§11.12, §16.8).
-- Type checking still needs to enforce the type requirement for an explicitly directed formal, the legal types of formals, and the restriction on modifying an input formal.
+- Type checking still needs to enforce the type requirement for an explicitly directed formal and the legal types of formals. The input-write check does not trace mutations through a subroutine's `ref` argument or classify output arguments of system tasks.
 
 **Read by**
 
@@ -1921,6 +1923,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_name_used_in_a_checker_is_resolved_in_the_scope_the_checker_is_declared_in`
 - `tests/name_resolution.rs::a_name_no_scope_declares_is_reported_where_it_is_used_in_a_checker`
 - `tests/name_resolution.rs::a_checker_formal_takes_the_direction_written_or_that_of_the_formal_before_it`
+- `tests/name_resolution.rs::a_write_of_an_input_formal_of_a_checker_is_reported`
+- `tests/name_resolution.rs::indirect_writes_to_checker_inputs_are_reported_at_the_destination`
+- `tests/name_resolution.rs::a_wildcard_reports_each_checker_input_driven_by_a_child_output`
+- `tests/name_resolution.rs::a_checker_call_checks_the_direction_of_each_upward_callee`
 - `tests/name_resolution.rs::a_checker_formal_with_no_type_of_its_own_has_the_type_of_the_formal_before_it`
 - `tests/name_resolution.rs::a_member_of_an_untyped_formal_of_a_checker_is_not_reported`
 - `tests/name_resolution.rs::a_bare_formal_after_a_typed_one_in_a_property_a_sequence_or_a_checker_takes_its_type`
@@ -3859,6 +3865,10 @@ Verilator agrees with the resolver on these probes:
 | `checker c(input logic a, output bit f)` with `assign f = a;`, instantiated as `c ck(x)` | The explicitly declared output formal is left unconnected (§17.2, §17.3). | Accept, `PINMISSING` |
 | `checker c(pair_t p, pair_t q)` reading `p.hi` and `q.lo`, where `pair_t` is a packed struct | Both formals explicitly declare `pair_t` (§17.2). | Accept |
 | `checker c(input logic a, output bit f, output bit g)` assigning to `f` and `g` | Both assigned formals are explicitly outputs (§17.2). | Accept |
+| `checker c(logic a)` with `initial a = 1;`, and `assign`, `++`, a select in a concatenation and a struct member written to an input formal | An input checker formal argument is not modified by the checker (§17.2). | `ASSIGNIN` |
+| An input passed to a named `inout` task argument or an `output` of a package function, a method, a constructor or a call within an index | Copy-out writes the checker input (§13.5.1, §17.2). | `ASSIGNIN` |
+| An input used to select an output destination, or a local that hides the input passed as the output | The destination is the selected variable or local (§13.5.1, §17.2). | Accept |
+| A block variable or a property local variable named as an input formal, and assigned | The assignment names the declaration that hides the formal (§17.2, §23.9). | Accept |
 | A checker declaring `default clocking @clock`, a function and a property, with `assert property (@clock a \|-> f(a))` | A clocking event, a function and a property declared in a checker are its names, and the assertion reads them there (§17.2). | Accept |
 | A checker of the compilation unit reading a variable of the compilation unit | A name used in a checker is resolved in the scope the checker is declared in (§17.2). | Accept |
 | `checker c(logic a, b)` reading `q` | A name no scope declares is reported where it is used. | Reject, `Can't find definition of variable: 'q'` |
@@ -3878,6 +3888,14 @@ standard:
 | `initial $display(u.q)` in a checker of the compilation unit, instantiated in `top`, which declares `leaf u()` | "Variables used in a checker that are neither formal arguments to the checker nor internal variables of the checker are resolved according to the scoping rules from the scope in which the checker is declared" (§17.2). The compilation unit has no enclosing instance, so the upward name finds none (§23.8). | Accept |
 | `checker c(pair_t p, q)` reading `p.hi` and `q.lo`, where `pair_t` is a packed struct | `q` inherits `pair_t` from `p`, so `q.lo` resolves to the struct member (§17.2). | Rejects `q.lo` because it gives `q` type `logic`. |
 | `checker c(input logic a, output bit f, g)` assigning to `f` and `g` | `g` inherits the `output` direction and `bit` type from `f`, so assigning to it is permitted (§17.2). The direction rule test checks `g`'s port symbol directly. | Rejects the assignment to `g` with `ASSIGNIN` because it treats `g` as an input. |
+
+Verilator 5.054 rejects a checker instance in the body of another checker at
+syntax, including a legal connection between two output formals. Icarus
+Verilog 13.0 stops at the checker declaration. The resolver accepts the
+output-to-output connection and diagnoses a child output connected to a
+parent input (§17.2, §17.3). The differential test
+`checker_outputs_and_copy_out_arguments_resolve_their_destinations` records
+both cases alongside the subroutine calls above.
 
 The `checker_lookup_in_source_order_matches_the_standard` probes cover
 checker instantiations under §3.12.1, §17.3 and §26.3. Verilator 5.054
