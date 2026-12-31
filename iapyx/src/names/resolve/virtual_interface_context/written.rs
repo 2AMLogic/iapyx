@@ -60,7 +60,6 @@ pub(in crate::names) type Callees =
     BTreeMap<crate::design::Loc, Vec<(Option<InstanceId>, SymbolId)>>;
 
 pub(in crate::names) struct SensitivityLists {
-    callees: Callees,
     inferred: Vec<InferredProcedure>,
 }
 
@@ -126,11 +125,11 @@ impl Builder {
         within(symbol.file, &symbol.node) || within(body_file, &body)
     }
 
-    /// Index resolved calls once for both wildcards and inferred procedures.
+    /// Collect the reads and writes of inferred procedures once.
     fn sensitivity_lists(&self) -> &SensitivityLists {
         self.sensitivity_lists.get_or_init(|| {
             let mut found = Vec::new();
-            let callees = self.callees();
+            let callees = self.resolved_callees();
             for (file, source) in self.files.iter().enumerate() {
                 let mut pending = vec![source.parse.syntax()];
                 while let Some(node) = pending.pop() {
@@ -140,18 +139,19 @@ impl Builder {
                         found.push(InferredProcedure {
                             file,
                             range: node.text_range(),
-                            reach: self.reach(&callees, file, &node),
+                            reach: self.reach(callees, file, &node),
                         });
                     } else {
                         pending.extend(node.children());
                     }
                 }
             }
-            SensitivityLists {
-                callees,
-                inferred: found,
-            }
+            SensitivityLists { inferred: found }
         })
+    }
+
+    fn resolved_callees(&self) -> &Callees {
+        self.resolved_callees.get_or_init(|| self.callees())
     }
 
     fn callees(&self) -> Callees {
@@ -181,6 +181,28 @@ impl Builder {
         callees
     }
 
+    /// The declarations selected at a call after name resolution, including
+    /// the constructor selected by the context of an unqualified `new`.
+    pub(in crate::names::resolve) fn call_targets(
+        &self,
+        file: FileId,
+        call: &SyntaxNode,
+    ) -> &[(Option<InstanceId>, SymbolId)] {
+        let targets = match call.kind() {
+            NEW_EXPR => self.constructors.get(&source_loc(file, call)),
+            kind => {
+                let callee = if kind == MEMBER_EXPR {
+                    PATH_NAME
+                } else {
+                    PATH_EXPR
+                };
+                call.child_node(callee)
+                    .and_then(|node| self.resolved_callees().get(&source_loc(file, &node)))
+            }
+        };
+        targets.map(Vec::as_slice).unwrap_or_default()
+    }
+
     /// An output argument only copies out (§13.5.1). The formal is that of
     /// the call in the instances `readers` that read the argument; an input
     /// or inout in any of them is a read. A `new` calls the constructor of
@@ -193,24 +215,7 @@ impl Builder {
         component: TextRange,
         readers: &[InstanceId],
     ) -> bool {
-        let targets = match call.kind() {
-            NEW_EXPR => self.constructors.get(&source_loc(file, call)),
-            kind => {
-                let callee = if kind == MEMBER_EXPR {
-                    PATH_NAME
-                } else {
-                    PATH_EXPR
-                };
-                call.child_node(callee).and_then(|node| {
-                    self.sensitivity_lists()
-                        .callees
-                        .get(&source_loc(file, &node))
-                })
-            }
-        };
-        let Some(targets) = targets else {
-            return false;
-        };
+        let targets = self.call_targets(file, call);
         let Some((position, argument)) =
             arguments_of(arguments).find(|(_, arg)| arg.text_range().contains(component.start))
         else {
@@ -360,7 +365,9 @@ impl Builder {
                 }
                 let symbol = &self.symbols[subprogram];
                 if let Some(arguments) = &call.arguments {
-                    written_actuals(&symbol.node, arguments, &mut written);
+                    for output in copy_out_arguments(&symbol.node, arguments) {
+                        written_names(&output, true, &mut written);
+                    }
                 }
                 if symbol.kind != SymbolKind::Function {
                     continue;
@@ -602,7 +609,7 @@ fn supplied_formals(formals: &[MethodArgument], arguments: Option<&SyntaxNode>) 
 }
 
 /// The `ARG`s of an argument list, each with its position.
-fn arguments_of(arguments: &SyntaxNode) -> impl Iterator<Item = (usize, SyntaxNode)> {
+fn arguments_of(arguments: &SyntaxNode) -> impl Iterator<Item = (usize, SyntaxNode)> + use<> {
     arguments.child_nodes(ARG).enumerate()
 }
 
@@ -621,16 +628,19 @@ fn formal_of(formals: &[MethodArgument], position: usize, argument: &SyntaxNode)
     }
 }
 
-/// Adds to `names` those the call of `subprogram` writes through its `output`
-/// and `inout` arguments, by position or by name (§13.5).
-fn written_actuals(subprogram: &SyntaxNode, arguments: &SyntaxNode, names: &mut Vec<SyntaxNode>) {
+/// Actual arguments copied back on return, matched by position or name
+/// against the subprogram's output and inout formals (§13.5.1).
+pub(in crate::names::resolve) fn copy_out_arguments(
+    subprogram: &SyntaxNode,
+    arguments: &SyntaxNode,
+) -> impl Iterator<Item = SyntaxNode> + use<> {
     let formals = method_arguments(subprogram);
-    for (position, argument) in arguments_of(arguments) {
-        let formal = formal_of(&formals, position, &argument).map(|at| &formals[at]);
-        if formal.is_some_and(|formal| matches!(formal.direction, "output" | "inout")) {
-            written_names(&argument, true, names);
-        }
-    }
+    arguments_of(arguments)
+        .filter(move |(position, argument)| {
+            formal_of(&formals, *position, argument)
+                .is_some_and(|at| matches!(formals[at].direction, "output" | "inout"))
+        })
+        .map(|(_, argument)| argument)
 }
 
 /// The names the assignments under `node` write; the names in the indices of

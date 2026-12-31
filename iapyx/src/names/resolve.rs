@@ -12165,6 +12165,11 @@ impl Builder {
             let Some(matches) = self.matched(element, file, &instance) else {
                 continue;
             };
+            if self.elements[element].kind == ElementKind::Checker
+                && self.written_in_a_checker(scope)
+            {
+                self.check_checker_output_connections(scope, file, element, &matches);
+            }
             // Positional and named connections are not mixed in one
             // instantiation (§23.3.2), and the first connection written in
             // the other form is reported.

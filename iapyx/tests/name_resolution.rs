@@ -14119,6 +14119,82 @@ fn a_write_of_an_input_formal_of_a_checker_is_reported() {
     }
 }
 
+/// Output and inout arguments copy back to the actual (§13.5.1), and a
+/// child checker's output drives its connection (§17.2, §17.3).
+#[test]
+fn indirect_writes_to_checker_inputs_are_reported_at_the_destination() {
+    let declarations = concat!(
+        "function automatic void put(input bit v, output bit q); q = v; endfunction\n",
+        "task automatic swap(inout bit q); q = !q; endtask\n",
+        "checker child(input bit v, output bit q); assign q = v; endchecker\n",
+        "checker outer(input bit [1:0] a, input bit q, output bit v);\n",
+    );
+    let expected = ["is an input formal argument of a checker".to_owned()];
+    for (body, at) in [
+        ("initial put(v, a[q]);", "a["),
+        ("initial put(.q(q), .v(v));", "q)"),
+        ("initial swap(q);", "q)"),
+        ("initial put(q, {v, a[0]});", "a["),
+        ("checker inner; initial swap(q); endchecker", "q)"),
+        ("child u(v, a[q]);", "a["),
+        ("child u(.q(q), .v(v));", "q)"),
+        ("child u(.q, .v);", "q,"),
+        ("child u(.*);", ".*"),
+    ] {
+        let program = format!("{declarations}  {body}\nendchecker\nmodule top; endmodule");
+        one_error_at(&program, 5, at, &expected);
+    }
+    for body in [
+        "bit [1:0] tmp; initial put(q, tmp[a]);",
+        "initial begin : local_block bit q; swap(q); end",
+        "child u(q, v);",
+        "child u(.q(v), .*);",
+        "child u(.q(), .*);",
+        "if (1) begin : n bit q; child u(.*); end",
+    ] {
+        clean(&resolve(&format!(
+            "{declarations}  {body}\nendchecker\nmodule top; endmodule"
+        )));
+    }
+}
+
+#[test]
+fn a_wildcard_reports_each_checker_input_driven_by_a_child_output() {
+    let program = concat!(
+        "checker child(output bit x, y, input bit z); endchecker\n",
+        "checker outer(input bit x, y, z);\n",
+        "  child u(.*);\n",
+        "endchecker\nmodule top; endmodule",
+    );
+    reports(
+        &resolve(program),
+        &[
+            "t.sv:3:11: error: `x` is an input formal argument",
+            "t.sv:3:11: error: `y` is an input formal argument",
+        ],
+    );
+}
+
+#[test]
+fn a_checker_call_checks_the_direction_of_each_upward_callee() {
+    let declarations = concat!(
+        "module reader; task t(input bit v); endtask endmodule\n",
+        "module writer; task t(output bit v); v = 1; endtask endmodule\n",
+        "module mid; checker c(input bit a); initial service.t(a); endchecker c ck(1); endmodule\n",
+        "module r; reader service(); mid m(); endmodule\n",
+        "module w; writer service(); mid m(); endmodule\n",
+    );
+    for top in ["r first(); w second();", "w first(); r second();"] {
+        let program = format!("{declarations}module top; {top} endmodule");
+        one_error_at(
+            &program,
+            3,
+            "a); endchecker",
+            &["`a` is an input formal argument".to_owned()],
+        );
+    }
+}
+
 /// A formal of a checker that writes no type is untyped (IEEE 1800 §17.2,
 /// §16.8): the direction alone writes none, as do `untyped`, a first bare
 /// formal and a formal after an untyped one. It has the type of the actual
