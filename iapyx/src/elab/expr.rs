@@ -21,7 +21,7 @@ use crate::design::{
 use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::literal::{self, LiteralError, MAX_WIDTH};
 use crate::typing::system::{
-    dynamic_bit_stream_operand, is_array_query, is_standard_function, is_system_task,
+    dynamic_bit_stream_operand, is_standard_function, is_system_task, queries_type,
     written_argument_positions, BitQuery,
 };
 use crate::typing::WrittenCast;
@@ -814,7 +814,15 @@ impl Elaborator<'_> {
             if arg.name().is_some() {
                 self.unsupported(Section::SvExpressions, arg_loc, "a named argument");
             }
-            match arg.expr() {
+            let written = arg.expr();
+            if name == "typename"
+                && (arg.syntax().child_node(DATA_TYPE).is_some()
+                    || matches!(written, Some(Written::Node(ast::ExprKind::Type(_)))))
+            {
+                args.push(self.query_type_argument(ctx, &arg));
+                continue;
+            }
+            match written {
                 Some(written) => {
                     let position = args.len();
                     args.push(self.system_call_argument(ctx, name, &written, position));
@@ -831,6 +839,37 @@ impl Elaborator<'_> {
             args.push(self.omitted_argument(comma_loc));
         }
         args
+    }
+
+    /// Keep the written type of a `$typename` operand in the design after
+    /// instance specialization (§20.6.1), just as for a type parameter.
+    fn query_type_argument(&mut self, ctx: Ctx, arg: &ast::Arg) -> ExprId {
+        let node = arg.syntax();
+        let loc = self.loc(node);
+        match self.expression_query(ctx, &[], node, |evaluator| {
+            evaluator.type_or_expression(arg).ty
+        }) {
+            Ok(ty) => {
+                if let Some(ty) = plan::elaborated_type(&ty) {
+                    let id = self.builder.add_type(ty);
+                    return self.builder.add_expr(Expr {
+                        kind: ExprKind::Const(Const::Type(id)),
+                        loc,
+                    });
+                }
+                self.unsupported(
+                    Section::Typing,
+                    loc,
+                    "a `$typename` operand of a type the design cannot represent",
+                );
+            }
+            Err(diagnostics) => {
+                for diagnostic in diagnostics {
+                    self.report(diagnostic);
+                }
+            }
+        }
+        self.unread_expr(loc)
     }
 
     /// An argument a call of a system task or function leaves out,
@@ -966,7 +1005,7 @@ impl Elaborator<'_> {
         // A data query reads the type of its first operand, so even a
         // constant query can name a hierarchical operand (IEEE 1800 §20.6, §20.7).
         let ctx = if position == 0
-            && (matches!(name, "bits" | "typename") || is_array_query(name))
+            && queries_type(name)
             && matches!(ctx.names, HierarchicalNames::Refused(_))
         {
             ctx.with_names(HierarchicalNames::Read)

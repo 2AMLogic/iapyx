@@ -198,14 +198,13 @@ fn in_operand(operands: &[TextRange], call: &SyntaxNode) -> bool {
         .any(|operand| operand.contains(call.text_range().start))
 }
 
-/// Whether the callee is `$bits` or an array query function, which reads its
-/// first argument for a type.
-fn is_type_query(callee: &ast::PathExpr) -> bool {
+/// Whether the callee reads its first argument for a type.
+pub(super) fn is_type_query(callee: &ast::PathExpr) -> bool {
     callee.is_system()
         && callee
             .name()
             .and_then(|name| name.strip_prefix('$'))
-            .is_some_and(|name| name == "bits" || crate::typing::system::is_array_query(name))
+            .is_some_and(crate::typing::system::queries_type)
 }
 
 /// Each disable statement and the enclosing block it exits.
