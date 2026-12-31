@@ -1198,6 +1198,52 @@ fn a_recursive_instantiation_and_an_endless_loop_are_reported_not_followed() {
 }
 
 #[test]
+fn recursive_instantiation_extended_by_generated_defparams_hits_the_depth_limit() {
+    // The planner walks to the instantiation limit on the caller's stack.
+    let rendered = std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(|| {
+            design(
+                "module leaf; endmodule
+module rec #(parameter N=0);
+  leaf u();
+  if (N>0) begin : b
+    rec #(N-1) r();
+    defparam r.N=N;
+  end
+endmodule
+module top; rec t(); defparam t.N=1; endmodule",
+            )
+            .render_diagnostics()
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(
+        rendered
+            .contains("top.sv:5:16: error: `r` instantiates a module more than 200 levels deep"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn bounded_recursion_applies_generated_defparams_at_each_level() {
+    let plan = design(
+        "module rec #(parameter N=0);
+  if (N>0) begin : b
+    rec #(0) r();
+    defparam r.N=N-1;
+  end
+endmodule
+module top; rec t(); defparam t.N=3; endmodule",
+    );
+    assert!(plan.diagnostics.is_empty(), "{}", plan.render_diagnostics());
+    assert_eq!(decimal(&plan, "top.t.b.r.b.r", "N"), "1");
+    assert_eq!(decimal(&plan, "top.t.b.r.b.r.b.r", "N"), "0");
+    assert!(plan.find("top.t.b.r.b.r.b.r.b").is_none());
+}
+
+#[test]
 fn a_design_read_as_verilog_2005_elaborates_the_same_hierarchy() {
     let source = concat!(
         "module leaf; initial $display(\"%m\"); endmodule\n",
@@ -2723,6 +2769,69 @@ fn a_defparam_in_a_discarded_generate_branch_does_not_reach_its_replacement() {
         "{}",
         design.render_diagnostics()
     );
+}
+
+#[test]
+fn generated_defparams_report_errors_only_in_the_selected_branch() {
+    let plan = design(
+        "module leaf #(parameter P=0, Q=0); endmodule
+module stage #(parameter ENABLE=0);
+  if (ENABLE) begin : g
+    leaf u[1:0]();
+    defparam u[0].P=7, u[MISSING].P=3, u[1].BAD=9, u[0].Q=4;
+  end else begin : g
+    defparam absent.P=1;
+  end
+  defparam g.u[0].Q=9;
+endmodule
+module top; stage s(); defparam s.ENABLE=1; endmodule",
+    );
+    assert_eq!(decimal(&plan, "top.s.g.u[0]", "P"), "7");
+    assert_eq!(decimal(&plan, "top.s.g.u[1]", "P"), "0");
+    // The later statement keeps precedence over the newly discovered one.
+    assert_eq!(decimal(&plan, "top.s.g.u[0]", "Q"), "9");
+    assert_eq!(
+        plan.render_diagnostics(),
+        "top.sv:5:26: error: `MISSING` is not a name this scope knows\n\
+         top.sv:5:40: error: no parameter named `BAD` in `leaf`\n"
+    );
+}
+
+#[test]
+fn a_transient_generate_block_does_not_introduce_a_defparam() {
+    let plan = design(
+        "module leaf #(parameter P=0); endmodule
+module stage #(parameter A=0, B=0);
+  if (A != B) begin : transient
+    leaf u(); defparam u.P=99;
+  end
+  if (A == 2 && B == 2) begin : ready
+    leaf u(); defparam u.P=A+B;
+  end
+endmodule
+module holder #(parameter K=0);
+  stage #(.A(K)) s(); defparam s.B=K;
+endmodule
+module top; holder h(); defparam h.K=2; endmodule",
+    );
+    assert!(plan.diagnostics.is_empty(), "{}", plan.render_diagnostics());
+    assert_eq!(decimal(&plan, "top.h.s.ready.u", "P"), "4");
+}
+
+#[test]
+fn a_generated_defparam_replacing_its_own_loop_iteration_is_not_an_error() {
+    let plan = design(
+        "module top;
+  parameter N=0;
+  for (genvar i=N; i==N; i++) begin : g
+    defparam top.N=i+1;
+  end
+endmodule",
+    );
+    // The references accept it. The value of `N` is not pinned: the
+    // statement is read on the first walk, which does not yet keep it inside
+    // its generate block as IEEE 1364-2005 §12.2.1 requires.
+    assert!(plan.diagnostics.is_empty(), "{}", plan.render_diagnostics());
 }
 
 #[test]

@@ -70,9 +70,8 @@ impl ParamState {
         }
     }
 
-    /// What gives the parameter of the scope `id` its value, where
-    /// `defparam_scopes` holds the scope each defparam stands in.
-    fn source(&self, id: ScopeId, defparam_scopes: &[Option<ScopeId>]) -> Option<ValueSource> {
+    /// What gives the parameter of the scope `id` its value.
+    fn source(&self, id: ScopeId, defparams: &[Defparam]) -> Option<ValueSource> {
         let (expr, scope, defparam) = match &self.given {
             // A written data type has no timing expression.
             Some(Given::Instance { value, scope }) if value.kind() != DATA_TYPE => {
@@ -81,7 +80,11 @@ impl ParamState {
             Some(Given::Instance { .. }) => return None,
             Some(Given::Defparam { index, .. }) => {
                 let (expr, _) = self.origin_node.as_ref()?;
-                (expr, (*defparam_scopes.get(*index)?)?, true)
+                (
+                    expr,
+                    defparams.get(*index).filter(|dp| !dp.gone)?.scope,
+                    true,
+                )
             }
             None => (self.declared.default.as_ref()?, id, false),
         };
@@ -164,7 +167,7 @@ struct ScopeState {
     declared_names: HashSet<String>,
 }
 
-/// A `defparam` item as it was read in the first pass: its target, relative
+/// A `defparam` assignment as it was first encountered: its target, relative
 /// to the scope it stands in or to `$root`, and its value.
 struct Defparam {
     /// Calls used by the target indices and the value, retained if applied.
@@ -179,6 +182,9 @@ struct Defparam {
     /// Whether the target starts at `$root` (IEEE 1800 §23.3.1): its first
     /// name is a top-level instance, and no scope is searched upward.
     from_root: bool,
+    /// Whether the statement was first read after the initial walk, in a
+    /// scope that overrides added.
+    late: bool,
     segments: Vec<ScopeSegment>,
     /// Where each name of the target is written, one for each segment.
     names: Vec<TextRange>,
@@ -305,7 +311,10 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
         diagnostics: Vec::new(),
         defparams: Vec::new(),
         defparam_values: BTreeMap::new(),
-        defparam_diagnostics: Vec::new(),
+        defparam_sites: BTreeMap::new(),
+        active_defparams: Vec::new(),
+        collect_level: None,
+        pending_defparam: None,
         defparam_targets: HashMap::new(),
         applied: HashSet::new(),
         applying: false,
@@ -314,24 +323,12 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
         reads: Vec::new(),
     };
     builder.pass(design, roots);
-    // The scope each defparam stands in, once the defparams are applied.
-    let mut defparam_scopes = Vec::new();
     if !builder.defparams.is_empty() {
         // A defparam's value is read in the hierarchy as the defparams of
         // the pass before left it, so a value that reads a parameter another
         // defparam sets is read again once that one is applied, until the
         // values no longer change (IEEE 1364-2005 §12.2.1).
-        let written_in: Vec<(Vec<ScopeSegment>, Option<SyntaxNode>)> = builder
-            .defparams
-            .iter()
-            .map(|defparam| {
-                (
-                    builder.scope_key(defparam.scope),
-                    builder.scopes[defparam.scope].scope.node.clone(),
-                )
-            })
-            .collect();
-        let mut scopes: BTreeMap<Vec<ScopeSegment>, ScopeId>;
+        let mut last_collected_level = 0;
         let mut values = builder.resolve_defparams(design);
         builder.applying = true;
         let mut rounds = 0usize;
@@ -340,36 +337,32 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
             builder.ran.clear();
             builder.applied.clear();
             builder.pass(design, roots);
-            scopes = (0..builder.scopes.len())
-                .map(|id| (builder.scope_key(id), id))
-                .collect();
-            // A defparam stands in the scope of its path and its construct of
-            // the new hierarchy; one whose scope is gone keeps what it had. A
-            // later pass can bring the scope back, once a chain has settled,
-            // and then the defparam is read again.
-            for (defparam, (key, node)) in builder.defparams.iter_mut().zip(&written_in) {
-                match scopes
-                    .get(key)
-                    .filter(|&id| builder.scopes[*id].scope.node == *node)
-                {
-                    Some(id) => {
-                        defparam.scope = *id;
-                        defparam.gone = false;
-                    }
-                    None => defparam.gone = true,
-                }
-            }
             let recursive = builder.recursive_defparams();
             let again = builder.resolve_defparams(design);
             rounds += 1;
             let has_cycle = !recursive.is_empty();
             if !has_cycle {
                 if again == values {
-                    break;
+                    let Some(level) = builder.pending_defparam else {
+                        break;
+                    };
+                    // Once known values settle, collect the next level of
+                    // generate blocks and instance arrays (IEEE 1800 §23.10.4).
+                    // The instantiation depth limit bounds hierarchy growth,
+                    // and each declaration bounds its generate nesting.
+                    // Each level is collected at most once.
+                    if level <= last_collected_level {
+                        break;
+                    }
+                    last_collected_level = level;
+                    builder.collect_level = Some(level);
+                    rounds = 0;
+                    continue;
                 }
+                builder.collect_level = None;
                 // Allow one pass per defparam to propagate an acyclic chain
                 // and one more to check that its assignments have settled.
-                if rounds <= builder.defparams.len() {
+                if rounds <= builder.active_defparams.len() {
                     values = again;
                     continue;
                 }
@@ -403,10 +396,6 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
             }
             break;
         }
-        defparam_scopes = written_in
-            .iter()
-            .map(|(key, _)| scopes.get(key).copied())
-            .collect();
         let applied = builder.applied.clone();
         let unapplied: Vec<(SyntaxNode, usize, String)> = builder
             .defparam_values
@@ -428,9 +417,6 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
                 )));
         }
     }
-    builder
-        .diagnostics
-        .append(&mut builder.defparam_diagnostics);
     design.scopes = builder
         .scopes
         .into_iter()
@@ -440,7 +426,7 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
                 .params
                 .into_iter()
                 .map(|param| Parameter {
-                    source: param.source(id, &defparam_scopes),
+                    source: param.source(id, &builder.defparams),
                     name: param.declared.name.clone(),
                     declared: param.declared.clone(),
                     value: param.resolved.unwrap_or(Value::Error),
@@ -822,6 +808,17 @@ impl Expressions for Context<'_> {
     }
 }
 
+/// Each instantiation or generate declaration on the way to the root,
+/// with its array or loop index. Alternatives with the same name have
+/// distinct locations, even when they instantiate the same module.
+type ScopeSites = Vec<(Loc, Option<i128>)>;
+
+struct CollectedDefparams {
+    scope_sites: ScopeSites,
+    assignments: std::ops::Range<usize>,
+    diagnostics: Vec<Diagnostic>,
+}
+
 struct Builder {
     scopes: Vec<ScopeState>,
     roots: Vec<ScopeId>,
@@ -830,13 +827,20 @@ struct Builder {
     /// The defparam values by absolute target, `top.u0.P`: the last in
     /// source order wins (IEEE 1364-2005 §12.2.1).
     defparam_values: BTreeMap<Vec<ScopeSegment>, BTreeMap<String, DefparamValue>>,
-    defparam_diagnostics: Vec<Diagnostic>,
-    /// The instance or construct node each defparam resolved to in the
-    /// first pass. A scope with the same path but another node is a
-    /// different instance, so the defparam does not apply to it.
-    defparam_targets: HashMap<usize, Option<SyntaxNode>>,
+    /// Stable assignment indices, including for scopes that leave and return.
+    defparam_sites: BTreeMap<(Vec<ScopeSegment>, Loc), CollectedDefparams>,
+    /// The current hierarchy's traversal order determines override precedence.
+    active_defparams: Vec<usize>,
+    /// After the initial walk, collect new statements only at a settled level.
+    collect_level: Option<usize>,
+    /// The level of the shallowest uncollected statement in the current
+    /// hierarchy.
+    pending_defparam: Option<usize>,
+    /// Declarations along the last resolved target path. A replacement
+    /// under the same path does not inherit a discarded scope's override.
+    defparam_targets: HashMap<usize, ScopeSites>,
     applied: HashSet<usize>,
-    /// Whether defparams are applied rather than collected: the second pass.
+    /// Whether this pass applies the overrides resolved by the previous pass.
     applying: bool,
     depth: usize,
     /// The functions checked by a constant expression, so that elaboration reads
@@ -868,6 +872,11 @@ impl Builder {
     fn pass(&mut self, design: &super::Plan, roots: &[usize]) {
         self.scopes.clear();
         self.roots.clear();
+        self.active_defparams.clear();
+        self.pending_defparam = None;
+        for defparam in &mut self.defparams {
+            defparam.gone = true;
+        }
         for &definition in roots {
             let name = design.definitions[definition].name.clone();
             self.instantiate(
@@ -917,6 +926,17 @@ impl Builder {
 
     fn scope_key(&self, scope: ScopeId) -> Vec<ScopeSegment> {
         self.scope_path(scope).into_iter().cloned().collect()
+    }
+
+    /// The instantiation or generate declaration for each step up to the root.
+    fn scope_sites(&self, scope: ScopeId) -> ScopeSites {
+        std::iter::successors(Some(scope), |&id| self.scopes[id].scope.parent)
+            .filter_map(|id| {
+                let scope = &self.scopes[id].scope;
+                let at = loc(self.file(scope.parent?), scope.node.as_ref()?.text_range());
+                Some((at, scope.index()))
+            })
+            .collect()
     }
 
     fn path(&self, scope: ScopeId) -> String {
@@ -1043,13 +1063,17 @@ impl Builder {
                 ..
             }) => {
                 if let Some((displaced, scope)) = displaced {
-                    let mut cx = Context {
-                        builder: &mut *cx.builder,
-                        design,
-                        scope,
-                        in_specparam: false,
-                    };
-                    param::evaluate(&mut cx, &displaced, &ty, of);
+                    // Check the displaced override for errors and constant
+                    // calls. Its reads cannot affect the defparam's value.
+                    cx.builder.collect_reads(|builder| {
+                        let mut cx = Context {
+                            builder,
+                            design,
+                            scope,
+                            in_specparam: false,
+                        };
+                        param::evaluate(&mut cx, &displaced, &ty, of);
+                    });
                 }
                 let value = param::convert(&mut cx, value, &ty, &decl);
                 Some((value, inferred))
@@ -1407,10 +1431,10 @@ impl Builder {
         let Some(values) = self.defparam_values.get(&self.scope_key(id)) else {
             return;
         };
-        let node = self.scopes[id].scope.node.clone();
+        let sites = self.scope_sites(id);
         for param in &mut self.scopes[id].params {
             if let Some((index, value, inferred)) = values.get(&param.declared.name) {
-                if self.defparam_targets.get(index) != Some(&node) {
+                if self.defparam_targets.get(index) != Some(&sites) {
                     continue;
                 }
                 self.applied.insert(*index);
@@ -1570,9 +1594,7 @@ impl Builder {
                 GenerateKind::Item(Item::Instantiation(inst)) => {
                     self.instantiation(design, scope, inst, &duplicates)
                 }
-                GenerateKind::Item(Item::Defparam(dp)) if !self.applying => {
-                    self.defparam(design, scope, dp)
-                }
+                GenerateKind::Item(Item::Defparam(dp)) => self.defparam(design, scope, dp),
                 GenerateKind::Item(Item::Bind(node)) => self.unsupported(
                     node,
                     file,
@@ -2615,7 +2637,7 @@ impl Builder {
                     let current = segments.last_mut()?;
                     let indexes: Vec<SyntaxNode> = ast::exprs(&child).collect();
                     let [index] = indexes.as_slice() else {
-                        self.defparam_diagnostics.push(
+                        self.diagnostics.push(
                             Diagnostic::error(
                                 Code::Unsupported,
                                 loc(file, child.text_range()),
@@ -2626,7 +2648,7 @@ impl Builder {
                         return None;
                     };
                     if current.index.is_some() {
-                        self.defparam_diagnostics.push(
+                        self.diagnostics.push(
                             Diagnostic::error(
                                 Code::Unsupported,
                                 loc(file, child.text_range()),
@@ -2637,7 +2659,6 @@ impl Builder {
                         );
                         return None;
                     }
-                    let before = self.diagnostics.len();
                     let value = {
                         let mut cx = Context {
                             builder: self,
@@ -2647,13 +2668,11 @@ impl Builder {
                         };
                         cx.expression(index, None).value
                     };
-                    let mut reported: Vec<Diagnostic> = self.diagnostics.drain(before..).collect();
-                    self.defparam_diagnostics.append(&mut reported);
                     match value.to_i128() {
                         Some(value) => current.index = Some(value),
                         None => {
                             if !matches!(value, Value::Error) {
-                                self.defparam_diagnostics.push(Diagnostic::error(
+                                self.diagnostics.push(Diagnostic::error(
                                     Code::Parameter,
                                     loc(file, index.text_range()),
                                     "an index of a defparam target that is not a constant integer"
@@ -2671,13 +2690,86 @@ impl Builder {
     }
 
     fn defparam(&mut self, design: &super::Plan, scope: ScopeId, dp: &ast::Defparam) {
+        let at = loc(self.file(scope), dp.syntax().text_range());
+        let site = (self.scope_key(scope), at);
+        let scope_sites = self.scope_sites(scope);
+        let collected = if let Some(collected) = self
+            .defparam_sites
+            .get(&site)
+            .filter(|collected| collected.scope_sites == scope_sites)
+        {
+            collected
+        } else {
+            if self.defer_new_defparam(scope) {
+                return;
+            }
+            let start = self.defparams.len();
+            let before = self.diagnostics.len();
+            self.read_defparam(design, scope, dp);
+            // The same statement in a replacement instance gets fresh target
+            // indices. Its old binding no longer contributes an assignment.
+            self.defparam_sites
+                .entry(site)
+                .insert_entry(CollectedDefparams {
+                    scope_sites,
+                    assignments: start..self.defparams.len(),
+                    diagnostics: self.diagnostics.split_off(before),
+                })
+                .into_mut()
+        };
+        self.diagnostics.extend_from_slice(&collected.diagnostics);
+        for index in collected.assignments.clone() {
+            self.defparams[index].scope = scope;
+            self.defparams[index].gone = false;
+            self.active_defparams.push(index);
+        }
+    }
+
+    /// During value propagation, remember the first level that still has
+    /// statements to collect. Ordinary module instances do not raise the level.
+    fn defer_new_defparam(&mut self, scope: ScopeId) -> bool {
+        if !self.applying {
+            return false;
+        }
+        let level = self.generate_and_array_scopes(scope).count();
+        if self.collect_level == Some(level) {
+            return false;
+        }
+        if self.pending_defparam.is_none_or(|pending| level < pending) {
+            self.pending_defparam = Some(level);
+        }
+        true
+    }
+
+    /// The generate block instances and instance array elements `scope` is
+    /// or stands under, the nearest first.
+    fn generate_and_array_scopes(&self, scope: ScopeId) -> impl Iterator<Item = ScopeId> + '_ {
+        std::iter::successors(Some(scope), |&id| self.scopes[id].scope.parent).filter(|&id| {
+            let scope = &self.scopes[id].scope;
+            matches!(scope.kind, ScopeKind::Generate { .. }) || scope.element.is_some()
+        })
+    }
+
+    /// Whether `target` is outside the hierarchy a `defparam` in `scope` may
+    /// change: that of the nearest generate block instance or instance array
+    /// element it is in or under (IEEE 1364-2005 §12.2.1).
+    fn leaves_its_hierarchy(&self, scope: ScopeId, target: ScopeId) -> bool {
+        self.generate_and_array_scopes(scope)
+            .next()
+            .is_some_and(|boundary| {
+                !std::iter::successors(Some(target), |&id| self.scopes[id].scope.parent)
+                    .any(|id| id == boundary)
+            })
+    }
+
+    fn read_defparam(&mut self, design: &super::Plan, scope: ScopeId, dp: &ast::Defparam) {
         let file = self.file(scope);
         for item in dp.items() {
             let Some(path) = item
                 .child_node(LVALUE)
                 .and_then(|lvalue| lvalue.child_node(PATH_EXPR))
             else {
-                self.defparam_diagnostics.push(Diagnostic::error(
+                self.diagnostics.push(Diagnostic::error(
                     Code::Parameter,
                     loc(file, item.text_range()),
                     "a defparam whose target is not a hierarchical name".to_owned(),
@@ -2702,6 +2794,7 @@ impl Builder {
                 gone: false,
                 reads: BTreeSet::new(),
                 from_root,
+                late: self.applying,
                 segments,
                 names,
                 expr: value_node,
@@ -2863,21 +2956,26 @@ impl Builder {
     ) -> BTreeMap<Vec<ScopeSegment>, BTreeMap<String, DefparamValue>> {
         let mut found = std::mem::take(&mut self.defparam_values);
         let mut targets = HashMap::new();
+        let absent: HashSet<_> = self
+            .defparam_sites
+            .values()
+            .flat_map(|site| site.assignments.clone())
+            .filter(|&index| self.defparams[index].gone)
+            .collect();
         found.retain(|_, params| {
-            params.retain(|_, (index, _, _)| self.defparams[*index].gone);
+            params.retain(|_, (index, _, _)| absent.contains(index));
             !params.is_empty()
         });
         targets.extend(
             std::mem::take(&mut self.defparam_targets)
                 .into_iter()
-                .filter(|(index, _)| self.defparams[*index].gone),
+                .filter(|(index, _)| absent.contains(index)),
         );
         let mut diagnostics = Vec::new();
         let mut defparams = std::mem::take(&mut self.defparams);
-        for (index, defparam) in defparams.iter_mut().enumerate() {
-            if defparam.gone {
-                continue;
-            }
+        for position in 0..self.active_defparams.len() {
+            let index = self.active_defparams[position];
+            let defparam = &mut defparams[index];
             let Some((parameter, parents)) = defparam.segments.split_last() else {
                 continue;
             };
@@ -2996,8 +3094,11 @@ impl Builder {
             reads.extend(target_reads);
             defparam.reads = self.parameters_read(reads);
             diagnostics.extend(self.diagnostics.drain(before..));
-            if !matches!(value, Value::Error) {
-                targets.insert(index, self.scopes[target].scope.node.clone());
+            // A statement collected after overrides changed the hierarchy has
+            // no effect outside its own, so it cannot undo what selected it.
+            let ignored = defparam.late && self.leaves_its_hierarchy(defparam.scope, target);
+            if !ignored && !matches!(value, Value::Error) {
+                targets.insert(index, self.scope_sites(target));
                 found
                     .entry(self.scope_key(target))
                     .or_default()
@@ -3005,7 +3106,7 @@ impl Builder {
             }
         }
         self.defparam_values = found;
-        self.defparam_diagnostics = diagnostics;
+        self.diagnostics.extend(diagnostics);
         self.defparam_targets = targets;
         self.defparams = defparams;
         self.defparam_values.clone()
@@ -3037,15 +3138,6 @@ impl Builder {
     /// (IEEE 1364-2005 §12.2.2), as `P` and `Q` are in
     /// `defparam P = Q + 1; defparam Q = P + 1;`.
     fn recursive_defparams(&self) -> Vec<usize> {
-        let setters: BTreeMap<_, usize> = self
-            .defparam_values
-            .iter()
-            .flat_map(|(key, params)| {
-                params
-                    .iter()
-                    .map(move |(name, (index, _, _))| ((key.clone(), name.clone()), *index))
-            })
-            .collect();
         let setters_of: Vec<Vec<usize>> = self
             .defparams
             .iter()
@@ -3053,10 +3145,16 @@ impl Builder {
                 defparam
                     .reads
                     .iter()
-                    .filter_map(|read| setters.get(read).copied())
+                    .filter_map(|(path, name)| {
+                        self.defparam_values
+                            .get(path)?
+                            .get(name)
+                            .map(|value| value.0)
+                    })
                     .collect()
             })
             .collect();
+        let mut acyclic = vec![false; setters_of.len()];
         (0..self.defparams.len())
             .filter(|&index| {
                 let mut reached = HashSet::new();
@@ -3065,10 +3163,13 @@ impl Builder {
                     if setter == index {
                         return true;
                     }
-                    if reached.insert(setter) {
+                    // A checked assignment outside any cycle cannot be on a
+                    // path that returns to this one.
+                    if !acyclic[setter] && reached.insert(setter) {
                         pending.extend(setters_of[setter].iter().copied());
                     }
                 }
+                acyclic[index] = true;
                 false
             })
             .collect()
