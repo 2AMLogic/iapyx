@@ -1311,6 +1311,49 @@ fn every_output_byte_maps_to_a_file_position_through_the_expansion() {
 }
 
 #[test]
+fn macro_argument_chunks_preserve_literal_origins_and_map_a_space_to_its_first_run() {
+    let text = concat!(
+        "`define ID(x=left/*default*/right) x\n",
+        "`define WRAP(arg) `ID(+arg-)\n",
+        "`ID()\n",
+        "`WRAP(word/*first*/\ttail)\n",
+    );
+    let out = Memory::default().one(text);
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(squeezed(&out.text), "left right\n+word tail-");
+    let source_of = |offset| {
+        let span = out.map.origin(offset).unwrap().span;
+        &text[span.start as usize..span.end as usize]
+    };
+    let default_space = out.text.find(" right").unwrap();
+    assert_eq!(source_of(default_space), "/*default*/");
+
+    // The inner call reads '+word' across two origins, then folds the
+    // spaces from the comment and tab into one.
+    let word = out.text.find("word").unwrap();
+    assert_eq!(source_of(word), "word");
+    assert_eq!(source_of(word + "word".len()), "/*first*/");
+    assert_eq!(source_of(out.text.find("tail").unwrap()), "tail");
+}
+
+#[test]
+fn an_unclosed_comment_in_an_include_macro_use_reports_the_unclosed_argument_list() {
+    let out = sources(
+        &[
+            ("top.v", "`define FILE(x) \"inc.vh\"\n`include `FILE(/*"),
+            ("inc.vh", ""),
+        ],
+        Options::default(),
+        &["top.v"],
+    );
+    let messages: Vec<_> = out.diagnostics.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        ["the argument list of a macro use is never closed"]
+    );
+}
+
+#[test]
 fn a_diagnostic_inside_an_expansion_names_the_use_and_the_definition() {
     let text = concat!(
         "`define BROKEN(x) `\"never closed: x\n",

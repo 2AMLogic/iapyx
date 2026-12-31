@@ -912,66 +912,50 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn default_text(&mut self, cursor: &mut Cursor) -> Traced {
-        let text = cursor.text;
+    fn default_text(&self, cursor: &mut Cursor) -> Traced {
         let mut traced = Traced::default();
         let mut depth = 0usize;
         while let Some(byte) = cursor.peek() {
-            let start = cursor.pos;
-            let rest = &text[start..];
-            let replacement = match byte {
+            match byte {
                 b'\n' => break,
-                b'(' | b'[' | b'{' => {
-                    depth += 1;
-                    cursor.pos += 1;
-                    ""
-                }
-                b')' if depth == 0 => break,
-                b')' | b']' | b'}' => {
-                    depth = depth.saturating_sub(1);
-                    cursor.pos += 1;
-                    ""
-                }
-                b',' if depth == 0 => break,
-                b'"' => {
-                    let (length, _) = scan::string_len(rest);
-                    cursor.pos += length;
-                    ""
-                }
-                b'\\' if scan::continuation_len(rest).is_some() => {
-                    cursor.pos += scan::continuation_len(rest).expect("a continuation");
-                    cursor.lines += 1;
-                    " "
-                }
-                b'/' if scan::comment_len(rest).is_some() => {
-                    cursor.skip_comment();
-                    " "
-                }
-                _ if scan::is_space(byte) => {
-                    cursor.skip_space();
-                    " "
-                }
-                _ => {
-                    cursor.pos += argument_plain_len(rest).max(1);
-                    ""
-                }
-            };
-            for (range, origin) in self.run_origins(start, cursor.pos) {
-                traced.push(
-                    if replacement.is_empty() {
-                        &text[range]
-                    } else {
-                        " "
-                    },
-                    origin,
-                );
-                if !replacement.is_empty() {
-                    break;
-                }
+                b',' | b')' if depth == 0 => break,
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
             }
+            self.append_argument_chunk(cursor, byte, &mut traced);
         }
         traced.trim();
         traced
+    }
+
+    /// Copies a chunk of a formal default or an actual argument. Folded
+    /// whitespace takes the first source run's origin.
+    fn append_argument_chunk(&self, cursor: &mut Cursor, byte: u8, traced: &mut Traced) {
+        let start = cursor.pos;
+        let rest = &cursor.text[start..];
+        if scan::is_space(byte) {
+            cursor.skip_space();
+        } else if byte == b'\n' {
+            cursor.pos += 1;
+        } else if let Some(length) = scan::continuation_len(rest) {
+            cursor.pos += length;
+            cursor.lines += 1;
+        } else if rest.starts_with("//") || rest.starts_with("/*") {
+            cursor.skip_comment();
+        } else {
+            cursor.pos += if byte == b'"' {
+                scan::string_len(rest).0
+            } else {
+                argument_plain_len(rest).max(1)
+            };
+            self.push_traced(traced, cursor.text, start, cursor.pos, "");
+            return;
+        }
+
+        if let Some((_, origin)) = self.run_origins(start, cursor.pos).first() {
+            traced.push(" ", *origin);
+        }
     }
 
     fn body(&mut self, cursor: &mut Cursor, params: &[Param]) -> (Vec<crate::macros::Item>, u32) {
@@ -1272,87 +1256,36 @@ impl<'a> Engine<'a> {
     /// The actual arguments of a use, after its `(`: each as written, with
     /// comments gone and line breaks folded into spaces.
     fn arguments(&mut self, cursor: &mut Cursor) -> Vec<Traced> {
-        let text = cursor.text;
         let mut args = Vec::new();
         let mut current = Traced::default();
-        let mut depth = 1usize;
+        let mut depth = 0usize;
         loop {
             let Some(byte) = cursor.peek() else {
+                // An unterminated comment here is part of the unclosed argument
+                // list, even when a directive (such as `include) owns the cursor.
+                cursor.unclosed = None;
                 self.error(
                     self.tick_origin(cursor.pos),
                     "the argument list of a macro use is never closed",
                 );
                 break;
             };
-            let start = cursor.pos;
-            let rest = &text[start..];
-            let replacement = match byte {
-                b'(' | b'[' | b'{' => {
-                    depth += 1;
-                    cursor.pos += 1;
-                    ""
+            match byte {
+                b')' if depth == 0 => {
+                    cursor.bump();
+                    break;
                 }
-                b')' => {
-                    depth -= 1;
-                    cursor.pos += 1;
-                    if depth == 0 {
-                        break;
-                    }
-                    ""
-                }
-                b']' | b'}' => {
-                    depth = depth.saturating_sub(1).max(1);
-                    cursor.pos += 1;
-                    ""
-                }
-                b',' if depth == 1 => {
-                    cursor.pos += 1;
+                b',' if depth == 0 => {
+                    cursor.bump();
                     current.trim();
                     args.push(std::mem::take(&mut current));
                     continue;
                 }
-                b'"' => {
-                    let (length, _) = scan::string_len(rest);
-                    cursor.pos += length;
-                    ""
-                }
-                b'\\' if scan::continuation_len(rest).is_some() => {
-                    cursor.pos += scan::continuation_len(rest).expect("a continuation");
-                    cursor.lines += 1;
-                    " "
-                }
-                b'/' if scan::comment_len(rest).is_some() => {
-                    let (length, _) = scan::comment_len(rest).expect("a comment");
-                    cursor.lines += scan::count_newlines(&rest[..length]);
-                    cursor.pos += length;
-                    " "
-                }
-                b'\n' => {
-                    cursor.pos += 1;
-                    " "
-                }
-                _ if scan::is_space(byte) => {
-                    cursor.skip_space();
-                    " "
-                }
-                _ => {
-                    cursor.pos += argument_plain_len(rest).max(1);
-                    ""
-                }
-            };
-            for (range, origin) in self.run_origins(start, cursor.pos) {
-                current.push(
-                    if replacement.is_empty() {
-                        &text[range]
-                    } else {
-                        " "
-                    },
-                    origin,
-                );
-                if !replacement.is_empty() {
-                    break;
-                }
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
             }
+            self.append_argument_chunk(cursor, byte, &mut current);
         }
         current.trim();
         args.push(current);
