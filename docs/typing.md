@@ -715,8 +715,7 @@ before writing it back.
 A construct iapyx does not read is reported as *unsupported*, apart from
 the errors of the language, with the range of the construct; the
 [coverage table](typing-coverage.md) lists each with a test that proves
-it is reported where it is written. These include an assignment pattern whose `default`
-reaches into the elements of an associative array, a
+it is reported where it is written. These include a
 slice of a queue on the left-hand side of an assignment with out-of-range
 or reversed bounds or a mismatched source length, a slice written by a
 compound assignment or increment, a select after the slice on the

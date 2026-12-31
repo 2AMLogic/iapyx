@@ -1286,13 +1286,13 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - a `default: value` entry of such a pattern gives no key an entry, and its value, in the element type, is what a read of a key without an entry takes;
 - each assignment-compatible value is converted to its destination type.
 - An incompatible value, including a `string` default for an integral element or member, is diagnosed at the value;
-- a type key and a `default` reach recursively into unmatched structures, fixed-size arrays, dynamic arrays and queues, and the parts of a packed value are assembled into it; a dynamic array or queue reached this way has no elements, its element type is checked once whatever the sizes inside it, and the empty arrays a value would hold are bounded in number;
+- a type key and a `default` reach recursively into unmatched structures, fixed-size arrays, dynamic arrays, queues and associative arrays, and the parts of a packed value are assembled into it; a dynamic array or queue reached this way has no elements, its element type is checked once whatever the sizes inside it, and the empty arrays a value would hold are bounded in number;
 - diagnostics locate invalid counts, indices or member names, repeated names, indices or defaults, and missing values, in a nested pattern as at the top of an initializer;
 - a pattern written as an actual argument of a call, as the default value of an omitted argument, or as an argument of a method, has the type of the formal argument it is passed to (§13.5), as an initializer has the type of what it initializes
 
 **What is not done**
 
-- a pattern whose `default` reaches into the elements of an associative array it does not take as a whole, a pattern for a `union`, and an unprefixed pattern with `no type from its context`
+- a pattern for a `union` and an unprefixed pattern with `no type from its context`
 
 **Implemented by**
 
@@ -1325,6 +1325,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_differential.rs::defaults_through_variable_size_dimensions_against_the_pinned_references`
 - `tests/typing_sv.rs::indexed_dynamic_patterns_are_checked_in_untaken_statements`
 - `tests/typing_sv.rs::indexed_dynamic_patterns_resolve_a_scoped_index_and_a_scoped_type_key`
+- `tests/typing_sv.rs::a_default_reaches_into_associative_arrays`
 - `tests/typing_sv.rs::indexed_patterns_size_dynamic_arrays_and_queues`
 - `tests/typing_sv.rs::indexed_dynamic_patterns_check_keys_values_and_the_final_size`
 - `tests/typing_sv.rs::indexed_dynamic_patterns_check_discarded_values_and_evaluate_defaults_once`
@@ -4849,11 +4850,15 @@ element is matched recursively (§10.9.1). For example,
 the value 7. A whole-entry write charges the key and the assigned value.
 A partial write or array method charges the width of the completed entry.
 
-A `default` that reaches into the elements of an associative array it does
-not take as a whole, `'{default: 3}` for `int a[2][string]`, is reported as
-unsupported at the pattern (#179). The rule that would turn the outer key
-into the inner array's missing-key value (§7.9.11) is not established.
-`'{default: '{default: 3}}` gives each array of the two its `default`.
+A `default` that reaches an associative array it does not take as a whole,
+`'{default: 3}` for `int a[2][string]` or for a struct member
+`int m[string]`, is applied to it recursively (§10.9.1), as
+`'{default: 3}` written for that array: the array has no entry, and 3 is
+what a key without an entry reads (§7.9.11). Where type keys alone give the
+element its value, as in `'{int: 3}`, the array is empty and has no
+`default` of its own. No pinned reference checks this: Icarus Verilog 13.0
+reads no associative array, and Verilator 5.050 fails to build the model of
+the struct-member form and refuses the array form.
 
 `first`, `last`, `next` and `prev` find a key in the order of the index
 type and write it into the variable that is their argument, giving 1, or

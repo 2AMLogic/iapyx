@@ -32981,3 +32981,52 @@ fn a_skipped_operand_of_a_case_pattern_shall_be_constant() {
     );
     assert_eq!(eval_sv(&scope, "g(0)"), Value::int(7, 32, Sign::Signed));
 }
+
+/// A `default` that reaches an associative array gives it no entry and sets
+/// what a key without an entry reads, as the pattern written for that array
+/// would; a type key that takes the elements sets no such value
+/// (IEEE 1800-2017 §10.9.1, §7.9.11).
+#[test]
+fn a_default_reaches_into_associative_arrays() {
+    let scope = scope_of_sv(
+        "typedef int map_t[string]; \
+         typedef struct { int z; map_t m; } rec_t; \
+         typedef struct { int a; byte b; } pair_t; \
+         localparam map_t A[2] = '{default: 3}; \
+         localparam int B = A[0][\"x\"] * 100 + A[1][\"y\"] * 10 + $countones(A[1]); \
+         localparam rec_t R = '{default: 5}; \
+         localparam int C = R.z * 10 + R.m[\"k\"]; \
+         localparam int D[int][string] = '{default: 7}; \
+         localparam int E = D[1][\"q\"]; \
+         localparam rec_t T = '{int: 4}; \
+         localparam int F = T.z * 10 + T.m[\"k\"]; \
+         localparam rec_t U = '{int: 4, default: 6}; \
+         localparam int G = U.z * 10 + U.m[\"k\"]; \
+         localparam pair_t P[2][string] = '{int: 8, default: 2}; \
+         localparam int H = P[1][\"k\"].a * 10 + P[1][\"k\"].b; \
+         localparam int Q[2][2][string] = '{default: 9}; \
+         localparam int I = Q[1][1][\"k\"]; \
+         function automatic int f(); \
+           map_t a[2] = '{default: 3}; \
+           int n = a[0].num(); \
+           a[0][\"x\"]++; \
+           return n * 1000 + a[0].num() * 100 + a[0][\"x\"] * 10 + a[1][\"x\"]; \
+         endfunction",
+    );
+    for (name, expected) in [
+        ("B", 330),
+        ("C", 55),
+        ("E", 7),
+        ("F", 40),
+        ("G", 40),
+        ("H", 82),
+        ("I", 9),
+    ] {
+        assert_eq!(
+            scope.get(name).and_then(Binding::value),
+            Some(&Value::int(expected, 32, Sign::Signed)),
+            "{name}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(143));
+}

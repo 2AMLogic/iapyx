@@ -1328,6 +1328,7 @@ impl Evaluator<'_> {
             // A value that is not asked for stores no element.
             unstored: !want,
             parts: 0,
+            defaulted: false,
         };
         match self.filled_from_keys(node, element, &mut keys, accepts_array_default, want)? {
             Filled::Given(value) => {
@@ -1770,6 +1771,7 @@ impl Evaluator<'_> {
             // A value that is not asked for stores no element.
             unstored: !want,
             parts: 0,
+            defaulted: false,
         };
         // What the slots already given hold counts toward the same limit as
         // what is filled here.
@@ -1847,11 +1849,50 @@ impl Evaluator<'_> {
             return self.fill_parts(node, ty, keys, want);
         }
         match keys.default {
-            Fallback::Whole(item) | Fallback::Typed(item, _) => Ok(Filled::Given(
-                self.read_entry(node, item, ty, ty, keys, want)?,
-            )),
+            Fallback::Whole(item) | Fallback::Typed(item, _) => {
+                keys.defaulted = true;
+                Ok(Filled::Given(
+                    self.read_entry(node, item, ty, ty, keys, want)?,
+                ))
+            }
             Fallback::None => Ok(Filled::Missing),
         }
+    }
+
+    /// The value of an associative array the `default` of a pattern reaches
+    /// (IEEE 1800-2017 §10.9.1, §7.9.11): as `'{default: v}` written for it,
+    /// no entry, and what the pattern gives an element is what a read of a
+    /// key without an entry takes. Where the type keys alone give the element
+    /// its value, the array has no such value of its own.
+    fn fill_associative(
+        &mut self,
+        node: &SyntaxNode,
+        element: &DataType,
+        keys: &mut Keys<'_, '_>,
+        want: bool,
+    ) -> Result<Filled, Evaluated> {
+        let (bits, parts) = (keys.bits, keys.parts);
+        // The declared width of the target holds no bit of an associative
+        // array, so the value of its `default` is charged as it is read.
+        let declared = std::mem::replace(&mut keys.declared, false);
+        let outer = std::mem::replace(&mut keys.defaulted, false);
+        let filled = self.filled_from_keys(node, element, keys, accepts_array_default, want)?;
+        let defaulted = keys.defaulted;
+        keys.defaulted |= outer;
+        keys.declared = declared;
+        let Filled::Given(value) = filled else {
+            return Ok(Filled::Missing);
+        };
+        if !defaulted {
+            // Nothing of the element is kept.
+            (keys.bits, keys.parts) = (bits, parts);
+        }
+        if want {
+            self.retain(node, keys, 1)?;
+        }
+        Ok(Filled::Given(want.then(|| {
+            Value::Assoc(Vec::new(), value.filter(|_| defaulted).map(Box::new))
+        })))
     }
 
     /// The value of a type with pattern subparts, part by part, each part
@@ -1924,12 +1965,10 @@ impl Evaluator<'_> {
                         Filled::Missing => Filled::Missing,
                     });
                 }
-                Some(ArrayDimension::Any | ArrayDimension::Associative(_)) | None => {
-                    return Err(self.unsupported(
-                        node.text_range(),
-                        "an assignment pattern for an associative array",
-                    ));
+                Some(ArrayDimension::Any | ArrayDimension::Associative(_)) => {
+                    return self.fill_associative(node, &array.element_type(), keys, want);
                 }
+                None => return Ok(Filled::Missing),
             },
             DataType::Vector(vector) => (vector.row(), vector.dims[0].width() as usize),
             DataType::PackedArray(array) if !array.dims.is_empty() => {
@@ -2673,6 +2712,8 @@ struct Keys<'k, 'i> {
     unstored: bool,
     /// The values held by the slots with dynamic arrays or queues in them.
     parts: u128,
+    /// Whether the `default` has given a part its value.
+    defaulted: bool,
 }
 
 impl Keys<'_, '_> {
