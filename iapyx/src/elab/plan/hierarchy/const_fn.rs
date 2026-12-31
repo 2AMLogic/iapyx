@@ -1462,30 +1462,14 @@ pub(super) fn lookup(cx: &mut Context<'_>, name: &str) -> Option<Value> {
     value
 }
 
-/// [`lookup`] in a finished plan, with the arguments of [`expression_resolved`] and
-/// `report` for each function the read checked.
+/// [`lookup`] in a finished plan, where the read stands in `site`.
 pub(in crate::elab) fn lookup_resolved(
     plan: &Plan,
     scope: ScopeId,
     name: &str,
-    reference: Option<Loc>,
-    site_declaration: &dyn Fn(&str) -> Option<Declaration>,
-    in_specparam: bool,
-    report: impl FnMut(Loc),
+    site: Site<'_>,
 ) -> Option<Value> {
-    let evaluation = Evaluation::default();
-    let value = Scopes {
-        plan,
-        path_delay: None,
-        building: None,
-        site_declaration,
-        reference,
-        allow_specparam_values: in_specparam,
-        read_at: None,
-    }
-    .resolve(scope, name, &evaluation);
-    evaluation.ran.into_inner().into_iter().for_each(report);
-    value
+    Scopes::resolved(plan, &site).resolve(scope, name, &Evaluation::default())
 }
 
 /// The diagnostics of one read through the typing layer, as elaboration
