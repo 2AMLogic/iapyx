@@ -10751,6 +10751,22 @@ impl Builder {
         }
     }
 
+    /// Notes that the name at `at` denotes `symbol` in `instance`, its class
+    /// taking `bindings` there.
+    fn bind_in_instance(
+        &mut self,
+        at: Use,
+        instance: InstanceId,
+        symbol: SymbolId,
+        bindings: &ClassBindings,
+    ) {
+        let seen = self.instance_bindings.entry(at).or_default();
+        let target = (instance, symbol, bindings.clone());
+        if !seen.contains(&target) {
+            seen.push(target);
+        }
+    }
+
     /// Records the constructors the `new` at `allocated` calls, for the
     /// direction of its arguments. A name that resolves to its own target in
     /// each instance calls the constructor of that target's class there.
@@ -10766,14 +10782,27 @@ impl Builder {
             .child_node(LVALUE)
             .and_then(|lvalue| lvalue.child_node(PATH_EXPR));
         let sites = assigned
+            .as_ref()
             .and_then(|path| {
                 self.references
                     .iter()
                     .rev()
-                    .find(|reference| reference.node == path)
+                    .find(|reference| reference.node == *path)
             })
             .map_or(&[][..], |reference| &reference.sites);
         let mut found = Vec::new();
+        let bound = assigned
+            .as_ref()
+            .and_then(|path| path::parse(path).segments.pop())
+            .and_then(|last| self.instance_bindings.get(&Use::at(file, &last.node)));
+        for (instance, declared, bindings) in bound.into_iter().flatten() {
+            let constructor = self
+                .named_types
+                .get(declared)
+                .and_then(|reference| self.constructor_called(reference, bindings, scope));
+            found.extend(constructor.map(|constructor| (Some(*instance), constructor)));
+        }
+        let targets = if bound.is_some() { &[] } else { targets };
         for (declared, bindings) in targets {
             let Some(constructor) = self
                 .named_types
@@ -14802,6 +14831,9 @@ impl Builder {
             let target = (*symbol, bindings.clone());
             if !seen.contains(&target) {
                 seen.push(target);
+            }
+            for &instance in read_in.sites {
+                self.bind_in_instance(Use::at(file, &last.node), instance, *symbol, &bindings);
             }
         }
         let target = cursor.as_ref().map(|cursor| match cursor {

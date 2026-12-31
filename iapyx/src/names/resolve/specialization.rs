@@ -824,6 +824,18 @@ impl Builder {
                                     }
                                 }
                             }
+                            for receiver in &receivers {
+                                if let (Some(Cursor::Member(symbol)), Some(site)) =
+                                    (&receiver.value, receiver.site)
+                                {
+                                    self.bind_in_instance(
+                                        last,
+                                        site.instance,
+                                        *symbol,
+                                        &receiver.bindings,
+                                    );
+                                }
+                            }
                         }
                         receivers
                     }

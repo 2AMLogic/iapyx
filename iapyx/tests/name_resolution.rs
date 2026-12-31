@@ -30954,6 +30954,98 @@ fn a_wildcard_event_control_keeps_the_formals_of_each_constructed_class() {
 }
 
 #[test]
+fn a_wildcard_event_control_types_the_whole_operand_of_a_size_query() {
+    let top = |statement: &str| {
+        format!(
+            "interface bus; logic ready, flag; int payload, copies; string text; endinterface\n\
+             module top; virtual bus vif; int n; string letter = \"A\"; typedef string word;\n\
+             typedef int num;\n\
+             initial @* {statement}\nendmodule\n"
+        )
+    };
+    for (query, member) in [
+        ("$bits(string'(vif.payload))", "payload"),
+        ("$bits(word'(vif.payload))", "payload"),
+        ("$bits({vif.copies{letter}})", "copies"),
+        ("$bits({string'(vif.payload), letter})", "payload"),
+        ("$bits(vif.flag ? letter : \"b\")", "flag"),
+    ] {
+        one_error_at(
+            &top(&format!("n = {query};")),
+            4,
+            member,
+            &[in_a_sensitivity_list(member, &format!("vif.{member}"))],
+        );
+    }
+    for query in [
+        "$bits(vif.flag ? 1 : 2)",
+        "$bits(vif.flag ? n : 2)",
+        "$bits(int'(vif.payload))",
+        "$bits(num'(vif.payload))",
+        "$bits(signed'(vif.payload))",
+        "$bits(vif.text == letter)",
+        "$bits({2{vif.payload}})",
+    ] {
+        clean(&resolve(&top(&format!("n = {query};"))));
+        one_error_at(
+            &top(&format!("n = {query} + vif.ready;")),
+            4,
+            "ready",
+            &[in_a_sensitivity_list("ready", "vif.ready")],
+        );
+    }
+}
+
+#[test]
+fn a_wildcard_event_control_keeps_the_specialization_of_each_instance() {
+    let program = |written: &str, read: &str| {
+        format!(
+            "interface bus; logic data; endinterface\n\
+             class Put; function new(output logic x); x = 1; endfunction endclass\n\
+             class Get; function new(input logic x); endfunction endclass\n\
+             class Holder #(type T = Put); T obj; endclass\n\
+             module writer; bus backing(); virtual bus h = backing; Holder#({written}) box = new; endmodule\n\
+             module reader; bus h(); Holder#({read}) box = new; endmodule\n\
+             module child; initial @* s.box.obj = new(s.h.data); endmodule\n\
+             module a; writer s(); child c(); endmodule\n\
+             module b; reader s(); child c(); endmodule\n\
+             module top; a u(); b v(); endmodule\n"
+        )
+    };
+    clean(&resolve(&program("Put", "Get")));
+    one_error_at(
+        &program("Get", "Put"),
+        7,
+        "data",
+        &[in_a_sensitivity_list("data", "s.h.data")],
+    );
+}
+
+#[test]
+fn a_wildcard_event_control_reads_no_value_for_a_static_initializer() {
+    // A static local is initialized before the processes start (§6.21).
+    let top = |lifetime: &str, declaration: &str| {
+        format!(
+            "interface bus; logic data; endinterface\n\
+             module {lifetime} top; virtual bus vif; logic y, d;\n\
+             initial @* begin {declaration} logic sample = vif.data; y = sample ^ d; end\n\
+             endmodule\n"
+        )
+    };
+    for (lifetime, declaration) in [("", "static"), ("automatic", "static")] {
+        clean(&resolve(&top(lifetime, declaration)));
+    }
+    for (lifetime, declaration) in [("", "automatic"), ("automatic", "")] {
+        one_error_at(
+            &top(lifetime, declaration),
+            3,
+            "data",
+            &[in_a_sensitivity_list("data", "vif.data")],
+        );
+    }
+}
+
+#[test]
 fn a_wildcard_event_control_excludes_release_and_deassign_destinations() {
     for operation in ["release", "deassign"] {
         let top = |read: &str| {

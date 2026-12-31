@@ -20720,3 +20720,22 @@ fn an_action_block_of_an_assertion_item_is_read_as_verilator_reads_it() {
         ],
     );
 }
+
+#[test]
+fn wildcard_controls_read_what_a_size_depends_on_and_no_static_initializer() {
+    let program = "interface bus; logic data, flag; int payload; endinterface\n\
+        module top; bus b(); virtual bus vif = b; int n;\n\
+        initial @* begin static logic s = vif.data;\n\
+          n = $bits(string'(vif.payload)) + $bits(vif.flag ? 1 : 2); end\n\
+        endmodule\n";
+    check_typed(
+        "wildcard-sizes",
+        &[Typed {
+            name: "only_the_cast_value_is_read",
+            program,
+            verilator: "Unsupported: Event control with implicit sensitivity (@*) in this context",
+            iverilog: "syntax error",
+            ours: &["`payload` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.payload)"],
+        }],
+    );
+}

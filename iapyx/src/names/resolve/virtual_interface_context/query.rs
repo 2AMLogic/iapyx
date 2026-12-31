@@ -5,15 +5,27 @@
 
 use super::super::Builder;
 use crate::names::build::{TypeName, TypeRef, UnpackedDimension};
-use crate::names::{path, ScopeId, SymbolId};
+use crate::names::{path, ScopeId, SymbolId, Target};
 use crate::typing::ArrayDimension;
 use iapyx_syntax::ast::{AstNode, DataType};
-use iapyx_syntax::syntax::SyntaxNode;
+use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode};
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::SyntaxKind::{
-    KW_string, ARG, ARG_LIST, CALL, COLON, CONDITIONAL_EXPR, DASH_COLON, DATA_TYPE, MEMBER_EXPR,
-    NET_DECL, PATH_EXPR, PATH_NAME, PLUS_COLON, SELECT, STRUCT_MEMBER, VAR_DECL, WITH_CLAUSE,
+    KW_const, KW_signed, KW_string, KW_unsigned, APOSTROPHE, ARG, ARG_LIST, BINARY_EXPR, CALL,
+    CAST_EXPR, COLON, CONCAT, CONDITIONAL_EXPR, DASH_COLON, DATA_TYPE, EXPR, INSIDE_EXPR,
+    MEMBER_EXPR, NET_DECL, NUMBER, PAREN_EXPR, PATH_EXPR, PATH_NAME, PLUS_COLON, REPLICATION,
+    SELECT, STRUCT_MEMBER, UNARY_EXPR, VAR_DECL, WITH_CLAUSE,
 };
+
+/// What gives the size of a cast (§6.24).
+enum CastSize {
+    /// The cast operand, as for `signed'` and `const'`.
+    Operand(SyntaxNode),
+    /// The casting type or size.
+    Target,
+    /// The characters of the value, for a cast to `string` (§6.16).
+    Value,
+}
 
 /// The first argument of a query, and what of its type the query needs.
 pub(super) struct Operand {
@@ -66,17 +78,138 @@ impl Builder {
                     && node
                         .child_node(PATH_NAME)
                         .is_none_or(|name| name.text_range() != component))
-                || (node.kind() == CONDITIONAL_EXPR
-                    && node.children().next().is_some_and(|condition| {
-                        let range = condition.text_range();
-                        range.start <= component.start && component.end <= range.end
-                    }))
         });
         if valued {
             return false;
         }
-        operand.of_type_alone
-            || member.is_some_and(|member| self.reads_fixed_size(member, ancestors, component))
+        operand.of_type_alone || !self.sizes(member, &operand.node, ancestors, component)
+    }
+
+    /// Whether the value read at `component` can change the number of bits
+    /// or elements of what the expression `node` gives (§11.6, §20.6.2). An
+    /// expression this does not follow takes the size of the component.
+    fn sizes(
+        &self,
+        member: Option<SymbolId>,
+        node: &SyntaxNode,
+        ancestors: &[SyntaxNode],
+        component: TextRange,
+    ) -> bool {
+        if !holds(node, component) {
+            return false;
+        }
+        let any = |skipped: usize| {
+            node.children()
+                .skip(skipped)
+                .any(|child| self.sizes(member, &child, ancestors, component))
+        };
+        match node.kind() {
+            INSIDE_EXPR => false,
+            UNARY_EXPR | BINARY_EXPR if gives_one_bit(node) => false,
+            ARG | EXPR | PAREN_EXPR | UNARY_EXPR | BINARY_EXPR | CONCAT => any(0),
+            // A count that is no constant repeats a string (§11.4.12.2).
+            REPLICATION => {
+                node.children()
+                    .next()
+                    .is_some_and(|count| holds(&count, component))
+                    || any(1)
+            }
+            // The condition picks between the sizes of the branches.
+            CONDITIONAL_EXPR => {
+                if node
+                    .children()
+                    .next()
+                    .is_some_and(|condition| holds(&condition, component))
+                {
+                    !node
+                        .children()
+                        .skip(1)
+                        .all(|branch| self.is_sized(member, &branch, ancestors, component))
+                } else {
+                    any(1)
+                }
+            }
+            CAST_EXPR => match self.cast_size(node) {
+                CastSize::Operand(operand) => self.sizes(member, &operand, ancestors, component),
+                CastSize::Target => false,
+                CastSize::Value => true,
+            },
+            _ => !member.is_some_and(|member| self.reads_fixed_size(member, ancestors, component)),
+        }
+    }
+
+    /// Whether the size of what `node` gives is known from the types in it.
+    fn is_sized(
+        &self,
+        member: Option<SymbolId>,
+        node: &SyntaxNode,
+        ancestors: &[SyntaxNode],
+        component: TextRange,
+    ) -> bool {
+        let all = |skipped: usize| {
+            node.children()
+                .skip(skipped)
+                .all(|child| self.is_sized(member, &child, ancestors, component))
+        };
+        match node.kind() {
+            NUMBER | INSIDE_EXPR => true,
+            UNARY_EXPR | BINARY_EXPR if gives_one_bit(node) => true,
+            EXPR | PAREN_EXPR | UNARY_EXPR | BINARY_EXPR | CONCAT => all(0),
+            REPLICATION | CONDITIONAL_EXPR => all(1),
+            CAST_EXPR => match self.cast_size(node) {
+                CastSize::Operand(operand) => self.is_sized(member, &operand, ancestors, component),
+                CastSize::Target => true,
+                CastSize::Value => false,
+            },
+            _ if holds(node, component) => {
+                member.is_some_and(|member| self.reads_fixed_size(member, ancestors, component))
+            }
+            PATH_EXPR => self.names_fixed_size(node),
+            _ => false,
+        }
+    }
+
+    /// Whether the name `read` denotes something of a fixed size.
+    fn names_fixed_size(&self, read: &SyntaxNode) -> bool {
+        let selected = path::parse(read)
+            .segments
+            .last()
+            .map_or(0, |segment| indices(&segment.selects));
+        self.references
+            .iter()
+            .rev()
+            .find(|reference| reference.node == *read)
+            .and_then(|reference| reference.target)
+            .is_some_and(|target| match target {
+                Target::Symbol(symbol) | Target::Member(symbol) => {
+                    self.has_fixed_size(symbol, selected, 0)
+                }
+                _ => false,
+            })
+    }
+
+    fn cast_size(&self, cast: &SyntaxNode) -> CastSize {
+        let target = cast
+            .children_with_tokens()
+            .take_while(|element| element.kind() != APOSTROPHE)
+            .find(|element| !element.is_trivia());
+        let keyword = target.as_ref().and_then(|target| match target {
+            SyntaxElement::Token(token) => Some(token.kind()),
+            SyntaxElement::Node(node) => node.first_token().map(|token| token.kind()),
+        });
+        match (keyword, target) {
+            (Some(KW_const | KW_signed | KW_unsigned), _) => cast
+                .children()
+                .last()
+                .map_or(CastSize::Value, CastSize::Operand),
+            (Some(KW_string), _) => CastSize::Value,
+            (_, Some(SyntaxElement::Node(name)))
+                if name.kind() == PATH_EXPR && !self.names_fixed_size(&name) =>
+            {
+                CastSize::Value
+            }
+            _ => CastSize::Target,
+        }
     }
 
     /// Whether what the path naming `member` at `component` reads has a size
@@ -99,17 +232,6 @@ impl Builder {
         let mut following = segments
             .iter()
             .skip_while(|segment| segment.node.text_range() != component);
-        // Each index after a name takes off a dimension; a slice does not.
-        let indices = |selects: &[SyntaxNode]| {
-            selects
-                .iter()
-                .filter(|select| {
-                    !select
-                        .children_with_tokens()
-                        .any(|element| matches!(element.kind(), COLON | PLUS_COLON | DASH_COLON))
-                })
-                .count()
-        };
         let mut selected = following
             .next()
             .map_or(0, |segment| indices(&segment.selects));
@@ -231,13 +353,14 @@ impl Builder {
             TypeName::Symbol(named) => named != symbol && self.has_fixed_size(named, 0, depth + 1),
             TypeName::Inline { node, members, .. } => {
                 let data_type = if node.kind() == DATA_TYPE {
-                    DataType::cast(node)
+                    DataType::cast(node.clone())
                 } else {
                     node.child_node(DATA_TYPE).and_then(DataType::cast)
                 };
-                // An implicit type is a vector.
+                // A type that is one keyword has no node of its own. Any
+                // other implicit type is a vector.
                 let Some(data_type) = data_type else {
-                    return true;
+                    return !is_string(&node);
                 };
                 !is_string(data_type.syntax()) && self.has_fixed_fields(&data_type, members, depth)
             }
@@ -245,6 +368,39 @@ impl Builder {
             TypeName::Unknown => false,
         }
     }
+}
+
+/// How many dimensions `selects` take off: each index does, a slice not.
+fn indices(selects: &[SyntaxNode]) -> usize {
+    selects
+        .iter()
+        .filter(|select| {
+            !select
+                .children_with_tokens()
+                .any(|element| matches!(element.kind(), COLON | PLUS_COLON | DASH_COLON))
+        })
+        .count()
+}
+
+fn holds(node: &SyntaxNode, range: TextRange) -> bool {
+    let outer = node.text_range();
+    outer.start <= range.start && range.end <= outer.end
+}
+
+/// Whether the operator of `node` gives one bit whatever its operands are:
+/// a comparison, a logical operator or a reduction (§11.4).
+fn gives_one_bit(node: &SyntaxNode) -> bool {
+    let unary = node.kind() == UNARY_EXPR;
+    node.children_with_tokens()
+        .filter_map(SyntaxElement::into_token)
+        .filter(|token| !token.is_trivia())
+        .any(|token| match token.text() {
+            "!" => true,
+            "&" | "|" | "^" | "~&" | "~|" | "~^" | "^~" => unary,
+            "==" | "!=" | "===" | "!==" | "==?" | "!=?" | "<" | "<=" | ">" | ">=" | "&&" | "||"
+            | "->" | "<->" => !unary,
+            _ => false,
+        })
 }
 
 fn is_string(written: &SyntaxNode) -> bool {

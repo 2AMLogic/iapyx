@@ -29,12 +29,14 @@ use super::{Builder, Cursor, ValueMembers, VirtualMember};
 use crate::names::{path, ElementKind, FileId, InstanceId, SymbolId, SymbolKind};
 use iapyx_syntax::ast::{is_expr, AstNode, EventControl};
 use iapyx_syntax::syntax::SyntaxNode;
+use iapyx_syntax::text::TextRange;
 use iapyx_syntax::SyntaxKind;
 use iapyx_syntax::SyntaxKind::{
-    KW_always_comb, KW_always_latch, KW_assign, KW_force, ALWAYS, ARG_LIST, BLOCKING_ASSIGN, CALL,
-    CONT_ASSIGN, DECL_ITEM, EQ, EVENT_CONTROL, INITIAL, INSTANTIATION, LVALUE, MEMBER_EXPR,
-    NET_DECL, NEW_EXPR, NONBLOCKING_ASSIGN, PATH_EXPR, PORT_CONNECTION, PROCD_ASSIGN, SELECT, STMT,
-    VAR_DECL, WAIT_STMT,
+    KW_always_comb, KW_always_latch, KW_assign, KW_automatic, KW_force, KW_static, ALWAYS,
+    ARG_LIST, BLOCKING_ASSIGN, CALL, CLASS_DECL, CONT_ASSIGN, DECL_ITEM, EQ, EVENT_CONTROL,
+    INITIAL, INSTANTIATION, LVALUE, MEMBER_EXPR, MODULE_HEADER, NET_DECL, NEW_EXPR,
+    NONBLOCKING_ASSIGN, PATH_EXPR, PORT_CONNECTION, PROCD_ASSIGN, SELECT, STMT, VAR_DECL,
+    WAIT_STMT,
 };
 
 impl Builder {
@@ -230,12 +232,16 @@ impl Builder {
                             .nettype_declarations
                             .contains(&(file, child.text_range().start)) =>
                 {
-                    let assigned = child.children_with_tokens().any(|element| {
-                        element.kind() == EQ && element.text_range().end <= range.start
-                    });
-                    if assigned {
+                    if follows_equals(&child, range) {
                         return Some("a continuous assignment");
                     }
+                }
+                // A static variable is initialized once, before the
+                // processes start, not when the statement runs (§6.21).
+                (VAR_DECL, DECL_ITEM)
+                    if follows_equals(&child, range) && is_static_local(&ancestors, &node) =>
+                {
+                    implicit = false;
                 }
                 (INSTANTIATION, _) => instantiation = Some(node.clone()),
                 _ => {}
@@ -268,6 +274,35 @@ impl Builder {
             && read.is_some_and(|read| self.read_by_called_function(file, read, range));
         (listed || called).then_some("a sensitivity list")
     }
+}
+
+/// Whether `range` is in the value `item` assigns, after its `=`.
+fn follows_equals(item: &SyntaxNode, range: TextRange) -> bool {
+    item.children_with_tokens()
+        .any(|element| element.kind() == EQ && element.text_range().end <= range.start)
+}
+
+/// Whether the variables `declaration` declares within `ancestors`, inside a
+/// procedure or a subroutine, are static: as it says, and otherwise unless
+/// what encloses it is `automatic` or a class (§6.21, §8.6).
+fn is_static_local(ancestors: &[SyntaxNode], declaration: &SyntaxNode) -> bool {
+    std::iter::once(declaration)
+        .chain(ancestors.iter().rev())
+        .find_map(|node| {
+            if has_token(node, KW_static) && node == declaration {
+                Some(true)
+            } else if has_token(node, KW_automatic)
+                || node
+                    .child_node(MODULE_HEADER)
+                    .is_some_and(|header| has_token(&header, KW_automatic))
+                || node.kind() == CLASS_DECL
+            {
+                Some(false)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(true)
 }
 
 /// Whether `node` has a token of `kind` as a child of its own.

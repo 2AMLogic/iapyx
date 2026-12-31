@@ -4339,6 +4339,13 @@ and an unqualified `new` calls the constructor of the class it constructs
 (§20.6.2, §20.7); one of a `string`, a queue or a dynamic array does, as does
 one of what a method such as `find` returns (§7.12). `$dimensions`,
 `$unpacked_dimensions` and `$typename` need only the type.
+The size is that of the whole operand: a cast to `string` or a replication of
+one reads what gives its characters (§6.16), and a condition between branches
+of fixed sizes reads nothing. A class takes the type arguments of the instance
+that assigns the `new`. The initializer of a static local is not in the list,
+for it runs before the processes start (§6.21).
+`wildcard_controls_read_what_a_size_depends_on_and_no_static_initializer`
+checks a cast, a condition and an initializer.
 `wildcard_controls_read_no_constructor_output_and_no_fixed_size_query` checks
 a constructor output, a fixed-width query, a queue's rank, the size of a `find`
 result, and two instances whose tasks or constructors differ in direction.

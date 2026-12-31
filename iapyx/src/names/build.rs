@@ -557,6 +557,10 @@ pub(crate) struct Builder {
     /// The declaration reached by a path in each instance and the parameters
     /// in which to read its type when the path is assigned a `new` (§8.7).
     pub(super) member_bindings: BTreeMap<resolve::Use, Vec<(SymbolId, ClassBindings)>>,
+    /// The same, with the instance each was read in: instances share the
+    /// declaration of a member and give its class different arguments.
+    pub(super) instance_bindings:
+        BTreeMap<resolve::Use, Vec<(InstanceId, SymbolId, ClassBindings)>>,
     pub(super) member_qualifiers: HashMap<SymbolId, MemberQualifiers>,
     /// The declarations whose type is written `event` (IEEE 1800 §6.17),
     /// other than the items of an event declaration, which are events by
@@ -773,6 +777,7 @@ impl Builder {
             dependent_scopes: BTreeMap::new(),
             dependent_bases: Vec::new(),
             member_bindings: BTreeMap::new(),
+            instance_bindings: BTreeMap::new(),
             class_type_uses: BTreeMap::new(),
             nettype_declarations: BTreeSet::new(),
             procedural_instantiations: BTreeMap::new(),
