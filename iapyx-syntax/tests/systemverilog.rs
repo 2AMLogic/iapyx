@@ -3,6 +3,9 @@
 //! Verilog-2005 through the typed view, what is reported as not read yet,
 //! and what stays Verilog-2005 when the same text is read as that.
 
+mod common;
+
+use common::{assert_nesting_reported, delays, position};
 use iapyx_syntax::ast::{
     self, AstNode, CheckerItemKind, Description, Expr, ExprKind, Item, Stmt, StmtKind,
 };
@@ -4385,33 +4388,6 @@ fn an_unread_item_is_reported_once() {
     }
 }
 
-/// The depth of the tree: the deepest nesting of its nodes.
-fn tree_depth(root: &SyntaxNode) -> usize {
-    let mut stack = vec![root.children()];
-    let mut deepest = 1;
-    while let Some(top) = stack.last_mut() {
-        match top.next() {
-            Some(child) => {
-                stack.push(child.children());
-                deepest = deepest.max(stack.len());
-            }
-            None => {
-                stack.pop();
-            }
-        }
-    }
-    deepest
-}
-
-/// The one-based line and column of `needle` in `source`.
-fn position(source: &str, needle: &str) -> (u32, u32) {
-    let offset = source.find(needle).expect("the needle is in the source");
-    let before = &source[..offset];
-    let line = before.matches('\n').count() as u32 + 1;
-    let column = before.rsplit('\n').next().unwrap_or("").chars().count() as u32 + 1;
-    (line, column)
-}
-
 /// Whether `keyword` is a token directly under `node`: the construct
 /// closed with it, and no recovery inside swallowed it.
 fn closes_with(node: &SyntaxNode, keyword: SyntaxKind) -> bool {
@@ -4762,21 +4738,7 @@ fn deeply_nested_patterns_and_streams_are_reported_not_a_crash() {
         )
     };
     for (open, close) in [("'{", "}"), ("{>> {", "}"), ("{", "}")] {
-        let source = deep(open, close);
-        std::thread::Builder::new()
-            .stack_size(1 << 20)
-            .spawn(move || {
-                let parsed = parse_systemverilog(&source);
-                assert!(!parsed.is_ok());
-                assert!(parsed.diagnostics()[0].message.contains("too deeply"));
-                assert_eq!(parsed.syntax().text(), source);
-                assert!(tree_depth(&parsed.syntax()) < 2_000);
-                let modules = parsed.syntax().child_nodes(MODULE_DECL).count();
-                assert_eq!(modules, 2, "the module after the deep construct parses");
-            })
-            .unwrap()
-            .join()
-            .unwrap();
+        assert_nesting_reported(parse_systemverilog, deep(open, close));
     }
 }
 
@@ -11203,17 +11165,6 @@ fn a_const_ref_port_in_a_begin_and_end_block_is_still_an_error() {
             "{source}"
         );
     }
-}
-
-/// The delays of a tree, of nets, assignments, gates, statements and
-/// clocking skews.
-fn delays(parsed: &iapyx_syntax::Parse) -> Vec<String> {
-    parsed
-        .syntax()
-        .descendants()
-        .filter(|node| matches!(node.kind(), DELAY | DELAY_CONTROL))
-        .map(|node| node.text().to_string())
-        .collect()
 }
 
 /// IEEE 1800-2017 A.2.2.3 adds the time literal and the package scope to
