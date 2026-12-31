@@ -33235,6 +33235,43 @@ fn a_constant_function_builds_and_writes_a_tagged_union() {
     }
 }
 
+#[test]
+fn tagged_member_reads_use_the_members_state_type() {
+    let scope = scope_of_sv(
+        "typedef union tagged packed { logic L; bit B; } mixed_t; \
+         function automatic int f(); \
+           mixed_t u = tagged B 1; \
+           u[0] = 1'bx; \
+           if ($isunknown(u.B)) return -1; \
+           case (u) matches \
+             tagged B 0: u.B += 1; \
+             default: return 2; \
+           endcase \
+           if (u.B !== 1'b1) return 3; \
+           u = tagged L 1; \
+           u[0] = 1'bz; \
+           return $isunknown(u.L) ? 0 : 4; \
+         endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(0));
+}
+
+#[test]
+fn a_conditional_keeps_the_common_tagged_union_type() {
+    let scope = scope_of_sv(&format!(
+        "{TAGGED} function automatic int f(input bit pick); \
+           u_t a = tagged Word 5, b = tagged None; \
+           case (pick ? a : b) matches \
+             tagged Word .n: return (pick ? a : b).Word + n; \
+             tagged None: return -1; \
+             default: return 0; \
+           endcase \
+         endfunction"
+    ));
+    assert_eq!(eval_sv(&scope, "f(1)").to_i128(), Some(10));
+    assert_eq!(eval_sv(&scope, "f(0)").to_i128(), Some(-1));
+}
+
 /// Reading or writing a member a tagged union does not hold is an error
 /// (IEEE 1800-2017 §7.3.2, §11.9), and so is a use of `tagged` that names no
 /// value of its union.
@@ -33262,6 +33299,11 @@ fn misuses_of_a_tagged_union_are_reported_where_they_are_written() {
             function("u = tagged None; u.Word += 2;"),
             "u.Word",
             "holds another member than `Word`",
+        ),
+        (
+            function("u = tagged Word 5; if (0) u.None = 1; return u.Word;"),
+            "None",
+            "is a `void` member",
         ),
         (function("l_t l; l.L = 1;"), "l.L", "has no known tag"),
         (function("l_t l; return l.L;"), "L;", "has no known tag"),

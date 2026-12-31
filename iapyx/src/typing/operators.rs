@@ -33,8 +33,11 @@ fn type_of_branches(if_true: &DataType, if_false: &DataType, two_state: bool) ->
     if string_branches(if_true, if_false) {
         return DataType::String;
     }
-    // Branches of one enum type keep it (IEEE 1800-2017 §11.4.11).
-    if matches!(if_true, DataType::Enum(_)) && if_true == if_false {
+    // Arms of the same enum or tagged union type keep it (§11.4.11).
+    if (matches!(if_true, DataType::Enum(_))
+        || matches!(if_true, DataType::Struct(record) if record.tagged))
+        && if_true == if_false
+    {
         return if_true.clone();
     }
     let sign = signs_together(
@@ -1146,7 +1149,7 @@ impl Evaluator<'_> {
         // The type is the one a read without a value gives (above): the
         // wider branch, of a two-state element when the condition and each
         // branch give a two-state type to the operator they stand in.
-        let vector = type_of_branches(&true_type, &false_type, typed_two_state);
+        let result = type_of_branches(&true_type, &false_type, typed_two_state);
         let sign = ctx.sign.unwrap_or(own_sign);
         let at = Context {
             width: Some(ctx.width.map_or(width, |context| context.max(width))),
@@ -1175,11 +1178,6 @@ impl Evaluator<'_> {
             _ => None,
         }
         .map(|bits| Value::Int(bits, sign));
-        let result = if matches!(true_type, DataType::Enum(_)) && true_type == false_type {
-            true_type
-        } else {
-            vector
-        };
         // A branch the condition does not select is typed and not run, so an
         // unknown bit that only its evaluation would produce is not seen.
         Evaluated::new(result, value).computed(

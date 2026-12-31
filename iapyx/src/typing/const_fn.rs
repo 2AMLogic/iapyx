@@ -2860,11 +2860,20 @@ impl Frame<'_> {
                     self.check_expression_type(evaluator, mode, &node, false);
                     continue;
                 }
-                // Check a pattern in the context of its assignment or return.
-                // Its keys and element types must be valid even in a branch
-                // the function does not execute (§10.9, §13.4.3).
+                // Check patterns and tagged values in their assignment or
+                // return context, even in an untaken branch (§10.9, §11.9).
                 BLOCKING_ASSIGN | INC_DEC_STMT | RETURN_STMT
                     if mode == FrameMode::CheckDeclarations && !takes_its_type(&node) => {}
+                // A void member has no storage. Type the destination without
+                // reading the active tag, which depends on execution.
+                LVALUE if mode == FrameMode::CheckDeclarations => {
+                    if let Some(target) = ast::Lvalue::from_syntax(node.clone()).expr() {
+                        if target.kind() == MEMBER_EXPR || dotted_name(&target).is_some() {
+                            self.read_declarations(evaluator, |inner| inner.type_of(&target));
+                            continue;
+                        }
+                    }
+                }
                 BLOCKING_ASSIGN | INC_DEC_STMT => {
                     self.read_declarations(evaluator, |inner| inner.check_update(&node));
                     continue;

@@ -544,7 +544,10 @@ impl Selection {
         let mut selected = Vec4::filled(self.width, fill);
         for bit in 0..self.width {
             if let Some(index) = self.position(bit).filter(|&i| i < base.width()) {
-                selected.set_bit(bit, base.bit(index));
+                let value = base.bit(index);
+                if !self.two_state || !value.is_unknown() {
+                    selected.set_bit(bit, value);
+                }
             }
         }
         Value::Int(selected, self.sign)
