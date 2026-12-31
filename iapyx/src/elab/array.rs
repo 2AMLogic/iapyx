@@ -3,7 +3,9 @@
 //! and every element takes it whole, or as wide as the port times the
 //! elements, and each takes its share: the element of the left bound as
 //! written takes the most significant bits. An actual of another width is
-//! an error.
+//! an error. An unpacked array connected to a port of a module is split by
+//! its elements instead, the left one to the left one (IEEE 1800
+//! §23.3.3.5).
 
 use iapyx_syntax::{ast, SyntaxKind::SELECT, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
@@ -729,6 +731,140 @@ impl Elaborator<'_> {
         ty.width().ok_or("without a packed integral width")
     }
 
+    /// The indexable expression and the unpacked dimensions of an actual
+    /// that is an unpacked array: a name, or a word or a slice of one.
+    /// `None` for any other actual. A chain of selects is followed without
+    /// a frame per select.
+    fn unpacked_actual(&self, expr: ExprId) -> Option<(ExprId, Vec<Dim>)> {
+        let mut chain = Vec::new();
+        let mut name = expr;
+        while let ExprKind::Select { base, .. } = self.design().expr(name).kind {
+            chain.push(name);
+            name = base;
+        }
+        let ExprKind::Ref(object) = self.design().expr(name).kind else {
+            return None;
+        };
+        let ty = self.design().r#type(self.design().object(object).ty);
+        let mut dims = ty.unpacked.as_slice();
+        // What a select of the value indexes, and the range a slice gave the
+        // first of the dimensions left.
+        let mut indexed = name;
+        let mut sliced = None;
+        for &expr in chain.iter().rev() {
+            let ExprKind::Select { base, ref select } = self.design().expr(expr).kind else {
+                return None;
+            };
+            let first = *dims.first()?;
+            if let Select::Bit(_) = select {
+                dims = &dims[1..];
+                (indexed, sliced) = (expr, None);
+            } else {
+                // A slice of a slice has no one base to index.
+                if indexed != base {
+                    return None;
+                }
+                sliced = Some(self.unpacked_slice(first, select)?);
+                indexed = base;
+            }
+        }
+        let mut dims = dims.to_vec();
+        let first = dims.first_mut()?;
+        *first = sliced.unwrap_or(*first);
+        Some((indexed, dims))
+    }
+
+    /// The bounds a part select of an unpacked dimension gives, in the
+    /// direction of the declaration (IEEE 1800 §7.4.5); `None` for one whose
+    /// bounds are unknown, reversed or outside the dimension.
+    fn unpacked_slice(&self, range: Dim, select: &Select) -> Option<Dim> {
+        let index = |expr| i64::try_from(self.design_constant(expr)?).ok();
+        let slice = match select {
+            Select::Bit(_) => return None,
+            Select::Part { left, right } => Dim::new(index(*left)?, index(*right)?),
+            Select::Up { base, width } | Select::Down { base, width } => {
+                let near = index(*base)?;
+                let span = index(*width)?.checked_sub(1).filter(|span| *span >= 0)?;
+                let up = matches!(select, Select::Up { .. });
+                let far = if up {
+                    near.checked_add(span)?
+                } else {
+                    near.checked_sub(span)?
+                };
+                if up == range.is_ascending() {
+                    Dim::new(near, far)
+                } else {
+                    Dim::new(far, near)
+                }
+            }
+        };
+        let inside = [slice.left, slice.right]
+            .iter()
+            .all(|bound| range.range().contains(bound));
+        let reversed = slice.left != slice.right && slice.is_ascending() != range.is_ascending();
+        (inside && !reversed).then_some(slice)
+    }
+
+    /// The share of an unpacked array connected to a port of an instance
+    /// array (IEEE 1800 §23.3.3.5): every element takes an actual of the
+    /// dimensions of the port whole, and one with a further dimension before
+    /// them, as long as the array of instances, is split along it, the left
+    /// element to the left instance. `None` when the actual is no unpacked
+    /// array, or the port has no object of its own.
+    fn unpacked_share(
+        &mut self,
+        ctx: Ctx,
+        port: &Port,
+        actual: ExprId,
+        element: ArrayElement,
+        loc: Loc,
+    ) -> Option<Share> {
+        let (base, dims) = self.unpacked_actual(actual)?;
+        let object = self.design().lookup(ctx.scope, port.object_name())?;
+        let ty = self.design().r#type(self.design().object(object).ty);
+        if ty.is_error() {
+            return None;
+        }
+        let sizes = |dims: &[Dim]| dims.iter().map(Dim::size).collect::<Vec<_>>();
+        let formal = sizes(&ty.unpacked);
+        let supplied = sizes(&dims);
+        if supplied == formal {
+            return Some(Share::Whole);
+        }
+        let split = supplied.split_first().is_some_and(|(first, inner)| {
+            *first == element.count as u128 && inner == formal.as_slice()
+        });
+        if !split || element.ordinal >= element.count {
+            let shape: String = dims.iter().map(Dim::to_string).collect();
+            let taken: String = ty.unpacked.iter().map(Dim::to_string).collect();
+            let taken = if taken.is_empty() {
+                "no unpacked dimension".to_owned()
+            } else {
+                format!("the unpacked dimensions `{taken}`")
+            };
+            let text = self.design().expr_text(actual);
+            let port = port_description(port);
+            self.error(
+                Code::Connection,
+                loc,
+                format!(
+                    "{port} of an instance array of {0} elements takes an actual with {taken}, \
+                     to each element, or with a dimension of {0} elements before that, split \
+                     between them, and `{text}` has `{shape}` (IEEE 1800 §23.3.3.5)",
+                    element.count,
+                ),
+            );
+            return Some(Share::Unconnected);
+        }
+        let ordinal = i64::try_from(element.ordinal).ok()?;
+        let at = if dims[0].is_ascending() {
+            dims[0].left + ordinal
+        } else {
+            dims[0].left - ordinal
+        };
+        Some(Share::Part(self.connection_slice(base, at, at, loc)))
+    }
+
     /// Gives each element of an instance array its share of the actual of
     /// each of its ports, once the port's select or concatenation is bound
     /// and before a `ref` port reads its connection.
@@ -745,6 +881,23 @@ impl Elaborator<'_> {
                 continue;
             };
             let loc = connection.loc;
+            // A port its header binds to selects has no one object to
+            // compare the dimensions of an unpacked actual with.
+            let unpacked = (!self.port_selects.contains_key(&(def, index)))
+                .then(|| self.unpacked_share(ctx, port, actual, element, loc))
+                .flatten();
+            match unpacked {
+                Some(Share::Part(part)) => {
+                    self.builder.set_connection(ctx.instance, index, Some(part));
+                    continue;
+                }
+                Some(Share::Whole) => continue,
+                Some(_) => {
+                    self.builder.set_connection(ctx.instance, index, None);
+                    continue;
+                }
+                None => {}
+            }
             let width = match self.port_width(ctx, def, index, port) {
                 Ok(width) => width,
                 Err(reason) => {

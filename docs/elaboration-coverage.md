@@ -425,7 +425,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - A gate or module array can drive a packed select of an array word. For `wire [7:4] words [0:1]`, the elements of `buf b[1:0](words[0][6:5], a)` drive `words[0][6]` and `words[0][5]` respectively. Both indices of a two-dimensional array can also select the destination word, as in `buf p[1:0](plane[0][1], a)` for `wire [1:0] plane [0:1][0:1]`.
 - A partly out-of-range input select of an array word retains the written select. For `wire [4:1] words [0:0]`, `buf b[1:0](y, words[0][5:4])` connects `words[0][5:4][1]` and `words[0][5:4][0]` without a diagnostic. Icarus Verilog 13.0 reads `x1` for `words[0] = 4'b1010` in both language modes.
 - When splitting a part select of a single packed vector, the elaborator reports reversed or out-of-range bounds and leaves the connection empty. It also reports reversed bounds at the select itself.
-- Not elaborated: an actual whose bits the elaborator does not read, including an unpacked array as a whole, `words`, reported where it stands and left unconnected. Both references refuse the whole array, Icarus Verilog 13.0 with `Array words needs an array index here.` and Verilator 5.054 as of a type no assignment takes;
+- An unpacked array connected to a port of a module in an array of instances is split by its elements, the left one to the left instance, whichever way either is declared (IEEE 1800-2017 §23.3.3.5): a name, a word of an array of more dimensions, `two[1]`, and a slice, `asc[1:2]` and `desc[1-:2]`. An actual with the unpacked dimensions of the port goes to every element whole, and one with a dimension before them as long as the array of instances is split along it. Any other shape is an error at the connection, reported once for the array. An element of another width than the port is connected as it is to a single instance. Icarus Verilog 13.0 refuses the array; [the record](elaboration-coverage/disagreements/178-an-unpacked-array-of-an-instance-array.md) has the row.
+- Not elaborated: an actual whose bits the elaborator does not read, including an unpacked array as a terminal of a gate or a primitive array, `words`, reported where it stands and left unconnected. Both references refuse the whole array, Icarus Verilog 13.0 with `Array words needs an array index here.` and Verilator 5.054 as of a type no assignment takes;
 - a word with a dimension left unindexed, `m[1]` of `wire [1:0] m [1:0][1:0]`, which names an unpacked array as well; both references refuse it, Icarus Verilog 13.0 with `needs 2 indices, but got only 1.` and Verilator 5.054 as an illegal assignment between an unpacked aggregate and an integral type;
 - an operator expression or a call whose type is no integral one, `buf b[1:0] (two, q + a);` for a `real q` and `buf b[1:0] (two, fr(a));` for a function that returns a real, which gives the layer no width and is reported the same way; Verilator 5.054 refuses the connection, `Gate primitive connection expects 2 bits or 1 bit on the gate port, but the connection generates 64 bits`, and Icarus Verilog 13.0 compiles the program and stops its model on an assertion of its own; [the record](elaboration-coverage/disagreements/178-a-real-operand-of-an-actual-of-an-instance-array.md) has the row;
 - and an instance array of several dimensions, which the parser reads as IEEE 1800 alone and the hierarchy pass reports.
@@ -452,12 +453,16 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::udp_arrays_leave_only_the_offending_terminal_unconnected`
 - `tests/elaboration_differential/udp_arrays.rs::udp_arrays_match_their_individual_instances`
 - `tests/elaboration_differential/udp_arrays.rs::udp_array_width_errors_are_reported_at_the_terminal`
+- `tests/elaboration_differential/an_unpacked_array_as_the_actual_of_an_instance_array.rs::an_unpacked_array_of_an_instance_array_is_split_as_verilator_splits_it`
+- `tests/elaboration_differential/an_unpacked_array_as_the_actual_of_an_instance_array.rs::an_unpacked_array_of_the_wrong_shape_is_refused_as_the_references_refuse_it`
 - `tests/elaboration.rs::instance_arrays_report_selects_they_cannot_split`
 - `tests/elaboration.rs::instance_arrays_drive_nested_selects_of_array_words`
 - `tests/elaboration.rs::instance_arrays_keep_a_partly_out_of_range_word_select_on_an_input`
 - `tests/elaboration.rs::instance_arrays_size_select_bounds_and_replication_counts_in_the_parent_scope`
 - `tests/elaboration.rs::instance_arrays_leave_an_unpacked_formal_unconnected`
 - `tests/elaboration.rs::instance_arrays_distinguish_scalars_from_one_bit_vectors`
+- `tests/elaboration.rs::instance_arrays_split_an_unpacked_array_along_the_dimension_before_the_ports`
+- `tests/elaboration.rs::an_unpacked_slice_with_no_readable_bounds_of_an_instance_array_is_reported`
 - `tests/elaboration_differential.rs::instance_arrays_preserve_declared_bit_order_at_the_references`
 - `tests/elaboration.rs::an_actual_of_an_instance_array_of_another_width_is_an_error`
 - `tests/elaboration.rs::an_actual_of_an_instance_array_that_is_not_read_is_reported_once`
