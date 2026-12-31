@@ -3243,11 +3243,11 @@ fn a_defparam_an_expression_and_a_mismatched_value_are_reported_for_these_parame
         ),
         (
             "module top; localparam real R = '{1.5}; endmodule\n",
-            "top.sv:1:33: error: not supported yet in a constant expression: an assignment pattern for a value of type `real`",
+            "top.sv:1:33: error: an assignment pattern constructs an array or a structure, and `real` is neither",
         ),
         (
             "module top; localparam logic V = '{1}; endmodule\n",
-            "top.sv:1:34: error: not supported yet in a constant expression: an assignment pattern for a value of type `logic`",
+            "top.sv:1:34: error: an assignment pattern constructs an array or a structure, and `logic` is neither",
         ),
         (
             "module top; localparam int A[1] = '{0: 1, default: 2 + MISSING}; endmodule\n",
