@@ -789,17 +789,9 @@ impl Elaborator<'_> {
     fn constant_condition(&self, ctx: Ctx, node: &SyntaxNode) -> Option<bool> {
         let condition = ast::exprs(node).next()?;
         let loc = self.loc(&condition);
-        plan::expression_resolved(
-            self.hierarchy,
-            ctx.plan_scope,
-            &condition,
-            None,
-            plan::Site {
-                reference: Some(loc),
-                in_specparam: true,
-                declaration: &|name| self.procedural_declaration(ctx, name, loc),
-            },
-        )
+        self.with_procedural_site(ctx, loc, |site| {
+            plan::expression_resolved(self.hierarchy, ctx.plan_scope, &condition, None, site)
+        })
         .value
         .truth()
     }
@@ -1878,14 +1870,11 @@ impl Elaborator<'_> {
         code: Code,
     ) -> Option<DataType> {
         let loc = self.loc(operand);
-        let site = plan::Site {
-            reference: Some(loc),
-            in_specparam: true,
-            declaration: &|name| self.procedural_declaration(ctx, name, loc),
-        };
         let lowered = self.lowered();
-        match plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, operand, site, lowered)
-        {
+        let read = self.with_procedural_site(ctx, loc, |site| {
+            plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, operand, site, lowered)
+        });
+        match read {
             Ok(ty) => Some(ty),
             Err(problems) => {
                 if self.diagnostics.iter().any(|d| {
