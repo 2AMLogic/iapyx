@@ -815,14 +815,9 @@ impl<'a> Evaluator<'a> {
         ty
     }
 
-    /// Try to type an already lowered expression whose type is optional.
-    /// Reaching the depth limit still stops the walk, but only errors in
-    /// the expression itself should be reported by this query.
-    pub(crate) fn probe_type_of(&mut self, expr: &SyntaxNode) -> DataType {
-        let reported = self.spendings.depth_reported.replace(true);
-        let ty = self.type_of(expr);
-        self.spendings.depth_reported.set(reported);
-        ty
+    /// Whether a walk of this evaluator stopped at the depth limit.
+    pub(crate) fn depth_limited(&self) -> bool {
+        self.spendings.depth_reported.get()
     }
 
     /// The value of the constant expression `expr`. With a `target`, the

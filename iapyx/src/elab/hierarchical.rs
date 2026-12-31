@@ -227,6 +227,10 @@ pub(super) struct EventUse {
 pub(super) enum Typed {
     Known(DataType),
     Awaited(ExprId),
+    /// A target with no stored type that is known to be packed.
+    Packed,
+    /// A value an operator gives, of a type that is not known.
+    Operator,
 }
 
 #[derive(Clone, Debug)]
@@ -2087,14 +2091,15 @@ impl Elaborator<'_> {
                 loc,
                 value,
             } => {
-                let known = |typed| match typed {
-                    Typed::Known(ty) => Some(ty),
-                    Typed::Awaited(expr) => self.stored_type(expr),
+                let target = match target {
+                    Typed::Awaited(expr) => match self.stored_type(expr) {
+                        Some(ty) => Typed::Known(ty),
+                        None if self.is_packed_lvalue(expr) => Typed::Packed,
+                        None => return,
+                    },
+                    target => target,
                 };
-                let Some(target) = known(target) else {
-                    return;
-                };
-                if matches!(target, DataType::Array(_)) && braces {
+                if matches!(target, Typed::Known(DataType::Array(_))) && braces {
                     self.unsupported(
                         Section::SvAssignments,
                         loc,
@@ -2102,8 +2107,12 @@ impl Elaborator<'_> {
                     );
                     return;
                 }
-                if let Some(source) = source.and_then(known) {
-                    self.compare_assignment_types(kind, &target, &source, loc, &value);
+                let source = match source {
+                    Some(Typed::Awaited(expr)) => self.stored_type(expr).map(Typed::Known),
+                    source => source,
+                };
+                if let Some(source) = source {
+                    self.compare_assigned(kind, &target, &source, loc, &value);
                 }
             }
             Check::Edge { edge, expr, loc } => {

@@ -240,3 +240,137 @@ fn a_bad_select_in_the_value_of_a_net_assignment_is_reported() {
         }
     }
 }
+
+/// Each source is refused with one error at the named text, and by both
+/// references.
+fn refused_at(name: &str, cases: &[(&str, &str)]) {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", name);
+    for (index, (source, at)) in cases.iter().enumerate() {
+        let parsed = Language::SystemVerilog.parse(source);
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        let [diagnostic] = &found.diagnostics[..] else {
+            panic!("{source}: {}", found.render());
+        };
+        assert_eq!(diagnostic.code, Code::Assignment, "{source}");
+        let loc = diagnostic.loc.expect("a location");
+        assert_eq!(found.design.sources().text(loc), Some(*at), "{source}");
+
+        let path = work.path().join(format!("refused{index}.sv"));
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (accepted, stderr) = reference_stderr(
+                simulator,
+                &flags,
+                &path,
+                &work.path().join(format!("refused{index}.vvp")),
+            );
+            assert!(
+                !accepted,
+                "{simulator} {version} accepted {source}: {stderr}"
+            );
+        }
+    }
+}
+
+/// A select of a packed vector and a concatenation are packed targets, which
+/// take no unpacked array (IEEE 1800-2017 §7.6). Icarus Verilog 13.0 refuses
+/// both. Verilator only warns that the widths differ.
+#[test]
+fn an_unpacked_array_assigned_to_a_packed_select_or_concatenation_is_refused() {
+    let module = |statement: &str| {
+        format!(
+            "module top;\n  wire [3:0] a [0:1];\n  wire [7:0] p;\n  wire [3:0] q;\n  \
+             {statement}\nendmodule\n"
+        )
+    };
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "packed-select-target");
+    for (index, statement) in ["assign p[7:0] = a;", "assign {p, q} = a;"]
+        .into_iter()
+        .enumerate()
+    {
+        let source = module(statement);
+        let parsed = Language::SystemVerilog.parse(&source);
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        let [diagnostic] = &found.diagnostics[..] else {
+            panic!("{statement}: {}", found.render());
+        };
+        assert_eq!(diagnostic.code, Code::Assignment, "{statement}");
+        let loc = diagnostic.loc.expect("a location");
+        assert_eq!(found.design.sources().text(loc), Some("a"), "{statement}");
+
+        let path = work.path().join(format!("target{index}.sv"));
+        fs::write(&path, &source).expect("the source");
+        for (simulator, _, version) in &references {
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (accepted, stderr) =
+                reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
+            if *simulator == "iverilog" {
+                assert!(!accepted, "{version} accepted {statement}: {stderr}");
+            } else {
+                assert!(
+                    accepted && stderr.contains("WIDTHEXPAND"),
+                    "{version}: {statement}: {stderr}"
+                );
+            }
+        }
+    }
+
+    let word = module("assign p[3:0] = a[0];");
+    let parsed = Language::SystemVerilog.parse(&word);
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+/// An operator gives no unpacked array (IEEE 1800-2017 §11.3), even when the
+/// type of its operand waits for a hierarchical name.
+#[test]
+fn an_operator_on_a_hierarchical_name_assigned_to_an_array_is_refused() {
+    let module = |statement: &str| {
+        format!(
+            "module leaf;\n  wire s;\nendmodule\nmodule top;\n  leaf u();\n  \
+             {statement}\nendmodule\n"
+        )
+    };
+    let explicit = module("wire [3:0] a [0:1]; assign a = u.s + 1;");
+    let declaration = module("wire [3:0] a [0:1] = u.s + 1;");
+    refused_at(
+        "hierarchical-operand",
+        &[(&explicit, "u.s + 1"), (&declaration, "u.s + 1")],
+    );
+}
+
+/// A chain of operators longer than the depth limit elaborates into any net,
+/// and an operand no operator takes is still found (IEEE 1800-2017 §11.2.2,
+/// §11.3.2).
+#[test]
+fn a_long_chain_in_the_value_of_a_net_is_typed_by_its_operands() {
+    let chain = vec!["d"; 256].join(" ^ ");
+    let source = format!(
+        "module leaf;\n  wire q;\nendmodule\nmodule top;\n  wire d = 1'b1;\n  \
+         wire q, r, s;\n  leaf u();\n  assign q = {chain};\n  assign u.q = {chain};\n  \
+         assign r = ~({chain});\n  assign s = d ? ({chain}) : d;\n  \
+         initial #1 $display(\"%b%b%b%b\", q, u.q, r, s);\nendmodule\n"
+    );
+    let parsed = Language::SystemVerilog.parse(&source);
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+
+    let work = Scratch::new("iapyx-elab", "long-net-chain");
+    let path = work.path().join("accepted.sv");
+    fs::write(&path, &source).expect("the source");
+    for (simulator, _, version) in &references() {
+        let printed = match *simulator {
+            "iverilog" => run_iverilog(&path, work.path(), 0),
+            _ => run_verilator(&path, work.path(), 0),
+        }
+        .unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+        assert_eq!(lines(&printed), ["0010"], "{simulator} {version}");
+    }
+
+    let bad =
+        format!("module top;\n  wire d, a [0:1], r;\n  assign r = ~({chain} ^ a);\nendmodule\n");
+    refused_at("long-net-chain-operand", &[(&bad, "a")]);
+}
