@@ -16238,7 +16238,7 @@ impl Builder {
                     if plan.scopes[scope]
                         .incomplete_generates
                         .iter()
-                        .any(|range| construct.start <= range.start && range.end <= construct.end)
+                        .any(|&range| construct.contains_range(range))
                     {
                         return Vec::new();
                     }

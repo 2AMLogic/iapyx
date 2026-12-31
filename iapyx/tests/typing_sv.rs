@@ -16333,7 +16333,7 @@ fn unsupported_constructs_report_a_diagnostic_with_their_location() {
         let range = unsupported[0].range;
         assert!(!range.is_empty(), "{text}: an empty range");
         assert!(
-            node.text_range().start <= range.start && range.end <= node.text_range().end,
+            node.text_range().contains_range(range),
             "{text}: the range is outside the expression"
         );
         assert!(
@@ -33495,6 +33495,130 @@ fn a_matches_condition_stands_in_recursive_and_skipped_calls() {
         ("down(-4)", -1),
         ("skipped(3)", 2),
         ("1 || down(2) ? 5 : 6", 5),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+/// A `matches` in the predicate of `?:` reads the first branch with the
+/// variables of its pattern, and the second without them; a predicate that
+/// is ambiguous combines the branches (IEEE 1800-2017 §12.6.3, §11.4.11).
+#[test]
+fn a_matches_predicate_of_a_conditional_operator_selects_a_branch() {
+    let scope = scope_of_sv(&format!(
+        "{TAGGED} \
+         typedef struct packed {{ bit [3:0] a, b; }} pair_t; \
+         localparam pair_t P = '{{4'd1, 4'd7}}; \
+         localparam int n = 40; \
+         function automatic int f(input u_t u); \
+           return u matches tagged Word .n &&& n > 3 ? n + 1000 : n; \
+         endfunction \
+         function automatic int down(input int x); \
+           return x matches .v &&& v > 0 ? down(v - 1) + 1 : 100; \
+         endfunction \
+         function automatic int other(input int n); return n; endfunction"
+    ));
+    for (text, expected) in [
+        ("P matches '{4'd1, .n} ? n : -1", 7),
+        ("P matches '{4'd2, .n} ? n : n + 1", 41),
+        ("(P matches .q &&& q.b matches .r &&& r > 5 ? r : 0) + 1", 8),
+        ("P matches '{.n, .m} ? other(n) + m : 0", 8),
+        ("W matches tagged Word 5 ? 1 : 2", 1),
+        ("f(W)", 1005),
+        ("f(tagged Word 2)", 40),
+        ("f(N)", 40),
+        ("down(3)", 103),
+        ("n > 0 &&& n < 50 ? 1 : 2", 1),
+        ("n > 0 &&& n < 5 ? 1 : 2", 2),
+        // A term that fails decides an ambiguous predicate.
+        ("1'bx &&& P matches '{4'd2, .n} ? n : 9", 9),
+        // Otherwise the branches are combined bit by bit.
+        ("1'bx &&& P matches '{4'd1, .n} ? 4'd7 : 4'd7", 7),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+/// The variables of a pattern are read by the later terms and the first
+/// branch alone, and a predicate is checked in a branch that does not run.
+#[test]
+fn misuses_of_a_matches_predicate_of_a_conditional_operator_are_errors() {
+    for body in [
+        "return p matches .v ? 0 : v;",
+        "return (p matches .v ? v : 0) + v;",
+        "return p > 0 &&& v > 0 &&& p matches .v ? 1 : 0;",
+        "return 0 ? (p matches tagged Word .v ? v : 0) : 1;",
+        "return p matches 0 &&& nothing ? 1 : 0;",
+        "return p matches .v ? nothing : 0;",
+    ] {
+        let source = format!(
+            "module m; function automatic int f(input int p); {body} \
+             endfunction localparam P = f(1); endmodule"
+        );
+        let (_, diagnostics) = module_reporting_sv(&source);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(!diagnostics.errors().is_empty(), "{source}");
+    }
+}
+
+/// A predicate that is itself an error is reported once: the variables it
+/// would have bound are not reported as unknown in the first branch.
+#[test]
+fn a_failed_matches_predicate_is_reported_once() {
+    let (_, diagnostics) = module_reporting_sv(
+        "module m; function automatic int f(input int p); \
+           return absent matches .v ? v + 1 : 0; \
+         endfunction localparam P = f(1); endmodule",
+    );
+    assert_eq!(
+        diagnostics.messages(),
+        ["`absent` is not a name this scope knows"]
+    );
+}
+
+/// Terms joined by `&&&` without a `matches` are a predicate too, in the
+/// condition of an `if` and of `?:` (IEEE 1800-2017 §12.6.2, §12.6.3).
+#[test]
+fn terms_joined_without_a_matches_are_a_predicate() {
+    let scope = scope_of_sv(
+        "function automatic int f(input int x); \
+           if (x > 0 &&& x < 5) return 1; \
+           return 2; \
+         endfunction \
+         function automatic int g(input int x); \
+           return x > 0 &&& x < 5 ? 1 : 2; \
+         endfunction",
+    );
+    for (call, expected) in [("f(3)", 1), ("f(9)", 2), ("g(3)", 1), ("g(-1)", 2)] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+/// A pattern variable of a predicate of `?:` is a name of the branch where
+/// the function that holds it is typed and not run, and where a call of it
+/// is skipped.
+#[test]
+fn a_matches_predicate_stands_in_skipped_branches_and_calls() {
+    let scope = scope_of_sv(
+        "function automatic int down(input int x); \
+           if (0) return x matches .q ? down(q) : 0; \
+           return 4; \
+         endfunction \
+         function automatic int inner(input int x); \
+           return x matches .w ? w : 0; \
+         endfunction \
+         function automatic int outer(input int x); \
+           return (0 && inner(x) == 1) ? 1 : 2; \
+         endfunction",
+    );
+    for (call, expected) in [
+        ("down(3)", 4),
+        ("outer(1)", 2),
+        ("1 || inner(2) ? 5 : 6", 5),
     ] {
         assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
     }

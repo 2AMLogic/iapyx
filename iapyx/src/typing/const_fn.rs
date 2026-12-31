@@ -9,6 +9,7 @@
 //! of a budget, so a loop that never ends is reported, not waited for.
 
 mod case_matches;
+pub(super) use case_matches::PatternNames;
 mod formals;
 mod validate;
 
@@ -3055,9 +3056,7 @@ impl Frame<'_> {
             // already typed by the path check has already reported.
             let at = node.text_range();
             if node.kind() == SyntaxKind::TYPE_EXPR
-                || reported
-                    .iter()
-                    .any(|receiver| receiver.start <= at.start && at.end <= receiver.end)
+                || reported.iter().any(|receiver| receiver.contains_range(at))
             {
                 continue;
             }
@@ -6453,7 +6452,8 @@ fn is_constant_system_call(call: &ast::Call) -> bool {
         })
 }
 
-/// The terms of the condition of an `if` that holds a `matches` (§12.6.2).
+/// The terms of the condition of an `if` that holds a `matches` or terms
+/// joined by `&&&` (§12.6.2).
 fn predicate_of(node: &SyntaxNode) -> Option<Vec<case_matches::Term>> {
     let statement = ast::IfStmt::cast(node.clone())?;
     case_matches::predicate_terms(&statement.condition()?)

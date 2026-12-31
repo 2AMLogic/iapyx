@@ -2,21 +2,23 @@
 //! conditional statement (IEEE 1800-2017 §12.6, §12.6.1, §12.6.2): constants,
 //! wildcards, variables, and structures and tagged unions of them.
 
-use crate::typing::constructs::member_key;
+use crate::typing::constructs::{flag, member_key};
 
 use super::{fail, readable_as_truth, report, validate::BodyError, Frame, FrameMode, Local, Ran};
 use crate::typing::{
     case::{CaseComparison, DontCares},
     data_type::{Member, StructType},
+    evaluator::Evaluated,
     evaluator::SELF,
     expr::{Selection, Tag},
-    scope::identifier_key,
-    Binding, DataType, Evaluator, Value,
+    scope::{identifier_key, ConstantName},
+    Binding, DataType, Evaluator, Resolver, Value,
 };
 use iapyx_syntax::{
     ast::{self, AstNode},
-    SyntaxKind, SyntaxNode, TextRange,
+    SyntaxElement, SyntaxKind, SyntaxNode, TextRange,
 };
+use iapyx_value::Bit;
 use std::rc::Rc;
 
 /// A pattern over the constants `C` whose structures name their members by
@@ -53,7 +55,7 @@ pub(super) struct PredicatePattern {
     comparison: Option<CaseComparison>,
 }
 
-/// A term of a predicate that holds a `matches` (§12.6.2).
+/// A term of a predicate of several terms or of a `matches` (§12.6.2).
 #[derive(Clone)]
 pub(super) enum Term {
     /// `operand matches pattern`, and the node it is written at.
@@ -67,13 +69,12 @@ pub(super) enum Term {
 }
 
 /// The terms of the condition of a conditional statement, in the order they
-/// are read, or `None` for a condition no term of which is a `matches`.
+/// are read, or `None` for a condition that is one expression and no
+/// `matches`.
 pub(super) fn predicate_terms(condition: &SyntaxNode) -> Option<Vec<Term>> {
     let mut terms = Vec::new();
     flatten(condition, &mut terms);
-    terms
-        .iter()
-        .any(|term| matches!(term, Term::Match { .. }))
+    (terms.len() > 1 || terms.iter().any(|term| matches!(term, Term::Match { .. })))
         .then_some(terms)
 }
 
@@ -407,6 +408,180 @@ impl Resolved {
     }
 }
 
+/// Where the constants of a pattern are read: in the frame of a constant
+/// function, or in the scope of the expression the pattern stands in.
+trait PatternReader {
+    fn read_in<T>(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        body: impl FnOnce(&mut Evaluator<'_>) -> T,
+    ) -> T;
+}
+
+impl PatternReader for Frame<'_> {
+    fn read_in<T>(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        body: impl FnOnce(&mut Evaluator<'_>) -> T,
+    ) -> T {
+        self.read(evaluator, body)
+    }
+}
+
+/// The evaluator's own scope, for a predicate of `?:`.
+struct InScope;
+
+impl PatternReader for InScope {
+    fn read_in<T>(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        body: impl FnOnce(&mut Evaluator<'_>) -> T,
+    ) -> T {
+        body(evaluator)
+    }
+}
+
+/// The type of a constant in a pattern, which shall be an integral
+/// constant expression (§12.6).
+fn pattern_constant_type<R: PatternReader>(
+    reader: &R,
+    evaluator: &mut Evaluator<'_>,
+    expr: &SyntaxNode,
+) -> Result<DataType, ()> {
+    let errors = evaluator.diags.error_count();
+    let found = reader.read_in(evaluator, |inner| {
+        let mut constant = inner.in_constant_scope();
+        let found = constant.value_of_node(expr, SELF, false).ty;
+        // Typing does not read a skipped operand's value, but it shall be
+        // constant all the same (§11.2.1, §11.4.7).
+        if found != DataType::Error {
+            constant.check_constant_expression(expr);
+        }
+        found
+    });
+    if evaluator.diags.error_count() != errors {
+        return Err(());
+    }
+    if !found.is_integral() {
+        return report(
+            evaluator,
+            expr.text_range(),
+            format!("a constant case pattern must be integral, found {found}"),
+        );
+    }
+    Ok(found)
+}
+
+/// Evaluates the constants of a pattern. A constant that is the whole
+/// pattern of its arm compares as `whole` says; one inside a structure
+/// pattern compares with its member alone.
+fn resolve_pattern<R: PatternReader>(
+    reader: &R,
+    evaluator: &mut Evaluator<'_>,
+    pattern: Pattern<SyntaxNode, Field>,
+    ty: &DataType,
+    whole: Option<CaseComparison>,
+) -> Result<Resolved, ()> {
+    Ok(match pattern {
+        Pattern::Wildcard => Pattern::Wildcard,
+        Pattern::Variable(name) => Pattern::Variable(name),
+        Pattern::Structure(range, fields) => {
+            let mut resolved = Vec::new();
+            for (field, pattern) in fields {
+                let member = field.member.ty.clone();
+                let pattern = resolve_pattern(reader, evaluator, pattern, &member, None)?;
+                resolved.push((field, pattern));
+            }
+            Pattern::Structure(range, resolved)
+        }
+        Pattern::Tagged(range, field, held) => {
+            let held = match held {
+                Some(held) => {
+                    let member = field.member.ty.clone();
+                    let held = resolve_pattern(reader, evaluator, *held, &member, None)?;
+                    Some(Box::new(held))
+                }
+                None => None,
+            };
+            Pattern::Tagged(range, field, held)
+        }
+        Pattern::Constant(expr) => {
+            let comparison = match whole {
+                Some(comparison) => comparison,
+                None => {
+                    if !ty.is_integral() {
+                        return report(
+                            evaluator,
+                            expr.text_range(),
+                            format!("a constant pattern requires an integral member, found {ty}"),
+                        );
+                    }
+                    let found = pattern_constant_type(reader, evaluator, &expr)?;
+                    let Ok(comparison) = CaseComparison::of(&[ty.clone(), found]) else {
+                        return report(
+                            evaluator,
+                            expr.text_range(),
+                            "this constant cannot be compared with its member",
+                        );
+                    };
+                    comparison
+                }
+            };
+            let errors = evaluator.diags.error_count();
+            let result = reader.read_in(evaluator, |inner| {
+                inner
+                    .in_constant_scope()
+                    .value_of_node(&expr, comparison.context(), true)
+            });
+            if evaluator.diags.error_count() != errors {
+                return Err(());
+            }
+            let Some(value) = result.value else {
+                return report(
+                    evaluator,
+                    expr.text_range(),
+                    "a case pattern must be a constant expression",
+                );
+            };
+            Pattern::Constant((value, comparison))
+        }
+    })
+}
+
+/// Reads the expression patterns are matched against. Where a constant
+/// pattern is longer, it is read at that width for the comparison, and a
+/// pattern variable takes the bits of it that its own type holds.
+fn read_matched<R: PatternReader>(
+    reader: &R,
+    evaluator: &mut Evaluator<'_>,
+    expr: &SyntaxNode,
+    comparison: Option<CaseComparison>,
+) -> Result<Matched, ()> {
+    let selected = reader.read_in(evaluator, |inner| match comparison {
+        Some(comparison) => {
+            let ty = inner.value_of_node(expr, SELF, false).ty;
+            let mut selected = inner.eval(expr, comparison.context(), true);
+            selected.ty = ty;
+            selected
+        }
+        None => inner.evaluate_whole(expr),
+    });
+    let value = selected.value.ok_or(())?;
+    let binding = match (&value, comparison) {
+        (Value::Int(bits, _), Some(_)) => {
+            let width = selected.ty.bit_width().ok_or(())?;
+            let sign = selected.ty.sign().unwrap_or_default();
+            Value::Int(bits.resized(width, sign), sign)
+        }
+        _ => value.clone(),
+    };
+    Ok(Matched {
+        value,
+        binding,
+        ty: selected.ty,
+    })
+}
+
 impl Frame<'_> {
     fn bind_pattern_variable(&mut self, name: &SyntaxNode, ty: &DataType, value: Option<Value>) {
         self.bind(
@@ -419,115 +594,6 @@ impl Frame<'_> {
                 None,
             ),
         );
-    }
-
-    /// The type of a constant in a pattern, which shall be an integral
-    /// constant expression (§12.6).
-    fn pattern_constant_type(
-        &mut self,
-        evaluator: &mut Evaluator<'_>,
-        expr: &SyntaxNode,
-    ) -> Result<DataType, ()> {
-        let errors = evaluator.diags.error_count();
-        let found = self.read(evaluator, |inner| {
-            let mut constant = inner.in_constant_scope();
-            let found = constant.value_of_node(expr, SELF, false).ty;
-            // Typing does not read a skipped operand's value, but it shall be
-            // constant all the same (§11.2.1, §11.4.7).
-            if found != DataType::Error {
-                constant.check_constant_expression(expr);
-            }
-            found
-        });
-        if evaluator.diags.error_count() != errors {
-            return Err(());
-        }
-        if !found.is_integral() {
-            return report(
-                evaluator,
-                expr.text_range(),
-                format!("a constant case pattern must be integral, found {found}"),
-            );
-        }
-        Ok(found)
-    }
-
-    /// Evaluates the constants of a pattern. A constant that is the whole
-    /// pattern of its arm compares as `whole` says; one inside a structure
-    /// pattern compares with its member alone.
-    fn resolve_pattern(
-        &mut self,
-        evaluator: &mut Evaluator<'_>,
-        pattern: Pattern<SyntaxNode, Field>,
-        ty: &DataType,
-        whole: Option<CaseComparison>,
-    ) -> Result<Resolved, ()> {
-        Ok(match pattern {
-            Pattern::Wildcard => Pattern::Wildcard,
-            Pattern::Variable(name) => Pattern::Variable(name),
-            Pattern::Structure(range, fields) => {
-                let mut resolved = Vec::new();
-                for (field, pattern) in fields {
-                    let member = field.member.ty.clone();
-                    let pattern = self.resolve_pattern(evaluator, pattern, &member, None)?;
-                    resolved.push((field, pattern));
-                }
-                Pattern::Structure(range, resolved)
-            }
-            Pattern::Tagged(range, field, held) => {
-                let held = match held {
-                    Some(held) => {
-                        let member = field.member.ty.clone();
-                        let held = self.resolve_pattern(evaluator, *held, &member, None)?;
-                        Some(Box::new(held))
-                    }
-                    None => None,
-                };
-                Pattern::Tagged(range, field, held)
-            }
-            Pattern::Constant(expr) => {
-                let comparison = match whole {
-                    Some(comparison) => comparison,
-                    None => {
-                        if !ty.is_integral() {
-                            return report(
-                                evaluator,
-                                expr.text_range(),
-                                format!(
-                                    "a constant pattern requires an integral member, found {ty}"
-                                ),
-                            );
-                        }
-                        let found = self.pattern_constant_type(evaluator, &expr)?;
-                        let Ok(comparison) = CaseComparison::of(&[ty.clone(), found]) else {
-                            return report(
-                                evaluator,
-                                expr.text_range(),
-                                "this constant cannot be compared with its member",
-                            );
-                        };
-                        comparison
-                    }
-                };
-                let errors = evaluator.diags.error_count();
-                let result = self.read(evaluator, |inner| {
-                    inner
-                        .in_constant_scope()
-                        .value_of_node(&expr, comparison.context(), true)
-                });
-                if evaluator.diags.error_count() != errors {
-                    return Err(());
-                }
-                let Some(value) = result.value else {
-                    return report(
-                        evaluator,
-                        expr.text_range(),
-                        "a case pattern must be a constant expression",
-                    );
-                };
-                Pattern::Constant((value, comparison))
-            }
-        })
     }
 
     /// Resolves the patterns of a pattern-matching case. The constant ones
@@ -557,7 +623,7 @@ impl Frame<'_> {
                         ),
                     );
                 }
-                types.push(self.pattern_constant_type(evaluator, expr)?);
+                types.push(pattern_constant_type(self, evaluator, expr)?);
             }
             patterns.push((item.syntax().text_range(), pattern));
         }
@@ -578,7 +644,7 @@ impl Frame<'_> {
             let whole = matches!(pattern, Pattern::Constant(_))
                 .then_some(comparison)
                 .flatten();
-            resolved.push((range, self.resolve_pattern(evaluator, pattern, ty, whole)?));
+            resolved.push((range, resolve_pattern(self, evaluator, pattern, ty, whole)?));
         }
         if mode == FrameMode::CheckDeclarations {
             let declarations = Rc::make_mut(&mut self.declarations);
@@ -634,7 +700,7 @@ impl Frame<'_> {
                         format!("a constant pattern requires an integral expression, found {ty}"),
                     );
                 }
-                let found = self.pattern_constant_type(evaluator, expr)?;
+                let found = pattern_constant_type(self, evaluator, expr)?;
                 let Ok(comparison) = CaseComparison::of(&[ty.clone(), found]) else {
                     return report(
                         evaluator,
@@ -648,7 +714,7 @@ impl Frame<'_> {
         };
         let mut variables = Vec::new();
         pattern.variables(&ty, &mut variables);
-        let resolved = self.resolve_pattern(evaluator, pattern, &ty, comparison)?;
+        let resolved = resolve_pattern(self, evaluator, pattern, &ty, comparison)?;
         if mode == FrameMode::CheckDeclarations {
             Rc::make_mut(&mut self.declarations)
                 .predicate_patterns
@@ -720,7 +786,7 @@ impl Frame<'_> {
                 );
             };
             if holds {
-                let matched = self.read_matched(evaluator, operand, resolved.comparison)?;
+                let matched = read_matched(self, evaluator, operand, resolved.comparison)?;
                 let dont_cares = DontCares::of_keyword("case");
                 holds =
                     self.match_pattern(evaluator, node, &resolved.pattern, &matched, dont_cares)?;
@@ -738,40 +804,6 @@ impl Frame<'_> {
             }
         }
         Ok(holds)
-    }
-
-    /// Reads the expression patterns are matched against. Where a constant
-    /// pattern is longer, it is read at that width for the comparison, and a
-    /// pattern variable takes the bits of it that its own type holds.
-    fn read_matched(
-        &mut self,
-        evaluator: &mut Evaluator<'_>,
-        expr: &SyntaxNode,
-        comparison: Option<CaseComparison>,
-    ) -> Result<Matched, ()> {
-        let selected = self.read(evaluator, |inner| match comparison {
-            Some(comparison) => {
-                let ty = inner.value_of_node(expr, SELF, false).ty;
-                let mut selected = inner.eval(expr, comparison.context(), true);
-                selected.ty = ty;
-                selected
-            }
-            None => inner.evaluate_whole(expr),
-        });
-        let value = selected.value.ok_or(())?;
-        let binding = match (&value, comparison) {
-            (Value::Int(bits, _), Some(_)) => {
-                let width = selected.ty.bit_width().ok_or(())?;
-                let sign = selected.ty.sign().unwrap_or_default();
-                Value::Int(bits.resized(width, sign), sign)
-            }
-            _ => value.clone(),
-        };
-        Ok(Matched {
-            value,
-            binding,
-            ty: selected.ty,
-        })
     }
 
     /// Matches one pattern, binding its variables where it matches.
@@ -848,7 +880,7 @@ impl Frame<'_> {
             .get(&case.syntax().text_range())
             .copied();
         // The selector is read once.
-        let selected = self.read_matched(evaluator, selector, comparison)?;
+        let selected = read_matched(self, evaluator, selector, comparison)?;
         let dont_cares = DontCares::of_keyword(case.keyword().unwrap_or_default());
         let mut default = None;
         for arm in case.arms() {
@@ -883,5 +915,337 @@ impl Frame<'_> {
             Some(body) => self.execute(evaluator, &body),
             None => Ok(super::Flow::Next),
         }
+    }
+}
+
+// ---- the predicate of a conditional operator (§12.6.3) ----
+
+/// The variables the patterns of a predicate bind, in the order bound, each
+/// with its value where its pattern matched a constant.
+#[derive(Default)]
+pub(in crate::typing) struct PatternNames(Vec<(String, Binding)>);
+
+impl PatternNames {
+    fn bind(&mut self, name: &SyntaxNode, ty: DataType, value: Option<Value>) {
+        let binding = Binding::Value { ty, value };
+        self.0
+            .push((identifier_key(name.text()).to_owned(), binding));
+    }
+}
+
+/// The pattern variables above the scope of the expression they stand in.
+struct PatternScope<'a> {
+    parent: &'a dyn Resolver,
+    names: &'a PatternNames,
+    /// A constant expression sees the names and their types, and no value.
+    values: bool,
+}
+
+impl PatternScope<'_> {
+    /// The latest binding of a name: a later pattern shadows an earlier one.
+    fn local(&self, name: &str) -> Option<&Binding> {
+        let key = identifier_key(name);
+        let mut names = self.names.0.iter().rev();
+        names.find_map(|(found, binding)| (found == key).then_some(binding))
+    }
+}
+
+impl Resolver for PatternScope<'_> {
+    fn lookup(&self, path: &[&str]) -> Option<Binding> {
+        let (name, rest) = path.split_first()?;
+        match self.local(name) {
+            Some(_) if !rest.is_empty() => None,
+            Some(binding) if !self.values => binding.ty().cloned().map(Binding::variable),
+            Some(binding) => Some(binding.clone()),
+            None => self.parent.lookup(path),
+        }
+    }
+
+    fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
+        match path.first().and_then(|name| self.local(name)) {
+            Some(_) => self.lookup(path),
+            None => self.parent.lookup_type(path),
+        }
+    }
+
+    fn enclosing(&self) -> Option<&dyn Resolver> {
+        Some(self.parent)
+    }
+
+    fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
+        match self.local(name) {
+            Some(_) => None,
+            None => self.parent.reference_error(name, at),
+        }
+    }
+
+    fn constant_name(&self, name: &str) -> ConstantName {
+        match self.local(name) {
+            Some(_) => ConstantName::Variable,
+            None => self.parent.constant_name(name),
+        }
+    }
+
+    fn non_value_error(&self, name: &str) -> Option<String> {
+        match self.local(name) {
+            Some(_) => None,
+            None => self.parent.non_value_error(name),
+        }
+    }
+
+    fn is_hierarchical_receiver(&self, name: &str) -> bool {
+        self.local(name).is_none() && self.parent.is_hierarchical_receiver(name)
+    }
+
+    fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
+        match path.first().and_then(|name| self.local(name)) {
+            Some(_) => None,
+            None => self.parent.function(path),
+        }
+    }
+
+    fn is_const_variable(&self, name: &str) -> bool {
+        self.local(name).is_none() && self.parent.is_const_variable(name)
+    }
+
+    fn is_unvalued_local(&self, name: &str) -> bool {
+        match self.local(name) {
+            Some(binding) => !self.values || matches!(binding, Binding::Value { value: None, .. }),
+            None => self.parent.is_unvalued_local(name),
+        }
+    }
+
+    fn is_net(&self, name: &str) -> bool {
+        self.local(name).is_none() && self.parent.is_net(name)
+    }
+
+    fn declaring_scope(&self) -> Option<&dyn Resolver> {
+        self.parent.declaring_scope()
+    }
+
+    /// A function the arm calls sees no pattern variable.
+    fn declaring_scope_of(&self, function: &ast::FunctionDecl) -> Option<&dyn Resolver> {
+        Some(
+            self.parent
+                .declaring_scope_of(function)
+                .unwrap_or(self.parent),
+        )
+    }
+}
+
+impl Evaluator<'_> {
+    /// Reads with the pattern variables `names` in scope.
+    pub(in crate::typing) fn with_pattern_names<T>(
+        &mut self,
+        names: &PatternNames,
+        body: impl FnOnce(&mut Evaluator<'_>) -> T,
+    ) -> T {
+        if names.0.is_empty() {
+            return body(self);
+        }
+        let (parent, constant_parent) = (self.scope, self.constant_scope);
+        let scope = PatternScope {
+            parent,
+            names,
+            values: true,
+        };
+        let constants = PatternScope {
+            parent: constant_parent,
+            names,
+            values: false,
+        };
+        self.over_scope(&scope, &constants, body)
+    }
+
+    /// The predicate of a conditional operator that holds a `matches` or
+    /// terms joined by `&&&`, as a
+    /// one-bit value, and the variables its patterns bind, which the first
+    /// arm reads. `None` for a condition that is one expression and no `matches`.
+    ///
+    /// The terms are read in order, up to the first that fails. A term that
+    /// is ambiguous does not fail, and leaves the predicate ambiguous unless
+    /// a later one fails (§12.6.3, §11.4.11).
+    pub(in crate::typing) fn pattern_predicate(
+        &mut self,
+        condition: &SyntaxElement,
+        want: bool,
+    ) -> Option<(Evaluated, PatternNames)> {
+        let SyntaxElement::Node(condition) = condition else {
+            return None;
+        };
+        let terms = predicate_terms(condition)?;
+        let mut names = PatternNames::default();
+        match self.predicate_terms_value(&terms, want, &mut names) {
+            Ok((bit, two_state)) => Some((flag(bit, two_state), names)),
+            Err(()) => Some((Evaluator::poison(), names)),
+        }
+    }
+
+    fn predicate_terms_value(
+        &mut self,
+        terms: &[Term],
+        want: bool,
+        names: &mut PatternNames,
+    ) -> Result<(Option<Bit>, bool), ()> {
+        // `Some(false)` once a term fails, `None` once one is ambiguous.
+        let mut truth = Some(true);
+        let mut constant = want;
+        let mut two_state = true;
+        for term in terms {
+            let run = want && truth != Some(false);
+            match term {
+                Term::Truth(expr) => {
+                    let read = self
+                        .with_pattern_names(names, |inner| inner.value_of_node(expr, SELF, run));
+                    if read.ty == DataType::Error {
+                        return Err(());
+                    }
+                    if !readable_as_truth(&read.ty) {
+                        return report(
+                            self,
+                            expr.text_range(),
+                            format!(
+                                "a condition shall be integral, real or a string, and this is a {}",
+                                read.ty
+                            ),
+                        );
+                    }
+                    two_state &= read.operand_two_state();
+                    if run {
+                        match &read.value {
+                            Some(value) => match value.truth() {
+                                Some(true) => {}
+                                Some(false) => truth = Some(false),
+                                None => truth = None,
+                            },
+                            None => constant = false,
+                        }
+                    } else if want && !self.check_skipped_term(names, expr) {
+                        return Err(());
+                    }
+                }
+                Term::Match {
+                    node,
+                    operand,
+                    pattern,
+                } => {
+                    let held = self.with_pattern_names(names, |inner| {
+                        inner.predicate_match(node, operand, pattern, run)
+                    })?;
+                    if run {
+                        match held.0 {
+                            Some(true) => {}
+                            Some(false) => truth = Some(false),
+                            None => constant = false,
+                        }
+                    } else if want && !self.check_skipped_term(names, operand) {
+                        return Err(());
+                    }
+                    for (name, ty, value) in held.1 {
+                        names.bind(&name, ty, value);
+                    }
+                }
+            }
+        }
+        // A term that fails decides the predicate, whatever the others are.
+        let bit = (constant || (want && truth == Some(false)))
+            .then(|| truth.map_or(Bit::X, Bit::from_bool));
+        Ok((bit, two_state))
+    }
+
+    /// Checks the calls of a term the predicate does not reach.
+    fn check_skipped_term(&mut self, names: &PatternNames, expr: &SyntaxNode) -> bool {
+        self.with_pattern_names(names, |inner| {
+            inner.check_untaken_expression(&SyntaxElement::Node(expr.clone()))
+        })
+    }
+
+    /// One `matches`: whether it holds, where it is run and what it reads is
+    /// a constant, and the variables of its pattern.
+    #[allow(clippy::type_complexity)]
+    fn predicate_match(
+        &mut self,
+        node: &SyntaxNode,
+        operand: &SyntaxNode,
+        pattern: &SyntaxNode,
+        run: bool,
+    ) -> Result<(Option<bool>, Vec<(SyntaxNode, DataType, Option<Value>)>), ()> {
+        let ty = self.value_of_node(operand, SELF, false).ty;
+        if ty == DataType::Error {
+            return Err(());
+        }
+        if ty == DataType::Void {
+            return report(
+                self,
+                operand.text_range(),
+                "a `matches` needs an expression with a value",
+            );
+        }
+        let pattern = Written::at(pattern)
+            .and_then(|pattern| pattern.against(&ty))
+            .map_err(|error| error.report(self.diags))?;
+        let comparison = match &pattern {
+            Pattern::Constant(expr) => {
+                if ty.bit_width().is_none() {
+                    return report(
+                        self,
+                        expr.text_range(),
+                        format!("a constant pattern requires an integral expression, found {ty}"),
+                    );
+                }
+                let found = pattern_constant_type(&InScope, self, expr)?;
+                let Ok(comparison) = CaseComparison::of(&[ty.clone(), found]) else {
+                    return report(
+                        self,
+                        expr.text_range(),
+                        "this pattern cannot be compared with its expression",
+                    );
+                };
+                Some(comparison)
+            }
+            _ => None,
+        };
+        let mut variables = Vec::new();
+        pattern.variables(&ty, &mut variables);
+        let resolved = resolve_pattern(&InScope, self, pattern, &ty, comparison)?;
+        let unbound = |variables: Vec<(SyntaxNode, DataType)>| {
+            let unbound = variables.into_iter().map(|(name, ty)| (name, ty, None));
+            unbound.collect::<Vec<_>>()
+        };
+        if !run {
+            return Ok((None, unbound(variables)));
+        }
+        let errors = self.diags.error_count();
+        let matched = read_matched(&InScope, self, operand, comparison);
+        let Ok(matched) = matched else {
+            // What is no constant gives the predicate no value.
+            return if self.diags.error_count() == errors {
+                Ok((None, unbound(variables)))
+            } else {
+                Err(())
+            };
+        };
+        let dont_cares = DontCares::of_keyword("case");
+        let value = match resolved {
+            Pattern::Constant(_) => &matched.value,
+            _ => &matched.binding,
+        };
+        let mut bound = Vec::new();
+        let Some(holds) = resolved.matches(value, &matched.ty, dont_cares, &mut bound) else {
+            return report(
+                self,
+                node.text_range(),
+                "internal error: the pattern cannot be compared",
+            );
+        };
+        let bound = if holds {
+            let bound = bound.into_iter();
+            bound
+                .map(|(name, ty, value)| (name, ty, Some(value)))
+                .collect()
+        } else {
+            unbound(variables)
+        };
+        Ok((Some(holds), bound))
     }
 }

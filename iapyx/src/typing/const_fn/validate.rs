@@ -7,6 +7,7 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind::*, SyntaxNode};
 
 use crate::body_rules::{self, Body, Refusal, Refusals, Rule, Timing};
+use crate::typing::const_fn::case_matches::predicate_terms;
 use crate::typing::data_type::DataType;
 use crate::typing::declaration::{declares_enum, enum_member_names, name_range};
 use crate::typing::diagnostics::Diagnostics;
@@ -954,6 +955,40 @@ fn walk_on(
                 pending.extend(statement.then_branch().map(branch));
                 pending.extend((0..opened).map(|_| Visit::LeaveScope(start)));
                 pending.extend(statement.else_branch().map(branch));
+            }
+            CONDITIONAL_EXPR
+                if node
+                    .children()
+                    .next()
+                    .is_some_and(|condition| predicate_terms(&condition).is_some()) =>
+            {
+                let mut children = node.children();
+                let terms = children
+                    .next()
+                    .and_then(|condition| predicate_terms(&condition))
+                    .unwrap_or_default();
+                let start = locals.len();
+                let opened = terms
+                    .iter()
+                    .filter(|term| matches!(term, Term::Match { .. }))
+                    .count();
+                pending.extend(
+                    terms
+                        .into_iter()
+                        .map(|term| Visit::PredicateTerm(term, access)),
+                );
+                // The first branch is read among the pattern variables, the
+                // second without them. A branch that is a string literal is
+                // no node.
+                let operands = crate::typing::expr::operands(&node);
+                for (position, operand) in operands.iter().enumerate().skip(1) {
+                    if let SyntaxElement::Node(arm) = operand {
+                        pending.push(Visit::Node(arm.clone(), access));
+                    }
+                    if position == 1 {
+                        pending.extend((0..opened).map(|_| Visit::LeaveScope(start)));
+                    }
+                }
             }
             CASE_STMT if ast::CaseStmt::from_syntax(node.clone()).is_matches() => {
                 let case = ast::CaseStmt::from_syntax(node);
