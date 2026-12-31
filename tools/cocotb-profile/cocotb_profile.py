@@ -297,16 +297,7 @@ def cmd_install(args):
 
 def recipe(design, path, sim, jobs, waves, clock, library):
     return {
-        "sim": sim,
-        "sources": [str(path / s) for s in design["sources"]],
-        "includes": [str(path / i) for i in design.get("includes", [])],
-        "defines": design.get("defines", {}),
-        "parameters": design.get("parameters", {}),
-        "build_args": list(design.get("build_args", {}).get(sim, [])),
-        "top": design["top"],
-        "test_module": design["test_module"],
-        "testcase": design.get("testcase", ""),
-        "python_search": [str(path / p) for p in design.get("python_path", [])],
+        **corpus_module().cocotb_recipe(design, path, sim),
         "jobs": jobs,
         "extra_env": design.get("extra_env", {}),
         "waves": waves,
