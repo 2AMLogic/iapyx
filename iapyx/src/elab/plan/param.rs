@@ -262,27 +262,6 @@ impl ResolvedType {
         }
     }
 
-    /// The integral type an integer element names: its bits, the signing
-    /// its keyword gives them and its state (IEEE 1800 §6.3, §6.11.2). The
-    /// `signed` or `unsigned` a declaration writes after the keyword
-    /// replaces the element's own signing. An element without bits is not
-    /// an integer type.
-    pub(crate) fn of_integer(element: Element, signing: Option<Sign>) -> Option<Self> {
-        Some(Self::Integral {
-            width: element.bits()?,
-            sign: signing.unwrap_or_else(|| {
-                if element.is_signed_by_default() {
-                    Sign::Signed
-                } else {
-                    Sign::Unsigned
-                }
-            }),
-            dims: Vec::new(),
-            two_state: !element.is_four_state(),
-            element,
-        })
-    }
-
     /// The parameter type a written data type makes: an integral type with
     /// its range, a real or a string.
     fn of_data_type(cx: &mut impl Expressions, node: &SyntaxNode, ty: &DataType) -> Self {
@@ -514,12 +493,14 @@ pub(crate) fn resolve_param_type(
         ParamType::Array { element, dims } => {
             // In an unpacked array, implicit elements are scalar logic even
             // when a signing is written.
-            let logic = |sign| {
-                ResolvedType::of_integer(Element::Logic, sign).unwrap_or(ResolvedType::Error)
-            };
             let mut ty = match element.as_ref() {
-                ParamType::Inferred => logic(None),
-                ParamType::Signing(sign) => logic(Some(*sign)),
+                ParamType::Inferred => {
+                    let logic = DataType::vector(1, Sign::Unsigned);
+                    ResolvedType::of_data_type(cx, node, &logic)
+                }
+                ParamType::Signing(sign) => {
+                    ResolvedType::of_data_type(cx, node, &DataType::vector(1, *sign))
+                }
                 element => resolve_param_type(cx, element, node),
             };
             if matches!(ty, ResolvedType::Error) {
