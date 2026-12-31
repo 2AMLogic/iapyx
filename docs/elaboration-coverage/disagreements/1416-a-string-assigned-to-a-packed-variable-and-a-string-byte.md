@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| A packed variable and a byte of a string, `initial {q, s[0]} = s;` with `logic [7:0] q;` and `string s;` | aborts on an internal assertion and gives no verdict | accepts with `WIDTHTRUNC` | one error at the right-hand `s` | IEEE 1800-2017 §6.16. Both parts are integral, so the value requires an explicit cast. The regression is `tests/elaboration_differential/a_continuous_assignment_of_a_string.rs::a_string_assigned_to_a_packed_select_or_concatenation_in_a_procedure_is_refused`. Measured on 2026-12-31 with Icarus Verilog 13.0 and Verilator 5.054. |
