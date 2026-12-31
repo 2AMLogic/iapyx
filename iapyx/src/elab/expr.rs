@@ -1439,12 +1439,17 @@ impl Elaborator<'_> {
             ExprKind::Concat(parts) => {
                 let mut joined = Typed::Packed;
                 for &part in parts.iter() {
-                    match self.assignment_target_type(part)? {
-                        Typed::Known(DataType::String) => joined = Typed::Known(DataType::String),
-                        Typed::Known(ty) if ty.is_integral() => {}
-                        Typed::Packed => {}
-                        Typed::Awaited(_) => return Some(Typed::Awaited(expr)),
-                        _ => return None,
+                    match self.assignment_target_type(part) {
+                        Some(Typed::Known(DataType::String)) => {
+                            joined = Typed::Known(DataType::String);
+                        }
+                        Some(Typed::Awaited(_)) => return Some(Typed::Awaited(expr)),
+                        // Braces around any other operand stay packed, so
+                        // that the value is still queried and compared.
+                        Some(Typed::Known(ty)) if ty.is_aggregate() => {
+                            return Some(Typed::Packed);
+                        }
+                        _ => {}
                     }
                 }
                 joined
@@ -1458,7 +1463,7 @@ impl Elaborator<'_> {
                 DataType::Array(array) if matches!(select, Select::Bit(_)) => {
                     Typed::Known(array.element_type())
                 }
-                ty if ty.is_integral() || ty == DataType::String => Typed::Packed,
+                ty if !ty.is_aggregate() => Typed::Packed,
                 ty => Typed::Known(self.selected_type(ty, select)?),
             };
         }
@@ -1510,6 +1515,10 @@ impl Elaborator<'_> {
         loc: Loc,
         value: &str,
     ) {
+        // Lowering has already refused a call that returns no value.
+        if *source == DataType::Void && self.reported_in_apart_from_selects(loc) {
+            return;
+        }
         if target.incompatible_assignment_from(source) {
             self.error(
                 Code::Assignment,

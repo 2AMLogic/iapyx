@@ -127,6 +127,7 @@ fn a_braced_string_target_takes_a_string_in_either_assignment() {
             "initial {{u.s}} = s;",
             "string names[2]; initial {names[0]} = s;",
             "assign {dst} = u.s;",
+            "wire [7:0] m [2], word; assign {m[0]} = word;",
         ],
     );
 }
@@ -138,6 +139,52 @@ fn packed_procedural_targets_take_an_integral_value() {
         "logic",
         &["initial {p, q} = 16'd42;", "initial w[7:0] = 8'd42;"],
     );
+}
+
+/// Braces around a destination that is no packed value still have their
+/// value checked, both as a whole and inside (IEEE 1800-2017 §7.6, §11.5.1).
+#[test]
+fn braces_around_an_unpacked_destination_keep_the_errors_of_the_value() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "braced-unpacked-target");
+    let arrays = "wire [7:0] m [2], src [4]; wire [7:0] word;";
+    for (index, (assignment, value)) in [
+        ("assign {m} = src;", "src"),
+        ("assign {m} = word[0 +: 0];", "[0 +: 0]"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let statement = format!("{arrays} {assignment}");
+        let source = assert_refused("wire", &statement, value);
+        let path = work.path().join(format!("refused{index}.sv"));
+        fs::write(&path, &source).expect("the source");
+        for (simulator, _, version) in &references {
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (accepted, stderr) =
+                reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
+            assert!(!accepted, "{simulator} {version}: {assignment}: {stderr}");
+        }
+    }
+}
+
+/// A call of a `void` function gives no value (IEEE 1800-2017 §13.4.1). The
+/// call is reported, and the assignment it stands in is not reported again.
+#[test]
+fn a_void_call_as_the_value_of_an_assignment_is_reported_once() {
+    for statement in [
+        "function void f(); endfunction wire n = f();",
+        "function void f(); endfunction assign a = f();",
+        "function void f(); endfunction logic n; initial n = f();",
+    ] {
+        let source = module("wire", statement);
+        let parsed = Language::SystemVerilog.parse(&source);
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        let [diagnostic] = &found.diagnostics[..] else {
+            panic!("{statement}: {}", found.render());
+        };
+        assert_eq!(diagnostic.code, Code::Call, "{statement}");
+    }
 }
 
 fn assert_accepted(tag: &str, packed_kind: &str, statements: &[&str]) {

@@ -800,6 +800,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential/a_continuous_assignment_of_a_string.rs::a_string_assigned_to_a_packed_net_is_refused`
 - `tests/elaboration_differential/a_continuous_assignment_of_a_string.rs::an_integral_value_beside_a_string_is_assigned_to_a_packed_net`
 - `tests/elaboration_differential/a_continuous_assignment_of_a_string.rs::a_braced_string_target_takes_a_string_in_either_assignment`
+- `tests/elaboration_differential/a_continuous_assignment_of_a_string.rs::braces_around_an_unpacked_destination_keep_the_errors_of_the_value`
 - `tests/elaboration.rs::the_type_of_a_hierarchical_name_is_checked_as_that_of_a_simple_name_is`
 
 ### Blocking and nonblocking assignments, procedural continuous assignments
