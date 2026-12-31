@@ -78,22 +78,8 @@ def note(message):
     print(f"{PROGRAM}: {message}", file=sys.stderr)
 
 
-def pinned_module():
-    """tools/pinned.py, loaded as a module: the pinned-archive fetch and
-    extract every fetching tool shares."""
-    return load_module("pinned", HERE.parent / "pinned.py")
-
-
-PINNED = pinned_module()
-
-
-def timed_process_module():
-    """tools/timed_process.py, loaded as a module: the child process with a
-    time limit that the simulator runners share."""
-    return load_module("timed_process", HERE.parent / "timed_process.py")
-
-
-TIMED_PROCESS = timed_process_module()
+PINNED = load_module("pinned", HERE.parent / "pinned.py")
+TIMED_PROCESS = load_module("timed_process", HERE.parent / "timed_process.py")
 
 
 def load_manifest(text):
