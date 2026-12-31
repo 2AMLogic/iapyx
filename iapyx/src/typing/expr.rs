@@ -1840,10 +1840,8 @@ impl Evaluator<'_> {
     /// Whether `node` stands in the branch of an `if` that a constant
     /// condition of a process leaves, which cannot run.
     fn in_untaken_branch(&self, node: &SyntaxNode) -> bool {
-        self.untaken.is_some_and(|branch| {
-            let within = node.text_range();
-            branch.start <= within.start && within.end <= branch.end
-        })
+        self.untaken
+            .is_some_and(|branch| branch.contains_range(node.text_range()))
     }
 
     /// What a select of a value of type `ty` takes. `Err` carries the error

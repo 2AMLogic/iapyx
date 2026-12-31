@@ -19294,7 +19294,7 @@ fn literal_bounds_keep_their_value_and_dimension_order() {
 #[test]
 fn event_operands_repeat_counts_and_nested_selects_remain_distinct() {
     let found = plain(concat!(
-        "module m; reg a, b, clk, x, y; reg [7:0] bus, idx;\n",
+        "module m; reg a, b, clk, x, y; reg [7:0] bus; localparam [7:0] idx = 2;\n",
         "always @(a * b) y <= repeat (3) @(posedge clk) x;\n",
         "wire w = bus[idx[0+:2]:0]; endmodule\n",
     ));
@@ -46329,7 +46329,7 @@ const SELECT_CHAIN_PROGRAMS: [(&str, &str); 8] = [
     ),
     (
         "module top; logic [3:0] v; wire q; assign q = {chain}; endmodule",
-        "",
+        "a bit select reads one bit, which no select reads again",
     ),
 ];
 
@@ -46392,8 +46392,9 @@ fn a_legal_chain_of_selects_elaborates_on_a_small_stack() {
 #[test]
 fn the_text_of_a_chain_of_selects_is_written_from_its_name_outwards() {
     on_small_stack(|| {
+        let packed = "[0:0]".repeat(LONG_SELECTS);
         let found = systemverilog(&format!(
-            "module top; logic [3:0] v; wire q; assign q = {}; endmodule",
+            "module top; logic {packed} v; wire q; assign q = {}; endmodule",
             select_chain(LONG_SELECTS)
         ));
         assert!(found.diagnostics.is_empty(), "{}", found.render());
@@ -47305,6 +47306,9 @@ fn the_type_of_a_hierarchical_name_is_checked_as_that_of_a_simple_name_is() {
         ("initial n = @m;", "`@m` is a value of type `logic [7:0] $ [0:3]`, and the target has type `int`"),
         ("initial @m = n;", "`n` is a value of type `int`, and the target has type `logic [7:0] $ [0:3]`"),
         ("initial @m = {n, n};", "an unpacked array concatenation (IEEE 1800 clause 10, §11.4.1) is not elaborated yet"),
+        ("wire [7:0] q = @m;", "`@m` is a value of type `logic [7:0] $ [0:3]`, and the target has type `logic [7:0]`"),
+        ("assign @m = n;", "`n` is a value of type `int`, and the target has type `logic [7:0] $ [0:3]`"),
+        ("assign @m = {n, n};", "an unpacked array concatenation (IEEE 1800 clause 10, §11.4.1) is not elaborated yet"),
         ("int k = @s;", "`@s` is a value of type `string`, and the target has type `int`"),
         ("always @(posedge @r) n = 1;", "`posedge` requires an integral expression, found `real`"),
         ("always @(negedge @s) n = 1;", "`negedge` requires an integral expression, found `string`"),

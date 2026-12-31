@@ -696,10 +696,8 @@ impl Elaborator<'_> {
     /// part select there whatever the order of its bounds, as the typing
     /// layer does of one it is asked about.
     pub(super) fn in_untaken_branch(&self, node: &SyntaxNode) -> bool {
-        self.untaken_branch().is_some_and(|branch| {
-            let within = node.text_range();
-            branch.start <= within.start && within.end <= branch.end
-        })
+        self.untaken_branch()
+            .is_some_and(|branch| branch.contains_range(node.text_range()))
     }
 
     // ---- the directives -------------------------------------------------

@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| An unpacked array assigned to a packed target, `assign p[7:0] = a;` or `assign {p, q} = a;` for `wire [3:0] a [0:1];` | refuses both | warns that the widths differ (`WIDTHEXPAND`) and reads both under `-Wno-fatal` | refuses both at `a` | IEEE 1800-2017 §7.6 makes an unpacked array assignment-compatible only with another such array. The regression is `tests/elaboration_differential/a_continuous_assignment_of_an_unpacked_array.rs::an_unpacked_array_assigned_to_a_packed_select_or_concatenation_is_refused`. Measured on 2026-12-31 with Icarus Verilog 13.0 and Verilator 5.054, the pinned references. |

@@ -16333,7 +16333,7 @@ fn unsupported_constructs_report_a_diagnostic_with_their_location() {
         let range = unsupported[0].range;
         assert!(!range.is_empty(), "{text}: an empty range");
         assert!(
-            node.text_range().start <= range.start && range.end <= node.text_range().end,
+            node.text_range().contains_range(range),
             "{text}: the range is outside the expression"
         );
         assert!(
