@@ -21071,6 +21071,13 @@ fn built_in_method_types_are_matched_as_the_standard_matches_types() {
         "int f(bit signed [31:0] a)",
         "bit signed [31:0] C::f(int a)",
     );
+    let sized = outside("void f(logic [4'h7:0] a)", "void C::f(logic [3:0] a)");
+    let grouped = "module top;\n class C; extern function void f(int a, byte b); endclass\n function void C::f; input int a, b; endfunction\n initial begin C c; c = new; end\nendmodule\n";
+    let void = outside("void f()", "logic C::f()");
+    let events = outside(
+        "void f(int a, event ev)",
+        "void C::f(int a, input event ev)",
+    );
     let override_return = derived("int f()", "byte f()");
     let override_argument = derived("void f(int a)", "void f(byte a)");
     let prototype = "the declaration outside the class shall match the prototype (C::f)".to_owned();
@@ -21082,6 +21089,15 @@ fn built_in_method_types_are_matched_as_the_standard_matches_types() {
     );
     let unpacked_report = format!(
         "`C::f` declares argument `a` of type `int[4]` where the prototype declares `int[]`; {prototype}"
+    );
+    let sized_report = format!(
+        "`C::f` declares argument `a` of type `logic [3:0]` where the prototype declares `logic [4'h7:0]`; {prototype}"
+    );
+    let grouped_report = format!(
+        "`C::f` declares argument `b` of type `int` where the prototype declares `byte`; {prototype}"
+    );
+    let void_report = format!(
+        "`C::f` declares the return type `logic` where the prototype of `f` declares `void`; {prototype}"
     );
     let overridden =
         "a virtual method override shall match the method it overrides, `B::f` (§8.20)";
@@ -21110,6 +21126,25 @@ fn built_in_method_types_are_matched_as_the_standard_matches_types() {
             &[&unpacked_report],
         ),
         ("synonyms_of_the_types", &synonyms, &[], &[]),
+        (
+            "a_based_bound_that_differs_outside_the_class",
+            &sized,
+            &["PROTOTYPEMIS", "argument 'a' data-type"],
+            &[&sized_report],
+        ),
+        (
+            "a_grouped_declaration_in_the_body",
+            grouped,
+            &["PROTOTYPEMIS", "argument 'b' data-type"],
+            &[&grouped_report],
+        ),
+        (
+            "a_void_return_type_that_differs_outside_the_class",
+            &void,
+            &["PROTOTYPEMIS", "return data type"],
+            &[&void_report],
+        ),
+        ("an_event_argument", &events, &[], &[]),
         (
             "a_vector_that_matches_int",
             &vector,

@@ -1959,24 +1959,30 @@ struct MethodArgument {
 fn method_arguments(node: &SyntaxNode) -> Vec<MethodArgument> {
     let mut arguments = Vec::new();
     let mut direction = "input";
-    // A port that writes no type takes that of the one before it, unless it
-    // writes a direction (§13.3).
+    // A port that writes nothing before its name takes the type of the one
+    // before it (§13.3).
     let mut inherited = None;
     for list in node
         .children()
         .filter(|n| matches!(n.kind(), ARG_LIST | BLOCK_ITEM))
     {
-        for port in list.child_nodes(TF_PORT).map(ast::TfPort::from_syntax) {
+        let ports = list.child_nodes(TF_PORT).map(ast::TfPort::from_syntax);
+        for (index, port) in ports.enumerate() {
             let explicit = port.direction().and_then(Direction::parse);
+            // In a body, only the names of one declaration share its type.
+            let inherits = port.inherits_type()
+                && if list.kind() == BLOCK_ITEM {
+                    index > 0
+                } else {
+                    !arguments.is_empty()
+                };
             let own = match method_types::port_type(port.syntax()) {
                 method_types::Header::Read(written) => Some(written),
                 method_types::Header::Unread => None,
-                // A declaration in the body may complete the type of a port
-                // declared there.
+                method_types::Header::Omitted if inherits => inherited.clone(),
+                // A later declaration in the body may complete the type of a
+                // port declared there.
                 method_types::Header::Omitted if list.kind() == BLOCK_ITEM => None,
-                method_types::Header::Omitted if explicit.is_none() && !arguments.is_empty() => {
-                    inherited.clone()
-                }
                 method_types::Header::Omitted => {
                     match method_types::default_port_type(port.syntax()) {
                         method_types::Header::Read(written) => Some(written),

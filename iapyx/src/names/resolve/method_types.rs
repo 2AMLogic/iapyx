@@ -2,23 +2,27 @@
 //! (IEEE 1800 §6.22.1) for the prototypes of §8.20 and §8.24.
 //!
 //! Only what the header spells out is read: the built-in types, with integer
-//! literals as bounds. A type that needs name resolution or constant
+//! literals, plain or based, as bounds. A type that needs name resolution or constant
 //! evaluation has no reading here, and nothing is compared with it.
 
 use super::*;
+use crate::typing::data_type::{
+    ArrayDimension, ArrayType, DataType, ElementType, Range, RealType, VectorType,
+};
+use crate::typing::literal;
 use iapyx_syntax::SyntaxKind;
+use iapyx_value::Sign;
 
 /// A type as written, and what it is matched by.
 #[derive(Clone)]
 pub(super) struct Written {
-    data: Data,
-    unpacked: Vec<Unpacked>,
+    data: DataType,
     text: String,
 }
 
 impl Written {
     pub(super) fn matches(&self, other: &Self) -> bool {
-        self.data == other.data && self.unpacked == other.unpacked
+        self.data.matches_type(&other.data)
     }
 
     pub(super) fn text(&self) -> &str {
@@ -26,27 +30,24 @@ impl Written {
     }
 }
 
-#[derive(Clone, PartialEq)]
-enum Data {
-    /// An integral type. A type of a predefined width matches the vector of
-    /// that width, state and signedness (§6.22.1 e).
-    Integral {
-        four_state: bool,
-        signed: bool,
-        packed: Vec<(u64, u64)>,
-    },
-    Other(SyntaxKind),
-}
-
-#[derive(Clone, PartialEq)]
-enum Unpacked {
-    Fixed(u64, u64),
-    Dynamic,
-    Queue,
+/// The value of a bound written as one integer literal, with no x or z.
+fn literal_value(expression: SyntaxNode) -> Option<i128> {
+    let Some(ast::ExprKind::Number(number)) = ast::expr_kind(expression) else {
+        return None;
+    };
+    if let Some(wide) = literal::decimal_index(number.syntax()) {
+        return Some(wide.into());
+    }
+    let number = literal::integral_number(&number).ok()?;
+    if !number.value.is_two_state() {
+        return None;
+    }
+    let bits = number.value.resized(128, number.sign).to_u128()?;
+    Some(bits as i128)
 }
 
 /// The bounds `[l:r]`, or the size `[n]`, written as integer literals.
-fn bounds(dimension: &SyntaxNode) -> Option<(u64, u64)> {
+fn bounds(dimension: &SyntaxNode) -> Option<Range> {
     let mut numbers = Vec::new();
     let mut range = false;
     for element in dimension.children_with_tokens() {
@@ -57,36 +58,29 @@ fn bounds(dimension: &SyntaxNode) -> Option<(u64, u64)> {
                 COLON => range = true,
                 _ => return None,
             },
-            SyntaxElement::Node(expression) => {
-                let mut tokens = expression
-                    .descendant_tokens()
-                    .filter(|token| !token.is_trivia());
-                let token = tokens.next()?;
-                if tokens.next().is_some() || token.kind() != INT_NUMBER {
-                    return None;
-                }
-                let digits = expression.text_at(token.text_range()).replace('_', "");
-                numbers.push(digits.parse::<u64>().ok()?);
-            }
+            SyntaxElement::Node(expression) => numbers.push(literal_value(expression)?),
         }
     }
     match numbers[..] {
-        [left, right] if range => Some((left, right)),
-        [size] if !range => Some((0, size.checked_sub(1)?)),
+        [left, right] if range => Some(Range::new(left, right)),
+        [size] if !range && size > 0 => Some(Range::new(0, size - 1)),
         _ => None,
     }
 }
 
-fn unpacked(dimension: &SyntaxNode) -> Option<Unpacked> {
+fn unpacked(dimension: &SyntaxNode) -> Option<ArrayDimension> {
     let inside: Vec<SyntaxKind> = dimension
         .children_with_tokens()
         .filter(|element| !element.is_trivia())
         .map(|element| element.kind())
         .collect();
     match inside[..] {
-        [LBRACKET, RBRACKET] => Some(Unpacked::Dynamic),
-        [LBRACKET, DOLLAR, RBRACKET] => Some(Unpacked::Queue),
-        _ => bounds(dimension).map(|(left, right)| Unpacked::Fixed(left, right)),
+        [LBRACKET, RBRACKET] => Some(ArrayDimension::Dynamic),
+        // The bound of a queue is no part of its type (§7.10).
+        [LBRACKET, DOLLAR, RBRACKET] | [LBRACKET, DOLLAR, COLON, _, RBRACKET] => {
+            Some(ArrayDimension::Queue { bound: None })
+        }
+        _ => bounds(dimension).map(ArrayDimension::Fixed),
     }
 }
 
@@ -113,7 +107,10 @@ fn data_type(node: &SyntaxNode, implicit: bool) -> Header {
             continue;
         }
         match element {
-            SyntaxElement::Token(token) if token.kind().is_data_type_keyword() => {
+            SyntaxElement::Token(token)
+                if token.kind().is_data_type_keyword()
+                    || matches!(token.kind(), KW_void | KW_event) =>
+            {
                 unread |= keyword.replace(token.kind()).is_some();
                 text.push(node.text_at(token.text_range()).to_owned());
             }
@@ -143,35 +140,38 @@ fn data_type(node: &SyntaxNode, implicit: bool) -> Header {
     if omitted && !implicit {
         return Header::Omitted;
     }
-    let integral = |four_state, default_signed, width: Option<u64>, packed: Vec<(u64, u64)>| {
-        let packed = match width {
-            Some(width) => vec![(width - 1, 0)],
-            None => packed,
-        };
-        Data::Integral {
-            four_state,
-            signed: signed.unwrap_or(default_signed),
-            packed,
-        }
+    let vector = |element: ElementType, dims: Vec<Range>| {
+        let mut vector = VectorType::scalar(element);
+        vector.sign = signed.map_or(vector.sign, |signed| {
+            if signed {
+                Sign::Signed
+            } else {
+                Sign::Unsigned
+            }
+        });
+        vector.dims = dims;
+        DataType::Vector(vector)
     };
-    let data = match keyword {
-        None | Some(KW_logic | KW_reg) => integral(true, false, None, packed),
-        Some(KW_bit) => integral(false, false, None, packed),
+    let element = match keyword {
+        None => Some(ElementType::Logic),
+        Some(_) => ElementType::from_keyword(text.first().map_or("", String::as_str)),
+    };
+    let data = match (element, keyword) {
+        (Some(element @ (ElementType::Bit | ElementType::Logic)), _) => vector(element, packed),
         // A packed dimension on any other type is not read here.
-        Some(_) if !packed.is_empty() => return Header::Unread,
-        Some(KW_byte) => integral(false, true, Some(8), packed),
-        Some(KW_shortint) => integral(false, true, Some(16), packed),
-        Some(KW_int) => integral(false, true, Some(32), packed),
-        Some(KW_longint) => integral(false, true, Some(64), packed),
-        Some(KW_integer) => integral(true, true, Some(32), packed),
-        Some(KW_time) => integral(true, false, Some(64), packed),
-        // `realtime` is a synonym of `real` (§6.12).
-        Some(KW_real | KW_realtime) => Data::Other(KW_real),
-        Some(kind) => Data::Other(kind),
+        _ if !packed.is_empty() => return Header::Unread,
+        (Some(element), _) => vector(element, packed),
+        (None, Some(KW_real)) => DataType::Real(RealType::Real),
+        (None, Some(KW_realtime)) => DataType::Real(RealType::Realtime),
+        (None, Some(KW_shortreal)) => DataType::Real(RealType::Shortreal),
+        (None, Some(KW_string)) => DataType::String,
+        (None, Some(KW_chandle)) => DataType::Chandle,
+        (None, Some(KW_event)) => DataType::Event,
+        (None, Some(KW_void)) => DataType::Void,
+        (None, _) => return Header::Unread,
     };
     Header::Read(Written {
         data,
-        unpacked: Vec::new(),
         text: if omitted {
             "logic".to_owned()
         } else {
@@ -199,14 +199,23 @@ pub(super) fn port_type(port: &SyntaxNode) -> Header {
 
 /// The type of a port with the unpacked dimensions written after its name.
 pub(super) fn with_dimensions(data: &Written, port: &SyntaxNode) -> Option<Written> {
-    let mut written = data.clone();
+    let mut dims = Vec::new();
+    let mut text = data.text.clone();
     for item in port.child_nodes(DECL_ITEM) {
         for dimension in item.child_nodes(UNPACKED_DIMENSION) {
-            written.unpacked.push(unpacked(&dimension)?);
-            written.text.push_str(dimension.text());
+            dims.push(unpacked(&dimension)?);
+            text.push_str(dimension.text());
         }
     }
-    Some(written)
+    let data = if dims.is_empty() {
+        data.data.clone()
+    } else {
+        DataType::Array(ArrayType {
+            element: Box::new(data.data.clone()),
+            dims,
+        })
+    };
+    Some(Written { data, text })
 }
 
 /// The type a port that writes none has when nothing is inherited (§13.3).
