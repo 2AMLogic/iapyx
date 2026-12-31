@@ -77,6 +77,12 @@ impl Scan {
     pub(super) fn takes_type_from_typing(&self) -> bool {
         !self.complex && self.type_name.is_none() && self.qualifiers.is_empty()
     }
+
+    /// Drops the `const` of a `const ref` argument, a part of its direction
+    /// and no qualifier of a variable (IEEE 1800 §13.5.2).
+    pub(super) fn read_const_as_direction(&mut self) {
+        self.qualifiers.retain(|qualifier| *qualifier != "const");
+    }
 }
 
 impl Elaborator<'_> {

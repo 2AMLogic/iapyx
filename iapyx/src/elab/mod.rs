@@ -2147,6 +2147,7 @@ impl Elaborator<'_> {
                         ObjKind::Param { .. } => "parameter",
                         ObjKind::Specparam { .. } => "specparam",
                         _ if self.loop_variables.contains(id) => "loop variable of a `foreach`",
+                        _ if self.const_ref_formals.contains(id) => "`const ref` argument",
                         _ => continue,
                     };
                     let message = format!("`{}` is a {kind} and cannot be written", object.name);
@@ -2160,6 +2161,25 @@ impl Elaborator<'_> {
             }
         }
         writable
+    }
+
+    /// The `const ref` argument an expression names or selects from.
+    fn const_ref_name(&self, expr: ExprId) -> Option<String> {
+        match self.design().expr(self.select_base(expr)).kind {
+            ExprKind::Ref(id) if self.const_ref_formals.contains(&id) => {
+                Some(self.design().object(id).name.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether an expression names a parameter or a specparam, which is no
+    /// variable.
+    fn names_constant(&self, expr: ExprId) -> bool {
+        matches!(self.design().expr(expr).kind, ExprKind::Ref(id) if matches!(
+            self.design().object(id).kind,
+            ObjKind::Param { .. } | ObjKind::Specparam { .. }
+        ))
     }
 
     /// Follow the bases of nested selects, leaving their index expressions alone.

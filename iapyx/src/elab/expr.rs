@@ -857,6 +857,12 @@ impl Elaborator<'_> {
             }
         }
         let expr = self.written(ctx, written);
+        if writes_argument(name, position) {
+            if let Some(formal) = self.const_ref_name(expr) {
+                let message = format!("`{formal}` is a `const ref` argument and cannot be written");
+                self.error(Code::Assignment, self.design().expr(expr).loc, message);
+            }
+        }
         let message = match (name, position) {
             ("cast", 0) => "the first argument of `$cast` must be a writable variable",
             ("value$plusargs", 1) => {
@@ -1350,6 +1356,21 @@ pub(super) fn is_timing_check(name: &str) -> bool {
 /// A name the standard does not have may be a function of the user's.
 pub(super) fn returns_no_value(name: &str) -> bool {
     is_system_task(name) || is_timing_check(name)
+}
+
+/// Whether a system task or function writes its argument at `position`
+/// (IEEE 1800 §18.13, §20.15, §21.3, §21.4). `$cast` and
+/// `$value$plusargs` check their destinations on their own.
+fn writes_argument(name: &str, position: usize) -> bool {
+    match name {
+        "sformat" | "swrite" | "swriteb" | "swriteh" | "swriteo" | "fgets" | "fread" => {
+            position == 0
+        }
+        "ferror" | "readmemb" | "readmemh" => position == 1,
+        "fscanf" | "sscanf" => position >= 2,
+        "random" => position == 0,
+        _ => name.starts_with("dist_") && position == 0,
+    }
 }
 
 /// Whether an explicit slot can be empty in a call without a fixed list

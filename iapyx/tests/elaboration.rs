@@ -50452,7 +50452,7 @@ fn the_rules_of_a_clocking_drive_and_a_read_are_errors_with_the_code_clocking() 
 }
 
 /// A `const ref` argument reads its actual, so an input clockvar passed to
-/// one is no write: the declaration, not elaborated yet, is all there is.
+/// one is no write.
 #[test]
 fn an_input_clockvar_passed_to_a_const_ref_argument_is_not_written() {
     let found = systemverilog(concat!(
@@ -50467,12 +50467,95 @@ fn an_input_clockvar_passed_to_a_const_ref_argument_is_not_written() {
         "  initial k(cb.a, cb.a);\n",
         "endmodule\n",
     ));
-    assert_eq!(
-        problems(&found, Severity::Error),
-        ["top.sv:7:10: a const variable (IEEE 1800 clause 6) is not elaborated yet"],
-        "{}",
-        found.render()
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+/// A `const ref` argument, of a header and of a body, is read in its
+/// subroutine and passed on to another `const ref` argument (IEEE 1800
+/// §13.5.2).
+#[test]
+fn a_const_ref_argument_is_elaborated_and_read() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int v = 3;\n",
+        "  int a[2];\n",
+        "  task automatic show(const ref int x);\n",
+        "    $display(x);\n",
+        "  endtask\n",
+        "  task automatic t(const ref int x, y, const ref int q[2]);\n",
+        "    int z;\n",
+        "    z = x + y + q[1];\n",
+        "    show(x);\n",
+        "  endtask\n",
+        "  task automatic u;\n",
+        "    const ref int r;\n",
+        "    show(r);\n",
+        "  endtask\n",
+        "  initial begin t(v, v, a); u(v); end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+}
+
+/// The callee writes no `const ref` argument and passes none on by `ref`
+/// (IEEE 1800 §13.5.2).
+#[test]
+fn a_write_to_a_const_ref_argument_is_an_error() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int v;\n",
+        "  task automatic r(ref int a);\n",
+        "  endtask\n",
+        "  task automatic t(const ref int n);\n",
+        "    n = 1;\n",
+        "    n[0] = 1;\n",
+        "    n++;\n",
+        "    n <= 1;\n",
+        "    r(n);\n",
+        "    $sformat(n, \"a\");\n",
+        "    $swrite(n, \"a\");\n",
+        "    void'($sscanf(\"1\", \"%d\", n));\n",
+        "  endtask\n",
+        "  initial t(v);\n",
+        "endmodule\n",
+    ));
+    let written = "`n` is a `const ref` argument and cannot be written";
+    let mut expected: Vec<String> = [(6, 5), (7, 5), (8, 5), (9, 5), (11, 14), (12, 13), (13, 30)]
+        .iter()
+        .map(|(line, column)| format!("top.sv:{line}:{column}: {written}"))
+        .collect();
+    expected.insert(
+        4,
+        "top.sv:10:7: the actual of a `ref` argument `a` of the task `r` cannot be `n`, a \
+         `const ref` argument (IEEE 1800 §13.5.2)"
+            .to_owned(),
     );
+    let mut errors = errors_of(&found);
+    errors.sort();
+    expected.sort();
+    assert_eq!(errors, expected, "{}", found.render());
+}
+
+/// A parameter is no variable, so no `ref` argument takes one (IEEE 1800
+/// §13.5.2).
+#[test]
+fn a_parameter_is_no_actual_of_a_ref_argument() {
+    for direction in ["ref", "const ref"] {
+        let found = systemverilog(&format!(
+            "module top;\n  parameter P = 1;\n  task automatic t({direction} int x);\n  \
+             endtask\n  initial t(P);\nendmodule\n"
+        ));
+        assert_eq!(
+            errors_of(&found),
+            [
+                "top.sv:5:13: the actual of a `ref` argument `x` of the task `t` shall be a \
+              variable (IEEE 1800 §13.5.2)"
+            ],
+            "{direction}: {}",
+            found.render()
+        );
+    }
 }
 
 #[test]

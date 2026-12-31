@@ -1121,7 +1121,12 @@ impl Elaborator<'_> {
             let base = match &previous {
                 Some((_, view)) if port.inherits_type() => view.clone(),
                 _ => {
-                    let scan = self.scan(node);
+                    let mut scan = self.scan(node);
+                    // The `const` of `const ref` is part of the direction
+                    // (IEEE 1800 §13.5.2): it declares no const variable.
+                    if direction == Direction::Ref {
+                        scan.read_const_as_direction();
+                    }
                     self.view(ctx, node, &scan, None)
                 }
             };
@@ -1229,7 +1234,10 @@ impl Elaborator<'_> {
                 ..header
             },
             None => {
-                let scan = self.scan(&syntax);
+                let mut scan = self.scan(&syntax);
+                if direction == Direction::Ref {
+                    scan.read_const_as_direction();
+                }
                 let written = syntax
                     .children()
                     .filter(|part| !matches!(part.kind(), DECL_ITEM | REJECTED_PORT_DEFAULT));
@@ -2164,7 +2172,7 @@ impl Elaborator<'_> {
             }
             // The actual of a `ref` is a variable; a select of bits of one
             // is no whole object.
-            Direction::Ref if !self.names_object(expr) => {
+            Direction::Ref if !self.names_object(expr) || self.names_constant(expr) => {
                 let clause = if written {
                     "IEEE 1800 §13.5.2"
                 } else {
@@ -2179,6 +2187,17 @@ impl Elaborator<'_> {
             }
             Direction::Ref => {
                 if !self.const_ref_formals.contains(&argument.object) {
+                    if let Some(name) = self.const_ref_name(expr) {
+                        self.actual_error(
+                            expr,
+                            Code::Call,
+                            format!(
+                                "{of} cannot be `{name}`, a `const ref` argument (IEEE 1800 \
+                                 §13.5.2)"
+                            ),
+                        );
+                        return false;
+                    }
                     self.pass_by_ref(expr);
                 }
                 true
