@@ -300,6 +300,10 @@ impl Resolver for Locals<'_> {
         self.constant_function
     }
 
+    fn permits_function_local_reads(&self) -> bool {
+        self.constant_function && self.read_values
+    }
+
     fn is_const_variable(&self, name: &str) -> bool {
         matches!(
             self.bindings.borrow().get(identifier_key(name)),
@@ -690,7 +694,7 @@ impl<'a> Evaluator<'a> {
         let SyntaxElement::Node(node) = operand else {
             return self.eval_element(operand, SELF, false);
         };
-        let in_body = self.scope.is_constant_function();
+        let in_body = self.scope.permits_function_local_reads();
         if self.value_probe.is_some()
             || in_body
                 && (self.folding_value
@@ -729,7 +733,9 @@ impl<'a> Evaluator<'a> {
                     if !reads.borrow_mut().fold_deferred_dimensions() {
                         // A loop reads an operand of a body many times. One
                         // that passed on types alone passes on any values.
-                        if self.scope.is_constant_function() && !reads.borrow().used_values() {
+                        if self.scope.permits_function_local_reads()
+                            && !reads.borrow().used_values()
+                        {
                             self.checked_operands.borrow_mut().push(node.clone());
                         }
                         break typed;

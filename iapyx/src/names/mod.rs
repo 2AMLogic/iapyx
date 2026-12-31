@@ -50,6 +50,7 @@ mod build;
 mod builtin;
 mod instances;
 mod path;
+mod patterns;
 mod resolve;
 mod symbol;
 

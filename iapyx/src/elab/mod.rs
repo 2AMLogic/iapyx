@@ -263,6 +263,10 @@ pub(crate) struct Elaborator<'a> {
     loop_variables: std::collections::HashSet<ObjectId>,
     /// The formal arguments of subroutines declared `const ref`.
     const_ref_formals: std::collections::HashSet<ObjectId>,
+    /// The formal arguments of subroutines passed by reference.
+    ref_formals: std::collections::HashSet<ObjectId>,
+    /// The uses of those formals already reported in a detached fork.
+    detached_references: std::collections::HashSet<ExprId>,
     /// The statements of the branches of the `if` statements being lowered
     /// that a constant condition of the instance leaves, innermost last:
     /// what the last of them holds cannot run, and a part select there is
@@ -395,6 +399,8 @@ fn lower(
         refusals: None,
         loop_variables: std::collections::HashSet::new(),
         const_ref_formals: std::collections::HashSet::new(),
+        ref_formals: std::collections::HashSet::new(),
+        detached_references: std::collections::HashSet::new(),
         untaken: Vec::new(),
         non_value_names: HashMap::new(),
         procedural_blocks: HashMap::new(),
@@ -2145,6 +2151,7 @@ impl Elaborator<'_> {
                         ObjKind::Param { .. } => "parameter",
                         ObjKind::Specparam { .. } => "specparam",
                         _ if self.loop_variables.contains(id) => "loop variable of a `foreach`",
+                        _ if self.const_ref_formals.contains(id) => "`const ref` argument",
                         _ => continue,
                     };
                     let message = format!("`{}` is a {kind} and cannot be written", object.name);

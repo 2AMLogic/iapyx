@@ -19,6 +19,7 @@ use iapyx_syntax::text::TextSize;
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{Parse, SyntaxKind};
 
+use super::patterns::Step;
 use super::symbol::{
     Direction, Element, ElementKind, Export, Instance, Modport, Scope, ScopeKind, Symbol,
     SymbolKind, WildcardImport,
@@ -656,18 +657,14 @@ pub(crate) struct Builder {
     /// written, while its connections are read in its target (§17.3,
     /// §23.11).
     pub(super) checker_scope: Option<ScopeId>,
-    /// The range of the expression of a `with` filter of a coverpoint bin,
-    /// in which `item` is the candidate value (IEEE 1800 §19.5.1.1).
-    pub(super) item_in: Option<TextRange>,
+    /// The expression of a bin's `with` filter and its owner. A coverpoint
+    /// supplies `item`, a cross its listed coverpoints (§19.5.1.1, §19.6.1.2).
+    pub(super) coverage_filter: Option<(TextRange, SymbolId)>,
     /// Lexically nested iterator names of array method predicates (§7.12).
     pub(super) array_iterators: Vec<resolve::ArrayIterator>,
     /// The inline constraints whose constraint blocks are being read, the
     /// innermost last (§18.7).
     pub(super) inline_constraints: Vec<resolve::InlineConstraint>,
-    /// The range of the expression of a `with` filter of a cross's bin,
-    /// and the cross: the coverpoints it lists stand for the crossed values
-    /// in it (IEEE 1800 §19.6.1.2).
-    pub(super) crossed_in: Option<(TextRange, SymbolId)>,
     /// The coverpoint or the cross whose bins are being read (IEEE 1800
     /// §19.5.1.1, §19.6.1): a bin's selection names it, and the `binsof` of
     /// a cross's bin names the coverpoints the cross lists.
@@ -693,6 +690,14 @@ pub(crate) struct Builder {
     /// written in. The third pass declares it where it reads the loop, and
     /// a later pass reads the same scope.
     pub(super) constraint_loops: BTreeMap<ReadAt, ScopeId>,
+    /// Successful pattern scopes, reused by the declaration and reference walks.
+    pub(super) pattern_scopes: BTreeMap<ReadAt, ScopeId>,
+    /// Where the pattern of each such scope is written. The scope has no
+    /// node, as its uses span terms and branches.
+    pub(super) pattern_starts: BTreeMap<ScopeId, TextSize>,
+    /// The value each pattern variable binds, or `None` when the matched
+    /// expression's type is unknown.
+    pub(super) pattern_values: BTreeMap<SymbolId, Option<resolve::PatternValues>>,
     /// Each call of the `randomize` built into every object, by where its
     /// name is written (IEEE 1800 §18.11): the scope of the class of the
     /// object, and whether the type of the object depends on a type
@@ -815,10 +820,9 @@ impl Builder {
             bind_sites: None,
             config_lens: None,
             checker_scope: None,
-            item_in: None,
+            coverage_filter: None,
             array_iterators: Vec::new(),
             inline_constraints: Vec::new(),
-            crossed_in: None,
             in_bins: None,
             coverage_options: BTreeSet::new(),
             coverage_owner: BTreeMap::new(),
@@ -826,6 +830,9 @@ impl Builder {
             walk_depth_limit: resolve::MAX_WALK_DEPTH,
             depth_reported: false,
             constraint_loops: BTreeMap::new(),
+            pattern_scopes: BTreeMap::new(),
+            pattern_starts: BTreeMap::new(),
+            pattern_values: BTreeMap::new(),
             randomized: BTreeMap::new(),
             scope_randomize: BTreeSet::new(),
         };
@@ -3429,13 +3436,15 @@ impl Builder {
         node: &SyntaxNode,
         procedure: Option<SyntaxKind>,
     ) {
-        let mut levels = vec![(scope, node.children())];
-        while let Some((scope, children)) = levels.last_mut() {
-            let Some(child) = children.next() else {
+        let mut levels = vec![self.scoped_children(scope, file, node)];
+        while let Some(children) = levels.last_mut() {
+            let Some(step) = children.next() else {
                 levels.pop();
                 continue;
             };
-            let scope = *scope;
+            let (Step::Read((scope, child)) | Step::Selector((scope, child))) = step else {
+                continue;
+            };
             // The scope the children of `child` are read in, with `child`.
             let next = match child.kind() {
                 PRODUCTION_ITEM if opens_scope(&child) => {
@@ -3485,7 +3494,7 @@ impl Builder {
                 _ => Some((scope, child)),
             };
             if let Some((scope, node)) = next {
-                levels.push((scope, node.children()));
+                levels.push(self.scoped_children(scope, file, &node));
             }
         }
     }

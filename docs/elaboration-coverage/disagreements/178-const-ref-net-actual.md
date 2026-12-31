@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| A wire or a module input net passed to a `const ref` argument | Rejects the `const ref` declaration at parse time. | Accepts a `wire w` for `const ref logic` and an `input int pi` for `const ref int`. Rejects the wire for `const ref int` and both nets for a matching plain `ref`. | Rejects each net at the call because a reference requires a variable. | IEEE 1800-2017 §13.5.2 requires a variable of equivalent type (§6.22.2). An input port with omitted port kind defaults to a net (§23.2.2.3). See `tests/elaboration_differential/const_ref.rs::a_net_as_a_ref_actual_is_checked_against_both_references`. |

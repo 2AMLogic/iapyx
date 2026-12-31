@@ -1579,7 +1579,7 @@ impl<'s> Parser<'s> {
         self.bump(); // input, output or inout
         if output && self.at_any(&[KW_integer, KW_time]) {
             self.bump();
-            self.variable_port_identifiers();
+            self.name_expression_items();
         } else {
             if self.at(KW_reg) || self.kind().is_net_type() {
                 let net = self.start(NET_TYPE);
@@ -1594,9 +1594,9 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// `list_of_variable_port_identifiers`: a comma-separated list of
-    /// names, each with an optional initializer.
-    fn variable_port_identifiers(&mut self) {
+    /// Parses comma-separated `name [= expression]` items for Verilog-2005
+    /// variable output ports and SystemVerilog clocking signals.
+    fn name_expression_items(&mut self) {
         loop {
             let item = self.start(DECL_ITEM);
             self.name();

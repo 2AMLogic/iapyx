@@ -10689,9 +10689,9 @@ fn an_attribute_instance_before_a_declaration_of_a_body_is_read_as_verilator_rea
 /// 13.0 reports a syntax error at the declaration under `-g2012`, and
 /// Verilator 5.054 reads each program (`--lint-only --timing`). The standard
 /// is with Verilator, so each form is parsed and elaborated here without a
-/// diagnostic, and the design prints its top. The subroutine is not called:
-/// a `const ref` actual is not elaborated yet. In a `begin`/`end` block,
-/// which declares no port, all three refuse the line.
+/// diagnostic, and the design prints its top. The subroutine is not called.
+/// In a `begin`/`end` block, which declares no port, all three refuse the
+/// line.
 #[test]
 fn a_const_ref_port_in_the_body_of_a_subroutine_is_read_as_verilator_reads_it() {
     let references = references();

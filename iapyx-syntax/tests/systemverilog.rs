@@ -5883,7 +5883,7 @@ fn clocking_blocks_and_their_statements() {
         "  global clocking gck @(posedge clk); endclocking\n",
         "  clocking ck @(posedge clk);\n",
         "    default input #10ns output #5ns;\n",
-        "    input a;\n",
+        "    input \\a , sample = a ^ b;\n",
         "    output #3ns b;\n",
         "    input posedge #1step output negedge #0 c;\n",
         "  endclocking : ck\n",
@@ -5918,12 +5918,15 @@ fn clocking_blocks_and_their_statements() {
     assert_eq!(clocking_items.len(), 4);
     assert!(clocking_items[0].is_default());
     assert_eq!(clocking_items[0].skews().count(), 2);
+    assert_eq!(clocking_items[0].signals().count(), 0);
     assert_eq!(clocking_items[1].direction(), Some("input"));
     assert_eq!(clocking_items[1].skews().count(), 0);
-    assert_eq!(
-        clocking_items[1].signals().next().unwrap().name(),
-        Some("a")
-    );
+    let signals: Vec<_> = clocking_items[1].signals().collect();
+    assert_eq!(signals.len(), 2);
+    assert_eq!(signals[0].name(), Some(r"\a"));
+    assert!(signals[0].value().is_none());
+    assert_eq!(signals[1].name(), Some("sample"));
+    assert_eq!(signals[1].value().unwrap().text(), "a ^ b");
     assert_eq!(clocking_items[2].direction(), Some("output"));
     assert_eq!(
         clocking_items[2]
@@ -5972,6 +5975,18 @@ fn clocking_blocks_and_their_statements() {
     };
     assert_eq!(block.name(), Some("ck"));
     assert_eq!(block.statements().count(), 1);
+}
+
+#[test]
+fn a_trailing_comma_in_a_clocking_signal_list_requires_another_name() {
+    let source = "module m; clocking cb @(clk); output a,; input b; endclocking endmodule";
+    let parsed = round_trip(source);
+    let [diagnostic] = parsed.diagnostics() else {
+        panic!("expected one diagnostic: {}", parsed.render("test.sv"));
+    };
+    let semicolon = source.find(",;").unwrap() + 1;
+    assert_eq!(diagnostic.message, "expected a name");
+    assert_eq!(diagnostic.range.as_usize(), (semicolon, semicolon + 1));
 }
 
 #[test]

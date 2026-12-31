@@ -52,6 +52,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §23.6, §27.4 | partial |
 | §3.13, §23.3 | partial |
 | §9.3 | done |
+| §12.6 | partial |
 | §13 | done |
 | §23.2.2.3, §25.3, §25.5, §25.7 | partial |
 | §25.8, Clause 27 | done |
@@ -794,6 +795,52 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::randsequence_code_blocks_keep_their_labels_local`
 - `tests/name_resolution.rs::a_for_loop_header_declares_its_variables_for_its_body`
 - `tests/name_resolution.rs::the_names_of_a_for_loop_that_declares_no_variable_are_resolved`
+
+### §12.6
+
+**Rules**
+
+- Each non-default arm of a pattern-matching `case`, `casez` or `casex` has its own scope. The arm's `&&&` guard and statement can use the variables its pattern binds. A nested block can declare its own names.
+- In an `if` or conditional expression, each successful `matches` term brings its pattern variables into scope for subsequent `&&&` terms and the true branch. The false branch and the next statement use the enclosing scope.
+- Structure and tagged patterns bind variables recursively. A constant expression in a pattern is read where the match is written.
+- A pattern variable has the members of the part of the matched value it binds. For a variable or field, each instance uses the type arguments of its receiver and the dimensions left after selection. A match on an associative-array iterator's `index` binds a value of the key type. An element index consumes a dimension and a slice keeps it. Selecting bits of a packed element leaves no fields.
+- A pattern variable hides an array method iterator, a crossed coverpoint or a coverpoint bin's `item` of the same name. Other names in the filter keep their enclosing bindings.
+
+**What is not resolved**
+
+- Checking a structure key or a tagged member against the type of the matched value requires type information.
+- For other matched expressions, such as calls and casts, member checks are deferred to typing. This also applies when a later pattern binds the same value again.
+
+**Read by**
+
+- `scoped_children`
+- `match_pattern`
+- `bind_pattern_types`
+
+**Tests**
+
+- `tests/name_resolution.rs::case_matches_bindings_shadow_only_within_their_arm`
+- `tests/name_resolution.rs::nested_case_patterns_bind_variables_and_read_constants`
+- `tests/name_resolution.rs::matches_predicates_expose_bindings_to_later_terms_and_the_true_branch`
+- `tests/name_resolution.rs::matches_bindings_are_absent_before_the_match_and_on_false_paths`
+- `tests/name_resolution.rs::pattern_variables_keep_the_members_of_the_matched_value`
+- `tests/name_resolution.rs::nested_pattern_variables_take_the_types_of_the_parts_they_match`
+- `tests/name_resolution.rs::a_positional_constant_keeps_its_outer_declaration_and_cannot_retype_a_binder`
+- `tests/name_resolution.rs::pattern_variables_preserve_slices_and_consume_array_dimensions`
+- `tests/name_resolution.rs::pattern_variables_distinguish_packed_slices_from_bit_selects`
+- `tests/name_resolution.rs::pattern_variables_in_a_generic_class_use_the_instantiated_type`
+- `tests/name_resolution.rs::pattern_variables_keep_the_specialization_of_their_receiver`
+- `tests/name_resolution.rs::pattern_members_follow_the_matched_value_in_each_module_instance`
+- `tests/name_resolution.rs::a_pattern_in_a_module_local_class_keeps_the_class_type_parameter`
+- `tests/name_resolution.rs::pattern_members_follow_different_declarations_in_the_enclosing_instances`
+- `tests/name_resolution.rs::pattern_variables_bound_to_iterator_indices_keep_the_key_type`
+- `tests/name_resolution.rs::an_iterator_index_pattern_uses_the_specialized_key_type`
+- `tests/name_resolution.rs::array_patterns_keep_forwarded_keys_through_typedefs_and_fields`
+- `tests/name_resolution.rs::matching_this_in_an_inline_constraint_binds_the_randomized_object`
+- `tests/name_resolution.rs::pattern_variables_preserve_builtin_and_unknown_types_across_matches`
+- `tests/name_resolution.rs::pattern_scopes_in_cross_filters_preserve_and_shadow_coverpoints`
+- `tests/name_resolution.rs::a_pattern_variable_hides_the_candidate_in_a_coverpoint_filter`
+- `tests/name_resolution.rs::a_pattern_variable_hides_the_iterator_of_an_array_method`
 
 ### §13
 
@@ -2298,7 +2345,24 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 ## Totals
 
-35 rows: 16 done, 18 partial, 1 not started.
+36 rows: 16 done, 19 partial, 1 not started.
+
+## Pattern variable probes against the pinned simulators
+
+`tests/name_resolution_differential.rs::pattern_variable_scopes_follow_section_12_6`
+checks seven programs. Icarus Verilog 13.0 reports a syntax error in each.
+Verilator 5.054 and the resolver give the following results. IEEE 1800-2017
+§12.6.1–§12.6.3 supply the scope rules where the references stop at the syntax.
+
+| Probe | Verilator 5.054 | iapyx name resolution |
+|---|---|---|
+| A function returns the variable bound by a guarded case arm | Syntax error at `&&&` | The guard and return read the arm's variable. |
+| A keyed structure pattern binds `.v` in a case arm | Unsupported case matches | The statement reads `v`. |
+| An `if` matches a tagged member with payload pattern `.v` | Unsupported tagged pattern | The true branch reads `v`. |
+| An `if` with a `&&&` guard uses `v` in both branches | Unsupported `&&&` expression | Only the use in the false branch is undeclared. |
+| A conditional expression uses `v` in its true operand | Unsupported `matches` operator | The true operand reads `v`. |
+| `bound_members` reads `p.field` in a case guard and return | Syntax error at `&&&` | Both reads reach the field of the matched struct. |
+| `hidden_iterator` binds `.x` inside an array method's `with` filter | Unsupported syntax | The guard and true operand read the pattern variable. The false operand reads the iterator. |
 
 ## Package probes against the pinned simulators
 

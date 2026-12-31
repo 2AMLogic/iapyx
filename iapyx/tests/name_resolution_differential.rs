@@ -21048,6 +21048,76 @@ fn virtual_method_overrides_follow_the_standard_where_verilator_differs() {
     check_with_verilator("virtual-method-overrides", programs);
 }
 
+/// The references stop at the pattern-matching syntax. IEEE 1800-2017
+/// §12.6.1–§12.6.3 determine where the variables become visible.
+#[test]
+fn pattern_variable_scopes_follow_section_12_6() {
+    check_typed(
+        "pattern-variable-scopes",
+        &[
+            Typed {
+                name: "case_matches",
+                program: "module top; function automatic int f(int u);
+                case (u) matches .v &&& (v > 0): return v; default: return 0; endcase
+                endfunction endmodule",
+                iverilog: "syntax error",
+                verilator: "syntax error, unexpected &&&",
+                ours: &[],
+            },
+            Typed {
+                name: "structure_members",
+                program: "module top; struct packed { int a, b; } pair; int r;
+                initial case (pair) matches '{a: 1, b: .v}: r = v; endcase endmodule",
+                iverilog: "syntax error",
+                verilator: "Unsupported: case matches",
+                ours: &[],
+            },
+            Typed {
+                name: "tagged_member",
+                program: "module top; union tagged { int Valid; int Invalid; } u; int r;
+                initial if (u matches tagged Valid .v) r = v; endmodule",
+                iverilog: "syntax error",
+                verilator: "Unsupported: tagged pattern",
+                ours: &[],
+            },
+            Typed {
+                name: "if_matches",
+                program: "module top; int u, r;
+                initial if (u matches .v &&& v > 0) r = v; else r = v; endmodule",
+                iverilog: "syntax error",
+                verilator: "Unsupported: &&& expression",
+                ours: &["`v` is not declared"],
+            },
+            Typed {
+                name: "conditional_matches",
+                program: "module top; int u, r;
+                initial r = (u matches .v) ? v : 0; endmodule",
+                iverilog: "syntax error",
+                verilator: "Unsupported: matches operator",
+                ours: &[],
+            },
+            Typed {
+                name: "bound_members",
+                program: "module top; typedef struct packed { int field; } rec_t;
+                function automatic int f(rec_t arg);
+                case (arg) matches .p &&& p.field > 0: return p.field; default: return 0; endcase
+                endfunction endmodule",
+                iverilog: "syntax error",
+                verilator: "syntax error, unexpected &&&",
+                ours: &[],
+            },
+            Typed {
+                name: "hidden_iterator",
+                program: "module top; int a[$], q[$], u;
+                initial q = a.find(x) with ((u matches .x &&& x > 0 ? x : x)); endmodule",
+                iverilog: "syntax error",
+                verilator: "Unsupported",
+                ours: &[],
+            },
+        ],
+    );
+}
+
 #[test]
 fn built_in_method_types_are_matched_as_the_standard_matches_types() {
     // An out-of-block declaration "shall match the prototype declaration

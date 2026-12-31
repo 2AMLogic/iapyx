@@ -1773,17 +1773,7 @@ impl<'s> Parser<'s> {
                 // `default input #1step output #0 ;` sets the skews alone.
                 self.clocking_direction();
                 if self.at_any(&[IDENT, ESCAPED_IDENT]) {
-                    loop {
-                        let item = self.start(DECL_ITEM);
-                        self.name();
-                        if self.eat(EQ) {
-                            self.expr();
-                        }
-                        self.complete(item);
-                        if !self.eat(COMMA) {
-                            break;
-                        }
-                    }
+                    self.name_expression_items();
                 }
                 self.expect(SEMI);
             }

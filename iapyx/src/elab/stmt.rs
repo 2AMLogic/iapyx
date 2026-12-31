@@ -591,6 +591,9 @@ impl Elaborator<'_> {
                 Some("join_none") => Join::None,
                 _ => Join::All,
             };
+            if join != Join::All {
+                self.check_detached_references(join, &stmts);
+            }
             StmtKind::Parallel {
                 name,
                 join,
@@ -607,6 +610,49 @@ impl Elaborator<'_> {
         };
         self.builder.set_stmt(id, Stmt { kind, loc });
         id
+    }
+
+    /// The branches of a `fork ... join_any` or `join_none` block can outlive
+    /// the call, so they shall not use an argument passed by reference (IEEE
+    /// 1800-2017 §9.3.2). `branches` leaves out the initializers of the
+    /// variables the fork itself declares, which may.
+    fn check_detached_references(&mut self, join: Join, branches: &[StmtId]) {
+        if self.ref_formals.is_empty() {
+            return;
+        }
+        let keyword = if join == Join::Any {
+            "join_any"
+        } else {
+            "join_none"
+        };
+        let mut found = Vec::new();
+        let mut pending: Vec<StmtId> = branches.iter().rev().copied().collect();
+        while let Some(id) = pending.pop() {
+            let stmt = self.design().stmt(id);
+            pending.extend(stmt.children().into_iter().rev());
+            for root in stmt.exprs() {
+                let mut operands = vec![root];
+                while let Some(id) = operands.pop() {
+                    let expr = self.design().expr(id);
+                    operands.extend(expr.operands().into_iter().rev());
+                    if let ExprKind::Ref(object) = expr.kind {
+                        if self.ref_formals.contains(&object) {
+                            found.push((id, object, expr.loc));
+                        }
+                    }
+                }
+            }
+        }
+        for (expr, object, loc) in found {
+            if self.detached_references.insert(expr) {
+                let message = format!(
+                    "`{}` is passed by reference and cannot be used in a `fork ... {keyword}` \
+                     block (IEEE 1800 §9.3.2)",
+                    self.design().object(object).name
+                );
+                self.error(Code::Port, loc, message);
+            }
+        }
     }
 
     /// The declaration at the start of a block (IEEE 1364-2005 §9.8.1; IEEE
