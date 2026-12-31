@@ -247,7 +247,7 @@ pub(super) struct Retype {
 }
 
 #[derive(Clone, Debug)]
-enum Check {
+pub(super) enum Check {
     /// The value is assignment-compatible with the target. `braces` says it
     /// is written as a concatenation, which gives an unpacked array its
     /// elements (IEEE 1800 §10.10).
@@ -260,6 +260,8 @@ enum Check {
         /// Reads the type of the value again, where `source` has none.
         retype: Option<Retype>,
     },
+    /// An operand of a concatenation target is no `real`.
+    TargetOperand(ExprId),
     /// The operand of a cast is a value the cast converts.
     Cast {
         target: CastTarget,
@@ -673,7 +675,7 @@ impl Elaborator<'_> {
         );
     }
 
-    fn check_later(&mut self, ctx: Ctx, check: Check) {
+    pub(super) fn check_later(&mut self, ctx: Ctx, check: Check) {
         let held = self.deferring.is_some();
         self.references.checks.push((ctx.scope, held, check));
     }
@@ -2138,6 +2140,7 @@ impl Elaborator<'_> {
                     self.compare_assigned(&target, &source, loc, &value);
                 }
             }
+            Check::TargetOperand(operand) => self.check_target_operand(operand),
             Check::Cast {
                 target,
                 operand,
