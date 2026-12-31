@@ -680,6 +680,10 @@ pub struct Evaluator<'a> {
     /// Skipped operands in the bodies of constant functions that passed
     /// their checks whatever the values of the variables they name.
     pub(super) checked_operands: Rc<RefCell<Vec<SyntaxNode>>>,
+    /// The type each tagged union expression takes from the cast, the
+    /// operator or the assignment around it (IEEE 1800-2017 §11.9), by the
+    /// node of the expression.
+    pub(super) tagged_targets: Rc<RefCell<Vec<(SyntaxNode, DataType)>>>,
     /// Defaults validated for a supplied argument in this evaluator's instance.
     /// An optional constant fold can skip checks required by a constant expression.
     pub(super) checked_unused_defaults: Rc<RefCell<Vec<(SyntaxNode, bool)>>>,
@@ -770,6 +774,7 @@ impl<'a> Evaluator<'a> {
             value_probe: None,
             folding_value: false,
             checked_operands: Rc::default(),
+            tagged_targets: Rc::default(),
             checked_unused_defaults: Rc::default(),
             in_elaboration_constant: false,
             pattern_origin: PatternOrigin::Expression,
@@ -813,6 +818,11 @@ impl<'a> Evaluator<'a> {
             return DataType::Error;
         }
         ty
+    }
+
+    /// Whether a walk of this evaluator stopped at the depth limit.
+    pub(crate) fn depth_limited(&self) -> bool {
+        self.spendings.depth_reported.get()
     }
 
     /// The value of the constant expression `expr`. With a `target`, the
@@ -990,6 +1000,18 @@ impl<'a> Evaluator<'a> {
                 SyntaxKind::TAGGED_EXPR if target.is_some() => {
                     ast::TaggedExpr::cast(node).map(Top::Tagged)
                 }
+                // The branches of a conditional that are all tagged union
+                // expressions take the target. It is read as any other
+                // conditional is.
+                SyntaxKind::CONDITIONAL_EXPR => {
+                    if let Some(target) = target {
+                        self.give_tagged_type(
+                            &Self::untyped_tagged(&SyntaxElement::Node(node)),
+                            target,
+                        );
+                    }
+                    None
+                }
                 SyntaxKind::NEW_EXPR if with_new && depth == start_depth => {
                     ast::NewExpr::cast(node)
                         .and_then(|new| new.size().map(|size| Top::New(new, size)))
@@ -1032,6 +1054,7 @@ impl<'a> Evaluator<'a> {
             value_probe: None,
             folding_value: self.folding_value,
             checked_operands: Rc::clone(&self.checked_operands),
+            tagged_targets: Rc::clone(&self.tagged_targets),
             checked_unused_defaults: Rc::clone(&self.checked_unused_defaults),
             in_elaboration_constant: false,
             pattern_origin: PatternOrigin::Expression,
@@ -1064,6 +1087,43 @@ impl<'a> Evaluator<'a> {
             ),
             options: self.options,
         }
+    }
+
+    /// Reads in `scope`, a layer of names above the scope this evaluator
+    /// reads in, keeping the context the expression stands in.
+    pub(super) fn over_scope<T>(
+        &mut self,
+        scope: &dyn Resolver,
+        constant_scope: &dyn Resolver,
+        body: impl FnOnce(&mut Evaluator<'_>) -> T,
+    ) -> T {
+        let selector_reads = self.selector_reads.clone();
+        let (queue_last, queue_constant) = (self.queue_last, self.queue_constant);
+        let (value_probe, untaken) = (self.value_probe, self.untaken);
+        let (pops, iterator) = (self.pops, self.iterator);
+        let (hierarchical, fixed_slices) = (self.hierarchical, self.fixed_slices);
+        let (lowered_formals, recover_index_types) =
+            (self.lowered_formals, self.recover_index_types);
+        let in_elaboration_constant = self.in_elaboration_constant;
+        let in_type_reference = self.in_type_reference;
+        let pattern_origin = self.pattern_origin;
+        let mut inner = self.in_scope(scope);
+        inner.constant_scope = constant_scope;
+        inner.selector_reads = selector_reads;
+        inner.queue_last = queue_last;
+        inner.queue_constant = queue_constant;
+        inner.value_probe = value_probe;
+        inner.untaken = untaken;
+        inner.pops = pops;
+        inner.iterator = iterator;
+        inner.hierarchical = hierarchical;
+        inner.fixed_slices = fixed_slices;
+        inner.lowered_formals = lowered_formals;
+        inner.recover_index_types = recover_index_types;
+        inner.in_elaboration_constant = in_elaboration_constant;
+        inner.in_type_reference = in_type_reference;
+        inner.pattern_origin = pattern_origin;
+        body(&mut inner)
     }
 
     /// Read a declaration-time constant in the current type-reference context.

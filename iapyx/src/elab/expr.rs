@@ -24,6 +24,15 @@ use crate::typing::system::{
     dynamic_bit_stream_operand, is_array_query, is_standard_function, is_system_task, BitQuery,
 };
 
+/// The assignment rules to apply now or once a hierarchical name resolves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AssignmentKind {
+    /// A statement or a variable initializer.
+    Procedural,
+    /// A continuous assignment, explicit or in a net declaration (§10.3).
+    Net,
+}
+
 impl Elaborator<'_> {
     /// Lowers an expression node to an expression of the design.
     pub(crate) fn lower_expr(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
@@ -1221,15 +1230,14 @@ impl Elaborator<'_> {
             .is_some_and(|at| self.reversed_part_selects.contains(&at))
     }
 
-    /// A variable takes a value assignment-compatible with its type (IEEE
-    /// 1800 §6.22, §7.6), in a statement and in an initializer. The type of
-    /// the target is read from what lowering holds, and the type of the
-    /// value from the typing layer's evaluator in the scope of the target,
-    /// which also finds the type errors inside the value that lowering
-    /// does not. Only a known type of the value is compared.
-    pub(crate) fn check_assignment_type(
+    /// Read the target type from lowering and the value type from the
+    /// evaluator in the scope of the assignment (IEEE 1800 §6.22, §7.6).
+    /// The evaluator also finds errors inside the value, independently
+    /// of whether the two types can be compared.
+    pub(super) fn check_assignment_type(
         &mut self,
         ctx: Ctx,
+        kind: AssignmentKind,
         lhs: ExprId,
         value: &SyntaxNode,
         rhs: ExprId,
@@ -1244,6 +1252,7 @@ impl Elaborator<'_> {
             Some(DataType::Error) => return,
             Some(ty) => Typed::Known(ty),
             None if self.awaits_type(lhs) => Typed::Awaited(lhs),
+            None if self.is_packed_lvalue(lhs) => Typed::Packed,
             None => return,
         };
         let loc = self.loc(value);
@@ -1263,59 +1272,236 @@ impl Elaborator<'_> {
             declaration: &|name| self.procedural_declaration(ctx, name, loc),
         };
         let lowered = self.lowered();
-        let queried =
-            plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, value, site, lowered);
-        // Lowering reports a name that resolves to nothing and a construct
-        // it does not read. A slice of an unpacked array is typed from what
-        // is lowered, and what the evaluator says of its expression is not
-        // an error of the source. A reversed part select the layer finds is
-        // lowering's report already.
-        if let Err(found) = &queried {
-            if !self.has_array_slice(rhs) && !self.reported_in_apart_from_selects(loc) {
-                for diagnostic in found {
-                    // A call the evaluator reads as a constant function
-                    // reports what the callee declares; that is the
-                    // callee's, where the callee stands.
-                    if diagnostic.code == Code::Unsupported
-                        || self.reads_reference_at(diagnostic.loc)
-                        || self.is_reversed_part_select(diagnostic)
-                    {
-                        continue;
-                    }
-                    if let Some(at) = diagnostic.loc.filter(|at| loc.contains(*at)) {
-                        self.error(Code::Assignment, at, diagnostic.message.clone());
-                    }
-                }
-            }
+        let mut depth_limited = false;
+        let queried = plan::query_expression_resolved(
+            self.hierarchy,
+            ctx.plan_scope,
+            site,
+            lowered,
+            |evaluator| {
+                let ty = evaluator.type_of(value);
+                depth_limited = evaluator.depth_limited();
+                ty
+            },
+        );
+        // Lowering reads a long chain of operators iteratively (§11.3.2),
+        // and the evaluator stops at its depth limit. The operands of a
+        // net's value are then typed one by one, so that the limit alone
+        // rejects nothing and an error in an operand is still found.
+        if depth_limited && kind == AssignmentKind::Net && is_operation(value) {
+            self.check_operands(ctx, value, loc);
+        } else if let Err(found) = &queried {
+            self.forward_value_errors(rhs, loc, found);
         }
         // Only a known type of the value is compared: a call the evaluator
         // could not read has the type its function returns.
         let source = queried.ok().or_else(|| self.stored_type(rhs));
         let source = if self.awaits_type(rhs) {
             Some(Typed::Awaited(rhs))
+        } else if source.is_none() && self.is_operator_value(rhs) {
+            Some(Typed::Operator)
         } else {
             source.map(Typed::Known)
         };
+        if matches!(target, Typed::Awaited(_)) || matches!(source, Some(Typed::Awaited(_))) {
+            let braces = self.is_concatenation(rhs);
+            self.check_assignment_later(ctx, kind, target, source, braces, value);
+        } else if let Some(source) = source {
+            self.compare_assigned(kind, &target, &source, loc, value.text());
+        }
+    }
+
+    /// Reports what the evaluator found wrong inside the value `rhs`, which
+    /// stands at `loc`.
+    fn forward_value_errors(&mut self, rhs: ExprId, loc: Loc, found: &[Diagnostic]) {
+        // Lowering reports a name that resolves to nothing and a construct
+        // it does not read. A slice of an unpacked array is typed from what
+        // is lowered, and what the evaluator says of its expression is not
+        // an error of the source. A reversed part select the layer finds is
+        // lowering's report already.
+        if self.has_array_slice(rhs) || self.reported_in_apart_from_selects(loc) {
+            return;
+        }
+        self.report_in_value(loc, found);
+    }
+
+    /// Reports the errors of the evaluator that stand in the value at `loc`.
+    fn report_in_value(&mut self, loc: Loc, found: &[Diagnostic]) {
+        for diagnostic in found {
+            // A call the evaluator reads as a constant function reports what
+            // the callee declares; that is the callee's, where the callee
+            // stands.
+            if diagnostic.code == Code::Unsupported
+                || self.reads_reference_at(diagnostic.loc)
+                || self.is_reversed_part_select(diagnostic)
+            {
+                continue;
+            }
+            if let Some(at) = diagnostic.loc.filter(|at| loc.contains(*at)) {
+                self.error(Code::Assignment, at, diagnostic.message.clone());
+            }
+        }
+    }
+
+    /// Types each operand of a chain of operators on its own, without a
+    /// frame per operator. An unpacked aggregate is no operand of an
+    /// operator other than an equality (§11.2.2).
+    fn check_operands(&mut self, ctx: Ctx, value: &SyntaxNode, loc: Loc) {
+        let mut operands = Vec::new();
+        let mut pending = vec![(value.clone(), false)];
+        while let Some((node, numeric)) = pending.pop() {
+            if !is_grouping(&node) && !is_operation(&node) {
+                operands.push((node, numeric));
+                continue;
+            }
+            let numeric_operands = match node.kind() {
+                UNARY_EXPR => Some(true),
+                BINARY_EXPR => Some(!matches!(
+                    ast::BinaryExpr::from_syntax(node.clone()).op(),
+                    Some("==" | "!=" | "===" | "!==" | "==?" | "!=?")
+                )),
+                _ => None,
+            };
+            let from = pending.len();
+            for (position, child) in node
+                .children()
+                .filter(|child| child.kind() != ATTRIBUTE)
+                .enumerate()
+            {
+                // The condition of `?:` is numeric, and its two values are
+                // what the whole expression is.
+                let condition = node.kind() == CONDITIONAL_EXPR && position == 0;
+                pending.push((child, numeric_operands.unwrap_or(condition || numeric)));
+            }
+            // Diagnostics come in the order of the source.
+            pending[from..].reverse();
+        }
+        let locs: Vec<Loc> = operands.iter().map(|(node, _)| self.loc(node)).collect();
+        let site = plan::Site {
+            reference: Some(loc),
+            in_specparam: true,
+            declaration: &|name| self.procedural_declaration(ctx, name, loc),
+        };
+        let mut types = Vec::new();
+        let queried = plan::query_expression_resolved(
+            self.hierarchy,
+            ctx.plan_scope,
+            site,
+            self.lowered(),
+            |evaluator| {
+                types.extend(operands.iter().map(|(node, _)| evaluator.type_of(node)));
+            },
+        );
+        if let Err(found) = &queried {
+            self.report_in_value(loc, found);
+        }
+        for (((node, numeric), ty), at) in operands.iter().zip(types).zip(locs) {
+            if *numeric && ty.is_aggregate() {
+                self.error(
+                    Code::Assignment,
+                    at,
+                    format!(
+                        "`{}` is a value of type `{ty}`, which no numeric operator takes",
+                        node.text()
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Whether the value is what an operator gives, or a branch of it is:
+    /// never an unpacked aggregate (§11.3), whatever its operands are.
+    fn is_operator_value(&self, expr: ExprId) -> bool {
+        let mut pending = vec![expr];
+        while let Some(expr) = pending.pop() {
+            match &self.design().expr(expr).kind {
+                ExprKind::Unary { .. } | ExprKind::Binary { .. } => return true,
+                ExprKind::Conditional {
+                    then, otherwise, ..
+                } => pending.extend([*then, *otherwise]),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Whether a target with no stored type is known to be packed: a
+    /// concatenation, or a select that reaches into a packed value.
+    pub(super) fn is_packed_lvalue(&self, expr: ExprId) -> bool {
+        let mut selects = Vec::new();
+        let mut base = expr;
+        while let ExprKind::Select {
+            base: inner,
+            select,
+        } = &self.design().expr(base).kind
+        {
+            selects.push(select);
+            base = *inner;
+        }
+        if selects.is_empty() {
+            return matches!(self.design().expr(base).kind, ExprKind::Concat(_));
+        }
+        let Some(mut ty) = self.stored_type(base) else {
+            return false;
+        };
+        for select in selects.into_iter().rev() {
+            ty = match (&ty, select) {
+                (DataType::Array(array), Select::Bit(_)) => array.element_type(),
+                _ => break,
+            };
+        }
+        !ty.is_aggregate()
+    }
+
+    /// Reports a value that is not assignment-compatible with its target,
+    /// from what is known of both.
+    pub(super) fn compare_assigned(
+        &mut self,
+        kind: AssignmentKind,
+        target: &Typed,
+        source: &Typed,
+        loc: Loc,
+        value: &str,
+    ) {
         match (target, source) {
-            (Typed::Known(target), Some(Typed::Known(source))) => {
-                self.compare_assignment_types(&target, &source, loc, value.text());
+            (Typed::Known(target), Typed::Known(source)) => {
+                self.compare_assignment_types(kind, target, source, loc, value);
             }
-            (Typed::Known(_), None) => {}
-            (target, source) => {
-                let braces = self.is_concatenation(rhs);
-                self.check_assignment_later(ctx, target, source, braces, value);
+            (Typed::Packed, Typed::Known(source)) if source.is_aggregate() => {
+                self.error(
+                    Code::Assignment,
+                    loc,
+                    format!("`{value}` is a value of type `{source}`, and the target is packed"),
+                );
             }
+            (Typed::Known(target), Typed::Operator)
+                if target.is_aggregate() && !self.reported_in_apart_from_selects(loc) =>
+            {
+                self.error(
+                    Code::Assignment,
+                    loc,
+                    format!(
+                        "`{value}` is the value of an operator, and the target has type `{target}`"
+                    ),
+                );
+            }
+            _ => {}
         }
     }
 
     /// Reports a value that is not assignment-compatible with its target.
     pub(super) fn compare_assignment_types(
         &mut self,
+        kind: AssignmentKind,
         target: &DataType,
         source: &DataType,
         loc: Loc,
         value: &str,
     ) {
+        // For nets only the aggregate cases are checked so far (#1385).
+        if kind == AssignmentKind::Net && !target.is_aggregate() && !source.is_aggregate() {
+            return;
+        }
         if target.incompatible_assignment_from(source) {
             self.error(
                 Code::Assignment,
@@ -1326,6 +1512,24 @@ impl Elaborator<'_> {
             );
         }
     }
+}
+
+/// Whether a node only wraps the expression inside it.
+fn is_grouping(node: &SyntaxNode) -> bool {
+    matches!(node.kind(), EXPR | PAREN_EXPR)
+}
+
+/// Whether the expression, inside its parentheses, is an operator applied to
+/// operands.
+fn is_operation(node: &SyntaxNode) -> bool {
+    let mut node = node.clone();
+    while is_grouping(&node) {
+        let Some(inner) = node.children().find(|child| child.kind() != ATTRIBUTE) else {
+            return false;
+        };
+        node = inner;
+    }
+    matches!(node.kind(), UNARY_EXPR | BINARY_EXPR | CONDITIONAL_EXPR)
 }
 
 /// The simple identifier a node is, when it is one: a name with no select.

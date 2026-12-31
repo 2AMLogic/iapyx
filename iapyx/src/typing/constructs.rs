@@ -13,6 +13,7 @@ use crate::typing::data_type::{ArrayDimension, ArrayType, DataType, Range, Struc
 use crate::typing::evaluator::{
     checked_total, checked_width, Context, Evaluated, Evaluator, PatternOrigin, Unwrapped, SELF,
 };
+use crate::typing::expr::operands;
 use crate::typing::expr::{integral_bits, signs_together, wildcard_eq, Index, Tag};
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::operators::{
@@ -198,12 +199,36 @@ impl Evaluator<'_> {
             },
             None => None,
         };
+        // A tagged union expression takes the type the cast writes (IEEE
+        // 1800-2017 §11.9), which is read first. A signing cast and a
+        // `const` cast write none.
+        let tagged = match size {
+            None if !keeps_operand_type(node) => {
+                Self::untyped_tagged(&SyntaxElement::Node(inner.clone()))
+            }
+            _ => Vec::new(),
+        };
+        let written_type = if tagged.is_empty() {
+            None
+        } else {
+            match self.cast_type(cast, &DataType::Error, &expression, None) {
+                Ok((ty, signing)) => {
+                    self.give_tagged_type(&tagged, &ty);
+                    Some((ty, signing))
+                }
+                Err(reported) => return reported,
+            }
+        };
         let operand_type = self.value_of_node(&inner, SELF, false).ty;
         let read = |ev: &mut Self, ctx: Context| ev.value_of_node(&inner, ctx, want);
         if operand_type == DataType::Error {
             return Self::poison();
         }
-        let (cast_type, signing) = match self.cast_type(cast, &operand_type, &expression, size) {
+        let written_type = match written_type {
+            Some(written) => Ok(written),
+            None => self.cast_type(cast, &operand_type, &expression, size),
+        };
+        let (cast_type, signing) = match written_type {
             Ok(cast) => cast,
             Err(reported) => return reported,
         };
@@ -816,6 +841,81 @@ impl Evaluator<'_> {
             values.push(value);
         }
         Evaluated::new(ty.clone(), Some(Value::Array(values)))
+    }
+
+    /// The tagged union expressions `operand` needs a type for: itself,
+    /// through any parentheses, or every branch of a conditional. Empty when
+    /// any part of it has a type of its own.
+    pub(super) fn untyped_tagged(operand: &SyntaxElement) -> Vec<SyntaxNode> {
+        let mut found = Vec::new();
+        let mut pending = vec![operand.clone()];
+        while let Some(element) = pending.pop() {
+            let SyntaxElement::Node(node) = element else {
+                return Vec::new();
+            };
+            let Unwrapped::Node(node) = Self::unwrap(&node) else {
+                return Vec::new();
+            };
+            match node.kind() {
+                SyntaxKind::TAGGED_EXPR => found.push(node),
+                SyntaxKind::PAREN_EXPR => match ast::ParenExpr::from_syntax(node).inner() {
+                    Some(inner) => pending.push(SyntaxElement::Node(inner)),
+                    None => return Vec::new(),
+                },
+                SyntaxKind::CONDITIONAL_EXPR => match operands(&node).as_slice() {
+                    [_, if_true, if_false] => {
+                        pending.extend([if_false.clone(), if_true.clone()]);
+                    }
+                    _ => return Vec::new(),
+                },
+                _ => return Vec::new(),
+            }
+        }
+        found
+    }
+
+    /// Records the type the context of each tagged union expression of
+    /// `nodes` gives it. A type that already failed gives none.
+    pub(super) fn give_tagged_type(&mut self, nodes: &[SyntaxNode], ty: &DataType) {
+        if *ty == DataType::Error {
+            return;
+        }
+        let mut targets = self.tagged_targets.borrow_mut();
+        for node in nodes {
+            match targets.iter_mut().find(|(known, _)| known == node) {
+                Some((_, known)) => known.clone_from(ty),
+                None => targets.push((node.clone(), ty.clone())),
+            }
+        }
+    }
+
+    /// The type the context of a tagged union expression gave it.
+    pub(super) fn tagged_type(&self, node: &SyntaxNode) -> Option<DataType> {
+        self.tagged_targets
+            .borrow()
+            .iter()
+            .find(|(known, _)| known == node)
+            .map(|(_, ty)| ty.clone())
+    }
+
+    /// Gives the tagged union expressions of one operand of a pair the type
+    /// of the other (IEEE 1800-2017 §11.9). An operand that has a type of its
+    /// own is typed; when neither has, neither is given one.
+    pub(super) fn type_tagged_pair(&mut self, first: &SyntaxElement, second: &SyntaxElement) {
+        let (untyped_first, untyped_second) =
+            (Self::untyped_tagged(first), Self::untyped_tagged(second));
+        let (needs, other) = match (untyped_first.is_empty(), untyped_second.is_empty()) {
+            (false, true) => (untyped_first, second),
+            (true, false) => (untyped_second, first),
+            _ => return,
+        };
+        // A branch of a conditional may already hold the type of what is
+        // around it.
+        if needs.iter().all(|node| self.tagged_type(node).is_some()) {
+            return;
+        }
+        let ty = self.value_of_element(other, SELF, false).ty;
+        self.give_tagged_type(&needs, &ty);
     }
 
     /// A tagged union expression, `tagged Member value`, in the tagged union
@@ -2972,4 +3072,21 @@ fn flatten_elements<'a>(value: &'a Value, into: &mut Vec<&'a Value>) {
         }
         other => into.push(other),
     }
+}
+
+/// Whether the cast `node` writes `signed`, `unsigned` or `const`, which
+/// keep the type of the operand rather than name one.
+fn keeps_operand_type(node: &SyntaxNode) -> bool {
+    node.children_with_tokens()
+        .take_while(|element| element.kind() != SyntaxKind::APOSTROPHE)
+        .any(|element| {
+            let kind = match &element {
+                SyntaxElement::Token(token) => Some(token.kind()),
+                SyntaxElement::Node(node) => node.first_token().map(|token| token.kind()),
+            };
+            matches!(
+                kind,
+                Some(SyntaxKind::KW_const | SyntaxKind::KW_signed | SyntaxKind::KW_unsigned)
+            )
+        })
 }

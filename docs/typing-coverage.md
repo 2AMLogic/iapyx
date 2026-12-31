@@ -90,7 +90,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 | 1800-2017 | §11.4.14 | done |
 | 1800-2017 | Annex A.8.1, A.8.4; §11.4.12, §11.5.1 | done |
 | 1800-2017 | §5.6.3, §20.6.2, §20.9 | done |
-| 1800-2017 | §13.4 | partial |
+| 1800-2017 | §13.4 | done |
 | 1800-2017 | §6.23 | done |
 | 1800-2017 | §8, §25 | not started |
 | 1800-2017 | §18 | not started |
@@ -1001,13 +1001,14 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - Packed unions: members of equal width, all at bit 0
 - Packed tagged unions (§7.3.2): members of any widths, `void` among them, all at bit 0, under a tag that numbers them in the order written, in as few bits as hold the last number, at the most significant end; `$bits` is the tag and the widest member. The bits between a narrower member and the tag, which the standard leaves undefined, are `0`.
 - `tagged Member value` (§11.9) takes its union from an assignment-like context: an initializer, an assignment, an argument, a `return`, an entry of an assignment pattern or the value of an enclosing `tagged` expression or `tagged` pattern constant.
+- It also takes its union (§11.9) from a cast that writes the type, `u_t'(tagged Member value)`; from the other operand of `==`, `!=`, `===` or `!==`; and from the other branch of `?:`. Branches that are both `tagged` expressions take the union of the assignment, cast or comparison around them. When neither side of an operator has a type of its own, neither is given one.
 - A member of a tagged union is read and written only while the union holds it: another member, or a tag with an unknown bit, is an error at the select, and a `void` member is never read. A variable whose members are all two-state starts with every bit `0`, which is the tag of the first member.
 - In a pattern-matching case (§12.6, §12.6.1), `tagged Member` matches by the tag, and `tagged Member pattern` matches the member's value too. A union with an unknown tag matches no `tagged` pattern. Neither reference reads tagged unions (Icarus Verilog 13.0 reports a syntax error; Verilator 5.054 reports them unsupported), so the standard alone decides these rules.
 
 **What is not done**
 
 - a `tagged union that is not packed`
-- a `tagged union expression` whose type would come from an operator beside it or a cast
+- a `tagged union expression` as a member of a set-membership set, as an item of a plain case statement, beside a wildcard equality or any operator other than an equality or case equality, or as the operand of a signing or constant cast
 
 **Implemented by**
 
@@ -1015,11 +1016,15 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tagged_value`
 - `check_tags`
 - `tagged_against`
+- `untyped_tagged`
+- `type_tagged_pair`
 
 **Tests**
 
 - `tests/typing_sv.rs::packed_unions_require_equal_member_widths`
 - `tests/typing_sv.rs::a_packed_tagged_union_holds_its_tag_above_its_member`
+- `tests/typing_sv.rs::a_tagged_union_expression_takes_its_type_from_the_expression_around_it`
+- `tests/typing_sv.rs::a_tagged_union_expression_without_a_tagged_union_around_it_is_reported`
 - `tests/typing_sv.rs::case_matches_selects_a_tagged_member_and_binds_its_value`
 - `tests/typing_sv.rs::a_constant_function_builds_and_writes_a_tagged_union`
 - `tests/typing_sv.rs::misuses_of_a_tagged_union_are_reported_where_they_are_written`
@@ -1766,6 +1771,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - an empty loop variable skips its dimension, fewer loop variables than dimensions iterate the first ones only, a header that names none runs the body not at all, over a dynamic array or a queue the body runs once for each element the array holds when the loop starts, and not at all over an empty one, and so do the loops over a dynamic array, a queue or the keys of an associative array in a later dimension, at the element the loop variables before them select when each loop starts, for as many levels as the array has and under a fixed-size, a dynamic, a queue or an associative dimension alike, a loop over a dimension that follows an empty loop variable being reported as unsupported at its loop variable;
 - a loop variable is an `int` of its loop alone, or of the index type of an associative array, and its value at the end of a pass gives the next index, more loop variables than dimensions are an error, and a second loop variable of one name is an error at the second, a loop variable that hides the receiver name is an error at that variable, receiver subscripts see the implicit loop variables, and the header is checked even in an untaken statement or call;
 - a pattern-matching case (§12.6, §12.6.1) reads its selector once. The first integral constant, wildcard (`.*`) or variable pattern (`.v`) that matches and whose optional `&&&` guard is true selects the statement. A variable takes the selector's type and value for that arm. Constant patterns compare as the items of a `case` do, at the width of the longest of the selector and the constant patterns and as unsigned when one is unsigned (§12.5), and the case keyword determines how they compare unknown bits. Icarus Verilog 13.0 and Verilator 5.054 reject this syntax before evaluation.
+- a `matches` in the condition of an `if` (§12.6.2), alone or as a term joined by `&&&`, takes the same patterns as a pattern-matching case. The terms are read in order up to the first that does not hold, and the variables of a pattern are read by the terms after it and by the first branch, where they hide a local of the same name; the `else` branch and the statements after do not see them. A constant that is the whole pattern compares as an item of a `case` does. Icarus Verilog 13.0 reports a syntax error for this condition.
+- the predicate of a conditional operator (§12.6.3) takes the same terms, a `matches` or terms joined by `&&&`, in any expression, a constant function's or a parameter's. The variables of a pattern are read by the later terms and the first branch alone. A predicate with a term that fails is false, the later terms not run; with none that fails and one that is ambiguous it is ambiguous, and the branches combine as §11.4.11 has them. Neither Icarus Verilog 13.0 nor Verilator 5.054 reads `&&&` here, so there is no differential test.
 - a structure pattern (§12.6) matches a packed or an unpacked struct member by member, nested to any depth: by position, one pattern for each member, or `member: pattern` in any order, the members left out ignored. A constant in it shall be integral and compares with its member alone, at the width of the longer of the two and as unsigned when one is unsigned, the case keyword's do-not-cares passed over. Each variable takes its member's type and value, and a name bound twice in one pattern is an error.
 - a `case`, a `casez` and a `casex` compare the selector with the expressions of the arms in order and run the first arm that matches: integral expressions at the width of the longest, and as unsigned when one is unsigned; as reals when a real is among them, an integral expression read on its own (§12.5);
 - beside a string each expression is read on its own, a string and an integral value compare by their characters and two integral values by their bits as unsigned values, and an `x` or a `z` bit equals no bit of a string (§12.5, §6.16);
@@ -1781,12 +1788,10 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - a function whose return type is a string, an unpacked struct, a fixed-size unpacked array, a dynamic array, a queue or an associative array, written through a typedef or inline (§13.4.1; §6.16, §6.8, §7.4 to §7.10): `return expression;` converts the expression to the return type as an assignment does and a value of another type is an error at the expression, the variable of the function's name has the return type in the body and is assigned and read as a local of that type, and a function that ends without a `return` or an assignment to its name gives the default value of the return type;
 - the call gives a value of the return type wherever an expression is read: a member, an element, a method or a select after it reads that value as it reads a constant's, an index or a key that names no element gives the default value of the element type, the value is passed whole to a formal of its type, a name that is no method and a member a struct does not have are errors at the name, a method that writes what it is called on is reported as on the value of any expression, and the call is typed where no value is read and checked where it is not taken
 
-**What is not done**
-
-- a `matches` expression, as in the condition of a conditional statement (§12.6.2)
-
 **Implemented by**
 
+- `predicate_holds`
+- `pattern_predicate`
 - `case_matches`
 - `function_return_type`
 - `call_function`
@@ -1815,6 +1820,12 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **Tests**
 
+- `tests/typing_sv.rs::a_matches_condition_selects_a_branch_and_binds_its_variables`
+- `tests/typing_sv.rs::a_matches_predicate_of_a_conditional_operator_selects_a_branch`
+- `tests/typing_sv.rs::misuses_of_a_matches_predicate_of_a_conditional_operator_are_errors`
+- `tests/typing_sv.rs::a_failed_matches_predicate_is_reported_once`
+- `tests/typing_sv.rs::misuses_of_a_matches_condition_are_errors`
+- `tests/typing_sv.rs::a_matches_condition_stands_in_recursive_and_skipped_calls`
 - `tests/typing_sv.rs::constant_functions_of_ieee_1800`
 - `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`
 - `tests/typing_sv.rs::a_default_reads_an_earlier_argument_before_a_name_of_the_declaring_scope`
@@ -1949,7 +1960,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 ## Totals
 
-58 rows: 50 done, 5 partial, 3 not started.
+58 rows: 51 done, 4 partial, 3 not started.
 
 ## Reference disagreements
 

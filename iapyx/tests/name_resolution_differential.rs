@@ -10196,6 +10196,95 @@ fn checker_outputs_and_copy_out_arguments_resolve_their_destinations() {
     ]);
 }
 
+/// A checker input can supply a value or a const reference. Using it where
+/// a built-in or user subprogram takes writable storage violates §17.2.
+#[test]
+fn checker_inputs_passed_as_writable_arguments_match_verilator() {
+    let cases = [
+        ("change(a);", true),
+        ("inspect(a);", false),
+        ("change(local_words[a]);", false),
+        ("b = $random(a);", true),
+        ("b = $dist_normal(a, 0, 4);", true),
+        ("b = $dist_uniform(b, 0, a);", false),
+        ("b = $urandom(a);", false),
+        ("$cast(a, b);", true),
+        ("b = $cast(b, a);", false),
+        ("b = $fgets(a, b);", true),
+        ("b = $fread(a, b);", true),
+        ("b = $ferror(b, a);", true),
+        ("$sformat(a, \"%d\", b);", true),
+        ("$swrite(a, b);", true),
+        ("$swriteb(a, b);", true),
+        ("$swriteh(a, b);", true),
+        ("$swriteo(a, b);", true),
+        ("b = $sformatf(\"%d\", a);", false),
+        ("b = $fscanf(b, \"%d\", a);", true),
+        ("b = $sscanf(\"12 13\", \"%d%d\", b, a);", true),
+        ("b = $sscanf(a, \"%d\", b);", false),
+        ("$readmemb(\"bits\", words);", true),
+        ("$readmemh(\"hex\", words);", true),
+        ("$readmemh(\"hex\", local_words, a);", false),
+        ("$writememh(\"hex\", words);", false),
+        ("b = $value$plusargs(\"v=%d\", a);", true),
+        ("b = $value$plusargs(\"v=%d\", local_words[a]);", false),
+    ];
+    let programs = cases.map(|(statement, writes_input)| {
+        let program = format!(
+            "task automatic change(ref int n); n++; endtask\n\
+             task automatic inspect(const ref int n); $display(n); endtask\n\
+             checker c(input int a, input int words[4], output int b);\n\
+             int local_words[4]; initial {statement} endchecker\n\
+             module top(input int x, input int mem[4], output int y); c ck(x, mem, y); endmodule\n"
+        );
+        (statement, program, writes_input)
+    });
+    let probes = programs
+        .each_ref()
+        .map(|(statement, program, writes_input)| Port {
+            name: statement,
+            program,
+            verilator: if *writes_input { "ASSIGNIN" } else { "" },
+            ours: if *writes_input {
+                &["is an input formal argument"]
+            } else {
+                &[]
+            },
+        });
+    check_ports("checker-writable-arguments", &probes);
+}
+
+/// A default that stands for an omitted actual is written by the call
+/// (§13.5.3), so an input checker formal it names is modified (§17.2).
+/// Verilator 5.054 accepts the `inout` and `ref` defaults, and refuses the
+/// call that omits an `output` one as missing an argument.
+#[test]
+fn checker_inputs_written_through_default_arguments_differ_from_verilator() {
+    let cases = [
+        ("inout", ""),
+        ("ref", ""),
+        ("output", "Missing argument on non-defaulted argument"),
+    ];
+    let programs = cases.map(|(direction, verilator)| {
+        let program = format!(
+            "checker c(input int a);\n\
+             function automatic void change({direction} int n = a); n = 1; endfunction\n\
+             initial change(); endchecker\n\
+             module top(input int x); c ck(x); endmodule\n"
+        );
+        (direction, program, verilator)
+    });
+    let probes = programs
+        .each_ref()
+        .map(|(direction, program, verilator)| Port {
+            name: direction,
+            program,
+            verilator,
+            ours: &["is an input formal argument"],
+        });
+    check_ports("checker-default-arguments", &probes);
+}
+
 /// A checker name in the compilation unit is a lexical declaration
 /// (§3.12.1, §17.3). Verilator accepts a forward reference by simple name,
 /// rejects the explicit unit qualifier and stops at package-local checkers.
@@ -21027,4 +21116,123 @@ fn pattern_variable_scopes_follow_section_12_6() {
             },
         ],
     );
+}
+
+#[test]
+fn built_in_method_types_are_matched_as_the_standard_matches_types() {
+    // An out-of-block declaration "shall match the prototype declaration
+    // exactly" (§8.24), and a virtual method override has matching argument
+    // types and a matching return type (§8.20, §6.22.1). Verilator 5.054
+    // compares the former and not the latter; Icarus Verilog 13.0 reads
+    // neither.
+    let outside = |prototype: &str, definition: &str| {
+        format!("module top;\n class C; extern function {prototype}; endclass\n function {definition}; endfunction\n initial begin C c; c = new; end\nendmodule\n")
+    };
+    let derived = |base: &str, derived: &str| {
+        format!("module top;\n class B; virtual function {base}; endfunction endclass\n class C extends B; virtual function {derived}; endfunction endclass\n initial begin C c; c = new; end\nendmodule\n")
+    };
+    let returns = outside("int f()", "byte C::f()");
+    let argument = outside("void f(logic [3:0] a)", "void C::f(logic [7:0] a)");
+    let unpacked = outside("void f(int a[])", "void C::f(int a[4])");
+    let synonyms = outside("void f(logic b, real c)", "void C::f(reg b, realtime c)");
+    // `int` and `bit signed [31:0]` are matching types (§6.22.1 e).
+    // Verilator holds the two to be different.
+    let vector = outside(
+        "int f(bit signed [31:0] a)",
+        "bit signed [31:0] C::f(int a)",
+    );
+    let sized = outside("void f(logic [4'h7:0] a)", "void C::f(logic [3:0] a)");
+    let grouped = "module top;\n class C; extern function void f(int a, byte b); endclass\n function void C::f; input int a, b; endfunction\n initial begin C c; c = new; end\nendmodule\n";
+    let void = outside("void f()", "logic C::f()");
+    let events = outside(
+        "void f(int a, event ev)",
+        "void C::f(int a, input event ev)",
+    );
+    let override_return = derived("int f()", "byte f()");
+    let override_argument = derived("void f(int a)", "void f(byte a)");
+    let prototype = "the declaration outside the class shall match the prototype (C::f)".to_owned();
+    let returns_report = format!(
+        "`C::f` declares the return type `byte` where the prototype of `f` declares `int`; {prototype}"
+    );
+    let argument_report = format!(
+        "`C::f` declares argument `a` of type `logic [7:0]` where the prototype declares `logic [3:0]`; {prototype}"
+    );
+    let unpacked_report = format!(
+        "`C::f` declares argument `a` of type `int[4]` where the prototype declares `int[]`; {prototype}"
+    );
+    let sized_report = format!(
+        "`C::f` declares argument `a` of type `logic [3:0]` where the prototype declares `logic [4'h7:0]`; {prototype}"
+    );
+    let grouped_report = format!(
+        "`C::f` declares argument `b` of type `int` where the prototype declares `byte`; {prototype}"
+    );
+    let void_report = format!(
+        "`C::f` declares the return type `logic` where the prototype of `f` declares `void`; {prototype}"
+    );
+    let overridden =
+        "a virtual method override shall match the method it overrides, `B::f` (§8.20)";
+    let override_return_report =
+        format!("`C::f` returns `byte` where the method it overrides returns `int`; {overridden}");
+    let override_argument_report = format!(
+        "`C::f` has argument `a` of type `byte` where the method it overrides has `int`; {overridden}"
+    );
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_return_type_that_differs_outside_the_class",
+            &returns,
+            &["PROTOTYPEMIS", "return data type"],
+            &[&returns_report],
+        ),
+        (
+            "an_argument_type_that_differs_outside_the_class",
+            &argument,
+            &["PROTOTYPEMIS", "argument 'a' data-type"],
+            &[&argument_report],
+        ),
+        (
+            "an_unpacked_dimension_that_differs_outside_the_class",
+            &unpacked,
+            &["PROTOTYPEMIS", "argument 'a' data-type"],
+            &[&unpacked_report],
+        ),
+        ("synonyms_of_the_types", &synonyms, &[], &[]),
+        (
+            "a_based_bound_that_differs_outside_the_class",
+            &sized,
+            &["PROTOTYPEMIS", "argument 'a' data-type"],
+            &[&sized_report],
+        ),
+        (
+            "a_grouped_declaration_in_the_body",
+            grouped,
+            &["PROTOTYPEMIS", "argument 'b' data-type"],
+            &[&grouped_report],
+        ),
+        (
+            "a_void_return_type_that_differs_outside_the_class",
+            &void,
+            &["PROTOTYPEMIS", "return data type"],
+            &[&void_report],
+        ),
+        ("an_event_argument", &events, &[], &[]),
+        (
+            "a_vector_that_matches_int",
+            &vector,
+            &["PROTOTYPEMIS", "return data type"],
+            &[],
+        ),
+        (
+            "an_override_of_another_return_type",
+            &override_return,
+            &[],
+            &[&override_return_report],
+        ),
+        (
+            "an_override_of_another_argument_type",
+            &override_argument,
+            &[],
+            &[&override_argument_report],
+        ),
+    ];
+    check_with_verilator("built-in-method-types", programs);
 }

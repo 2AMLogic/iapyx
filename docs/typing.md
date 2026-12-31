@@ -687,6 +687,15 @@ member name, and binds the variables inside it; a constant inside it compares
 with its member alone. A false or unknown `&&&` guard continues the search. With no eligible arm,
 the default runs if present.
 
+The condition of an `if` in a constant function may hold `matches` terms
+joined by `&&&` (§12.6.2), with the same patterns. The terms are read in order
+up to the first that does not hold. A pattern's variables are read by the
+terms after it and by the first branch, not by the `else` branch.
+
+The predicate of a conditional operator takes the same terms (§12.6.3), in any
+constant expression. A pattern's variables are read by the later terms and the
+first branch. An ambiguous predicate combines the branches (§11.4.11).
+
 A statement that calls a method of a string that writes it, `s.putc(i, c);`
 or `void'(s.itoa(n));` (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15),
 gives the string it names, a variable of the function, an argument it
@@ -722,14 +731,15 @@ compound assignment or increment, a select after the slice on the
 left-hand side or a slice on which a writing method is called, a
 `foreach` over a dynamic array, a queue or an associative array in a
 dimension that follows an empty loop variable,
-`matches` outside a case, classes, interfaces, tagged unions that are not packed, randomize,
+classes, interfaces, tagged unions that are not packed, randomize,
 and any name or type in another scope. A packed struct can be returned and
 selected from directly, as in `mk(7).a`, and so can a string, an unpacked
 struct or an array.
 
 A packed tagged union (IEEE 1800-2017 §7.3.2) is an integral type: its
 tag is in the most significant bits and the member it holds in the least.
-`tagged Member value` makes one where an assignment gives it its type, a
+`tagged Member value` makes one where an assignment, a type cast, an
+equality operator or the other branch of `?:` gives it its type (§11.9), a
 member is read or written only while the union holds it, and a
 pattern-matching case selects on the tag (§12.6). The rules are in the
 §7.3 section of [`typing-coverage.md`](typing-coverage.md).

@@ -15044,6 +15044,145 @@ fn indirect_writes_to_checker_inputs_are_reported_at_the_destination() {
 }
 
 #[test]
+fn a_checker_input_can_bind_a_const_reference() {
+    let program = |statement: &str| {
+        format!(
+            "task automatic copy(const ref int src, src2, ref int dst, dst2); dst = src; dst2 = src2; endtask\n\
+             checker c(input int data, output int result);\n  initial {statement}\nendchecker\nmodule top; endmodule"
+        )
+    };
+    clean(&resolve(&program("copy(data, data, result, result);")));
+    one_error_at(
+        &program("copy(.dst2(data), .dst(result), .src(data), .src2(data));"),
+        3,
+        "data)",
+        &["`data` is an input formal argument".to_owned()],
+    );
+}
+
+#[test]
+fn a_system_call_reports_the_checker_input_at_each_written_argument() {
+    let program = concat!(
+        "checker c(input int field, input int idx, output int status);\n",
+        "  int slots[4];\n",
+        "  initial status = $sscanf(\"1 2 3\", \"%d%d%d\", field, slots[idx], field);\n",
+        "endchecker\nmodule top; endmodule\n",
+    );
+    reports(
+        &resolve(program),
+        &[
+            "t.sv:3:47: error: `field` is an input formal argument",
+            "t.sv:3:66: error: `field` is an input formal argument",
+        ],
+    );
+
+    let expected = ["`field` is an input formal argument".to_owned()];
+    for (body, at) in [
+        ("initial $cast(field[1:0], idx);", "field["),
+        (
+            "initial status = $countdrivers(top.w, status, status, status, status, field);",
+            "field)",
+        ),
+        ("initial $q_initialize(idx, 1, 8, field);", "field)"),
+        ("initial $q_add(idx, 1, 8, field);", "field)"),
+        ("initial status = $q_full(idx, field);", "field)"),
+        ("initial $q_exam(idx, 1, field, status);", "field,"),
+        ("initial $q_remove(idx, status, field, status);", "field,"),
+        ("initial $async$and$array(slots, idx, field);", "field)"),
+        ("initial $sync$nor$plane(slots, idx, field);", "field)"),
+        (
+            "initial status = $value$plusargs(\"v=%d\", field);",
+            "field)",
+        ),
+        (
+            "initial slots[$sscanf(\"0\", \"%d\", field)] = idx;",
+            "field)",
+        ),
+        (
+            "checker inner; initial $swriteh(field, idx); endchecker",
+            "field,",
+        ),
+    ] {
+        let program = format!(
+            "checker c(input int field, input int idx, output int status);\n  int slots[4];\n  {body}\nendchecker\nmodule top; wire w; endmodule\n"
+        );
+        one_error_at(&program, 3, at, &expected);
+    }
+
+    clean(&resolve(concat!(
+        "task automatic \\$sformat (input int value); endtask\n",
+        "checker c(input int field, output int status);\n",
+        "  int slots[4];\n",
+        "  initial $q_add(field, field, field, status);\n",
+        "  initial $q_exam(field, field, status, status);\n",
+        "  initial $sync$or$array(slots, field, status);\n",
+        "  initial \\$sformat (field);\n",
+        "  initial begin : inner int field; status = $fscanf(0, \"%d\", field); end\n",
+        "endchecker\nmodule top; endmodule\n",
+    )));
+}
+
+#[test]
+fn a_default_argument_writes_the_checker_input_it_names_when_a_call_omits_it() {
+    let program = |formal: &str, body: &str| {
+        format!(
+            "checker c(input int data, output int result);\n\
+             function automatic void f({formal}); endfunction\n  {body}\nendchecker\nmodule top; endmodule\n"
+        )
+    };
+    let expected = ["`data` is an input formal argument".to_owned()];
+    for (formal, body) in [
+        ("output int o = data", "initial f();"),
+        ("inout int o = data", "initial f();"),
+        ("ref int o = data", "initial f();"),
+        // The direction is that of the formal before it (§13.3).
+        ("output int p, int o = data", "initial f(result);"),
+        ("output int o = data", "initial f;"),
+        (
+            "output int o = data, int p = result",
+            "initial f(, result);",
+        ),
+        (
+            "output int o = data, int p = result",
+            "initial f(.o(), .p(result));",
+        ),
+        (
+            "output int o = data",
+            "initial begin : b int data; f(); end",
+        ),
+        (
+            "output int o = data",
+            "checker inner; initial f(); endchecker",
+        ),
+        // Several calls write through one default, which is reported once.
+        ("output int o = data", "initial begin f(); f(); end"),
+    ] {
+        one_error_at(&program(formal, body), 2, "data", &expected);
+    }
+
+    for (formal, body) in [
+        ("output int o = data", ""),
+        ("output int o = data", "initial f(result);"),
+        ("output int o = data", "initial f(.o(result));"),
+        ("input int o = data", "initial f();"),
+        ("const ref int o = data", "initial f();"),
+        (
+            "output int o = result",
+            "initial begin : b int result; f(); end",
+        ),
+    ] {
+        clean(&resolve(&program(formal, body)));
+    }
+
+    // A default that only indexes its destination reads the input.
+    clean(&resolve(concat!(
+        "checker c(input int data);\n  int slots[4];\n",
+        "  function void f(output int o = slots[data]); endfunction\n",
+        "  initial f();\nendchecker\nmodule top; endmodule\n",
+    )));
+}
+
+#[test]
 fn a_wildcard_reports_each_checker_input_driven_by_a_child_output() {
     let program = concat!(
         "checker child(output bit x, y, input bit z); endchecker\n",
@@ -39700,6 +39839,161 @@ fn a_virtual_method_override_matches_the_method_it_overrides() {
     clean(&resolve(&overriding(
         "virtual function void f(input int a); endfunction",
         "function void f; input int a; endfunction",
+    )));
+}
+
+/// Pairs of an argument type of a prototype and a different one that does
+/// not match it (§6.22.1).
+const NONMATCHING: &[(&str, &str)] = &[
+    ("int a", "byte a"),
+    ("int a", "integer a"),
+    ("int a", "int unsigned a"),
+    ("int a", "bit [31:0] a"),
+    ("bit [7:0] a", "logic [7:0] a"),
+    ("logic [7:0] a", "logic [3:0] a"),
+    ("byte a", "bit signed [0:7] a"),
+    ("logic a", "logic [0:0] a"),
+    ("real a", "shortreal a"),
+    ("string a", "int a"),
+    ("int a[4]", "int a[]"),
+    ("int a[4]", "int a[3:0]"),
+    ("int a[]", "int a[$]"),
+    ("int a", "int a[1]"),
+    ("event a", "int a"),
+    ("logic [4'h7:0] a", "logic [3:0] a"),
+    ("int a[$:3]", "int a[]"),
+    ("byte a[$:3]", "int a[$:3]"),
+];
+
+/// Pairs that match though they are written differently.
+const MATCHING: &[(&str, &str)] = &[
+    ("int a", "bit signed [31:0] a"),
+    ("integer a", "logic signed [31:0] a"),
+    ("time a", "logic [63:0] a"),
+    ("byte a", "byte signed a"),
+    ("logic [7:0] a", "reg [7:0] a"),
+    ("real a", "realtime a"),
+    ("logic a", "a"),
+    ("logic [1:0] a", "[1:0] a"),
+    ("int a[4]", "int a[0:3]"),
+    ("event a", "input event a"),
+    ("logic [4'h7:0] a", "logic [7:0] a"),
+    ("int a[3'd4]", "int a[0:3]"),
+    ("int a[$:3]", "int a[$]"),
+    // `var` declares a new argument, `logic` when it writes no type.
+    ("int b, logic a", "int b, var a"),
+    // A named type and a bound that is no literal are not read.
+    ("int a", "T a"),
+    ("int a", "bit [W-1:0] a"),
+];
+
+#[test]
+fn a_built_in_argument_type_matches_the_prototype() {
+    let programs = |given: &str, declared: &str| {
+        [
+            (
+                overriding(
+                    &format!("virtual function void f({given}); endfunction"),
+                    &format!("function void f({declared}); endfunction"),
+                ),
+                2,
+                "f(",
+            ),
+            (
+                format!(
+                    "class C; extern function void f({given});\nendclass function void C::f({declared}); endfunction\nmodule top; endmodule\n"
+                ),
+                2,
+                "C::f",
+            ),
+        ]
+    };
+    let prelude = "typedef int T; parameter W = 32;\n";
+    for (given, declared) in NONMATCHING {
+        for (program, line, site) in programs(given, declared) {
+            one_error_at(&program, line, site, &["argument `a`".to_owned()]);
+        }
+    }
+    for (given, declared) in MATCHING {
+        for (program, _, _) in programs(given, declared) {
+            clean(&resolve(&format!("{prelude}{program}")));
+        }
+    }
+}
+
+#[test]
+fn a_port_with_no_type_takes_the_type_the_header_gives_it() {
+    let program = |derived: &str| {
+        overriding(
+            "virtual function void f(int a, int b, output logic c); endfunction",
+            derived,
+        )
+    };
+    clean(&resolve(&program(
+        "function void f(int a, b, output c); endfunction",
+    )));
+    one_error_at(
+        &program("function void f(int a, input b, output c); endfunction"),
+        2,
+        "f(",
+        &["argument `b` of type `logic`".to_owned()],
+    );
+    // Each name of a declaration in the body has its type.
+    one_error_at(
+        "class C; extern function void f(int a, byte b);\nendclass function void C::f; input int a, b; endfunction\nmodule top; endmodule\n",
+        2,
+        "C::f",
+        &["argument `b` of type `int`".to_owned()],
+    );
+    clean(&resolve(
+        "class C; extern function void f(int a, int b);\nendclass function void C::f; input int a, b; endfunction\nmodule top; endmodule\n",
+    ));
+    // A later declaration may complete a port the body declares.
+    clean(&resolve(&program(
+        "function void f; input a; input b; output c; endfunction",
+    )));
+}
+
+#[test]
+fn a_built_in_return_type_matches_the_prototype() {
+    one_error_at(
+        &overriding(
+            "virtual function int f(); return 0; endfunction",
+            "function byte f(); return 0; endfunction",
+        ),
+        2,
+        "f(",
+        &["returns `byte` where the method it overrides returns `int`".to_owned()],
+    );
+    one_error_at(
+        "class C; extern function f();\nendclass function int C::f(); return 0; endfunction\nmodule top; endmodule\n",
+        2,
+        "C::f",
+        &["the return type `int` where the prototype of `f` declares `logic`".to_owned()],
+    );
+    clean(&resolve(&overriding(
+        "virtual function int f(); return 0; endfunction",
+        "function bit signed [31:0] f(); return 0; endfunction",
+    )));
+    one_error_at(
+        "class C; extern function void f();\nendclass function logic C::f(); return 0; endfunction\nmodule top; endmodule\n",
+        2,
+        "C::f",
+        &["the return type `logic` where the prototype of `f` declares `void`".to_owned()],
+    );
+    one_error_at(
+        &overriding(
+            "virtual function void f(); endfunction",
+            "function int f(); return 0; endfunction",
+        ),
+        2,
+        "f(",
+        &["returns `int` where the method it overrides returns `void`".to_owned()],
+    );
+    // A class return type may be a derived one, and is not compared.
+    clean(&resolve(&overriding(
+        "virtual function B f(); return null; endfunction",
+        "function C f(); return null; endfunction",
     )));
 }
 

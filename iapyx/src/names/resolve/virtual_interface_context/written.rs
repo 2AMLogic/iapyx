@@ -95,17 +95,17 @@ impl Builder {
         read: &SyntaxNode,
         component: TextRange,
     ) -> bool {
-        let holds = |outer: TextRange, inner: TextRange| {
-            outer.start <= inner.start && inner.end <= outer.end
-        };
         let declaration = self
             .read_path(file, read, component)
             .and_then(|(declaration, ..)| declaration);
         self.sensitivity_lists().inferred.iter().any(|procedure| {
             procedure.reach.read.iter().any(|text| {
                 text.file == file
-                    && holds(text.range, component)
-                    && !text.unread.iter().any(|&skipped| holds(skipped, component))
+                    && text.range.contains_range(component)
+                    && !text
+                        .unread
+                        .iter()
+                        .any(|&skipped| skipped.contains_range(component))
                     && !declaration
                         .is_some_and(|declared| self.declared_in_function(declared, text.function))
             }) && !self.writes_all(&procedure.reach, (file, read), component)
@@ -117,8 +117,7 @@ impl Builder {
         let declared = &self.symbols[declared];
         let inner = declared.node.text_range();
         let within = |file: FileId, node: &SyntaxNode| {
-            let outer = node.text_range();
-            declared.file == file && outer.start <= inner.start && inner.end <= outer.end
+            declared.file == file && node.text_range().contains_range(inner)
         };
         let symbol = &self.symbols[function];
         let (body_file, body) = self.body_of(function);
@@ -365,7 +364,9 @@ impl Builder {
                 }
                 let symbol = &self.symbols[subprogram];
                 if let Some(arguments) = &call.arguments {
-                    for output in copy_out_arguments(&symbol.node, arguments) {
+                    for output in
+                        arguments_with_directions(&symbol.node, arguments, &["output", "inout"])
+                    {
                         written_names(&output, true, &mut written);
                     }
                 }
@@ -438,10 +439,8 @@ impl Builder {
             return false;
         }
         let range = name.text_range();
-        let within = |of: FileId, node: &SyntaxNode| {
-            let outer = node.text_range();
-            of == file && outer.start <= range.start && range.end <= outer.end
-        };
+        let within =
+            |of: FileId, node: &SyntaxNode| of == file && node.text_range().contains_range(range);
         let (body_file, body) = self.body_of(subprogram);
         path::parse(name).segments.len() > 1
             || !(within(symbol.file, &symbol.node) || within(body_file, &body))
@@ -461,7 +460,7 @@ impl Builder {
                     .filter(|(_, (_, body_file, _))| *body_file == file)
                     .map(|(&id, (body, _, _))| (id, body.text_range())),
             )
-            .filter(|(_, outer)| outer.start <= range.start && range.end <= outer.end)
+            .filter(|(_, outer)| outer.contains_range(range))
             .min_by_key(|(_, outer)| outer.end.as_usize() - outer.start.as_usize())
             .map_or(self.unit, |(id, _)| id)
     }
@@ -542,7 +541,7 @@ pub(super) fn read_expression(ancestors: &[SyntaxNode]) -> Option<&SyntaxNode> {
         let holds = operand.is_some_and(|operand| {
             let (outer, inner) = (operand.text_range(), ancestors[at].text_range());
             let cast = ancestors[at - 1].kind() == CAST_EXPR;
-            outer == inner || (cast && inner.start <= outer.start && outer.end <= inner.end)
+            outer == inner || (cast && inner.contains_range(outer))
         });
         if !holds {
             break;
@@ -628,19 +627,41 @@ fn formal_of(formals: &[MethodArgument], position: usize, argument: &SyntaxNode)
     }
 }
 
-/// Actual arguments copied back on return, matched by position or name
-/// against the subprogram's output and inout formals (§13.5.1).
-pub(in crate::names::resolve) fn copy_out_arguments(
+/// Actuals whose formal has one of the requested directions, matched by
+/// position or name (§13.5). A mutable reference and a const reference
+/// have distinct directions here.
+pub(in crate::names::resolve) fn arguments_with_directions(
     subprogram: &SyntaxNode,
     arguments: &SyntaxNode,
+    directions: &'static [&str],
 ) -> impl Iterator<Item = SyntaxNode> + use<> {
     let formals = method_arguments(subprogram);
     arguments_of(arguments)
         .filter(move |(position, argument)| {
             formal_of(&formals, *position, argument)
-                .is_some_and(|at| matches!(formals[at].direction, "output" | "inout"))
+                .is_some_and(|at| directions.contains(&formals[at].direction))
         })
         .map(|(_, argument)| argument)
+}
+
+/// The default expressions that stand for the actuals a call omits, of the
+/// formals with one of the requested directions (§13.5.3). Each is written
+/// in the declaration of `subprogram`, not at the call. A call written
+/// without an argument list omits them all.
+pub(in crate::names::resolve) fn defaults_with_directions(
+    subprogram: &SyntaxNode,
+    arguments: Option<&SyntaxNode>,
+    directions: &'static [&str],
+) -> impl Iterator<Item = SyntaxNode> + use<> {
+    let formals = method_arguments(subprogram);
+    let supplied = supplied_formals(&formals, arguments);
+    formals
+        .into_iter()
+        .enumerate()
+        .filter(move |(position, formal)| {
+            directions.contains(&formal.direction) && !supplied.contains(position)
+        })
+        .filter_map(|(_, formal)| formal.default)
 }
 
 /// The names the assignments under `node` write; the names in the indices of

@@ -5,7 +5,8 @@
 //! written takes the most significant bits. An actual of another width is
 //! an error. In SystemVerilog an unpacked array can also be broadcast to
 //! a module's array port or split by element, left to left (IEEE 1800
-//! §23.3.3.5).
+//! §23.3.3.5). The unpacked shape and element type of a port of a single
+//! module instance are checked here too.
 
 use iapyx_syntax::{ast, SyntaxKind::SELECT, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
@@ -805,15 +806,65 @@ impl Elaborator<'_> {
         })
     }
 
-    /// Match the dimensions before the port against the instance array
-    /// (IEEE 1800 §23.3.3.5), then check the type each port receives.
+    /// Whether `actual` is known to give no unpacked array. A string
+    /// literal, a concatenation, a conditional and a call can each give one
+    /// (IEEE 1800 §5.9, §10.10, §11.4.11), so none of them is judged here.
+    fn gives_no_array(&self, actual: ExprId) -> bool {
+        // An operand elaboration could not read is reported where it stands.
+        if self
+            .design()
+            .walk_expr(actual)
+            .any(|expr| matches!(expr.kind, ExprKind::Unsupported))
+        {
+            return false;
+        }
+        match &self.design().expr(actual).kind {
+            ExprKind::Const(value) => !matches!(value, Const::Str(_)),
+            ExprKind::Unary { .. } | ExprKind::Binary { .. } | ExprKind::Replicate { .. } => true,
+            ExprKind::Ref(_) | ExprKind::Select { .. } => {
+                let mut base = actual;
+                while let ExprKind::Select { base: inner, .. } = self.design().expr(base).kind {
+                    base = inner;
+                }
+                if let ExprKind::Ref(object) = self.design().expr(base).kind {
+                    let ty = self.design().r#type(self.design().object(object).ty);
+                    if ty.is_error() {
+                        return false;
+                    }
+                    if ty.unpacked.is_empty() {
+                        return true;
+                    }
+                }
+                self.stored_type(actual)
+                    .is_some_and(|ty| !matches!(ty, DataType::Array(_)))
+            }
+            _ => false,
+        }
+    }
+
+    fn no_array_for_port(&mut self, port: &Port, actual: ExprId, loc: Loc) {
+        let text = self.design().expr_text(actual);
+        let port = port_description(port);
+        self.error(
+            Code::Connection,
+            loc,
+            format!(
+                "{port} is an unpacked array and takes an array, and `{text}` is none \
+                 (IEEE 1800 §7.6, §23.3.3)"
+            ),
+        );
+    }
+
+    /// Match the dimensions before the port against the instance array, if
+    /// there is one (IEEE 1800 §23.3.3.5), then check the type the port
+    /// receives.
     fn unpacked_share(
         &mut self,
         port: &Port,
         formal: PortShape,
         actual: ExprId,
         supplied: UnpackedActual,
-        element: ArrayElement,
+        element: Option<ArrayElement>,
         loc: Loc,
     ) -> Share {
         let dims = &supplied.ty.dims;
@@ -821,10 +872,22 @@ impl Elaborator<'_> {
             PortShape::Packed(_) => &[][..],
             PortShape::Unpacked(array) => array.dims.as_slice(),
         };
-        let split = dims.len() == taken.len() + 1
-            && matches!(dims[0], ArrayDimension::Fixed(range)
-                if range.checked_len() == Some(element.count as u128));
-        let inner = &dims[usize::from(split)..];
+        let split = element.filter(|element| {
+            dims.len() == taken.len() + 1
+                && matches!(dims[0], ArrayDimension::Fixed(range)
+                    if range.checked_len() == Some(element.count as u128))
+        });
+        // A single instance takes the whole actual. A dimension that is not
+        // fixed has no size to compare before the design runs.
+        if element.is_none()
+            && dims
+                .iter()
+                .chain(taken)
+                .any(|dim| !matches!(dim, ArrayDimension::Fixed(_)))
+        {
+            return Share::Whole;
+        }
+        let inner = &dims[usize::from(split.is_some())..];
         if inner.len() != taken.len() || !inner.iter().zip(taken).all(|(a, b)| a.equivalent(b)) {
             let shape: String = dims.iter().map(ArrayDimension::to_string).collect();
             let taken = if taken.is_empty() {
@@ -835,23 +898,26 @@ impl Elaborator<'_> {
             };
             let text = self.design().expr_text(actual);
             let port = port_description(port);
-            self.error(
-                Code::Connection,
-                loc,
-                format!(
+            let message = match element {
+                Some(element) => format!(
                     "{port} of an instance array of {0} elements takes an actual with {taken}, \
                      to each element, or with a dimension of {0} elements before that, split \
                      between them, and `{text}` has `{shape}` (IEEE 1800 §23.3.3.5)",
                     element.count,
                 ),
-            );
+                None => format!(
+                    "{port} takes an actual with {taken}, and `{text}` has `{shape}` \
+                     (IEEE 1800 §23.3.3.5)"
+                ),
+            };
+            self.error(Code::Connection, loc, message);
             return Share::Unconnected;
         }
         // A single packed port can convert the width of its element. An
         // array assignment requires equivalent element types (§6.22, §7.6).
         if let PortShape::Unpacked(array) = formal {
             let target = DataType::Array(array);
-            let received = if split {
+            let received = if split.is_some() {
                 supplied.ty.element_type()
             } else {
                 DataType::Array(supplied.ty)
@@ -870,9 +936,9 @@ impl Elaborator<'_> {
                 return Share::Unconnected;
             }
         }
-        if !split {
+        let Some(element) = split else {
             return Share::Whole;
-        }
+        };
         let Some((base, range)) = supplied.indexed else {
             let text = self.design().expr_text(actual);
             self.unsupported(
@@ -891,14 +957,13 @@ impl Elaborator<'_> {
         Share::Part(self.connection_slice(base, at, at, loc))
     }
 
-    /// Gives each element of an instance array its share of the actual of
-    /// each of its ports, once the port's select or concatenation is bound
-    /// and before a `ref` port reads its connection.
+    /// Checks the actual of each port where it or the port is an unpacked
+    /// array, and gives each element of an instance array its share, once
+    /// the port's select or concatenation is bound and before a `ref` port
+    /// reads its connection.
     pub(super) fn split_array_ports(&mut self, ctx: Ctx, def: DefId, ports: &[Port]) {
         let scope = &self.hierarchy.scopes[ctx.plan_scope];
-        let Some(element) = scope.element else {
-            return;
-        };
+        let element = scope.element;
         let systemverilog = scope
             .node
             .as_ref()
@@ -912,6 +977,10 @@ impl Elaborator<'_> {
                 continue;
             };
             let loc = connection.loc;
+            // A `ref` port of a single instance compares the types itself.
+            if element.is_none() && port.direction == Some(super::Direction::Ref) {
+                continue;
+            }
             let unpacked = self.unpacked_actual(actual);
             if !systemverilog && unpacked.is_some() {
                 let text = self.design().expr_text(actual);
@@ -923,9 +992,30 @@ impl Elaborator<'_> {
                 self.builder.set_connection(ctx.instance, index, None);
                 continue;
             }
-            let share = match (self.port_shape(ctx, def, index, port), unpacked) {
+            let formal = self.port_shape(ctx, def, index, port);
+            let Some(element) = element else {
+                let share = match (formal, unpacked) {
+                    (Ok(formal), Some(supplied)) => {
+                        self.unpacked_share(port, formal, actual, supplied, None, loc)
+                    }
+                    (Ok(PortShape::Unpacked(_)), None) if self.gives_no_array(actual) => {
+                        self.no_array_for_port(port, actual, loc);
+                        Share::Unconnected
+                    }
+                    _ => Share::Whole,
+                };
+                if matches!(share, Share::Unconnected) {
+                    self.builder.set_connection(ctx.instance, index, None);
+                }
+                continue;
+            };
+            let share = match (formal, unpacked) {
                 (Ok(formal), Some(supplied)) => {
-                    self.unpacked_share(port, formal, actual, supplied, element, loc)
+                    self.unpacked_share(port, formal, actual, supplied, Some(element), loc)
+                }
+                (Ok(PortShape::Unpacked(_)), None) if self.gives_no_array(actual) => {
+                    self.no_array_for_port(port, actual, loc);
+                    Share::Unconnected
                 }
                 (Ok(PortShape::Packed(width)), None) => {
                     let share = self.array_share(actual, width, element, loc);

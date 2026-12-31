@@ -44,13 +44,14 @@ pub struct ClockingSkew {
 }
 
 /// A clocking signal, a clockvar (IEEE 1800 §14.2.2): the name it is known
-/// by in the block and the signal of the instance it samples or drives.
+/// by in the block and what it samples or drives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClockingSignal {
     pub name: String,
     /// The net or the variable the name declares in the scope of the block,
-    /// a reference; `None` when the name declares nothing, which is an
-    /// error at the name.
+    /// a reference, for a signal written without `= expression`. `None`
+    /// for one written with it, whose name stands for no object, and when
+    /// the name declares nothing, which is an error at the name.
     pub signal: Option<ExprId>,
     pub direction: ClockingDirection,
     /// The input skew of an `input` or an `inout` signal, when its
@@ -59,7 +60,8 @@ pub struct ClockingSignal {
     /// The output skew of an `output` or an `inout` signal, when its
     /// declaration writes one.
     pub output_skew: Option<ClockingSkew>,
-    /// The default value written after the name, `input a = 0;`.
+    /// The expression written after `=`, `input a = u.q;`: what the
+    /// clockvar is bound to (IEEE 1800 §14.5). It is no default value.
     pub default: Option<ExprId>,
     pub loc: Loc,
 }

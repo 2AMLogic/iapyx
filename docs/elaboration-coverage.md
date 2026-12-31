@@ -52,7 +52,7 @@ table, under a heading that names the row: `What is not elaborated` and
 | Parameters, localparams, overrides and defparam | IEEE 1364-2005 §12.2; IEEE 1800 §6.7, §6.20, §23.10 | partial |
 | Generate constructs and genvars | IEEE 1364-2005 §12.4; IEEE 1800 clause 27 | done |
 | Hierarchical names and references | IEEE 1364-2005 §12.5; IEEE 1800 clause 23 | partial |
-| Continuous assignments and net declaration assignments | IEEE 1364-2005 §6.1; IEEE 1800 clause 10 | done |
+| Continuous assignments and net declaration assignments | IEEE 1364-2005 §6.1; IEEE 1800 clause 10 | partial |
 | Blocking and nonblocking assignments, procedural continuous assignments | IEEE 1364-2005 §6.2, §6.3; IEEE 1800 clause 10 | done |
 | Operator assignment and increment and decrement | IEEE 1800 clause 10, §11.4.1 | partial |
 | `initial`, `always`, `always_comb`, `always_ff`, `always_latch` and `final` | IEEE 1364-2005 clause 9; IEEE 1800 §9.2 | done |
@@ -419,7 +419,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - Both references reject the tested multi-element width mismatches on module and gate arrays. Verilator 5.054 checks the width of a UDP array terminal. Icarus Verilog 13.0 reports every UDP range as unsupported.
 - For a three-bit actual on a one-element module array with a scalar port, Icarus Verilog 13.0 warns and truncates.
 - Elaboration follows Verilator 5.054 and rejects the mismatch (§23.3.3).
-- A packed actual connected to an unpacked formal is reported as unsupported and left unconnected.
+- A packed actual connected to an unpacked formal is an error at the connection and left unconnected.
 - An explicit select of a scalar is an error.
 - A declared one-bit vector can be selected.
 - A gate or module array can drive a packed select of an array word. For `wire [7:4] words [0:1]`, the elements of `buf b[1:0](words[0][6:5], a)` drive `words[0][6]` and `words[0][5]` respectively. Both indices of a two-dimensional array can also select the destination word, as in `buf p[1:0](plane[0][1], a)` for `wire [1:0] plane [0:1][0:1]`.
@@ -462,7 +462,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::instance_arrays_drive_nested_selects_of_array_words`
 - `tests/elaboration.rs::instance_arrays_keep_a_partly_out_of_range_word_select_on_an_input`
 - `tests/elaboration.rs::instance_arrays_size_select_bounds_and_replication_counts_in_the_parent_scope`
-- `tests/elaboration.rs::instance_arrays_leave_an_unpacked_formal_unconnected`
+- `tests/elaboration.rs::instance_arrays_refuse_a_packed_actual_of_an_unpacked_formal`
 - `tests/elaboration.rs::instance_arrays_distinguish_scalars_from_one_bit_vectors`
 - `tests/elaboration.rs::instance_arrays_split_an_unpacked_array_along_the_dimension_before_the_ports`
 - `tests/elaboration.rs::instance_arrays_check_the_type_received_by_each_unpacked_port`
@@ -522,6 +522,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - An instantiation that mixes positional and named connections is refused with one error at the first connection written in the other form than the first, and a connection of a mixed list connects nothing (IEEE 1800 §23.3.2), as both references refuse it.
 - An instance that writes `.*` more than once in its connections is refused with one error at each `.*` after the first: that one connects nothing, and the first connects as it does alone (IEEE 1800 §23.3.2.4; Annex A, footnote 29), as Verilator 5.054 refuses it where Icarus Verilog 13.0 accepts it.
 - The connections of an instantiation are matched to the ports of its definition once, by `match_connections`, for elaboration and for name resolution.
+- A port and its actual agree on their unpacked dimensions, as many on each side and each of the same size, and on an equivalent element type (IEEE 1800-2017 §6.22, §7.6, §23.3.3.5). Another shape or element type, an unpacked array on a packed port, and a value that is no array on an unpacked port (a literal, a parameter, a variable, a word, a select or an operator expression) are each an error at the connection with the code `connection`, which leaves the port unconnected. A concatenation, a conditional, a call, a string literal, a dimension that is not fixed and a hierarchical name resolved after the ports are bound are not checked.
 
 **Tests**
 
@@ -573,6 +574,10 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential.rs::an_ansi_port_named_apart_from_its_object_is_refused_as_the_references_refuse_it`
 - `tests/elaboration.rs::a_port_that_is_not_a_name_in_a_header_of_port_declarations_is_reported`
 - `tests/elaboration_differential.rs::a_concatenation_in_a_header_of_port_declarations_is_reported_as_icarus_refuses_it`
+- `tests/elaboration.rs::a_port_and_its_actual_agree_on_their_unpacked_dimensions`
+- `tests/elaboration.rs::a_port_refuses_an_actual_of_another_unpacked_shape_or_element_type`
+- `tests/elaboration_differential/a_port_connection_of_an_unpacked_array.rs::a_matching_unpacked_connection_is_read_as_the_references_read_it`
+- `tests/elaboration_differential/a_port_connection_of_an_unpacked_array.rs::a_mismatched_unpacked_connection_is_refused_as_the_references_refuse_it`
 
 ### Parameters, localparams, overrides and defparam
 
@@ -779,10 +784,20 @@ table, under a heading that names the row: `What is not elaborated` and
 
 ### Continuous assignments and net declaration assignments
 
+**What is not elaborated**
+
+- An unpacked array concatenation (IEEE 1800 §10.10) in `assign a = {x, y};` or `wire [3:0] a [0:1] = {x, y};` is reported at the braces. The [disagreement record](elaboration-coverage/disagreements/1375-an-unpacked-array-concatenation-on-a-net.md) gives the results for both forms.
+
 **Tests**
 
 - `tests/elaboration_coverage.rs::continuous_assign`
 - `tests/elaboration.rs::a_design_holds_its_instances_their_objects_and_their_processes`
+- `tests/elaboration_differential/a_continuous_assignment_of_an_unpacked_array.rs::an_incompatible_continuous_assignment_of_an_unpacked_array_is_refused`
+- `tests/elaboration_differential/a_continuous_assignment_of_an_unpacked_array.rs::a_compatible_continuous_assignment_of_an_unpacked_array_is_read`
+- `tests/elaboration_differential/a_continuous_assignment_of_an_unpacked_array.rs::a_declaration_assignment_of_an_unpacked_net_is_read_as_verilator_reads_it`
+- `tests/elaboration_differential/a_continuous_assignment_of_an_unpacked_array.rs::an_unpacked_array_concatenation_on_a_net_is_reported_at_the_braces`
+- `tests/elaboration_differential/a_continuous_assignment_of_an_unpacked_array.rs::a_bad_select_in_the_value_of_a_net_assignment_is_reported`
+- `tests/elaboration.rs::the_type_of_a_hierarchical_name_is_checked_as_that_of_a_simple_name_is`
 
 ### Blocking and nonblocking assignments, procedural continuous assignments
 
@@ -1498,14 +1513,14 @@ table, under a heading that names the row: `What is not elaborated` and
 
 **What is not elaborated**
 
-- A clocking block (IEEE 1800 clause 14) is held by each instance as it is written, where each was reported as not elaborated yet: `clocking cb @(posedge clk); ... endclocking`, `default clocking ...` and `global clocking ...`, with a name or without one, its event as an event control is, the default skews of its `default` item, and each of its signals with its direction, the skews written after it and its default value.
+- A clocking block (IEEE 1800 clause 14) is held by each instance as it is written, where each was reported as not elaborated yet: `clocking cb @(posedge clk); ... endclocking`, `default clocking ...` and `global clocking ...`, with a name or without one, its event as an event control is, the default skews of its `default` item, and each of its signals with its direction, the skews written after it and the expression bound to it after `=`.
 - `ClockingBlock`, `ClockingSignal` and `ClockingSkew` hold them; `Design::clocking_blocks_of` lists the blocks of an instance, `Design::default_clocking_of` gives its default clocking block, and `Design::clocking_text` writes one back.
-- A signal names a net or a variable of the scope, and a name nothing declares is an undeclared name; `input #1 output #2 a` is a signal of both directions, with a skew for each; `#1step` is held as the time check unit.
+- A signal written `name = expression` is bound to the expression (§14.5): the name needs no object of the scope, `ClockingSignal::signal` is `None`, and an object that does have the name takes no part. Verilator 5.054 reads it; Icarus Verilog 13.0 refuses the block with a syntax error. A signal without an expression names a net or a variable of the scope, and a name nothing declares is an undeclared name; `input #1 output #2 a` is a signal of both directions, with a skew for each; `#1step` is held as the time check unit.
 - The rules of clause 14 are errors with the code `clocking`, where they stand, as Verilator 5.054 refuses each: a signal declared twice in one block, a second default clocking block in a module, a `default clocking` that names no block, and a skew written `#2step`. A block whose name another declaration of the scope has is a name declared twice.
 - `default clocking name ;` names a block of the module and makes it the default, whichever of the two is written first: the default of a module is known once its whole body is read.
 - A cycle delay waits for the default clocking block of its module (§14.11): where the module declares none, the statement is an error at the `##` with the code `clocking`, as Verilator 5.054 refuses it, and the default of a submodule does not reach the module that instantiates it.
 - Elaborated: a drive and a read through a block, `cb.q <= 3;` and `cb.a` (IEEE 1800 §14.3, §14.16), where each was reported as a hierarchical name not elaborated yet: `ExprKind::Clockvar` names the signal of the block by its position, the signal the block samples where the expression stands and the one it drives on the left of a nonblocking assignment, with the skews it takes in the block; `Design::clocking_signal` gives the signal. A select of a clockvar, `cb.v[3:0] <= 4'hf;`, is held as a select of it. An `input` signal is sampled and not driven, an `output` signal driven and not read, and an `inout` signal both: a drive of an `input` clockvar and a read of an `output` clockvar are errors with the code `clocking` at the clockvar. A clockvar is written by a nonblocking assignment alone, as Verilator 5.054 refuses each other write, `Only non-blocking assignments can write to clockvars`: a blocking assignment, an operator assignment, an increment, `force`, `assign`, a continuous assignment, an output argument of a task and a `ref` argument that is not `const` are errors at the clockvar with the same code. A drive takes a cycle delay alone inside its assignment (§14.16): `cb.q <= #5 1;` and `cb.q <= @(posedge clk) 1;` are errors with the code `clocking` at the delay or the event control, and `cb.q <= ##2 1;` holds the cycle delay as the timing control of the drive, `TimingControl::Cycle`, under the statements of IEEE 1800. An output argument of a system task or function is not yet checked, where Verilator 5.054 refuses `$sscanf(s, "%d", cb.q)`. A name that is no signal of the block is an undeclared name, ``the clocking block `cb` declares no `nope` ``.
-- A clockvar read or drive starts with the type of the expression bound after `=` (§14.5) or the type of the same-named signal for an implicit binding. Each bracket selects from the preceding result (§11.5.1, §14.3). A one-bit vector slice leaves no dimension, while a one-row slice of a multidimensional packed array keeps its outer dimension (§7.4.6). The first excess select reports `clocking` at its opening bracket, including on a hierarchical path. [Reference comparisons](elaboration-coverage/disagreements/1287-clockvar-selects.md).
+- A clockvar read or drive starts with the type of the expression bound after `=` (§14.5) or the type of the same-named signal for an implicit binding, for local and hierarchical names. Each bracket selects from the preceding result (§11.5.1, §14.3). A one-bit vector slice leaves no dimension, while a one-row slice of a multidimensional packed array keeps its outer dimension (§7.4.6). The first excess select reports `clocking` at its opening bracket, including on a hierarchical path. [Reference comparisons](elaboration-coverage/disagreements/1287-clockvar-selects.md).
 - A fixed-size unpacked slice retains its array dimension and supplies the selected range to type queries such as `$size`. Clockvar bindings and the operands of clockvar selectors use that type (§7.4.6, §20.7).
 - An expression bound after `=` that reads its own clockvar, directly or through the bindings of others, is one `clocking` error at the read that closes the cycle. Verilator 5.054 stops on such bindings with an internal error, `circular, but without value`. [Reference comparisons](elaboration-coverage/disagreements/1287-clockvar-binding-cycle.md).
 - Elaborated: a clocking block as the event of an event control, `@(cb)`, `@cb`, `@(u.cb)` and `@(cb or negedge clk)` (IEEE 1800 clause 14), where it was reported where it stood: `ExprKind::ClockingEvent` is the expression of the item, which waits for the clocking event of the block, and the condition after `iff` is the item's. An edge before the name of a block is an error at the name with the code `event_control`, as Verilator 5.054 refuses it, `Edge event control not legal on non-integral type`.
@@ -1533,6 +1548,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::the_unread_items_of_a_clocking_block_are_reported_where_they_stand`
 - `tests/elaboration.rs::a_clocking_block_requires_systemverilog`
 - `tests/elaboration_differential/clocking_blocks.rs::clocking_blocks_are_run_by_verilator_and_refused_by_icarus`
+- `tests/elaboration_differential/clocking_bindings.rs::a_clocking_signal_bound_to_an_expression_needs_no_object_of_its_name`
 - `tests/elaboration_differential/clocking_blocks.rs::the_rules_of_a_clocking_block_are_refused_as_verilator_refuses_them`
 - `tests/elaboration_differential/clocking_blocks.rs::a_default_clocking_declared_after_its_cycle_delay_is_read_where_verilator_refuses_it`
 - `tests/elaboration_differential/clocking_blocks.rs::a_clocking_block_requires_systemverilog_as_the_references_do`
@@ -1660,7 +1676,7 @@ table, under a heading that names the row: `What is not elaborated` and
 
 ## Totals
 
-43 rows: 13 done, 18 partial, 12 not started.
+43 rows: 12 done, 19 partial, 12 not started.
 
 ## How the table is kept true
 

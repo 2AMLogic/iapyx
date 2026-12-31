@@ -8,6 +8,7 @@ use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::case::{CaseComparison, DontCares};
+use crate::typing::const_fn::PatternNames;
 use crate::typing::constructs::flag;
 use crate::typing::data_type::{DataType, ElementType, RealType, VectorType};
 use crate::typing::diagnostics::Diagnostics;
@@ -657,6 +658,12 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         let range = lhs.text_range().cover(rhs.text_range());
+        if matches!(
+            kind,
+            SyntaxKind::EQ2 | SyntaxKind::NE | SyntaxKind::EQ3 | SyntaxKind::NE3
+        ) {
+            self.type_tagged_pair(lhs, rhs);
+        }
         let first_operand = self.value_of_element(lhs, SELF, false);
         let second_operand = self.value_of_element(rhs, SELF, false);
         let (first, second) = (&first_operand.ty, &second_operand.ty);
@@ -969,9 +976,31 @@ impl Evaluator<'_> {
                 "the conditional operator needs a condition and two branches",
             );
         };
-        let condition_operand = self.value_of_element(condition, SELF, false);
+        // The variables a `matches` of the condition binds are read by the
+        // first branch alone (IEEE 1800-2017 §12.6.3).
+        let (condition_operand, mut names, matching) =
+            match self.pattern_predicate(condition, false) {
+                Some((operand, names)) => (operand, names, true),
+                None => {
+                    let operand = self.value_of_element(condition, SELF, false);
+                    (operand, Default::default(), false)
+                }
+            };
+        // A predicate that failed leaves its variables unbound: the first
+        // branch, which reads them, would report each as unknown.
+        if matching && condition_operand.ty == DataType::Error {
+            self.value_of_element(if_false, SELF, false);
+            return Self::poison();
+        }
         let early_truth = condition_operand.value.as_ref().and_then(truth_of);
-        let true_operand = self.value_of_element(if_true, SELF, false);
+        // A branch that is a tagged union expression takes the type of the
+        // other (IEEE 1800-2017 §11.9). Either may read the variables of a
+        // pattern, as the first does below.
+        self.with_pattern_names(&names, |inner| {
+            inner.type_tagged_pair(if_true, if_false);
+        });
+        let true_operand =
+            self.with_pattern_names(&names, |inner| inner.value_of_element(if_true, SELF, false));
         let false_operand = self.value_of_element(if_false, SELF, false);
         let typed_two_state = condition_operand.operand_two_state()
             && true_operand.operand_two_state()
@@ -1008,7 +1037,11 @@ impl Evaluator<'_> {
                 // Check both arms first. If both are legal value reads,
                 // even a recursive predicate can stay unevaluated.
                 let truth = early_truth.or_else(|| {
-                    if reads.borrow().fold_predicates {
+                    // A pattern's predicate is not folded here: both arms
+                    // keep their reads.
+                    if matching {
+                        None
+                    } else if reads.borrow().fold_predicates {
                         self.skipped_predicate_truth(condition)
                     } else {
                         reads.borrow_mut().has_deferred_predicate = true;
@@ -1028,14 +1061,27 @@ impl Evaluator<'_> {
             };
             return Evaluated::new(ty, None).computed(typed_two_state);
         }
-        let condition = self.eval_element(condition, SELF, want);
+        let condition = if matching {
+            let Some((condition, bound)) = self.pattern_predicate(condition, want) else {
+                return Self::poison();
+            };
+            names = bound;
+            condition
+        } else {
+            self.eval_element(condition, SELF, want)
+        };
         if condition.ty == DataType::Error {
             return Self::poison();
         }
         let truth = condition.value.as_ref().and_then(truth_of);
         if let Some(take_true) = truth {
             let skipped = if take_true { if_false } else { if_true };
-            if !self.check_untaken_expression(skipped) {
+            let checked = if take_true {
+                self.check_untaken_expression(skipped)
+            } else {
+                self.with_pattern_names(&names, |inner| inner.check_untaken_expression(skipped))
+            };
+            if !checked {
                 return Self::poison();
             }
         }
@@ -1050,13 +1096,17 @@ impl Evaluator<'_> {
                     return self.ambiguous_branches(
                         node,
                         &condition.value,
-                        if_true,
+                        (if_true, &names),
                         if_false,
                         &true_type,
                     );
                 }
             };
-            let branch = self.branch(selected, SELF, true, true);
+            let branch = if truth == Some(true) {
+                self.first_branch(&names, selected, SELF, true, true)
+            } else {
+                self.branch(selected, SELF, true, true)
+            };
             return if branch.ty == DataType::Error {
                 branch
             } else {
@@ -1072,7 +1122,7 @@ impl Evaluator<'_> {
             }
             // Only the branch the condition selects runs when it is known:
             // the other may be a call that never ends.
-            let left = self.branch(if_true, SELF, want, truth != Some(false));
+            let left = self.first_branch(&names, if_true, SELF, want, truth != Some(false));
             let right = self.branch(if_false, SELF, want, truth != Some(true));
             if left.ty == DataType::Error || right.ty == DataType::Error {
                 return Self::poison();
@@ -1099,7 +1149,7 @@ impl Evaluator<'_> {
                     format!("the branches of `?:` are `{true_type}` and `{false_type}`"),
                 );
             }
-            let left = self.branch(if_true, SELF, want, truth != Some(false));
+            let left = self.first_branch(&names, if_true, SELF, want, truth != Some(false));
             let right = self.branch(if_false, SELF, want, truth != Some(true));
             if left.ty == DataType::Error || right.ty == DataType::Error {
                 return Self::poison();
@@ -1156,7 +1206,7 @@ impl Evaluator<'_> {
             sign: Some(sign),
             zero_replication: false,
         };
-        let left = self.branch(if_true, at, want, truth != Some(false));
+        let left = self.first_branch(&names, if_true, at, want, truth != Some(false));
         let right = self.branch(if_false, at, want, truth != Some(true));
         if left.ty == DataType::Error || right.ty == DataType::Error {
             return Self::poison();
@@ -1191,6 +1241,18 @@ impl Evaluator<'_> {
         self.eval_element(node, ctx, want && run)
     }
 
+    /// The first branch, which reads the variables `names` of the condition.
+    fn first_branch(
+        &mut self,
+        names: &PatternNames,
+        node: &SyntaxElement,
+        ctx: Context,
+        want: bool,
+        run: bool,
+    ) -> Evaluated {
+        self.with_pattern_names(names, |inner| inner.branch(node, ctx, want, run))
+    }
+
     /// The arms of a conditional over unpacked values under an ambiguous
     /// condition (IEEE 1800-2017 §11.4.11): both are read, as the arms of a
     /// real or a string conditional are, and compared for logical equality
@@ -1203,11 +1265,11 @@ impl Evaluator<'_> {
         &mut self,
         node: &SyntaxNode,
         condition: &Option<Value>,
-        if_true: &SyntaxElement,
+        (if_true, names): (&SyntaxElement, &PatternNames),
         if_false: &SyntaxElement,
         ty: &DataType,
     ) -> Evaluated {
-        let left = self.branch(if_true, SELF, true, true);
+        let left = self.first_branch(names, if_true, SELF, true, true);
         if left.ty == DataType::Error {
             return Self::poison();
         }

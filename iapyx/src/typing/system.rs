@@ -234,6 +234,29 @@ fn is_pla_task(name: &str) -> bool {
         && parts.next().is_none()
 }
 
+/// Zero-based argument slots to which a standard system task or function
+/// can write. A dynamic cast (§6.24.2) writes only on success, and a
+/// legacy random draw updates its seed (§20.15). The seed of `$urandom`
+/// is an input (§18.13.1).
+pub(crate) fn written_argument_positions(name: &str) -> std::ops::Range<usize> {
+    match name {
+        "cast" | "random" | "dist_uniform" | "dist_normal" | "dist_exponential"
+        | "dist_poisson" | "dist_chi_square" | "dist_t" | "dist_erlang" => 0..1,
+        // Driver counts, stochastic queues and programmable logic arrays (Clause 20).
+        "countdrivers" => 1..6,
+        "q_initialize" | "q_add" => 3..4,
+        "q_remove" => 1..4,
+        "q_exam" => 2..4,
+        "q_full" => 1..2,
+        _ if is_pla_task(name) => 2..3,
+        // String and file I/O, memory loads and command-line input (§21.3–§21.6).
+        "fgets" | "fread" | "sformat" | "swrite" | "swriteb" | "swriteh" | "swriteo" => 0..1,
+        "ferror" | "readmemb" | "readmemh" | "value$plusargs" => 1..2,
+        "fscanf" | "sscanf" => 2..usize::MAX,
+        _ => 0..0,
+    }
+}
+
 /// Functions for which `takes_value` requires no argument to supply an
 /// expression value. For example, `$countdrivers` reads a net's drivers and
 /// writes its optional outputs.

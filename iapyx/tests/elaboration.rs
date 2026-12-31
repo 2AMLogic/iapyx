@@ -4576,7 +4576,7 @@ fn instance_arrays_size_select_bounds_and_replication_counts_in_the_parent_scope
 }
 
 #[test]
-fn instance_arrays_leave_an_unpacked_formal_unconnected() {
+fn instance_arrays_refuse_a_packed_actual_of_an_unpacked_formal() {
     let found = systemverilog(
         "module leaf(input wire [1:0] a[0:1], input b); endmodule
          module top; wire [3:0] x; wire [1:0] y; leaf u[1:0](x, y); endmodule",
@@ -4585,7 +4585,7 @@ fn instance_arrays_leave_an_unpacked_formal_unconnected() {
     assert_eq!(errors.len(), 1, "{}", found.render());
     assert!(errors[0].contains("port `a`"), "{}", found.render());
     assert!(errors[0].contains("unpacked"), "{}", found.render());
-    assert!(!found.design.is_complete());
+    assert!(found.design.is_complete(), "{}", found.render());
     assert_eq!(connected(&found, "top.u[1]"), ["<unconnected>", "y[1]"]);
     assert_eq!(connected(&found, "top.u[0]"), ["<unconnected>", "y[0]"]);
 }
@@ -4647,6 +4647,95 @@ fn instance_arrays_check_the_type_received_by_each_unpacked_port() {
             assert_eq!(connection.expr, None, "{path}");
         }
     }
+}
+
+#[test]
+fn a_port_and_its_actual_agree_on_their_unpacked_dimensions() {
+    // IEEE 1800 §23.3.3.5: as many unpacked dimensions on each side, each
+    // of the same size, whichever way their ranges run.
+    let found = systemverilog(
+        "module leaf(input wire [3:0] a [0:1]); endmodule
+         module drive(output logic [3:0] a [2]); endmodule
+         module wide(input integer a [2]); endmodule
+         module top;
+           wire [0:3] a [5:4];
+           wire [3:0] rows [3][2];
+           logic [3:0] q [2], e [2];
+           logic signed [31:0] s [2];
+           logic pick;
+           leaf named(.a(a));
+           leaf short(.a);
+           leaf star(.*);
+           leaf word(.a(rows[1]));
+           leaf either(.a(pick ? q : e));
+           leaf parts(.a({4'h1, 4'h2}));
+           leaf open(.a());
+           drive out(.a(q));
+           wide same(.a(s));
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (name, actual) in [("named", "a"), ("word", "rows[1]"), ("out", "q")] {
+        assert_eq!(connected(&found, &format!("top.{name}")), [actual]);
+    }
+}
+
+#[test]
+fn a_port_refuses_an_actual_of_another_unpacked_shape_or_element_type() {
+    let header = "module leaf(input wire [3:0] a [0:1]); endmodule
+                  module drive(output wire [3:0] a [0:1]); endmodule
+                  module one(input wire [3:0] a); endmodule
+                  module two(a); input [3:0] a; endmodule\n";
+    let dims = "takes an actual with the unpacked dimensions `[0:1]`";
+    let none = "is an unpacked array and takes an array";
+    let element = "incompatible element type";
+    let packed = "takes an actual with no unpacked dimension";
+    for (declarations, instance, expected) in [
+        ("wire [7:0] p;", "leaf u(.a(p));", none),
+        ("wire [7:0] p;", "drive u(.a(p));", none),
+        ("", "leaf u(.a(8'h5a));", none),
+        ("wire p;", "leaf u(p);", none),
+        ("wire [3:0] p;", "leaf u(.a(p + p));", none),
+        ("parameter [3:0] P = 1;", "leaf u(.a(P));", none),
+        ("wire [3:0] d [2];", "leaf u(.a(d[0]));", none),
+        ("wire [3:0] d [3];", "leaf u(.a(d));", dims),
+        ("wire [3:0] d [2][2];", "leaf u(.a(d));", dims),
+        ("wire [7:0] d [2];", "leaf u(.a(d));", element),
+        ("wire signed [3:0] d [2];", "leaf u(.a(d));", element),
+        ("bit [3:0] d [2];", "leaf u(.a(d));", element),
+        ("wire [3:0] d [2];", "one u(.a(d));", packed),
+        ("wire [3:0] d [2];", "two u(.a(d));", packed),
+        ("wire [3:0] p;", "leaf u[1:0](.a(p));", none),
+        ("wire [3:0] p;", "leaf u[1:0](.a(~p));", none),
+        ("wire [3:0] d [2];", "leaf u[1:0](.a(d[0]));", none),
+    ] {
+        let text = format!("{header}module top; {declarations} {instance} endmodule\n");
+        let found = systemverilog(&text);
+        assert_eq!(found.diagnostics.len(), 1, "{text}{}", found.render());
+        let diagnostic = &found.diagnostics[0];
+        assert_eq!(diagnostic.code, Code::Connection, "{text}");
+        assert!(diagnostic.loc.is_some(), "{text}");
+        assert!(
+            diagnostic.message.contains(expected),
+            "{text}{}",
+            found.render()
+        );
+    }
+    // An operand that is not read is reported alone.
+    let found = systemverilog(&format!(
+        "{header}module top; leaf u(.a(nope + 1)); endmodule\n"
+    ));
+    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+    assert!(found.diagnostics[0].message.contains("nope"));
+    // Verilog-2005 reads no array as a whole (IEEE 1364-2005 §3.10).
+    let found = plain(&format!(
+        "{header}module top; reg [3:0] m [0:1]; two u(.a(m)); endmodule\n"
+    ));
+    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+    assert!(found.diagnostics[0]
+        .message
+        .contains("needs an array index"));
 }
 
 #[test]
@@ -19205,7 +19294,7 @@ fn literal_bounds_keep_their_value_and_dimension_order() {
 #[test]
 fn event_operands_repeat_counts_and_nested_selects_remain_distinct() {
     let found = plain(concat!(
-        "module m; reg a, b, clk, x, y; reg [7:0] bus, idx;\n",
+        "module m; reg a, b, clk, x, y; reg [7:0] bus; localparam [7:0] idx = 2;\n",
         "always @(a * b) y <= repeat (3) @(posedge clk) x;\n",
         "wire w = bus[idx[0+:2]:0]; endmodule\n",
     ));
@@ -46240,7 +46329,7 @@ const SELECT_CHAIN_PROGRAMS: [(&str, &str); 8] = [
     ),
     (
         "module top; logic [3:0] v; wire q; assign q = {chain}; endmodule",
-        "",
+        "a bit select reads one bit, which no select reads again",
     ),
 ];
 
@@ -46303,8 +46392,9 @@ fn a_legal_chain_of_selects_elaborates_on_a_small_stack() {
 #[test]
 fn the_text_of_a_chain_of_selects_is_written_from_its_name_outwards() {
     on_small_stack(|| {
+        let packed = "[0:0]".repeat(LONG_SELECTS);
         let found = systemverilog(&format!(
-            "module top; logic [3:0] v; wire q; assign q = {}; endmodule",
+            "module top; logic {packed} v; wire q; assign q = {}; endmodule",
             select_chain(LONG_SELECTS)
         ));
         assert!(found.diagnostics.is_empty(), "{}", found.render());
@@ -47216,6 +47306,9 @@ fn the_type_of_a_hierarchical_name_is_checked_as_that_of_a_simple_name_is() {
         ("initial n = @m;", "`@m` is a value of type `logic [7:0] $ [0:3]`, and the target has type `int`"),
         ("initial @m = n;", "`n` is a value of type `int`, and the target has type `logic [7:0] $ [0:3]`"),
         ("initial @m = {n, n};", "an unpacked array concatenation (IEEE 1800 clause 10, §11.4.1) is not elaborated yet"),
+        ("wire [7:0] q = @m;", "`@m` is a value of type `logic [7:0] $ [0:3]`, and the target has type `logic [7:0]`"),
+        ("assign @m = n;", "`n` is a value of type `int`, and the target has type `logic [7:0] $ [0:3]`"),
+        ("assign @m = {n, n};", "an unpacked array concatenation (IEEE 1800 clause 10, §11.4.1) is not elaborated yet"),
         ("int k = @s;", "`@s` is a value of type `string`, and the target has type `int`"),
         ("always @(posedge @r) n = 1;", "`posedge` requires an integral expression, found `real`"),
         ("always @(negedge @s) n = 1;", "`negedge` requires an integral expression, found `string`"),
@@ -49653,6 +49746,11 @@ fn a_clocking_block_is_held_with_its_event_its_skews_and_its_signals() {
         .iter()
         .zip(["top.a", "top.q", "top.b", "top.r", "top.w"])
     {
+        // `b` is bound to its expression, so it names no object.
+        if signal.name == "b" {
+            assert_eq!(signal.signal, None);
+            continue;
+        }
         assert!(matches!(
             expr(&found, signal.signal.expect("a signal")).kind,
             Ref(named) if named == object(&found, object_name)
@@ -49673,7 +49771,9 @@ fn a_clocking_block_is_held_with_its_event_its_skews_and_its_signals() {
     ));
     assert_eq!(b.output_skew, None);
     assert_eq!(
-        found.design.expr_text(b.default.expect("a default value")),
+        found
+            .design
+            .expr_text(b.default.expect("a bound expression")),
         "8'd18"
     );
     assert_eq!(r.direction, ClockingDirection::Inout);
@@ -50544,6 +50644,8 @@ fn a_clocking_block_is_reached_through_the_hierarchy_and_is_no_value() {
         "    u[0].cb <= 1;\n",
         "    @(u[0].cb[0]);\n",
         "    @(posedge u[0].cb);\n",
+        "    u[0].cb.q();\n",
+        "    disable u[0].cb.q;\n",
         "  end\n",
         "endmodule\n",
     ));
@@ -50558,6 +50660,8 @@ fn a_clocking_block_is_reached_through_the_hierarchy_and_is_no_value() {
             "top.sv:20:5: `u[0].cb` names a clocking block and cannot be used as a value",
             "top.sv:21:14: `u[0].cb` names a clocking block, and a select of it names no variable",
             "top.sv:22:15: `posedge` requires an integral expression, and `u[0].cb` names a clocking block (IEEE 1800 §9.4.2)",
+            "top.sv:23:5: `u[0].cb.q` names a signal of a clocking block and cannot be called",
+            "top.sv:24:5: `u[0].cb.q` names a signal of a clocking block and cannot be disabled",
         ],
         "{}",
         found.render()
