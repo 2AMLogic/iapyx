@@ -1238,8 +1238,9 @@ impl Elaborator<'_> {
     }
 
     /// The same compatibility for a net in a continuous assignment, explicit
-    /// or in its declaration (§10.3). Only the types are compared: what the
-    /// typing layer finds inside the value is not reported here.
+    /// or in its declaration (§10.3), where either side is an unpacked array
+    /// or another aggregate. Only the types are compared: what the typing
+    /// layer finds inside the value is not reported here.
     pub(crate) fn check_net_assignment_type(
         &mut self,
         ctx: Ctx,
@@ -1256,7 +1257,7 @@ impl Elaborator<'_> {
         lhs: ExprId,
         value: &SyntaxNode,
         rhs: ExprId,
-        value_errors: bool,
+        procedural: bool,
     ) {
         if matches!(self.design().expr(rhs).kind, ExprKind::Unsupported) && !self.is_reference(rhs)
         {
@@ -1295,9 +1296,7 @@ impl Elaborator<'_> {
         // an error of the source. A reversed part select the layer finds is
         // lowering's report already.
         if let Err(found) = &queried {
-            if value_errors
-                && !self.has_array_slice(rhs)
-                && !self.reported_in_apart_from_selects(loc)
+            if procedural && !self.has_array_slice(rhs) && !self.reported_in_apart_from_selects(loc)
             {
                 for diagnostic in found {
                     // A call the evaluator reads as a constant function
@@ -1325,12 +1324,16 @@ impl Elaborator<'_> {
         };
         match (target, source) {
             (Typed::Known(target), Some(Typed::Known(source))) => {
+                // A net is compared only where a side is an aggregate.
+                if !procedural && !target.is_aggregate() && !source.is_aggregate() {
+                    return;
+                }
                 self.compare_assignment_types(&target, &source, loc, value.text());
             }
             (Typed::Known(_), None) => {}
             (target, source) => {
                 let braces = self.is_concatenation(rhs);
-                self.check_assignment_later(ctx, target, source, braces, value);
+                self.check_assignment_later(ctx, target, source, braces, value, !procedural);
             }
         }
     }

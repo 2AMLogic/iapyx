@@ -239,6 +239,9 @@ enum Check {
         braces: bool,
         loc: Loc,
         value: String,
+        /// Set for a net in a continuous assignment, which compares only
+        /// where a side is an aggregate.
+        aggregates_only: bool,
     },
     /// An edge is detected on an integral expression.
     Edge { edge: Edge, expr: ExprId, loc: Loc },
@@ -496,6 +499,7 @@ impl Elaborator<'_> {
         source: Option<Typed>,
         braces: bool,
         value: &SyntaxNode,
+        aggregates_only: bool,
     ) {
         let loc = self.loc(value);
         let value = value.text().to_owned();
@@ -507,6 +511,7 @@ impl Elaborator<'_> {
                 braces,
                 loc,
                 value,
+                aggregates_only,
             },
         );
     }
@@ -2081,6 +2086,7 @@ impl Elaborator<'_> {
                 braces,
                 loc,
                 value,
+                aggregates_only,
             } => {
                 let known = |typed| match typed {
                     Typed::Known(ty) => Some(ty),
@@ -2098,6 +2104,9 @@ impl Elaborator<'_> {
                     return;
                 }
                 if let Some(source) = source.and_then(known) {
+                    if aggregates_only && !target.is_aggregate() && !source.is_aggregate() {
+                        return;
+                    }
                     self.compare_assignment_types(&target, &source, loc, &value);
                 }
             }

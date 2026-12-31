@@ -790,7 +790,7 @@ impl Elaborator<'_> {
         };
         if self.awaits_type(value) {
             let (target, source) = (Typed::Known(target), Typed::Awaited(value));
-            self.check_assignment_later(ctx, target, Some(source), false, node);
+            self.check_assignment_later(ctx, target, Some(source), false, node, false);
             return;
         }
         // A resolved object or function has a declared type even if typing
