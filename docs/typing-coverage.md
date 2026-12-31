@@ -1002,7 +1002,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - Packed tagged unions (§7.3.2): members of any widths, `void` among them, all at bit 0, under a tag that numbers them in the order written, in as few bits as hold the last number, at the most significant end; `$bits` is the tag and the widest member. The bits between a narrower member and the tag, which the standard leaves undefined, are `0`.
 - `tagged Member value` (§11.9) takes its union from an assignment-like context: an initializer, an assignment, an argument, a `return`, an entry of an assignment pattern or the value of an enclosing `tagged` expression or `tagged` pattern constant.
 - A member of a tagged union is read and written only while the union holds it: another member, or a tag with an unknown bit, is an error at the select, and a `void` member is never read. A variable whose members are all two-state starts with every bit `0`, which is the tag of the first member.
-- In a pattern-matching case (§12.6, §12.6.1), `tagged Member` matches by the tag, and `tagged Member pattern` matches the member's value too. A union with an unknown tag matches no `tagged` pattern. Neither reference reads tagged unions (Icarus Verilog 13.0 reports a syntax error; Verilator 5.050, the build on the measuring host, reports them unsupported), so the standard alone decides these rules.
+- In a pattern-matching case (§12.6, §12.6.1), `tagged Member` matches by the tag, and `tagged Member pattern` matches the member's value too. A union with an unknown tag matches no `tagged` pattern. Neither reference reads tagged unions (Icarus Verilog 13.0 reports a syntax error; Verilator 5.054 reports them unsupported), so the standard alone decides these rules.
 
 **What is not done**
 
