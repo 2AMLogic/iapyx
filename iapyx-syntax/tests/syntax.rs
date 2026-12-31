@@ -1,5 +1,8 @@
 //! The lexer, the lossless tree, the parser's shapes and its recovery.
 
+mod common;
+
+use common::{assert_nesting_reported, delays, position, tree_depth};
 use iapyx_syntax::ast::{self, AstNode, Expr, Item, Stmt, StmtKind};
 use iapyx_syntax::{
     dump,
@@ -1517,15 +1520,6 @@ endconfig";
         3
     );
     assert_eq!(delays[3].descendant(MIN_TYP_MAX).unwrap().text(), "1:2:3");
-}
-
-/// The one-based line and column of `needle` in `source`.
-fn position(source: &str, needle: &str) -> (u32, u32) {
-    let offset = source.find(needle).expect("the needle is in the source");
-    let before = &source[..offset];
-    let line = before.matches('\n').count() as u32 + 1;
-    let column = before.rsplit('\n').next().unwrap_or("").chars().count() as u32 + 1;
-    (line, column)
 }
 
 /// A branch of a generate `if` and an item of a generate `case` may be a
@@ -4265,46 +4259,6 @@ fn a_deeply_nested_expression_is_reported_not_a_crash() {
     assert_eq!(parse.syntax().text(), source);
 }
 
-/// The depth of the deepest node, walked iteratively so the check itself
-/// cannot overflow the stack.
-fn tree_depth(root: &SyntaxNode) -> usize {
-    let mut stack = vec![root.children()];
-    let mut deepest = 1;
-    while let Some(top) = stack.last_mut() {
-        match top.next() {
-            Some(child) => {
-                stack.push(child.children());
-                deepest = deepest.max(stack.len());
-            }
-            None => {
-                stack.pop();
-            }
-        }
-    }
-    deepest
-}
-
-/// Parses `source` on a 1 MiB thread and asserts a diagnostic about nesting,
-/// an exact round trip, a bounded tree and that the following module still
-/// parses. The `Parse` is dropped on that thread, which is where an unbounded
-/// tree aborts the process.
-fn assert_nesting_reported(source: String) {
-    std::thread::Builder::new()
-        .stack_size(1 << 20)
-        .spawn(move || {
-            let parse = parse(&source);
-            assert!(!parse.is_ok());
-            assert!(parse.diagnostics()[0].message.contains("too deeply"));
-            assert_eq!(parse.syntax().text(), source);
-            assert!(tree_depth(&parse.syntax()) < 2_000);
-            let modules = parse.syntax().child_nodes(MODULE_DECL).count();
-            assert_eq!(modules, 2, "the module after the deep construct parses");
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-}
-
 /// A module with `open`×50 000, an operand, then `close`×50 000 in a
 /// continuous assignment, followed by a second module.
 fn deep_assign(open: &str, close: &str) -> String {
@@ -4318,32 +4272,32 @@ fn deep_assign(open: &str, close: &str) -> String {
 
 #[test]
 fn a_deep_chain_of_bitwise_not_is_reported_not_a_crash() {
-    assert_nesting_reported(deep_assign("~", ""));
+    assert_nesting_reported(parse, deep_assign("~", ""));
 }
 
 #[test]
 fn a_deep_chain_of_logical_not_is_reported_not_a_crash() {
-    assert_nesting_reported(deep_assign("!", ""));
+    assert_nesting_reported(parse, deep_assign("!", ""));
 }
 
 #[test]
 fn a_deep_chain_of_negation_is_reported_not_a_crash() {
-    assert_nesting_reported(deep_assign("-", ""));
+    assert_nesting_reported(parse, deep_assign("-", ""));
 }
 
 #[test]
 fn a_deep_chain_of_reduction_xor_is_reported_not_a_crash() {
-    assert_nesting_reported(deep_assign("^", ""));
+    assert_nesting_reported(parse, deep_assign("^", ""));
 }
 
 #[test]
 fn deeply_nested_concatenations_are_reported_not_a_crash() {
-    assert_nesting_reported(deep_assign("{", "}"));
+    assert_nesting_reported(parse, deep_assign("{", "}"));
 }
 
 #[test]
 fn deeply_nested_replications_are_reported_not_a_crash() {
-    assert_nesting_reported(deep_assign("{2", "}"));
+    assert_nesting_reported(parse, deep_assign("{2", "}"));
 }
 
 #[test]
@@ -4356,20 +4310,21 @@ fn deeply_nested_statements_are_reported_not_a_crash() {
             close.repeat(n)
         )
     };
-    assert_nesting_reported(wrap("begin ", "b = 1;", " end"));
-    assert_nesting_reported(wrap("if (a) ", "b = 1;", ""));
-    assert_nesting_reported(wrap("fork ", "b = 1;", " join"));
-    assert_nesting_reported(wrap("case (a) 1: ", "b = 1;", " endcase"));
+    assert_nesting_reported(parse, wrap("begin ", "b = 1;", " end"));
+    assert_nesting_reported(parse, wrap("if (a) ", "b = 1;", ""));
+    assert_nesting_reported(parse, wrap("fork ", "b = 1;", " join"));
+    assert_nesting_reported(parse, wrap("case (a) 1: ", "b = 1;", " endcase"));
 }
 
 #[test]
 fn deeply_nested_generate_blocks_are_reported_not_a_crash() {
     let n = 50_000;
-    assert_nesting_reported(format!(
+    let source = format!(
         "module m; genvar i; generate if (1) {}x{} endgenerate endmodule\nmodule n; endmodule\n",
         "begin ".repeat(n),
         " end".repeat(n)
-    ));
+    );
+    assert_nesting_reported(parse, source);
 }
 
 #[test]
@@ -5656,16 +5611,6 @@ fn subroutine_body_ports_can_follow_block_items() {
             assert!(!language.parse(&late).is_ok(), "{late}");
         }
     }
-}
-
-/// The delays of a tree, of nets, assignments, gates and statements.
-fn delays(parsed: &iapyx_syntax::Parse) -> Vec<String> {
-    parsed
-        .syntax()
-        .descendants()
-        .filter(|node| matches!(node.kind(), DELAY | DELAY_CONTROL))
-        .map(|node| node.text().to_string())
-        .collect()
 }
 
 /// Whether the last item of the module is `wire tail;`, read whole after an
