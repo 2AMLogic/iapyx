@@ -38978,6 +38978,14 @@ const NONMATCHING: &[(&str, &str)] = &[
     ("logic [4'h7:0] a", "logic [3:0] a"),
     ("int a[$:3]", "int a[]"),
     ("byte a[$:3]", "int a[$:3]"),
+    ("logic [2*4-1:0] a", "logic [0:7] a"),
+    ("int a[2+2]", "int a[0:2]"),
+    ("int a[-2:1]", "int a[0:3]"),
+    ("int a[string]", "int a[int]"),
+    ("int a[int]", "int a[int unsigned]"),
+    ("int a[*]", "int a[int]"),
+    ("int a[string][2]", "int a[string][3]"),
+    ("int a[4294967297:4294967297]", "int a[1:1]"),
 ];
 
 /// Pairs that match though they are written differently.
@@ -38995,9 +39003,16 @@ const MATCHING: &[(&str, &str)] = &[
     ("logic [4'h7:0] a", "logic [7:0] a"),
     ("int a[3'd4]", "int a[0:3]"),
     ("int a[$:3]", "int a[$]"),
+    ("logic [2*4-1:0] a", "logic [7:0] a"),
+    ("int a[2+2]", "int a[0:3]"),
+    ("int a[1-3:1]", "int a[-2:1]"),
+    ("int a[int]", "int a[bit signed [31:0]]"),
+    ("int a[string][2+2]", "int a[string][4]"),
+    ("int a[*]", "int a[*]"),
+    ("int a[$:W]", "int a[$]"),
     // `var` declares a new argument, `logic` when it writes no type.
     ("int b, logic a", "int b, var a"),
-    // A named type and a bound that is no literal are not read.
+    // A named type or bound needs its declaration scope.
     ("int a", "T a"),
     ("int a", "bit [W-1:0] a"),
 ];
@@ -39034,6 +39049,12 @@ fn a_built_in_argument_type_matches_the_prototype() {
             clean(&resolve(&format!("{prelude}{program}")));
         }
     }
+    // Reading the bound with the tool's default time unit would give 1.
+    clean(&resolve(
+        "module top; timeunit 1ps; timeprecision 1ps;\n\
+         class C; extern function void f(int a[int'(1ns)]); endclass\n\
+         function void C::f(int a[1000]); endfunction endmodule\n",
+    ));
 }
 
 #[test]
@@ -39104,6 +39125,15 @@ fn a_built_in_return_type_matches_the_prototype() {
         2,
         "f(",
         &["returns `int` where the method it overrides returns `void`".to_owned()],
+    );
+    one_error_at(
+        &overriding(
+            "virtual function logic [3*2-1:0] f(); return 0; endfunction",
+            "function logic [4:0] f(); return 0; endfunction",
+        ),
+        2,
+        "f(",
+        &["returns `logic [4:0]` where the method it overrides returns `logic [3*2-1:0]`".into()],
     );
     // A class return type may be a derived one, and is not compared.
     clean(&resolve(&overriding(

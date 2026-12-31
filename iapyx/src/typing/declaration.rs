@@ -950,14 +950,37 @@ impl Evaluator<'_> {
         }
     }
 
+    /// Direct decimal bounds use the full design index, as in elaboration.
+    /// Operators inside a bound keep their ordinary expression sizing.
+    fn dimension_bound(&mut self, expr: &SyntaxNode) -> Index {
+        if let Unwrapped::Node(node) = Self::unwrap(expr) {
+            if let Some(wide) = literal::decimal_index(&node) {
+                return Index::Known {
+                    number: wide.into(),
+                };
+            }
+        }
+        self.index(expr)
+    }
+
     /// The range of a `[msb:lsb]` dimension, which shall be constant.
     pub(crate) fn range_of(&mut self, dimension: &SyntaxNode) -> Option<Range> {
+        self.fixed_range(dimension, false)
+    }
+
+    /// Read a fixed dimension, including the `[size]` shorthand where allowed.
+    pub(crate) fn fixed_range(
+        &mut self,
+        dimension: &SyntaxNode,
+        allow_size: bool,
+    ) -> Option<Range> {
         let exprs: Vec<SyntaxNode> = ast::exprs(dimension).collect();
         let has_colon = dimension
             .children_with_tokens()
             .any(|element| element.kind() == SyntaxKind::COLON);
         match exprs.as_slice() {
-            [msb, lsb] if has_colon => match (self.index(msb), self.index(lsb)) {
+            [msb, lsb] if has_colon => match (self.dimension_bound(msb), self.dimension_bound(lsb))
+            {
                 (Index::Known { number: msb, .. }, Index::Known { number: lsb, .. }) => {
                     Some(Range::new(msb, lsb))
                 }
@@ -966,6 +989,17 @@ impl Evaluator<'_> {
                     self.diags.error(
                         dimension.text_range(),
                         "the bounds of a range shall be constant",
+                    );
+                    None
+                }
+            },
+            [size] if allow_size && !has_colon => match self.dimension_bound(size) {
+                Index::Known { number, .. } if number > 0 => Some(Range::new(0, number - 1)),
+                Index::Broken => None,
+                _ => {
+                    self.diags.error(
+                        dimension.text_range(),
+                        "the size of an array shall be a positive constant",
                     );
                     None
                 }
@@ -1017,26 +1051,12 @@ impl Evaluator<'_> {
             let index = self.assoc_index(index, dimension.syntax().text_range());
             return Some(ArrayDimension::Associative(Box::new(index)));
         }
-        if let Some(size) = dimension.size() {
-            if let Some(ty) = self.type_named_by(&size) {
-                let index = self.assoc_index(ty, dimension.syntax().text_range());
-                return Some(ArrayDimension::Associative(Box::new(index)));
-            }
-            return match self.index(&size) {
-                Index::Known { number, .. } if number > 0 => {
-                    Some(ArrayDimension::Fixed(Range::new(0, number - 1)))
-                }
-                Index::Broken => None,
-                _ => {
-                    self.diags.error(
-                        dimension.syntax().text_range(),
-                        "the size of an array shall be a positive constant",
-                    );
-                    None
-                }
-            };
+        if let Some(ty) = dimension.size().and_then(|size| self.type_named_by(&size)) {
+            let index = self.assoc_index(ty, dimension.syntax().text_range());
+            return Some(ArrayDimension::Associative(Box::new(index)));
         }
-        self.range_of(dimension.syntax()).map(ArrayDimension::Fixed)
+        self.fixed_range(dimension.syntax(), true)
+            .map(ArrayDimension::Fixed)
     }
 
     /// The index type of an associative array: the data type in brackets.

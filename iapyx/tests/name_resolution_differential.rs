@@ -21166,3 +21166,74 @@ fn built_in_method_types_are_matched_as_the_standard_matches_types() {
     ];
     check_with_verilator("built-in-method-types", programs);
 }
+
+/// IEEE 1800 §6.22.1, §7.4.2, §7.8 and §8.24. Fixed bounds and associative
+/// index types participate in the match of an external method's formal.
+#[test]
+fn array_dimensions_in_external_method_prototypes() {
+    let method = |prototype: &str, definition: &str| {
+        format!(
+            "module top; class C; extern function void f({prototype}); endclass\n\
+             function void C::f({definition}); endfunction\n\
+             initial begin C c; c = new; end endmodule\n"
+        )
+    };
+    let external = "External methods are not yet supported";
+    let mismatch = "PROTOTYPEMIS";
+    check_typed(
+        "external-method-dimensions",
+        &[
+            Typed {
+                name: "different_packed_bounds",
+                program: &method("logic [2*4-1:0] a", "logic [6:0] a"),
+                verilator: mismatch,
+                iverilog: external,
+                ours: &["argument `a` of type `logic [6:0]` where the prototype declares `logic [2*4-1:0]`"],
+            },
+            Typed {
+                name: "equivalent_size_and_range",
+                program: &method("int a[3+1]", "int a[0:3]"),
+                verilator: mismatch,
+                iverilog: external,
+                ours: &[],
+            },
+            Typed {
+                name: "different_bounds",
+                program: &method("int a[3+1]", "int a[0:2]"),
+                verilator: mismatch,
+                iverilog: external,
+                ours: &["argument `a` of type `int[0:2]` where the prototype declares `int[3+1]`"],
+            },
+            Typed {
+                name: "same_associative_index_type",
+                program: &method("int a[string]", "int a[string]"),
+                verilator: "",
+                iverilog: external,
+                ours: &[],
+            },
+            Typed {
+                name: "different_associative_index_types",
+                program: &method("int a[string]", "int a[int]"),
+                verilator: mismatch,
+                iverilog: external,
+                ours: &[
+                    "argument `a` of type `int[int]` where the prototype declares `int[string]`",
+                ],
+            },
+            Typed {
+                name: "wildcard_and_typed_index",
+                program: &method("int a[*]", "int a[int]"),
+                verilator: mismatch,
+                iverilog: "syntax error",
+                ours: &["argument `a` of type `int[int]` where the prototype declares `int[*]`"],
+            },
+            Typed {
+                name: "matching_associative_index_types",
+                program: &method("int a[int]", "int a[bit signed [31:0]]"),
+                verilator: mismatch,
+                iverilog: external,
+                ours: &[],
+            },
+        ],
+    );
+}
