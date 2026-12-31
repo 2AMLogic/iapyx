@@ -30694,6 +30694,83 @@ fn an_implicit_event_control_checks_only_its_controlled_statement() {
     }
 }
 
+#[test]
+fn a_wildcard_event_control_reads_inputs_inouts_and_output_indices() {
+    let top = |call: &str| {
+        format!(
+            "interface bus; logic ready; logic [1:0] data; endinterface\n\
+             module top; virtual bus vif; logic d;\n\
+             task transfer(output logic dst, input logic src, inout logic both); dst = src; endtask\n\
+             initial @* {call}\nendmodule\n"
+        )
+    };
+    clean(&resolve(&top("transfer(vif.data[0], d, d);")));
+    for call in [
+        "transfer(vif.data[0], vif.ready, d);",
+        "transfer(.src(d), .both(vif.ready), .dst(vif.data[0]));",
+        "transfer(.both(d), .dst(vif.data[vif.ready]), .src(d));",
+    ] {
+        one_error_at(
+            &top(call),
+            4,
+            "ready",
+            &[in_a_sensitivity_list("ready", "vif.ready")],
+        );
+    }
+
+    // A method called on a function result has the same copy-out semantics.
+    let program = with_virtual_bus(
+        "class Writer; function logic put(output logic dst); dst = 1; return 1; endfunction endclass\n\
+         Writer w; function Writer get(); return w; endfunction\n\
+         initial @* x = get().put(vif.d[vif.a]);",
+    );
+    one_error_at(&program, 4, "a]", &[in_a_sensitivity_list("a", "vif.a")]);
+}
+
+#[test]
+fn a_wildcard_event_control_uses_the_formal_at_each_call_site() {
+    // The upward task name can resolve to different tasks in each instance
+    // (§23.8). An input at either site puts the component in the list.
+    let program = |direction: &str| {
+        format!(
+            "interface bus; logic data; endinterface\n\
+             module writer; task t(output logic dst); endtask endmodule\n\
+             module peer; task t({direction} logic dst); endtask endmodule\n\
+             module child; virtual bus vif; initial @* s.t(vif.data); endmodule\n\
+             module a; writer s(); child c(); endmodule\n\
+             module b; peer s(); child c(); endmodule\n\
+             module top; a u(); b v(); endmodule\n"
+        )
+    };
+    clean(&resolve(&program("output")));
+    one_error_at(
+        &program("input"),
+        4,
+        "data",
+        &[in_a_sensitivity_list("data", "vif.data")],
+    );
+}
+
+#[test]
+fn a_wildcard_event_control_excludes_release_and_deassign_destinations() {
+    for operation in ["release", "deassign"] {
+        let top = |read: &str| {
+            format!(
+                "interface bus; logic data, ready; endinterface\n\
+                 module top; virtual bus vif; logic q, d;\n\
+                 initial @* begin q = {read}; {operation} vif.data; end\nendmodule\n"
+            )
+        };
+        clean(&resolve(&top("d")));
+        one_error_at(
+            &top("vif.ready"),
+            3,
+            "ready",
+            &[in_a_sensitivity_list("ready", "vif.ready")],
+        );
+    }
+}
+
 /// A module with a virtual interface `vif` and `body`, for the inferred
 /// sensitivity lists of `always_comb` and `always_latch`.
 fn with_virtual_bus(body: &str) -> String {

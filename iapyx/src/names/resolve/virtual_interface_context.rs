@@ -7,7 +7,7 @@
 
 mod written;
 
-pub(in crate::names) use written::InferredProcedure;
+pub(in crate::names) use written::SensitivityLists;
 
 /// A component reached through a virtual interface, and where it is named.
 pub(in crate::names) struct VirtualComponent {
@@ -26,9 +26,10 @@ use iapyx_syntax::syntax::SyntaxNode;
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::SyntaxKind;
 use iapyx_syntax::SyntaxKind::{
-    KW_always_comb, KW_always_latch, KW_assign, KW_force, ALWAYS, BLOCKING_ASSIGN, CONT_ASSIGN,
-    DECL_ITEM, EQ, EVENT_CONTROL, INITIAL, INSTANTIATION, LVALUE, NET_DECL, NONBLOCKING_ASSIGN,
-    PATH_EXPR, PORT_CONNECTION, PROCD_ASSIGN, SELECT, STMT, VAR_DECL, WAIT_STMT,
+    KW_always_comb, KW_always_latch, KW_assign, KW_force, ALWAYS, ARG_LIST, BLOCKING_ASSIGN, CALL,
+    CONT_ASSIGN, DECL_ITEM, EQ, EVENT_CONTROL, INITIAL, INSTANTIATION, LVALUE, MEMBER_EXPR,
+    NET_DECL, NONBLOCKING_ASSIGN, PATH_EXPR, PORT_CONNECTION, PROCD_ASSIGN, SELECT, STMT, VAR_DECL,
+    WAIT_STMT,
 };
 
 impl Builder {
@@ -145,8 +146,8 @@ impl Builder {
     ///
     /// The list of `@*` includes nets and variables the statement reads,
     /// as indicated by `signal`. It excludes reads confined to a `wait`
-    /// condition or an event control and write-only assignment targets.
-    /// Target indices are reads (§9.4.2.2).
+    /// condition or an event control. A destination, including an output
+    /// argument (§13.5.1), contributes the reads in its indices (§9.4.2.2).
     ///
     /// The list of `always_comb` and `always_latch` is moreover without what
     /// the procedure writes, anywhere in it or in a function it calls, and
@@ -164,8 +165,8 @@ impl Builder {
         let mut node = self.files[file].parse.syntax();
         // The innermost instantiation around the text.
         let mut instantiation = None;
-        // Whether an implicit list includes reads here, and whether this is
-        // the target an assignment writes without reading it.
+        // Whether an implicit list includes reads here, and whether this
+        // occurrence only designates a destination.
         let mut implicit = false;
         let mut target = false;
         // The `always_comb` or `always_latch` around the text, and the nodes
@@ -193,7 +194,12 @@ impl Builder {
                 // A compound assignment and `++` read their target; their
                 // operators are tokens other than a plain `=`.
                 (BLOCKING_ASSIGN, LVALUE) => target = has_token(&node, EQ),
-                (NONBLOCKING_ASSIGN, LVALUE) => target = true,
+                // The remaining procedural assignment forms release or
+                // deassign their destination without reading it (§10.6).
+                (NONBLOCKING_ASSIGN | PROCD_ASSIGN, LVALUE) => target = true,
+                (CALL | MEMBER_EXPR, ARG_LIST) if signal => {
+                    target = self.output_actual(file, &node, &child, range);
+                }
                 (_, SELECT) => target = false,
                 // The value of a net, not its dimensions before the `=`.
                 (NET_DECL, DECL_ITEM) | (VAR_DECL, DECL_ITEM)

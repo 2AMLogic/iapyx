@@ -15965,6 +15965,38 @@ fn virtual_interfaces_agree_with_verilator() {
 }
 
 #[test]
+fn wildcard_controls_exclude_procedural_destinations() {
+    let top = |control: &str, input: &str| {
+        format!(
+            "interface bus; logic data, ready; endinterface\n\
+             module top; bus b(); virtual bus vif = b; logic d;\n\
+             task transfer(output logic dst, input logic src); dst = src; endtask\n\
+             {control} @* begin transfer(.src({input}), .dst(vif.data));\n\
+               release vif.data; deassign vif.data; end\nendmodule\n"
+        )
+    };
+    check_typed(
+        "wildcard-destinations",
+        &[
+            Typed {
+                name: "only_the_input_is_read",
+                program: &top("initial", "vif.ready"),
+                verilator: "Unsupported: Event control with implicit sensitivity (@*) in this context",
+                iverilog: "syntax error",
+                ours: &["`ready` is reached through a virtual interface, whose components shall not be used in a sensitivity list (§25.9) (vif.ready)"],
+            },
+            Typed {
+                name: "all_virtual_components_are_destinations",
+                program: &top("always", "d"),
+                verilator: "",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+        ],
+    );
+}
+
+#[test]
 fn virtual_interface_disagreements_with_verilator_follow_the_standard() {
     // A virtual interface shall not be used as an interface item or as a
     // member of a union (§25.9), which Verilator 5.054 accepts. An alias of
