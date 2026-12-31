@@ -10701,10 +10701,15 @@ fn a_const_ref_argument_is_read_and_not_written_as_verilator_reads_it() {
         ("$swrite(n, \"a\");", "v", true),
         ("void'($sscanf(\"1\", \"%d\", n));", "v", true),
         ("show(n);", "P", true),
+        ("show(n);", "u.v", false),
+        ("show(n);", "u.P", true),
+        ("show(n);", "b", true),
     ];
     for (index, (statement, actual, refused)) in cases.iter().enumerate() {
         let program = format!(
-            "module top;\n  parameter P = 1;\n  int v;\n  task automatic r(ref int a);\n  \
+            "module child;\n  parameter int P = 1;\n  int v;\nendmodule\n\
+             module top;\n  parameter P = 1;\n  child u();\n  int v;\n  byte b;\n  \
+             task automatic r(ref int a);\n  \
              endtask\n  task automatic show(const ref int a);\n  endtask\n  \
              task automatic t(const ref int n);\n    {statement}\n  endtask\n  \
              initial t({actual});\nendmodule\n"

@@ -50558,6 +50558,99 @@ fn a_parameter_is_no_actual_of_a_ref_argument() {
     }
 }
 
+/// A name of a body declaration inherits `const` with the direction of the
+/// name before it (IEEE 1800 §13.5.2).
+#[test]
+fn every_name_of_a_const_ref_body_declaration_is_read_only() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int v;\n",
+        "  task automatic t;\n",
+        "    const ref int x, y;\n",
+        "    y = 42;\n",
+        "  endtask\n",
+        "  initial t(v, v);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        errors_of(&found),
+        ["top.sv:5:5: `y` is a `const ref` argument and cannot be written"],
+        "{}",
+        found.render()
+    );
+}
+
+/// A bound that names what the body declares is read later, where `const` is
+/// still a part of the direction.
+#[test]
+fn a_const_ref_body_port_bounded_by_a_body_declaration_is_read() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  logic [2:0] v;\n",
+        "  task automatic t;\n",
+        "    localparam int W = 3;\n",
+        "    const ref logic [W-1:0] n;\n",
+        "    $display(n);\n",
+        "  endtask\n",
+        "  initial t(v);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+/// The actual of a `ref` argument, hierarchical or not, is a variable of an
+/// equivalent type (IEEE 1800 §13.5.2, §6.22.2).
+#[test]
+fn a_ref_actual_is_a_variable_of_an_equivalent_type() {
+    for direction in ["ref", "const ref"] {
+        for (formal, actual, refused) in [
+            ("int", "v", false),
+            ("int", "u.v", false),
+            ("int", "u.P", true),
+            ("int", "b", true),
+            ("int", "u.b", true),
+            ("logic", "w", true),
+            ("logic", "u.w", true),
+        ] {
+            let found = systemverilog(&format!(
+                "module child;\n  parameter int P = 1;\n  int v;\n  byte b;\n  wire w;\n\
+                 endmodule\nmodule top;\n  child u();\n  int v;\n  byte b;\n  wire w;\n  \
+                 task automatic t({direction} {formal} x);\n  endtask\n  \
+                 initial t({actual});\nendmodule\n"
+            ));
+            assert_eq!(
+                !errors_of(&found).is_empty(),
+                refused,
+                "{direction} {formal} with `{actual}`: {}",
+                found.render()
+            );
+        }
+    }
+}
+
+/// `$countdrivers` writes each argument after its net, and the standard
+/// distribution functions alone write their seed.
+#[test]
+fn a_system_call_writes_a_const_ref_argument_at_its_output_positions() {
+    for (statement, refused) in [
+        ("void'($countdrivers(w, n));", true),
+        ("void'($countdrivers(w, f, n));", true),
+        ("void'($dist_uniform(n, 0, 1));", true),
+        ("void'($dist_observe(n));", false),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  wire w;\n  int v;\n  task automatic t(const ref int n);\n    \
+             int f;\n    {statement}\n  endtask\n  initial t(v);\nendmodule\n"
+        ));
+        assert_eq!(
+            !errors_of(&found).is_empty(),
+            refused,
+            "{statement}: {}",
+            found.render()
+        );
+    }
+}
+
 #[test]
 fn deferred_select_errors_point_to_the_written_bracket_in_its_source_file() {
     let top = "module top; leaf u(); endmodule";

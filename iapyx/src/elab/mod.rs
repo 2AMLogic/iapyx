@@ -2173,15 +2173,6 @@ impl Elaborator<'_> {
         }
     }
 
-    /// Whether an expression names a parameter or a specparam, which is no
-    /// variable.
-    fn names_constant(&self, expr: ExprId) -> bool {
-        matches!(self.design().expr(expr).kind, ExprKind::Ref(id) if matches!(
-            self.design().object(id).kind,
-            ObjKind::Param { .. } | ObjKind::Specparam { .. }
-        ))
-    }
-
     /// Follow the bases of nested selects, leaving their index expressions alone.
     fn select_base(&self, mut expr: ExprId) -> ExprId {
         while let ExprKind::Select { base, .. } = self.design().expr(expr).kind {

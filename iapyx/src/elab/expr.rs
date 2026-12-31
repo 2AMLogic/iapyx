@@ -1369,7 +1369,12 @@ fn writes_argument(name: &str, position: usize) -> bool {
         "ferror" | "readmemb" | "readmemh" => position == 1,
         "fscanf" | "sscanf" => position >= 2,
         "random" => position == 0,
-        _ => name.starts_with("dist_") && position == 0,
+        // The net is read, and each argument after it is written
+        // (IEEE 1364-2005 §17.11.1).
+        "countdrivers" => position >= 1,
+        "dist_chi_square" | "dist_erlang" | "dist_exponential" | "dist_normal" | "dist_poisson"
+        | "dist_t" | "dist_uniform" => position == 0,
+        _ => false,
     }
 }
 
