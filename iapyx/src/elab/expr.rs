@@ -1307,9 +1307,16 @@ impl Elaborator<'_> {
         } else {
             source.map(Typed::Known)
         };
-        if matches!(target, Typed::Awaited(_)) || matches!(source, Some(Typed::Awaited(_))) {
+        let retype = match source {
+            None => self.retype_later(ctx, rhs, value),
+            Some(_) => None,
+        };
+        if matches!(target, Typed::Awaited(_))
+            || matches!(source, Some(Typed::Awaited(_)))
+            || retype.is_some()
+        {
             let braces = self.is_concatenation(rhs);
-            self.check_assignment_later(ctx, target, source, braces, value);
+            self.check_assignment_later(ctx, target, source, braces, value, retype);
         } else if let Some(source) = source {
             self.compare_assigned(&target, &source, loc, value.text());
         }
@@ -1444,6 +1451,9 @@ impl Elaborator<'_> {
                             joined = Typed::Known(DataType::String);
                         }
                         Some(Typed::Awaited(_)) => return Some(Typed::Awaited(expr)),
+                        // Nothing says what a name that leads nowhere would
+                        // have made the braces.
+                        None | Some(Typed::Unknown) => return Some(Typed::Unknown),
                         // Braces around any other operand stay packed, so
                         // that the value is still queried and compared.
                         Some(Typed::Known(ty)) if ty.is_aggregate() => {

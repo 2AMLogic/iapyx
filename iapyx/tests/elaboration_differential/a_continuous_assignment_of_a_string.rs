@@ -5,6 +5,7 @@ fn module(packed_kind: &str, statement: &str) -> String {
     format!(
         "module child;
   string s;
+  int v;
   wire [7:0] p;
 endmodule
 module top;
@@ -49,7 +50,10 @@ fn a_string_assigned_to_a_packed_net_is_refused() {
     let work = Scratch::new("iapyx-elab", "continuous-string-assignment");
     let format = "$sformatf(\"%0d\", v)";
     let mut cases = Vec::new();
-    for value in ["s", format, "u.s"] {
+    // A name of a child inside the value resolves after the assignment is
+    // lowered.
+    let child_format = "$sformatf(\"%0d\", u.v)";
+    for value in ["s", format, "u.s", child_format, "{u.s}", "{2{u.s}}"] {
         cases.push((format!("assign w = {value};"), value));
         cases.push((format!("wire [23:0] n = {value};"), value));
     }
@@ -165,6 +169,27 @@ fn braces_around_an_unpacked_destination_keep_the_errors_of_the_value() {
                 reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
             assert!(!accepted, "{simulator} {version}: {assignment}: {stderr}");
         }
+    }
+}
+
+/// A name that leads nowhere is the one error: nothing is known of the type
+/// it would have given the braces around it, or the value.
+#[test]
+fn a_missing_hierarchical_name_is_reported_alone() {
+    for statement in [
+        "assign {u.missing} = s;",
+        "initial {u.missing} = s;",
+        "assign {dst, u.missing} = s;",
+        "assign w = {u.missing};",
+        "wire [23:0] n = $sformatf(\"%0d\", u.missing);",
+    ] {
+        let source = module("wire", statement);
+        let parsed = Language::SystemVerilog.parse(&source);
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        let [diagnostic] = &found.diagnostics[..] else {
+            panic!("{statement}: {}", found.render());
+        };
+        assert_ne!(diagnostic.code, Code::Assignment, "{statement}");
     }
 }
 
