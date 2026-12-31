@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| A conditional changes which instance of `bank` occupies `g.b`. Both alternatives instantiate the same module. In the selected instance, `I=1` and `defparam u[I].P=7`. | In both languages, prints 0 for `u[0].P` and 7 for `u[1].P`. | Rejects the indexed target as unsupported. | Matches Icarus in both languages. | IEEE 1364-2005 §12.2.1 and IEEE 1800 §23.10.2, §23.10.4. The target index is a constant expression in the instance containing the statement. The regression is `tests/elaboration_differential/generated_defparams.rs::a_replacement_instance_evaluates_its_own_defparam_target_index`. |
