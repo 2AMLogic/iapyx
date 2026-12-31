@@ -6,7 +6,7 @@ use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxNode};
 
 use super::build::Builder;
-use super::resolve::{source_loc, PatternField, PatternValue};
+use super::resolve::{source_loc, PatternField, PatternValues};
 use super::{path, FileId, ScopeId, ScopeKind, SymbolKind};
 
 type ScopedNode = (ScopeId, SyntaxNode);
@@ -14,18 +14,12 @@ type ScopedNode = (ScopeId, SyntaxNode);
 /// One step of a match, in the order the walks take them.
 pub(super) enum Step {
     Read(ScopedNode),
+    /// Read the selector once and keep its receivers for the following patterns.
+    Selector(ScopedNode),
     /// Give the variables of a pattern the types of the parts of the matched
     /// value. It follows the reading of that value and precedes every use of
     /// the variables. Only reference resolution takes this step.
-    Bind(PatternBinding),
-}
-
-pub(super) struct PatternBinding {
-    value: SyntaxNode,
-    pattern: SyntaxNode,
-    scope: ScopeId,
-    /// Where the matched value is written, outside the bindings it gives.
-    written_in: ScopeId,
+    Bind(ScopeId, SyntaxNode),
 }
 
 /// Most children share their parent's scope. A match instead visits its
@@ -60,26 +54,22 @@ impl Builder {
         let mut reads = Vec::new();
         match node.kind() {
             CASE_STMT if CaseStmt::from_syntax(node.clone()).is_matches() => {
-                let mut selector = None;
+                let mut has_selector = false;
                 for child in node.children() {
                     if child.kind() == CASE_ITEM {
                         let mut arm = child.children();
                         if let Some(pattern) = arm.next() {
-                            let inner = self.match_pattern(
-                                scope,
-                                file,
-                                selector.clone(),
-                                pattern,
-                                &mut reads,
-                            );
+                            let inner = self.match_pattern(scope, file, pattern, &mut reads);
                             reads.extend(arm.map(|node| Step::Read((inner, node))));
                         }
                     } else {
                         // The selector and the default have no bindings.
-                        if child.kind() != ATTRIBUTE {
-                            selector.get_or_insert_with(|| child.clone());
+                        if !has_selector && child.kind() != ATTRIBUTE {
+                            has_selector = true;
+                            reads.push(Step::Selector((scope, child)));
+                        } else {
+                            reads.push(Step::Read((scope, child)));
                         }
-                        reads.push(Step::Read((scope, child)));
                     }
                 }
             }
@@ -121,9 +111,9 @@ impl Builder {
         let mut terms = node.children();
         if node.kind() == MATCHES_EXPR {
             let operand = terms.next();
-            reads.extend(operand.clone().map(|node| Step::Read((scope, node))));
+            reads.extend(operand.map(|node| Step::Selector((scope, node))));
             if let Some(pattern) = terms.next() {
-                scope = self.match_pattern(scope, file, operand, pattern, reads);
+                scope = self.match_pattern(scope, file, pattern, reads);
             }
         }
         for term in terms {
@@ -142,7 +132,6 @@ impl Builder {
         &mut self,
         scope: ScopeId,
         file: FileId,
-        value: Option<SyntaxNode>,
         pattern: SyntaxNode,
         reads: &mut Vec<Step>,
     ) -> ScopeId {
@@ -165,25 +154,22 @@ impl Builder {
                 inner
             }
         };
-        reads.extend(value.map(|value| {
-            Step::Bind(PatternBinding {
-                value,
-                pattern,
-                scope: inner,
-                written_in: scope,
-            })
-        }));
+        reads.push(Step::Bind(inner, pattern));
         inner
     }
 
     /// Type the variables of a pattern from the value it matches, which has
     /// been read. A variable whose type is not determined here has an unknown
     /// type, so that no member of it is reported missing.
-    pub(super) fn bind_pattern_types(&mut self, file: FileId, binding: PatternBinding) {
-        let source = self.pattern_value(binding.written_in, file, binding.value);
-        for (name, ty) in self.pattern_bindings(binding.pattern, source, binding.scope, |_| {}) {
-            if let Some(&variable) = path::identifier(&name)
-                .and_then(|name| self.scopes[binding.scope].symbols.get(&name))
+    pub(super) fn bind_pattern_types(
+        &mut self,
+        scope: ScopeId,
+        pattern: SyntaxNode,
+        source: Option<PatternValues>,
+    ) {
+        for (name, ty) in self.pattern_bindings(pattern, source, scope, |_| {}) {
+            if let Some(&variable) =
+                path::identifier(&name).and_then(|name| self.scopes[scope].symbols.get(&name))
             {
                 self.bind_pattern_variable(variable, ty);
             }
@@ -196,10 +182,10 @@ impl Builder {
     fn pattern_bindings(
         &self,
         node: SyntaxNode,
-        source: Option<PatternValue>,
+        source: Option<PatternValues>,
         scope: ScopeId,
         mut constant: impl FnMut(SyntaxNode),
-    ) -> Vec<(SyntaxNode, Option<PatternValue>)> {
+    ) -> Vec<(SyntaxNode, Option<PatternValues>)> {
         let mut names = Vec::new();
         let mut pending = vec![(node, source)];
         while let Some((node, source)) = pending.pop() {

@@ -580,6 +580,137 @@ endmodule",
 }
 
 #[test]
+fn pattern_members_follow_the_matched_value_in_each_module_instance() {
+    for instances in [
+        "mid #(rec_t) good(); mid bad();",
+        "mid bad(); mid #(rec_t) good();",
+    ] {
+        let design = resolve(&format!(
+            "typedef struct packed {{ int field; }} rec_t;
+module leaf #(type T = int); T data; endmodule
+module mid #(type T = int);
+  leaf #(T) u();
+  int r;
+  initial if (u.data matches .x) r = x.field;
+endmodule
+module top; {instances} endmodule"
+        ));
+        one_error(
+            &design,
+            &[
+                "`x` is a variable and has no member `field`",
+                "in the instance `top.bad`",
+            ],
+        );
+        let sites = &reference(&design, "x.field").sites;
+        assert_eq!(sites.len(), 2);
+        let field = Target::Member(members_of(&design, "rec_t")["field"]);
+        for (name, expected) in [("top.good", Some(field)), ("top.bad", None)] {
+            let instance = instance_at(&design, name);
+            assert!(
+                sites
+                    .iter()
+                    .any(|site| site.instance == instance && site.target == expected),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_pattern_in_a_module_local_class_keeps_the_class_type_parameter() {
+    let design = resolve(
+        "typedef struct packed { int field; } rec_t;
+module mid #(type M = int);
+  class box #(type C = int);
+    C data;
+    function int f();
+      if (data matches .x) return x.field;
+      return data.field;
+    endfunction
+  endclass
+  box #(rec_t) b;
+  int r;
+  initial r = b.f();
+endmodule
+module top;
+  mid #(rec_t) a(); mid #(int) b();
+endmodule",
+    );
+    clean(&design);
+    let field = Target::Member(members_of(&design, "rec_t")["field"]);
+    assert_eq!(target(&design, "x.field"), field);
+    assert_eq!(target(&design, "data.field"), field);
+}
+
+#[test]
+fn pattern_members_follow_different_declarations_in_the_enclosing_instances() {
+    let design = resolve(
+        "typedef struct packed { int field; } rec_t;
+module records; rec_t data; endmodule
+module integers; int data; endmodule
+module reader;
+  int r;
+  initial if (u.data matches .x &&& x matches .y) r = y.field;
+endmodule
+module good; records u(); reader w(); endmodule
+module bad; integers u(); reader w(); endmodule
+module top; good g(); bad b(); endmodule",
+    );
+    one_error(
+        &design,
+        &["`y` is a variable and has no member `field`", "top.b.w"],
+    );
+    let sites = &reference(&design, "y.field").sites;
+    let field = Target::Member(members_of(&design, "rec_t")["field"]);
+    assert!(sites
+        .iter()
+        .any(|s| s.instance == instance_at(&design, "top.g.w") && s.target == Some(field)));
+    assert!(sites
+        .iter()
+        .any(|s| s.instance == instance_at(&design, "top.b.w") && s.target.is_none()));
+}
+
+#[test]
+fn pattern_variables_bound_to_iterator_indices_keep_the_key_type() {
+    let design = resolve(
+        "module top;
+  typedef struct packed { int field; } key_t;
+  int a[key_t], q[$];
+  initial q = a.find(i) with
+    ((i.index matches .k &&& k.field == i.index.field ? k.absent : 0));
+  initial q = a.find(i) with ((i.index() matches .called &&& called.field > 0 ? 1 : 0));
+  initial q = a.find(i) with (((i).index matches .paren &&& paren.field > 0 ? 1 : 0));
+endmodule",
+    );
+    one_error(&design, &["`k` is a variable and has no member `absent`"]);
+    let field = target(&design, "i.index.field");
+    for read in ["k.field", "called.field", "paren.field"] {
+        assert_eq!(target(&design, read), field);
+    }
+    assert_eq!(reference(&design, "k.absent").target, None);
+}
+
+#[test]
+fn an_iterator_index_pattern_uses_the_specialized_key_type() {
+    let design = resolve(
+        "typedef struct packed { int field; } key_t;
+class lookup #(type K = int);
+  int a[K], q[$];
+  function void run();
+    q = a.find(i) with ((i.index matches .k &&& k.field > 0 ? 1 : 0));
+  endfunction
+endclass
+module top; lookup #(key_t) t; initial t.run(); endmodule",
+    );
+    clean(&design);
+    assert_eq!(
+        target(&design, "k.field"),
+        Target::Member(members_of(&design, "key_t")["field"])
+    );
+}
+
+#[test]
 fn pattern_variables_preserve_builtin_and_unknown_types_across_matches() {
     let design = resolve(
         "module top;

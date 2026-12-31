@@ -1488,7 +1488,12 @@ impl Builder {
         let receiver = selected.as_ref().unwrap_or(enclosing);
         let ty = match &member.cast_type {
             Some(ty) => self.cast_type_members(ty, receiver, member.selects.index_dimension),
-            None => self.value_members(member.handle, receiver, member.selects.index_dimension),
+            None => self.value_members(
+                member.handle,
+                receiver,
+                member.selects.index_dimension,
+                None,
+            ),
         };
         let class = ty
             .scope
@@ -1957,9 +1962,6 @@ impl Builder {
         receivers: Vec<ResultReceiver>,
         scope: ScopeId,
     ) -> Vec<ResultReceiver> {
-        let Some(plan) = &self.plan else {
-            return receivers;
-        };
         let mut results = Vec::new();
         let mut cache = HashMap::new();
         for receiver in receivers {
@@ -1971,22 +1973,27 @@ impl Builder {
                 }
             };
             let declared = self.scope_outside_classes(self.symbols[symbol].scope);
-            if !self
-                .element_of(declared)
-                .is_some_and(|el| self.modules_with_type_parameters.contains(&el))
-            {
+            let plan = self.plan.as_ref().filter(|_| {
+                self.element_of(declared)
+                    .is_some_and(|el| self.modules_with_type_parameters.contains(&el))
+            });
+            // A pattern that matched an upward name or an interface can
+            // vary by instance even in a module without type parameters.
+            if plan.is_none() && !self.pattern_varies_by_instance(symbol) {
                 results.push(receiver);
                 continue;
             }
             let reading = receiver.site.map(|site| site.instance);
             let owner = receiver.callee_instance;
             for &instance in self.reference_sites(scope, &reading) {
-                let mut contexts = self.site_parameter_bindings(
-                    plan,
-                    declared,
-                    owner.unwrap_or(instance),
-                    &mut cache,
-                );
+                let mut contexts = plan.map_or_else(Vec::new, |plan| {
+                    self.site_parameter_bindings(
+                        plan,
+                        declared,
+                        owner.unwrap_or(instance),
+                        &mut cache,
+                    )
+                });
                 // A bound instance can lack an elaboration plan. Keep its
                 // receiver so the source declaration still supplies defaults.
                 if contexts.is_empty() {

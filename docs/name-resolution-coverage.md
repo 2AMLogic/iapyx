@@ -803,7 +803,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Each non-default arm of a pattern-matching `case`, `casez` or `casex` has its own scope. The arm's `&&&` guard and statement can use the variables its pattern binds. A nested block can declare its own names.
 - In an `if` or conditional expression, each successful `matches` term brings its pattern variables into scope for subsequent `&&&` terms and the true branch. The false branch and the next statement use the enclosing scope.
 - Structure and tagged patterns bind variables recursively. A constant expression in a pattern is read where the match is written.
-- A pattern variable has the members of the part of the matched value it binds. For a variable or field, lookup uses the receiver's type arguments and the dimensions left after selection. An element index consumes a dimension and a slice keeps it. Selecting bits of a packed element leaves no fields.
+- A pattern variable has the members of the part of the matched value it binds. For a variable or field, each instance uses the type arguments of its receiver and the dimensions left after selection. A match on an associative-array iterator's `index` binds a value of the key type. An element index consumes a dimension and a slice keeps it. Selecting bits of a packed element leaves no fields.
 - A pattern variable hides an array method iterator, a crossed coverpoint or a coverpoint bin's `item` of the same name. Other names in the filter keep their enclosing bindings.
 
 **What is not resolved**
@@ -830,6 +830,11 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::pattern_variables_distinguish_packed_slices_from_bit_selects`
 - `tests/name_resolution.rs::pattern_variables_in_a_generic_class_use_the_instantiated_type`
 - `tests/name_resolution.rs::pattern_variables_keep_the_specialization_of_their_receiver`
+- `tests/name_resolution.rs::pattern_members_follow_the_matched_value_in_each_module_instance`
+- `tests/name_resolution.rs::a_pattern_in_a_module_local_class_keeps_the_class_type_parameter`
+- `tests/name_resolution.rs::pattern_members_follow_different_declarations_in_the_enclosing_instances`
+- `tests/name_resolution.rs::pattern_variables_bound_to_iterator_indices_keep_the_key_type`
+- `tests/name_resolution.rs::an_iterator_index_pattern_uses_the_specialized_key_type`
 - `tests/name_resolution.rs::pattern_variables_preserve_builtin_and_unknown_types_across_matches`
 - `tests/name_resolution.rs::pattern_scopes_in_cross_filters_preserve_and_shadow_coverpoints`
 - `tests/name_resolution.rs::a_pattern_variable_hides_the_candidate_in_a_coverpoint_filter`

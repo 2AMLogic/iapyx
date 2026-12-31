@@ -501,6 +501,10 @@ struct ClosedLabel {
 /// and the selects the receiver already applies.
 type Receiver = (String, Vec<ResultReceiver>, Option<Use>, ReceiverSelects);
 
+/// The receivers a name reached, the last name (possibly held for
+/// specialization), and the selections already applied to its value.
+type SelectedReceivers = (Vec<ResultReceiver>, Option<Use>, ReceiverSelects);
+
 impl ResultReceiver {
     fn callee(id: SymbolId, bindings: ClassBindings) -> Self {
         Self {
@@ -525,7 +529,7 @@ fn index_count(kind: &str, name: &str, rank: usize, found: usize, text: &str) ->
 }
 
 /// The selects written on a receiver before a member of it is read.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 struct ReceiverSelects {
     /// For an iterator's `index`, the array dimension whose key is read.
     /// Subsequent selects apply to the key itself.
@@ -576,6 +580,19 @@ impl ReceiverSelects {
         self.written.push_str(&compact(select));
     }
 
+    /// Apply another receiver's selections to an already selected value.
+    /// An iterator key is a new value whose dimension is counted on the array.
+    fn append(&mut self, next: &Self) {
+        if let Some(dimension) = next.index_dimension {
+            self.index_dimension = Some(self.indices + dimension);
+            self.indices = 0;
+            self.ranges.clear();
+        }
+        self.ranges
+            .extend(next.ranges.iter().map(|before| self.indices + before));
+        self.indices += next.indices;
+    }
+
     /// The key queried by `index` immediately after the iterator itself.
     fn iterator_index(&self, member: &str) -> Option<usize> {
         self.iterator_dimension.filter(|_| member == "index")
@@ -595,6 +612,14 @@ struct ResultTail {
     /// only tell what it resolves to. The steps after them are a chain that
     /// follows the path, each recorded as a chain's are.
     dotted: usize,
+}
+
+impl ResultTail {
+    fn ends_at(&self, file: FileId, last: Use) -> bool {
+        self.steps
+            .last()
+            .is_some_and(|step| Use::at(file, &step.segment.node) == last)
+    }
 }
 
 #[derive(Clone)]
@@ -678,10 +703,50 @@ pub(super) struct InlineConstraint {
     listed: Option<Vec<String>>,
 }
 
+/// The source of a pattern binding can differ between the instances reading
+/// the same expression. A missing entry means the selector did not resolve there.
+#[derive(Clone)]
+pub(super) enum PatternValues {
+    Shared(PatternValue),
+    ByInstance(BTreeMap<InstanceId, PatternValue>),
+}
+
+impl PatternValues {
+    fn at(&self, site: Option<InstanceId>) -> Option<&PatternValue> {
+        match self {
+            Self::Shared(value) => Some(value),
+            Self::ByInstance(values) => values.get(&site?),
+        }
+    }
+
+    fn select(&mut self, selects: &ReceiverSelects) {
+        match self {
+            Self::Shared(value) => value.selects.append(selects),
+            Self::ByInstance(values) => {
+                for value in values.values_mut() {
+                    value.selects.append(selects);
+                }
+            }
+        }
+    }
+
+    fn project(&self, mut f: impl FnMut(&PatternValue) -> Option<PatternValue>) -> Option<Self> {
+        match self {
+            Self::Shared(value) => f(value).map(Self::Shared),
+            Self::ByInstance(values) => Some(Self::ByInstance(
+                values
+                    .iter()
+                    .filter_map(|(&site, value)| Some((site, f(value)?)))
+                    .collect(),
+            )),
+        }
+    }
+}
+
 /// A pattern variable binds a value with its receiver's type arguments and
 /// selections. Keep the declaration so lookup can still specialize a type
 /// parameter and recognize a built-in type written directly on the variable.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct PatternValue {
     declaration: SymbolId,
     bindings: ClassBindings,
@@ -694,7 +759,7 @@ pub(super) struct PatternValue {
 }
 
 /// A part of a structure or tagged union that a subpattern matches.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) enum PatternField {
     Named(String),
     Position(usize),
@@ -2447,6 +2512,7 @@ pub(super) const MAX_WALK_DEPTH: usize = 256;
 
 /// The children still to read and how to interpret a nested generate item.
 struct Level {
+    selector: Option<Box<PatternValues>>,
     conditional: bool,
     children: super::patterns::ScopedChildren,
 }
@@ -8933,6 +8999,7 @@ impl Builder {
             self.index_lexical_scope(inner);
         }
         pending.push(Level {
+            selector: None,
             conditional: Self::is_generate_conditional(node),
             children,
         });
@@ -8998,14 +9065,28 @@ impl Builder {
             };
             let conditional = level.conditional;
             match step {
-                Step::Read((scope, child)) => {
+                Step::Selector((scope, node)) if self.wildcard_uses.is_none() => {
+                    let mut value = enclosed(node.clone());
+                    while let Some(operand) = constant_cast_operand(&value) {
+                        value = operand;
+                    }
+                    if matches!(value.kind(), PATH_EXPR | MEMBER_EXPR | SELECT_EXPR | CALL) {
+                        level.selector = self
+                            .read_pattern_selector(scope, file, &value)
+                            .map(Box::new);
+                    } else {
+                        level.selector = None;
+                        self.read_child(scope, file, conditional, node, pending);
+                    }
+                }
+                Step::Read((scope, child)) | Step::Selector((scope, child)) => {
                     self.read_child(scope, file, conditional, child, pending);
                 }
                 // The wildcard pass only records the names used.
-                Step::Bind(binding) if self.wildcard_uses.is_none() => {
-                    self.bind_pattern_types(file, binding);
+                Step::Bind(scope, pattern) if self.wildcard_uses.is_none() => {
+                    self.bind_pattern_types(scope, pattern, level.selector.as_deref().cloned());
                 }
-                Step::Bind(_) => {}
+                Step::Bind(..) => {}
             }
         }
     }
@@ -9069,7 +9150,9 @@ impl Builder {
                 }
             }
             // A member following a call, parentheses or a cast (IEEE 1800 A.8.1).
-            MEMBER_EXPR => self.result_member(scope, file, &child),
+            MEMBER_EXPR => {
+                self.result_member(scope, file, &child);
+            }
             CALL => {
                 self.read_call(scope, file, &child);
             }
@@ -9605,7 +9688,12 @@ impl Builder {
     /// call outward without one stack frame per link. If the call names no
     /// function of the design, the result type is unknown and its members
     /// are not read.
-    fn result_member(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
+    fn result_member(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+    ) -> SelectedReceivers {
         // Each member of the chain, outermost first, with the nodes that
         // follow its receiver in it and the text of all that follows; a
         // select of a result holds its indices there.
@@ -9742,6 +9830,10 @@ impl Builder {
                 receiver.qualifier.get_or_insert_with(HandlePath::default);
             }
         }
+        let last = steps
+            .last()
+            .map(|step| Use::at(file, &step.segment.node))
+            .or(deferred);
         let tail = ResultTail {
             text,
             steps,
@@ -9760,7 +9852,7 @@ impl Builder {
             });
             if let Some(held) = held {
                 held.tail = Some(tail);
-                return;
+                return (Vec::new(), last, selects);
             }
         }
         let held = match deferred {
@@ -9768,30 +9860,24 @@ impl Builder {
             Some(at) => self.held_ending_at(&at).map(|held| (held, true)),
             None => None,
         };
-        match held {
-            Some((at, false)) => {
+        let receivers = match held {
+            Some((at, extend)) => {
                 if let Some(member) = self.dependent_members.get_mut(&at) {
-                    member.tail = Some(tail);
+                    // Preserve the dotted steps between the held member and
+                    // the expression suffix that continues the same path.
+                    match (&mut member.tail, extend) {
+                        (Some(prefix), true) => {
+                            prefix.text = tail.text;
+                            prefix.steps.extend(tail.steps);
+                        }
+                        _ => member.tail = Some(tail),
+                    }
                 }
+                Vec::new()
             }
-            // The chain follows a name a held member of its path leads to:
-            // it is read after that member in each specialization, as the
-            // names before it are.
-            Some((at, true)) => {
-                let Some(member) = self.dependent_members.get_mut(&at) else {
-                    return;
-                };
-                let Some(held) = member.tail.as_mut() else {
-                    member.tail = Some(tail);
-                    return;
-                };
-                held.text = tail.text;
-                held.steps.extend(tail.steps);
-            }
-            None => {
-                self.read_result_steps(scope, file, receivers, tail);
-            }
-        }
+            None => self.read_result_steps(scope, file, receivers, tail).1,
+        };
+        (receivers, last, selects)
     }
 
     /// The member a dotted path held for the specializations of a generic
@@ -9802,13 +9888,7 @@ impl Builder {
             member
                 .tail
                 .as_ref()
-                .filter(|tail| {
-                    tail.dotted > 0
-                        && tail
-                            .steps
-                            .last()
-                            .is_some_and(|step| &Use::at(member.file, &step.segment.node) == last)
-                })
+                .filter(|tail| tail.dotted > 0 && tail.ends_at(member.file, *last))
                 .map(|_| *at)
         })
     }
@@ -9935,18 +10015,31 @@ impl Builder {
         written: &str,
         chain: &SyntaxNode,
     ) -> Receiver {
+        let (receivers, last, selects) = self.read_named_value(scope, file, path, chain);
+        let receivers = if last.is_some() {
+            self.module_result_receivers(receivers, scope)
+        } else {
+            receivers
+        };
+        (written.to_owned(), receivers, last, selects)
+    }
+
+    /// The declaration and arguments reached by the name, before a member
+    /// or pattern use supplies its own enclosing specialization.
+    fn read_named_value(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        path: &SyntaxNode,
+        chain: &SyntaxNode,
+    ) -> SelectedReceivers {
         let mut receivers = self.reference(scope, file, path.clone(), PathUse::Receiver, None);
         let parsed = path::parse(path);
         let Some(last) = parsed.segments.last() else {
-            return (
-                written.to_owned(),
-                receivers,
-                None,
-                ReceiverSelects::default(),
-            );
+            return (receivers, None, ReceiverSelects::default());
         };
         if let Some((receivers, selects)) = self.iterator_receiver(scope, file, path, &parsed) {
-            return (written.to_owned(), receivers, None, selects);
+            return (receivers, None, selects);
         }
         if parsed.segments.len() == 1 && matches!(last.keyword, Some("this" | "super")) {
             let value = self.class_context(
@@ -9965,8 +10058,7 @@ impl Builder {
             receiver.previous = Some(last.clone());
         }
         (
-            written.to_owned(),
-            self.module_result_receivers(receivers, scope),
+            receivers,
             Some(Use::at(file, &last.node)),
             ReceiverSelects::after(&last.text, &last.selects),
         )
@@ -10537,7 +10629,12 @@ impl Builder {
                     self.cast_type_members(ty, bindings, Some(dimension))
                 })
             } else if let Some(array) = symbol {
-                self.value_members(array, bindings, Some(dimension))
+                self.value_members(
+                    array,
+                    bindings,
+                    Some(dimension),
+                    receiver.site.map(|site| site.instance),
+                )
             } else {
                 // A built-in receiver supplies no declared key type.
                 return;
@@ -10595,6 +10692,7 @@ impl Builder {
                 &step.selects,
                 bindings,
                 scope,
+                receiver.site.map(|site| site.instance),
             )
         };
         receiver.value = match next {
@@ -10618,7 +10716,7 @@ impl Builder {
             if let Some(path) = &mut receiver.qualifier {
                 path.handles.extend(symbol);
             }
-            self.type_bindings(&value, bindings)
+            self.type_bindings(&value, bindings, receiver.site.map(|site| site.instance))
         };
         if let Some(enclosing) = &receiver.enclosing {
             if let Some(problem) = self.specialized_visibility(
@@ -10808,7 +10906,7 @@ impl Builder {
         if names_type && !self.named_types.contains_key(&subprogram) {
             return None;
         }
-        let ty = self.value_members(subprogram, bindings, None);
+        let ty = self.value_members(subprogram, bindings, None, None);
         if ty.bits_selected(&selects.ranges) {
             let typed = self.enum_type_written(ty.scope).unwrap_or(declared.written);
             self.range_select_member(&selects.written, &typed, segment, file, text);
@@ -14270,7 +14368,12 @@ impl Builder {
                 Some((self.scopes[*scope].element?, Vec::new()))
             }
             Cursor::Symbol(symbol) | Cursor::Member(symbol) => {
-                let members = self.value_members(*symbol, &receiver.bindings, None);
+                let members = self.value_members(
+                    *symbol,
+                    &receiver.bindings,
+                    None,
+                    receiver.site.map(|site| site.instance),
+                );
                 let element = self.scopes[members.scope?].element?;
                 (self.scopes[self.elements[element].scope].kind == ScopeKind::Class)
                     .then_some((element, members.bindings))
@@ -14590,7 +14693,8 @@ impl Builder {
             .segments
             .iter()
             .any(|segment| !segment.selects.is_empty())
-            || (specialized && self.read_in_each_instance(&head, usage));
+            || (specialized && self.read_in_each_instance(&head, usage))
+            || matches!(&head, Head::Lexical(Some(Cursor::Symbol(id))) if self.pattern_varies_by_instance(*id));
         if indexed && sites.len() > 1 {
             if let Head::Lexical(Some(cursor)) = &head {
                 head = Head::Downward(
@@ -14789,6 +14893,7 @@ impl Builder {
                         &ReceiverSelects::default(),
                         &bindings,
                         read_in.scope,
+                        read_in.sites.first().copied(),
                     ) {
                         view @ Some(Cursor::Modport(..)) => {
                             if let Some(problem) = self.outside(&current, previous, text, read) {
@@ -15149,6 +15254,7 @@ impl Builder {
                         &ReceiverSelects::after(&previous.text, &previous.selects),
                         &bindings,
                         read_in.scope,
+                        read_in.sites.first().copied(),
                     )
                 }
             };
@@ -15207,7 +15313,7 @@ impl Builder {
             bindings = if !scope_arguments.is_empty() {
                 scope_arguments.clone()
             } else if matches!(stepped, Some(Cursor::Member(_))) {
-                self.type_bindings(&current, &bindings)
+                self.type_bindings(&current, &bindings, read_in.sites.first().copied())
             } else if matches!(stepped, Some(Cursor::Symbol(_))) {
                 // A value of an instance the name entered is declared
                 // against the parameters of its element, read with the
@@ -18906,6 +19012,7 @@ impl Builder {
         selects: &ReceiverSelects,
         bindings: &[(SymbolId, ClassArgument)],
         written_in: ScopeId,
+        site: Option<InstanceId>,
     ) -> Option<Cursor> {
         // Where the path is in the configured design, while a hierarchical
         // identifier in the value of an override is resolved.
@@ -19254,7 +19361,7 @@ impl Builder {
             }
             Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) | Cursor::Member(symbol) => self
                 .member_of_value(
-                    symbol, segment, file, text, is_call, selects, bindings, written_in,
+                    symbol, segment, file, text, is_call, selects, bindings, written_in, site,
                 ),
             // Each element is an instance of the one definition, so a member
             // is read there, as of a single instance (§25.9).
@@ -19291,6 +19398,7 @@ impl Builder {
                     selects,
                     bindings,
                     written_in,
+                    site,
                 )
             }
             // The members of a built-in member, `option.weight`, are
@@ -19349,11 +19457,15 @@ impl Builder {
         &self,
         cursor: &Cursor,
         enclosing: &[(SymbolId, ClassArgument)],
+        site: Option<InstanceId>,
     ) -> ClassBindings {
         let symbol = match cursor {
             Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) | Cursor::Member(symbol) => *symbol,
             _ => return Vec::new(),
         };
+        if self.pattern_values.contains_key(&symbol) {
+            return self.value_members(symbol, enclosing, None, site).bindings;
+        }
         if let Some(reference) = self.named_types.get(&symbol) {
             return self
                 .denoted(reference, enclosing)
@@ -19762,15 +19874,20 @@ impl Builder {
         selects: &ReceiverSelects,
         bindings: &[(SymbolId, ClassArgument)],
         written_in: ScopeId,
+        site: Option<InstanceId>,
     ) -> Option<Cursor> {
         let owner = self.symbols[symbol].name.clone();
         let what = self.symbols[symbol].kind.as_str();
         // A match of an expression whose type is unknown leaves member
         // lookup to typing, including when another pattern binds it (§12.6).
-        if matches!(self.pattern_values.get(&symbol), Some(None)) {
+        if self
+            .pattern_values
+            .get(&symbol)
+            .is_some_and(|values| values.as_ref().and_then(|v| v.at(site)).is_none())
+        {
             return None;
         }
-        let ty = self.value_members(symbol, bindings, None);
+        let ty = self.value_members(symbol, bindings, None, site);
         // What members the value has depends on what a type parameter of
         // the generic class is given (§8.25): the read is held until the
         // specializations the design uses are known.
@@ -20021,133 +20138,94 @@ impl Builder {
             .map(|(_, key)| key)
     }
 
-    /// The type of the matched value `value`, written in `scope` and already
-    /// read, through the receiver information member lookup keeps: what each
-    /// name resolved to, the array an iterator is an element of, and the
-    /// member held for the specializations of a generic class (§12.6).
-    pub(super) fn pattern_value(
-        &self,
-        scope: ScopeId,
-        file: FileId,
-        value: SyntaxNode,
-    ) -> Option<PatternValue> {
-        let mut node = enclosed(value);
-        while let Some(operand) = constant_cast_operand(&node) {
-            node = operand;
-        }
-        match node.kind() {
-            PATH_EXPR => self.pattern_path_value(scope, file, &node),
-            MEMBER_EXPR | SELECT_EXPR => {
-                let receiver = node.children().next()?;
-                let name = node.child_node(PATH_NAME);
-                let mut value = match &name {
-                    Some(name) => match self.dependent_members.get(&Use::at(file, name)) {
-                        Some(member) => self.held_pattern_value(member)?,
-                        None => match self.pattern_value(scope, file, receiver) {
-                            // A field of a value a specialization gives is
-                            // read with it.
-                            Some(mut value) if !value.fields.is_empty() => {
-                                let field = PatternField::Named(identifier_key(name.text()).into());
-                                value.push_field(field);
-                                value
-                            }
-                            _ => self.referenced_pattern_value(file, name, name)?,
-                        },
-                    },
-                    None => self.pattern_value(scope, file, receiver)?,
-                };
-                for select in node.child_nodes(SELECT) {
-                    value.selects.push(&select);
-                }
-                Some(value)
-            }
-            _ => None,
-        }
-    }
-
-    fn pattern_path_value(
-        &self,
+    /// Read a selector with the same receivers and selections a following
+    /// member would use. This preserves the association between a declaration,
+    /// its type arguments and the instance that reached it (§12.6, §23.6).
+    fn read_pattern_selector(
+        &mut self,
         scope: ScopeId,
         file: FileId,
         node: &SyntaxNode,
-    ) -> Option<PatternValue> {
-        let path = path::parse(node);
-        let last = path.segments.last()?;
-        let held = path
-            .segments
-            .iter()
-            .enumerate()
-            .find_map(|(index, segment)| {
-                let member = self.dependent_members.get(&Use::at(file, &segment.node))?;
-                Some((index, member))
-            });
-        let mut value = if let Some((index, member)) = held {
-            let mut value = self.held_pattern_value(member)?;
-            for pair in path.segments[index..].windows(2) {
-                for select in &pair[0].selects {
-                    value.selects.push(select);
-                }
-                value.push_field(PatternField::Named(pair[1].text.clone()));
+    ) -> Option<PatternValues> {
+        let (receivers, last, selects) = match node.kind() {
+            PATH_EXPR => self.read_named_value(scope, file, node, node),
+            MEMBER_EXPR | SELECT_EXPR => self.result_member(scope, file, node),
+            CALL => {
+                self.read_call(scope, file, node);
+                // An iterator's index can also be spelled `i.index()`.
+                let path = node.child_node(PATH_EXPR)?;
+                let (receivers, selects) =
+                    self.iterator_receiver(scope, file, &path, &path::parse(&path))?;
+                selects.index_dimension?;
+                (receivers, None, selects)
             }
-            value
-        } else if let Some(iterator) = self
-            .iterator_at(scope, file, node.text_range().start, &path)
-            .filter(|_| path.segments.len() == 1)
-        {
-            let [receiver] = iterator.receivers.as_slice() else {
-                return None;
-            };
-            let (Cursor::Symbol(array) | Cursor::Member(array)) = *receiver.value.as_ref()? else {
-                return None;
-            };
-            let mut value = self.symbol_pattern_value(array, &receiver.bindings)?;
-            value.selects.indices += iterator.dimension + 1;
-            value
+            _ => unreachable!("expected a receiver expression"),
+        };
+        // A class parameter can still change the declaration reached by the
+        // selector. Keep the path to that member until specialization.
+        let held = last.and_then(|last| {
+            self.dependent_members.get(&last).or_else(|| {
+                self.dependent_members
+                    .range(Use::at(file, node)..=last)
+                    .find_map(|(_, member)| {
+                        member.tail.as_ref()?.ends_at(file, last).then_some(member)
+                    })
+            })
+        });
+        let mut values = if let Some(member) = held {
+            PatternValues::Shared(self.held_pattern_value(member)?)
         } else {
-            self.referenced_pattern_value(file, node, &last.node)?
+            self.receiver_pattern_values(&receivers)?
         };
-        for select in &last.selects {
-            value.selects.push(select);
-        }
-        Some(value)
+        values.select(&selects);
+        Some(values)
     }
 
-    /// The value the reference written as `node` denotes, its last name
-    /// `last` recording the type arguments its receiver supplies. A name
-    /// with several distinct receivers has no single type here.
-    fn referenced_pattern_value(
-        &self,
-        file: FileId,
-        node: &SyntaxNode,
-        last: &SyntaxNode,
-    ) -> Option<PatternValue> {
-        let reference = self
-            .references
-            .iter()
-            .rev()
-            .find(|reference| reference.file == file && reference.node == *node)?;
-        let (Target::Symbol(symbol) | Target::Member(symbol)) = reference.target? else {
-            return None;
-        };
-        let bindings = match self
-            .member_bindings
-            .get(&Use::at(file, last))
-            .map(Vec::as_slice)
+    fn receiver_pattern_values(&self, receivers: &[ResultReceiver]) -> Option<PatternValues> {
+        // A lexical pattern variable already carries the sources for all
+        // readers. A subsequent match on its name inherits the same set.
+        if let [ResultReceiver {
+            value: Some(Cursor::Symbol(symbol)),
+            site: None,
+            bindings,
+            ..
+        }] = receivers
         {
-            Some([(id, bindings)]) if *id == symbol => bindings.as_slice(),
-            Some(_) => return None,
-            None => &[],
-        };
-        self.symbol_pattern_value(symbol, bindings)
+            return self.pattern_values.get(symbol).cloned().unwrap_or_else(|| {
+                Some(PatternValues::Shared(PatternValue::new(*symbol, bindings)))
+            });
+        }
+        let values = receivers.iter().map(|receiver| {
+            let site = receiver.site.map(|site| site.instance);
+            let value = receiver.value.as_ref().and_then(|cursor| {
+                let (Cursor::Symbol(symbol) | Cursor::Member(symbol)) = cursor else {
+                    return None;
+                };
+                self.symbol_pattern_value(*symbol, &receiver.bindings, site)
+            });
+            (site, value)
+        });
+        let mut values = values.collect::<Vec<_>>();
+        let (_, first) = values.first()?;
+        if values.iter().all(|(_, value)| value == first) {
+            return values.pop()?.1.map(PatternValues::Shared);
+        }
+        Some(PatternValues::ByInstance(
+            values
+                .into_iter()
+                .filter_map(|(site, value)| Some((site?, value?)))
+                .collect(),
+        ))
     }
 
     fn symbol_pattern_value(
         &self,
         symbol: SymbolId,
         bindings: &[(SymbolId, ClassArgument)],
+        site: Option<InstanceId>,
     ) -> Option<PatternValue> {
         match self.pattern_values.get(&symbol) {
-            Some(previous) => previous.clone(),
+            Some(previous) => previous.as_ref()?.at(site).cloned(),
             None => Some(PatternValue::new(symbol, bindings)),
         }
     }
@@ -20159,10 +20237,13 @@ impl Builder {
             .qualifier
             .as_ref()
             .map_or(&[][..], |path| path.arguments.as_slice());
-        let mut value = self.symbol_pattern_value(member.handle, bindings)?;
-        value.selects.indices += member.selects.indices;
-        value.selects.ranges.extend(&member.selects.ranges);
+        let mut value = self.symbol_pattern_value(member.handle, bindings, None)?;
+        value.selects.append(&member.selects);
         value.push_field(PatternField::Named(member.name.clone()));
+        for step in member.tail.iter().flat_map(|tail| &tail.steps) {
+            value.selects.append(&step.selects);
+            value.push_field(PatternField::Named(step.segment.text.clone()));
+        }
         Some(value)
     }
 
@@ -20173,12 +20254,21 @@ impl Builder {
     /// position until the value is read.
     pub(super) fn pattern_field(
         &self,
+        source: &PatternValues,
+        field: PatternField,
+        scope: ScopeId,
+    ) -> Option<PatternValues> {
+        source.project(|value| self.project_pattern_field(value, field.clone(), scope))
+    }
+
+    fn project_pattern_field(
+        &self,
         source: &PatternValue,
         field: PatternField,
         scope: ScopeId,
     ) -> Option<PatternValue> {
         let dependent = !source.fields.is_empty()
-            || self.named_types.get(&source.declaration).is_some_and(|ty| {
+            || self.pattern_root_type(source).is_some_and(|ty| {
                 let ty = self.substitute_type(ty, &source.bindings, 0, Substitution::Forwarding);
                 !self.type_parameters_read(&ty, &[], scope, 0).is_empty()
             });
@@ -20187,9 +20277,7 @@ impl Builder {
             value.push_field(field);
             return Some(value);
         }
-        let ty = self
-            .value_members(source.declaration, &source.bindings, None)
-            .selected(&source.selects);
+        let ty = self.pattern_members(source, &[], None);
         let (symbol, bindings) = self.field_of(&ty, &field)?;
         Some(PatternValue::new(symbol, &bindings))
     }
@@ -20227,23 +20315,45 @@ impl Builder {
         Some((symbol, ty.bindings.clone()))
     }
 
+    /// The type whose parameters can change the root of this projection.
+    /// A typed associative key can depend on a different parameter from the
+    /// array's element type.
+    fn pattern_root_type(&self, value: &PatternValue) -> Option<&TypeRef> {
+        let selects = value
+            .fields
+            .first()
+            .map_or(&value.selects, |(selects, _)| selects);
+        selects
+            .index_dimension
+            .and_then(|dimension| self.declared_index_key(value.declaration, dimension))
+            .or_else(|| self.named_types.get(&value.declaration))
+    }
+
     /// Record the type in the ordinary type table so a parameter of an
     /// enclosing class can still be read in each used specialization.
     pub(super) fn bind_pattern_variable(
         &mut self,
         variable: SymbolId,
-        value: Option<PatternValue>,
+        value: Option<PatternValues>,
     ) {
-        if let Some(value) = &value {
-            if let Some(ty) = self.named_types.get(&value.declaration) {
+        self.named_types.remove(&variable);
+        if let Some(PatternValues::Shared(value)) = &value {
+            if let Some(ty) = self.pattern_root_type(value) {
                 let ty = self.substitute_type(ty, &value.bindings, 0, Substitution::Forwarding);
                 self.named_types.insert(variable, ty);
             }
         }
         self.pattern_values.insert(variable, value);
-        let ty = self.value_members(variable, &[], None);
+        let ty = self.value_members(variable, &[], None, None);
         self.symbols[variable].members = ty.scope;
         self.symbols[variable].array = ty.unpacked_rank > 0;
+    }
+
+    fn pattern_varies_by_instance(&self, symbol: SymbolId) -> bool {
+        matches!(
+            self.pattern_values.get(&symbol),
+            Some(Some(PatternValues::ByInstance(_)))
+        )
     }
 
     fn value_members(
@@ -20251,28 +20361,67 @@ impl Builder {
         handle: SymbolId,
         bindings: &[(SymbolId, ClassArgument)],
         index_dimension: Option<usize>,
+        site: Option<InstanceId>,
     ) -> ValueMembers {
-        let value = self.pattern_values.get(&handle).and_then(Option::as_ref);
-        let declaration = value.map_or(handle, |value| value.declaration);
-        let reference = self.named_types.get(&handle);
+        match self.pattern_values.get(&handle) {
+            Some(values) => values
+                .as_ref()
+                .and_then(|values| values.at(site))
+                .map_or_else(ValueMembers::default, |value| {
+                    self.pattern_members(value, bindings, index_dimension)
+                }),
+            None => self.declared_value_members(handle, bindings, index_dimension),
+        }
+    }
+
+    fn pattern_members(
+        &self,
+        value: &PatternValue,
+        enclosing: &[(SymbolId, ClassArgument)],
+        index_dimension: Option<usize>,
+    ) -> ValueMembers {
+        let mut declaration = value.declaration;
+        let mut bindings =
+            self.substitute_bindings(&value.bindings, enclosing, 0, Substitution::Forwarding);
+        bindings.extend_from_slice(enclosing);
+        for (selects, field) in &value.fields {
+            let ty = self.declared_value_members(declaration, &bindings, selects.index_dimension);
+            let Some(next) = self.field_of(&ty.selected(selects), field) else {
+                return ValueMembers::default();
+            };
+            (declaration, bindings) = next;
+        }
+        let selects = &value.selects;
+        if let Some(dimension) = index_dimension {
+            // The locator operates on the subarray left after the match.
+            return self.declared_value_members(
+                declaration,
+                &bindings,
+                Some(dimension + selects.indices),
+            );
+        }
+        self.declared_value_members(declaration, &bindings, selects.index_dimension)
+            .selected(selects)
+    }
+
+    fn declared_value_members(
+        &self,
+        declaration: SymbolId,
+        bindings: &[(SymbolId, ClassArgument)],
+        index_dimension: Option<usize>,
+    ) -> ValueMembers {
+        let reference = self.named_types.get(&declaration);
         let mut shape = reference
             .map(|ty| self.substituted(ty, bindings, 0).shape)
             .unwrap_or_default();
-        // The dimensions a pattern variable's value was indexed by are not
-        // dimensions of the variable.
-        let index_dimension = index_dimension
-            .map(|dimension| dimension + value.map_or(0, |value| value.selects.indices));
-        let fields = value.map_or(&[][..], |value| &value.fields);
-        if let Some(dimension) = index_dimension.filter(|_| fields.is_empty()) {
+        if let Some(dimension) = index_dimension {
             shape
                 .unpacked
                 .extend(self.declared_dimensions(declaration, bindings, 0));
             return self.index_members(shape.unpacked, dimension, bindings);
         }
         let (scope, denoted) = reference.and_then(|ty| self.denoted(ty, bindings)).unzip();
-        // Inline aggregates have their members on the declaration. Apply
-        // selections afterwards so a bit select cannot recover that scope.
-        let mut ty = ValueMembers {
+        ValueMembers {
             written: reference.and_then(|ty| self.written_type(scope, ty, bindings)),
             declaration: Some(declaration),
             virtual_interface: self.virtual_interface_of(declaration).cloned(),
@@ -20284,21 +20433,7 @@ impl Builder {
             bindings: denoted.unwrap_or_default(),
             unpacked_rank: shape.unpacked.len() + self.hierarchy_rank(declaration),
             packed_rank: shape.packed.len(),
-        };
-        for (position, (selects, field)) in fields.iter().enumerate() {
-            let Some((symbol, bindings)) = self.field_of(&ty.selected(selects), field) else {
-                return ValueMembers::default();
-            };
-            let dimension = index_dimension.filter(|_| position + 1 == fields.len());
-            ty = self.value_members(symbol, &bindings, dimension);
-            if dimension.is_some() {
-                return ty;
-            }
         }
-        if let Some(value) = value {
-            ty = ty.selected(&value.selects);
-        }
-        ty
     }
 
     /// The virtual interface the declared type of `symbol` is (IEEE 1800

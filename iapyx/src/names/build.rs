@@ -557,7 +557,7 @@ pub(crate) struct Builder {
     /// each specialization of the class the design uses.
     pub(super) dependent_bases: Vec<resolve::DependentBase>,
     /// The declaration reached by a path in each instance and the parameters
-    /// in which to read its type for `new` or a pattern binding (§8.7, §12.6).
+    /// in which to read its type when the path is assigned a `new` (§8.7).
     pub(super) member_bindings: BTreeMap<resolve::Use, Vec<(SymbolId, ClassBindings)>>,
     /// The same, with the instance each was read in: instances share the
     /// declaration of a member and give its class different arguments.
@@ -697,7 +697,7 @@ pub(crate) struct Builder {
     pub(super) pattern_starts: BTreeMap<ScopeId, TextSize>,
     /// The value each pattern variable binds, or `None` when the matched
     /// expression's type is unknown.
-    pub(super) pattern_values: BTreeMap<SymbolId, Option<resolve::PatternValue>>,
+    pub(super) pattern_values: BTreeMap<SymbolId, Option<resolve::PatternValues>>,
     /// Each call of the `randomize` built into every object, by where its
     /// name is written (IEEE 1800 §18.11): the scope of the class of the
     /// object, and whether the type of the object depends on a type
@@ -3442,7 +3442,7 @@ impl Builder {
                 levels.pop();
                 continue;
             };
-            let Step::Read((scope, child)) = step else {
+            let (Step::Read((scope, child)) | Step::Selector((scope, child))) = step else {
                 continue;
             };
             // The scope the children of `child` are read in, with `child`.
