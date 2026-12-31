@@ -51492,3 +51492,98 @@ fn a_cast_to_void_in_a_function_reports_the_same_error_at_each_kind_of_call_site
     assert_eq!(errors.len(), 1, "{}", found.render());
     assert!(errors[0].contains("`x`"), "{}", found.render());
 }
+
+/// The queue status, the queue outputs and the destination of a PLA task are
+/// written (IEEE 1800 clause 20); the operands before them are only read.
+#[test]
+fn a_stochastic_queue_or_pla_output_cannot_be_a_const_ref_argument() {
+    let found = errors_of(&systemverilog(concat!(
+        "module top;\n",
+        "  int v;\n",
+        "  reg [1:0] m [0:1];\n",
+        "  task automatic t(const ref int n, ref int w);\n",
+        "    $q_initialize(1, 1, 4, n);\n",
+        "    $q_remove(1, n, w, w);\n",
+        "    $async$and$array(m, w, n);\n",
+        "    $q_initialize(n, n, n, w);\n",
+        "    $q_remove(n, w, w, w);\n",
+        "  endtask\n",
+        "  initial t(v, v);\n",
+        "endmodule\n",
+    )));
+    let written = "`n` is a `const ref` argument and cannot be written";
+    let expected: Vec<String> = [(5, 28), (6, 18), (7, 28)]
+        .iter()
+        .map(|(line, column)| format!("top.sv:{line}:{column}: {written}"))
+        .collect();
+    assert_eq!(found, expected);
+}
+
+/// A `join_any` or `join_none` block can outlive the call, so only the
+/// initializers of its own declarations use a reference argument
+/// (IEEE 1800-2017 §9.3.2).
+#[test]
+fn a_reference_argument_is_not_used_in_a_detached_fork() {
+    for direction in ["ref", "const ref"] {
+        for join in ["join_any", "join_none"] {
+            let found = errors_of(&systemverilog(&format!(
+                "module top;\n\
+                 int v;\n\
+                 task automatic t({direction} int n);\n\
+                 fork #1 $display(n); {join}\n\
+                 fork begin fork #1 $display(n); join end {join}\n\
+                 fork int saved = n; #1 $display(saved); {join}\n\
+                 endtask\n\
+                 initial t(v);\n\
+                 endmodule\n"
+            )));
+            let message = format!(
+                "`n` is passed by reference and cannot be used in a `fork ... {join}` \
+                 block (IEEE 1800 §9.3.2)"
+            );
+            assert_eq!(found.len(), 2, "{direction} {join}: {found:?}");
+            assert!(
+                found.iter().all(|line| line.ends_with(&message)),
+                "{found:?}"
+            );
+        }
+        let found = errors_of(&systemverilog(&format!(
+            "module top;\n\
+             int v;\n\
+             task automatic t({direction} int n);\n\
+             fork #1 $display(n); join\n\
+             endtask\n\
+             initial t(v);\n\
+             endmodule\n"
+        )));
+        assert!(found.is_empty(), "{found:?}");
+    }
+}
+
+/// A mismatch of signedness or of packing names what differs.
+#[test]
+fn a_reference_type_mismatch_shows_signing_and_packing() {
+    let found = errors_of(&systemverilog(concat!(
+        "module top;\n",
+        "  int unsigned u;\n",
+        "  logic [3:0] p;\n",
+        "  task automatic t(const ref int n);\n",
+        "  endtask\n",
+        "  task automatic s(const ref logic n[3:0]);\n",
+        "  endtask\n",
+        "  initial t(u);\n",
+        "  initial s(p);\n",
+        "endmodule\n",
+    )));
+    let text = found.join("\n");
+    assert_eq!(found.len(), 2, "{text}");
+    assert!(
+        text.contains("`signed int`") && text.contains("`unsigned int`"),
+        "{text}"
+    );
+    assert!(
+        text.contains("`unsigned logic unpacked [3:0]`")
+            && text.contains("`unsigned logic packed [3:0]`"),
+        "{text}"
+    );
+}

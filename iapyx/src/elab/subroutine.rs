@@ -1105,6 +1105,9 @@ impl Elaborator<'_> {
         if constant {
             self.const_ref_formals.insert(object);
         }
+        if direction == Direction::Ref {
+            self.ref_formals.insert(object);
+        }
         formals.arguments.push(Argument {
             name,
             direction,
@@ -2271,12 +2274,12 @@ impl Elaborator<'_> {
                 )
             }
             _ => {
-                let Some(supplied) = self.inequivalent_ref_type(expr, expected) else {
+                let Some((required, supplied)) = self.inequivalent_ref_type(expr, expected) else {
                     return true;
                 };
                 let name = self.design().expr_text(expr);
                 format!(
-                    "{of} requires a type equivalent to `{expected}`, and `{name}` has type \
+                    "{of} requires a type equivalent to `{required}`, and `{name}` has type \
                      `{supplied}` (IEEE 1800 §13.5.2, §6.22.2)"
                 )
             }
@@ -2285,14 +2288,24 @@ impl Elaborator<'_> {
         false
     }
 
-    /// The type to report for a mismatched reference. Clockvars take the
+    /// The required and the supplied type to report for a mismatched reference. Clockvars take the
     /// type of their binding after all hierarchical names have resolved.
-    fn inequivalent_ref_type(&self, expr: ExprId, expected: &Type) -> Option<String> {
+    fn inequivalent_ref_type(&self, expr: ExprId, expected: &Type) -> Option<(String, String)> {
         if expected.is_error() {
             return None;
         }
-        let mismatch =
-            |ty: &Type| (!ty.is_error() && !expected.equivalent(ty)).then(|| ty.to_string());
+        let mismatch = |ty: &Type| {
+            if ty.is_error() || expected.equivalent(ty) {
+                return None;
+            }
+            let (required, supplied) = (expected.to_string(), ty.to_string());
+            // Types can differ only in what their short names leave out.
+            Some(if required == supplied {
+                (detailed_type(expected), detailed_type(ty))
+            } else {
+                (required, supplied)
+            })
+        };
         match self.design().expr(expr).kind {
             ExprKind::Ref(id) => mismatch(self.design().r#type(self.design().object(id).ty)),
             ExprKind::Clockvar(_) => {
@@ -2301,7 +2314,7 @@ impl Elaborator<'_> {
                     Some(ty) => mismatch(&ty),
                     // A binding can have a type only the typing layer represents.
                     None => (!plan::data_type(expected).equivalent_element(&bound))
-                        .then(|| bound.to_string()),
+                        .then(|| (expected.to_string(), bound.to_string())),
                 }
             }
             // A name which failed to resolve has already been diagnosed.
@@ -2388,4 +2401,18 @@ fn argument_count(count: usize) -> String {
         1 => "1 argument".to_owned(),
         count => format!("{count} arguments"),
     }
+}
+
+/// A type named with its signedness and with each dimension as packed or
+/// unpacked.
+fn detailed_type(ty: &Type) -> String {
+    let signing = if ty.signed { "signed" } else { "unsigned" };
+    let mut text = format!("{signing} {}", ty.element.name());
+    for dim in &ty.packed {
+        text.push_str(&format!(" packed {dim}"));
+    }
+    for dim in &ty.unpacked {
+        text.push_str(&format!(" unpacked {dim}"));
+    }
+    text
 }

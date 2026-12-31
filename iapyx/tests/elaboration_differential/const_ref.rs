@@ -135,6 +135,29 @@ fn reference_types_and_static_lifetime_are_checked_against_both_references() {
     }
 }
 
+/// A fork that does not wait for its branches can outlive the call, so §9.3.2
+/// forbids them a reference argument. Verilator accepts the use.
+#[test]
+fn a_reference_in_a_detached_fork_is_recorded_against_both_references() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "ref-detached-fork");
+    for join in ["join_any", "join_none"] {
+        let program = format!(
+            "module top; int v; task automatic t(const ref int n); fork #1 $display(n); {join} \
+             endtask initial t(v); endmodule"
+        );
+        let errors = errors_without_notes(&program, Language::SystemVerilog).unwrap();
+        assert_eq!(errors.len(), 1, "{program}: {errors:?}");
+        assert!(errors[0].1.contains("passed by reference"), "{errors:?}");
+        check_references(
+            &work.path().join(format!("{join}.sv")),
+            &program,
+            &references,
+            true,
+        );
+    }
+}
+
 /// Icarus 13.0 rejects these reference declarations. Each case records
 /// whether Verilator accepts the program.
 fn check_references(

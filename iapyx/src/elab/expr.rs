@@ -21,7 +21,8 @@ use crate::design::{
 use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::literal::{self, LiteralError, MAX_WIDTH};
 use crate::typing::system::{
-    dynamic_bit_stream_operand, is_array_query, is_standard_function, is_system_task, BitQuery,
+    dynamic_bit_stream_operand, is_array_query, is_standard_function, is_system_task,
+    written_argument_positions, BitQuery,
 };
 
 /// The assignment rules to apply now or once a hierarchical name resolves.
@@ -1559,24 +1560,12 @@ pub(super) fn returns_no_value(name: &str) -> bool {
     is_system_task(name) || is_timing_check(name)
 }
 
-/// Whether a system task or function writes its argument at `position`
-/// (IEEE 1800 §18.13, §20.15, §21.3, §21.4). `$cast` and
+/// Whether the writability check applies to the argument at `position` of a
+/// system task or function (see [`written_argument_positions`]). `$cast` and
 /// `$value$plusargs` check their destinations on their own.
 fn writes_argument(name: &str, position: usize) -> bool {
-    match name {
-        "sformat" | "swrite" | "swriteb" | "swriteh" | "swriteo" | "fgets" | "fread" => {
-            position == 0
-        }
-        "ferror" | "readmemb" | "readmemh" => position == 1,
-        "fscanf" | "sscanf" => position >= 2,
-        "random" => position == 0,
-        // The net is read, and each argument after it is written
-        // (IEEE 1364-2005 §17.11.1).
-        "countdrivers" => position >= 1,
-        "dist_chi_square" | "dist_erlang" | "dist_exponential" | "dist_normal" | "dist_poisson"
-        | "dist_t" | "dist_uniform" => position == 0,
-        _ => false,
-    }
+    !matches!(name, "cast" | "value$plusargs")
+        && written_argument_positions(name).contains(&position)
 }
 
 /// Whether an explicit slot can be empty in a call without a fixed list
