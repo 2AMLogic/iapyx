@@ -351,7 +351,7 @@ pub(super) fn skipped_operand(
     check_defaults: Option<&mut DefaultCheck<'_>>,
 ) -> Result<Vec<ast::FunctionDecl>, BodyError> {
     let path: ReadSite<'_> = (reads, Some(&[]));
-    let (access, walk_site) = if site.is_constant_function() {
+    let (access, walk_site) = if site.permits_function_local_reads() {
         (Access::Read, WalkSite::RunningBody(path))
     } else {
         (Access::Constant, WalkSite::Expression(Some(path)))

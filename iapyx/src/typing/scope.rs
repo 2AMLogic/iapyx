@@ -276,6 +276,13 @@ pub trait Resolver {
             .is_some_and(|outer| outer.is_constant_function())
     }
 
+    /// Whether local variables may supply values while evaluating a constant
+    /// function body. A declaration-time constant only sees their types.
+    fn permits_function_local_reads(&self) -> bool {
+        self.enclosing()
+            .is_some_and(|outer| outer.permits_function_local_reads())
+    }
+
     /// Whether the local variable is declared const.
     fn is_const_variable(&self, _name: &str) -> bool {
         false

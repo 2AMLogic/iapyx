@@ -1674,6 +1674,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::streaming_slice_sizes_use_the_bits_of_a_type`
 - `tests/typing_sv.rs::invalid_streaming_slice_sizes_are_reported_at_the_size`
 - `tests/elaboration.rs::streaming_uses_the_slice_type_of_each_instance`
+- `tests/elaboration.rs::streaming_slice_size_cannot_skip_a_nonconstant_read`
 - `tests/typing_differential.rs::known_expressions_match_both_references`
 
 ### 1800-2017 Annex A.8.1, A.8.4; §11.4.12, §11.5.1

@@ -1,3 +1,3 @@
 - Constant streaming concatenations accept a type as their slice size,
-  including a typedef or type parameter. For example, `{<< byte {16'h1234}}`
-  evaluates to `16'h3412` (#179).
+  including a type parameter or a typedef declared inside a constant function.
+  For example, `{<< byte {16'h1234}}` evaluates to `16'h3412` (#179).

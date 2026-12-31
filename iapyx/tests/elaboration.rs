@@ -30261,6 +30261,41 @@ fn streaming_uses_the_slice_type_of_each_instance() {
     }
 }
 
+/// An expression for a stream slice size must be constant even when an
+/// operand is short-circuited. A type query may name a function argument
+/// without reading its value (IEEE 1800-2017 §11.2.1, §11.4.14.2, §20.6.2).
+#[test]
+fn streaming_slice_size_cannot_skip_a_nonconstant_read() {
+    let read = |size: &str| {
+        systemverilog(&format!(
+            "module top;\n  function automatic logic [7:0] flip(input int n, input string s);\n    \
+             return {{<< ({size}) {{8'h12}}}};\n  endfunction\n  localparam P = flip(0, \"X\");\nendmodule\n"
+        ))
+    };
+
+    let found = read("1 || $bits(n)");
+    assert!(found.design.is_complete(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "P"), Some(Const::int(0x48, 8, false)));
+
+    // A string query needs its value to determine the size.
+    for (size, name, column) in [
+        ("1 || n", "n", 22),
+        ("1 ? 1 || n : 1", "n", 26),
+        ("1 || $bits(s)", "s", 28),
+    ] {
+        let found = read(size);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:3:{column}: `{name}` is a variable: a constant expression may only read \
+                 parameters, localparams, specparams, genvars and the members of enums"
+            )],
+            "{size}: {}",
+            found.render()
+        );
+    }
+}
+
 /// A `matches` expression (IEEE 1800-2017 §11.4.13), an assignment pattern
 /// (§10.9) and `type(...)` as a value (§6.23) are refused by the typing
 /// layer's evaluator, in its words, wherever elaboration reads a constant
