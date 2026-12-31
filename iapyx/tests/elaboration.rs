@@ -50644,6 +50644,8 @@ fn a_clocking_block_is_reached_through_the_hierarchy_and_is_no_value() {
         "    u[0].cb <= 1;\n",
         "    @(u[0].cb[0]);\n",
         "    @(posedge u[0].cb);\n",
+        "    u[0].cb.q();\n",
+        "    disable u[0].cb.q;\n",
         "  end\n",
         "endmodule\n",
     ));
@@ -50658,6 +50660,8 @@ fn a_clocking_block_is_reached_through_the_hierarchy_and_is_no_value() {
             "top.sv:20:5: `u[0].cb` names a clocking block and cannot be used as a value",
             "top.sv:21:14: `u[0].cb` names a clocking block, and a select of it names no variable",
             "top.sv:22:15: `posedge` requires an integral expression, and `u[0].cb` names a clocking block (IEEE 1800 §9.4.2)",
+            "top.sv:23:5: `u[0].cb.q` names a signal of a clocking block and cannot be called",
+            "top.sv:24:5: `u[0].cb.q` names a signal of a clocking block and cannot be disabled",
         ],
         "{}",
         found.render()
