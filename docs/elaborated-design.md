@@ -29,7 +29,7 @@ syntax, so running one never looks at the text it came from.
 | subroutines | A task or a function (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) | name; the scope declaring it and the instance; the scope of its own, holding its arguments with their directions and the default value of an input, the variable a function returns its result through and the variables of its body; whether it is a task or a function and whether the function is `void`; whether it is `automatic`; the statement of its body, or nothing when no call the design lowers reaches it |
 | module paths | A path a specify block declares between ports of its instance (IEEE 1364-2005 clause 14; IEEE 1800 clause 30) | the instance and its scope; the condition, `if (expression)` or `ifnone`, or none; the edge of the source an edge-sensitive path names; the sources and the destinations, each a reference to a port of the instance or a select of one whose index or bounds are constants; the polarity operator; whether the connection is parallel, `=>`, or full, `*>`; the data source of an edge-sensitive path with its polarity; the delays as they are written, one, two, three, six or twelve; where it was written |
 | timing checks | A system timing check a specify block holds (IEEE 1364-2005 clause 15; IEEE 1800 clause 31) | the instance and its scope; which of the twelve checks it is; the reference event and, but for `$period` and `$width`, the data event, each with its edge or its list of transitions, a reference to a port of the instance or a select of one whose index or bounds are constants, and its condition; the limits or the edge offsets as they are written, and the threshold of `$width`; the variable that is its notifier; the timestamp and the timecheck condition and the delayed reference and data signals of `$setuphold` and `$recrem`; the event-based and the remain-active flag of `$timeskew` and `$fullskew`; where it was written |
-| clocking blocks | A clocking block an instance declares (IEEE 1800 clause 14) | the instance and its scope; its name, or nothing; its clocking event, an event control; the default input and output skews of its `default` item; its signals, each with its name, a reference to the net or the variable it stands for, its direction, the input and the output skews its declaration writes, an edge, a delay or `#1step`, and its default value; whether it is the `global clocking`; where it was written. The instance names its default clocking block (§14.11), the one a cycle delay waits for |
+| clocking blocks | A clocking block an instance declares (IEEE 1800 clause 14) | the instance and its scope; its name, or nothing; its clocking event, an event control; the default input and output skews of its `default` item; its signals, each with its name, the expression bound to it after `=` or otherwise a reference to the net or the variable it names, its direction, the input and the output skews its declaration writes, an edge, a delay or `#1step`; whether it is the `global clocking`; where it was written. The instance names its default clocking block (§14.11), the one a cycle delay waits for |
 | user-defined primitives | A user-defined primitive (IEEE 1364-2005 clause 8; IEEE 1800 clause 29) | the name of its output, the first port; whether that output is declared `reg`, a sequential primitive; the names of its inputs in order; the first value its `initial` statement gives the output, a bit; the rows of its table, each with a symbol per input, `0 1 x b ?` a level and `r f p n *` or two levels in parentheses an edge, the current state of a sequential row, and what the row gives the output, a level or `-` for no change; where each was written |
 | expressions and statements | Trees of indices | see below |
 
@@ -1704,9 +1704,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   event is an event control, as the one of a process is; its `default`
   item gives the default input and output skews, and each other item gives
   its signals their direction, the skews written after it, `#1step` being
-  the time check unit, and the default value written after the name. A
-  signal names a net or a variable of the scope, held as a reference to
-  it; `input #1 output #2 a` is a signal of both directions with a skew
+  the time check unit, and the expression written after `=`, which is what
+  the signal is bound to (§14.5) and gives the clockvar its type. Such a
+  signal needs no object of its name; one without an expression names a
+  net or a variable of the scope, held as a reference to it; `input #1 output #2 a` is a signal of both directions with a skew
   for each, as an `inout` is, which takes no skew. A skew is that of the
   keyword it follows, so the one of `input output #2 a` is the output skew.
   An item the grammar refuses, `default input output #3;`, `input #1;` or
@@ -1723,13 +1724,13 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   names no block and a skew written `#2step` are errors with the code
   `clocking`, each where it stands, as Verilator 5.054 refuses each; a
   block whose name another declaration has is a name declared twice, and a
-  signal that names nothing an undeclared name. A drive and a read through
+  signal without an expression that names nothing an undeclared name. A drive and a read through
   a block, `cb.q <= 3;` and `cb.a` (§14.3, §14.16), are the clockvar they
   name, `ExprKind::Clockvar`: the signal of the block by its position among
   its signals, which `Design::clocking_signal` gives, with the skews it
   takes there. A drive is the nonblocking assignment it is written as, with
   the clockvar on its left; a read is the clockvar in its expression, of the
-  type of its signal; a select of a clockvar is a select of it. An `input`
+  type of what it is bound to; a select of a clockvar is a select of it. An `input`
   signal is not driven and an `output` signal not read, and a clockvar is
   written by a nonblocking assignment alone: each break is an error at the
   clockvar with the code `clocking`. A clocking block named in an event
