@@ -748,14 +748,25 @@ impl PatternValues {
 /// parameter and recognize a built-in type written directly on the variable.
 #[derive(Clone, PartialEq)]
 pub(super) struct PatternValue {
-    declaration: SymbolId,
+    source: PatternSource,
     bindings: ClassBindings,
+    /// The handles whose types give `bindings` in each specialization, when
+    /// they forward a type parameter of the class the match is written in.
+    qualifier: Option<HandlePath>,
     /// The fields taken from a value whose type a type parameter gives, each
     /// after the selects written before it. They are looked up in each
     /// specialization (§8.25).
     fields: Vec<(ReceiverSelects, PatternField)>,
     /// The selects written after the last of `fields`.
     selects: ReceiverSelects,
+}
+
+/// What gives the type of a matched value.
+#[derive(Clone, Copy, PartialEq)]
+enum PatternSource {
+    Declaration(SymbolId),
+    /// The object `this` names, which has no declaration of its own (§8.11).
+    Object(ScopeId),
 }
 
 /// A part of a structure or tagged union that a subpattern matches.
@@ -767,9 +778,14 @@ pub(super) enum PatternField {
 
 impl PatternValue {
     pub(super) fn new(declaration: SymbolId, bindings: &[(SymbolId, ClassArgument)]) -> Self {
+        Self::of(PatternSource::Declaration(declaration), bindings)
+    }
+
+    fn of(source: PatternSource, bindings: &[(SymbolId, ClassArgument)]) -> Self {
         Self {
-            declaration,
+            source,
             bindings: bindings.to_vec(),
+            qualifier: None,
             fields: Vec::new(),
             selects: ReceiverSelects::default(),
         }
@@ -795,6 +811,9 @@ struct ValueMembers {
     /// one: its members are the components of its interface that the
     /// modport its type selects reaches (§25.5).
     virtual_interface: Option<VirtualInterface>,
+    /// A pattern variable holds a copy of the matched value, so it has none
+    /// of the methods that belong to the declaration of that value.
+    copied: bool,
     /// The named or parameterized type the value is written with, read
     /// through its typedefs and what the type parameters are given, when
     /// `scope` holds no members for it. A type parameter given nothing here
@@ -10772,16 +10791,9 @@ impl Builder {
         let mut parameters = parameters_read(&receiver.bindings, scope);
         let mut qualified = None;
         if let Some(path) = &receiver.qualifier {
-            let declared = parameters_read(&[], self.symbols[symbol].scope);
-            // A handle declared G#(U) must be read in the caller's specialization.
-            // G#(Item) already supplies a concrete type, even in an unused generic class.
-            let types = path
-                .handles
-                .iter()
-                .filter_map(|id| self.named_types.get(id))
-                .chain(path.arguments.iter().filter_map(|(_, arg)| arg.as_type()));
-            if !declared.is_empty() && self.uses_type_parameter(types, scope) {
-                parameters = declared;
+            let types = array_type.into_iter().chain(key_type);
+            if self.forwards_parameters(symbol, types, path, scope) {
+                parameters = parameters_read(&[], self.symbols[symbol].scope);
                 qualified = Some(path.clone());
             }
         }
@@ -10826,6 +10838,30 @@ impl Builder {
             },
         );
         true
+    }
+
+    /// Whether the types `declared` of `symbol` read a type parameter that
+    /// the handles of `path` give from one of the class `scope` is in. A
+    /// handle declared `G#(U)` must be read in the caller's specialization.
+    /// `G#(Item)` already supplies a concrete type, even in an unused
+    /// generic class.
+    fn forwards_parameters<'a>(
+        &'a self,
+        symbol: SymbolId,
+        declared: impl IntoIterator<Item = &'a TypeRef>,
+        path: &'a HandlePath,
+        scope: ScopeId,
+    ) -> bool {
+        let owner = self.symbols[symbol].scope;
+        let types = path
+            .handles
+            .iter()
+            .filter_map(|id| self.named_types.get(id))
+            .chain(path.arguments.iter().filter_map(|(_, arg)| arg.as_type()));
+        declared
+            .into_iter()
+            .any(|ty| !self.type_parameters_read(ty, &[], owner, 0).is_empty())
+            && self.uses_type_parameter(types, scope)
     }
 
     /// Whether a handle or scope qualifier forwards a lexical type parameter,
@@ -10964,6 +11000,7 @@ impl Builder {
         }
         let (scope, bindings) = self.denoted(ty, enclosing).unzip();
         ValueMembers {
+            copied: false,
             written: self.written_type(scope, ty, enclosing),
             declaration: ty.symbol(),
             virtual_interface: ty
@@ -19892,12 +19929,31 @@ impl Builder {
         // the generic class is given (§8.25): the read is held until the
         // specializations the design uses are known.
         let mut held = false;
+        // A pattern variable matched through a handle of a forwarded type is
+        // read through that handle, as the matched value is.
+        let forwarded = self
+            .pattern_values
+            .get(&symbol)
+            .and_then(|values| values.as_ref()?.at(site))
+            .and_then(|value| Some((value.qualifier.clone()?, self.pattern_root_type(value)?)));
         if let Some(reference) = self
             .named_types
             .get(&symbol)
             .filter(|_| self.wildcard_uses.is_none())
         {
-            let parameters = self.type_parameters_read(reference, bindings, written_in, 0);
+            let (qualifier, parameters) = match forwarded {
+                Some((path, root)) => {
+                    // The parameters of the class declaring the matched value.
+                    let owner = root
+                        .symbol()
+                        .map_or(written_in, |id| self.symbols[id].scope);
+                    (Some(path), self.type_parameters_read(root, &[], owner, 0))
+                }
+                None => (
+                    None,
+                    self.type_parameters_read(reference, bindings, written_in, 0),
+                ),
+            };
             held = !parameters.is_empty();
             if held {
                 self.dependent_members.insert(
@@ -19909,7 +19965,7 @@ impl Builder {
                         node: segment.node.clone(),
                         handle: symbol,
                         cast_type: None,
-                        qualifier: None,
+                        qualifier,
                         name: segment.text.clone(),
                         owner: owner.clone(),
                         what: what.to_owned(),
@@ -20175,13 +20231,17 @@ impl Builder {
         let mut values = if let Some(member) = held {
             PatternValues::Shared(self.held_pattern_value(member)?)
         } else {
-            self.receiver_pattern_values(&receivers)?
+            self.receiver_pattern_values(&receivers, scope)?
         };
         values.select(&selects);
         Some(values)
     }
 
-    fn receiver_pattern_values(&self, receivers: &[ResultReceiver]) -> Option<PatternValues> {
+    fn receiver_pattern_values(
+        &self,
+        receivers: &[ResultReceiver],
+        scope: ScopeId,
+    ) -> Option<PatternValues> {
         // A lexical pattern variable already carries the sources for all
         // readers. A subsequent match on its name inherits the same set.
         if let [ResultReceiver {
@@ -20197,11 +20257,21 @@ impl Builder {
         }
         let values = receivers.iter().map(|receiver| {
             let site = receiver.site.map(|site| site.instance);
-            let value = receiver.value.as_ref().and_then(|cursor| {
-                let (Cursor::Symbol(symbol) | Cursor::Member(symbol)) = cursor else {
-                    return None;
-                };
-                self.symbol_pattern_value(*symbol, &receiver.bindings, site)
+            let value = receiver.value.as_ref().and_then(|cursor| match *cursor {
+                Cursor::Symbol(symbol) | Cursor::Member(symbol) => {
+                    let mut value = self.symbol_pattern_value(symbol, &receiver.bindings, site)?;
+                    if let Some(path) = &receiver.qualifier {
+                        let ty = self.named_types.get(&symbol);
+                        if self.forwards_parameters(symbol, ty, path, scope) {
+                            value.qualifier = Some(path.clone());
+                        }
+                    }
+                    Some(value)
+                }
+                Cursor::Scope(class, _) if self.scopes[class].kind == ScopeKind::Class => Some(
+                    PatternValue::of(PatternSource::Object(class), &receiver.bindings),
+                ),
+                _ => None,
             });
             (site, value)
         });
@@ -20238,6 +20308,7 @@ impl Builder {
             .as_ref()
             .map_or(&[][..], |path| path.arguments.as_slice());
         let mut value = self.symbol_pattern_value(member.handle, bindings, None)?;
+        value.qualifier = member.qualifier.clone().or(value.qualifier);
         value.selects.append(&member.selects);
         value.push_field(PatternField::Named(member.name.clone()));
         for step in member.tail.iter().flat_map(|tail| &tail.steps) {
@@ -20268,6 +20339,7 @@ impl Builder {
         scope: ScopeId,
     ) -> Option<PatternValue> {
         let dependent = !source.fields.is_empty()
+            || source.qualifier.is_some()
             || self.pattern_root_type(source).is_some_and(|ty| {
                 let ty = self.substitute_type(ty, &source.bindings, 0, Substitution::Forwarding);
                 !self.type_parameters_read(&ty, &[], scope, 0).is_empty()
@@ -20323,10 +20395,13 @@ impl Builder {
             .fields
             .first()
             .map_or(&value.selects, |(selects, _)| selects);
+        let PatternSource::Declaration(declaration) = value.source else {
+            return None;
+        };
         selects
             .index_dimension
-            .and_then(|dimension| self.declared_index_key(value.declaration, dimension))
-            .or_else(|| self.named_types.get(&value.declaration))
+            .and_then(|dimension| self.declared_index_key(declaration, dimension))
+            .or_else(|| self.named_types.get(&declaration))
     }
 
     /// Record the type in the ordinary type table so a parameter of an
@@ -20380,9 +20455,25 @@ impl Builder {
         enclosing: &[(SymbolId, ClassArgument)],
         index_dimension: Option<usize>,
     ) -> ValueMembers {
-        let mut declaration = value.declaration;
-        let mut bindings =
-            self.substitute_bindings(&value.bindings, enclosing, 0, Substitution::Forwarding);
+        let mut declaration = match value.source {
+            PatternSource::Declaration(declaration) => declaration,
+            PatternSource::Object(class) => {
+                return ValueMembers {
+                    scope: Some(class),
+                    bindings: enclosing.to_vec(),
+                    copied: true,
+                    ..ValueMembers::default()
+                }
+                .selected(&value.selects);
+            }
+        };
+        // A read held for one specialization is given what the handles of
+        // the match denote there, which replaces what they gave as written.
+        let mut bindings = if value.qualifier.is_some() && !enclosing.is_empty() {
+            Vec::new()
+        } else {
+            self.substitute_bindings(&value.bindings, enclosing, 0, Substitution::Forwarding)
+        };
         bindings.extend_from_slice(enclosing);
         for (selects, field) in &value.fields {
             let ty = self.declared_value_members(declaration, &bindings, selects.index_dimension);
@@ -20392,16 +20483,18 @@ impl Builder {
             (declaration, bindings) = next;
         }
         let selects = &value.selects;
-        if let Some(dimension) = index_dimension {
+        let ty = match index_dimension {
             // The locator operates on the subarray left after the match.
-            return self.declared_value_members(
+            Some(dimension) => self.declared_value_members(
                 declaration,
                 &bindings,
                 Some(dimension + selects.indices),
-            );
-        }
-        self.declared_value_members(declaration, &bindings, selects.index_dimension)
-            .selected(selects)
+            ),
+            None => self
+                .declared_value_members(declaration, &bindings, selects.index_dimension)
+                .selected(selects),
+        };
+        ValueMembers { copied: true, ..ty }
     }
 
     fn declared_value_members(
@@ -20424,6 +20517,7 @@ impl Builder {
         ValueMembers {
             written: reference.and_then(|ty| self.written_type(scope, ty, bindings)),
             declaration: Some(declaration),
+            copied: false,
             virtual_interface: self.virtual_interface_of(declaration).cloned(),
             scope: scope.or_else(|| {
                 self.symbols[declaration]
@@ -20521,6 +20615,7 @@ impl Builder {
             written: self.written_type(scope, &key, bindings),
             declaration: None,
             virtual_interface: None,
+            copied: false,
             scope,
             bindings: denoted.unwrap_or_default(),
             unpacked_rank: key.shape.unpacked.len(),
@@ -20544,6 +20639,7 @@ impl Builder {
         }
         // The mode belongs to the random property, including a whole array.
         if name == "rand_mode"
+            && !ty.copied
             && receiver_indices <= ty.unpacked_rank
             && ty
                 .declaration

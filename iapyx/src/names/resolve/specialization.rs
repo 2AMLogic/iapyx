@@ -217,7 +217,7 @@ fn type_named(reference: &TypeRef) -> TypeRef {
 }
 
 /// Declarations whose types select a member, starting at the first handle's qualifier.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct HandlePath {
     pub(super) handles: Vec<SymbolId>,
     pub(super) arguments: ClassBindings,

@@ -711,6 +711,93 @@ module top; lookup #(key_t) t; initial t.run(); endmodule",
 }
 
 #[test]
+fn pattern_variables_follow_a_forwarded_class_type_parameter() {
+    let program = |default: &str, given: &str| {
+        format!(
+            "typedef struct packed {{ int field; }} rec_t;
+typedef struct packed {{ rec_t part; }} outer_t;
+class box #(type T = int); T data; endclass
+class reader #(type U = {default});
+  box #(U) link;
+  function int f();
+    if (link.data matches .x) return x.field;
+    return link.data.field;
+  endfunction
+endclass
+module top; reader #({given}) r; int n; initial n = r.f(); endmodule"
+        )
+    };
+    let design = resolve(&program("int", "rec_t"));
+    clean(&design);
+    let field = Target::Member(members_of(&design, "rec_t")["field"]);
+    assert_eq!(target(&design, "x.field"), field);
+    assert_eq!(target(&design, "link.data.field"), field);
+
+    let design = resolve(&program("rec_t", "int"));
+    reports(
+        &design,
+        &[
+            "`x` is a variable and has no member `field` where `T` is `int`",
+            "`data` is a variable and has no member `field` where `T` is `int`",
+        ],
+    );
+
+    // A part of the value follows the handle too.
+    let text = program("int", "outer_t")
+        .replace(
+            "matches .x) return x.field",
+            "matches '{part: .x}) return x.field",
+        )
+        .replace("return link.data.field", "return link.data.part.field");
+    let design = resolve(&text);
+    clean(&design);
+    assert_eq!(
+        target(&design, "x.field"),
+        Target::Member(members_of(&design, "rec_t")["field"])
+    );
+}
+
+#[test]
+fn a_pattern_variable_bound_to_the_current_object_keeps_its_class() {
+    let design = resolve(
+        "class box;
+  int field;
+  function int f();
+    if (this matches .obj) return obj.field + obj.absent;
+    return this.field;
+  endfunction
+endclass
+module top; box b = new; int r; initial r = b.f(); endmodule",
+    );
+    one_error(&design, &["`obj` is a variable and has no member `absent`"]);
+    let (Target::Symbol(field), Target::Member(read)) =
+        (target(&design, "this.field"), target(&design, "obj.field"))
+    else {
+        panic!("expected the property:\n{}", design.render());
+    };
+    assert_eq!(read, field);
+}
+
+#[test]
+fn a_pattern_variable_is_not_the_random_property_it_matched() {
+    let design = resolve(
+        "class C;
+  rand int prop;
+  function int f();
+    if (prop matches .v) return v.rand_mode();
+    return prop.rand_mode();
+  endfunction
+endclass
+module top; C c = new; int r; initial r = c.f(); endmodule",
+    );
+    one_error(
+        &design,
+        &["`v` is a variable and has no member `rand_mode`"],
+    );
+    assert_eq!(target(&design, "prop.rand_mode"), Target::Builtin);
+}
+
+#[test]
 fn pattern_variables_preserve_builtin_and_unknown_types_across_matches() {
     let design = resolve(
         "module top;
