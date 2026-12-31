@@ -31,7 +31,7 @@ pub(super) use value::Value;
 #[cfg(test)]
 mod tests;
 
-use crate::design::{Code, Diagnostic, Loc, Scale, Section, TimeScale};
+use crate::design::{Code, Diagnostic, Loc, Scale, Section, Severity, TimeScale};
 
 #[cfg(test)]
 use crate::design::{path_segments, PathSegment};
@@ -635,7 +635,7 @@ impl Plan {
         order.into_iter()
     }
 
-    /// The diagnostics, each as `file:line:column: error: message`, sorted by
+    /// The diagnostics, each as `file:line:column: severity: message`, sorted by
     /// position.
     pub fn render_diagnostics(&self) -> String {
         let mut out = String::new();
@@ -650,7 +650,14 @@ impl Plan {
                             iapyx_syntax::TextSize::new(loc.start),
                             iapyx_syntax::TextSize::new(loc.end),
                         );
-                        iapyx_syntax::Diagnostic::error(range, diagnostic.message.clone())
+                        iapyx_syntax::Diagnostic {
+                            severity: match diagnostic.severity {
+                                Severity::Error => iapyx_syntax::Severity::Error,
+                                Severity::Warning => iapyx_syntax::Severity::Warning,
+                            },
+                            range,
+                            message: diagnostic.message.clone(),
+                        }
                     })
                 })
                 .collect();
