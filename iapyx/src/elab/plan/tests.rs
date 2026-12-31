@@ -1466,6 +1466,17 @@ fn a_parameter_of_a_body_is_a_localparam_when_the_header_lists_parameters() {
 }
 
 #[test]
+fn a_relative_defparam_can_start_at_another_elaborated_root() {
+    let plan = design(
+        "module leaf #(parameter N=1)(); endmodule
+module receiver; leaf u(); endmodule
+module writer; defparam receiver.u.N=7; endmodule",
+    );
+    assert!(plan.diagnostics.is_empty(), "{}", plan.render_diagnostics());
+    assert_eq!(decimal(&plan, "receiver.u", "N"), "7");
+}
+
+#[test]
 fn an_empty_named_override_leaves_the_default_or_defparam_as_the_value_source() {
     let design = design(concat!(
         "module leaf #(parameter N = 3); endmodule\n",
