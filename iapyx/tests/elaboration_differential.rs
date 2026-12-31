@@ -367,6 +367,8 @@ use iapyx_syntax::Language;
 mod differential_common;
 #[path = "common/nested_function_query.rs"]
 mod nested_function_query;
+#[path = "common/statement_collectors.rs"]
+mod statement_collectors;
 
 #[path = "../../tools/oracle/scratch.rs"]
 mod oracle_scratch;
@@ -380,6 +382,7 @@ include!(concat!(
 
 use differential_common::references;
 use oracle_scratch::Scratch;
+use statement_collectors::{cycle_delays, cycle_drives, wait_orders};
 
 const PROGRAMS: &[(&str, &str, Language)] = &[
     (

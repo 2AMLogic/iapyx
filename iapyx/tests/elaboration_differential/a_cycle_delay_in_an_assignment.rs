@@ -3,39 +3,6 @@
 //! y;`, and any other assignment does not.
 
 use super::*;
-use iapyx::design::TimingControl;
-
-/// Every assignment whose timing control is a cycle delay, as text, sorted.
-fn cycle_drives(design: &Design) -> Vec<String> {
-    let mut held: Vec<String> = (0..design.stmts().len())
-        .filter_map(|at| {
-            let id = iapyx::design::StmtId::from(at as u32);
-            matches!(
-                &design.stmt(id).kind,
-                StmtKind::Assign {
-                    control: Some(TimingControl::Cycle(_)),
-                    ..
-                }
-            )
-            .then(|| design.stmt_text(id))
-        })
-        .collect();
-    held.sort();
-    held
-}
-
-/// Every cycle delay that is a statement, as text, sorted.
-fn cycle_delays(design: &Design) -> Vec<String> {
-    let mut held: Vec<String> = (0..design.stmts().len())
-        .filter_map(|at| {
-            let id = iapyx::design::StmtId::from(at as u32);
-            matches!(design.stmt(id).kind, StmtKind::CycleDelay { .. })
-                .then(|| design.stmt_text(id))
-        })
-        .collect();
-    held.sort();
-    held
-}
 
 /// Verilator 5.054 reads a cycle delay inside the nonblocking assignment
 /// that drives a signal of a clocking block (IEEE 1800 §14.16), `cb.q <=

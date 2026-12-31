@@ -4,31 +4,6 @@
 
 use super::*;
 
-/// Every `wait_order` the design holds, as text, sorted.
-fn wait_orders(design: &Design) -> Vec<String> {
-    let mut held: Vec<String> = (0..design.stmts().len())
-        .filter_map(|at| {
-            let id = iapyx::design::StmtId::from(at as u32);
-            matches!(design.stmt(id).kind, StmtKind::WaitOrder { .. }).then(|| design.stmt_text(id))
-        })
-        .collect();
-    held.sort();
-    held
-}
-
-/// Every cycle delay the design holds, as text, sorted.
-fn cycle_delays(design: &Design) -> Vec<String> {
-    let mut held: Vec<String> = (0..design.stmts().len())
-        .filter_map(|at| {
-            let id = iapyx::design::StmtId::from(at as u32);
-            matches!(design.stmt(id).kind, StmtKind::CycleDelay { .. })
-                .then(|| design.stmt_text(id))
-        })
-        .collect();
-    held.sort();
-    held
-}
-
 /// Neither reference reads a `wait_order`: Icarus Verilog 13.0 refuses the
 /// statement with a syntax error, under `-g2012`, and Verilator 5.054
 /// with `Unsupported: wait_order`. Elaboration holds it on the statement

@@ -13,19 +13,6 @@ fn clocking_blocks(design: &Design, instance: InstanceId) -> Vec<String> {
     held
 }
 
-/// Every cycle delay the design holds, as text, sorted.
-fn cycle_delays(design: &Design) -> Vec<String> {
-    let mut held: Vec<String> = (0..design.stmts().len())
-        .filter_map(|at| {
-            let id = iapyx::design::StmtId::from(at as u32);
-            matches!(design.stmt(id).kind, StmtKind::CycleDelay { .. })
-                .then(|| design.stmt_text(id))
-        })
-        .collect();
-    held.sort();
-    held
-}
-
 const RUN: &str = concat!(
     "module top;\n",
     "  logic clk = 0;\n",

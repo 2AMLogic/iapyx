@@ -21,8 +21,12 @@ use iapyx_value::{Bit, Vec4};
 
 #[path = "common/nested_function_query.rs"]
 mod nested_function_query;
+#[path = "common/statement_collectors.rs"]
+mod statement_collectors;
 #[path = "typing_common/mod.rs"]
 mod typing;
+
+use statement_collectors::{cycle_delays, cycle_drives, wait_orders};
 
 /// Elaborates text read as Verilog-2005 from one file.
 fn plain(text: &str) -> Elaborated {
@@ -48580,32 +48584,6 @@ fn a_randcase_requires_systemverilog() {
     assert!(!parsed.is_ok(), "{}", parsed.render("top.v"));
 }
 
-/// Every `wait_order` the design holds, as text, sorted.
-fn wait_orders(found: &Elaborated) -> Vec<String> {
-    let mut held: Vec<String> = (0..found.design.stmts().len())
-        .filter_map(|at| {
-            let id = StmtId::from(at as u32);
-            matches!(stmt(found, id).kind, StmtKind::WaitOrder { .. })
-                .then(|| found.design.stmt_text(id))
-        })
-        .collect();
-    held.sort();
-    held
-}
-
-/// Every cycle delay the design holds, as text, sorted.
-fn cycle_delays(found: &Elaborated) -> Vec<String> {
-    let mut held: Vec<String> = (0..found.design.stmts().len())
-        .filter_map(|at| {
-            let id = StmtId::from(at as u32);
-            matches!(stmt(found, id).kind, StmtKind::CycleDelay { .. })
-                .then(|| found.design.stmt_text(id))
-        })
-        .collect();
-    held.sort();
-    held
-}
-
 /// A `wait_order` (IEEE 1800 §15.5) is held on the statement as it is
 /// written, where it was reported as not elaborated yet: the named events
 /// it waits for, in their order, and the statements of its action block,
@@ -48648,7 +48626,7 @@ fn a_wait_order_is_held_with_its_events_and_its_action_block() {
     ]
     .map(str::to_owned);
     expected.sort();
-    assert_eq!(wait_orders(&found), expected, "{}", found.render());
+    assert_eq!(wait_orders(&found.design), expected, "{}", found.render());
 
     let body = initial_body(&found, "top");
     let run = block_statements(&found, body);
@@ -48979,7 +48957,7 @@ fn a_cycle_delay_is_held_with_its_count_and_its_statement() {
     ]
     .map(str::to_owned);
     expected.sort();
-    assert_eq!(cycle_delays(&found), expected, "{}", found.render());
+    assert_eq!(cycle_delays(&found.design), expected, "{}", found.render());
     let body = initial_body(&found, "top");
     assert_eq!(
         block_statements(&found, body),
@@ -49056,25 +49034,6 @@ fn a_cycle_delay_is_held_with_its_count_and_its_statement() {
     );
 }
 
-/// Every assignment whose timing control is a cycle delay, as text, sorted.
-fn cycle_drives(found: &Elaborated) -> Vec<String> {
-    let mut held: Vec<String> = (0..found.design.stmts().len())
-        .filter_map(|at| {
-            let id = StmtId::from(at as u32);
-            matches!(
-                &stmt(found, id).kind,
-                StmtKind::Assign {
-                    control: Some(TimingControl::Cycle(_)),
-                    ..
-                }
-            )
-            .then(|| found.design.stmt_text(id))
-        })
-        .collect();
-    held.sort();
-    held
-}
-
 /// A cycle delay written inside a nonblocking assignment (IEEE 1800 §14.16)
 /// is held on the drive of a signal of a clocking block as the timing
 /// control of the assignment, `cb.q <= ##2 x;`, where it was reported as
@@ -49126,10 +49085,10 @@ fn a_cycle_delay_is_held_on_the_drive_of_a_signal_of_a_clocking_block() {
     ]
     .map(str::to_owned);
     expected.sort();
-    assert_eq!(cycle_drives(&found), expected, "{}", found.render());
+    assert_eq!(cycle_drives(&found.design), expected, "{}", found.render());
     // No statement of the design is a cycle delay: each delay is the
     // control of its drive.
-    assert!(cycle_delays(&found).is_empty(), "{}", found.render());
+    assert!(cycle_delays(&found.design).is_empty(), "{}", found.render());
 
     let body = initial_body(&found, "top");
     assert_eq!(
@@ -49285,7 +49244,7 @@ fn a_cycle_delay_inside_any_other_assignment_is_an_error_at_the_cycle_delay() {
     ]
     .map(str::to_owned);
     expected.sort();
-    assert_eq!(cycle_drives(&found), expected, "{}", found.render());
+    assert_eq!(cycle_drives(&found.design), expected, "{}", found.render());
 }
 
 /// A `final` procedure takes no cycle delay (IEEE 1800 §9.2.3): not on a
@@ -49349,7 +49308,10 @@ fn a_cycle_delayed_drive_in_a_function_requires_a_background_fork() {
     );
     assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
     assert_eq!(found.diagnostics[0].code, Code::Timing);
-    assert_eq!(cycle_drives(&found), ["cb.q <= ## 2 0;", "cb.q <= ## 2 1;"]);
+    assert_eq!(
+        cycle_drives(&found.design),
+        ["cb.q <= ## 2 0;", "cb.q <= ## 2 1;"]
+    );
 }
 
 /// A real or fractional time literal requires parentheses in a cycle
@@ -49391,7 +49353,7 @@ fn a_drive_with_a_cycle_delay_needs_no_default_clocking_block() {
     assert!(found.diagnostics.is_empty(), "{}", found.render());
     assert!(found.design.is_complete(), "{}", found.render());
     assert_eq!(
-        cycle_drives(&found),
+        cycle_drives(&found.design),
         ["cb.q <= ## 2 1;"],
         "{}",
         found.render()
