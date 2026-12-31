@@ -680,6 +680,10 @@ pub struct Evaluator<'a> {
     /// Skipped operands in the bodies of constant functions that passed
     /// their checks whatever the values of the variables they name.
     pub(super) checked_operands: Rc<RefCell<Vec<SyntaxNode>>>,
+    /// The type each tagged union expression takes from the cast, the
+    /// operator or the assignment around it (IEEE 1800-2017 §11.9), by the
+    /// node of the expression.
+    pub(super) tagged_targets: Rc<RefCell<Vec<(SyntaxNode, DataType)>>>,
     /// Defaults validated for a supplied argument in this evaluator's instance.
     /// An optional constant fold can skip checks required by a constant expression.
     pub(super) checked_unused_defaults: Rc<RefCell<Vec<(SyntaxNode, bool)>>>,
@@ -770,6 +774,7 @@ impl<'a> Evaluator<'a> {
             value_probe: None,
             folding_value: false,
             checked_operands: Rc::default(),
+            tagged_targets: Rc::default(),
             checked_unused_defaults: Rc::default(),
             in_elaboration_constant: false,
             pattern_origin: PatternOrigin::Expression,
@@ -990,6 +995,18 @@ impl<'a> Evaluator<'a> {
                 SyntaxKind::TAGGED_EXPR if target.is_some() => {
                     ast::TaggedExpr::cast(node).map(Top::Tagged)
                 }
+                // The branches of a conditional that are all tagged union
+                // expressions take the target. It is read as any other
+                // conditional is.
+                SyntaxKind::CONDITIONAL_EXPR => {
+                    if let Some(target) = target {
+                        self.give_tagged_type(
+                            &Self::untyped_tagged(&SyntaxElement::Node(node)),
+                            target,
+                        );
+                    }
+                    None
+                }
                 SyntaxKind::NEW_EXPR if with_new && depth == start_depth => {
                     ast::NewExpr::cast(node)
                         .and_then(|new| new.size().map(|size| Top::New(new, size)))
@@ -1032,6 +1049,7 @@ impl<'a> Evaluator<'a> {
             value_probe: None,
             folding_value: self.folding_value,
             checked_operands: Rc::clone(&self.checked_operands),
+            tagged_targets: Rc::clone(&self.tagged_targets),
             checked_unused_defaults: Rc::clone(&self.checked_unused_defaults),
             in_elaboration_constant: false,
             pattern_origin: PatternOrigin::Expression,

@@ -33623,3 +33623,69 @@ fn a_matches_predicate_stands_in_skipped_branches_and_calls() {
         assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
     }
 }
+
+/// A cast, an equality or case equality operator and the other branch of a
+/// conditional give a tagged union expression its type, as the target of an
+/// assignment does through a conditional (IEEE 1800-2017 §11.9).
+#[test]
+fn a_tagged_union_expression_takes_its_type_from_the_expression_around_it() {
+    let scope = scope_of_sv(&format!(
+        "{TAGGED} \
+         function automatic int assigned(input int n); \
+           u_t x; \
+           x = n > 0 ? tagged Word n : tagged None; \
+           if (x == tagged None) return -1; \
+           if (x != (n > 2 ? tagged Word n : x)) return -2; \
+           return (u_t'(tagged Word (x.Word)) === x) ? x.Word : -3; \
+         endfunction \
+         function automatic u_t next(input u_t x); \
+           return x matches tagged Word .v ? tagged Word (v + 1) : tagged None; \
+         endfunction \
+         function automatic int bound(input u_t x); \
+           return x matches tagged Word .v ? x == tagged Word v : -1; \
+         endfunction"
+    ));
+    for (text, expected) in [
+        ("W == tagged Word 5", 1),
+        ("(tagged Nib 4'h5) != W", 1),
+        ("W === (tagged Word (5))", 1),
+        ("N !== tagged None", 0),
+        ("u_t'(tagged Nib 4'd3)", 0x2_0000_0003),
+        ("u_t'(1'b0 ? tagged None : tagged Word 9)", 0x1_0000_0009),
+        ("(1'b0 ? tagged None : tagged Word 5) == W", 1),
+        ("1'b1 ? tagged Word 7 : W", 0x1_0000_0007),
+        ("1'b0 ? tagged Word 7 : W", 0x1_0000_0005),
+        ("1'b1 ? W : tagged None", 0x1_0000_0005),
+        (
+            "W matches tagged Word .v ? tagged Word (v + 2) : W",
+            0x1_0000_0007,
+        ),
+        ("assigned(5)", 5),
+        ("assigned(0)", -1),
+        ("assigned(1)", 1),
+        ("next(W).Word", 6),
+        ("next(N) == tagged None", 1),
+        ("bound(W)", 1),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+/// The type the context gives is checked as the target of an assignment is,
+/// and a context that writes no type gives none.
+#[test]
+fn a_tagged_union_expression_without_a_tagged_union_around_it_is_reported() {
+    for (expression, message) in [
+        ("int'(tagged Word 1)", "the target has type `int`"),
+        ("1 == tagged Word 1", "the target has type"),
+        ("1'b0 ? 1 : tagged Word 1", "the target has type"),
+        ("u_t'(tagged Other 1)", "has no member `Other`"),
+        ("signed'(tagged Word 1)", "tagged union expression"),
+        ("tagged Word 1 == tagged Word 1", "tagged union expression"),
+    ] {
+        let source = format!("module m; {TAGGED} localparam P = {expression}; endmodule");
+        let (_, diagnostics) = module_reporting_sv(&source);
+        let messages = format!("{:?}", diagnostics.messages());
+        assert!(messages.contains(message), "{expression}: {messages}");
+    }
+}
