@@ -1,5 +1,6 @@
-//! The patterns of a pattern-matching case (IEEE 1800-2017 §12.6, §12.6.1):
-//! constants, wildcards, variables, and structures and tagged unions of them.
+//! The patterns of a pattern-matching case and of the condition of a
+//! conditional statement (IEEE 1800-2017 §12.6, §12.6.1, §12.6.2): constants,
+//! wildcards, variables, and structures and tagged unions of them.
 
 use crate::typing::constructs::member_key;
 
@@ -45,6 +46,78 @@ pub(super) struct Field {
     tag: Option<Rc<Tag>>,
 }
 
+/// A term of a predicate that holds a `matches` (§12.6.2).
+#[derive(Clone)]
+pub(super) enum Term {
+    /// `operand matches pattern`, and the node it is written at.
+    Match {
+        node: SyntaxNode,
+        operand: SyntaxNode,
+        pattern: SyntaxNode,
+    },
+    /// An expression read as a condition.
+    Truth(SyntaxNode),
+}
+
+/// The terms of the condition of a conditional statement, in the order they
+/// are read, or `None` for a condition no term of which is a `matches`.
+pub(super) fn predicate_terms(condition: &SyntaxNode) -> Option<Vec<Term>> {
+    let mut terms = Vec::new();
+    flatten(condition, &mut terms);
+    terms
+        .iter()
+        .any(|term| matches!(term, Term::Match { .. }))
+        .then_some(terms)
+}
+
+/// A `matches` that leads a predicate holds the terms after it as its guards;
+/// any other leading term stands in a `COND_PREDICATE` with them.
+fn flatten(node: &SyntaxNode, terms: &mut Vec<Term>) {
+    match node.kind() {
+        SyntaxKind::MATCHES_EXPR => {
+            let mut children = node.children();
+            if let (Some(operand), Some(pattern)) = (children.next(), children.next()) {
+                terms.push(Term::Match {
+                    node: node.clone(),
+                    operand: operand.clone(),
+                    pattern: pattern.clone(),
+                });
+            }
+            for guard in node.child_nodes(SyntaxKind::PATTERN_GUARD) {
+                if let Some(term) = guard.children().next() {
+                    flatten(&term, terms);
+                }
+            }
+        }
+        SyntaxKind::COND_PREDICATE | SyntaxKind::PATTERN_GUARD => {
+            for child in node.children() {
+                flatten(&child, terms);
+            }
+        }
+        _ => match node.children().next() {
+            Some(child)
+                if node.kind() == SyntaxKind::EXPR
+                    && matches!(
+                        child.kind(),
+                        SyntaxKind::MATCHES_EXPR | SyntaxKind::COND_PREDICATE
+                    ) =>
+            {
+                flatten(&child, terms)
+            }
+            _ => terms.push(Term::Truth(node.clone())),
+        },
+    }
+}
+
+/// The value a pattern is matched against, read once.
+struct Matched {
+    value: Value,
+    /// The bits the type of the value holds, where a longer constant pattern
+    /// had it read wider.
+    binding: Value,
+    ty: DataType,
+}
+
 /// A constant of a pattern and how it compares with the value it matches.
 pub(super) type Resolved = Pattern<(Value, CaseComparison), Field>;
 
@@ -53,25 +126,30 @@ fn invalid<T>(node: &SyntaxNode, message: impl Into<String>) -> Result<T, BodyEr
 }
 
 impl Written {
+    /// Reads the pattern written at `pattern`.
+    pub(super) fn at(pattern: &SyntaxNode) -> Result<Self, BodyError> {
+        Self::read(pattern, &mut Vec::new())
+    }
+
     pub(super) fn of(item: &ast::CaseItem) -> Result<Self, BodyError> {
         let Some(pattern) = item.syntax().children().next() else {
             return invalid(item.syntax(), "the case item has no pattern");
         };
-        Self::read(pattern, &mut Vec::new())
+        Self::at(&pattern)
     }
 
     /// Reads one pattern. `names` holds the identifiers the whole pattern of
     /// the arm has bound so far, which shall be unique (§12.6).
-    fn read(pattern: SyntaxNode, names: &mut Vec<String>) -> Result<Self, BodyError> {
+    fn read(pattern: &SyntaxNode, names: &mut Vec<String>) -> Result<Self, BodyError> {
         match pattern.kind() {
             SyntaxKind::PATTERN => match pattern.child_node(SyntaxKind::PATH_EXPR) {
-                Some(name) => Self::variable(name, names),
+                Some(name) => Self::variable(name.clone(), names),
                 None => Ok(Self::Wildcard),
             },
-            SyntaxKind::ASSIGN_PATTERN => Self::structure(pattern, names),
-            SyntaxKind::TAGGED_EXPR => Self::tagged(pattern, names),
-            SyntaxKind::REPLICATION => invalid(&pattern, "a replication is not a pattern"),
-            _ => Ok(Self::Constant(pattern)),
+            SyntaxKind::ASSIGN_PATTERN => Self::structure(pattern.clone(), names),
+            SyntaxKind::TAGGED_EXPR => Self::tagged(pattern.clone(), names),
+            SyntaxKind::REPLICATION => invalid(pattern, "a replication is not a pattern"),
+            _ => Ok(Self::Constant(pattern.clone())),
         }
     }
 
@@ -81,7 +159,7 @@ impl Written {
             return invalid(&pattern, "`tagged` names no member");
         };
         let held = match children.next() {
-            Some(held) => Some(Box::new(Self::read(held, names)?)),
+            Some(held) => Some(Box::new(Self::read(&held, names)?)),
             None => None,
         };
         Ok(Self::Tagged(pattern.text_range(), Some(member), held))
@@ -127,12 +205,12 @@ impl Written {
                     )
                 }
                 (true, false) => (None, Self::variable(first, names)?),
-                (false, false) => (None, Self::read(first, names)?),
+                (false, false) => (None, Self::read(&first, names)?),
                 (false, true) => {
                     let Some(value) = children.next() else {
                         return invalid(item.syntax(), "the member has no pattern");
                     };
-                    (Some(first), Self::read(value, names)?)
+                    (Some(first), Self::read(&value, names)?)
                 }
             };
             if fields
@@ -507,6 +585,200 @@ impl Frame<'_> {
         Ok(())
     }
 
+    /// Checks one term of the condition of a conditional statement: what a
+    /// `matches` reads, its pattern against that type and the variables the
+    /// pattern binds, which the terms after it and the first branch read.
+    pub(super) fn check_predicate_term(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        mode: FrameMode,
+        term: &Term,
+    ) -> Result<(), ()> {
+        let (node, operand, pattern) = match term {
+            Term::Match {
+                node,
+                operand,
+                pattern,
+            } => (node, operand, pattern),
+            Term::Truth(expr) => return self.check_truth(evaluator, mode, expr, "a condition"),
+        };
+        let ty = self.read_for_check(evaluator, mode, |inner| {
+            inner.value_of_node(operand, SELF, false).ty
+        });
+        if ty == DataType::Error {
+            return Err(());
+        }
+        if ty == DataType::Void {
+            return report(
+                evaluator,
+                operand.text_range(),
+                "a `matches` needs an expression with a value",
+            );
+        }
+        let pattern = Written::at(pattern)
+            .and_then(|pattern| pattern.against(&ty))
+            .map_err(|error| error.report(evaluator.diags))?;
+        let comparison = match &pattern {
+            Pattern::Constant(expr) => {
+                if ty.bit_width().is_none() {
+                    return report(
+                        evaluator,
+                        expr.text_range(),
+                        format!("a constant pattern requires an integral expression, found {ty}"),
+                    );
+                }
+                let found = self.pattern_constant_type(evaluator, expr)?;
+                let Ok(comparison) = CaseComparison::of(&[ty.clone(), found]) else {
+                    return report(
+                        evaluator,
+                        expr.text_range(),
+                        "this pattern cannot be compared with its expression",
+                    );
+                };
+                Some(comparison)
+            }
+            _ => None,
+        };
+        let mut variables = Vec::new();
+        pattern.variables(&ty, &mut variables);
+        let resolved = self.resolve_pattern(evaluator, pattern, &ty, comparison)?;
+        if mode == FrameMode::CheckDeclarations {
+            Rc::make_mut(&mut self.declarations)
+                .predicate_patterns
+                .insert(node.text_range(), (resolved, comparison));
+        }
+        for (name, ty) in variables {
+            self.bind_pattern_variable(&name, &ty, None);
+        }
+        Ok(())
+    }
+
+    fn check_truth(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        mode: FrameMode,
+        expr: &SyntaxNode,
+        what: &str,
+    ) -> Result<(), ()> {
+        let ty = self.read_for_check(evaluator, mode, |inner| {
+            inner.value_of_node(expr, SELF, false).ty
+        });
+        if ty == DataType::Error {
+            return Err(());
+        }
+        if !readable_as_truth(&ty) {
+            return report(
+                evaluator,
+                expr.text_range(),
+                format!("{what} shall be integral, real or a string, and this is a {ty}"),
+            );
+        }
+        Ok(())
+    }
+
+    /// Reads the terms of a condition in order, up to the first that does not
+    /// hold, binding the variables of each pattern that matches (§12.6.2).
+    /// The caller opens the scope the variables live in.
+    pub(super) fn predicate_holds(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        terms: &[Term],
+    ) -> Result<bool, ()> {
+        let declarations = Rc::clone(&self.declarations);
+        for term in terms {
+            let (node, operand) = match term {
+                Term::Match { node, operand, .. } => (node, operand),
+                Term::Truth(expr) => {
+                    if self.truth_of(evaluator, expr)? != Some(true) {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+            };
+            let Some((pattern, comparison)) =
+                declarations.predicate_patterns.get(&node.text_range())
+            else {
+                return report(
+                    evaluator,
+                    node.text_range(),
+                    "internal error: the pattern was not resolved",
+                );
+            };
+            let matched = self.read_matched(evaluator, operand, *comparison)?;
+            let dont_cares = DontCares::of_keyword("case");
+            if !self.match_pattern(evaluator, node, pattern, &matched, dont_cares)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Reads the expression patterns are matched against. Where a constant
+    /// pattern is longer, it is read at that width for the comparison, and a
+    /// pattern variable takes the bits of it that its own type holds.
+    fn read_matched(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        expr: &SyntaxNode,
+        comparison: Option<CaseComparison>,
+    ) -> Result<Matched, ()> {
+        let selected = self.read(evaluator, |inner| match comparison {
+            Some(comparison) => {
+                let ty = inner.value_of_node(expr, SELF, false).ty;
+                let mut selected = inner.eval(expr, comparison.context(), true);
+                selected.ty = ty;
+                selected
+            }
+            None => inner.evaluate_whole(expr),
+        });
+        let value = selected.value.ok_or(())?;
+        let binding = match (&value, comparison) {
+            (Value::Int(bits, _), Some(_)) => {
+                let width = selected.ty.bit_width().ok_or(())?;
+                let sign = selected.ty.sign().unwrap_or_default();
+                Value::Int(bits.resized(width, sign), sign)
+            }
+            _ => value.clone(),
+        };
+        Ok(Matched {
+            value,
+            binding,
+            ty: selected.ty,
+        })
+    }
+
+    /// Matches one pattern, binding its variables where it matches.
+    fn match_pattern(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        node: &SyntaxNode,
+        pattern: &Resolved,
+        matched: &Matched,
+        dont_cares: DontCares,
+    ) -> Result<bool, ()> {
+        // A whole constant compares with the value as it was read, wider than
+        // its type where a constant is. A structure and a variable take the
+        // bits the type holds.
+        let value = match pattern {
+            Pattern::Constant(_) => &matched.value,
+            _ => &matched.binding,
+        };
+        let mut bound = Vec::new();
+        let Some(holds) = pattern.matches(value, &matched.ty, dont_cares, &mut bound) else {
+            return report(
+                evaluator,
+                node.text_range(),
+                "internal error: the pattern cannot be compared",
+            );
+        };
+        if holds {
+            for (name, ty, value) in bound {
+                self.bind_pattern_variable(&name, &ty, Some(value));
+            }
+        }
+        Ok(holds)
+    }
+
     /// Checks one arm in its own scope: its variables and its guard.
     pub(super) fn check_match_arm(
         &mut self,
@@ -548,27 +820,8 @@ impl Frame<'_> {
             .case_comparisons
             .get(&case.syntax().text_range())
             .copied();
-        // The selector is read once. Where a constant pattern is longer, it
-        // is read at that width for the comparison, and a pattern variable
-        // takes the bits of it that the selector's own type holds.
-        let selected = self.read(evaluator, |inner| match comparison {
-            Some(comparison) => {
-                let ty = inner.value_of_node(selector, SELF, false).ty;
-                let mut selected = inner.eval(selector, comparison.context(), true);
-                selected.ty = ty;
-                selected
-            }
-            None => inner.evaluate_whole(selector),
-        });
-        let value = selected.value.ok_or(())?;
-        let binding = match (&value, comparison) {
-            (Value::Int(bits, _), Some(_)) => {
-                let width = selected.ty.bit_width().ok_or(())?;
-                let sign = selected.ty.sign().unwrap_or_default();
-                Value::Int(bits.resized(width, sign), sign)
-            }
-            _ => value.clone(),
-        };
+        // The selector is read once.
+        let selected = self.read_matched(evaluator, selector, comparison)?;
         let dont_cares = DontCares::of_keyword(case.keyword().unwrap_or_default());
         let mut default = None;
         for arm in case.arms() {
@@ -583,29 +836,10 @@ impl Frame<'_> {
                     "internal error: the case pattern was not resolved",
                 );
             };
-            // A whole constant compares with the selector as it was read,
-            // wider than its type where a constant is. A structure and a
-            // variable take the bits the selector's type holds.
-            let matched_value = match pattern {
-                Pattern::Constant(_) => &value,
-                _ => &binding,
-            };
-            let mut bound = Vec::new();
-            let Some(matched) =
-                pattern.matches(matched_value, &selected.ty, dont_cares, &mut bound)
-            else {
-                return fail(
-                    evaluator,
-                    item.syntax().text_range(),
-                    "internal error: the case pattern cannot be compared",
-                );
-            };
-            if !matched {
-                continue;
-            }
             let ran = self.scoped(|frame| {
-                for (name, ty, value) in bound {
-                    frame.bind_pattern_variable(&name, &ty, Some(value));
+                let node = item.syntax();
+                if !frame.match_pattern(evaluator, node, pattern, &selected, dont_cares)? {
+                    return Ok(None);
                 }
                 if let Some(guard) = item.guard() {
                     if frame.truth_of(evaluator, &guard)? != Some(true) {

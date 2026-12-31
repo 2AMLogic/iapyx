@@ -33371,3 +33371,111 @@ fn misuses_of_a_tagged_union_are_reported_where_they_are_written() {
         );
     }
 }
+
+/// A `matches` in the condition of an `if` reads the first branch with the
+/// variables of its pattern where it matches, and the `else` branch where it
+/// does not (IEEE 1800-2017 §12.6.2).
+#[test]
+fn a_matches_condition_selects_a_branch_and_binds_its_variables() {
+    let scope = scope_of_sv(&format!(
+        "{TAGGED} \
+         typedef struct packed {{ bit [3:0] a, b; }} pair_t; \
+         function automatic int f(input u_t u); \
+           if (u matches tagged Word .n &&& n > 5) return n + 1000; \
+           else if (u matches tagged Word 5) return 55; \
+           else if (u matches tagged Word .n) return n; \
+           else if (u matches tagged None) return -1; \
+           return 100; \
+         endfunction \
+         function automatic int g(input pair_t p); \
+           int n = 40; \
+           if (p matches '{{4'd1, .n}}) return n; \
+           else return n + p.a; \
+         endfunction \
+         function automatic int h(input int x); \
+           if (x matches 8'd3) return 1; \
+           if (x matches .y &&& y matches .z &&& z > 10) begin \
+             y += 1; \
+             return y + z; \
+           end \
+           return 0; \
+         endfunction \
+         function automatic int k(input u_t u, input int x); \
+           if (x > 0 &&& u matches tagged Word .n &&& n == x) return n; \
+           return 0; \
+         endfunction"
+    ));
+    for (call, expected) in [
+        ("f(tagged Word 9)", 1009),
+        ("f(W)", 55),
+        ("f(tagged Word 3)", 3),
+        ("f(N)", -1),
+        ("f(B)", 100),
+        // The `else` branch reads the local the pattern variable shadows.
+        ("g('{1, 7})", 7),
+        ("g('{2, 7})", 42),
+        ("h(3)", 1),
+        ("h(32'h103)", 519),
+        ("h(20)", 41),
+        ("h(4)", 0),
+        ("k(W, 5)", 5),
+        ("k(W, 4)", 0),
+        // A term that does not hold ends the reading of the condition.
+        ("k(N, 0)", 0),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+/// The variables of a pattern are not read in the `else` branch or after the
+/// statement, and a pattern is checked against its type where the statement
+/// does not run.
+#[test]
+fn misuses_of_a_matches_condition_are_errors() {
+    for body in [
+        "if (p matches .v) return v; else return v;",
+        "if (p matches .v) p = 1; return v;",
+        "if (p > 0 &&& v > 0 &&& p matches .v) return 1;",
+        "if (0) if (p matches tagged Word .v) return v;",
+        "if (0) if (p matches '{.v, .w}) return v;",
+        "if (p matches .v &&& nothing) return v;",
+    ] {
+        let source = format!(
+            "module m; function automatic int f(input int p); {body} return 0; \
+             endfunction localparam P = f(1); endmodule"
+        );
+        let (_, diagnostics) = module_reporting_sv(&source);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(!diagnostics.errors().is_empty(), "{source}");
+    }
+}
+
+/// A pattern variable is passed to a function, from a branch that runs and
+/// one that does not, and a `matches` condition is read where the function
+/// that holds it is skipped or called by itself.
+#[test]
+fn a_matches_condition_stands_in_recursive_and_skipped_calls() {
+    let scope = scope_of_sv(
+        "function automatic int down(input int x); \
+           if (x matches 0) return 100; \
+           else if (x matches .n &&& n > 0) return down(n - 1) + 1; \
+           return -1; \
+         endfunction \
+         function automatic int skipped(input int x); \
+           if (0) begin if (x matches .n) return down(n); end \
+           return (0 && down(x) == 0) ? 1 : 2; \
+         endfunction",
+    );
+    for (call, expected) in [
+        ("down(3)", 103),
+        ("down(-4)", -1),
+        ("skipped(3)", 2),
+        ("1 || down(2) ? 5 : 6", 5),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
