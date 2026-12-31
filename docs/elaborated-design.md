@@ -518,8 +518,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   cast to `real` and arguments to system functions, in each layer. The
   array query functions are of IEEE 1800 alone. An array query of a net or
   variable reads its declared shape. A query that needs the current runtime
-  length of a dynamic array is rejected in a constant expression. The
-  conversions of a `shortreal` are not read. The references disagree on the
+  length of a dynamic array is rejected in a constant expression.
+  `$shortrealtobits` and `$bitstoshortreal` are read, an integral argument
+  of the first rounded to single precision once. The references disagree on the
   value of a real beyond the range of an `integer`, on a `string`
   parameter and on a real given to the mathematical functions and the
   conversions, on `$dimensions` of a packed vector and on the size of a
@@ -1799,7 +1800,7 @@ section of the language it belongs to. It renders as a compiler prints
 it, with a note per macro expansion:
 
 ```
-defs.vh:1:30: error: the system function `$shortrealtobits` (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet
+defs.vh:1:30: error: a tagged union expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet
 top.v:3:3: note: in this expansion of macro `LIMIT`
 defs.vh:1:9: note: macro `LIMIT` defined here
 ```

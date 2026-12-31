@@ -87,6 +87,19 @@ fn preprocessed(sources: &[(&str, &str)], files: &[&str]) -> Elaborated {
     elaborate(vec![SourceFile::with_source(parse(&out.text), unit)], None)
 }
 
+/// [`preprocessed`] with the text read as IEEE 1800.
+fn preprocessed_systemverilog(sources: &[(&str, &str)], files: &[&str]) -> Elaborated {
+    let out = Memory::new(sources).run(files);
+    assert!(
+        !out.has_errors(),
+        "the preprocessor reported: {:?}",
+        out.diagnostics
+    );
+    let unit = SourceUnit::preprocessed(Arc::from(out.text.as_str()), Arc::new(out.map));
+    let parsed = Language::SystemVerilog.parse(&out.text);
+    elaborate(vec![SourceFile::with_source(parsed, unit)], None)
+}
+
 /// Every diagnostic rendered, one per line.
 fn lines(found: &Elaborated) -> Vec<String> {
     found.render().lines().map(str::to_owned).collect()
@@ -1956,12 +1969,10 @@ fn a_location_resolves_through_an_include_and_a_macro_expansion() {
 
 #[test]
 fn a_diagnostic_inside_a_macro_expansion_names_the_use_and_the_definition() {
-    let found = preprocessed(
+    // `tagged` is IEEE 1800 alone.
+    let found = preprocessed_systemverilog(
         &[
-            (
-                "defs.vh",
-                "`define LIMIT localparam L = $shortrealtobits(2);\n",
-            ),
+            ("defs.vh", "`define LIMIT localparam L = tagged Valid 2;\n"),
             (
                 "top.v",
                 "`include \"defs.vh\"\nmodule top;\n  `LIMIT\nendmodule\n",
@@ -1972,7 +1983,7 @@ fn a_diagnostic_inside_a_macro_expansion_names_the_use_and_the_definition() {
     let diagnostics = lines(&found);
     assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
     assert!(diagnostics[0].starts_with("defs.vh:1:"));
-    assert!(diagnostics[0].contains("the system function `$shortrealtobits`"));
+    assert!(diagnostics[0].contains("a tagged union expression"));
     assert_eq!(
         diagnostics[1],
         "top.v:3:3: note: in this expansion of macro `LIMIT`"
@@ -7232,6 +7243,106 @@ endmodule",
 }
 
 #[test]
+fn shortreal_bit_conversions_elaborate_wherever_a_constant_stands() {
+    // IEEE 1800-2017 §20.4: `$shortrealtobits` gives the 32 bits of its
+    // argument as a `shortreal`, and `$bitstoshortreal` the value of 32.
+    let found = systemverilog(
+        "module leaf #(parameter logic [31:0] B = $shortrealtobits(0.5))();
+  if (B == 32'h3f800000) begin : overridden wire ok; end
+  if (B == 32'h3f000000) begin : by_default wire ok; end
+endmodule
+module top;
+  localparam A = $shortrealtobits(1.5);
+  localparam shortreal S = $bitstoshortreal(32'h3fc00000);
+  localparam R = $bitstoshortreal(32'h40200000);
+  localparam N = $shortrealtobits(-2);
+  if (A == 32'h3fc00000 && $bits(A) == 32) begin : bits wire ok; end
+  if (S == 1.5 && R == 2.5) begin : reals wire ok; end
+  if (N == 32'hc0000000) begin : integral wire ok; end
+  if ($shortrealtobits((1.0)) == 32'h3f800000) begin : condition wire ok; end
+  wire [$shortrealtobits(0.0) + 3:0] w;
+  if ($bits(w) == 4) begin : range wire ok; end
+  leaf d();
+  leaf #($shortrealtobits(1.0)) u();
+endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for name in [
+        "top.bits.ok",
+        "top.reals.ok",
+        "top.integral.ok",
+        "top.condition.ok",
+        "top.range.ok",
+        "top.d.by_default.ok",
+        "top.u.overridden.ok",
+    ] {
+        object(&found, name);
+    }
+}
+
+#[test]
+fn shortrealtobits_rounds_an_integral_argument_once() {
+    // 2**55 + 2**31 + 1 is just above the midpoint of two `shortreal`
+    // values, and on it once it is rounded to a `real` (§6.12).
+    let found = systemverilog(
+        "module top;
+  localparam A = $shortrealtobits(64'h0080_0000_8000_0001);
+  localparam B = $shortrealtobits(shortreal'(64'h0080_0000_8000_0001));
+  if (A == 32'h5b000001 && B == A) begin : once wire ok; end
+endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    object(&found, "top.once.ok");
+}
+
+#[test]
+fn a_shortreal_parameter_keeps_the_bits_bitstoshortreal_was_given() {
+    // A signaling NaN of each sign, a quiet one with a payload, a negative
+    // zero, the smallest subnormal and a negative infinity.
+    for bits in [
+        0x7f80_0001_u32,
+        0xffa5_5a5a,
+        0x7fc0_1234,
+        0x8000_0000,
+        0x0000_0001,
+        0xff80_0000,
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+  localparam shortreal S = $bitstoshortreal(32'h{bits:08x});
+  localparam shortreal T = S;
+  localparam B = $shortrealtobits(T);
+  if (B == 32'h{bits:08x}) begin : kept wire ok; end
+endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        object(&found, "top.kept.ok");
+    }
+}
+
+#[test]
+fn shortreal_conversions_require_systemverilog() {
+    for (name, argument) in [
+        ("$shortrealtobits", "1.5"),
+        ("$bitstoshortreal", "32'h3fc00000"),
+    ] {
+        let text = format!("module top; localparam Q = {name}({argument}); endmodule");
+        let verilog = plain(&text);
+        let [diagnostic] = verilog.diagnostics.as_slice() else {
+            panic!("{name}: {}", verilog.render());
+        };
+        assert!(diagnostic.message.contains("requires SystemVerilog"));
+        assert_eq!(
+            verilog.design.sources().text(diagnostic.loc.unwrap()),
+            Some(name)
+        );
+        let sv = systemverilog(&text);
+        assert!(sv.diagnostics.is_empty(), "{}", sv.render());
+    }
+}
+
+#[test]
 fn parameter_patterns_keep_the_constant_width_limit_for_function_arguments() {
     let found = systemverilog(
         r#"module top;
@@ -11156,7 +11267,7 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "  covergroup cg; endgroup\n",
         "  import \"DPI-C\" function void f();\n",
         "  constraint other::c { x > 0; }\n",
-        "  wire [3:0] r [0:$shortrealtobits(4)];\n",
+        "  wire [3:0] r [0:tagged Valid 4];\n",
         "  specify $setup(u.a, posedge u.b, 1); endspecify\n",
         "  parameter struct packed { logic a; } S = 1;\n",
         "  function fnc; input a; fnc = a; endfunction\n",
