@@ -705,7 +705,7 @@ fn walk_on(
         let (node, mut access) = match visit {
             Visit::Node(node, access) => (node, access),
             Visit::MatchArm(item, access) => {
-                use super::case_matches::Pattern;
+                use super::case_matches::Written as Pattern;
                 let start = locals.len();
                 blocks.push(start);
                 pending.push(Visit::LeaveScope(start));
@@ -716,16 +716,21 @@ fn walk_on(
                 if let Some(guard) = item.guard() {
                     pending.push(Visit::Node(guard, access));
                 }
-                match Pattern::of(&item)? {
-                    Pattern::Variable(name) => {
-                        pending.push(Visit::Declare(
+                // Pushed in reverse, so the names are declared as written.
+                let mut patterns = vec![Pattern::of(&item)?];
+                while let Some(pattern) = patterns.pop() {
+                    match pattern {
+                        Pattern::Variable(name) => pending.push(Visit::Declare(
                             name.text().into(),
                             Local::Variable,
                             name.text_range(),
-                        ));
+                        )),
+                        Pattern::Constant(expr) => pending.push(Visit::Node(expr, access)),
+                        Pattern::Structure(_, fields) => {
+                            patterns.extend(fields.into_iter().map(|(_, pattern)| pattern));
+                        }
+                        Pattern::Wildcard => {}
                     }
-                    Pattern::Constant(expr) => pending.push(Visit::Node(expr, access)),
-                    Pattern::Wildcard => {}
                 }
                 continue;
             }

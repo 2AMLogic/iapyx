@@ -446,7 +446,7 @@ impl Selection {
     /// member's offset from the least significant bit of the struct (IEEE
     /// 1800-2017 §7.2.1). A read outside the base yields `0` where the
     /// member is two-state, else `x`.
-    fn member(offset: u32, ty: &DataType) -> Self {
+    pub(crate) fn member(offset: u32, ty: &DataType) -> Self {
         Self {
             lsb: Some(i128::from(offset)),
             width: ty.bit_width().unwrap_or(0),

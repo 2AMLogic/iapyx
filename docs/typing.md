@@ -680,7 +680,9 @@ selector once. Integral constant patterns compare as the items of a `case`,
 read at the width of the longest, and as unsigned when one is unsigned. A wildcard (`.*`)
 accepts any value. A variable pattern (`.v`) also accepts any value and
 binds a local copy of the selector, in its own type, for the guard and statement of that arm.
-A false or unknown `&&&` guard continues the search. With no eligible arm,
+A structure pattern matches a struct member by member, by position or by
+member name, and binds the variables inside it; a constant inside it compares
+with its member alone. A false or unknown `&&&` guard continues the search. With no eligible arm,
 the default runs if present.
 
 A statement that calls a method of a string that writes it, `s.putc(i, c);`
@@ -719,7 +721,7 @@ compound assignment or increment, a select after the slice on the
 left-hand side or a slice on which a writing method is called, a
 `foreach` over a dynamic array, a queue or an associative array in a
 dimension that follows an empty loop variable,
-structure and tagged union patterns in a pattern-matching case, classes, interfaces, tagged unions, randomize,
+tagged union patterns in a pattern-matching case, classes, interfaces, tagged unions, randomize,
 and any name or type in another scope. A packed struct can be returned and
 selected from directly, as in `mk(7).a`, and so can a string, an unpacked
 struct or an array.

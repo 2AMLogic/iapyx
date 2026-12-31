@@ -22674,10 +22674,180 @@ fn case_pattern_types_and_constants_are_checked_even_in_untaken_arms() {
 }
 
 #[test]
+fn structure_patterns_match_member_by_member() {
+    let scope = scope_of_sv(
+        r#"typedef struct { logic [3:0] op; int arg; } item_t;
+           typedef struct packed { logic [3:0] hi; logic signed [3:0] lo; } byte_t;
+           typedef struct packed { byte_t head; bit [1:0] tail; } frame_t;
+           typedef struct { string name; byte_t code; } named_t;
+           function automatic int by_position(input logic [3:0] op, input int arg);
+               item_t x = '{op, arg};
+               case (x) matches
+                 '{4'd1, .n} &&& n > 0: return n;
+                 '{4'd1, .*}: return -1;
+                 '{.o, 7}: return 100 + o;
+                 '{4'd2, .n}: return 2 * n;
+                 default: return -9;
+               endcase
+           endfunction
+           function automatic int by_name(input logic [3:0] op, input int arg);
+               item_t x = '{op, arg};
+               case (x) matches
+                 '{arg: 7, op: .o}: return o;
+                 '{op: 4'd3}: return 30;
+                 '{arg: .a}: return a;
+               endcase
+               return -9;
+           endfunction
+           function automatic int nested(input frame_t f);
+               case (f) matches
+                 '{'{4'ha, -1}, .t}: return t;
+                 '{head: '{lo: .l, hi: 4'hb}} &&& l < 0: return l;
+                 '{head: .h, tail: 2'b11}: return h;
+               endcase
+               return 99;
+           endfunction
+           function automatic int string_member(input int which);
+               named_t x = '{"ab", 8'h5c};
+               case (x) matches
+                 '{name: .s, code: '{hi: 5}} &&& which > 0: return s.len();
+                 '{.*, .c}: return c;
+               endcase
+               return 0;
+           endfunction
+           function automatic int unknown_bits(input logic [3:0] op);
+               item_t x = '{op, 0};
+               int found = 0;
+               case (x) matches '{4'b1x01, .*}: found += 1; endcase
+               casez (x) matches '{4'b1?01, .*}: found += 10; endcase
+               casex (x) matches '{4'b1001, .*}: found += 100; endcase
+               return found;
+           endfunction
+           function automatic int beside_a_whole_constant(input byte_t b);
+               case (b) matches
+                 9'h1ff: return 1;
+                 '{hi: 4'hf, lo: .l}: return l;
+                 .v: return v;
+               endcase
+           endfunction"#,
+    );
+    for (call, expected) in [
+        ("by_position(1, 5)", 5),
+        ("by_position(1, 0)", -1),
+        ("by_position(4, 7)", 104),
+        ("by_position(2, 8)", 16),
+        ("by_position(3, 8)", -9),
+        ("by_name(5, 7)", 5),
+        ("by_name(3, 8)", 30),
+        ("by_name(4, 8)", 8),
+        ("nested(10'b1010_1111_10)", 2),
+        ("nested(10'b1011_1110_00)", -2),
+        ("nested(10'b1011_0010_11)", 0xb2),
+        ("nested(10'b0000_0000_00)", 99),
+        ("string_member(1)", 2),
+        ("string_member(0)", 0x5c),
+        ("unknown_bits(4'b1x01)", 111),
+        ("unknown_bits(4'b1z01)", 110),
+        ("unknown_bits(4'b1001)", 110),
+        ("beside_a_whole_constant(8'hff)", -1),
+        ("beside_a_whole_constant(8'h12)", 0x12),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+#[test]
+fn a_signed_member_does_not_make_its_packed_struct_signed() {
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] hi; logic signed [3:0] lo; } member_t; \
+         typedef struct packed signed { logic [3:0] hi; logic [3:0] lo; } whole_t; \
+         function automatic int member(input member_t x); return x; endfunction \
+         function automatic int whole(input whole_t x); return x; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "member(8'hb2)").to_i128(), Some(178));
+    assert_eq!(eval_sv(&scope, "whole(8'hb2)").to_i128(), Some(-78));
+}
+
+#[test]
+fn structure_patterns_are_checked_against_the_selectors_type() {
+    let declarations = "typedef struct {int a; int b;} pair_t; \
+                        typedef union packed {int a; int b;} either_t;";
+    for (selector, pattern, at, message) in [
+        (
+            "pair_t",
+            "'{1}",
+            "'{1}",
+            "needs one pattern for each of the 2 members",
+        ),
+        ("pair_t", "'{1, 2, 3}", "'{1, 2, 3}", "and this has 3"),
+        (
+            "int",
+            "'{1, 2}",
+            "'{1, 2}",
+            "a structure pattern matches a struct",
+        ),
+        (
+            "either_t",
+            "'{1, 2}",
+            "'{1, 2}",
+            "a structure pattern matches a struct",
+        ),
+        ("pair_t", "'{c: 1}", "c", "has no member `c`"),
+        ("pair_t", "'{a: 1, a: 2}", "a", "member `a` is given twice"),
+        ("pair_t", "'{.v, .v}", "v", "the pattern binds `v` twice"),
+        ("pair_t", "'{a: 1, .v}", ".v", "names every member or none"),
+        (
+            "pair_t",
+            "'{default: 1}",
+            "default: 1",
+            "`default` is not a member pattern",
+        ),
+        (
+            "pair_t",
+            "'{.a: 1, .b}",
+            ".a: 1",
+            "is written `member: pattern`",
+        ),
+        (
+            "pair_t",
+            "'{'{1}, 2}",
+            "'{1}",
+            "a structure pattern matches a struct",
+        ),
+        (
+            "pair_t",
+            "'{a: 1.5}",
+            "1.5",
+            "a constant case pattern must be integral",
+        ),
+    ] {
+        let source = format!(
+            "{declarations} function automatic int f(); {selector} s; \
+             case (s) matches {pattern}: return 0; endcase return 1; \
+             endfunction localparam P = f();"
+        );
+        let (_, diagnostics, text) = scope_reporting(&source);
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{pattern}: {:?}", diagnostics.messages());
+        assert!(
+            errors[0].message.contains(message),
+            "{pattern}: {}",
+            errors[0].message
+        );
+        let range = errors[0].range;
+        let found = &text[range.start.as_usize()..range.end.as_usize()];
+        assert!(
+            at.ends_with(found) || found == at,
+            "{pattern}: at `{found}`"
+        );
+    }
+}
+
+#[test]
 fn unsupported_case_patterns_are_reported_at_the_pattern() {
-    for (pattern, message) in [
-        ("'{.*, .*}", "a structure pattern"),
-        ("tagged Word .v", "a tagged union pattern"),
+    for (pattern, construct) in [
+        ("tagged Word .v", "tagged Word .v"),
+        ("'{tagged Word .v, .*}", "tagged Word .v"),
     ] {
         let source = format!(
             "module m; typedef struct packed {{int a; int b;}} pair_t; \
@@ -22687,8 +22857,8 @@ fn unsupported_case_patterns_are_reported_at_the_pattern() {
         );
         one_unsupported_at(
             &source,
-            pattern,
-            &format!("{message} in a pattern-matching case is not supported yet"),
+            construct,
+            "a tagged union pattern in a pattern-matching case is not supported yet",
         );
     }
 }

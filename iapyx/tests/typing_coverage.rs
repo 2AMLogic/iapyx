@@ -105,7 +105,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 19] = [
+const PROBES: [Probe; 18] = [
     Probe {
         section: "§21.3.3",
         construct: "%p",
@@ -168,12 +168,6 @@ const PROBES: [Probe; 19] = [
         construct: "a $ as an operand",
         source: "function automatic int f(); int q[$] = '{3, 7, 9}; q[$-1] = q.pop_back(); return 1; \
                  endfunction localparam P = f();",
-    },
-    Probe {
-        section: "§13.4",
-        construct: "structure pattern",
-        source: "typedef struct packed {int a; int b;} pair_t; function automatic int f(pair_t p); \
-                 case (p) matches '{1, 2}: return 1; default: return 0; endcase endfunction localparam P = f('0);",
     },
     Probe {
         section: "§13.4",

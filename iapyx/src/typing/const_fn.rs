@@ -95,7 +95,7 @@ enum FrameMode {
 #[derive(Clone, Default)]
 pub(super) struct BodyDeclarations {
     parameters: HashMap<TextRange, Vec<(String, Binding)>>,
-    case_patterns: HashMap<TextRange, case_matches::Pattern<Value>>,
+    case_patterns: HashMap<TextRange, case_matches::Resolved>,
     /// The comparison of each pattern-matching case with a constant pattern.
     case_comparisons: HashMap<TextRange, CaseComparison>,
 }
