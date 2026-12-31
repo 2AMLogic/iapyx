@@ -15,6 +15,7 @@
 //! and `%z` write binary data.
 
 mod integer;
+mod pattern;
 mod real;
 mod time;
 
@@ -40,6 +41,7 @@ use std::borrow::Cow;
 use iapyx_value::{Bit, Sign, Strength, Vec4};
 
 use crate::typing::value::{bytes_of, convert_string_bits};
+use crate::typing::{DataType, EnumType, Value};
 
 /// The widest field a conversion pads to. A wider one is reported and held
 /// to this, so that a format string cannot ask for an allocation of its own
@@ -64,6 +66,10 @@ pub enum Argument {
     Literal(Vec<u8>),
     /// An integral value and whether it is signed.
     Vector(Vec4, Sign),
+    /// An enumeration retains its names for `%p` and its bits for numeric conversions.
+    Enum(Vec4, EnumType),
+    /// An unpacked value with the member names and element types used by `%p`.
+    Aggregate(Value, DataType),
     /// A `real` or `shortreal` value.
     Real(f64),
     /// The value of a string expression that is not a literal. It is written
@@ -212,7 +218,7 @@ pub fn sformat(arguments: &[Argument], context: &Context<'_>) -> Formatted {
     let mut rest = arguments.iter();
     let format = match rest.next() {
         Some(Argument::Literal(bytes) | Argument::Str(bytes)) => Cow::Borrowed(&bytes[..]),
-        Some(Argument::Vector(bits, _)) => Cow::Owned(bytes_of(bits)),
+        Some(Argument::Vector(bits, _) | Argument::Enum(bits, _)) => Cow::Owned(bytes_of(bits)),
         Some(_) => {
             report(&mut out, Problem::Incompatible, b"format");
             return out;
@@ -311,6 +317,12 @@ fn unformatted(argument: &Argument, context: &Context<'_>, out: &mut Formatted) 
             let digits = usize::try_from(digits).unwrap_or(0);
             out.text
                 .extend_from_slice(real::fixed(*value, digits).as_bytes());
+        }
+        Argument::Enum(bits, ty) => based(spec, context.base, bits, ty.sign(), &mut out.text),
+        Argument::Aggregate(..) => {
+            if let Err(problem) = convert(b'p', spec, argument, context, &mut out.text) {
+                refuse(out, problem, b"%p");
+            }
         }
         Argument::Vector(bits, sign) => based(spec, context.base, bits, *sign, &mut out.text),
         Argument::Time(time) => {
@@ -504,6 +516,7 @@ fn convert(
     let timed;
     let (bits, sign) = match argument {
         Argument::Vector(bits, sign) => (Some(bits), *sign),
+        Argument::Enum(bits, ty) => (Some(bits), ty.sign()),
         Argument::Literal(bytes) => {
             literal = literal_bits(bytes);
             (Some(&literal), Sign::Unsigned)
@@ -516,9 +529,11 @@ fn convert(
             timed = Vec4::filled(1, *value);
             (Some(&timed), Sign::Unsigned)
         }
-        Argument::Real(_) | Argument::Realtime(_) | Argument::Str(_) | Argument::Empty => {
-            (None, Sign::Unsigned)
-        }
+        Argument::Real(_)
+        | Argument::Realtime(_)
+        | Argument::Str(_)
+        | Argument::Aggregate(..)
+        | Argument::Empty => (None, Sign::Unsigned),
     };
     let real_argument = match argument {
         Argument::Real(value) | Argument::Realtime(value) => Some(*value),
@@ -575,8 +590,13 @@ fn convert(
             }
             integer::write_unformatted(letter == b'z', bits, out);
         }
-        // `%p` writes an assignment pattern, which needs an aggregate value
-        // (IEEE 1800-2017 §21.2.1.7).
+        b'p' => {
+            if spec.left || spec.width.is_some_and(|width| width != 0) {
+                return Err(Problem::Malformed);
+            }
+            let text = pattern::render(argument, bits, sign, spec.zero)?;
+            out.extend_from_slice(text.as_bytes());
+        }
         _ => return Err(Problem::Unsupported),
     }
     Ok(())

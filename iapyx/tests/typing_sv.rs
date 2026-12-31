@@ -33117,3 +33117,17 @@ fn a_discarded_element_of_an_associative_array_is_not_evaluated() {
     );
     assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(10));
 }
+
+#[test]
+fn pattern_format_preserves_member_names_and_enum_identity() {
+    let scope = scope_of_sv(
+        r#"typedef enum {IDLE, BUSY} state_t;
+           typedef struct {state_t state; string text; logic [3:0] data;} packet_t;
+           localparam packet_t P[1] = '{'{BUSY, "a\"b\\c", 4'b1xz0}};
+           localparam string RESULT = $sformatf("%p/%p/%0d", P, BUSY, BUSY);"#,
+    );
+    assert_eq!(
+        eval_sv(&scope, "RESULT").as_str(),
+        Some(r#"'{'{state:BUSY, text:"a\"b\\c", data:4'b1xz0}}/BUSY/1"#)
+    );
+}

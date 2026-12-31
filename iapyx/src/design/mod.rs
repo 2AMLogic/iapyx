@@ -1809,6 +1809,44 @@ impl Design {
         }
     }
 
+    /// Append a SystemVerilog expression that reproduces the real value.
+    pub(crate) fn write_real(out: &mut String, value: f64) {
+        if value.is_nan() {
+            // Preserve the sign and payload of the NaN (IEEE 1800-2017 §20.4).
+            out.push_str(&format!("$bitstoreal(64'h{:016x})", value.to_bits()));
+        } else if value.is_infinite() {
+            // No literal spells an infinity (IEEE 1364-2005 A.8.7),
+            // and `inf` is a name: it prints as the literal Icarus
+            // Verilog 13.0 and Verilator 5.054 overflow to one.
+            if value.is_sign_negative() {
+                out.push('-');
+            }
+            out.push_str("1e999");
+        } else {
+            // A real keeps its decimal point, or `1.0` reads as an integer.
+            let text = value.to_string();
+            out.push_str(&text);
+            if text.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                out.push_str(".0");
+            }
+        }
+    }
+
+    /// Append a string literal whose escapes decode to exactly these bytes (§5.9).
+    pub(crate) fn write_quoted(out: &mut String, bytes: &[u8]) {
+        out.push('"');
+        for &byte in bytes {
+            match byte {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                b'\n' => out.push_str("\\n"),
+                0x20..=0x7e => out.push(byte as char),
+                _ => out.push_str(&format!("\\{byte:03o}")),
+            }
+        }
+        out.push('"');
+    }
+
     pub(crate) fn write_identifier(out: &mut String, name: &str) {
         out.push_str(name);
         // An escaped identifier ends at white space (IEEE 1364-2005 §2.7.1).
@@ -2080,37 +2118,8 @@ impl Design {
                 out.push('\'');
                 out.push(bit.as_char());
             }
-            Const::Real(value) => {
-                if value.is_infinite() {
-                    // No literal spells an infinity (IEEE 1364-2005 A.8.7),
-                    // and `inf` is a name: it prints as the literal Icarus
-                    // Verilog 13.0 and Verilator 5.054 overflow to one.
-                    if value.is_sign_negative() {
-                        out.push('-');
-                    }
-                    out.push_str("1e999");
-                } else {
-                    // A real keeps its decimal point, or `1.0` reads as an integer.
-                    let text = value.to_string();
-                    out.push_str(&text);
-                    if text.chars().all(|c| c.is_ascii_digit() || c == '-') {
-                        out.push_str(".0");
-                    }
-                }
-            }
-            Const::Str(bytes) => {
-                out.push('"');
-                for &byte in bytes {
-                    match byte {
-                        b'"' => out.push_str("\\\""),
-                        b'\\' => out.push_str("\\\\"),
-                        b'\n' => out.push_str("\\n"),
-                        0x20..=0x7e => out.push(byte as char),
-                        _ => out.push_str(&format!("\\{byte:03o}")),
-                    }
-                }
-                out.push('"');
-            }
+            Const::Real(value) => Self::write_real(out, *value),
+            Const::Str(bytes) => Self::write_quoted(out, bytes),
             Const::Time { value, unit } => {
                 if value.is_infinite() {
                     // Icarus Verilog 13.0 and Verilator 5.054 refuse an
@@ -2496,9 +2505,9 @@ impl Design {
             ExprKind::MinTypMax { .. } => true,
             ExprKind::Const(constant) => match constant {
                 Const::Int { value, signed } => Self::is_plain_decimal(value, *signed),
-                Const::Real(number) | Const::Time { value: number, .. } => {
-                    number.is_sign_positive()
-                }
+                // A NaN is written as a system function call.
+                Const::Real(number) => number.is_sign_positive() && !number.is_nan(),
+                Const::Time { value, .. } => value.is_sign_positive(),
                 Const::Fill(_) | Const::Str(_) | Const::Type(_) | Const::Array(_) => false,
             },
             ExprKind::Unary { .. }

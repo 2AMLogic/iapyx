@@ -206,7 +206,15 @@ const fn constant(
     }
 }
 
-const CONSTANTS: [Constant; 12] = [
+const CONSTANTS: [Constant; 15] = [
+    constant("pattern_number", "string", "$sformatf(\"%p\", -12)", true),
+    constant(
+        "pattern_compact",
+        "string",
+        "$sformatf(\"%0p\", 8'd13)",
+        true,
+    ),
+    constant("pattern_array", "string", "$sformatf(\"%p\", ROW)", true),
     constant("number", "string", "$sformatf(\"%0d\", 42)", true),
     constant(
         "mixed",
@@ -246,7 +254,8 @@ const SCOPED: &str = "  if ($sformatf(\"%0d\", 3) == \"3\") begin : g
   end
 ";
 
-const HEADER: &str = "`timescale 1ns/1ps\nmodule top;\n  localparam string F = \"n=%0d\";\n";
+const HEADER: &str = "`timescale 1ns/1ps\nmodule top;\n  localparam string F = \"n=%0d\";\n\
+   localparam int ROW[3] = '{-3, 12, 4};\n";
 
 fn declaration(constant: &Constant) -> String {
     let Constant { name, ty, call, .. } = constant;

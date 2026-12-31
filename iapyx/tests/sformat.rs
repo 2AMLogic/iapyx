@@ -222,6 +222,105 @@ endmodule
 }
 
 #[test]
+fn pattern_format_preserves_the_shape_and_types_of_constant_values() {
+    let found = systemverilog(
+        r#"module top;
+  localparam int ROW[5:3] = '{-3, 12, 4};
+  localparam string FMT = "%p";
+  localparam string ROW_TEXT = $sformatf(FMT, ROW);
+  localparam string LEFT_OVER = $sformatf("row=", ROW);
+  localparam string SCALARS = $sformatf("%p/%0p/%p/%p", -2, 8'd13, 1.25, "A");
+  function automatic string tables();
+    int table_by_name[string] = '{"z": 7, "a": 3, default: 11};
+    int q[$];
+    return $sformatf("%p|%p", table_by_name, q);
+  endfunction
+  localparam string TABLES = tables();
+endmodule"#,
+    );
+    assert!(!found.has_errors(), "{}", found.render());
+    assert_string(&found, "top.ROW_TEXT", "'{'hfffffffd, 'hc, 'h4}");
+    assert_string(&found, "top.LEFT_OVER", "row='{'hfffffffd, 'hc, 'h4}");
+    assert_string(&found, "top.SCALARS", "-2/'hd/1.25/65");
+    assert_string(
+        &found,
+        "top.TABLES",
+        r#"'{"a":'h3, "z":'h7, default:'hb}|'{}"#,
+    );
+}
+
+#[test]
+fn pattern_format_orders_wildcard_keys_as_unsigned_and_typed_keys_by_their_type() {
+    let found = systemverilog(
+        r#"module top;
+  function automatic string tables(bit reverse);
+    int wildcard_keys[*];
+    int signed_keys[byte];
+    if (reverse) begin
+      wildcard_keys[8'shff] = 10;
+      wildcard_keys[8'd1] = 20;
+    end else begin
+      wildcard_keys[8'd1] = 20;
+      wildcard_keys[8'shff] = 10;
+    end
+    wildcard_keys[129'h100000000000000000000000000000000] = 40;
+    wildcard_keys[16'd256] = 30;
+    signed_keys[1] = 20;
+    signed_keys[-1] = 10;
+    return $sformatf("%p|%0p|%p", wildcard_keys, wildcard_keys, signed_keys);
+  endfunction
+  localparam string FORWARD = tables(0);
+  localparam string REVERSE = tables(1);
+endmodule"#,
+    );
+    assert!(!found.has_errors(), "{}", found.render());
+    let wildcard = "'{'h1:'h14, 'hff:'ha, 'h100:'h1e, 'h100000000000000000000000000000000:'h28}";
+    let expected = format!("{wildcard}|{wildcard}|'{{'hff:'ha, 'h1:'h14}}");
+    assert_string(&found, "top.FORWARD", &expected);
+    assert_string(&found, "top.REVERSE", &expected);
+}
+
+#[test]
+fn pattern_format_round_trips_real_array_elements() {
+    for real in [
+        "4294967296.0",
+        "-0.0",
+        "1e999",
+        "-1e999",
+        "$bitstoreal(64'h7ff8000000001234)",
+        "$bitstoreal(64'hfff0000000004321)",
+    ] {
+        let original = systemverilog(&format!(
+            "module top;
+  localparam real A[1] = '{{{real}}};
+  localparam bit [63:0] BITS = $realtobits(A[0]);
+  localparam string TEXT = $sformatf(\"%p\", A);
+  localparam string SCALAR = $sformatf(\"%0p\", A[0]);
+endmodule"
+        ));
+        assert!(!original.has_errors(), "{}", original.render());
+        let Const::Str(pattern) = parameter(&original, "top.TEXT") else {
+            panic!("expected a formatted pattern for {real}");
+        };
+        let pattern = std::str::from_utf8(&pattern).unwrap();
+        let restored = systemverilog(&format!(
+            "module top;
+  localparam real NaN = 17.0;
+  localparam real A[1] = {pattern};
+  localparam bit [63:0] BITS = $realtobits(A[0]);
+endmodule"
+        ));
+        assert!(!restored.has_errors(), "{}", restored.render());
+        assert_eq!(
+            parameter(&restored, "top.BITS"),
+            parameter(&original, "top.BITS"),
+            "{pattern}"
+        );
+        assert_string(&original, "top.SCALAR", real);
+    }
+}
+
+#[test]
 fn a_constant_sformatf_that_cannot_be_evaluated_says_why() {
     let cases = [
         ("$sformatf(\"%0d\", v)", "`v` is a variable"),
@@ -230,9 +329,20 @@ fn a_constant_sformatf_that_cannot_be_evaluated_says_why() {
             "`$time` is not a constant system function",
         ),
         ("$sformatf()", "takes a format argument"),
+        (
+            "$sformatf(A)",
+            "the format of `$sformatf` is a string or an integral value",
+        ),
+        (
+            "$sformatf(\"%0d\", A)",
+            "`%0d` does not write an argument of this type",
+        ),
         ("$sformatf(\"%0d\")", "`%0d` has no argument"),
         ("$sformatf(\"%q\", 1)", "`%q` names no conversion"),
-        ("$sformatf(\"%p\", 1)", "`%p` in a constant `$sformatf`"),
+        (
+            "$sformatf(\"%5p\", 1)",
+            "`%5p` has flags, a width or a precision it does not take",
+        ),
         (
             "$sformatf(1.5)",
             "the format of `$sformatf` is a string or an integral value",
@@ -240,7 +350,7 @@ fn a_constant_sformatf_that_cannot_be_evaluated_says_why() {
     ];
     for (expression, reason) in cases {
         let found = systemverilog(&format!(
-            "module top;\n  int v;\n  localparam string S = {expression};\nendmodule\n"
+            "module top;\n  int v;\n  localparam int A[1] = '{{17}};\n  localparam string S = {expression};\nendmodule\n"
         ));
         assert!(found.has_errors(), "{expression}");
         assert!(

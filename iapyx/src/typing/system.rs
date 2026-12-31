@@ -1064,9 +1064,8 @@ impl Evaluator<'_> {
                 complete = false;
                 continue;
             }
-            // The format is read as the bytes of a string, which a real
-            // does not have.
-            if index == 0 && evaluated.ty.is_real() {
+            // The first argument supplies the format string (§21.3.3).
+            if index == 0 && evaluated.ty != DataType::String && !evaluated.ty.is_integral() {
                 self.diags.error(
                     arg.syntax().text_range(),
                     "the format of `$sformatf` is a string or an integral value",
@@ -1080,20 +1079,15 @@ impl Evaluator<'_> {
             match evaluated.value {
                 Some(Value::Int(bits, sign)) => arguments.push(if literal {
                     Argument::Literal(literal_bytes(arg))
+                } else if let DataType::Enum(ty) = evaluated.ty {
+                    Argument::Enum(bits, ty)
                 } else {
                     Argument::Vector(bits, sign)
                 }),
                 Some(Value::Real(value)) => arguments.push(Argument::Real(value)),
                 Some(Value::Str(bytes)) => arguments.push(Argument::Str(bytes)),
-                Some(_) => {
-                    self.diags.error(
-                        arg.syntax().text_range(),
-                        format!(
-                            "`$sformatf` does not write a value of type {}",
-                            evaluated.ty
-                        ),
-                    );
-                    complete = false;
+                Some(aggregate @ (Value::Array(_) | Value::Struct(_) | Value::Assoc(..))) => {
+                    arguments.push(Argument::Aggregate(aggregate, evaluated.ty));
                 }
                 // The evaluation that found no value has said why.
                 None => complete = false,

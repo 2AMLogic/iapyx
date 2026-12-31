@@ -105,12 +105,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 14] = [
-    Probe {
-        section: "§21.3.3",
-        construct: "%p",
-        source: "localparam string S = $sformatf(\"%p\", 1);",
-    },
+const PROBES: [Probe; 13] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
