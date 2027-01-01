@@ -3311,6 +3311,16 @@ fn implicit_nets_match_the_references() {
                 ours: &[],
             },
             Typed {
+                name: "a_directive_after_the_net_type_on_one_line",
+                program: concat!(
+                    "`default_nettype /*a*/ none `resetall\n",
+                    "module top; assign x = 1; endmodule\n",
+                ),
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
                 name: "a_checker_body",
                 program: concat!(
                     "checker c(input logic a); assign x = a; endchecker\n",
@@ -3336,6 +3346,18 @@ fn implicit_nets_the_references_refuse_are_refused() {
             Typed {
                 name: "default_nettype_none_on_the_left",
                 program: "`default_nettype none\nmodule top; assign x = 1; endmodule\n",
+                iverilog: "Net x is not defined in this context",
+                verilator: "implicit disabled with `default_nettype",
+                ours: &[forbidden],
+            },
+            Typed {
+                name: "default_nettype_none_after_a_line_comment_that_opens_a_block",
+                program: concat!(
+                    "`default_nettype /*a*/ wire // /*\n",
+                    "`default_nettype none\n",
+                    "// */\n",
+                    "module top; assign x = 1; endmodule\n",
+                ),
                 iverilog: "Net x is not defined in this context",
                 verilator: "implicit disabled with `default_nettype",
                 ours: &[forbidden],
@@ -3462,6 +3484,40 @@ fn implicit_nets_the_references_refuse_are_refused() {
                 ),
                 iverilog: "Unable to bind parameter `x'",
                 verilator: "Replication value isn't a constant",
+                ours: &["`x` is not declared"],
+            },
+            Typed {
+                name: "the_iterator_of_an_array_method_read_outside_it",
+                program: concat!(
+                    "module leaf(input p); endmodule\n",
+                    "module top; bit q[2]; leaf u(.p(q.sum(x) with (x)));",
+                    " initial $display(x); endmodule\n",
+                ),
+                iverilog: "syntax error",
+                verilator: "top.sv:2:71: Can't find definition of variable: 'x'",
+                ours: &["top.sv:2:71: error: `x` is not declared"],
+            },
+            Typed {
+                name: "a_randomized_variable_read_outside_its_object",
+                program: concat!(
+                    "class C; rand int x; endclass\n",
+                    "module leaf(input p); endmodule\n",
+                    "module top; C c; leaf u(.p(c.randomize(x)));",
+                    " initial $display(x); endmodule\n",
+                ),
+                iverilog: "randomize is not a method of class C",
+                verilator: "top.sv:3:63: Can't find definition of variable: 'x'",
+                ours: &["top.sv:3:63: error: `x` is not declared"],
+            },
+            Typed {
+                name: "an_index_of_an_array_of_interfaces",
+                program: concat!(
+                    "interface bus; logic a; endinterface\n",
+                    "module leaf(bus b); endmodule\n",
+                    "module top; bus b[2](); leaf u(.b(b[x])); endmodule\n",
+                ),
+                iverilog: "syntax error",
+                verilator: "Expecting expression to be constant, but variable isn't const: 'x'",
                 ours: &["`x` is not declared"],
             },
             Typed {
@@ -3593,6 +3649,17 @@ fn implicit_nets_where_the_references_disagree_follow_the_standard() {
                 iverilog: "Unable to bind parameter `x' in `top'",
                 verilator: "",
                 ours: &["`x` is not declared"],
+            },
+            Typed {
+                name: "a_net_of_a_block_read_by_name_before_a_parameter_of_the_module",
+                program: concat!(
+                    "module leaf(input p); endmodule\n",
+                    "module top; if (1) begin : g leaf u(x); end localparam x = 1;",
+                    " initial $display(g.x); endmodule\n",
+                ),
+                iverilog: "",
+                verilator: "Can't find definition of 'x' in dotted variable/method: 'g.x'",
+                ours: &[],
             },
             Typed {
                 name: "a_net_of_a_block_read_by_name_before_a_declaration_in_the_module",

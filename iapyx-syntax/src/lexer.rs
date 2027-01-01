@@ -65,7 +65,8 @@ pub fn lex_in(source: &str, language: Language) -> Lexed {
 }
 
 /// The compiler directives of §19 that take no argument; the others take
-/// the rest of their line.
+/// the rest of their line, but for `` `default_nettype ``, which takes one
+/// word.
 const NO_ARGUMENT: [&str; 12] = [
     "resetall",
     "celldefine",
@@ -336,11 +337,11 @@ impl<'a> Lexer<'a> {
             if name == "end_keywords" {
                 self.keywords.pop();
             }
+        } else if name == "default_nettype" {
+            self.net_type_operand();
+            self.push(DIRECTIVE, start);
         } else if is_directive(name) {
             self.directive_line(name == "define");
-            if name == "default_nettype" {
-                self.comments_before_the_net_type(start + 1 + name.len());
-            }
             self.push(DIRECTIVE, start);
             if name == "begin_keywords" && self.language.is_systemverilog() {
                 self.begin_keywords(start);
@@ -414,23 +415,33 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// The block comments between `` `default_nettype `` and the net type
-    /// it takes, which are white space within the directive (§3.2): the
-    /// token goes on past each to the word, from `operand`, where the name
-    /// of the directive ends. A comment after the word ends the directive,
-    /// and so does one that spans lines, as the directive ends with its line.
-    fn comments_before_the_net_type(&mut self, mut operand: usize) {
-        while self.starts_with(b"/*") && self.source[operand..self.pos].trim().is_empty() {
-            let comment = &self.source[self.pos + 2..];
-            let Some(len) = comment.find("*/") else {
-                return;
-            };
-            if comment[..len].contains('\n') {
-                return;
+    /// The net type of a `` `default_nettype ``, with the white space and the
+    /// block comments before it on the line, which are white space within the
+    /// directive (§3.2). The token ends with that word, so a comment or
+    /// another directive after it is read on its own. Where the line has no
+    /// word, the token is the name of the directive alone.
+    fn net_type_operand(&mut self) {
+        let name = self.pos;
+        loop {
+            match self.bytes.get(self.pos) {
+                Some(b'\n') | None => break,
+                Some(byte) if byte.is_ascii_whitespace() => self.pos += 1,
+                Some(b'/') if self.peek_at(1) == Some(b'*') => {
+                    let comment = &self.source[self.pos + 2..];
+                    match comment.find("*/") {
+                        Some(len) if !comment[..len].contains('\n') => self.pos += len + 4,
+                        _ => break,
+                    }
+                }
+                Some(_) => break,
             }
-            self.pos += len + 4;
-            operand = self.pos;
-            self.directive_line(false);
+        }
+        let word = self.pos;
+        while matches!(self.bytes.get(self.pos), Some(&byte) if is_ident_char(byte)) {
+            self.pos += 1;
+        }
+        if self.pos == word {
+            self.pos = name;
         }
     }
 
@@ -659,7 +670,6 @@ fn is_directive(name: &str) -> bool {
             | "elsif"
             | "undef"
             | "timescale"
-            | "default_nettype"
             | "line"
             | "pragma"
             | "begin_keywords"

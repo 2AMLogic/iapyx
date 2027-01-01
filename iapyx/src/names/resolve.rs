@@ -2114,6 +2114,31 @@ fn implicit_nets_permitted(root: &SyntaxNode, permitted: bool) -> Vec<(TextSize,
     changes
 }
 
+/// What a port connection connects: the nodes of its expression, or of the
+/// event or the sequence a checker instance may connect to a formal (IEEE
+/// 1800 §17.3).
+fn connected(connection: &ast::PortConnection) -> impl Iterator<Item = SyntaxNode> {
+    let connection = connection.syntax();
+    connection
+        .child_node(ARG_LIST)
+        .and_then(|list| list.child_node(ARG))
+        .unwrap_or_else(|| connection.clone())
+        .children()
+        .filter(|child| !matches!(child.kind(), NAME | ATTRIBUTE | ARG_LIST))
+}
+
+/// What the files say of implicit nets (IEEE 1800 §6.10) before any is
+/// declared.
+struct ImplicitNetRules {
+    /// The `default_nettype` history of each file.
+    permitted: Vec<Vec<(TextSize, bool)>>,
+    /// The scope each construct is the scope of.
+    owners: HashMap<(FileId, TextRange), ScopeId>,
+    /// The body of the module or the interface each instance and each
+    /// interface port names.
+    bodies: HashMap<SymbolId, ScopeId>,
+}
+
 struct MethodArgument {
     name: String,
     direction: &'static str,
@@ -2679,6 +2704,10 @@ impl Builder {
         // Any package can use the classes of `std`, so it comes first (§26.7).
         let std = self.std;
         let packages = (0..package_scopes.len()).filter(|&id| Some(id) != std);
+        // The imports of a group of scopes resolved, an undeclared name of a
+        // port connection or of the left of a continuous assignment declares
+        // its implicit net before any use in the group is read (§6.10).
+        let nets = self.implicit_net_rules();
         for element in std.into_iter().chain(packages) {
             let mut scopes = std::mem::take(&mut package_scopes[element]);
             if scopes.is_empty() {
@@ -2687,6 +2716,7 @@ impl Builder {
             for &scope in &scopes {
                 self.resolve_imports(scope);
             }
+            self.declare_implicit_nets(&scopes, &nets);
             let exports = self.collect_exports(element);
             self.resolve_bases_and_wildcards(&mut scopes, exports, &mut bases);
             for &scope in &scopes {
@@ -2702,10 +2732,7 @@ impl Builder {
         for &scope in &other {
             self.resolve_imports(scope);
         }
-        // The imports resolved, an undeclared name of a port connection or
-        // of the left of a continuous assignment declares its implicit net
-        // before any use is read (§6.10).
-        self.declare_implicit_nets();
+        self.declare_implicit_nets(&other, &nets);
         self.resolve_bases_and_wildcards(&mut other, Vec::new(), &mut bases);
         self.check_extern_prototypes();
         self.check_base_cycles(&bases);
@@ -13764,31 +13791,15 @@ impl Builder {
     /// are of one compilation unit here (IEEE 1364-2005 clause 19).
     /// The instantiation of a `bind` directive is read in its target
     /// (§23.11) and declares nothing here.
-    fn declare_implicit_nets(&mut self) {
-        let mut in_effect = true;
-        let permitted: Vec<Vec<(TextSize, bool)>> = self
-            .files
-            .iter()
-            .map(|file| {
-                let changes = implicit_nets_permitted(&file.parse.syntax(), in_effect);
-                in_effect = changes.last().is_none_or(|&(_, permitted)| permitted);
-                changes
-            })
-            .collect();
-        // The construct each scope is the scope of: read in source order,
-        // the walk enters a generate scope when it reaches its construct
-        // and passes over what belongs to any other scope, where no
-        // continuous assignment and no static instantiation stands.
-        let owners: HashMap<(FileId, TextRange), ScopeId> = self
-            .scopes
-            .iter()
-            .enumerate()
-            .filter_map(|(scope, inner)| {
-                let node = inner.node.as_ref()?;
-                Some(((inner.file, node.text_range()), scope))
-            })
-            .collect();
-        for root in 0..self.scopes.len() {
+    fn declare_implicit_nets(&mut self, scopes: &[ScopeId], rules: &ImplicitNetRules) {
+        let ImplicitNetRules {
+            permitted, owners, ..
+        } = rules;
+        // Read in source order, the walk enters a generate scope when it
+        // reaches its construct and passes over what belongs to any other
+        // scope, where no continuous assignment and no static instantiation
+        // stands.
+        for &root in scopes {
             if !matches!(
                 self.scopes[root].kind,
                 ScopeKind::Module | ScopeKind::Interface | ScopeKind::Program | ScopeKind::Checker
@@ -13821,9 +13832,9 @@ impl Builder {
                                 ast::Instance::from_syntax(instance).connections()
                             })
                             .flat_map(|connections| connections.connections())
-                            .filter_map(|connection| connection.expr()?.node().cloned())
+                            .flat_map(|connection| connected(&connection))
                         {
-                            for (read_in, name) in self.names_used_in(scope, file, written) {
+                            for (read_in, name) in self.names_used_in(scope, file, written, rules) {
                                 self.implicit_net(scope, read_in, file, name, &permitted[file]);
                             }
                         }
@@ -13851,20 +13862,218 @@ impl Builder {
         }
     }
 
+    /// The rules [`Self::declare_implicit_nets`] reads, of every file: a
+    /// directive carries into the files after its own.
+    fn implicit_net_rules(&self) -> ImplicitNetRules {
+        let mut in_effect = true;
+        let permitted = self
+            .files
+            .iter()
+            .map(|file| {
+                let changes = implicit_nets_permitted(&file.parse.syntax(), in_effect);
+                in_effect = changes.last().is_none_or(|&(_, permitted)| permitted);
+                changes
+            })
+            .collect();
+        let owners = self
+            .scopes
+            .iter()
+            .enumerate()
+            .filter_map(|(scope, inner)| {
+                let node = inner.node.as_ref()?;
+                Some(((inner.file, node.text_range()), scope))
+            })
+            .collect();
+        // A port is one of an interface where its type name is no type of the
+        // scope (§25.3).
+        let ports = self.types.iter().enumerate().flat_map(|(scope, types)| {
+            types
+                .iter()
+                .filter(|pending| pending.interface_candidate)
+                .filter(move |pending| {
+                    let name = path::parse(&pending.node).text();
+                    lookup(&self.tables(), scope, &name, None).is_err()
+                })
+                .flat_map(|pending| pending.symbols.iter().map(|&port| (port, &pending.node)))
+        });
+        let bodies = self
+            .targets
+            .iter()
+            .map(|pending| (pending.symbol, &pending.node))
+            .chain(ports)
+            .filter_map(|(symbol, node)| {
+                let definition = self.instance_definition(&path::parse(node))?;
+                Some((symbol, self.element_scope(definition)?))
+            })
+            .collect();
+        ImplicitNetRules {
+            permitted,
+            owners,
+            bodies,
+        }
+    }
+
+    /// The body of the design element `symbol` names.
+    fn element_scope(&self, symbol: SymbolId) -> Option<ScopeId> {
+        match self.symbols[symbol].kind {
+            SymbolKind::Element(element) => Some(self.elements[element].scope),
+            _ => None,
+        }
+    }
+
+    /// What the names of `path` declare, from the first on, as far as the
+    /// scopes tell before any type is resolved: up to the first value, whose
+    /// members are of its type, or up to a name they do not find.
+    fn named_by_scopes(
+        &self,
+        scope: ScopeId,
+        file: FileId,
+        path: &Path,
+        rules: &ImplicitNetRules,
+    ) -> Vec<SymbolId> {
+        let mut named = Vec::new();
+        let mut segments = path.segments.iter().peekable();
+        // `$root.top` starts at a definition, as an upward name may (§23.6).
+        let rooted = segments
+            .next_if(|first| first.system && first.text == "$root")
+            .is_some();
+        let Some(first) = segments.next() else {
+            return named;
+        };
+        let definition = || self.definitions.get(&first.text).copied();
+        let package = || {
+            self.package_seen(file, &first.text)?;
+            self.packages.get(&first.text).copied()
+        };
+        let found = if rooted {
+            definition()
+        } else {
+            lookup(
+                &self.tables(),
+                scope,
+                &first.text,
+                self.used(file, &first.node),
+            )
+            .ok()
+            .map(|(symbol, _)| symbol)
+            .or_else(|| match path.links.first() {
+                Some(Link::Scope) => package(),
+                Some(Link::Member) => definition(),
+                None => None,
+            })
+        };
+        let mut next = found;
+        while let Some(symbol) = next {
+            named.push(symbol);
+            let inner = match self.symbols[symbol].kind {
+                SymbolKind::Scope => self.symbols[symbol].members,
+                SymbolKind::Element(_) => self.element_scope(symbol),
+                _ => rules.bodies.get(&symbol).copied(),
+            };
+            next = inner.zip(segments.next()).and_then(|(inner, segment)| {
+                self.scopes[inner].symbols.get(&segment.text).copied()
+            });
+        }
+        named
+    }
+
+    /// The selects of `path` that index a value, whose index an implicit net
+    /// may be. A select of an instance array, of a loop generate or of an
+    /// array of interfaces is a constant (§23.6, §27.4), which no net is, and
+    /// so is one of a name within a hierarchical name that the scopes do not
+    /// tell (A.9.3).
+    fn value_selects(
+        &self,
+        scope: ScopeId,
+        file: FileId,
+        path: &SyntaxNode,
+        rules: &ImplicitNetRules,
+    ) -> Vec<SyntaxNode> {
+        let path = path::parse(path);
+        if path.segments.iter().all(|name| name.selects.is_empty()) {
+            return Vec::new();
+        }
+        let rooted = usize::from(path.segments[0].system);
+        let names = &path.segments[rooted..];
+        let named = self.named_by_scopes(scope, file, &path, rules);
+        let hierarchical = |symbol: SymbolId| {
+            rules.bodies.contains_key(&symbol)
+                || matches!(
+                    self.symbols[symbol].kind,
+                    SymbolKind::Instance { .. }
+                        | SymbolKind::CheckerInstance { .. }
+                        | SymbolKind::InterfacePort { .. }
+                        | SymbolKind::Scope
+                        | SymbolKind::ConditionalScope(_)
+                        | SymbolKind::Element(_)
+                )
+        };
+        let value = named
+            .iter()
+            .position(|&symbol| !hierarchical(symbol))
+            .or_else(|| {
+                names
+                    .len()
+                    .checked_sub(1)
+                    .filter(|&last| named.len() <= last)
+            });
+        value
+            .into_iter()
+            .flat_map(|value| &names[value..])
+            .flat_map(|name| name.selects.iter().cloned())
+            .collect()
+    }
+
+    /// Whether the arguments of the call `node` name something other than
+    /// what its scope declares, as the walk of the references reads them
+    /// ([`Self::read_call`]): with a `with` clause they are the iterator of
+    /// an array method (§7.12) or the variables of a `randomize`, and
+    /// `randomize` names the variables of its object (§18.11) or variables
+    /// of the scope (§18.12), which no net is, without one as well. A
+    /// function the design declares by that name is called as any other.
+    fn arguments_are_bound(
+        &self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        rules: &ImplicitNetRules,
+    ) -> bool {
+        if node.child_node(WITH_CLAUSE).is_some() {
+            return true;
+        }
+        let Some(callee) = node.child_node(PATH_EXPR).filter(|_| node.kind() == CALL) else {
+            // A method read after a call, `make().randomize(x)`.
+            return node
+                .child_node(PATH_NAME)
+                .is_some_and(|name| identifier_key(name.text()) == builtin::RANDOMIZE);
+        };
+        let path = path::parse(&callee);
+        path.segments
+            .last()
+            .is_some_and(|name| name.text == builtin::RANDOMIZE)
+            && {
+                let named = self.named_by_scopes(scope, file, &path, rules);
+                named.len() != path.segments.len() || !self.is_subprogram(named[named.len() - 1])
+            }
+    }
+
     /// The names the expression of a connection or a terminal uses as the
     /// value of a net could stand there, in source order, each with the
     /// scope it is read in, which is an inner one where a pattern binds
     /// names (§12.6). A name that is selected is not one of them, as an
     /// implicit net is a scalar (§6.10), and neither is the name of a
     /// function, a type, a member or an argument, nor a name within a
-    /// constant: a repeat count, the bounds or the width of a part-select, a
-    /// size of a cast or of a stream and a cycle delay. The `with` clause of
-    /// an array method is read with the names of the method (§7.12).
+    /// constant: a repeat count, the bounds or the width of a part-select, the
+    /// index of an instance array or of a loop generate, a size of a cast or
+    /// of a stream and a cycle delay. The `with` clause of an array method is
+    /// read with the names of the method (§7.12), and the arguments of a call
+    /// that binds them are none of the scope.
     fn names_used_in(
         &mut self,
         scope: ScopeId,
         file: FileId,
         written: SyntaxNode,
+        rules: &ImplicitNetRules,
     ) -> Vec<(ScopeId, SyntaxNode)> {
         let mut names = Vec::new();
         let mut pending = vec![(scope, written)];
@@ -13877,8 +14086,8 @@ impl Builder {
             };
             let parts = match node.kind() {
                 PATH_EXPR => {
-                    let selects: Vec<SyntaxNode> = node.child_nodes(SELECT).collect();
-                    if selects.is_empty() {
+                    let selects = self.value_selects(scope, file, &node, rules);
+                    if node.child_node(SELECT).is_none() {
                         names.push((scope, node));
                     }
                     same(selects)
@@ -13892,14 +14101,20 @@ impl Builder {
                     Vec::new()
                 }
                 SELECT => same(ast::exprs(&node).take(1).collect()),
-                CALL => same(
-                    node.children()
-                        .flat_map(|child| match child.kind() {
-                            PATH_EXPR => child.child_nodes(SELECT).collect(),
-                            _ => vec![child],
-                        })
-                        .collect(),
-                ),
+                CALL | MEMBER_EXPR => {
+                    let bound = self.arguments_are_bound(scope, file, &node, rules);
+                    same(
+                        node.children()
+                            .filter(|child| child.kind() != ARG_LIST || !bound)
+                            .flat_map(|child| match child.kind() {
+                                PATH_EXPR if node.kind() == CALL => {
+                                    self.value_selects(scope, file, &child, rules)
+                                }
+                                _ => vec![child],
+                            })
+                            .collect(),
+                    )
+                }
                 REPLICATION => same(node.child_nodes(CONCAT).collect()),
                 CAST_EXPR => same(
                     ast::CastExpr::from_syntax(node)
@@ -13924,6 +14139,47 @@ impl Builder {
         names
     }
 
+    /// Whether nothing declares `name` before `used`, read in `read_in`, as
+    /// an implicit net of `scope` needs (§6.10). The forward lookup of a
+    /// parameter, of an enumeration name, of an event or of a genvar finds
+    /// one that an enclosing scope declares later, which is no previous
+    /// declaration, so the search goes on outside that scope.
+    fn undeclared_before(
+        &self,
+        scope: ScopeId,
+        read_in: ScopeId,
+        name: &str,
+        used: Option<Use>,
+    ) -> bool {
+        let mut from = Some(read_in);
+        while let Some(start) = from {
+            let symbol = match lookup(&self.tables(), start, name, used) {
+                Err(Miss::NotFound) => return true,
+                Err(Miss::DeclaredLater(symbol)) => return self.symbols[symbol].scope != scope,
+                Err(Miss::Ambiguous(_)) => return false,
+                Ok((symbol, _)) => symbol,
+            };
+            let found = &self.symbols[symbol];
+            let (file, declaration) = found.declared_from();
+            let later = matches!(
+                found.kind,
+                SymbolKind::Param { .. }
+                    | SymbolKind::Specparam
+                    | SymbolKind::EnumLiteral
+                    | SymbolKind::Event
+                    | SymbolKind::Genvar
+            ) && used.is_some_and(|used| !used.follows(file, declaration));
+            let encloses =
+                std::iter::successors(self.scopes[scope].parent, |&id| self.scopes[id].parent)
+                    .any(|id| id == found.scope);
+            if !later || !encloses {
+                return false;
+            }
+            from = self.scopes[found.scope].parent;
+        }
+        true
+    }
+
     /// The name `path`, read in the scope `read_in`, declared as an implicit
     /// net of `scope` where nothing declares it before its use and
     /// `permitted`, the `default_nettype` history of the file, lets one be.
@@ -13946,11 +14202,7 @@ impl Builder {
             return;
         }
         let used = self.used(file, &path);
-        let undeclared = match lookup(&self.tables(), read_in, &name.text, used) {
-            Err(Miss::NotFound) => true,
-            Err(Miss::DeclaredLater(symbol)) => self.symbols[symbol].scope != scope,
-            Err(Miss::Ambiguous(_)) | Ok(_) => false,
-        };
+        let undeclared = self.undeclared_before(scope, read_in, &name.text, used);
         if !undeclared {
             return;
         }

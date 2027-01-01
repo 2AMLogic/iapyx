@@ -16809,6 +16809,153 @@ fn a_name_in_a_connection_that_no_scalar_net_can_be_declares_none() {
     }
 }
 
+/// The argument of an array method with a `with` clause declares its
+/// iterator (§7.12), and the arguments of `randomize` name variables of its
+/// object (§18.11) or of the scope (§18.12), so none of them declares a net
+/// of the module. A function that is named `randomize` is called as any
+/// other is, and so is `f`.
+#[test]
+fn an_argument_a_call_binds_declares_no_implicit_net() {
+    let program = |connection: &str, after: &str| {
+        resolve(&format!(
+            concat!(
+                "package p; function bit randomize(input i); return i; endfunction endpackage\n",
+                "class C; rand int x; endclass\n",
+                "module leaf(input p); endmodule\n",
+                "module top;\n",
+                "  typedef bit q_t[2];\n",
+                "  function f(input i); f = i; endfunction\n",
+                "  function q_t g(input i); g[0] = i; endfunction\n",
+                "  function C make(); return null; endfunction\n",
+                "  bit q[2]; C c; C d[2];\n",
+                "  leaf u(.p({}));\n",
+                "  {}\n",
+                "endmodule\n",
+            ),
+            connection, after
+        ))
+    };
+    for connection in [
+        "q.sum(x) with (x)",
+        "~q.sum(x) with (x)",
+        "g(1).sum(x) with (x)",
+        "c.randomize(x)",
+        "d[0].randomize(x)",
+        "make().randomize(x)",
+        "c.randomize(x) with { x > 0; }",
+    ] {
+        let design = program(connection, "");
+        clean(&design);
+        assert!(
+            !design.symbols_of(body(&design, "top")).contains_key("x"),
+            "{connection}"
+        );
+        let design = program(connection, "initial $display(x);");
+        one_error(&design, &["t.sv:11:20: error: `x` is not declared"]);
+    }
+    one_error(
+        &program("std::randomize(x)", ""),
+        &["t.sv:10:28: error: `x` is not declared"],
+    );
+    for connection in ["f(x)", "g(x).sum(y) with (y)", "p::randomize(x)"] {
+        let design = program(connection, "initial $display(x);");
+        clean(&design);
+        let top = element(&design, "top");
+        assert_eq!(declared(&design, top, "x"), SymbolKind::Net, "{connection}");
+        assert!(!design.symbols_of(body(&design, "top")).contains_key("y"));
+    }
+}
+
+/// The index of an instance array, of a loop generate or of an array of
+/// interfaces is a constant (§23.6, §27.4), which no net is. The index of a
+/// value declares one, within a hierarchical name as well.
+#[test]
+fn a_hierarchy_index_in_a_connection_declares_no_implicit_net() {
+    let program = |connection: &str| {
+        resolve(&format!(
+            concat!(
+                "package p; logic [1:0] a; endpackage\n",
+                "interface bus; logic a; logic [1:0] d; endinterface\n",
+                "module foo;\n",
+                "  typedef struct packed {{logic f;}} s_t;\n",
+                "  s_t [1:0] s; wire [1:0] y;\n",
+                "  foo2 k[2]();\n",
+                "endmodule\n",
+                "module foo2; wire [1:0] y; endmodule\n",
+                "module leaf(input p); endmodule\n",
+                "module top;\n",
+                "  typedef struct packed {{logic f;}} s_t;\n",
+                "  s_t [1:0] s; wire [1:0] y;\n",
+                "  foo h[2](); foo i(); bus b[2](); bus c();\n",
+                "  for (genvar n = 0; n < 2; n = n + 1) begin : g wire [1:0] y; end\n",
+                "  mid m(b, c);\n",
+                "  leaf u(.p({}));\n",
+                "endmodule\n",
+                "module mid(bus b[2], bus c); endmodule\n",
+            ),
+            connection
+        ))
+    };
+    for connection in [
+        "h[x].y",
+        "h[x].y[0]",
+        "h[0].k[x].y",
+        "g[x].y",
+        "b[x].a",
+        "top.h[x].y",
+        "$root.top.h[x].y",
+    ] {
+        let design = program(connection);
+        one_error(&design, &["t.sv:16:", "error: `x` is not declared"]);
+        assert!(
+            !design.symbols_of(body(&design, "top")).contains_key("x"),
+            "{connection}"
+        );
+    }
+    for connection in [
+        "y[x]",
+        "s[x].f",
+        "h[0].y[x]",
+        "h[0].s[x].f",
+        "i.k[1].y[x]",
+        "g[0].y[x]",
+        "c.d[x]",
+        "top.h[0].s[x].f",
+        "$root.top.h[0].y[x]",
+        "p::a[x]",
+    ] {
+        let design = program(connection);
+        clean(&design);
+        assert_eq!(
+            declared(&design, element(&design, "top"), "x"),
+            SymbolKind::Net,
+            "{connection}"
+        );
+    }
+
+    // An interface port is one of the hierarchy as well.
+    for (connection, declares) in [("b[x].a", false), ("b[0].d[x]", true), ("c.d[x]", true)] {
+        let design = resolve(&format!(
+            concat!(
+                "interface bus; logic a; logic [1:0] d; endinterface\n",
+                "module leaf(input p); endmodule\n",
+                "module mid(bus b[2], bus c); leaf u(.p({})); endmodule\n",
+            ),
+            connection
+        ));
+        if declares {
+            clean(&design);
+        } else {
+            one_error(&design, &["t.sv:3:42: error: `x` is not declared"]);
+        }
+        assert_eq!(
+            design.symbols_of(body(&design, "mid")).contains_key("x"),
+            declares,
+            "{connection}"
+        );
+    }
+}
+
 /// The implicit net is declared in the scope its name is written in, a
 /// generate block or the body of a loop generate included, where a
 /// hierarchical name reaches it (§6.10, §23.6). From outside that scope the
@@ -16925,20 +17072,28 @@ fn an_implicit_net_is_declared_where_its_name_stands() {
 
 /// A declaration that follows in an enclosing scope is not a previous one,
 /// so the use in a generate block declares a net of the block (§6.10),
-/// which hides the later declaration there.
+/// which hides the later declaration there. That holds for a parameter and
+/// an enumeration name too, which a use otherwise finds before they are
+/// declared.
 #[test]
 fn an_implicit_net_hides_a_later_declaration_of_an_enclosing_scope() {
-    for block in ["assign x = 1;", "leaf u(.p(~x));"] {
+    for (block, declaration) in [
+        ("assign x = 1;", "wire x;"),
+        ("leaf u(.p(~x));", "wire x;"),
+        ("leaf u(x);", "localparam x = 1;"),
+        ("assign x = 1;", "parameter x = 1;"),
+        ("leaf u(x);", "typedef enum {x} e_t;"),
+    ] {
         let design = resolve(&format!(
             concat!(
                 "module leaf(input p); endmodule\n",
                 "module top;\n",
                 "  if (1) begin : g {} initial $display(x); end\n",
-                "  wire x;\n",
+                "  {}\n",
                 "  initial $display(x, g.x);\n",
                 "endmodule\n",
             ),
-            block
+            block, declaration
         ));
         clean(&design);
         let g = design
@@ -16964,6 +17119,20 @@ fn an_implicit_net_hides_a_later_declaration_of_an_enclosing_scope() {
         );
         assert_eq!(target(&design, "g.x"), Target::Symbol(of_block));
     }
+
+    // A previous declaration further out is one the scope can reference, so
+    // the block declares no net.
+    let design = resolve(concat!(
+        "localparam x = 0;\n",
+        "module leaf(input p); endmodule\n",
+        "module top; if (1) begin : g leaf u(x); end localparam x = 1; endmodule\n",
+    ));
+    clean(&design);
+    assert!(design
+        .scopes()
+        .iter()
+        .filter(|scope| scope.name.as_deref() == Some("g"))
+        .all(|scope| !scope.symbols.contains_key("x")));
 }
 
 /// An implicit net is declared where nothing declares the name: a net or
@@ -17112,6 +17281,9 @@ fn default_nettype_is_read_past_its_comments() {
         "`default_nettype/**//* strict */none // strict",
         "`default_nettype none\n`default_nettype bogus",
         "`default_nettype none\n`default_nettype // wire",
+        "`default_nettype /*a*/ wire // /*\n`default_nettype none\n// */",
+        "`resetall `default_nettype none",
+        "`default_nettype wire `default_nettype none",
     ] {
         let design = resolve(&format!(
             "{directives}\nmodule top; assign x = 1; endmodule\n"
@@ -17126,6 +17298,7 @@ fn default_nettype_is_read_past_its_comments() {
         "`default_nettype /* none */ wire",
         "`default_nettype tri/* none */",
         "`resetall// none",
+        "`default_nettype /*a*/ none `resetall",
     ] {
         clean(&resolve(&format!(
             "`default_nettype none\n{directive}\nmodule top; assign x = 1; endmodule\n"
@@ -17213,6 +17386,55 @@ fn an_implicit_net_is_declared_in_the_body_of_a_checker() {
     let names = design.symbols_of(body(&design, "c"));
     assert!(names.contains_key("x") && names.contains_key("y"));
     assert!(!names.contains_key("z"), "`z` is of the block");
+
+    // A checker of a package, whose names are resolved before those of the
+    // modules that import it.
+    let package = concat!(
+        "package p; checker c(input logic a); assign x = a; endchecker endpackage\n",
+        "module top; import p::*; logic b; c ck(b); endmodule\n",
+    );
+    let nets = |design: &Design| -> Vec<usize> {
+        let checker = design
+            .elements()
+            .iter()
+            .find(|element| element.name == "c")
+            .unwrap();
+        let names = design.symbols_of(checker.scope);
+        names.get("x").copied().into_iter().collect()
+    };
+    let design = resolve(package);
+    clean(&design);
+    let x = nets(&design)[0];
+    assert_eq!(design.symbol(x).kind, SymbolKind::Net);
+    assert_eq!(target(&design, "x"), Target::Symbol(x));
+    let design = resolve(&format!("`default_nettype none\n{package}"));
+    one_error(
+        &design,
+        &["t.sv:2:45: error: `x` is not declared, and `default_nettype none` forbids an implicit net"],
+    );
+    assert_eq!(nets(&design), [0usize; 0]);
+
+    // What a static checker instance connects may be an event or a sequence.
+    for connection in [
+        "posedge x",
+        ".e(posedge x)",
+        "posedge clk iff x",
+        "clk ##1 x",
+    ] {
+        let design = resolve(&format!(
+            concat!(
+                "checker c(input untyped e); endchecker\n",
+                "checker d(input logic clk); c ck({}); endchecker\n",
+                "module top; logic b; d k(b); endmodule\n",
+            ),
+            connection
+        ));
+        clean(&design);
+        assert!(
+            design.symbols_of(body(&design, "d")).contains_key("x"),
+            "{connection}"
+        );
+    }
 }
 
 /// Only the three positions of §6.10 declare an implicit net: a select or
