@@ -516,6 +516,12 @@ default into the struct. An element or member assignment in a constant
 function checks the size of the resulting array or struct, including
 strings in nested rows, structs and members.
 
+When the type has no fixed storage width, the evaluator also allows at most
+2^20 values below the root of an aggregate. Each nested container counts,
+including an empty queue. A tagged union contributes only its active payload
+in addition to the union itself. A `void` tag takes no payload slot. A
+bounded queue counts the elements it keeps after an insertion.
+
 A declared type is bounded as a value is. The bits of a type's element
 times every packed dimension written around it, a named type repeated by a
 dimension, and the members of a packed struct together may hold at most
@@ -751,19 +757,23 @@ compound assignment or increment, a select after the slice on the
 left-hand side or a slice on which a writing method is called, a
 `foreach` over a dynamic array, a queue or an associative array in a
 dimension that follows an empty loop variable,
-classes, interfaces, tagged unions that are not packed, randomize,
+classes, interfaces, tagged expressions without a type from context, randomize,
 and any name or type in another scope. A packed struct can be returned and
 selected from directly, as in `mk(7).a`, and so can a string, an unpacked
 struct or an array.
 
-A packed tagged union (IEEE 1800-2017 §7.3.2) is an integral type: its
-tag is in the most significant bits and the member it holds in the least.
+A packed tagged union (IEEE 1800-2017 §7.3.2) is an integral type with its
+tag in the most significant bits and the member it holds in the least.
+An unpacked tagged union keeps the active member's index and its value.
+The member may hold a string, a structure, an array or another union.
+A `void` member has only the tag.
 `tagged Member value` takes its type from an assignment, a type cast, the
 other operand of a comparison or the other branch of `?:` (§11.9).
-In `inside` and a constant function's `case`, the selector gives its type
+In `inside` and a constant function's `case`, a packed selector gives its type
 to tagged items and range bounds. These comparisons use the whole packed
-value, including the tag. A pattern in `case ... matches` can select by
-the tag alone (§12.6). A member is read or written only while the union
+value, including the tag. For either kind of union, a pattern in
+`case ... matches` or `if` can select by the tag alone or bind the
+payload (§12.6). A member is read or written only while the union
 holds it. The rules are in the
 §7.3 section of [`typing-coverage.md`](typing-coverage.md).
 

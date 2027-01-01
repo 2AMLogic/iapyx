@@ -29,7 +29,7 @@ use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, Vec
 use crate::typing::declaration::{bind_enum_names, bind_typedef, declares_enum, signing_only};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
-    checked_total, Context, Evaluated, Evaluator, Options, Spendings, ValueProbe, SELF,
+    Context, Evaluated, Evaluator, Options, Spendings, ValueProbe, SELF,
 };
 use crate::typing::expr::{
     counts_from_last, value_selections, variable_read, whole_expression, Bound, ReadPath, Selected,
@@ -46,7 +46,7 @@ use crate::typing::operators::Operand;
 use crate::typing::reductions::{children_in_scope, Reduction};
 use crate::typing::scope::{identifier_key, Binding, ConstantName, FunctionScope, Resolver};
 use crate::typing::system::{constant_function, queries_type};
-use crate::typing::value::Value;
+use crate::typing::value::{AggregateSize, Value};
 
 /// A call of a method that writes a dynamic array or a queue in a constant
 /// function (IEEE 1800-2017 §7.5, §7.10.2): the variable of the frame, the
@@ -5535,7 +5535,11 @@ impl Frame<'_> {
             let next = match (part, current) {
                 (Part::Element(position), Value::Array(elements)) => elements.get_mut(*position),
                 (Part::Last { .. }, Value::Array(elements)) => elements.last_mut(),
-                (Part::Member(index), Value::Struct(members)) => members.get_mut(*index),
+                (Part::Member(index, tag), value) => Some(
+                    value
+                        .member_mut(*index)
+                        .map_err(|message| evaluator.diags.error(tag.unwrap_or(range), message))?,
+                ),
                 (Part::Key(Some(key), ty), Value::Assoc(entries, default)) => {
                     Some(match Value::entry_position(entries, key) {
                         Some(position) => &mut entries[position].1,
@@ -5548,16 +5552,17 @@ impl Frame<'_> {
                 _ => None,
             };
             let Some(next) = next else {
-                checked_total(size.bits, "the constant")
+                size.check()
                     .map_err(|message| evaluator.diags.error(range, message))?;
                 return Ok(pop_default());
             };
             current = next;
         }
-        let (popped, added) = match current {
+        let popped = match current {
             Value::Assoc(entries, _) => {
                 let key = args.first().and_then(Option::as_ref);
-                (None, -Self::delete_entries(entries, key, &element))
+                Self::delete_entries(entries, key, &element, size);
+                None
             }
             Value::Array(elements) => {
                 // A bounded queue keeps its first `bound + 1` elements (§7.10.3).
@@ -5567,41 +5572,34 @@ impl Frame<'_> {
                     }
                     _ => None,
                 };
-                array_written(*method, elements, args, capacity, pop_default(), |value| {
-                    value.unaccounted_bits_of(&element, false)
-                })
-                .map_err(|_| {
-                    evaluator
-                        .diags
-                        .error(range, "the array element has no default constant value")
-                })?
+                array_written(*method, elements, args, capacity, &element, size)
+                    .map_err(|message| evaluator.diags.error(range, message))?
             }
             _ => return Err(()),
         };
-        size.grow_by(added)
+        size.check()
             .map_err(|message| evaluator.diags.error(range, message))?;
         Ok(popped)
     }
 
-    /// Remove the selected entries and return the width they occupied (§7.8).
+    /// Release the keys and values of the selected entries (§7.8).
     fn delete_entries(
         entries: &mut Vec<(Value, Value)>,
         key: Option<&Value>,
         ty: &DataType,
-    ) -> i128 {
+        size: &mut AggregateSize,
+    ) {
         if key.is_some_and(Value::is_unknown) {
-            return 0;
+            return;
         }
-        let mut removed = 0;
         entries.retain(|(stored, value)| {
             if key.is_none_or(|key| Value::key_names(key, stored)) {
-                removed += Value::entry_bits(stored, value, ty);
+                size.remove_entry(stored, value, ty);
                 false
             } else {
                 true
             }
         });
-        removed as i128
     }
 
     /// A write through a key creates and charges its default element once
@@ -5618,21 +5616,31 @@ impl Frame<'_> {
     ) -> Result<&'a mut Value, String> {
         // A new entry can only add to its enclosing array, even if the
         // operation about to run removes most of the entry's initial value.
-        checked_total(size.bits, "the constant")?;
+        size.check()?;
         let initial = default
             .cloned()
             .or_else(|| Value::initial(ty))
             .ok_or_else(|| "the array element has no default constant value".to_owned())?;
-        size.bits += Value::entry_bits(key, &initial, ty);
+        size.add_entry(key, &initial, ty);
         entries.push((key.clone(), initial));
         Ok(&mut entries.last_mut().expect("just added").1)
     }
 
     /// The length of a dynamic array or queue reached by these selects. In
     /// a new entry or appended element, every variable-size array starts empty.
-    fn variable_array_len(&self, name: &str, parts: &[Part]) -> Option<usize> {
+    fn variable_array_len(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        name: &str,
+        parts: &[Part],
+    ) -> Result<Option<usize>, ()> {
         let bindings = self.bindings.borrow();
-        let mut current = bindings.get(identifier_key(name))?.binding().value()?;
+        let Some(mut current) = bindings
+            .get(identifier_key(name))
+            .and_then(|local| local.binding().value())
+        else {
+            return Ok(None);
+        };
         for part in parts {
             let next = match (part, current) {
                 (Part::Element(position), Value::Array(elements)) => elements.get(*position),
@@ -5641,18 +5649,25 @@ impl Frame<'_> {
                     Value::entry_or_default(entries, default, key.as_ref())
                 }
                 (Part::Append(..) | Part::Missing(_), _) => None,
-                (Part::Member(index), Value::Struct(members)) => members.get(*index),
-                _ => return None,
+                // An index such as `$ - 1` needs the length before the
+                // store can check the tag. Diagnose an inactive member here.
+                (Part::Member(index, Some(at)), value) => Some(
+                    value
+                        .member(*index)
+                        .map_err(|message| evaluator.diags.error(*at, message))?,
+                ),
+                (Part::Member(index, None), Value::Struct(members)) => members.get(*index),
+                _ => return Ok(None),
             };
             // Below a select that reads its element's default, all queues
             // and dynamic arrays are empty, including those inside aggregates.
-            let Some(next) = next else { return Some(0) };
+            let Some(next) = next else { return Ok(Some(0)) };
             current = next;
         }
-        match current {
+        Ok(match current {
             Value::Array(elements) => Some(elements.len()),
             _ => None,
-        }
+        })
     }
 
     /// Resolve each select and each member name once, using the type the
@@ -5693,7 +5708,9 @@ impl Frame<'_> {
             let packed = ty.is_integral() && !member;
             // What `$` counts from in an index of a queue (§7.10.1).
             let held = match ty.array().and_then(|array| array.dims.first()) {
-                Some(ArrayDimension::Queue { .. }) => self.variable_array_len(name, &path.parts),
+                Some(ArrayDimension::Queue { .. }) => {
+                    self.variable_array_len(evaluator, name, &path.parts)?
+                }
                 _ => None,
             };
             if let Some(len) = held.filter(|_| counts_from_last(step)) {
@@ -5718,7 +5735,7 @@ impl Frame<'_> {
                     let element = array.element_type();
                     let len = match array.dims.first() {
                         Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
-                            self.variable_array_len(name, &path.parts)
+                            self.variable_array_len(evaluator, name, &path.parts)?
                         }
                         _ => None,
                     };
@@ -5741,7 +5758,7 @@ impl Frame<'_> {
                 }
                 Selected::Last => {
                     let element = ty.array().expect("a queue").element_type();
-                    let empty = self.variable_array_len(name, &path.parts) == Some(0);
+                    let empty = held == Some(0);
                     path.parts.push(Part::Last {
                         ty: element.clone(),
                         empty,
@@ -5754,7 +5771,9 @@ impl Frame<'_> {
                     ty = element;
                 }
                 Selected::Member(index, member_type) => {
-                    path.parts.push(Part::Member(index));
+                    let tag = matches!(ty, DataType::Struct(ref record) if record.tagged)
+                        .then(|| step.text_range());
+                    path.parts.push(Part::Member(index, tag));
                     ty = member_type;
                 }
                 Selected::StringByte(index) => {
@@ -5873,7 +5892,7 @@ impl Frame<'_> {
                     reached = Value::entry_or_default(entries, default, key.as_ref());
                     ty = element;
                 }
-                Part::Member(index) => {
+                Part::Member(index, _) => {
                     let DataType::Struct(record) = &ty else {
                         return;
                     };
@@ -5881,10 +5900,7 @@ impl Frame<'_> {
                         return;
                     };
                     let member_ty = member.ty.clone();
-                    reached = match reached {
-                        Some(Value::Struct(members)) => members.get(*index),
-                        _ => None,
-                    };
+                    reached = reached.and_then(|value| value.member(*index).ok());
                     ty = member_ty;
                 }
                 _ => return,
@@ -5904,13 +5920,11 @@ impl Frame<'_> {
         path: &Target,
         range: TextRange,
     ) -> Result<(), ()> {
-        let changed = path
-            .counted
-            .iter()
-            .any(|(depth, len)| self.variable_array_len(name, &path.parts[..*depth]) != Some(*len));
-        if changed {
-            evaluator.diags.unsupported(range, COUNT_CHANGED);
-            return Err(());
+        for &(depth, len) in &path.counted {
+            if self.variable_array_len(evaluator, name, &path.parts[..depth])? != Some(len) {
+                evaluator.diags.unsupported(range, COUNT_CHANGED);
+                return Err(());
+            }
         }
         Ok(())
     }
@@ -5961,7 +5975,9 @@ impl Frame<'_> {
                         &initial
                     }
                 },
-                (Part::Member(index), Value::Struct(members)) => members.get(*index).ok_or(())?,
+                (Part::Member(index, tag), value) => value
+                    .member(*index)
+                    .map_err(|message| evaluator.diags.error(tag.unwrap_or(range), message))?,
                 // A key no write has given an element reads the value the
                 // `default` of an assignment pattern gave the array, and
                 // without one the default value of the element type (IEEE
@@ -6104,11 +6120,7 @@ impl Frame<'_> {
         // one grows it. Count the enclosing array once, then charge each
         // changed element.
         if size.is_none()
-            && (ty.value_bits().is_none()
-                || matches!(
-                    value,
-                    Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(..)
-                ))
+            && (ty.value_bits().is_none() || matches!(value, Value::Str(_)) || value.is_aggregate())
         {
             *size = Some(AggregateSize::of(ty, current));
         }
@@ -6119,8 +6131,8 @@ impl Frame<'_> {
             let Some(part) = parts.next() else {
                 if path.bits.is_empty() {
                     if let Some(size) = size {
-                        size.bits -= current.unaccounted_bits_of(&reached_ty, size.declared);
-                        size.bits += value.unaccounted_bits_of(&reached_ty, size.declared);
+                        size.remove(&reached_ty, current);
+                        size.add(&reached_ty, &value);
                     }
                     *current = value;
                 } else {
@@ -6139,7 +6151,7 @@ impl Frame<'_> {
                 Part::Element(_) | Part::Last { .. } | Part::Slice(_) => {
                     reached_ty.array().map(|array| array.element_type())
                 }
-                Part::Member(index) => match &reached_ty {
+                Part::Member(index, _) => match &reached_ty {
                     DataType::Struct(record) => record.members.get(*index).map(|m| m.ty.clone()),
                     _ => None,
                 },
@@ -6150,7 +6162,7 @@ impl Frame<'_> {
                 (Part::Append(_, ty), Value::Array(elements)) => {
                     let mut push = |element: Value| {
                         if let Some(size) = size {
-                            size.bits += element.unaccounted_bits_of(ty, size.declared);
+                            size.add(ty, &element);
                         }
                         elements.push(element);
                     };
@@ -6177,9 +6189,9 @@ impl Frame<'_> {
                     Some(last) => last,
                     None => break,
                 },
-                (Part::Member(index), Value::Struct(members)) => {
-                    members.get_mut(*index).ok_or(())?
-                }
+                (Part::Member(index, tag), value) => value
+                    .member_mut(*index)
+                    .map_err(|message| evaluator.diags.error(tag.unwrap_or(range), message))?,
                 // A whole-entry write supplies its own initial value. A
                 // partial write starts from what a read would see (§7.8.7).
                 (Part::Key(key, ty), Value::Assoc(entries, default)) => {
@@ -6192,7 +6204,7 @@ impl Frame<'_> {
                     match Value::entry_position(entries, key) {
                         Some(position) => &mut entries[position].1,
                         None if parts.as_slice().is_empty() && path.bits.is_empty() => {
-                            size.bits += Value::entry_bits(key, &value, ty);
+                            size.add_entry(key, &value, ty);
                             entries.push((key.clone(), value));
                             break;
                         }
@@ -6223,7 +6235,7 @@ impl Frame<'_> {
             };
         }
         if let Some(size) = size {
-            checked_total(size.bits, "the constant")
+            size.check()
                 .map_err(|message| evaluator.diags.error(range, message))?;
         }
         Ok(Flow::Next)
@@ -6279,45 +6291,14 @@ impl Frame<'_> {
         if let Some(size) = size {
             // Check the width of the completed write before replacing any
             // elements. A shrinking element can offset a growing one.
-            let mut added = 0;
             for (old, new) in elements[written.clone()].iter().zip(values) {
-                added += new.unaccounted_bits_of(element, size.declared) as i128
-                    - old.unaccounted_bits_of(element, size.declared) as i128;
+                size.remove(element, old);
+                size.add(element, new);
             }
-            size.grow_by(added)
+            size.check()
                 .map_err(|message| evaluator.diags.error(range, message))?;
         }
         elements[written].clone_from_slice(values);
-        Ok(())
-    }
-}
-
-/// The width reserved for an aggregate and its stored payload.
-#[derive(Clone)]
-struct AggregateSize {
-    bits: u128,
-    /// Whether a declared width was reserved.
-    declared: bool,
-}
-
-impl AggregateSize {
-    fn of(ty: &DataType, value: &Value) -> Self {
-        let declared = ty.value_bits();
-        Self {
-            bits: declared.unwrap_or(0) + value.unaccounted_bits_of(ty, declared.is_some()),
-            declared: declared.is_some(),
-        }
-    }
-
-    /// Charges `added` bits, which may be negative when a write shrinks
-    /// what the constant stores.
-    fn grow_by(&mut self, added: i128) -> Result<(), String> {
-        let bits = self.bits as i128 + added;
-        if bits < 0 {
-            return Err("the constant stores less than nothing".to_owned());
-        }
-        checked_total(bits as u128, "the constant")?;
-        self.bits = bits as u128;
         Ok(())
     }
 }
@@ -6498,9 +6479,8 @@ enum Part {
     Append(usize, DataType),
     /// An invalid index reads the element type's default and ignores writes.
     Missing(DataType),
-    /// A member of an unpacked struct at its index among the declared
-    /// members.
-    Member(usize),
+    /// An unpacked member, with the select to diagnose if a tag is required.
+    Member(usize, Option<TextRange>),
     /// The entry of an associative array a key names (IEEE 1800-2017 §7.8),
     /// in the type of its element. A read takes the element the key names,
     /// or the default value where no write gave it one; a write gives the
@@ -6551,12 +6531,12 @@ impl Target {
         Ok(value)
     }
 
-    /// An append or a known key can create an element even if a later
-    /// select is out of range. A missing element before it ignores the write.
+    /// Even if a later select is out of range, an append or a known key
+    /// can create an element and a tagged member must check its tag.
     fn reaches(&self) -> bool {
         for part in &self.parts {
             match part {
-                Part::Append(..) | Part::Key(Some(_), _) => return true,
+                Part::Append(..) | Part::Key(Some(_), _) | Part::Member(_, Some(_)) => return true,
                 part if part.missing() => return false,
                 _ => {}
             }

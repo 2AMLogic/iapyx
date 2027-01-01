@@ -13227,6 +13227,7 @@ fn bit_query_typing_checks_the_types_inside_aggregate_operands() {
         ("int A[2][2];", true),
         ("union packed { int i; int j; } A[2];", true),
         ("union { int i; int j; } A;", false),
+        ("union tagged { int i; int j; } A;", false),
         ("real A[$];", false),
         ("real A[];", false),
         ("real A[int];", false),
@@ -17333,7 +17334,7 @@ fn unsupported_constructs_report_a_diagnostic_with_their_location() {
     }
 }
 
-/// A class type, a virtual class and a tagged union are not read yet either,
+/// A class type, a virtual class and a `struct tagged` are not read yet either,
 /// and are reported where they are written, by line and column.
 #[test]
 fn unsupported_types_report_a_diagnostic_with_their_location() {
@@ -34115,7 +34116,305 @@ fn pattern_format_preserves_member_names_and_enum_identity() {
     );
 }
 
-// ---- packed tagged unions ----------------------------------------------------------
+// ---- tagged unions (§7.3.2, §11.9) ------------------------------------------------
+
+const UNPACKED_TAGGED: &str = r#"
+    typedef struct { string name; logic [3:0] code; } item_t;
+    typedef union tagged { void Empty; item_t Item; int Rows[$]; byte Small; } choice_t;
+    localparam choice_t E = tagged Empty;
+    localparam choice_t I = tagged Item '{"ab", 19};
+    localparam choice_t R = tagged Rows '{5, 7};
+"#;
+
+#[test]
+fn an_unpacked_tagged_union_holds_one_typed_member() {
+    let scope = scope_of_sv(&format!(
+        "{UNPACKED_TAGGED}
+         localparam choice_t A[3] = '{{E, I, R}};
+         localparam C = choice_t'(tagged Small 255);
+         localparam choice_t D = 1 ? tagged Rows '{{1, 3}} : tagged Empty;"
+    ));
+    assert_eq!(eval_sv(&scope, "I.Item.name"), Value::string("ab"));
+    assert_eq!(eval_sv(&scope, "A[1].Item.code").to_i128(), Some(3));
+    assert_eq!(eval_sv(&scope, "A[2].Rows[$]").to_i128(), Some(7));
+    assert_eq!(eval_sv(&scope, "C.Small").to_i128(), Some(-1));
+    assert_eq!(eval_sv(&scope, "D.Rows[0]").to_i128(), Some(1));
+    assert_eq!(typed_sv(&scope, "I").bit_width(), None);
+    assert_eq!(eval_sv(&scope, "$bits(E.Item.code)").to_i128(), Some(4));
+    assert_eq!(
+        eval_sv(&scope, "1 ? R.Rows[1] : E.Small").to_i128(),
+        Some(7)
+    );
+    assert_eq!(
+        eval_sv(&scope, r#"$sformatf("%p", E)"#),
+        Value::string("tagged Empty")
+    );
+    assert_eq!(
+        eval_sv(&scope, r#"$sformatf("%p", R)"#),
+        Value::string("tagged Rows '{'h5, 'h7}")
+    );
+}
+
+#[test]
+fn an_unpacked_tagged_default_uses_only_the_first_member() {
+    let scope = scope_of_sv(&format!(
+        "{UNPACKED_TAGGED}
+         typedef union tagged {{ int First; int Unused[1000000]; }} large_t;
+         typedef union tagged {{ int Rows[1048576][$]; void Empty; }} rows_t;
+         function automatic int f();
+           choice_t u;
+           large_t a[2];
+           rows_t source[2] = '{{default: tagged Empty}};
+           rows_t copied[] = new[2](source);
+           if (copied[1] != tagged Empty) return -1;
+           a[0].First += 3;
+           return (u == E) + a[0].First + a[1].First;
+         endfunction"
+    ));
+    assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(4));
+    assert_eq!(eval_sv(&scope, "1'bx ? I : R"), eval_sv(&scope, "E"));
+}
+
+#[test]
+fn an_unpacked_tagged_value_charges_its_active_payload_to_the_width_limit() {
+    // The queue itself fits exactly. The tag needs one more bit.
+    for body in [
+        "u_t u = tagged Data '{16{'0}};",
+        "u_t u = tagged Data '{}; for (int i = 0; i < 16; i++) u.Data.push_back('0);",
+    ] {
+        let source = format!(
+            "module m;
+            typedef union tagged {{ void Empty; logic [65535:0] Data[$]; }} u_t;
+            function automatic int f(); {body} return u.Data.size(); endfunction
+            localparam R = f(); endmodule"
+        );
+        let (scope, diagnostics) = module_reporting_sv(&source);
+        assert!(scope.get("R").and_then(Binding::value).is_none());
+        assert!(
+            diagnostics
+                .errors()
+                .iter()
+                .any(|d| d.message.contains("1048577 bits wide")),
+            "{body}: {:?}",
+            diagnostics.all()
+        );
+    }
+}
+
+#[test]
+fn a_local_tagged_union_keeps_its_type_throughout_a_call() {
+    for body in [
+        "return u == tagged A 42;",
+        "return u === tagged A 42;",
+        "t v = 1 ? u : tagged B; return v == u;",
+        "localparam t P = tagged A 42; return u == P;",
+        "typedef union tagged { t Inner; void E; } outer_t;
+         outer_t v = tagged Inner u;
+         if (v matches tagged Inner .x) u = x;
+         case (v) matches
+           tagged Inner .y: return y == u;
+           default: return 0;
+         endcase",
+        "begin
+           union tagged { int A; void B; } v = tagged A 42;
+           return v == tagged A 42;
+         end",
+    ] {
+        let scope = scope_of_sv(&format!(
+            "function automatic int f();
+               typedef union tagged {{ int A; void B; }} t;
+               t u = tagged A 42;
+               {body}
+             endfunction
+             localparam int P1 = f() + f();"
+        ));
+        assert_eq!(eval_sv(&scope, "P1").to_i128(), Some(2), "{body}");
+    }
+
+    one_error_at(
+        "function automatic int f();
+           typedef union tagged { int A; void B; } t;
+           typedef union tagged { int A; void B; } other_t;
+           t u = tagged A 42;
+           other_t v = tagged A 42;
+           return u == v;
+         endfunction
+         localparam int P = f();",
+        "u == v",
+        "compares operands of equivalent types",
+    );
+}
+
+#[test]
+fn copies_of_a_tagged_payload_count_empty_values_as_well_as_bits() {
+    for body in [
+        "t u[1025] = '{1025{tagged Rows '{default: 0}}};",
+        "t u[]; u = new[1025];",
+        "t u[]; t src[1] = '{tagged E}; u = new[1025](src);",
+        "t u[$]; t row; for (int i = 0; i < 1025; i++) u.push_back(row);",
+        "t u[$]; t row; for (int i = 0; i < 1025; i++) u[i] = row;",
+        "t u[int]; t row; for (int i = 0; i < 1025; i++) u[i] = row;",
+        "typedef union tagged { void E; } unit_t;
+         unit_t a[1025][1024] = '{default: '{default: tagged E}};",
+    ] {
+        let source = format!(
+            "module m;
+             function automatic int f();
+               typedef union tagged {{ int Rows[1024][$]; void E; }} t;
+               {body}
+               return 1;
+             endfunction
+             localparam int P = f();
+             endmodule"
+        );
+        let (scope, diagnostics) = module_reporting_sv(&source);
+        assert_eq!(
+            diagnostics.messages(),
+            ["the array has too many elements"],
+            "{body}"
+        );
+        assert!(scope.get("P").and_then(Binding::value).is_none());
+    }
+}
+
+#[test]
+fn a_tagged_queue_charges_only_retained_active_values() {
+    // Each union, payload array and 1022 empty queues occupy 1024 slots.
+    // The full queue is exactly at the limit. A void tag costs one more.
+    let function = "function automatic int f(input int extra);
+                      typedef union tagged { int Rows[1022][$]; void E; } t;
+                      t row;
+                      t u[$];
+                      for (int i = 0; i < 1024; i++) u.push_back(row);
+                      u.pop_front();
+                      u.push_front(row);
+                      u[0] = tagged E;
+                      u[0:0] = '{row};
+                      if (extra) u.push_back(tagged E);
+                      return u.size();
+                    endfunction";
+    let scope = scope_of_sv(function);
+    assert_eq!(eval_sv(&scope, "f(0)").to_i128(), Some(1024));
+    let (message, _) = one_diagnostic(&format!("{function} localparam int P = f(1);"));
+    assert_eq!(message, "the array has too many elements");
+
+    // A full bounded queue drops a push at the back and evicts its last
+    // element on insertion. Neither operation increases its footprint.
+    let bounded = scope_of_sv(
+        "function automatic int f();
+           typedef union tagged { int Rows[1022][$]; void E; } t;
+           t row;
+           t u[$:1023] = '{1025{row}};
+           u.push_back(row);
+           u.insert(1, row);
+           u.delete(0);
+           u.push_front(row);
+           return u.size();
+         endfunction",
+    );
+    assert_eq!(eval_sv(&bounded, "f()").to_i128(), Some(1024));
+}
+
+#[test]
+fn unpacked_tagged_patterns_bind_only_the_active_payload() {
+    let scope = scope_of_sv(&format!(
+        "{UNPACKED_TAGGED}
+         typedef union tagged {{ choice_t Inner; void Other; }} outer_t;
+         function automatic int f(input outer_t u);
+           if (u matches tagged Inner tagged Rows .q &&& q.size() == 2) return q[1];
+           case (u) matches
+             tagged Inner tagged Item '{{.s, .n}}: return s.len() * 10 + n;
+             tagged Inner tagged Empty: return 1;
+             tagged Inner: return 2;
+             default: return 3;
+           endcase
+         endfunction"
+    ));
+    for (expr, expected) in [
+        ("f(tagged Inner R)", 7),
+        ("f(tagged Inner I)", 23),
+        ("f(tagged Inner E)", 1),
+        ("f(tagged Inner tagged Small 12)", 2),
+        ("f(tagged Other)", 3),
+    ] {
+        assert_eq!(eval_sv(&scope, expr).to_i128(), Some(expected), "{expr}");
+    }
+}
+
+#[test]
+fn a_constant_function_can_update_and_replace_an_unpacked_tagged_member() {
+    let scope = scope_of_sv(&format!(
+        "{UNPACKED_TAGGED}
+         function automatic choice_t update(input choice_t u);
+           u.Item.code += 1;
+           u.Item.name[0] = 90;
+           return u;
+         endfunction
+         function automatic int f();
+           choice_t a[2] = '{{I, E}};
+           a[0] = update(a[0]);
+           a[1] = tagged Rows '{{3, 4}};
+           a[1].Rows.push_back(7);
+           a[1].Rows[$] += 1;
+           return a[0].Item.name[0] + a[0].Item.code + a[1].Rows.pop_back();
+         endfunction"
+    ));
+    assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(102));
+    assert_eq!(eval_sv(&scope, "I.Item.name"), Value::string("ab"));
+}
+
+#[test]
+fn unpacked_tagged_equality_compares_the_tag_then_the_payload() {
+    let scope = scope_of_sv(&format!(
+        r#"{UNPACKED_TAGGED}
+           typedef union tagged {{ int First, Second; }} pair_t;
+           localparam pair_t P = tagged First 9;
+           localparam choice_t X = tagged Item '{{"ab", 4'bx011}};"#
+    ));
+    for (expr, expected) in [
+        ("E == tagged Empty", 1),
+        ("R == tagged Rows '{5, 7}", 1),
+        ("R != tagged Rows '{7, 5}", 1),
+        ("I === X", 0),
+        ("X === X", 1),
+        ("E == X", 0),
+        ("P == tagged Second 9", 0),
+        ("P === tagged Second 9", 0),
+    ] {
+        assert_eq!(eval_sv(&scope, expr).to_i128(), Some(expected), "{expr}");
+    }
+    assert!(eval_sv(&scope, "X == X").is_unknown());
+}
+
+#[test]
+fn an_inactive_unpacked_member_cannot_be_read_or_written() {
+    for (body, at) in [
+        ("return u.Small;", "Small"),
+        ("u.Item.code = 1;", "Item"),
+        ("u.Small++;", "Small"),
+        ("u.Rows.push_back(2);", "Rows"),
+        ("u.Rows[5] = 2;", "Rows"),
+        ("u.Rows[$ - 1] = 2;", "Rows"),
+        ("u.Rows[$ - 1:$] = '{1, 2};", "Rows"),
+        ("return u.Rows.pop_back();", "Rows"),
+    ] {
+        let source = format!(
+            "module m; {UNPACKED_TAGGED}
+             function automatic int f(); choice_t u = tagged Empty;
+               {body} return 0;
+             endfunction localparam P = f(); endmodule"
+        );
+        let (_, diags) = module_reporting_sv(&source);
+        let errors = diags.errors();
+        assert_eq!(errors.len(), 1, "{body}: {:?}", diags.messages());
+        let err = &errors[0];
+        assert!(err.message.contains("holds another member"), "{err:?}");
+        assert_eq!(
+            &source[err.range.start.as_usize()..err.range.end.as_usize()],
+            at
+        );
+    }
+}
 
 /// A packed tagged union of a `void` member and two members of unequal
 /// widths, with constants of each member.

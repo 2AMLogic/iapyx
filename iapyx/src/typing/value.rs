@@ -1,6 +1,7 @@
 //! A constant value: an integral value of a width and a signedness, a real,
 //! a string, or an aggregate of them: the elements of an unpacked array, the
-//! members of an unpacked struct or the entries of an associative array.
+//! members of an unpacked struct, the active member of an unpacked tagged
+//! union or the entries of an associative array.
 //!
 //! The bits of an integral value are a [`Vec4`] of `iapyx-value`, so `x`
 //! and `z` travel through constant expressions the way they do through the
@@ -32,6 +33,10 @@ pub enum Value {
     /// The members of a constant of an unpacked struct type, in the order
     /// of the declaration.
     Struct(Vec<Value>),
+    /// An unpacked tagged union (IEEE 1800-2017 §7.3.2). The index names
+    /// the active member in declaration order. Only a `void` member has
+    /// no payload. Packed unions keep their tag in the integral value.
+    Tagged(usize, Option<Box<Value>>),
     /// The entries of a constant of an associative array type, each a key
     /// in the index type and the element it names (IEEE 1800-2017 §7.8), in
     /// the order a write first gave each key an element; none until one
@@ -41,6 +46,100 @@ pub enum Value {
     /// takes in place of the default value of the element type. It is no
     /// entry, so no key names it and no method counts it.
     Assoc(Vec<(Value, Value)>, Option<Box<Value>>),
+}
+
+/// One budget for constructing an aggregate and updating it in a function.
+/// A declared width reserves its fixed storage. Otherwise count the values
+/// held below the root as well as their bits, since an empty queue or a
+/// single `void` tag can occupy a slot without contributing any bits.
+#[derive(Clone, Default)]
+pub(super) struct AggregateSize {
+    bits: u128,
+    parts: u128,
+    pub(super) declared: bool,
+}
+
+impl AggregateSize {
+    pub(super) fn new(width: Option<u128>) -> Self {
+        Self {
+            bits: width.unwrap_or(0),
+            parts: 0,
+            declared: width.is_some(),
+        }
+    }
+
+    pub(super) fn of(ty: &DataType, value: &Value) -> Self {
+        let mut size = Self::new(ty.value_bits());
+        size.bits += value.unaccounted_bits_of(ty, size.declared);
+        if !size.declared {
+            size.parts = value.allocated_parts() - 1;
+        }
+        size
+    }
+
+    pub(super) fn check(&self) -> Result<(), String> {
+        checked_total(self.bits, "the constant")?;
+        if self.parts > u128::from(MAX_WIDTH) {
+            return Err("the array has too many elements".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn retain(&mut self, parts: u128) -> Result<(), String> {
+        self.parts += parts;
+        self.check()
+    }
+
+    pub(super) fn charge_slot(
+        &mut self,
+        ty: &DataType,
+        value: &Value,
+        copies: usize,
+    ) -> Result<(), String> {
+        self.charge(ty, value, copies, !self.declared)
+    }
+
+    /// Packed subparts of an entry are assembled into one value, so only
+    /// the containing slot counts toward the allocation limit.
+    pub(super) fn charge(
+        &mut self,
+        ty: &DataType,
+        value: &Value,
+        copies: usize,
+        count_parts: bool,
+    ) -> Result<(), String> {
+        self.bits += value.unaccounted_bits_of(ty, self.declared) * copies as u128;
+        if count_parts {
+            self.parts += value.allocated_parts() * copies as u128;
+        }
+        self.check()
+    }
+
+    /// A compound write can shrink a newly created default, or replace
+    /// several elements at once. Check its final size after all changes.
+    pub(super) fn add(&mut self, ty: &DataType, value: &Value) {
+        self.bits += value.unaccounted_bits_of(ty, self.declared);
+        if !self.declared {
+            self.parts += value.allocated_parts();
+        }
+    }
+
+    pub(super) fn remove(&mut self, ty: &DataType, value: &Value) {
+        self.bits -= value.unaccounted_bits_of(ty, self.declared);
+        if !self.declared {
+            self.parts -= value.allocated_parts();
+        }
+    }
+
+    pub(super) fn add_entry(&mut self, key: &Value, value: &Value, ty: &DataType) {
+        self.bits += Value::entry_bits(key, value, ty);
+        self.parts += key.allocated_parts() + value.allocated_parts();
+    }
+
+    pub(super) fn remove_entry(&mut self, key: &Value, value: &Value, ty: &DataType) {
+        self.bits -= Value::entry_bits(key, value, ty);
+        self.parts -= key.allocated_parts() + value.allocated_parts();
+    }
 }
 
 impl Value {
@@ -116,6 +215,7 @@ impl Value {
             | Value::Str(_)
             | Value::Array(_)
             | Value::Struct(_)
+            | Value::Tagged(..)
             | Value::Assoc(..) => None,
         }
     }
@@ -127,7 +227,11 @@ impl Value {
         match self {
             Value::Real(real) => Some(*real),
             Value::Int(bits, sign) => Some(real_of_bits(&bits_for_real(bits), *sign)),
-            Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => None,
+            Value::Str(_)
+            | Value::Array(_)
+            | Value::Struct(_)
+            | Value::Tagged(..)
+            | Value::Assoc(..) => None,
         }
     }
 
@@ -139,6 +243,7 @@ impl Value {
             | Value::Real(_)
             | Value::Array(_)
             | Value::Struct(_)
+            | Value::Tagged(..)
             | Value::Assoc(..) => None,
         }
     }
@@ -160,6 +265,9 @@ impl Value {
             Value::Array(parts) | Value::Struct(parts) => {
                 parts.iter().map(|part| part.unaccounted_bits(true)).sum()
             }
+            Value::Tagged(_, held) => held
+                .as_deref()
+                .map_or(0, |value| value.unaccounted_bits(true)),
             Value::Assoc(entries, default) => entries
                 .iter()
                 .map(|(key, value)| key.unaccounted_bits(true) + value.unaccounted_bits(true))
@@ -178,6 +286,13 @@ impl Value {
         }
         match (self, ty) {
             (Value::Real(_), DataType::Real(_)) => ty.value_bits().unwrap_or(64),
+            (Value::Tagged(index, held), DataType::Struct(record)) => {
+                u128::from(record.tag_bits())
+                    + match (record.members.get(*index), held) {
+                        (Some(member), Some(value)) => value.unaccounted_bits_of(&member.ty, false),
+                        _ => 0,
+                    }
+            }
             (Value::Array(parts), DataType::Array(array)) => {
                 let element = array.element_type();
                 parts
@@ -223,6 +338,7 @@ impl Value {
             Value::Array(parts) | Value::Struct(parts) => {
                 parts.iter().map(Value::allocated_parts).sum::<u128>()
             }
+            Value::Tagged(_, held) => held.as_deref().map_or(0, Value::allocated_parts),
             Value::Assoc(entries, default) => entries
                 .iter()
                 .map(|(key, value)| key.allocated_parts() + value.allocated_parts())
@@ -243,6 +359,7 @@ impl Value {
             Value::Array(parts) | Value::Struct(parts) => {
                 parts.iter().map(Value::stored_bits).sum()
             }
+            Value::Tagged(_, held) => held.as_deref().map_or(0, Value::stored_bits),
             Value::Assoc(entries, default) => entries
                 .iter()
                 .map(|(key, value)| key.stored_bits() + value.stored_bits())
@@ -260,6 +377,7 @@ impl Value {
             Value::Real(real) => real.is_nan(),
             Value::Str(_) => false,
             Value::Array(parts) | Value::Struct(parts) => parts.iter().any(Value::is_unknown),
+            Value::Tagged(_, held) => held.as_deref().is_some_and(Value::is_unknown),
             // A key that is not known names no entry, so it is not one.
             Value::Assoc(entries, _) => entries.iter().any(|(_, value)| value.is_unknown()),
         }
@@ -329,6 +447,7 @@ impl Value {
             | Value::Str(_)
             | Value::Array(_)
             | Value::Struct(_)
+            | Value::Tagged(..)
             | Value::Assoc(..) => None,
         }
     }
@@ -357,7 +476,7 @@ impl Value {
             Value::Int(bits, _) => bits.truth(),
             Value::Real(real) => Some(*real != 0.0),
             Value::Str(bytes) => Some(bytes.iter().any(|&byte| byte != 0)),
-            Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => None,
+            Value::Array(_) | Value::Struct(_) | Value::Tagged(..) | Value::Assoc(..) => None,
         }
     }
 
@@ -370,6 +489,7 @@ impl Value {
             | Value::Str(_)
             | Value::Array(_)
             | Value::Struct(_)
+            | Value::Tagged(..)
             | Value::Assoc(..) => None,
         }
     }
@@ -385,6 +505,7 @@ impl Value {
             | Value::Str(_)
             | Value::Array(_)
             | Value::Struct(_)
+            | Value::Tagged(..)
             | Value::Assoc(..) => self.clone(),
         }
     }
@@ -410,6 +531,11 @@ impl Value {
                 self.convert_integral(record.width(), record.sign, target.is_two_state())
             }
             DataType::Struct(record) => match self {
+                Value::Tagged(index, held) if self.fits(target) => Value::Tagged(
+                    *index,
+                    held.as_ref()
+                        .map(|value| Box::new(value.convert_to(&record.members[*index].ty))),
+                ),
                 Value::Struct(members) if self.fits(target) => Value::Struct(
                     members
                         .iter()
@@ -467,9 +593,11 @@ impl Value {
                 let rounded = match self {
                     Value::Int(bits, sign) => shortreal_of_bits(&bits_for_real(bits), *sign),
                     Value::Real(real) => narrow_single(*real),
-                    Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => {
-                        f32::NAN
-                    }
+                    Value::Str(_)
+                    | Value::Array(_)
+                    | Value::Struct(_)
+                    | Value::Tagged(..)
+                    | Value::Assoc(..) => f32::NAN,
                 };
                 Value::Real(widen_single(rounded))
             }
@@ -480,6 +608,7 @@ impl Value {
                 | Value::Real(_)
                 | Value::Array(_)
                 | Value::Struct(_)
+                | Value::Tagged(..)
                 | Value::Assoc(..) => self.clone(),
             },
             DataType::Chandle
@@ -495,7 +624,9 @@ impl Value {
             Value::Int(bits, own) => Value::Int(convert_bits(bits, width, *own, two_state), sign),
             Value::Real(real) => Value::Int(Vec4::from_real(width, *real, two_state), sign),
             Value::Str(bytes) => Value::Int(convert_string_bits(bytes, width), sign),
-            Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => self.clone(),
+            Value::Array(_) | Value::Struct(_) | Value::Tagged(..) | Value::Assoc(..) => {
+                self.clone()
+            }
         }
     }
 
@@ -516,11 +647,35 @@ impl Value {
         }
     }
 
-    /// Whether the value is an aggregate: the elements of an unpacked
-    /// array, the members of an unpacked struct or the entries of an
-    /// associative array.
+    /// The member at a declared index. A tagged union allows access only
+    /// to the active member (§7.3.2, §11.9). A `void` select is already
+    /// rejected when resolving the member's type.
+    pub(super) fn member(&self, index: usize) -> Result<&Value, &'static str> {
+        match self {
+            Value::Struct(members) => members.get(index),
+            Value::Tagged(active, held) if *active == index => held.as_deref(),
+            Value::Tagged(..) => return Err("the tagged union holds another member"),
+            _ => None,
+        }
+        .ok_or("the selected member has no value")
+    }
+
+    pub(super) fn member_mut(&mut self, index: usize) -> Result<&mut Value, &'static str> {
+        match self {
+            Value::Struct(members) => members.get_mut(index),
+            Value::Tagged(active, held) if *active == index => held.as_deref_mut(),
+            Value::Tagged(..) => return Err("the tagged union holds another member"),
+            _ => None,
+        }
+        .ok_or("the selected member has no value")
+    }
+
+    /// Whether the value is an unpacked aggregate.
     pub fn is_aggregate(&self) -> bool {
-        matches!(self, Value::Array(_) | Value::Struct(_) | Value::Assoc(..))
+        matches!(
+            self,
+            Value::Array(_) | Value::Struct(_) | Value::Tagged(..) | Value::Assoc(..)
+        )
     }
 
     /// Whether the value can take the type `target`, as an assignment gives
@@ -582,6 +737,15 @@ impl Value {
                 }
                 _ => false,
             },
+            Value::Tagged(index, held) => match target {
+                DataType::Struct(record) if !record.packed && record.tagged => {
+                    record.members.get(*index).is_some_and(|member| match held {
+                        None => member.ty == DataType::Void,
+                        Some(value) => value.fits(&member.ty),
+                    })
+                }
+                _ => false,
+            },
             Value::Struct(members) => match target {
                 DataType::Struct(record) => {
                     !record.packed
@@ -616,12 +780,14 @@ impl Value {
         }
         let no_default = || format!("the type `{ty}` has no representable default constant value");
         if ty.is_aggregate() {
-            let bits = ty
-                .value_bits()
+            let declared = ty.value_bits();
+            let bits = declared
                 .or_else(|| initial_stored_bits(ty))
                 .ok_or_else(no_default)?;
             checked_total(bits, "the default value")?;
-            if allocated_parts(ty).is_none_or(|parts| parts > u128::from(MAX_WIDTH)) {
+            if initial_parts(ty, declared.is_some())
+                .is_none_or(|parts| parts > u128::from(MAX_WIDTH))
+            {
                 return Err(format!(
                     "the default value exceeds the allocation limit of {MAX_WIDTH} parts"
                 ));
@@ -648,6 +814,13 @@ impl Value {
                 }
                 _ => Err(no_default()),
             },
+            DataType::Struct(record) if record.tagged => {
+                let first = &record.members.first().ok_or_else(no_default)?.ty;
+                let held = (first != &DataType::Void)
+                    .then(|| Self::checked_initial(first).map(Box::new))
+                    .transpose()?;
+                Ok(Value::Tagged(0, held))
+            }
             DataType::Struct(record) if !record.packed && !record.union => Ok(Value::Struct(
                 record
                     .members
@@ -667,6 +840,7 @@ impl Value {
             | Value::Str(_)
             | Value::Array(_)
             | Value::Struct(_)
+            | Value::Tagged(..)
             | Value::Assoc(..) => false,
         }
     }
@@ -700,6 +874,15 @@ fn initial_stored_bits(ty: &DataType) -> Option<u128> {
             | ArrayDimension::Any
             | ArrayDimension::Associative(_) => Some(0),
         },
+        DataType::Struct(record) if !record.packed && record.tagged => {
+            let first = &record.members.first()?.ty;
+            let bits = if *first == DataType::Void {
+                0
+            } else {
+                initial_stored_bits(first)?
+            };
+            u128::from(record.tag_bits()).checked_add(bits)
+        }
         DataType::Struct(StructType {
             packed: false,
             union: false,
@@ -713,27 +896,40 @@ fn initial_stored_bits(ty: &DataType) -> Option<u128> {
     }
 }
 
-/// The values allocated for the default of `ty`, each at least one bit: a
-/// fixed dimension holds one for each element, and a dynamic array or a
-/// queue, which starts empty, none. `None` past what fits in a count.
-fn allocated_parts(ty: &DataType) -> Option<u128> {
+/// The slots below the root of a default, before allocating any of them.
+/// A fixed-width array reserves its elements by their declared width.
+/// In a variable-size value, count the nested array containers too, as
+/// `Value::allocated_parts` does when the value is copied.
+fn initial_parts(ty: &DataType, declared: bool) -> Option<u128> {
+    let child = |ty: &DataType| {
+        let slot = !declared || !matches!(ty, DataType::Array(_));
+        initial_parts(ty, declared)?.checked_add(u128::from(slot))
+    };
     match ty {
         DataType::Array(array) => match array.dims.first()? {
             ArrayDimension::Fixed(range) => range
                 .checked_len()?
-                .checked_mul(allocated_parts(&array.element_type())?.max(1)),
-            _ => Some(1),
+                .checked_mul(child(&array.element_type())?),
+            _ => Some(0),
         },
+        DataType::Struct(record) if !record.packed && record.tagged => {
+            let first = &record.members.first()?.ty;
+            if *first == DataType::Void {
+                Some(0)
+            } else {
+                child(first)
+            }
+        }
         DataType::Struct(StructType {
             packed: false,
             union: false,
             tagged: false,
             members,
             ..
-        }) => members.iter().try_fold(1u128, |total, member| {
-            total.checked_add(allocated_parts(&member.ty)?)
-        }),
-        _ => Some(1),
+        }) => members
+            .iter()
+            .try_fold(0u128, |total, member| total.checked_add(child(&member.ty)?)),
+        _ => Some(0),
     }
 }
 
@@ -937,6 +1133,13 @@ impl core::fmt::Display for Value {
                 let values: Vec<String> = elements.iter().map(Value::to_string).collect();
                 write!(f, "'{{{}}}", values.join(", "))
             }
+            Value::Tagged(index, held) => {
+                write!(f, "tagged #{index}")?;
+                if let Some(value) = held {
+                    write!(f, " {value}")?;
+                }
+                Ok(())
+            }
             Value::Assoc(entries, default) => {
                 let entries: Vec<String> = entries
                     .iter()
@@ -951,9 +1154,19 @@ impl core::fmt::Display for Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{collapse_unknown, convert_bits, convert_string_bits, Value};
-    use crate::typing::data_type::{DataType, RealType};
+    use super::{collapse_unknown, convert_bits, convert_string_bits, initial_parts, Value};
+    use crate::typing::data_type::{ArrayDimension, ArrayType, DataType, Range, RealType};
     use iapyx_value::{Bit, Sign};
+
+    #[test]
+    fn a_default_reserves_rows_only_when_the_aggregate_has_no_fixed_width() {
+        let matrix = DataType::Array(ArrayType {
+            element: Box::new(DataType::logic()),
+            dims: vec![ArrayDimension::Fixed(Range::new(0, 1023)); 2],
+        });
+        assert_eq!(initial_parts(&matrix, true), Some(1_048_576));
+        assert_eq!(initial_parts(&matrix, false), Some(1_048_576 + 1024));
+    }
 
     #[test]
     fn integers_keep_their_width_and_sign() {

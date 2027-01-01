@@ -338,7 +338,9 @@ pub fn dec(value: &Value) -> String {
         },
         Value::Real(number) => format!("{number}"),
         Value::Str(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-        Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => value.to_string(),
+        Value::Array(_) | Value::Struct(_) | Value::Tagged(..) | Value::Assoc(..) => {
+            value.to_string()
+        }
     }
 }
 

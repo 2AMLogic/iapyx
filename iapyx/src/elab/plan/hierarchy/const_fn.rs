@@ -1303,6 +1303,7 @@ pub(in crate::elab::plan) fn value_of(ty: &DataType, value: Typed) -> Result<Val
             })
         }
         Typed::Struct(_) => Err("a struct a constant function gave"),
+        Typed::Tagged(..) => Err("an unpacked tagged union a constant function gave"),
         Typed::Assoc(..) => Err("an associative array a constant function gave"),
     }
 }

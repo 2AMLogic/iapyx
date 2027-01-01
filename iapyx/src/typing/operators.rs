@@ -1762,6 +1762,11 @@ fn part_equality(left: &Value, right: &Value, integral: &dyn Fn(&Vec4, &Vec4) ->
         (Value::Int(left, _), Value::Int(right, _)) => integral(left, right),
         (Value::Real(left), Value::Real(right)) => Bit::from_bool(left == right),
         (Value::Str(left), Value::Str(right)) => Bit::from_bool(left == right),
+        (Value::Tagged(a, left), Value::Tagged(b, right)) if a == b => match (left, right) {
+            (None, None) => Bit::One,
+            (Some(left), Some(right)) => part_equality(left, right, integral),
+            _ => Bit::Zero,
+        },
         (Value::Array(left), Value::Array(right)) | (Value::Struct(left), Value::Struct(right)) => {
             if left.len() != right.len() {
                 return Bit::Zero;
