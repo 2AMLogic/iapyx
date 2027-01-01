@@ -1729,17 +1729,23 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - Anywhere else no type gives the width of such a stream, and it is reported at the operand: in an operator, a concatenation, a condition of a statement or of a generate construct, a `case`, a range, an argument of a system function such as `$bits`, `$signed` or `$clog2`, and a cast that takes its type from its operand (`signed'`, `const'`). A stream whose operands all have a fixed width is read in each of these.
 - The local, unpinned 5.050 build of Verilator (not the pinned 5.054) streams a queue and a dynamic array at run time and refuses a string and an associative array (`Unsupported: Stream operation on a variable of a type`); Icarus Verilog 13.0 refuses every stream. With a target as wide as the stream Verilator and iapyx agree. With a wider one they differ: for the bytes 1, 2, 3 of a queue in an assignment to 32 bits Verilator gives `00010203`, where §11.4.14 left-justifies to `01020300`, and for `int'({<<byte{v}})` of the bytes 1, 2 it gives `02010000`, where iapyx extends on the left as it does for a cast of any stream. Measured on 2027-01-01.
 - The default block size is one bit. An explicit size is a positive constant integral expression or the width in bits of a simple type. A typedef or type parameter can name a packed type, a real type, or an unpacked aggregate with a fixed width.
+- A range after an operand, `array with [range]`, gives the stream the elements the range names, as a slice of the array does (§11.4.14.4): one index, two bounds in the direction the array counts its elements in, or a base and a count with `+:` or `-:`. The array has one unpacked dimension and is no associative array. A fixed-size array is counted by its declared indices, from its left bound on, and a dynamic array and a queue from 0, where `$` is the last index of a queue (§7.10.1). Each bound is an integral expression read where the stream is, so a variable of a constant function can count the elements. The range gives the width of the operand and no type does, so the stream is read where a dynamically sized one is.
+- The bounds of such a range shall lie within the bounds of a fixed-size array and name no negative index of a dynamic array or a queue (§11.4.14.4). Either is an error at the range, as are a bound that is not known, a negative count, and two bounds against the direction a fixed-size or a dynamic array counts in. The clause asks for positive values in a dynamic array or a queue, and its own example starts at 0, `payload with [0 +: len]`, so 0 is read as an index. Past the elements a dynamic array or a queue holds, the range still gives as many elements as it names, each the value of an element that does not exist (Table 7-1): `0` in a two-state type and `x` in a four-state one. A count of zero names no element, and neither do two bounds of a queue with the left above the right (§7.10.1).
+- The range is read immediately before its array is streamed (§11.4.14.4): a call in the range runs first, and the stream takes the elements the array holds after it.
+- For `{>>{A with [1:2]}}`, Icarus Verilog 13.0 reports a syntax error and Verilator 5.054 reports `Unsupported: with[] stream expression`. Verilator 5.054 accepts the slice `{>>{A[1:2]}}`, which failed on the unpinned 5.050 build. The differential test gives Verilator the selected elements explicitly, `{>>{A[1], A[2]}}`. Measured on 2027-01-01.
 
 **What is not done**
 
-- A `dynamically sized bit-stream operand` in a stream that stands anywhere else, which is reported at the operand.
-- The `with` range of a stream expression.
+- A `dynamically sized bit-stream operand` in a stream that stands anywhere else, an operand with a range after it among them, which is reported at the operand.
+- A `stream as the target of an assignment` in a constant function (§11.4.14.3), which would take the stream apart into its operands, one with a range after it among them.
+- `a $ in a range that holds a call`, after an operand that holds one too or where the call changes the length the queue is counted from.
 
 **Implemented by**
 
 - `streaming`
 - `stream_slice_size`
 - `stream_parts`
+- `stream_with`
 
 **Tests**
 
@@ -1762,6 +1768,13 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::streaming_operands_that_are_not_read_are_reported_at_the_operand`
 - `tests/typing_differential.rs::streams_of_unpacked_operands_match_verilator`
 - `tests/typing_differential.rs::streams_of_dynamically_sized_operands_match_verilator`
+- `tests/typing_sv.rs::a_with_range_gives_a_stream_the_elements_it_names`
+- `tests/typing_sv.rs::a_with_range_names_as_many_elements_as_it_counts`
+- `tests/typing_sv.rs::a_with_range_is_read_before_its_array`
+- `tests/typing_sv.rs::a_with_range_that_names_no_elements_of_its_array_is_an_error`
+- `tests/typing_sv.rs::a_with_range_that_is_not_read_is_reported_where_it_is_written`
+- `tests/elaboration.rs::a_with_range_streams_the_elements_each_instance_names`
+- `tests/typing_differential.rs::with_ranges_match_verilators_stream_of_the_elements_they_name`
 - `tests/typing_sv.rs::streaming_slice_sizes_use_the_bits_of_a_type`
 - `tests/typing_sv.rs::invalid_streaming_slice_sizes_are_reported_at_the_size`
 - `tests/elaboration.rs::streaming_uses_the_slice_type_of_each_instance`
@@ -5447,6 +5460,10 @@ width of `shortreal` (IEEE 1800-2017 §6.12 and §11.4.14.2). Measured on
 
 ## How the table is kept true
 
+- On 2027-01-01,
+  `with_ranges_match_verilators_stream_of_the_elements_they_name` compared
+  12 streams containing a `with` range against Verilator 5.054 streaming
+  the selected elements at run time. All 12 agreed.
 - On 2027-01-01, `tagged_comparisons_match_the_packed_layout` checked five
   calls against both Icarus Verilog 13.0 and Verilator 5.054 and five
   more using `inside` against Verilator alone. Both references reject

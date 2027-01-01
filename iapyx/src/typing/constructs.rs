@@ -15,7 +15,10 @@ use crate::typing::evaluator::{
     PatternOrigin, Unwrapped, SELF,
 };
 use crate::typing::expr::operands;
-use crate::typing::expr::{index_number, integral_bits, signs_together, wildcard_eq, Index, Tag};
+use crate::typing::expr::{
+    contains_call, counts_from_last, index_number, integral_bits, last_index, signs_together,
+    wildcard_eq, Bound, Index, Tag, COUNT_CHANGED,
+};
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::operators::{
     can_order_strings, compare_strings, is_unbounded_endpoint, operands_of, string_of,
@@ -61,6 +64,19 @@ fn stream_slice_bits(ty: &DataType) -> Option<u128> {
             })
         }
         ty if ty.is_integral() || ty.is_real() => ty.value_bits(),
+        _ => None,
+    }
+}
+
+/// What reports a stream operand whose width no type gives, where nothing
+/// around the stream gives the width either (IEEE 1800-2017 §11.4.14).
+const UNPLACED_OPERAND: &str = "a dynamically sized bit-stream operand of a streaming \
+     concatenation that is not the source of an assignment or the operand of a cast";
+
+/// The number of elements an array value holds.
+fn held_count(value: &Option<Value>) -> Option<usize> {
+    match value {
+        Some(Value::Array(elements)) => Some(elements.len()),
         _ => None,
     }
 }
@@ -686,12 +702,6 @@ impl Evaluator<'_> {
             },
             None => 1,
         };
-        if let Some(with) = node.child_node(SyntaxKind::WITH_CLAUSE) {
-            return self.unsupported(
-                with.text_range(),
-                "a `with` clause of a streaming concatenation",
-            );
-        }
         let placed = self.stream_source == Some(node.text_range());
         // Whether an operand gave no value and no type gives its width. The
         // type is then one bit for want of the width: what encloses a placed
@@ -699,17 +709,14 @@ impl Evaluator<'_> {
         let mut unread = false;
         let mut parts: Vec<Vec4> = Vec::new();
         let mut total = 0u128;
-        for expression in streaming.expressions() {
-            // An operand that is itself a stream takes the place of this
-            // one: it may read a dynamically sized operand only where this
-            // stream may (§11.4.14). An unplaced stream passes no permission
-            // down, so a nested stream is reported where a bare one is.
-            let evaluated = if placed {
-                self.with_stream_source(&expression, |this| {
-                    this.value_of_node(&expression, SELF, want)
-                })
-            } else {
-                self.value_of_node(&expression, SELF, want)
+        let mut operands = streaming.expressions().peekable();
+        while let Some(expression) = operands.next() {
+            // A range after `with` gives the operand before it the elements
+            // the range names (§11.4.14.4).
+            let with = operands.next_if(|node| node.kind() == SyntaxKind::WITH_CLAUSE);
+            let evaluated = match &with {
+                Some(with) => self.stream_with(&expression, with, placed, want),
+                None => self.stream_operand(&expression, placed, want),
             };
             if evaluated.ty == DataType::Error {
                 return Self::poison();
@@ -739,11 +746,7 @@ impl Evaluator<'_> {
                 }
             };
             if width.is_none() && !placed {
-                return self.unsupported(
-                    expression.text_range(),
-                    "a dynamically sized bit-stream operand of a streaming concatenation \
-                     that is not the source of an assignment or the operand of a cast",
-                );
+                return self.unsupported(expression.text_range(), UNPLACED_OPERAND);
             }
             // Refused before the bits of a wide aggregate are built.
             total = total.saturating_add(width.unwrap_or(0));
@@ -804,6 +807,270 @@ impl Evaluator<'_> {
         } else {
             evaluated
         }
+    }
+
+    /// An operand of a streaming concatenation. One that is itself a stream
+    /// takes the place of the stream it stands in: it may read a dynamically
+    /// sized operand only where that stream may (§11.4.14). An unplaced
+    /// stream passes no permission down, so a nested stream is reported
+    /// where a bare one is.
+    fn stream_operand(&mut self, expression: &SyntaxNode, placed: bool, want: bool) -> Evaluated {
+        if placed {
+            self.with_stream_source(expression, |this| {
+                this.value_of_node(expression, SELF, want)
+            })
+        } else {
+            self.value_of_node(expression, SELF, want)
+        }
+    }
+
+    /// A stream operand with a range, `array with [ range ]` (IEEE 1800-2017
+    /// §11.4.14.4). In a stream that is read the range behaves as a slice of
+    /// the array does: the operand gives the elements the range names, in
+    /// the order the array counts them, and as many as the range names. The
+    /// result is an array of those elements, whose width the range gives and
+    /// no type does, so it is read where a dynamically sized operand is.
+    ///
+    /// The array has one unpacked dimension, and is a fixed-size array, a
+    /// dynamic array or a queue. The range is `[index]`, `[left:right]`,
+    /// `[base+:count]` or `[base-:count]`, each an integral expression read
+    /// where the stream is, so a variable of a constant function can name
+    /// the elements. The bounds shall lie within the bounds of a fixed-size
+    /// array and name no negative index of a dynamic array or a queue; past
+    /// the elements one of these holds, the range gives the value of an
+    /// element that does not exist (Table 7-1). A count of zero, and a range
+    /// of a queue whose left bound is above its right (§7.10.1), name none.
+    ///
+    /// The range is read immediately before its array is, so a call in it
+    /// runs first: the array is read again after one.
+    fn stream_with(
+        &mut self,
+        operand: &SyntaxNode,
+        with: &SyntaxNode,
+        placed: bool,
+        want: bool,
+    ) -> Evaluated {
+        let Some(select) = with.child_node(SyntaxKind::SELECT) else {
+            return self.error(
+                with.text_range(),
+                "`with` in a streaming concatenation takes a range in brackets",
+            );
+        };
+        let bounds: Vec<SyntaxNode> = ast::exprs(&select).collect();
+        let operator = select
+            .children_with_tokens()
+            .filter_map(SyntaxElement::into_token)
+            .map(|token| token.kind())
+            .find(|kind| matches!(kind, SyntaxKind::PLUS_COLON | SyntaxKind::DASH_COLON));
+        if !matches!((bounds.len(), operator), (1, None) | (2, _)) {
+            return self.error(
+                select.text_range(),
+                "the `with` range of a streaming concatenation is one index or two bounds",
+            );
+        }
+        let counts =
+            counts_from_last(&select) || bounds.iter().any(|bound| last_index(bound).is_some());
+        // A call in the range can write what the operand reads. Where the
+        // operand holds a call too it is not read twice, so it is read for
+        // its type alone until the range has run, and `$` has no length to
+        // count from.
+        let calls = want && contains_call(&select);
+        let late = calls && contains_call(operand);
+        if late && counts {
+            return self.unsupported(
+                with.text_range(),
+                "a `$` in a `with` range that holds a call, after a stream operand that holds \
+                 one,",
+            );
+        }
+        let mut read = self.stream_operand(operand, placed, want && !late);
+        if read.ty == DataType::Error {
+            return Self::poison();
+        }
+        let dimension = read
+            .ty
+            .array()
+            .filter(|array| array.dims.len() == 1 && array.element.array().is_none())
+            .map(|array| (array.dims[0].clone(), array.element_type()));
+        let (dimension, element) = match dimension {
+            Some((
+                dimension @ (ArrayDimension::Fixed(_)
+                | ArrayDimension::Dynamic
+                | ArrayDimension::Queue { .. }),
+                element,
+            )) => (dimension, element),
+            _ => {
+                return self.error(
+                    operand.text_range(),
+                    format!(
+                        "the operand of a `with` range in a streaming concatenation shall be a \
+                         fixed-size array, a dynamic array or a queue of one dimension, and this \
+                         is `{}`",
+                        read.ty
+                    ),
+                )
+            }
+        };
+        if !super::system::is_bit_stream(&read.ty) {
+            return self.error(operand.text_range(), format!(
+                "an operand of a streaming concatenation must have a bit-stream type, and this is `{}`",
+                read.ty
+            ));
+        }
+        let whole = operand.text_range().cover(with.text_range());
+        if !placed {
+            return self.unsupported(whole, UNPLACED_OPERAND);
+        }
+        let ranged = DataType::Array(ArrayType {
+            element: Box::new(element.clone()),
+            dims: vec![ArrayDimension::Dynamic],
+        });
+        let declared = match dimension {
+            ArrayDimension::Fixed(declared) => Some(declared),
+            _ => None,
+        };
+        let queue = matches!(dimension, ArrayDimension::Queue { .. });
+        // `$` in a bound is the index of the last element the queue holds
+        // (§7.10.1), and stands for nothing in the range of another array.
+        if !queue {
+            if let Some(dollar) = bounds.iter().find_map(last_index) {
+                return self.error(
+                    dollar,
+                    format!(
+                        "`$` selects the last element of a queue, and `{}` is not a queue",
+                        read.ty
+                    ),
+                );
+            }
+        }
+        let before = held_count(&read.value);
+        let last = queue.then(|| {
+            before
+                .and_then(|len| i128::try_from(len).ok())
+                .map(|len| len - 1)
+        });
+        let enclosing = std::mem::replace(&mut self.queue_last, last);
+        let enclosing_constant = std::mem::replace(&mut self.queue_constant, false);
+        let known: Result<Vec<Bound>, Evaluated> = bounds
+            .iter()
+            .map(|bound| {
+                self.known_bound(
+                    bound,
+                    want,
+                    "a bound of the `with` range of a streaming concatenation shall be a known \
+                     integer",
+                )
+            })
+            .collect();
+        self.queue_last = enclosing;
+        self.queue_constant = enclosing_constant;
+        let known = match known {
+            Ok(known) => known,
+            Err(reported) => return reported,
+        };
+        if calls {
+            read = self.stream_operand(operand, placed, true);
+            if read.ty == DataType::Error {
+                return Self::poison();
+            }
+            // `$` counted from a length the queue no longer has.
+            if counts && before.is_some() && held_count(&read.value) != before {
+                return self.unsupported(select.text_range(), COUNT_CHANGED);
+            }
+        }
+        let (true, Some(Value::Array(elements))) = (want, &read.value) else {
+            return Evaluated::new(ranged, None);
+        };
+        let known: Vec<i128> = known
+            .iter()
+            .filter_map(|bound| match bound {
+                Bound::Known(number) => Some(*number),
+                Bound::Last | Bound::Unknown => None,
+            })
+            .collect();
+        // The indices the range names, from the first streamed to the last.
+        let named = match (known.as_slice(), operator) {
+            ([index], None) => Some(Range::new(*index, *index)),
+            ([left, right], None) => {
+                let ascending = declared.is_none_or(|declared| declared.is_ascending());
+                let one = declared.is_some_and(|declared| declared.left == declared.right);
+                if left == right || one || (left < right) == ascending {
+                    Some(Range::new(*left, *right))
+                } else if queue {
+                    None
+                } else {
+                    return self.error(
+                        select.text_range(),
+                        "the `with` range reverses the direction the array counts its elements in",
+                    );
+                }
+            }
+            ([base, count], Some(operator)) => {
+                if *count < 0 {
+                    return self.error(
+                        bounds[1].text_range(),
+                        "the number of elements a `with` range names shall not be negative",
+                    );
+                }
+                let counted = declared.unwrap_or(Range::new(0, 1));
+                (*count > 0).then(|| {
+                    counted.indexed_slice(*base, count - 1, operator == SyntaxKind::PLUS_COLON)
+                })
+            }
+            _ => return Evaluated::new(ranged, None),
+        };
+        let Some(named) = named else {
+            return Evaluated::new(ranged, Some(Value::Array(Vec::new())));
+        };
+        let (low, high) = (named.left.min(named.right), named.left.max(named.right));
+        match declared {
+            Some(declared) => {
+                if declared.position(low).is_none() || declared.position(high).is_none() {
+                    return self.error(
+                        select.text_range(),
+                        format!(
+                            "the `with` range of a fixed-size array shall lie within its bounds \
+                             `{declared}`, and this one names `[{low}:{high}]`"
+                        ),
+                    );
+                }
+            }
+            None if low < 0 => {
+                return self.error(
+                    select.text_range(),
+                    "the `with` range of a dynamic array or a queue shall name no negative index",
+                );
+            }
+            None => {}
+        }
+        // Refused before the elements past the end of the array are made.
+        let count = named.checked_len().unwrap_or(u128::MAX);
+        let bits = stream_slice_bits(&element).unwrap_or(0);
+        if count > u128::from(MAX_WIDTH) || count.saturating_mul(bits) > u128::from(MAX_WIDTH) {
+            return self.error(whole, "the streaming concatenation is too wide");
+        }
+        let mut absent = None;
+        let mut values = Vec::with_capacity(count as usize);
+        for position in 0..count as usize {
+            let index = named.index_at(position).expect("inside the named range");
+            let place = match declared {
+                Some(declared) => declared.position(index),
+                None => usize::try_from(index).ok(),
+            };
+            match place.and_then(|place| elements.get(place)) {
+                Some(value) => values.push(value.clone()),
+                None => {
+                    if absent.is_none() {
+                        absent = match Value::checked_initial(&element) {
+                            Ok(value) => Some(value),
+                            Err(message) => return self.error(select.text_range(), message),
+                        };
+                    }
+                    values.extend(absent.clone());
+                }
+            }
+        }
+        Evaluated::new(ranged, Some(Value::Array(values)))
     }
 
     // ---- assignment patterns (IEEE 1800-2017 §10.9) ------------------------------

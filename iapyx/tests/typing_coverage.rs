@@ -105,7 +105,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 18] = [
+const PROBES: &[Probe] = &[
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
@@ -174,8 +174,17 @@ const PROBES: [Probe; 18] = [
     },
     Probe {
         section: "§11.4.14",
-        construct: "with",
-        source: "localparam byte A[2] = '{1, 2}; localparam P = {<< {A with [0:1]}};",
+        construct: "stream as the target of an assignment",
+        source: "function automatic int f(); byte a, b; {>>{a, b}} = 16'h1234; return a; \
+                 endfunction localparam P = f();",
+    },
+    Probe {
+        section: "§11.4.14",
+        construct: "a $ in a range that holds a call",
+        source: "typedef byte q_t[$]; function automatic q_t all(); return '{1, 2, 3}; endfunction \
+                 function automatic int one(); return 1; endfunction \
+                 function automatic int f(); logic [15:0] x; x = {>>{all() with [$ - one():$]}}; \
+                 return x; endfunction localparam P = f();",
     },
     Probe {
         section: "§8, §25",
@@ -208,7 +217,7 @@ const PROBES: [Probe; 18] = [
 /// module (IEEE 1364-2005 §12.2.1; IEEE 1800-2017 §A.1.3.1): `source` is
 /// the `#( ... )` and the `( ... )` of a module whose body is empty. No row
 /// lists one at present.
-const HEADER_PROBES: [Probe; 0] = [];
+const HEADER_PROBES: &[Probe] = &[];
 
 #[test]
 fn every_row_of_the_coverage_table_names_what_reads_it_and_a_test_that_shows_it() {
