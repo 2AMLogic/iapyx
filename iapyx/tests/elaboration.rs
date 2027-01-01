@@ -8629,6 +8629,10 @@ fn empty_braces_that_no_unpacked_array_takes_are_one_error_at_the_braces() {
         // A packed vector, and an operand of a concatenation that has one.
         "  logic [7:0] z = @{};\n".to_owned(),
         function("return {1'b1, @{}};"),
+        // A slice in one operand must not silence another operand.
+        "  int a[2];\n  int z = {$bits(a[0:1]), @{}};\n".to_owned(),
+        "  int a[2];\n  int z = $bits(a[0:1]) + $bits(@{});\n".to_owned(),
+        "  int a[2];\n  int z = a[@{} +: 1];\n".to_owned(),
         // The other targets that are no unpacked array, and an operand.
         "  string s = @{};\n".to_owned(),
         "  real r = @{};\n".to_owned(),
@@ -8730,6 +8734,68 @@ fn empty_braces_that_no_unpacked_array_takes_are_one_error_at_the_braces() {
         }),
         Some(8)
     );
+}
+
+/// The first type query can stop at a hierarchical name. Once it resolves,
+/// a later operand must get the same diagnostic as an earlier one, once
+/// and at its own braces, even when the name leads to another file.
+#[test]
+fn empty_braces_beside_a_hierarchical_operand_are_reported_once() {
+    let read = |value: &str| {
+        let top = format!(
+            "module top;\n  leaf u();\n  function int f(int x); return x; endfunction\n  \
+             logic [7:0] z = {value};\nendmodule\n"
+        );
+        let leaf = "module leaf; logic [7:0] x; int a[2]; endmodule";
+        let file = |name, text: &str| SourceFile::new(name, Language::SystemVerilog.parse(text));
+        elaborate(vec![file("top.sv", &top), file("leaf.sv", leaf)], None)
+    };
+    for (value, column) in [
+        ("{u.x, {}}", 25),
+        ("{{}, u.x}", 20),
+        ("{u.x, {}} + 1", 25),
+        ("f({u.x, {}})", 27),
+        ("u.x[{}]", 23),
+        ("{$bits(u.a[0:1]), {}}", 37),
+    ] {
+        let found = read(value);
+        assert_eq!(
+            found.render(),
+            format!(
+                "top.sv:4:{column}: error: `{{}}` is an empty unpacked array concatenation, \
+                 which only an assignment to an unpacked array takes: a vector or a string \
+                 concatenation has at least one operand\n"
+            ),
+            "{value}"
+        );
+        assert_eq!(found.diagnostics[0].code, Code::Assignment);
+        let valid = read(&value.replace("{}", "1'b0"));
+        assert!(valid.diagnostics.is_empty(), "{value}: {}", valid.render());
+    }
+    assert_eq!(
+        read("{u.missing, 1'b0}").render(),
+        "top.sv:4:22: error: the module `leaf` declares no `missing`\n"
+    );
+    // The first query sees only the second pair. Rechecking must add
+    // the first without reporting the second again.
+    let both = read("{u.x, {}} + $bits({})");
+    let mut columns = Vec::new();
+    for diagnostic in &both.diagnostics {
+        assert!(
+            diagnostic.message.starts_with("`{}` is an empty"),
+            "{}",
+            both.render()
+        );
+        let at = both.design.position(diagnostic.loc.unwrap()).unwrap();
+        columns.push(at.column);
+    }
+    columns.sort_unstable();
+    assert_eq!(columns, [25, 37], "{}", both.render());
+    let slice = read("u.a[{} +: 1]");
+    assert_eq!(slice.diagnostics.len(), 1, "{}", slice.render());
+    assert!(slice
+        .render()
+        .starts_with("top.sv:4:23: error: `{}` is an empty"));
 }
 
 /// An array parameter takes the empty braces of its value (IEEE 1800-2017
@@ -9180,7 +9246,9 @@ fn a_reversed_part_select_is_refused_in_every_position_lowering_reads_it() {
 /// with no diagnostic and a complete design.
 #[test]
 fn a_reversed_part_select_of_a_statement_that_cannot_run_is_read_as_a_target_too() {
-    const READ: [&str; 20] = [
+    const READ: [&str; 21] = [
+        "module leaf; reg [3:0] a; endmodule\nmodule top; leaf u(); reg [1:0] y;\n  \
+         initial if (1'b0) y = {u.a[1:2]};\nendmodule\n",
         "module top(input [3:0] a);\n  reg [3:0] r;\n  always @* if (1'b0) r[1:2] = a;\n\
          endmodule\n",
         "module top(input [3:0] a);\n  reg [3:0] r;\n  always @* if (1'b0) r[1:2] <= \

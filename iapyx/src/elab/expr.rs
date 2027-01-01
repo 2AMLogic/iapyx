@@ -1394,18 +1394,6 @@ impl Elaborator<'_> {
         }
     }
 
-    /// Whether the expression takes a slice of an unpacked array, which the
-    /// typing evaluator does not read, or an operand of it does.
-    fn has_array_slice(&self, expr: ExprId) -> bool {
-        self.design().walk_expr(expr).any(|expr| match expr.kind {
-            ExprKind::Select {
-                base,
-                select: Select::Part { .. } | Select::Up { .. } | Select::Down { .. },
-            } => matches!(self.stored_type(base), Some(DataType::Array(_))),
-            _ => false,
-        })
-    }
-
     /// Whether an error was reported inside `loc`, held back for a call or
     /// not, apart from a reversed part select lowering reported
     /// ([`Self::refuse_reversed_part_select`]): that one is the typing
@@ -1471,7 +1459,7 @@ impl Elaborator<'_> {
             taken = TakenBraces::undecided(value);
             // What lowering reported of the value stands alone, as it does
             // where the evaluator reports the braces
-            // ([`Self::forward_value_errors`]).
+            // ([`Self::report_in_value`]).
             if !self.reported_in_apart_from_selects(loc) {
                 empty.extend(empty_braces_of(value).iter().map(|node| self.loc(node)));
             }
@@ -1500,24 +1488,33 @@ impl Elaborator<'_> {
         // and the evaluator stops at its depth limit. The operands of a
         // net's value are then typed one by one, so that the limit alone
         // rejects nothing and an error in an operand is still found.
+        let mut retype = None;
         if depth_limited && kind == AssignmentKind::Net && is_operation(value) {
             self.check_operands(ctx, value, loc);
         } else if let Err(found) = &queried {
-            self.forward_value_errors(rhs, loc, found);
+            // Lowering reports an unknown name or an unread construct
+            // itself. The evaluator types fixed slices and checks the
+            // other operands alongside them.
+            if !self.reported_in_apart_from_selects(loc) {
+                self.report_in_value(loc, found);
+                // A fallback type, such as a function's return type, says
+                // nothing about operands the query could not reach.
+                if !depth_limited && !self.is_reference(rhs) {
+                    retype = self.retype_later(ctx, rhs);
+                }
+            }
         }
-        // Only a known type of the value is compared: a call the evaluator
-        // could not read has the type its function returns.
-        let source = queried.ok().or_else(|| self.stored_type(rhs));
+        // Do not compare a type recovered from an invalid select.
+        let source = queried.ok().or_else(|| {
+            let ty = self.stored_type(rhs)?;
+            (!self.reported_in_apart_from_selects(loc)).then_some(ty)
+        });
         let source = if self.awaits_type(rhs) {
             Some(Typed::Awaited(rhs))
         } else if source.is_none() && self.is_operator_value(rhs) {
             Some(Typed::Operator)
         } else {
             source.map(Typed::Known)
-        };
-        let retype = match source {
-            None => self.retype_later(ctx, rhs, value),
-            Some(_) => None,
         };
         if matches!(target, Typed::Awaited(_))
             || matches!(source, Some(Typed::Awaited(_)))
@@ -1562,22 +1559,10 @@ impl Elaborator<'_> {
         }
     }
 
-    /// Reports what the evaluator found wrong inside the value `rhs`, which
-    /// stands at `loc`.
-    fn forward_value_errors(&mut self, rhs: ExprId, loc: Loc, found: &[Diagnostic]) {
-        // Lowering reports a name that resolves to nothing and a construct
-        // it does not read. A slice of an unpacked array is typed from what
-        // is lowered, and what the evaluator says of its expression is not
-        // an error of the source. A reversed part select the layer finds is
-        // lowering's report already.
-        if self.has_array_slice(rhs) || self.reported_in_apart_from_selects(loc) {
-            return;
-        }
-        self.report_in_value(loc, found);
-    }
-
-    /// Reports the errors of the evaluator that stand in the value at `loc`.
-    fn report_in_value(&mut self, loc: Loc, found: &[Diagnostic]) {
+    /// Reports errors inside the value at `loc`. A later query can reach
+    /// new operands as well as old ones. [`Self::report`] deduplicates the
+    /// individual diagnostics from the two reads.
+    pub(super) fn report_in_value(&mut self, loc: Loc, found: &[Diagnostic]) {
         for diagnostic in found {
             // A call the evaluator reads as a constant function reports what
             // the callee declares; that is the callee's, where the callee

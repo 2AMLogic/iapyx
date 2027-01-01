@@ -14,7 +14,7 @@ use std::ops::Range;
 
 use iapyx_syntax::ast::{self, AstNode, Item};
 use iapyx_syntax::SyntaxKind::*;
-use iapyx_syntax::SyntaxNode;
+use iapyx_syntax::{SyntaxNode, TextRange};
 
 use super::clocking::Binding;
 use super::decl::ConstantSite;
@@ -239,12 +239,13 @@ pub(super) enum Typed {
     Unknown,
 }
 
-/// A value whose type could not be read where it was lowered, because a
-/// hierarchical name inside it had yet to resolve.
+/// The context needed to finish typing an assignment value after
+/// resolving its hierarchical names.
 #[derive(Clone, Debug)]
 pub(super) struct Retype {
     ctx: Ctx,
-    value: SyntaxNode,
+    /// The branch the value stood in when the first query ran.
+    untaken: Option<TextRange>,
     /// The references inside the value, by their indices in `met`.
     references: Vec<usize>,
 }
@@ -269,8 +270,8 @@ pub(super) enum Check {
         source: Option<Typed>,
         braces: Braces,
         loc: Loc,
-        value: String,
-        /// Reads the type of the value again, where `source` has none.
+        value: SyntaxNode,
+        /// Reads the value again where its type or its operands are unknown.
         retype: Option<Retype>,
     },
     /// An operand of a concatenation target is no `real`.
@@ -536,14 +537,8 @@ impl Elaborator<'_> {
         }
     }
 
-    /// What it takes to type `value`, lowered as `expr`, once the names
-    /// inside it are resolved; `None` where it holds no such name.
-    pub(super) fn retype_later(
-        &self,
-        ctx: Ctx,
-        expr: ExprId,
-        value: &SyntaxNode,
-    ) -> Option<Retype> {
+    /// What it takes to type `expr` once the names inside it resolve.
+    pub(super) fn retype_later(&self, ctx: Ctx, expr: ExprId) -> Option<Retype> {
         let mut references = Vec::new();
         let mut pending = vec![expr];
         while let Some(expr) = pending.pop() {
@@ -552,7 +547,7 @@ impl Elaborator<'_> {
         }
         (!references.is_empty()).then(|| Retype {
             ctx,
-            value: value.clone(),
+            untaken: self.untaken_branch(),
             references,
         })
     }
@@ -567,7 +562,6 @@ impl Elaborator<'_> {
         retype: Option<Retype>,
     ) {
         let loc = self.loc(value);
-        let value = value.text().to_owned();
         self.check_later(
             ctx,
             Check::Assignment {
@@ -575,7 +569,7 @@ impl Elaborator<'_> {
                 source,
                 braces,
                 loc,
-                value,
+                value: value.clone(),
                 retype,
             },
         );
@@ -2184,9 +2178,12 @@ impl Elaborator<'_> {
                     Some(Typed::Awaited(expr)) => self.stored_type(expr).map(Typed::Known),
                     source => source,
                 };
-                let source = source.or_else(|| self.retyped(&retype?, met).map(Typed::Known));
+                let source = retype
+                    .and_then(|read| self.retyped(read, &value, loc, met))
+                    .map(Typed::Known)
+                    .or_else(|| source.filter(|_| !self.reported_in_apart_from_selects(loc)));
                 if let Some(source) = source {
-                    self.compare_assigned(&target, &source, loc, &value);
+                    self.compare_assigned(&target, &source, loc, value.text());
                 }
             }
             Check::TargetOperand(operand) => self.check_target_operand(operand),
@@ -2240,19 +2237,25 @@ impl Elaborator<'_> {
 
     /// The type of a value, read with what each hierarchical name inside it
     /// turned out to hold. A name that leads nowhere leaves it unknown.
-    fn retyped(&self, retype: &Retype, met: &[Reference]) -> Option<DataType> {
+    fn retyped(
+        &mut self,
+        retype: Retype,
+        value: &SyntaxNode,
+        loc: Loc,
+        met: &[Reference],
+    ) -> Option<DataType> {
         let Retype {
             ctx,
-            ref value,
-            ref references,
-        } = *retype;
+            untaken,
+            references,
+        } = retype;
         let hierarchical: Vec<_> = references
             .iter()
-            .filter_map(|&index| self.resolved_reference_type(&met[index]))
-            .collect();
-        let loc = self.loc(value);
+            .map(|&index| self.resolved_reference_type(&met[index]))
+            .collect::<Option<_>>()?;
         let lowered = plan::Lowered {
             hierarchical: &hierarchical,
+            untaken,
             ..self.lowered()
         };
         self.with_procedural_site(ctx, loc, |site| {
@@ -2264,6 +2267,7 @@ impl Elaborator<'_> {
                 |evaluator| evaluator.type_of(value),
             )
         })
+        .inspect_err(|found| self.report_in_value(loc, found))
         .ok()
         .filter(|ty| *ty != DataType::Error)
     }
