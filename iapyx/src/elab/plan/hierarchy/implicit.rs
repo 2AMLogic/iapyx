@@ -9,7 +9,8 @@ use iapyx_syntax::SyntaxNode;
 
 use super::{const_fn, instantiation_target, loc, Context, DefinitionKind, Plan};
 use crate::connections::{match_connections, Reached};
-use crate::elab::{expr, items::gate_drives, ImplicitNets, GATES};
+use crate::design::GateKind;
+use crate::elab::{expr, items::gate_drives, ImplicitNets};
 use crate::typing::scope::identifier_key;
 
 impl Context<'_> {
@@ -143,7 +144,7 @@ fn connections(
     let gate = inst
         .target()
         .filter(|_| inst.is_gate())
-        .and_then(|name| GATES.into_iter().find(|kind| kind.name() == name));
+        .and_then(GateKind::from_name);
     let definition = instantiation_target(inst)
         .and_then(|name| design.definition(&name))
         .map(|id| &design.definitions[id]);

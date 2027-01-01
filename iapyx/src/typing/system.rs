@@ -27,24 +27,14 @@ fn int(number: i128) -> Evaluated {
     Evaluated::new(DataType::int(), Some(Value::int(number, 32, Sign::Signed)))
 }
 
-/// The mathematical functions (IEEE 1364-2005 §17.11; IEEE 1800-2017
-/// §20.8), of which [`TWO_ARGUMENTS`] take two arguments.
-const MATHEMATICAL: [&str; 21] = [
-    "ln", "log10", "exp", "sqrt", "pow", "floor", "ceil", "sin", "cos", "tan", "asin", "acos",
-    "atan", "atan2", "hypot", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
+/// Mathematical functions of one argument (IEEE 1364-2005 §17.11, IEEE 1800-2017 §20.8).
+const UNARY_MATH: &[&str] = &[
+    "ln", "log10", "exp", "sqrt", "floor", "ceil", "sin", "cos", "tan", "asin", "acos", "atan",
+    "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
 ];
 
-/// The mathematical functions of two arguments.
-const TWO_ARGUMENTS: [&str; 3] = ["pow", "atan2", "hypot"];
-
-/// How many arguments a mathematical function takes: 1, or 2 for `$pow`,
-/// `$atan2` and `$hypot`. `None` for any other name. `name` is the
-/// function's without its `$`.
-pub(crate) fn math_arguments(name: &str) -> Option<usize> {
-    MATHEMATICAL
-        .contains(&name)
-        .then_some(if TWO_ARGUMENTS.contains(&name) { 2 } else { 1 })
-}
+/// Mathematical functions of two arguments.
+const BINARY_MATH: &[&str] = &["pow", "atan2", "hypot"];
 
 /// The conversions between an integer and a real and between a real and
 /// its bits (IEEE 1364-2005 §17.4; IEEE 1800-2017 §20.4): `$itor`, `$rtoi`,
@@ -67,7 +57,7 @@ pub(crate) fn is_conversion(name: &str) -> bool {
 /// positional arguments, none named, and a bare identifier (IEEE 1800-2017
 /// Annex A.8.2). `name` is the function's without its `$`.
 pub(crate) fn is_number_function(name: &str) -> bool {
-    math_arguments(name).is_some() || is_conversion(name)
+    UNARY_MATH.contains(&name) || BINARY_MATH.contains(&name) || is_conversion(name)
 }
 
 /// What an argument is when a system function of a number needs one, in the
@@ -266,7 +256,7 @@ pub(crate) fn is_standard_function(name: &str) -> bool {
         // Coverage.
         | "coverage_control" | "coverage_get_max" | "coverage_get" | "coverage_merge"
         | "coverage_save"
-    ) || FUNCTIONS.contains(&name)
+    ) || constant_function_names().any(|function| function == name)
         || NO_VALUE_ARGUMENTS.contains(&name)
 }
 
@@ -284,8 +274,8 @@ pub(crate) fn takes_value(name: &str, index: usize) -> bool {
     }
 }
 
-/// The functions a constant expression may call.
-const FUNCTIONS: [&str; 46] = [
+/// The constant system functions other than the mathematical functions.
+const OTHER_CONSTANT_FUNCTIONS: &[&str] = &[
     "signed",
     "unsigned",
     "typename",
@@ -299,27 +289,6 @@ const FUNCTIONS: [&str; 46] = [
     "increment",
     "dimensions",
     "unpacked_dimensions",
-    "ln",
-    "log10",
-    "exp",
-    "sqrt",
-    "pow",
-    "floor",
-    "ceil",
-    "sin",
-    "cos",
-    "tan",
-    "asin",
-    "acos",
-    "atan",
-    "atan2",
-    "hypot",
-    "sinh",
-    "cosh",
-    "tanh",
-    "asinh",
-    "acosh",
-    "atanh",
     "itor",
     "rtoi",
     "bitstoreal",
@@ -334,16 +303,21 @@ const FUNCTIONS: [&str; 46] = [
     "sformatf",
 ];
 
+/// Names of the system functions a constant expression may call, without the `$`.
+fn constant_function_names() -> impl Iterator<Item = &'static str> {
+    OTHER_CONSTANT_FUNCTIONS
+        .iter()
+        .chain(UNARY_MATH)
+        .chain(BINARY_MATH)
+        .copied()
+}
+
 /// Resolves a constant system function by its exact spelling (IEEE 1800-2017
 /// §5.6.3). A different case or extra leading dollars can suggest a spelling.
 /// Other names fall through to the runtime system functions.
 pub(super) fn constant_function(name: &str) -> Result<Option<&'static str>, String> {
     let candidate = name.trim_start_matches('$');
-    match FUNCTIONS
-        .iter()
-        .copied()
-        .find(|function| function.eq_ignore_ascii_case(candidate))
-    {
+    match constant_function_names().find(|function| function.eq_ignore_ascii_case(candidate)) {
         Some(meant) if name.strip_prefix('$') != Some(meant) => Err(format!(
             "`{name}` is not a system function; did you mean `${meant}`?"
         )),
@@ -437,7 +411,7 @@ fn argument_count_rule(name: &str) -> Option<(RangeInclusive<usize>, &'static st
         "value$plusargs" => (2..=2, "a format string and a destination variable"),
         "countbits" => (2..=usize::MAX, "a value and one or more control bits"),
         "sformatf" => (1..=usize::MAX, "a format argument"),
-        _ if math_arguments(name) == Some(2) => (2..=2, "two arguments"),
+        _ if BINARY_MATH.contains(&name) => (2..=2, "two arguments"),
         "signed" | "unsigned" => (1..=1, "one argument"),
         _ if queries_type(name)
             || name == "clog2"
