@@ -215,10 +215,20 @@ pub(crate) enum Selected {
 /// Whether `node` holds a call, which can write a variable of the frame
 /// that reads it: a call, a postfix member with arguments, or a bare pop.
 pub(super) fn contains_call(node: &SyntaxNode) -> bool {
+    contains_call_or(node, |_| true)
+}
+
+/// [`contains_call`], where `is_pop` tells a bare pop from a member of a
+/// struct of the same name. The syntax of the two is the same.
+pub(super) fn contains_call_or(
+    node: &SyntaxNode,
+    mut is_pop: impl FnMut(&ast::PathExpr) -> bool,
+) -> bool {
     node.descendants().any(|child| {
         child.kind() == SyntaxKind::CALL
             || ast::MemberExpr::cast(child.clone()).is_some_and(|member| member.args().is_some())
-            || ast::PathExpr::cast(child).is_some_and(|path| bare_pop_name(&path).is_some())
+            || ast::PathExpr::cast(child)
+                .is_some_and(|path| bare_pop_name(&path).is_some() && is_pop(&path))
     })
 }
 
@@ -376,6 +386,14 @@ impl Bound {
             Bound::Unknown => None,
         }
     }
+
+    /// The position in an array a known index names, if it can name one.
+    pub(super) fn position(self) -> Option<usize> {
+        match self {
+            Bound::Known(number) => usize::try_from(number).ok(),
+            Bound::Last | Bound::Unknown => None,
+        }
+    }
 }
 
 /// After resolving the leading names to a value, only dot members and
@@ -411,29 +429,41 @@ pub(super) fn last_index(expr: &SyntaxNode) -> Option<TextRange> {
 /// in `q[$ - 1]`, and not alone in one. Nested selects use their own index,
 /// and open endpoints of `inside` ranges are independent of any queue length.
 pub(super) fn counts_from_last(select: &SyntaxNode) -> bool {
-    ast::exprs(select).any(|expr| {
-        if last_index(&expr).is_some() {
-            return false;
-        }
-        let mut pending = vec![expr];
-        while let Some(node) = pending.pop() {
-            for child in node.children_with_tokens() {
-                if node.kind() == SyntaxKind::VALUE_RANGE && is_unbounded_endpoint(&child) {
-                    continue;
+    ast::exprs(select).any(|expr| position_counts_from_last(&expr))
+}
+
+/// [`counts_from_last`] for one index or one bound of a slice.
+pub(super) fn position_counts_from_last(expr: &SyntaxNode) -> bool {
+    if last_index(expr).is_some() {
+        return false;
+    }
+    let mut pending = vec![expr.clone()];
+    while let Some(node) = pending.pop() {
+        for child in node.children_with_tokens() {
+            if node.kind() == SyntaxKind::VALUE_RANGE && is_unbounded_endpoint(&child) {
+                continue;
+            }
+            match child {
+                SyntaxElement::Node(node) if node.kind() != SyntaxKind::SELECT => {
+                    pending.push(node);
                 }
-                match child {
-                    SyntaxElement::Node(node) if node.kind() != SyntaxKind::SELECT => {
-                        pending.push(node);
-                    }
-                    SyntaxElement::Token(token) if token.kind() == SyntaxKind::DOLLAR => {
-                        return true;
-                    }
-                    _ => {}
+                SyntaxElement::Token(token) if token.kind() == SyntaxKind::DOLLAR => {
+                    return true;
                 }
+                _ => {}
             }
         }
-        false
-    })
+    }
+    false
+}
+
+/// The `+:` or `-:` of an indexed part-select.
+pub(super) fn part_select_operator(select: &SyntaxNode) -> Option<SyntaxKind> {
+    select
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .map(|token| token.kind())
+        .find(|kind| matches!(kind, SyntaxKind::PLUS_COLON | SyntaxKind::DASH_COLON))
 }
 
 /// What reports a `$` that counted from a length the queue no longer has.
@@ -1929,16 +1959,48 @@ impl Evaluator<'_> {
             .array()
             .is_some_and(|array| matches!(array.dims.first(), Some(ArrayDimension::Queue { .. })));
         // A nested select reads `$` against the queue it selects from.
-        let last = queue.then(|| {
+        self.counting_from(queue.then_some(len), constant, |inner| {
+            inner.selection_of(ty, select, want)
+        })
+    }
+
+    /// Runs `read` with `$` naming the last of the elements of a queue,
+    /// where `len` gives a queue and their number is known.
+    fn counting_from<T>(
+        &mut self,
+        len: Option<Option<usize>>,
+        constant: bool,
+        read: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let last = len.map(|len| {
             len.and_then(|len| i128::try_from(len).ok())
                 .map(|len| len - 1)
         });
         let enclosing = std::mem::replace(&mut self.queue_last, last);
         let enclosing_constant = std::mem::replace(&mut self.queue_constant, constant);
-        let selected = self.selection_of(ty, select, want);
+        let result = read(self);
         self.queue_last = enclosing;
         self.queue_constant = enclosing_constant;
-        selected
+        result
+    }
+
+    /// The value of one index of a queue that holds `len` elements, or of
+    /// one bound of a slice of it where `slice` is set (IEEE 1800-2017
+    /// §7.10.1). An index that is not known is [`Bound::Unknown`]; a bound
+    /// that is not known is an error.
+    pub(super) fn queue_position(
+        &mut self,
+        expr: &SyntaxNode,
+        len: Option<usize>,
+        slice: bool,
+    ) -> Result<Bound, Evaluated> {
+        self.counting_from(Some(len), false, |inner| {
+            if slice {
+                return inner.slice_bound(expr, true);
+            }
+            let index = inner.index_for(expr, true).position(false)?;
+            Ok(index.map_or(Bound::Unknown, Bound::Known))
+        })
     }
 
     fn selection_of(
@@ -1954,16 +2016,7 @@ impl Evaluator<'_> {
         // A single index affects the position, never the element type. The
         // operand is still checked and its diagnostics stay with the query.
         let recover_index = self.recover_index_types && !want;
-        let operator = select
-            .children_with_tokens()
-            .filter_map(|element| element.into_token())
-            .find(|token| {
-                matches!(
-                    token.kind(),
-                    SyntaxKind::PLUS_COLON | SyntaxKind::DASH_COLON
-                )
-            })
-            .map(|token| token.kind());
+        let operator = part_select_operator(select);
         if let Some(array) = ty.array() {
             if self.in_type_reference
                 && !matches!(array.dims.first(), Some(ArrayDimension::Fixed(_)))

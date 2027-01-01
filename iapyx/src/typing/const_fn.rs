@@ -32,8 +32,9 @@ use crate::typing::evaluator::{
     Context, Evaluated, Evaluator, Options, Spendings, ValueProbe, SELF,
 };
 use crate::typing::expr::{
-    contains_call, counts_from_last, value_selections, variable_read, whole_expression, Bound,
-    ReadPath, Selected, Selection, COUNT_CHANGED,
+    contains_call_or, counts_from_last, part_select_operator, position_counts_from_last,
+    value_selections, variable_read, whole_expression, Bound, ReadPath, Selected, Selection,
+    COUNT_CHANGED,
 };
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{
@@ -5663,13 +5664,19 @@ impl Frame<'_> {
     /// struct, then the bits of the integral value they lead to. A member of
     /// a packed struct is a part select of its bits. The next index of a
     /// queue with room to grow selects a new element. Further selections
-    /// apply to its default value. Where `slice` is set, a slice of a queue
-    /// as the last select is what the assignment writes (IEEE 1800-2017
-    /// §7.10.1). The right-hand side is read in the type of an unbounded
-    /// queue of the same elements so its length is preserved.
+    /// apply to its default value.
+    ///
+    /// Where `plain` is set, the path is what an assignment without an
+    /// operator writes. Its last select can be a slice of a queue (IEEE
+    /// 1800-2017 §7.10.1). The right-hand side is read in the type of an
+    /// unbounded queue of the same elements so its length is preserved.
+    /// Nothing reads the elements the path reaches now, and a pop on the
+    /// right-hand side can move the write to others. `refit` therefore
+    /// reports an inactive member or an index computed from `$` that cannot
+    /// be read, if it is still so at the write.
     ///
     /// Keep the lengths used by computed `$` indices so `refit` can
-    /// update just those selects if a pop changes their queue.
+    /// update just those indices if a pop changes their queue.
     /// The caller supplies the scope of the write. A statement enters the
     /// frame with `read`, while a method inside an expression already sees
     /// its locals, including any iterator used in a selector.
@@ -5678,7 +5685,7 @@ impl Frame<'_> {
         evaluator: &mut Evaluator<'_>,
         name: &str,
         steps: &[SyntaxNode],
-        slice: bool,
+        plain: bool,
     ) -> Result<(DataType, Target), ()> {
         let mut ty = self.declared(name).ok_or(())?;
         let mut path = Target::default();
@@ -5698,20 +5705,38 @@ impl Frame<'_> {
             let packed = ty.is_integral() && !member;
             // What `$` counts from in an index of a queue (§7.10.1).
             let held = match ty.array().and_then(|array| array.dims.first()) {
-                Some(ArrayDimension::Queue { .. }) => {
-                    self.variable_array_len(evaluator, name, &path.parts)?
-                }
-                _ => None,
+                Some(ArrayDimension::Queue { .. }) => provisional(evaluator, plain, |evaluator| {
+                    self.variable_array_len(evaluator, name, &path.parts)
+                })?,
+                _ => Ok(None),
             };
-            if let Some(len) = held.filter(|_| counts_from_last(step)) {
-                path.counted.push((path.parts.len(), len));
-            }
-            let selected = if member {
-                evaluator.member_selection(&ty, step)
-            } else {
-                evaluator.selection(&ty, step, true, held, false)
-            }
-            .map_err(|_| ())?;
+            let positions: Vec<SyntaxNode> = ast::exprs(step).collect();
+            let counted = matches!(held, Err(_) | Ok(Some(_)))
+                && counts_from_last(step)
+                && part_select_operator(step).is_none();
+            let written_slice = plain && position + 1 == steps.len() && path.bits.is_empty();
+            let selected = match positions.as_slice() {
+                [index] if counted => {
+                    let index =
+                        path.first_position(evaluator, &held, index, Place::Index, plain)?;
+                    Selected::Element(index.position())
+                }
+                [low, high] if counted && written_slice => {
+                    let low = path.first_position(evaluator, &held, low, Place::Low, plain)?;
+                    let high = path.first_position(evaluator, &held, high, Place::High, plain)?;
+                    Selected::Slice(low, high)
+                }
+                _ if member => evaluator.member_selection(&ty, step).map_err(|_| ())?,
+                _ => evaluator
+                    .selection(
+                        &ty,
+                        step,
+                        true,
+                        held.as_ref().map_or(None, |len| *len),
+                        false,
+                    )
+                    .map_err(|_| ())?,
+            };
             match selected {
                 Selected::Bits(selection, selected_type) => {
                     bit = packed
@@ -5725,7 +5750,10 @@ impl Frame<'_> {
                     let element = array.element_type();
                     let len = match array.dims.first() {
                         Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
-                            self.variable_array_len(evaluator, name, &path.parts)?
+                            provisional(evaluator, plain, |evaluator| {
+                                self.variable_array_len(evaluator, name, &path.parts)
+                            })?
+                            .unwrap_or(None)
                         }
                         _ => None,
                     };
@@ -5735,7 +5763,7 @@ impl Frame<'_> {
                 }
                 Selected::Last => {
                     let element = ty.array().expect("a queue").element_type();
-                    let empty = held == Some(0);
+                    let empty = matches!(held, Ok(Some(0)));
                     path.parts.push(Part::Last {
                         ty: element.clone(),
                         empty,
@@ -5769,7 +5797,7 @@ impl Frame<'_> {
                 // of what an assignment writes it gives the queue's elements
                 // the right-hand side holds.
                 Selected::Slice(low, high) => {
-                    if !slice || position + 1 != steps.len() || !path.bits.is_empty() {
+                    if !written_slice {
                         evaluator.diags.unsupported(
                             step.text_range(),
                             "a slice of a queue as what a method is called on, as a select of \
@@ -5800,9 +5828,10 @@ impl Frame<'_> {
     }
 
     /// Fit the destination to the arrays the variable holds at the write
-    /// (IEEE 1800-2017 §7.10.1, §7.10.2). Keep evaluated positions except
-    /// where `$` now names a different last index. Work from the outside in:
-    /// changing the outer position can select a row of a different length.
+    /// (IEEE 1800-2017 §7.10.1, §7.10.2). Keep every evaluated position but
+    /// an index or a slice bound computed from a `$` that now names a
+    /// different last index. Work from the outside in: changing the outer
+    /// position can select a row of a different length.
     fn refit(
         &self,
         evaluator: &mut Evaluator<'_>,
@@ -5835,45 +5864,56 @@ impl Frame<'_> {
 
             let len = self.variable_array_len(evaluator, name, &path.parts[..depth])?;
             let part = &mut path.parts[depth];
-            let changed = counts
-                .next_if(|(index, _)| *index == depth)
-                .filter(|(_, before)| len != Some(*before));
-            if let Some((_, before)) = changed {
+            while let Some(count) = counts.next_if(|count| count.depth == depth) {
+                if count.len.is_some() && count.len == len {
+                    // The first read stands, and so does what it reported.
+                    if let Some(failure) = count.failure.take() {
+                        evaluator.diags.extend(failure);
+                        return Err(());
+                    }
+                    continue;
+                }
                 // A call can itself pop a queue or write an iterator
                 // argument. Never run it a second time.
-                let Some(now) = len.filter(|_| !contains_call(step)) else {
+                if len.is_none() || self.runs_call(evaluator, &count.expr) {
                     evaluator
                         .diags
                         .unsupported(step.text_range(), COUNT_CHANGED);
                     return Err(());
-                };
-                let selected = self
-                    .read(evaluator, |inner| {
-                        inner.selection(&ty, step, true, len, false)
-                    })
-                    .map_err(|_| ())?;
-                *part = match selected {
-                    Selected::Element(pos) => Part::element(pos, len, dim, &element),
-                    Selected::Slice(low, high) => Part::Slice(SliceTarget {
-                        low,
-                        high,
-                        range: step.text_range(),
-                    }),
-                    _ => unreachable!("a queue index or slice"),
-                };
-                *before = now;
-            } else {
-                match part {
-                    Part::Last { empty, .. } => *empty = len == Some(0),
-                    Part::Element(pos) | Part::Append(pos, _) | Part::Missing(Some(pos), _) => {
-                        *part = Part::element(Some(*pos), len, dim, &element);
-                    }
-                    _ => {}
                 }
+                let position = evaluator
+                    .queue_position(&count.expr, len, count.place.in_slice())
+                    .map_err(|_| ())?;
+                match (&mut *part, count.place) {
+                    (Part::Slice(slice), Place::Low) => slice.low = position,
+                    (Part::Slice(slice), Place::High) => slice.high = position,
+                    (part, _) => *part = Part::element(position.position(), len, dim, &element),
+                }
+                count.len = len;
+            }
+            match part {
+                Part::Last { empty, .. } => *empty = len == Some(0),
+                Part::Element(pos) | Part::Append(pos, _) | Part::Missing(Some(pos), _) => {
+                    *part = Part::element(Some(*pos), len, dim, &element);
+                }
+                _ => {}
             }
             ty = element;
         }
         Ok(())
+    }
+
+    /// Whether `expr` holds a call, which reading it again would run again.
+    /// The type before the name tells a pop without parentheses from a
+    /// member of a struct named `pop_front` or `pop_back`.
+    fn runs_call(&self, evaluator: &mut Evaluator<'_>, expr: &SyntaxNode) -> bool {
+        contains_call_or(expr, |path| {
+            // The read of `expr` reports what is wrong with the path.
+            let reported = std::mem::take(evaluator.diags);
+            let method = self.bare_written(evaluator, path);
+            *evaluator.diags = reported;
+            !matches!(method, Ok(None))
+        })
     }
 
     /// Reports a path whose index counted from the last element of a queue
@@ -5886,8 +5926,8 @@ impl Frame<'_> {
         path: &Target,
         range: TextRange,
     ) -> Result<(), ()> {
-        for &(depth, len) in &path.counted {
-            if self.variable_array_len(evaluator, name, &path.parts[..depth])? != Some(len) {
+        for count in path.counted.iter().filter(|count| count.len.is_some()) {
+            if self.variable_array_len(evaluator, name, &path.parts[..count.depth])? != count.len {
                 evaluator.diags.unsupported(range, COUNT_CHANGED);
                 return Err(());
             }
@@ -6426,9 +6466,96 @@ fn takes_its_type(node: &SyntaxNode) -> bool {
 struct Target {
     parts: Vec<Part>,
     bits: Vec<Selection>,
-    /// Each queue an index counted from with `$` as an operand: the number
-    /// of parts that lead to it and the elements it held then.
-    counted: Vec<(usize, usize)>,
+    /// Each index or slice bound with `$` as an operand, in the order of
+    /// the parts.
+    counted: Vec<Counted>,
+}
+
+impl Target {
+    /// The first read of an index of a queue, or of a bound of a slice of
+    /// one, against the elements it `held` then. One computed from `$` is
+    /// kept in `counted`. In a `plain` assignment it is no error yet if it
+    /// cannot be read: the write may count from another length.
+    fn first_position(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        held: &Result<Option<usize>, Diagnostics>,
+        expr: &SyntaxNode,
+        place: Place,
+        plain: bool,
+    ) -> Result<Bound, ()> {
+        let len = held.as_ref().map_or(None, |len| *len);
+        let read = |evaluator: &mut Evaluator<'_>| {
+            evaluator
+                .queue_position(expr, len, place.in_slice())
+                .map_err(|_| ())
+        };
+        if !position_counts_from_last(expr) {
+            return read(evaluator);
+        }
+        let (position, failure) = match len {
+            Some(_) => match provisional(evaluator, plain, read)? {
+                Ok(position) => (position, None),
+                Err(failure) => (Bound::Unknown, Some(failure)),
+            },
+            None => (Bound::Unknown, None),
+        };
+        self.counted.push(Counted {
+            depth: self.parts.len(),
+            expr: expr.clone(),
+            place,
+            len,
+            failure,
+        });
+        Ok(position)
+    }
+}
+
+/// An index or a slice bound computed from the `$` of a queue.
+struct Counted {
+    /// The number of parts that lead to the queue.
+    depth: usize,
+    expr: SyntaxNode,
+    place: Place,
+    /// The elements the queue held when `expr` was read. `None` if the path
+    /// did not reach the queue, and `expr` has not been read.
+    len: Option<usize>,
+    /// What the read reported, for the write to report if the length stays.
+    failure: Option<Diagnostics>,
+}
+
+/// Where an expression stands in a select of a queue.
+#[derive(Clone, Copy)]
+enum Place {
+    Index,
+    Low,
+    High,
+}
+
+impl Place {
+    fn in_slice(self) -> bool {
+        matches!(self, Self::Low | Self::High)
+    }
+}
+
+/// Runs `read`, and where `hold` is set returns what a failure reported in
+/// place of reporting it. Exhausting an evaluation limit always fails.
+fn provisional<T>(
+    evaluator: &mut Evaluator<'_>,
+    hold: bool,
+    read: impl FnOnce(&mut Evaluator<'_>) -> Result<T, ()>,
+) -> Result<Result<T, Diagnostics>, ()> {
+    if !hold {
+        return read(evaluator).map(Ok);
+    }
+    let reported = std::mem::take(evaluator.diags);
+    let result = read(evaluator);
+    let trial = std::mem::replace(evaluator.diags, reported);
+    if result.is_err() && !trial.evaluation_limited {
+        return Ok(Err(trial));
+    }
+    evaluator.diags.extend(trial);
+    result.map(Ok)
 }
 
 /// A step of the left-hand side of an assignment through an aggregate value

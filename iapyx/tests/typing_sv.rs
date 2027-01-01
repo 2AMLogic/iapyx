@@ -28155,6 +28155,186 @@ fn a_queue_write_refits_nested_selects_without_repeating_a_pop() {
     }
 }
 
+/// A slice bound without a `$` operand keeps its value when a pop changes
+/// what the other bound counts from (§7.10.1).
+#[test]
+fn a_queue_slice_write_refits_only_the_bound_computed_from_the_last_element() {
+    for (queue, statement, expected) in [
+        ("0, 1, 2", "q[q[0]:$-0] = '{q.pop_front(), 9};", vec![0, 9]),
+        ("0, 1, 2", "q[q[0]:$] = '{q.pop_front(), 9};", vec![0, 9]),
+        ("1, 0, 2", "q[$-1:q[0]] = '{q.pop_front(), 9};", vec![1, 9]),
+        // A call in the bound that stays is run once.
+        (
+            "0, 1, 2",
+            "q[i.pop_front():$-0] = '{q.pop_back(), 9};",
+            vec![2, 9],
+        ),
+        (
+            "0, 1, 2",
+            "q[$-1:i.pop_back()] = '{q.pop_back(), 9};",
+            vec![2, 9],
+        ),
+        // Both bounds count from the new last element.
+        ("0, 1, 2", "q[$-1:$-0] = '{q.pop_back(), 9};", vec![2, 9]),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "typedef int queue_t[$]; function automatic queue_t f();
+               int q[$] = '{{{queue}}}; int i[$] = '{{0, 1}}; {statement}
+               if (i.size() == 0) return '{{}};
+               return q;
+             endfunction"
+        ));
+        assert_eq!(eval_sv(&scope, "f()"), int_queue(expected), "{statement}");
+    }
+    // The slice still names two elements, so one does not fill it.
+    let (message, at) = one_diagnostic(
+        "function automatic int f(); int q[$] = '{0, 1, 2};
+           q[q[0]:$-0] = '{q.pop_front()}; return 0;
+         endfunction localparam int R = f();",
+    );
+    assert!(message.contains("another number of elements"), "{message}");
+    assert_eq!(at, "[q[0]:$-0]");
+}
+
+/// A plain assignment reads nothing of the destination it had before the
+/// right-hand side, so only the one at the write is checked (§7.10.1).
+#[test]
+fn a_plain_queue_write_checks_the_destination_at_the_write() {
+    for (statements, expected) in [
+        (
+            "q[0:($ == 2 ? 'x : 0)] = '{q.pop_back()}; return q;",
+            vec![9, 7],
+        ),
+        ("q[($ == 2 ? 'x : 0)] = q.pop_back(); return q;", vec![9, 7]),
+        // The old row 1 holds no `Rows`. The write is to row 0.
+        (
+            "p[$-1].Rows[$-1] = p.pop_back().A; return p[0].Rows;",
+            vec![9, 2],
+        ),
+        (
+            "p[$-1].Rows[0] = p.pop_back().A; return p[0].Rows;",
+            vec![9, 2],
+        ),
+        (
+            "p[$-1].Rows[$] = p.pop_back().A; return p[0].Rows;",
+            vec![1, 9],
+        ),
+        (
+            "p[$-1].Rows[0:$-1] = '{p.pop_back().A}; return p[0].Rows;",
+            vec![9, 2],
+        ),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "typedef int queue_t[$];
+             typedef union tagged {{ int Rows[$]; int A; }} t;
+             function automatic queue_t f();
+               int q[$] = '{{3, 7, 9}};
+               t p[$] = '{{tagged Rows '{{1, 2}}, tagged A 7, tagged A 9}};
+               {statements}
+             endfunction"
+        ));
+        assert_eq!(eval_sv(&scope, "f()"), int_queue(expected), "{statements}");
+    }
+    let unknown = "a bound of a slice of a queue shall be a known integer";
+    let changed = "a `$` as an operand in an index of a queue whose length changes before the \
+                   element is used, in a constant function, is not supported yet";
+    for (statement, message, at) in [
+        // The bound is unknown at the write, whether or not the count moved.
+        (
+            "q[0:($ == 2 ? 'x : 0)] = '{4};",
+            unknown,
+            "($ == 2 ? 'x : 0)",
+        ),
+        (
+            "q[0:($ == 1 ? 'x : 0)] = '{q.pop_back()};",
+            unknown,
+            "($ == 1 ? 'x : 0)",
+        ),
+        // The call in the bound has run, so it is not read again.
+        (
+            "q[0:($ == 2 ? 'x : i.pop_back())] = '{q.pop_back()};",
+            changed,
+            "[0:($ == 2 ? 'x : i.pop_back())]",
+        ),
+        (
+            "p[$-1].Rows[$-i.pop_back()] = p.pop_back().A;",
+            changed,
+            "[$-i.pop_back()]",
+        ),
+    ] {
+        assert_eq!(
+            one_diagnostic(&format!(
+                "typedef union tagged {{ int Rows[$]; int A; }} t;
+                 function automatic int f();
+                   int q[$] = '{{3, 7, 9}}; int i[$] = '{{0, 1}};
+                   t p[$] = '{{tagged Rows '{{1, 2}}, tagged A 7, tagged A 9}};
+                   {statement} return 0;
+                 endfunction localparam int R = f();"
+            )),
+            (message.to_owned(), at.to_owned()),
+            "{statement}"
+        );
+    }
+    // Row 1 holds no `Rows` at the write, and a compound assignment also
+    // reads the row it had before the pop.
+    for statement in [
+        "p[$-0].Rows[$-1] = p.pop_back().A;",
+        "p[$-1].Rows[$-1] = 4;",
+        "p[$-1].Rows[$-1] += p.pop_back().A;",
+    ] {
+        let (message, at) = one_diagnostic(&format!(
+            "typedef union tagged {{ int Rows[$]; int A; }} t;
+             function automatic int f();
+               t p[$] = '{{tagged Rows '{{1, 2}}, tagged A 7, tagged A 9}};
+               {statement} return 0;
+             endfunction localparam int R = f();"
+        ));
+        assert_eq!(
+            message, "the tagged union holds another member",
+            "{statement}"
+        );
+        assert_eq!(at, "Rows", "{statement}");
+    }
+}
+
+/// A member of a struct can have the name of a pop, which its type tells
+/// apart (§7.10.2, Annex A.8.2). Reading it again pops nothing.
+#[test]
+fn a_member_named_as_a_pop_is_read_again_and_a_pop_is_not() {
+    for (statement, expected) in [
+        ("q[$-s.pop_front] = q.pop_back();", vec![1, 3]),
+        ("q[$-u.pop_back] = q.pop_back();", vec![3, 2]),
+        ("q[$-r[0].pop_front] = q.pop_back();", vec![1, 3]),
+        ("q[$-s.pop_front] += q.pop_back();", vec![1, 6]),
+        ("q[$-s.pop_front:$] = '{q.pop_back()};", vec![1, 3]),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "typedef int queue_t[$];
+             typedef struct packed {{ int pop_front; }} s_t;
+             typedef struct {{ int pop_back; }} u_t;
+             function automatic queue_t f();
+               s_t s = '{{0}}; u_t u = '{{1}}; s_t r[$] = '{{'{{0}}}};
+               int q[$] = '{{1, 2, 3}}; {statement} return q;
+             endfunction"
+        ));
+        assert_eq!(eval_sv(&scope, "f()"), int_queue(expected), "{statement}");
+    }
+    let changed = "a `$` as an operand in an index of a queue whose length changes before the \
+                   element is used, in a constant function, is not supported yet";
+    for index in ["[$-i.pop_back]", "[$-w.held.pop_front]"] {
+        assert_eq!(
+            one_diagnostic(&format!(
+                "typedef struct {{ int held[$]; }} w_t;
+                 function automatic int f();
+                   int q[$] = '{{1, 2, 3}}; int i[$] = '{{0, 1}}; w_t w = '{{held: '{{0, 1}}}};
+                   q{index} = q.pop_back(); return 0;
+                 endfunction localparam int R = f();"
+            )),
+            (changed.to_owned(), index.to_owned())
+        );
+    }
+}
+
 /// A call in the index cannot be replayed when the count changes. Other
 /// arrays have no last-index operand.
 #[test]
