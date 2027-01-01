@@ -52169,3 +52169,99 @@ fn an_instance_array_bound_outside_the_design_index_range_is_reported() {
         "{report}"
     );
 }
+
+#[test]
+fn an_oversized_instance_index_cannot_read_element_zero() {
+    // A wider representation of zero is still a legal index. A decimal
+    // inside an arithmetic expression keeps ordinary expression sizing.
+    let found = systemverilog(
+        "module leaf; parameter P = 0; endmodule\n\
+         module top; leaf u[1][256'd0:0]();\n\
+           defparam u[0][256'd0].P = 5;\n\
+           initial $display(u[0][256'd0].P);\n\
+           initial $dumpvars(0, u[0][256'd0]);\n\
+           initial $display(u[0][4294967296+0].P);\n\
+         endmodule\n",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        parameter_value(&found, "top.u[0][0].P"),
+        Const::int(5, 32, true)
+    );
+
+    // The last select of a scope argument is checked only when the path
+    // resolves to a scope. Both uses must reject the index at that select.
+    for index in [
+        "9223372036854775808",
+        "-18446744073709551616",
+        "170141183460469231731687303715884105728",
+        "128'h8000_0000_0000_0000_0000_0000_0000_0000",
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf; parameter P = 0; endmodule\n\
+             module top; leaf u[1][1]();\n\
+               initial $display(u[0][{index}].P);\n\
+               initial $dumpvars(0, u[0][{index}]);\n\
+             endmodule\n"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 2, "{index}: {errors:?}");
+        for (line, error) in [3, 4].into_iter().zip(errors) {
+            assert!(error.starts_with(&format!("top.sv:{line}:")), "{error}");
+            assert!(
+                error.contains("an index in a hierarchical name must be a known 64-bit integer"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_overflowing_decimal_cannot_create_or_override_element_zero() {
+    use iapyx::design::ParameterOrigin;
+
+    for index in [
+        "170141183460469231731687303715884105728", // i128::MAX + 1
+        "(-340_282_366_920_938_463_463_374_607_431_768_211_456)",
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf; parameter P = 0; endmodule\n\
+             module top; leaf u[1][1]();\n\
+               defparam u[0][{index}].P = 9;\n\
+             endmodule\n"
+        ));
+        let path = "top.u[0][0].P";
+        assert_eq!(
+            parameter_value(&found, path),
+            Const::int(0, 32, true),
+            "{index}"
+        );
+        assert!(matches!(
+            found.design.object(object(&found, path)).kind,
+            ObjKind::Param {
+                origin: ParameterOrigin::Default,
+                ..
+            }
+        ));
+        let report = found.render();
+        assert!(
+            found.has_errors()
+                && report.contains(&format!(
+                    "an index {index} of a defparam target that is outside"
+                )),
+            "{report}"
+        );
+
+        let found = systemverilog(&format!(
+            "module leaf; endmodule\n\
+             module top; leaf u[1][{index}:{index}](); endmodule\n"
+        ));
+        assert!(found.design.find("top.u[0][0]").is_none(), "{index}");
+        let report = found.render();
+        assert!(
+            found.has_errors()
+                && report.contains(&format!("an instance array whose bound {index} is outside")),
+            "{report}"
+        );
+    }
+}

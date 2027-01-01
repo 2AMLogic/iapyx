@@ -153,7 +153,7 @@ impl Index {
 }
 
 /// The signed or unsigned index, or the nearest endpoint on overflow.
-pub(super) fn index_number(bits: &Vec4, sign: Sign) -> Result<Option<i128>, i128> {
+pub(crate) fn index_number(bits: &Vec4, sign: Sign) -> Result<Option<i128>, i128> {
     if !bits.is_two_state() {
         return Ok(None);
     }

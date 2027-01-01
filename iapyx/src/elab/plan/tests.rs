@@ -3397,7 +3397,7 @@ fn a_size_cast_is_read_from_a_finished_plan_by_the_name_of_its_size() {
     assert_eq!(
         casts
             .iter()
-            .map(|node| design.constant(scope, node))
+            .map(|node| design.constant_index(scope, node).value())
             .collect::<Vec<_>>(),
         [Some(11), Some(171), None]
     );
@@ -3435,7 +3435,7 @@ fn a_bit_vector_query_is_read_from_a_finished_plan_through_the_typing_evaluator(
     assert_eq!(
         calls
             .iter()
-            .map(|node| design.constant(scope, node))
+            .map(|node| design.constant_index(scope, node).value())
             .collect::<Vec<_>>(),
         [
             Some(5),
@@ -3487,6 +3487,10 @@ endmodule"#
             Ok(value) => assert_eq!(probe.unwrap(), [format!("top.g X={value}")]),
             Err(message) => assert_eq!(probe.unwrap_err(), message, "{declaration}"),
         }
-        assert_eq!(design.constant(scope, &cast), expected.ok(), "{source}");
+        assert_eq!(
+            design.constant_index(scope, &cast).value(),
+            expected.ok(),
+            "{source}"
+        );
     }
 }

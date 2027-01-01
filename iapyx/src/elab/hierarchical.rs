@@ -953,12 +953,19 @@ impl Elaborator<'_> {
             );
             return None;
         };
-        self.bound_as(
-            ctx,
-            index,
-            ConstantSite::InstanceSelect,
-            "an index in a hierarchical name",
-        )
+        let value = self.declaration_constant(ctx, index, ConstantSite::InstanceSelect);
+        match plan::element_index(index, &value) {
+            plan::IndexRead::Index(index) => Some(index),
+            plan::IndexRead::Unknown if matches!(value, plan::Value::Error) => None,
+            _ => {
+                self.error(
+                    Code::Range,
+                    self.loc(index),
+                    "an index in a hierarchical name must be a known 64-bit integer".to_owned(),
+                );
+                None
+            }
+        }
     }
 
     fn unread_reference(&mut self, loc: Loc) -> ExprId {

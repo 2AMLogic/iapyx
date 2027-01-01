@@ -2189,18 +2189,14 @@ impl Builder {
     /// Read an index in its lexical scope (§23.6), with the parameter values
     /// of this elaborated instance. The plan can evaluate the expression itself
     /// when intervening class or procedural scopes do not change its names.
-    /// The answer is the reading every path shares
-    /// ([`crate::elab::plan::element_index`]), which tells an index no
-    /// element can answer to apart from one that is no constant integer: the
-    /// first is out of range of every dimension and is reported, the second
-    /// leaves the check to elaboration.
+    /// Both evaluators preserve numeric overflow for the endpoint check.
     pub(super) fn select_index(
         &self,
         plan: &crate::elab::plan::Plan,
         reference: crate::elab::plan::ScopeId,
         scope: ScopeId,
         index: &SyntaxNode,
-    ) -> crate::elab::plan::IndexRead {
+    ) -> super::IndexRead {
         let Some(plan_scope) = std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
             .find(|&id| {
                 !matches!(
@@ -2209,7 +2205,7 @@ impl Builder {
                 )
             })
         else {
-            return crate::elab::plan::IndexRead::Unknown;
+            return super::IndexRead::Unknown;
         };
         let tables = self.tables();
         let local = scope != plan_scope
@@ -2222,7 +2218,7 @@ impl Builder {
                     symbol(scope) != symbol(plan_scope)
                 });
         if !local {
-            return crate::elab::plan::element_index(index, plan.constant(reference, index));
+            return plan.constant_index(reference, index);
         }
         let bindings =
             self.plan_parameter_bindings(plan, plan_scope, reference, &mut HashMap::new());
@@ -2234,11 +2230,14 @@ impl Builder {
             constants: &RefCell::new(BTreeMap::new()),
         };
         let mut diagnostics = Diagnostics::new();
-        let Some(value) = Evaluator::new(&reader, &mut diagnostics).evaluate(index, None) else {
-            return crate::elab::plan::IndexRead::Unknown;
-        };
-        let evaluated = diagnostics.is_empty().then(|| value.to_i128()).flatten();
-        crate::elab::plan::element_index(index, evaluated)
+        // A local expression contains an identifier, so it cannot be a
+        // directly written decimal.
+        match Evaluator::new(&reader, &mut diagnostics).evaluate(index, None) {
+            Some(crate::typing::Value::Int(bits, sign)) if diagnostics.is_empty() => {
+                super::IndexRead::from_bits(&bits, sign)
+            }
+            _ => super::IndexRead::Unknown,
+        }
     }
 
     /// The bindings of `previous` that `bindings` gives the same thing.

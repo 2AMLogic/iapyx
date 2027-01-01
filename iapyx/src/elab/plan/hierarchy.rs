@@ -215,6 +215,12 @@ struct Site<'a> {
     element: Option<ArrayElement>,
 }
 
+/// Where the plan needs a signed 64-bit instance index.
+enum IndexSite<'a> {
+    Bound(&'a SyntaxNode),
+    Defparam,
+}
+
 /// An instance array's extent: its bounds from the smaller to the larger,
 /// and the left bound as written, which names the element that takes the
 /// most significant bits of an actual split between the elements.
@@ -2558,78 +2564,37 @@ impl Builder {
                 return None;
             }
         };
-        let (first_value, first_index) = self.index_value(design, scope, &first);
-        let second = second.map(|bound| (bound.clone(), self.index_value(design, scope, &bound)));
-        // A bound no element can answer to is reported where it is written.
-        for (bound, read) in [(&first, &first_index)]
-            .into_iter()
-            .chain(second.iter().map(|(bound, (_, read))| (bound, read)))
-        {
-            if let IndexRead::Unaddressable(number) = read {
-                self.report(
-                    bound,
-                    file,
-                    format!(
-                        "an instance array whose bound {number} is outside the indices of an \
-                         elaborated design, which are the signed 64-bit integers"
-                    ),
-                );
-                return None;
-            }
-        }
-        let extent = match second {
-            Some((_, (second_value, second_index))) => match (first_index, second_index) {
-                (IndexRead::Index(left), IndexRead::Index(right)) => Some(Extent {
-                    low: i128::from(left.min(right)),
-                    high: i128::from(left.max(right)),
-                    left: i128::from(left),
-                }),
-                _ if matches!(first_value, Value::Error)
-                    || matches!(second_value, Value::Error) =>
-                {
-                    return None
-                }
-                _ => None,
-            },
-            None => match first_index {
-                IndexRead::Index(size) if size > 0 => Some(Extent {
-                    low: 0,
-                    high: i128::from(size) - 1,
-                    left: 0,
-                }),
-                IndexRead::Index(_) => {
-                    self.report(
-                        array,
-                        file,
-                        "an instance array whose size is not positive".to_owned(),
-                    );
-                    return None;
-                }
-                IndexRead::Unaddressable(_) => return None,
-                IndexRead::Unknown if matches!(first_value, Value::Error) => return None,
-                IndexRead::Unknown => None,
-            },
-        };
-        if extent.is_none() {
+        let first = self.index_value(design, scope, &first, IndexSite::Bound(array))?;
+        let (left, right) = if let Some(second) = second {
+            let right = self.index_value(design, scope, &second, IndexSite::Bound(array))?;
+            (first, right)
+        } else if first > 0 {
+            (0, first - 1)
+        } else {
             self.report(
                 array,
                 file,
-                "an instance array whose bounds are not constant integers".to_owned(),
+                "an instance array whose size is not positive".to_owned(),
             );
-        }
-        extent
+            return None;
+        };
+        Some(Extent {
+            low: i128::from(left.min(right)),
+            high: i128::from(left.max(right)),
+            left: i128::from(left),
+        })
     }
 
-    /// The value of a bound of an instance array or of an index of a
-    /// `defparam` target, and the index it reads as under the rule every
-    /// path shares ([`super::element_index`]), so that the declaration, a
-    /// `defparam` and a hierarchical name all reach the same element.
+    /// A declaration and a defparam must name an element by the same
+    /// index as a hierarchical reference. Reject a bad index before
+    /// creating a scope or adding a segment to an override path.
     fn index_value(
         &mut self,
         design: &super::Plan,
         scope: ScopeId,
         expr: &SyntaxNode,
-    ) -> (Value, IndexRead) {
+        site: IndexSite<'_>,
+    ) -> Option<i64> {
         let mut cx = Context {
             builder: self,
             design,
@@ -2637,8 +2602,40 @@ impl Builder {
             in_specparam: false,
         };
         let value = cx.expression(expr, None).value;
-        let read = super::element_index(expr, value.to_i128());
-        (value, read)
+        let file = self.file(scope);
+        let number = match super::element_index(expr, &value) {
+            IndexRead::Index(index) => return Some(index),
+            IndexRead::Unaddressable(number) => number.to_string(),
+            IndexRead::Overflow => expr.text().to_string(),
+            IndexRead::Unknown => {
+                if !matches!(value, Value::Error) {
+                    let (at, message) = match site {
+                        IndexSite::Bound(array) => (
+                            array,
+                            "an instance array whose bounds are not constant integers",
+                        ),
+                        IndexSite::Defparam => (
+                            expr,
+                            "an index of a defparam target that is not a constant integer",
+                        ),
+                    };
+                    self.report(at, file, message.to_owned());
+                }
+                return None;
+            }
+        };
+        let what = match site {
+            IndexSite::Bound(_) => format!("an instance array whose bound {number} is"),
+            IndexSite::Defparam => format!("an index {number} of a defparam target that is"),
+        };
+        self.report(
+            expr,
+            file,
+            format!(
+                "{what} outside the indices of an elaborated design, which are the signed 64-bit integers"
+            ),
+        );
+        None
     }
 
     fn one_instance(
@@ -2722,33 +2719,8 @@ impl Builder {
                         );
                         return None;
                     };
-                    let (value, read) = self.index_value(design, scope, index);
-                    match read {
-                        IndexRead::Index(index) => current.indices.push(i128::from(index)),
-                        IndexRead::Unaddressable(number) => {
-                            self.diagnostics.push(Diagnostic::error(
-                                Code::Parameter,
-                                loc(file, index.text_range()),
-                                format!(
-                                    "an index {number} of a defparam target that is outside the \
-                                     indices of an elaborated design, which are the signed 64-bit \
-                                     integers"
-                                ),
-                            ));
-                            return None;
-                        }
-                        IndexRead::Unknown => {
-                            if !matches!(value, Value::Error) {
-                                self.diagnostics.push(Diagnostic::error(
-                                    Code::Parameter,
-                                    loc(file, index.text_range()),
-                                    "an index of a defparam target that is not a constant integer"
-                                        .to_owned(),
-                                ));
-                            }
-                            return None;
-                        }
-                    }
+                    let index = self.index_value(design, scope, index, IndexSite::Defparam)?;
+                    current.indices.push(i128::from(index));
                 }
                 _ => {}
             }
