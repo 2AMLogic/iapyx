@@ -731,9 +731,10 @@ impl<'s> Parser<'s> {
     // ---- declarations --------------------------------------------------------
 
     /// A data declaration (§A.2.1.1): `[const] [var] [lifetime]
-    /// data_type name {dimension} [= value] {, ...} ;`, in the node `kind`.
-    pub(super) fn sv_data_declaration(&mut self, kind: SyntaxKind) {
-        let mark = self.start(kind);
+    /// data_type name {dimension} [= value] {, ...} ;`, in a
+    /// [`VAR_DECL`] node.
+    pub(super) fn sv_data_declaration(&mut self) {
+        let mark = self.start(VAR_DECL);
         self.sv_data_declaration_body(true);
         self.expect(SEMI);
         self.complete(mark);
@@ -1243,7 +1244,7 @@ impl<'s> Parser<'s> {
                 BlockItemStart::Import => self.import_decl(),
                 BlockItemStart::Let => self.let_decl(),
                 BlockItemStart::Event => self.simple_decl(EVENT_DECL),
-                BlockItemStart::Data => self.sv_data_declaration(VAR_DECL),
+                BlockItemStart::Data => self.sv_data_declaration(),
                 BlockItemStart::DataType => self.var_decl(),
                 BlockItemStart::Named => self.sv_typed_decl(),
             }
@@ -1310,9 +1311,9 @@ impl<'s> Parser<'s> {
             KW_program => self.program_decl(),
             KW_modport => self.modport_decl(),
             KW_var | KW_const | KW_static | KW_automatic | KW_struct | KW_union | KW_enum => {
-                self.sv_data_declaration(VAR_DECL)
+                self.sv_data_declaration()
             }
-            KW_type if self.nth(1) == LPAREN => self.sv_data_declaration(VAR_DECL),
+            KW_type if self.nth(1) == LPAREN => self.sv_data_declaration(),
             kind if kind.is_data_type_keyword() => self.var_decl(),
             KW_always_comb | KW_always_ff | KW_always_latch => self.process(),
             KW_final => self.final_process(),
@@ -1327,7 +1328,7 @@ impl<'s> Parser<'s> {
             KW_covergroup => self.covergroup_decl(),
             // A `virtual` class type or a `virtual interface` as the type
             // of a declaration (§8.21, §25.9).
-            KW_virtual => self.sv_data_declaration(VAR_DECL),
+            KW_virtual => self.sv_data_declaration(),
             // A concurrent assertion is an item of a body (§A.4.1), and a
             // deferred immediate assertion stands there as the references
             // read it.

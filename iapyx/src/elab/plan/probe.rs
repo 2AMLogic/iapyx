@@ -370,7 +370,7 @@ impl Probe<'_> {
                 token_resolved(self.design, self.scope, token, site)
             }),
             (None, Some(node)) => probe_expression(self, |site| {
-                expression_resolved(self.design, self.scope, node, None, site)
+                expression_resolved(self.design, self.scope, node, site)
             }),
             (None, None) => return None,
         };
@@ -406,7 +406,6 @@ impl Plan {
             self,
             scope,
             node,
-            None,
             Site {
                 reference: None,
                 in_specparam: false,

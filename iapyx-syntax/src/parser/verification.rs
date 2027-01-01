@@ -1003,7 +1003,7 @@ impl<'s> Parser<'s> {
         } {
             let item = self.start(BLOCK_ITEM);
             if self.at(KW_var) {
-                self.sv_data_declaration(VAR_DECL);
+                self.sv_data_declaration();
             } else {
                 self.sv_typed_decl();
             }
@@ -2053,9 +2053,9 @@ impl<'s> Parser<'s> {
                 self.rand_decl();
             }
             KW_var | KW_const | KW_static | KW_automatic | KW_struct | KW_union | KW_enum
-            | KW_event => self.sv_data_declaration(VAR_DECL),
-            KW_type if self.nth(1) == LPAREN => self.sv_data_declaration(VAR_DECL),
-            KW_virtual => self.sv_data_declaration(VAR_DECL),
+            | KW_event => self.sv_data_declaration(),
+            KW_type if self.nth(1) == LPAREN => self.sv_data_declaration(),
+            KW_virtual => self.sv_data_declaration(),
             kind if kind.is_data_type_keyword() => self.var_decl(),
             IDENT | ESCAPED_IDENT | SYSTEM_IDENT if self.sv_at_declaration() => {
                 self.sv_typed_decl()
