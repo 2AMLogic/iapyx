@@ -94,9 +94,7 @@ fn a_default_of_a_port_of_the_body_is_read_as_recorded() {
                     "iverilog" => row.icarus,
                     _ => row.verilator,
                 };
-                let flags = reference_flags(simulator, language);
-                let model = work.path().join(format!("case{index}.vvp"));
-                let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+                let (accepted, printed) = read_by(simulator, language, &source);
                 if accepted != expected {
                     failures.push(format!(
                         "case {index}, {language:?}: {simulator} {version} reads `{} {}` \
@@ -142,9 +140,7 @@ fn a_call_that_leaves_out_a_port_of_the_body_with_a_default_is_refused_by_every_
     fs::write(&source, &program).expect("the source");
     for (simulator, _, version) in &references {
         for language in [Language::Verilog2005, Language::SystemVerilog] {
-            let flags = reference_flags(simulator, language);
-            let model = work.path().join("call.vvp");
-            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            let (accepted, printed) = read_by(simulator, language, &source);
             assert!(
                 !accepted,
                 "{simulator} {version} reads the program: {printed}"

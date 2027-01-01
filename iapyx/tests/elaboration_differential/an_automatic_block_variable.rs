@@ -353,9 +353,7 @@ fn the_references_check_the_lifetime_of_assignment_operands() {
         let path = work.path().join(format!("case{index}.sv"));
         fs::write(&path, &source).unwrap();
         for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let (accepted, stderr) =
-                reference_stderr(simulator, &flags, &path, &work.path().join("model"));
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
             let expected = if *simulator == "iverilog" {
                 icarus_ok
             } else {

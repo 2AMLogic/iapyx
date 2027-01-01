@@ -47,13 +47,7 @@ fn an_incompatible_continuous_assignment_of_an_unpacked_array_is_refused() {
         let path = work.path().join(format!("refused{index}.sv"));
         fs::write(&path, &source).expect("the source");
         for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let (accepted, stderr) = reference_stderr(
-                simulator,
-                &flags,
-                &path,
-                &work.path().join(format!("refused{index}.vvp")),
-            );
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
             assert!(
                 !accepted,
                 "{simulator} {version} accepted {statement}: {stderr}"
@@ -134,9 +128,7 @@ fn a_declaration_assignment_of_an_unpacked_net_is_read_as_verilator_reads_it() {
     fs::write(&path, source).expect("the source");
     for (simulator, _, version) in &references {
         if *simulator == "iverilog" {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let (accepted, _) =
-                reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
+            let (accepted, _) = read_by(simulator, Language::SystemVerilog, &path);
             assert!(!accepted, "{simulator} {version} now reads the program");
         } else {
             let printed = run_verilator(&path, work.path(), 0)
@@ -185,9 +177,7 @@ fn an_unpacked_array_concatenation_on_a_net_is_reported_at_the_braces() {
         fs::write(&path, &source).expect("the source");
         for (simulator, _, version) in &references {
             if *simulator == "iverilog" {
-                let flags = reference_flags(simulator, Language::SystemVerilog);
-                let (accepted, stderr) =
-                    reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
+                let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
                 assert!(
                     !accepted && stderr.contains(icarus_error),
                     "{version}: {stderr}"
@@ -230,9 +220,7 @@ fn a_bad_select_in_the_value_of_a_net_assignment_is_reported() {
         let path = work.path().join(format!("select{index}.sv"));
         fs::write(&path, &source).expect("the source");
         for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let (accepted, stderr) =
-                reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
             assert!(
                 !accepted,
                 "{simulator} {version} accepted {statement}: {stderr}"
@@ -259,13 +247,7 @@ fn refused_at(name: &str, cases: &[(&str, &str)]) {
         let path = work.path().join(format!("refused{index}.sv"));
         fs::write(&path, source).expect("the source");
         for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let (accepted, stderr) = reference_stderr(
-                simulator,
-                &flags,
-                &path,
-                &work.path().join(format!("refused{index}.vvp")),
-            );
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
             assert!(
                 !accepted,
                 "{simulator} {version} accepted {source}: {stderr}"
@@ -304,9 +286,7 @@ fn an_unpacked_array_assigned_to_a_packed_select_or_concatenation_is_refused() {
         let path = work.path().join(format!("target{index}.sv"));
         fs::write(&path, &source).expect("the source");
         for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let (accepted, stderr) =
-                reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
             if *simulator == "iverilog" {
                 assert!(!accepted, "{version} accepted {statement}: {stderr}");
             } else {

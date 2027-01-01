@@ -19,7 +19,6 @@ module top;
 fn final_checks_the_statement_that_would_block() {
     let work = Scratch::new("iapyx-elab", "final-procedures");
     let source = work.path().join("top.sv");
-    let model = work.path().join("top.vvp");
     let references = references();
     // Each reference reads one statement at a time. A refusal in an earlier
     // statement must not make a later case appear to pass.
@@ -82,8 +81,7 @@ fn final_checks_the_statement_that_would_block() {
             if procedure == "final" {
                 fs::write(&source, &program).unwrap();
                 for (simulator, _, version) in &references {
-                    let flags = reference_flags(simulator, Language::SystemVerilog);
-                    let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+                    let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &source);
                     let expected = if *simulator == "iverilog" {
                         icarus
                     } else {

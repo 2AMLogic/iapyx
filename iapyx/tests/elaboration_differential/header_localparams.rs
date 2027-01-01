@@ -57,12 +57,7 @@ fn inherited_localparams_reject_named_overrides_and_defparam() {
 
         fs::write(&path, &program).unwrap();
         for (simulator, _, version) in &references {
-            let (accepted, stderr) = reference_stderr(
-                simulator,
-                &reference_flags(simulator, Language::SystemVerilog),
-                &path,
-                &work.path().join("leaf.vvp"),
-            );
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
             let reason = if *simulator == "iverilog" {
                 format!("Cannot override localparam `{name}`")
             } else {
