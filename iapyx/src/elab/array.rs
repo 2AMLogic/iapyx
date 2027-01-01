@@ -515,16 +515,7 @@ impl Elaborator<'_> {
     /// for any other value, whose bits are counted from zero. The indices
     /// of a chain of selects are counted without a frame per index.
     fn value_dims(&self, expr: ExprId) -> Option<Vec<Dim>> {
-        let mut indices = 0;
-        let mut base = expr;
-        while let ExprKind::Select {
-            base: inner,
-            select: Select::Bit(_),
-        } = &self.design().expr(base).kind
-        {
-            indices += 1;
-            base = *inner;
-        }
+        let (base, indices) = self.trailing_indices(expr);
         let mut dims = match &self.design().expr(base).kind {
             ExprKind::Ref(object) => {
                 let ty = self.design().r#type(self.design().object(*object).ty);

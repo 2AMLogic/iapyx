@@ -2199,6 +2199,24 @@ impl Elaborator<'_> {
         expr
     }
 
+    /// The trailing bit selects of an expression, `a[i][j]`: the expression
+    /// the first of them is written after, and how many there are, none for
+    /// an expression that is no bit select. A part select ends the walk as
+    /// any other expression does, where `select_base` goes through it. A
+    /// chain is followed without a frame or an allocation per index.
+    fn trailing_indices(&self, mut expr: ExprId) -> (ExprId, usize) {
+        let mut indices = 0;
+        while let ExprKind::Select {
+            base,
+            select: Select::Bit(_),
+        } = &self.design().expr(expr).kind
+        {
+            indices += 1;
+            expr = *base;
+        }
+        (expr, indices)
+    }
+
     /// Whether an expression can take a value: a name, a select of one,
     /// or a concatenation of those.
     pub(crate) fn is_lvalue(&self, expr: ExprId) -> bool {
@@ -2207,19 +2225,12 @@ impl Elaborator<'_> {
             ExprKind::Select { base, .. } => {
                 // Each preceding index must leave a dimension for this
                 // select. Only the outermost select may be a part-select.
-                let mut object = *base;
-                let mut indices = 0;
-                while let ExprKind::Select { base, select } = &self.design().expr(object).kind {
-                    if !matches!(select, Select::Bit(_)) {
-                        return false;
-                    }
-                    indices += 1;
-                    object = *base;
+                let (object, indices) = self.trailing_indices(*base);
+                match self.design().expr(object).kind {
+                    ExprKind::Select { .. } => false,
+                    ExprKind::Ref(id) => self.can_select_after(id, indices),
+                    _ => self.is_name_reference(object),
                 }
-                let ExprKind::Ref(id) = self.design().expr(object).kind else {
-                    return self.is_name_reference(object);
-                };
-                self.can_select_after(id, indices)
             }
             _ => self.names_object(expr),
         }
