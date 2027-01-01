@@ -4184,6 +4184,83 @@ fn instance_arrays_bind_their_ports_by_bit() {
 }
 
 #[test]
+fn instance_arrays_of_several_dimensions_bind_by_bit_with_the_rightmost_fastest() {
+    // The elements of every dimension share the actual, the rightmost
+    // dimension varying most rapidly and the left bound of each as written
+    // taking the more significant bits (IEEE 1800 §23.3.3.5).
+    let found = systemverilog(concat!(
+        "module top; wire [3:0] a, y; wire en;\n",
+        "  leaf u[1:0][0:1] (.a(a), .y(y)); leaf v[2][2] (.a(en), .y());\n",
+        "  buf g[1:0][1:0] (y, a);\n",
+        "endmodule\n",
+        "module leaf(input a, output y); assign y = ~a; endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (element, bit) in [("[1][0]", 3), ("[1][1]", 2), ("[0][0]", 1), ("[0][1]", 0)] {
+        assert_eq!(
+            connected(&found, &format!("top.u{element}")),
+            [format!("a[{bit}]"), format!("y[{bit}]")]
+        );
+    }
+    for (element, bit) in [("[0][0]", 3), ("[1][1]", 0)] {
+        assert_eq!(
+            connected(&found, &format!("top.v{element}")),
+            ["en", "<unconnected>"]
+        );
+        assert_eq!(
+            connected(&found, &format!("top.g[{}][{}]", bit / 2, bit % 2)),
+            [format!("y[{bit}]"), format!("a[{bit}]")]
+        );
+    }
+}
+
+#[test]
+fn a_hierarchical_name_takes_one_index_for_each_dimension_of_an_instance_array() {
+    let found = systemverilog(concat!(
+        "module leaf; reg [1:0] r; endmodule\n",
+        "module top; leaf u[1:0][1:0](); reg x;\n",
+        "  initial x = u[1][0].r[1];\n",
+        "  initial $dumpvars(0, u[1][0]);\n",
+        "  defparam u[1][1].P = 2;\n",
+        "endmodule\n",
+    ));
+    // The one diagnostic is of the parameter `leaf` does not declare.
+    let report = found.render();
+    assert_eq!(found.diagnostics.len(), 1, "{report}");
+    assert!(report.contains("no parameter named `P`"), "{report}");
+
+    // A `defparam` reaches the one element its indices name.
+    let found = systemverilog(concat!(
+        "module leaf; parameter P = 0; endmodule\n",
+        "module top; leaf u[1:0][1:0](); defparam u[1][0].P = 5; endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (element, value) in [("[1][0]", 5), ("[0][1]", 0), ("[1][1]", 0)] {
+        let path = format!("top.u{element}.P");
+        assert_eq!(
+            parameter_value(&found, &path),
+            Const::int(value, 32, true),
+            "{path}"
+        );
+    }
+
+    for (name, expected) in [
+        ("u[1].r", "takes one index for each, and this name has 1"),
+        ("u[1][0][1].r", "and this name has 3"),
+        ("u[1][2].r", "`u` has no element [1][2]"),
+        ("u.r", "`u` is an array"),
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf; reg r; endmodule\n\
+             module top; leaf u[1:0][1:0](); reg x; initial x = {name}; endmodule\n"
+        ));
+        let report = found.render();
+        assert!(report.contains(expected), "{name}: {report}");
+    }
+}
+
+#[test]
 fn instance_arrays_split_literals_in_declared_bit_order() {
     // A literal actual splits like a vector: the left element takes the
     // most significant bits (IEEE 1800 §23.3.3), and an unbased literal in a

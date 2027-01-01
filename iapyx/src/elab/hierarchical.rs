@@ -85,12 +85,12 @@ impl Ctx {
     }
 }
 
-/// One name of a path, with the index that selects an element of an array of
-/// instances or a block of a loop generate construct.
+/// One name of a path, with the indices that select an element of an array
+/// of instances or a block of a loop generate construct.
 #[derive(Clone, Debug)]
 struct Segment {
     name: String,
-    index: Option<i64>,
+    indices: Vec<i64>,
     loc: Loc,
 }
 
@@ -208,8 +208,8 @@ impl Reference {
 struct IndexSelect {
     /// The argument's own expression, the select included.
     whole: ExprId,
-    /// The index, where the select is a constant expression.
-    value: Option<i64>,
+    /// The indices of the leading selects that are constant expressions.
+    values: Vec<i64>,
     /// What reading the index reported, for a name that leads to a scope.
     diagnostics: Vec<Diagnostic>,
 }
@@ -357,7 +357,7 @@ enum Target {
 
 /// What a scope holds under one name: the elements of an array share the
 /// name and differ by their index.
-type Elements = Vec<(Option<i128>, Node)>;
+type Elements = Vec<(Vec<i128>, Node)>;
 
 /// The scopes of a design by the name a path gives each inside the scope
 /// around it.
@@ -429,7 +429,7 @@ impl Tree {
         self.children
             .entry((parent, identifier_key(segment.identifier).to_owned()))
             .or_default()
-            .push((segment.index, node));
+            .push((segment.indices, node));
     }
 }
 
@@ -848,44 +848,38 @@ impl Elaborator<'_> {
             );
             return self.unread_expr(loc);
         }
-        // An argument of a system task can name a scope instead, and its one
-        // index then selects an element of an instance array, `top.u[1]`
-        // (IEEE 1800 §23.6). The index is read here, where the scope of the
-        // name is; what reading it reported waits for the path, and is
+        // An argument of a system task can name a scope instead, and its
+        // indices then select an element of an instance array, `top.u[1]`
+        // (IEEE 1800 §23.6). They are read here, where the scope of the
+        // name is; what reading them reported waits for the path, and is
         // dropped where the name leads to an object.
-        let read = match (argument, selects.as_slice()) {
-            (true, [select]) => {
-                let counted = (self.report_attempts, self.error_attempts);
-                let outer = self.deferring.replace(Vec::new());
-                let value = self.instance_select(ctx, select);
-                let diagnostics = self.deferring.take().unwrap_or_default();
-                self.deferring = outer;
-                (self.report_attempts, self.error_attempts) = counted;
-                Some((value, diagnostics))
+        let read = (argument && !selects.is_empty()).then(|| {
+            let counted = (self.report_attempts, self.error_attempts);
+            let outer = self.deferring.replace(Vec::new());
+            let mut values = Vec::with_capacity(selects.len());
+            for select in &selects {
+                match self.instance_select(ctx, select) {
+                    Some(value) => values.push(value),
+                    None => break,
+                }
             }
-            _ => None,
-        };
+            let diagnostics = self.deferring.take().unwrap_or_default();
+            self.deferring = outer;
+            (self.report_attempts, self.error_attempts) = counted;
+            (values, diagnostics)
+        });
         let mut segments = Vec::with_capacity(parts.len());
         for (name, at, written) in parts {
-            let index = match written.as_slice() {
-                [] => None,
-                [select] => match self.instance_select(ctx, select) {
-                    Some(index) => Some(index),
+            let mut indices = Vec::with_capacity(written.len());
+            for select in &written {
+                match self.instance_select(ctx, select) {
+                    Some(index) => indices.push(index),
                     None => return self.unread_expr(loc),
-                },
-                [_, second, ..] => {
-                    let at = self.loc(second);
-                    self.unsupported(
-                        Section::InstanceArrays,
-                        at,
-                        "a second index of an instance in a hierarchical name",
-                    );
-                    return self.unread_expr(loc);
                 }
-            };
+            }
             segments.push(Segment {
                 name,
-                index,
+                indices,
                 loc: at,
             });
         }
@@ -908,9 +902,9 @@ impl Elaborator<'_> {
             )),
             StandsFor::Disable(stmt) => Referred::Disable(stmt),
         };
-        let index = read.map(|(value, diagnostics)| IndexSelect {
+        let index = read.map(|(values, diagnostics)| IndexSelect {
             whole: base,
-            value,
+            values,
             diagnostics,
         });
         // Its place is that after the references of the actuals of a call.
@@ -1142,15 +1136,29 @@ impl Elaborator<'_> {
             Referred::Disable(stmt) => return self.resolve_disable(tree, reference, *stmt),
         }
         let loc = self.design().expr(reference.expr).loc;
-        // Where the argument of a system task names a scope, the one select
-        // after the name is the index of an element of an instance array.
+        // Where the argument of a system task names a scope, the selects
+        // after the name are the indices of an element of an instance array.
         let mut indexed = reference.clone();
-        if let Some(value) = reference.index.as_ref().and_then(|index| index.value) {
+        if let Some(index) = &reference.index {
             indexed
                 .segments
                 .last_mut()
                 .expect("a name has a segment")
-                .index = Some(value);
+                .indices
+                .extend_from_slice(&index.values);
+            // Of several selects, those past the dimensions of the array
+            // name a part of the scope, and are reported as that.
+            if index.values.len() > 1 && self.find(tree, &indexed).is_err() {
+                let shorter = (0..index.values.len()).rev().find_map(|count| {
+                    let mut shorter = reference.clone();
+                    let last = shorter.segments.last_mut()?;
+                    last.indices.extend_from_slice(&index.values[..count]);
+                    self.find(tree, &shorter).is_ok().then_some(shorter)
+                });
+                if let Some(shorter) = shorter {
+                    indexed = shorter;
+                }
+            }
         }
         let reference = &indexed;
         let Some(target) = self.find_or_report(tree, reference, loc, "a hierarchical reference")
@@ -1406,10 +1414,14 @@ impl Elaborator<'_> {
                 return;
             }
             // The selects past the one index name no variable of a scope.
-            if let Some(select) = reference
-                .selects
-                .get(usize::from(reference.index.is_some()))
-            {
+            if let Some(select) = reference.selects.get(if reference.index.is_some() {
+                reference
+                    .segments
+                    .last()
+                    .map_or(0, |last| last.indices.len())
+            } else {
+                0
+            }) {
                 let the = self.target_description(tree, Target::Node(node));
                 self.error(
                     Code::Undeclared,
@@ -1788,7 +1800,7 @@ impl Elaborator<'_> {
         if let Some(&root) = tree
             .roots
             .get(identifier_key(&first.name))
-            .filter(|_| first.index.is_none())
+            .filter(|_| first.indices.is_empty())
         {
             if let Some(decided) = attempt(Ok(Node::Instance(root))) {
                 return decided;
@@ -1821,7 +1833,7 @@ impl Elaborator<'_> {
     /// Whether a segment is the name of the module an instance is of.
     fn is_module_name(&self, instance: InstanceId, segment: &Segment) -> bool {
         let def = self.design().instance(instance).def;
-        segment.index.is_none()
+        segment.indices.is_empty()
             && identifier_key(&self.design().def(def).name) == identifier_key(&segment.name)
     }
 
@@ -1842,25 +1854,36 @@ impl Elaborator<'_> {
         let elements = tree
             .children
             .get(&(scope, identifier_key(name).to_owned()))?;
-        let &(index, first) = elements.first()?;
+        let &(ref shape, first) = elements.first()?;
         if self.is_unnamed_generate(first) {
             return fault(format!(
                 "`{name}` is the external name of a generate block without a name: no \
                  hierarchical name reads it (IEEE 1800 §23.6, §27.6)"
             ));
         }
-        match (index, segment.index) {
-            (None, None) => Some(Ok(first)),
-            (Some(_), None) => fault(format!(
+        let written: Vec<i128> = segment.indices.iter().map(|&i| i128::from(i)).collect();
+        match (shape.len(), written.len()) {
+            (0, 0) => Some(Ok(first)),
+            (_, 0) => fault(format!(
                 "`{name}` is an array: a hierarchical name selects one element of it with an \
                  index (IEEE 1800 §23.6)"
             )),
-            (None, Some(_)) => fault(format!("`{name}` is no array and takes no index")),
-            (Some(_), Some(index)) => elements
+            (0, _) => fault(format!("`{name}` is no array and takes no index")),
+            (dimensions, count) if dimensions != count => fault(format!(
+                "`{name}` is an array of {dimensions} dimension(s): an element of it takes one \
+                 index for each, and this name has {count} (IEEE 1800 §23.6)"
+            )),
+            _ => elements
                 .iter()
-                .find(|(element, _)| *element == Some(i128::from(index)))
+                .find(|(element, _)| *element == written)
                 .map(|&(_, node)| Ok(node))
-                .or_else(|| fault(format!("`{name}` has no element {index}"))),
+                .or_else(|| {
+                    let written = match written.as_slice() {
+                        [index] => index.to_string(),
+                        indices => indices.iter().map(|i| format!("[{i}]")).collect(),
+                    };
+                    fault(format!("`{name}` has no element {written}"))
+                }),
         }
     }
 
@@ -2318,7 +2341,7 @@ fn reference_text(root: bool, segments: &[Segment]) -> String {
             text.push('.');
         }
         Design::write_identifier(&mut text, &segment.name);
-        if let Some(index) = segment.index {
+        for index in &segment.indices {
             text.push_str(&format!("[{index}]"));
         }
     }

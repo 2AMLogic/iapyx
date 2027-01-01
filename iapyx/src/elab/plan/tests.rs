@@ -2848,21 +2848,25 @@ fn a_loop_standing_alone_in_a_conditional_branch_takes_the_implicit_block() {
 }
 
 #[test]
-fn a_multidimensional_instance_array_is_reported_not_truncated() {
+fn a_multidimensional_instance_array_has_a_scope_for_every_element() {
+    // IEEE 1800 §23.3.2, §23.6: one index for each dimension, whichever
+    // bound of it is the larger.
     let design = design(concat!(
         "module leaf; endmodule\n",
         "module top;\n",
-        "  leaf u[1:0][1:0]();\n",
+        "  leaf u[1:0][2]();\n",
         "endmodule\n",
     ));
     assert!(
-        design
-            .render_diagnostics()
-            .contains("not supported yet: a multidimensional instance array"),
+        design.diagnostics.is_empty(),
         "{}",
         design.render_diagnostics()
     );
+    for path in ["top.u[0][0]", "top.u[0][1]", "top.u[1][0]", "top.u[1][1]"] {
+        assert!(design.find(path).is_some(), "{path}");
+    }
     assert!(design.find("top.u[0]").is_none());
+    assert!(design.find("top.u[0][2]").is_none());
 }
 
 #[test]

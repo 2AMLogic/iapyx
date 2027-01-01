@@ -438,8 +438,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   and `words[0][5:4][0]`. Icarus Verilog 13.0 reads `x1` when the word
   holds `4'b1010`.
   An array of several dimensions is a syntax error
-  read as Verilog-2005, as Icarus Verilog 13.0 refuses it under `-g2005`,
-  and is reported as not supported read as IEEE 1800.
+  read as Verilog-2005, as Icarus Verilog 13.0 refuses it under `-g2005`.
+  Read as IEEE 1800, it has an element for every combination of indices,
+  named with one index for each dimension, `u[1][0]`, and the elements
+  share an actual with the rightmost dimension varying most rapidly
+  (§23.3.3.5).
 - **Type parameters.** A type parameter's value is a data type (IEEE 1800
   §6.20.3): the default of its declaration, a data type written in an
   override, `#(bit [3:0])` or `#(.T(bit [3:0]))`, or the name of another

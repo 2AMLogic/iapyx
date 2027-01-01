@@ -231,9 +231,15 @@ impl Scope {
     }
 
     /// The index of the scope in the array of instances or of generate
-    /// blocks it is an element of (IEEE 1800 §23.6, §27.4).
+    /// blocks it is an element of (IEEE 1800 §23.6, §27.4); the first
+    /// index of an instance array of several dimensions.
     pub(crate) fn index(&self) -> Option<i128> {
-        self.segment.index
+        self.segment.indices.first().copied()
+    }
+
+    /// Every index of the scope, one per dimension of its array.
+    pub(crate) fn indices(&self) -> &[i128] {
+        &self.segment.indices
     }
 }
 
@@ -242,14 +248,14 @@ impl Scope {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ScopeSegment {
     identifier: String,
-    index: Option<i128>,
+    indices: Vec<i128>,
 }
 
 impl ScopeSegment {
-    fn new(identifier: impl Into<String>, index: Option<i128>) -> Self {
+    fn new(identifier: impl Into<String>, indices: impl IntoIterator<Item = i128>) -> Self {
         Self {
             identifier: identifier.into(),
-            index,
+            indices: indices.into_iter().collect(),
         }
     }
 
@@ -257,14 +263,15 @@ impl ScopeSegment {
     /// identifier as an array index (IEEE 1364-2005 §2.7.1).
     fn matches(&self, written: &Self) -> bool {
         use crate::typing::scope::identifier_key;
-        self.index == written.index
+        self.indices == written.indices
             && identifier_key(&self.identifier) == identifier_key(&written.identifier)
     }
 
     fn local_name(&self) -> String {
-        match self.index {
-            Some(_) => self.to_string(),
-            None => self.identifier.clone(),
+        if self.indices.is_empty() {
+            self.identifier.clone()
+        } else {
+            self.to_string()
         }
     }
 }
@@ -275,7 +282,7 @@ impl fmt::Display for ScopeSegment {
         if self.identifier.starts_with('\\') {
             f.write_str(" ")?;
         }
-        if let Some(index) = self.index {
+        for index in &self.indices {
             write!(f, "[{index}]")?;
         }
         Ok(())
@@ -573,8 +580,12 @@ impl Plan {
     #[cfg(test)]
     pub fn find(&self, path: &str) -> Option<ScopeId> {
         let mut at: Option<ScopeId> = None;
-        for PathSegment { identifier, index } in path_segments(path)? {
-            let segment = ScopeSegment::new(identifier, index);
+        for PathSegment {
+            identifier,
+            indices,
+        } in path_segments(path)?
+        {
+            let segment = ScopeSegment::new(identifier, indices);
             let candidates = match at {
                 Some(parent) => &self.scopes[parent].children,
                 None => &self.roots,

@@ -338,10 +338,11 @@ impl Probe<'_> {
                         .identifier
                         .strip_prefix('\\')
                         .unwrap_or(&segment.identifier);
-                    match segment.index {
-                        Some(index) => format!("{name}[{index}]"),
-                        None => name.to_owned(),
+                    let mut name = name.to_owned();
+                    for index in &segment.indices {
+                        name.push_str(&format!("[{index}]"));
                     }
+                    name
                 }),
         );
         let mut path = path;
