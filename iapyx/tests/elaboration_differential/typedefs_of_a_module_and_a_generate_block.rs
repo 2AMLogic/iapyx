@@ -6,7 +6,7 @@
 use super::*;
 
 /// `program` prints `expected` in elaboration and in both references.
-fn all_three_print(name: &str, program: &str, expected: &[&str]) {
+pub(super) fn all_three_print(name: &str, program: &str, expected: &[&str]) {
     assert_eq!(
         ours(program, Language::SystemVerilog).unwrap(),
         expected,
@@ -28,11 +28,11 @@ fn all_three_print(name: &str, program: &str, expected: &[&str]) {
 /// A program elaboration refuses: its text, what is written where the error
 /// stands, the error, and a phrase of what Icarus Verilog and Verilator each
 /// refuse it with.
-type Refused<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str);
+pub(super) type Refused<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str);
 
 /// Elaboration reports the one error of each program where it stands, and
 /// both references refuse the program.
-fn all_three_refuse(name: &str, cases: &[Refused]) {
+pub(super) fn all_three_refuse(name: &str, cases: &[Refused]) {
     let work = Scratch::new("iapyx-elab", name);
     let path = work.path().join("top.sv");
     let references = references();

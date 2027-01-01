@@ -256,14 +256,11 @@ pub fn collect_specparam(decl: &ast::SpecparamDecl, in_specify: bool) -> Vec<Dec
         .collect()
 }
 
-/// Whether a data type is one identifier, with no dimension and no select.
-fn is_one_name(data_type: &SyntaxNode) -> bool {
-    let Some(path) = data_type.child_node(PATH_EXPR) else {
-        return false;
-    };
-    path.child_nodes(PATH_NAME).count() == 1
-        && path.child_nodes(SELECT).next().is_none()
-        && data_type.child_nodes(DIMENSION).next().is_none()
+/// Whether the path of a data type is one identifier, with no scope before
+/// it and no select after it. A packed dimension may follow the path (Annex
+/// A.2.2.1 `type_identifier { packed_dimension }`).
+fn is_one_name(path: &SyntaxNode) -> bool {
+    path.child_nodes(PATH_NAME).count() == 1 && path.child_nodes(SELECT).next().is_none()
 }
 
 /// What the declaration before the assignments says of the type, by its
@@ -437,16 +434,59 @@ impl Owner {
         Value::Error
     }
 
-    /// Reports a name written with a range, a select or a scope.
+    /// Reports a name written with a select or through a scope.
     fn qualified_name(self, cx: &mut impl Expressions, at: &SyntaxNode) -> Value {
         match self {
             Self::Parameter => cx.unsupported_type(at, "a parameter of a named type"),
-            Self::Typedef => cx.unsupported_typedef(
-                at,
-                "a typedef of a named type with a range or through a scope",
-            ),
+            Self::Typedef => {
+                cx.unsupported_typedef(at, "a typedef of a named type through a scope");
+            }
         }
         Value::Error
+    }
+
+    /// Reports a packed array the design does not hold: its one signing is
+    /// that of the whole value, and an array is unsigned over elements that
+    /// are signed (IEEE 1800-2017 §7.4.1).
+    fn signed_elements(self, cx: &mut impl Expressions, at: &SyntaxNode) -> Value {
+        match self {
+            Self::Parameter => cx.unsupported_type(at, SIGNED_ELEMENTS),
+            Self::Typedef => cx.unsupported_typedef(at, SIGNED_ELEMENTS),
+        }
+        Value::Error
+    }
+}
+
+/// What a packed array of a signed type is reported as, wherever it is
+/// written: the range after the name of a type makes an unsigned array, and
+/// each element keeps the signing of the type (IEEE 1800-2017 §7.4.1).
+pub(in crate::elab) const SIGNED_ELEMENTS: &str =
+    "a packed array of a signed type named by an identifier";
+
+/// The packed array a range written after the name of a type makes of the
+/// type, `nib_t [1:0]` (IEEE 1800-2017 §7.4.1; Annex A.2.2.1
+/// `type_identifier { packed_dimension }`). The typing layer reads the whole
+/// type, the name with its range, as it reads a vector keyword with one: the
+/// range stands before the dimensions of the type named, and the array is
+/// unsigned. `Ok(None)` for an array the design does not hold, one of signed
+/// elements, and `Err` for a type that was reported.
+pub(in crate::elab) fn packed_array_of_named(
+    cx: &mut impl Expressions,
+    data_type: &SyntaxNode,
+) -> Result<Option<crate::design::Type>, ()> {
+    match cx.written_type(data_type).ok_or(())? {
+        DataType::Error => Err(()),
+        ty @ DataType::Vector(_) => match const_fn::elaborated_type(&ty) {
+            Some(ty) => Ok(Some(ty)),
+            None => {
+                cx.report(
+                    data_type,
+                    "a packed dimension whose bounds are not 64-bit integers".to_owned(),
+                );
+                Err(())
+            }
+        },
+        _ => Ok(None),
     }
 }
 
@@ -462,11 +502,18 @@ fn named_type(
     let path = data_type.child_node(PATH_EXPR)?;
     // A class-scoped or a package-scoped name is not resolved yet.
     let name = path.child_text(PATH_NAME);
-    let (Some(name), true) = (name, is_one_name(data_type)) else {
+    let (Some(name), true) = (name, is_one_name(&path)) else {
         return Some(owner.qualified_name(cx, at));
     };
     let name = super::simple_name(name);
+    let ranged = data_type.child_node(DIMENSION).is_some();
     Some(match cx.lookup_at(&name, &path) {
+        // A range after the name makes a packed array of the type.
+        Some(Value::Type(_)) if ranged => match packed_array_of_named(cx, data_type) {
+            Ok(Some(ty)) => Value::Type(ty),
+            Ok(None) => owner.signed_elements(cx, at),
+            Err(()) => Value::Error,
+        },
         Some(value @ Value::Type(_)) => value,
         // Its own diagnostic was reported where it stands.
         Some(Value::Error) => Value::Error,
@@ -478,6 +525,32 @@ fn named_type(
             Value::Error
         }
         None => owner.unresolved_name(cx, at),
+    })
+}
+
+/// The type an instance gives a type parameter as the name of a type with a
+/// range after it, `#(.T(word_t [1:0]))` (IEEE 1800-2017 §6.20.3, §7.4.1):
+/// a packed array of the type. An expression may stand there, so the parser
+/// reads a select of a name; the name decides, and a select of a type that
+/// is no range is reported as the dimension it is not. `None` for any other
+/// expression, and for a name that is no type.
+fn ranged_type_name(cx: &mut impl Expressions, path: &SyntaxNode) -> Option<Value> {
+    let selected = path.kind() == PATH_EXPR
+        && path.child_nodes(PATH_NAME).count() == 1
+        && path.child_node(SELECT).is_some();
+    if !selected {
+        return None;
+    }
+    let name = super::simple_name(path.child_text(PATH_NAME)?);
+    Some(match cx.lookup_at(&name, path)? {
+        Value::Type(_) => match packed_array_of_named(cx, path) {
+            Ok(Some(ty)) => Value::Type(ty),
+            Ok(None) => Owner::Parameter.signed_elements(cx, path),
+            Err(()) => Value::Error,
+        },
+        // Its own diagnostic was reported where it stands.
+        Value::Error => Value::Error,
+        _ => return None,
     })
 }
 
@@ -715,6 +788,9 @@ fn evaluate_value(
         ResolvedType::Type => match form {
             DATA_TYPE => plain(data_type(cx, node)),
             _ => {
+                if let Some(array) = ranged_type_name(cx, &inner) {
+                    return plain(array);
+                }
                 // The name of another type parameter is the type it names.
                 let found = cx.expression(node, None).value;
                 match found {

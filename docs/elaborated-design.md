@@ -465,6 +465,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   parameter, a variable, a net, a port, an argument, a cast, `$bits` and a
   type parameter that name it take that type: `typedef logic [W-1:0] word_t;
   word_t x;` declares `x` as `logic [W-1:0]` with the `W` of its instance.
+  A range after the name of a typedef or of a type parameter makes a packed
+  array of the type (§7.4.1), held as the dimensions of one vector with the
+  range first: `word_t [1:0] y;` declares `y` as `logic [1:0][W-1:0]`.
   A typedef is no parameter, so an override or a defparam that names it
   names no parameter; its name is declared once in its scope (§3.13) and
   names the type only after the declaration.

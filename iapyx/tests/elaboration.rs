@@ -53133,11 +53133,11 @@ fn an_early_typedef_use_cannot_select_a_generate_branch() {
     assert!(found.design.find("top.g.bad").is_none());
 }
 
-/// The typedefs elaboration does not read yet are each reported as not
-/// elaborated, in the words of what the typedef writes, and none of them is
-/// taken for a type it is not: a forward typedef, an unpacked array type, a
-/// struct and an enum, and a named type with a range after it, in a typedef,
-/// in a declaration and in a parameter.
+/// The typedefs elaboration does not read are reported where they are
+/// written, each in its own words: a forward typedef, an unpacked array type,
+/// a struct or an enum, a packed array of a signed type, which the design
+/// does not hold, and a type named through a scope. A name that is no type
+/// the scope reads is reported once, whatever range follows it.
 #[test]
 fn a_typedef_elaboration_does_not_read_is_reported_in_its_own_words() {
     let found = systemverilog(concat!(
@@ -53146,42 +53146,48 @@ fn a_typedef_elaboration_does_not_read_is_reported_in_its_own_words() {
         "  typedef logic [3:0] arr_t [0:1];\n",
         "  typedef struct packed { logic a; } s_t;\n",
         "  typedef enum { A, B } e_t;\n",
-        "  typedef logic [3:0] nib_t;\n",
-        "  typedef nib_t [1:0] two_t;\n",
-        "  nib_t [1:0] x;\n",
-        "  localparam nib_t [1:0] P = 0;\n",
+        "  typedef logic signed [3:0] snib_t;\n",
+        "  typedef snib_t [1:0] two_t;\n",
+        "  snib_t [1:0] x;\n",
+        "  localparam snib_t [1:0] P = 0;\n",
+        "  typedef int count_t;\n",
+        "  count_t [1:0] c;\n",
+        "  typedef p::t [1:0] scoped_t;\n",
+        "  localparam type U = snib_t [1:0];\n",
+        "  nothing_t [1:0] n;\n",
         "endmodule\n",
     ));
     let clause = "(IEEE 1800 clause 6) is not elaborated yet";
+    let parameters = "(IEEE 1364-2005 §12.2; IEEE 1800 §6.7, §6.20, §23.10) is not elaborated yet";
+    let signed = "a packed array of a signed type named by an identifier";
     // The plan reports what it reads first, so the errors are held in the
     // order of the source here.
     let mut reported = problems(&found, Severity::Error);
     reported.sort();
-    assert_eq!(
-        reported,
-        [
-            format!("top.sv:2:3: a forward typedef {clause}"),
-            format!("top.sv:3:3: a typedef of an unpacked array type {clause}"),
-            format!(
-                "top.sv:4:11: a typedef of a struct, a union, an enum, a class or a chandle {clause}"
-            ),
-            format!(
-                "top.sv:5:11: a typedef of a struct, a union, an enum, a class or a chandle {clause}"
-            ),
-            format!(
-                "top.sv:7:11: a typedef of a named type with a range or through a scope {clause}"
-            ),
-            format!(
-                "top.sv:8:3: a range or a signing after a type named by an identifier {clause}"
-            ),
-            "top.sv:9:26: a parameter of a named type (IEEE 1364-2005 §12.2; IEEE 1800 §6.7, \
-             §6.20, §23.10) is not elaborated yet"
-                .to_owned(),
-        ]
-    );
-    let parameters = "a parameter of a named type";
+    let mut expected = [
+        format!("top.sv:2:3: a forward typedef {clause}"),
+        format!("top.sv:3:3: a typedef of an unpacked array type {clause}"),
+        format!(
+            "top.sv:4:11: a typedef of a struct, a union, an enum, a class or a chandle {clause}"
+        ),
+        format!(
+            "top.sv:5:11: a typedef of a struct, a union, an enum, a class or a chandle {clause}"
+        ),
+        format!("top.sv:7:11: {signed} {clause}"),
+        format!("top.sv:8:3: {signed} {clause}"),
+        format!("top.sv:9:27: {signed} {parameters}"),
+        format!("top.sv:11:3: {signed} {clause}"),
+        format!("top.sv:12:11: a typedef of a named type through a scope {clause}"),
+        format!("top.sv:13:23: {signed} {parameters}"),
+        format!(
+            "top.sv:14:3: a struct, an enum, a union, a chandle or a type named by an \
+             identifier {clause}"
+        ),
+    ];
+    expected.sort();
+    assert_eq!(reported, expected);
     for diagnostic in &found.diagnostics {
-        let section = if diagnostic.message.starts_with(parameters) {
+        let section = if diagnostic.message.ends_with(parameters) {
             Section::Parameters
         } else {
             Section::AggregateTypes
@@ -53192,5 +53198,121 @@ fn a_typedef_elaboration_does_not_read_is_reported_in_its_own_words() {
             "{}",
             diagnostic.message
         );
+    }
+}
+
+/// A packed array of a named type is no wider than a type may be: the
+/// typing layer reads the name with its range, and refuses the array as it
+/// refuses a typedef of a vector that wide, where each is written.
+#[test]
+fn a_packed_array_of_a_named_type_is_no_wider_than_a_type_may_be() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  typedef logic [1023:0] k_t;\n",
+        "  typedef logic [1<<22:0][1023:0] wide_t;\n",
+        "  typedef k_t [1<<22:0] big_t;\n",
+        "  k_t [1<<22:0] w;\n",
+        "  k_t [1:0] fits;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:3:3: the type is too wide",
+            "top.sv:4:11: the type is too wide",
+            "top.sv:5:3: the type is too wide",
+        ]
+    );
+    let design = &found.design;
+    assert_eq!(
+        design
+            .r#type(design.object(object(&found, "top.fits")).ty)
+            .width(),
+        Some(2048)
+    );
+}
+
+/// A range written after the name of a type makes a packed array of the type
+/// (IEEE 1800-2017 §7.4.1): the design holds the range before the dimensions
+/// of the type named, unsigned, in a port declared in the body, a variable, a
+/// net, an array, a typedef and a parameter. The type named is the typedef's
+/// or the type parameter's of the instance, and an instance gives a type
+/// parameter a packed array of a named type.
+#[test]
+fn a_range_after_a_type_name_stands_before_the_dimensions_of_the_type() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter int W = 4, parameter type T = logic [1:0]) (a, y);\n",
+        "  typedef logic [W-1:0] word_t;\n",
+        "  typedef word_t [1:0] pair_t;\n",
+        "  input word_t [1:0] a;\n",
+        "  output pair_t y;\n",
+        "  word_t [2:1] x;\n",
+        "  pair_t [0:2] z;\n",
+        "  wire word_t [1:0] w;\n",
+        "  word_t [1:0] mem [0:3];\n",
+        "  T [W:1] t;\n",
+        "  localparam word_t [1:0] P = -1;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  typedef logic [1:0] two_t;\n",
+        "  logic [7:0] a, y;\n",
+        "  logic [15:0] b, z;\n",
+        "  leaf u (a, y);\n",
+        "  leaf #(8, two_t [2:0]) v (b, z);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let ty = |path: &str| {
+        design
+            .r#type(design.object(object(&found, path)).ty)
+            .clone()
+    };
+    let logic = |dims: &[(i64, i64)]| {
+        iapyx::design::Type::logic(
+            dims.iter()
+                .map(|&(left, right)| Dim::new(left, right))
+                .collect(),
+            false,
+        )
+    };
+    for (instance, left, element, all) in [
+        ("top.u", 3, &[(1, 0)][..], 255),
+        ("top.v", 7, &[(2, 0), (1, 0)][..], 65535),
+    ] {
+        let pair = logic(&[(1, 0), (left, 0)]);
+        for name in ["a", "y", "w"] {
+            assert_eq!(ty(&format!("{instance}.{name}")), pair, "{instance}.{name}");
+        }
+        assert_eq!(
+            ty(&format!("{instance}.x")),
+            logic(&[(2, 1), (left, 0)]),
+            "{instance}.x"
+        );
+        assert_eq!(
+            ty(&format!("{instance}.z")),
+            logic(&[(0, 2), (1, 0), (left, 0)]),
+            "{instance}.z"
+        );
+        let mem = ty(&format!("{instance}.mem"));
+        assert_eq!(
+            (mem.element, mem.packed, mem.unpacked, mem.signed),
+            (
+                Element::Logic,
+                vec![Dim::new(1, 0), Dim::new(left, 0)],
+                vec![Dim::new(0, 3)],
+                false
+            ),
+            "{instance}.mem"
+        );
+        let mut dims = vec![(left + 1, 1)];
+        dims.extend_from_slice(element);
+        assert_eq!(ty(&format!("{instance}.t")), logic(&dims), "{instance}.t");
+        assert_eq!(
+            parameter_value(&found, &format!("{instance}.P")),
+            Const::int(all, 2 * (left as u32 + 1), false),
+            "{instance}.P holds every bit of the array"
+        );
+        assert_eq!(ty(&format!("{instance}.P")), pair, "{instance}.P");
     }
 }

@@ -1321,33 +1321,50 @@ impl Evaluator<'_> {
                 Some(ast::Expr::Node(ast::ExprKind::Path(path)))
                     if path.selects().next().is_some() =>
                 {
-                    let node = path.syntax();
-                    let mut evaluated = self.type_query_operand(node);
-                    if evaluated.is_type && !self.in_type_reference {
-                        // The ordinary path reader resolves the name and checks
-                        // hierarchy first. Additional dimensions belong after
-                        // the complete, scope-qualified type name.
-                        if node
-                            .children_with_tokens()
-                            .any(|child| child.kind() == SyntaxKind::DOT)
-                            || node
-                                .children_with_tokens()
-                                .skip_while(|child| child.kind() != SyntaxKind::SELECT)
-                                .any(|child| child.kind() == SyntaxKind::PATH_NAME)
-                        {
-                            return self.error(
-                                node.text_range(),
-                                "a packed dimension must follow the complete type name qualified with `::`",
-                            );
-                        }
-                        evaluated.ty = self.referenced_named_type(evaluated.ty, &path);
-                    }
-                    evaluated
+                    self.ranged_type_name(&path)
                 }
                 Some(ast::Expr::Node(kind)) => self.type_query_operand(kind.syntax()),
                 _ => self.argument(arg, false),
             },
         }
+    }
+
+    /// A path with selects where a type may stand, read for its type: a
+    /// name of a type takes its selects as the packed dimensions of an
+    /// array of the type (IEEE 1800-2017 A.2.2.1, §7.4.1), and any other
+    /// path is the expression it writes.
+    fn ranged_type_name(&mut self, path: &ast::PathExpr) -> Evaluated {
+        let node = path.syntax();
+        let mut evaluated = self.type_query_operand(node);
+        if evaluated.is_type && !self.in_type_reference {
+            // The ordinary path reader resolves the name and checks
+            // hierarchy first. Additional dimensions belong after
+            // the complete, scope-qualified type name.
+            if node
+                .children_with_tokens()
+                .any(|child| child.kind() == SyntaxKind::DOT)
+                || node
+                    .children_with_tokens()
+                    .skip_while(|child| child.kind() != SyntaxKind::SELECT)
+                    .any(|child| child.kind() == SyntaxKind::PATH_NAME)
+            {
+                return self.error(
+                    node.text_range(),
+                    "a packed dimension must follow the complete type name qualified with `::`",
+                );
+            }
+            evaluated.ty = self.referenced_named_type(evaluated.ty, path);
+        }
+        evaluated
+    }
+
+    /// The packed array a type named with a range after it is, where the
+    /// syntax reads a select of a name: the value an instance gives a type
+    /// parameter, `#(.T(word_t [1:0]))` (IEEE 1800-2017 §6.20.3, §7.4.1).
+    /// `None` for a path that names no type.
+    pub(crate) fn type_named_with_range(&mut self, path: &ast::PathExpr) -> Option<DataType> {
+        let evaluated = self.ranged_type_name(path);
+        evaluated.is_type.then_some(evaluated.ty)
     }
 
     /// Whether an argument holds a call of a function the scope declares, at
