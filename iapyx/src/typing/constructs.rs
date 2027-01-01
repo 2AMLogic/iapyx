@@ -13,13 +13,14 @@ use iapyx_value::{Bit, Sign, Vec4};
 use crate::typing::data_type::{ArrayDimension, ArrayType, DataType, Range, StructType};
 use crate::typing::evaluator::{
     checked_width, stream_at, ArrayTarget, Context, Evaluated, Evaluator, OperandState,
-    PatternOrigin, Unwrapped, SELF,
+    PatternOrigin, SharedReads, Unwrapped, SELF,
 };
 use crate::typing::expr::{
     contains_call, counts_from_last, index_number, integral_bits, last_index, operands,
     signs_together, whole_expression, wildcard_eq, Bound, Index, Tag, COUNT_CHANGED,
 };
 use crate::typing::literal::MAX_WIDTH;
+use crate::typing::methods::compare_assoc_keys;
 use crate::typing::operators::{
     can_order_strings, compare_strings, is_unbounded_endpoint, operands_of, string_of,
 };
@@ -525,9 +526,9 @@ impl Evaluator<'_> {
         // of one computation cannot recover bits lost by the other. Reuse
         // self-determined reads (including function calls) in both contexts.
         let mixed = integral_comparison && saw_string;
-        let owns_reads = mixed && self.selector_reads.is_none();
+        let owns_reads = mixed && self.shared_reads.is_none();
         if owns_reads {
-            self.selector_reads = Some(Default::default());
+            self.shared_reads = Some(Default::default());
         }
         let selector_context = if integral_comparison { at } else { SELF };
         let value = self.eval_element(operand, selector_context, true).value;
@@ -537,7 +538,7 @@ impl Evaluator<'_> {
             None
         };
         if owns_reads {
-            self.selector_reads = None;
+            self.shared_reads = None;
         }
         let Some(value) = value else {
             return Err(Self::poison());
@@ -1183,7 +1184,7 @@ impl Evaluator<'_> {
             }
             let at = arg.syntax().text_range();
             let text = arg.syntax().text().to_owned();
-            let evaluated = self.argument(arg, want);
+            let evaluated = self.argument_typed(arg, ty, want);
             if evaluated.ty == DataType::Error {
                 return Self::poison();
             }
@@ -1318,21 +1319,19 @@ impl Evaluator<'_> {
                 let Some(source) = read.ty.array() else {
                     return incompatible(self);
                 };
-                match source.dims.first() {
-                    Some(
-                        dim @ (ArrayDimension::Fixed(_)
-                        | ArrayDimension::Dynamic
-                        | ArrayDimension::Queue { .. }),
-                    ) if !element.incompatible_assignment_from(&source.element_type()) => Some(dim),
-                    _ => return incompatible(self),
+                if source.dims.is_empty()
+                    || element.incompatible_assignment_from(&source.element_type())
+                {
+                    return incompatible(self);
                 }
+                Some(source)
             } else {
                 None
             };
             if !want {
                 // Even an untaken branch has a count when every array
                 // spliced into it has a fixed outer dimension.
-                match splice {
+                match splice.and_then(|source| source.dims.first()) {
                     None => count = count.saturating_add(1),
                     Some(ArrayDimension::Fixed(bounds)) => {
                         count = count.saturating_add(bounds.checked_len().unwrap_or(u128::MAX));
@@ -1341,34 +1340,45 @@ impl Evaluator<'_> {
                 }
                 continue;
             }
-            let Some(value) = &read.value else {
+            let Some(value) = read.value else {
                 return Evaluated::new(ty.clone(), None);
             };
-            let parts = match (splice, value) {
-                (None, value) => std::slice::from_ref(value),
-                (Some(_), Value::Array(values)) => values.as_slice(),
-                _ => return incompatible(self),
-            };
-            count = count.saturating_add(parts.len() as u128);
-            for part in parts {
+            let mut append = |part: &Value| {
+                count = count.saturating_add(1);
                 if !part.fits(&element) {
-                    return incompatible(self);
+                    return Err(incompatible(self));
                 }
                 if matches!(target.origin, PatternOrigin::Parameter)
                     && element == DataType::String
                     && part.bits().is_some_and(|bits| !bits.is_two_state())
                 {
-                    return self.error(at, "a string parameter given a value with x or z bits");
+                    return Err(self.error(at, "a string parameter given a value with x or z bits"));
                 }
                 // Check every item, but only allocate and charge the prefix
                 // retained by a bounded queue (§7.10.3).
                 if (values.len() as u128) < capacity {
                     let value = part.convert_to(&element);
-                    if let Err(message) = budget.charge_slot(&element, &value, 1) {
-                        return self.error(range, message);
-                    }
+                    budget
+                        .charge_slot(&element, &value, 1)
+                        .map_err(|message| self.error(range, message))?;
                     values.push(value);
                 }
+                Ok(())
+            };
+            let result = match (splice, value) {
+                (None, value) => append(&value),
+                (Some(_), Value::Array(parts)) => parts.iter().try_for_each(append),
+                // Only stored entries contribute, in index order (§7.8).
+                // A wildcard index orders even signed keys as unsigned.
+                (Some(source), Value::Assoc(mut entries, _)) => {
+                    let sign = source.key_sign();
+                    entries.sort_by(|(a, _), (b, _)| compare_assoc_keys(a, b, sign));
+                    entries.iter().try_for_each(|(_, part)| append(part))
+                }
+                _ => return incompatible(self),
+            };
+            if let Err(reported) = result {
+                return reported;
             }
         }
         if let Some(expected) = fixed {
@@ -1960,18 +1970,18 @@ impl Evaluator<'_> {
             } else {
                 match keyed
                     .cache
-                    .read(self, item, element, element, want && !missing.is_empty())
+                    .read(self, item, element, want && !missing.is_empty())
                 {
                     Ok(value) => value,
                     Err(reported) => return reported,
                 }
             };
             if let Some(value) = value {
-                if let Err(message) = keyed.budget.charge_slot(element, &value, missing.len()) {
+                if let Err(message) = keyed.budget.charge_slot(element, value, missing.len()) {
                     return self.error(node.text_range(), message);
                 }
                 for position in missing {
-                    values[position] = Some(value.as_ref().clone());
+                    values[position] = Some(value.clone());
                 }
             }
         } else if !missing.is_empty() {
@@ -2153,7 +2163,7 @@ impl Evaluator<'_> {
             typed: &[],
             default,
             budget,
-            cache: &mut EntryCache::default(),
+            cache: &mut EntryCache::new(element),
             count_parts: true,
             defaulted: false,
         };
@@ -2332,10 +2342,7 @@ impl Evaluator<'_> {
                 let ty = &record.members[*index].ty;
                 // Members whose queue bounds differ keep their own.
                 match groups.iter_mut().find(|(seen, _)| {
-                    seen.matches_type(ty)
-                        && (*seen == ty
-                            || seen.without_queue_bounds().is_none()
-                                && ty.without_queue_bounds().is_none())
+                    seen.matches_type(ty) && seen.queue_bounds().eq(ty.queue_bounds())
                 }) {
                     Some((_, indices)) => indices.push(*index),
                     None => groups.push((ty, vec![*index])),
@@ -2343,12 +2350,12 @@ impl Evaluator<'_> {
             }
             let mut given = Vec::new();
             for (ty, indices) in &groups {
-                match keyed.cache.read(self, item, ty, ty, want) {
+                match keyed.cache.read(self, item, ty, want) {
                     Ok(Some(value)) => {
-                        if let Err(message) = keyed.budget.charge_slot(ty, &value, indices.len()) {
+                        if let Err(message) = keyed.budget.charge_slot(ty, value, indices.len()) {
                             return self.error(node.text_range(), message);
                         }
-                        given.push((indices, value.into_owned()));
+                        given.push((indices, value.clone()));
                     }
                     Ok(None) => {}
                     Err(reported) => return reported,
@@ -2398,7 +2405,7 @@ impl Evaluator<'_> {
             values: if want { vec![None; count] } else { Vec::new() },
             default: None,
             typed: Vec::new(),
-            cache: EntryCache::default(),
+            cache: EntryCache::new(target),
             target: target.clone(),
             budget,
         };
@@ -2481,8 +2488,8 @@ impl Evaluator<'_> {
     /// Gives the slots no entry names a value from the type keys of
     /// `keyed` (IEEE 1800-2017 §10.9.2): of the keys whose type matches a
     /// slot's type under §6.22.1, the last written wins, so the keys are
-    /// read backwards and each winning entry is read once, in the type of
-    /// its key, and shared by the slots it initializes. A key no slot takes
+    /// read backwards and each winning entry is read in the destination
+    /// type and shared by the slots it initializes. A key no slot takes
     /// is not read. `Err` is what was reported.
     fn type_keyed_slots<'t>(
         &mut self,
@@ -2503,14 +2510,14 @@ impl Evaluator<'_> {
             for slot in of_type {
                 keyed.named[slot] = true;
                 let destination = slot_type(slot);
-                let Some(value) = keyed.cache.read(self, item, ty, destination, want)? else {
+                let Some(value) = keyed.cache.read(self, item, destination, want)? else {
                     continue;
                 };
                 keyed
                     .budget
-                    .charge_slot(destination, &value, 1)
+                    .charge_slot(destination, value, 1)
                     .map_err(|message| self.error(node.text_range(), message))?;
-                keyed.values[slot] = Some(value.into_owned());
+                keyed.values[slot] = Some(value.clone());
             }
         }
         Ok(())
@@ -2628,15 +2635,13 @@ impl Evaluator<'_> {
         accepts_default: fn(&DataType, &DataType) -> bool,
         want: bool,
     ) -> Result<Filled, Evaluated> {
-        if let Some((key, item)) = keys
+        if let Some((_, item)) = keys
             .typed
             .iter()
             .rev()
             .find(|(key, _)| ty.matches_type(key))
         {
-            return Ok(Filled::Given(
-                self.read_entry(node, item, key, ty, keys, want)?,
-            ));
+            return Ok(Filled::Given(self.read_entry(node, item, ty, keys, want)?));
         }
         if ty.has_pattern_subparts() && !keys.takes_whole(ty, accepts_default) {
             // A recursively assembled value occupies one slot in addition
@@ -2655,9 +2660,7 @@ impl Evaluator<'_> {
         match keys.default {
             Fallback::Whole(item) | Fallback::Typed(item, _) => {
                 keys.defaulted = true;
-                Ok(Filled::Given(
-                    self.read_entry(node, item, ty, ty, keys, want)?,
-                ))
+                Ok(Filled::Given(self.read_entry(node, item, ty, keys, want)?))
             }
             Fallback::None => Ok(Filled::Missing),
         }
@@ -2795,25 +2798,22 @@ impl Evaluator<'_> {
         Ok(Filled::Given(value))
     }
 
-    /// An entry read in the type `ty` for a destination of type
-    /// `destination`: once for all the types that match `ty`, and each copy
-    /// of its value is charged. `Err` is what was reported.
+    /// Read an entry in its destination type and charge each retained copy.
     fn read_entry<'i>(
         &mut self,
         node: &SyntaxNode,
         item: &'i ast::PatternItem,
-        ty: &DataType,
         destination: &DataType,
         keys: &mut Keys<'_, 'i>,
         want: bool,
     ) -> Result<Option<Value>, Evaluated> {
-        let value = keys.cache.read(self, item, ty, destination, want)?;
-        if let Some(value) = &value {
+        let value = keys.cache.read(self, item, destination, want)?;
+        if let Some(value) = value {
             keys.budget
                 .charge(destination, value, 1, keys.count_parts)
                 .map_err(|message| self.error(node.text_range(), message))?;
         }
-        Ok(value.map(Cow::into_owned))
+        Ok(value.cloned())
     }
 
     /// The error of a pattern without a `default` for the slot `slot`, of
@@ -2888,7 +2888,7 @@ impl Evaluator<'_> {
         if let Err(message) = budget.check() {
             return self.error(node.text_range(), message);
         }
-        let mut copies = EntryCache::default();
+        let mut copies = EntryCache::new(target);
         let mut values = Vec::new();
         let capacity = array_capacity(target);
         for (placed, part) in placed.iter().zip(parts) {
@@ -2900,10 +2900,14 @@ impl Evaluator<'_> {
                     }
                     evaluated.value.map(Cow::Owned)
                 }
-                Placed::Copy(value) => match copies.copy(self, value, part, want) {
-                    Ok(value) => value,
-                    Err(reported) => return reported,
-                },
+                Placed::Copy(value) => {
+                    match copies.get(self, value.text_range(), part, want, |this| {
+                        this.value_for(value, part, want, false)
+                    }) {
+                        Ok(value) => value.map(Cow::Borrowed),
+                        Err(reported) => return reported,
+                    }
+                }
             };
             // Check every entry, but charge and copy only the values kept
             // by a bounded queue (§7.10.3).
@@ -3251,98 +3255,102 @@ enum ResolvedKey<'a> {
     Type(DataType),
 }
 
-/// Converted values of winning entries, shared by all slots of one pattern,
-/// and of the values of the lists of replications, shared by their copies.
-/// A value is held without queue bounds, and each destination applies its
-/// own.
-#[derive(Default)]
-struct EntryCache<'i> {
-    entries: Vec<(&'i ast::PatternItem, Evaluated)>,
-    /// The values of the lists of replications, by where each is written.
-    copies: Vec<(TextRange, Evaluated)>,
+/// Winning keyed entries and expressions in replicated lists are shared
+/// by source location within one pattern (§10.9). Matching queue types can
+/// retain different prefixes, so cache the result for each set of bounds.
+struct EntryCache {
+    entries: Vec<CachedEntry>,
+    has_members: bool,
 }
 
-impl<'i> EntryCache<'i> {
-    /// Borrow a cached entry until the budget admits its copy. A bounded
-    /// destination needs the converted value to count only what it keeps.
-    fn for_slot<'a>(value: &'a Value, destination: &DataType) -> Cow<'a, Value> {
-        if destination.without_queue_bounds().is_some() {
-            Cow::Owned(value.convert_to(destination))
-        } else {
-            Cow::Borrowed(value)
+struct CachedEntry {
+    at: TextRange,
+    evaluated: Evaluated,
+    reads: Option<SharedReads>,
+}
+
+impl EntryCache {
+    fn new(target: &DataType) -> Self {
+        // Only distinct struct members can give the same entry different
+        // queue bounds. For homogeneous arrays, keep just the final value,
+        // so a bounded queue need not hold on to discarded input arrays.
+        let base = target.array().map_or(target, ArrayType::base_element);
+        Self {
+            entries: Vec::new(),
+            has_members: matches!(base, DataType::Struct(_)),
         }
     }
 
-    /// The value of `value`, of the list of a replication, read in the
-    /// type `ty` of the element or member its copy gives a value to: once
-    /// for each such type, and shared by every copy of that type. `Err` is
-    /// what was reported.
-    fn copy(
-        &mut self,
-        evaluator: &mut Evaluator<'_>,
-        value: &ast::Expr,
-        ty: &DataType,
-        want: bool,
-    ) -> Result<Option<Cow<'_, Value>>, Evaluated> {
-        let at = value.text_range();
-        let index = self
-            .copies
-            .iter()
-            .position(|(seen, evaluated)| *seen == at && evaluated.ty.matches_type(ty));
-        let index = match index {
-            Some(index) => index,
-            None => {
-                let unbounded = ty.without_queue_bounds();
-                let evaluated =
-                    evaluator.value_for(value, unbounded.as_ref().unwrap_or(ty), want, false);
-                if evaluated.ty == DataType::Error {
-                    return Err(evaluated);
-                }
-                let index = self.copies.len();
-                self.copies.push((at, evaluated));
-                index
-            }
-        };
-        Ok(self.copies[index]
-            .1
-            .value
-            .as_ref()
-            .map(|value| Self::for_slot(value, ty)))
-    }
-
-    /// The value of the entry `item`, read in the type `ty` once for all
-    /// the types that match it, for a destination of type `destination`.
     fn read(
         &mut self,
         evaluator: &mut Evaluator<'_>,
-        item: &'i ast::PatternItem,
+        item: &ast::PatternItem,
         ty: &DataType,
-        destination: &DataType,
         want: bool,
-    ) -> Result<Option<Cow<'_, Value>>, Evaluated> {
-        // A converted value also proves the entry type-checks. A type check
-        // alone cannot supply a value when a later slot needs one.
-        let index = self.entries.iter().position(|(entry, evaluated)| {
-            std::ptr::eq(*entry, item)
-                && evaluated.ty.matches_type(ty)
-                && (!want || evaluated.value.is_some())
+    ) -> Result<Option<&Value>, Evaluated> {
+        self.get(evaluator, item.syntax().text_range(), ty, want, |this| {
+            this.pattern_value(item, ty, want)
+        })
+    }
+
+    /// Borrow the result until the budget admits its copy. An earlier
+    /// type check alone cannot supply a value to a later slot.
+    fn get(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        at: TextRange,
+        ty: &DataType,
+        want: bool,
+        evaluate: impl FnOnce(&mut Evaluator<'_>) -> Evaluated,
+    ) -> Result<Option<&Value>, Evaluated> {
+        let matches = |entry: &CachedEntry| entry.at == at && entry.evaluated.ty.matches_type(ty);
+        let index = self.entries.iter().position(|entry| {
+            matches(entry)
+                && entry.evaluated.ty.queue_bounds().eq(ty.queue_bounds())
+                && (!want || entry.evaluated.value.is_some())
         });
         let index = match index {
             Some(index) => index,
             None => {
-                let unbounded = ty.without_queue_bounds();
-                let evaluated =
-                    evaluator.pattern_value(item, unbounded.as_ref().unwrap_or(ty), want);
+                // Rebuild the contextual result for a different bound, but
+                // read the same items and predicates only once. A surrounding
+                // entry already sharing its reads covers nested patterns.
+                let share = want
+                    && self.has_members
+                    && ty.queue_bounds().next().is_some()
+                    && evaluator.shared_reads.is_none();
+                if share {
+                    let reads = self
+                        .entries
+                        .iter()
+                        .filter(|entry| matches(entry))
+                        .find_map(|entry| entry.reads.clone())
+                        .unwrap_or_default();
+                    evaluator.shared_reads = Some(reads);
+                }
+                let evaluated = evaluate(evaluator);
+                let reads = if share {
+                    evaluator.shared_reads.take()
+                } else {
+                    None
+                };
                 if evaluated.ty == DataType::Error {
                     return Err(evaluated);
                 }
                 let index = self.entries.len();
-                self.entries.push((item, evaluated));
+                self.entries.push(CachedEntry {
+                    at,
+                    evaluated,
+                    reads,
+                });
                 index
             }
         };
-        let value = self.entries[index].1.value.as_ref().filter(|_| want);
-        Ok(value.map(|value| Self::for_slot(value, destination)))
+        Ok(self.entries[index]
+            .evaluated
+            .value
+            .as_ref()
+            .filter(|_| want))
     }
 }
 
@@ -3357,7 +3365,7 @@ struct Keyed<'a> {
     default: Option<&'a ast::PatternItem>,
     /// Type keys in source order.
     typed: Vec<(DataType, &'a ast::PatternItem)>,
-    cache: EntryCache<'a>,
+    cache: EntryCache,
     /// The type the pattern gives a value to.
     target: DataType,
     budget: AggregateSize,
@@ -3491,7 +3499,7 @@ struct Keys<'k, 'i> {
     typed: &'k [(DataType, &'i ast::PatternItem)],
     default: Fallback<'i>,
     budget: &'k mut AggregateSize,
-    cache: &'k mut EntryCache<'i>,
+    cache: &'k mut EntryCache,
     /// Whether the slot is retained separately in a variable-size value.
     count_parts: bool,
     /// Whether the `default` has given a part its value.

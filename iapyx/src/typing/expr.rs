@@ -17,7 +17,7 @@ use crate::typing::declaration::TYPE_AS_VALUE;
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
     checked_width, ArrayTarget, Context, Evaluated, Evaluator, LookupSite, OperandState,
-    PatternOrigin, SelectorRead, Unwrapped, ValueProbe, SELF,
+    PatternOrigin, SharedRead, Unwrapped, ValueProbe, SELF,
 };
 use crate::typing::literal;
 use crate::typing::methods::{
@@ -683,8 +683,8 @@ impl Evaluator<'_> {
         self.spendings.depth.set(depth + 1);
         let result = match Evaluator::unwrap(node) {
             Unwrapped::Node(inner) => {
-                if self.selector_reads.is_some() {
-                    self.read_selector_node(&inner, ctx, want, array)
+                if self.shared_reads.is_some() {
+                    self.read_shared_node(&inner, ctx, want, array)
                 } else {
                     self.eval_node(&inner, ctx, want, array)
                 }
@@ -710,17 +710,27 @@ impl Evaluator<'_> {
         )
     }
 
-    /// Reuse reads of self-determined operands of a mixed `inside` selector
-    /// while context-determined arithmetic is evaluated at each required
-    /// width and sign. In particular a function call has its declared
-    /// return type in both contexts, so its body only runs once.
-    fn read_selector_node(
+    /// Evaluate a mixed `inside` selector at each required width and sign,
+    /// or a pattern entry at each queue bound. Reuse self-determined
+    /// operands, including calls, across those contexts.
+    fn read_shared_node(
         &mut self,
         node: &SyntaxNode,
         ctx: Context,
         want: bool,
         array: Option<ArrayTarget<'_>>,
     ) -> Evaluated {
+        // Braces and expressions that pass the target on (§10.8) must see
+        // the destination bounds before e.g. comparing conditional arms.
+        if array.is_some()
+            && (Self::array_braces(node)
+                || matches!(
+                    node.kind(),
+                    SyntaxKind::PAREN_EXPR | SyntaxKind::CONDITIONAL_EXPR | SyntaxKind::MIN_TYP_MAX
+                ))
+        {
+            return self.eval_node(node, ctx, want, array);
+        }
         let context = match node.kind() {
             SyntaxKind::CALL
             | SyntaxKind::CAST_EXPR
@@ -738,7 +748,7 @@ impl Evaluator<'_> {
             }
             _ => ctx,
         };
-        let key = SelectorRead {
+        let key = SharedRead {
             range: node.text_range(),
             context,
             want,
@@ -746,7 +756,7 @@ impl Evaluator<'_> {
             value_probe: self.value_probe,
             in_type_reference: self.in_type_reference,
         };
-        let reads = self.selector_reads.as_ref().unwrap().clone();
+        let reads = self.shared_reads.as_ref().unwrap().clone();
         if let Some(value) = reads.borrow().get(&key).and_then(|entries| {
             entries
                 .iter()

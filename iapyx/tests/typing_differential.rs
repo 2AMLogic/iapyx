@@ -6545,14 +6545,40 @@ fn unpacked_concatenations_match_verilator() {
                     function automatic int converted();
                       int q[$] = {1'b1 + 1'b1, 8'd200 + 8'd100, 1.5, 2.5};
                       return q[0]*10000 + q[1]*100 + q[2]*10 + q[3];
+                    endfunction
+                    function automatic int allocated();
+                      int d[];
+                      d = new[2]({1, 2});
+                      return d[0]*10 + d[1];
+                    endfunction
+                    function automatic int associative();
+                      int aa[int];
+                      int q[$];
+                      aa[3] = 1;
+                      aa[1] = 2;
+                      q = {aa};
+                      return q.size()*100 + q[0]*10 + q[1];
                     endfunction",
     };
-    compare_at_runtime(
+    let cases = cases_of(&[
+        "ends()",
+        "splice(2)",
+        "grow()",
+        "converted()",
+        "allocated()",
+        "associative()",
+    ]);
+    // Verilator 5.054 cannot build the direct associative splice. Its
+    // foreach visits these nonnegative keys in index order (§7.8).
+    let runtime = runtime_module(&dynamic, &cases)
+        .replace("q = {aa};", "foreach (aa[k]) q.push_back(aa[k]);");
+    compare_twin(
         &["verilator"],
         "variable-concatenation",
         "queue and dynamic array concatenations",
         &dynamic,
-        &cases_of(&["ends()", "splice(2)", "grow()", "converted()"]),
+        &cases,
+        &runtime,
     );
 }
 

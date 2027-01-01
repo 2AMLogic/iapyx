@@ -11729,11 +11729,124 @@ fn unpacked_concatenations_join_elements_and_arrays_in_order() {
 }
 
 #[test]
+fn unpacked_concatenations_keep_queue_bounds_in_shared_pattern_entries() {
+    for entry in [
+        "2{1'bx ? {1, 2, 3} : {1, 2, 4}}",
+        "Q: 1'bx ? {1, 2, 3} : {1, 2, 4}",
+        "2{1 ? {1, 2} : a}",
+        "Q: 1 ? {1, 2} : a",
+    ] {
+        let scope = scope_of_sv(&format!(
+            "typedef int Q[$];
+             function automatic int f();
+               int a[$:1];
+               int q[2][$:1] = '{{{entry}}};
+               return 10*q[0].size() + q[1].size();
+             endfunction
+             localparam int P = f();"
+        ));
+        assert_eq!(eval_sv(&scope, "P").to_i128(), Some(22), "{entry}");
+    }
+
+    // A shared item runs once, even when two matching slots keep different
+    // prefixes. Only the shorter queue has two equal conditional arms.
+    for entry in [
+        "2{1'bx ? {src.pop_front(), 2, 3} : {1, 2, 4}}",
+        "Q: 1'bx ? {src.pop_front(), 2, 3} : {1, 2, 4}",
+    ] {
+        for fields in ["int a[$:1]; int b[$:2];", "int b[$:2]; int a[$:1];"] {
+            let scope = scope_of_sv(&format!(
+                "typedef int Q[$];
+                 function automatic int f();
+                   int src[$] = {{1, 9}};
+                   struct {{ {fields} }} s = '{{{entry}}};
+                   return src.size()*100 + s.a.size()*10 + s.b.size();
+                 endfunction"
+            ));
+            assert_eq!(
+                eval_sv(&scope, "f()").to_i128(),
+                Some(120),
+                "{fields} {entry}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unpacked_concatenations_splice_associative_entries_in_key_order() {
+    let scope = scope_of_sv(
+        r#"typedef int map_t[int];
+           function automatic int ordered();
+             int aa[int] = '{default: 8};
+             int empty[int];
+             int q[$];
+             int d[];
+             int a[3];
+             int b[$:1];
+             aa[3] = 1;
+             aa[1] = 2;
+             q = {aa};
+             if (q.size()*100 + q[0]*10 + q[1] != 221) return -1;
+             aa[-1] = 5;
+             a = {aa};
+             q = {q, empty, aa};
+             d = {aa, 7};
+             b = {aa, aa};
+             if (q.size() != 5 || q[2] != 5 || q[4] != 1) return -2;
+             if (d.size() != 4 || d[3] != 7 || b.size() != 2 || b[1] != 2) return -3;
+             if (0) q = {aa};
+             return 100*a[0] + 10*a[1] + a[2];
+           endfunction
+           function automatic int wildcard_keys();
+             int aa[*];
+             int q[$];
+             aa[3] = 1;
+             aa[1] = 2;
+             aa[-8'sd1] = 5;
+             q = {aa};
+             return 100*q[0] + 10*q[1] + q[2];
+           endfunction
+           function automatic int strings();
+             int aa[string];
+             byte q[$];
+             aa["z"] = 257;
+             aa["a"] = 258;
+             q = {aa, aa};
+             return q.size()*100 + q[0]*10 + q[3];
+           endfunction
+           function automatic int whole();
+             map_t aa;
+             map_t q[$];
+             aa[3] = 7;
+             q = {aa, aa};
+             return q.size()*10 + q[1][3];
+           endfunction"#,
+    );
+    for (expression, expected) in [
+        ("ordered()", 521),
+        ("wildcard_keys()", 215),
+        ("strings()", 421),
+        ("whole()", 27),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
 fn unpacked_concatenations_convert_self_determined_items() {
     let scope = scope_of_sv(
         r#"localparam byte B[2] = {4'h6, 4'hf};
            localparam int I[4] = {1'b1 + 1'b1, 8'd200 + 8'd100, 1.5, 2.5};
            localparam int V[2] = {{4'h6, 4'hf}, {2{4'h1}}};
+           localparam int U[2] = {'1, 1'b1};
+           function automatic int unbased();
+             int q[$] = {'1, 1'b1};
+             return q[0]*10 + q[1];
+           endfunction
            function automatic int text();
              string s[$] = {"ab", "c"};
              real r[$];
@@ -11750,6 +11863,9 @@ fn unpacked_concatenations_convert_self_determined_items() {
         ("I[3]", 3),
         ("V[0]", 0x6f),
         ("V[1]", 0x11),
+        ("U[0]", 1),
+        ("U[1]", 1),
+        ("unbased()", 11),
         ("text()", 1),
     ] {
         assert_eq!(
@@ -11771,6 +11887,11 @@ fn unpacked_concatenations_take_their_assignment_context() {
          function automatic int read_row(input row_t a = {5, 6});
            return a[0]*10 + a[1];
          endfunction
+         function automatic int allocated();
+           int a[];
+           a = new[2]({1, 2});
+           return a[0]*10 + a[1];
+         endfunction
          function automatic int choose(input int n);
            int q[$];
            u_t u = tagged row {7, 8};
@@ -11786,6 +11907,7 @@ fn unpacked_concatenations_take_their_assignment_context() {
         ("read_row({1, 2})", 12),
         ("read_row(make(3))", 34),
         ("read_row()", 56),
+        ("allocated()", 12),
         ("read_row(C)", 34),
         ("read_row(D)", 78),
         ("read_row(Rows[1])", 34),
@@ -11804,6 +11926,24 @@ fn unpacked_concatenations_take_their_assignment_context() {
 
 #[test]
 fn unpacked_concatenations_are_checked_without_execution() {
+    for source in ["chandle h;", "chandle h[2];"] {
+        one_error_at(
+            &format!(
+                "function automatic int f();
+                   {source} int q[$]; if (0) q = {{h}}; return 0;
+                 endfunction localparam int P = f();"
+            ),
+            "h",
+            "assignment compatible",
+        );
+    }
+    scope_of_sv(
+        "function automatic int handles();
+           chandle h, a[2], q[$];
+           if (0) q = {h, a};
+           return 0;
+         endfunction localparam int P = handles();",
+    );
     let scope = scope_of_sv(
         "function automatic int f(input int a[2] = {1, 2});
            int q[$] = {a, 3};
@@ -11833,7 +11973,14 @@ fn unpacked_concatenations_diagnose_the_item_or_the_braces() {
             "s",
             "assignment compatible",
         ),
-        ("int a[int]; int q[$] = {a};", "a", "assignment compatible"),
+        ("string a[int]; int q[$] = {a};", "a", "assignment compatible"),
+        ("event h; int q[$] = {h};", "h", "assignment compatible"),
+        ("int a[int]; int q[$] = a;", "a", "target"),
+        (
+            "function automatic int f(); int a[int]; int b[2]; a[0] = 1; b = {a}; return 0; endfunction localparam int P = f();",
+            "{a}",
+            "2 elements",
+        ),
         (
             "localparam int D[] = {1}; localparam int A[3] = {D, 2};",
             "{D, 2}",
@@ -11863,6 +12010,17 @@ fn unpacked_concatenations_diagnose_the_item_or_the_braces() {
 fn unpacked_concatenations_charge_retained_elements_to_the_width_limit() {
     one_error_at(
         "function automatic int f();
+           int aa[int];
+           logic [65535:0] q[$];
+           for (int i = 0; i < 17; i++) aa[i] = i;
+           q = {aa};
+           return q.size();
+         endfunction localparam int P = f();",
+        "{aa}",
+        "the widest a value may be",
+    );
+    one_error_at(
+        "function automatic int f();
            logic [65535:0] w = '0;
            logic [65535:0] q[$] = {w};
            for (int i = 0; i < 5; i++) q = {q, q};
@@ -11877,9 +12035,15 @@ fn unpacked_concatenations_charge_retained_elements_to_the_width_limit() {
            logic [65535:0] q[$:15] = {w};
            for (int i = 0; i < 5; i++) q = {q, q};
            return q.size();
+         endfunction
+         function automatic int shared();
+           logic [65535:0] row[16] = '{default: 1};
+           logic [65535:0] q[2][$:0] = '{2{{row, row}}};
+           return q[0].size() + q[1].size();
          endfunction",
     );
     assert_eq!(eval_sv(&scope, "bounded()").to_i128(), Some(16));
+    assert_eq!(eval_sv(&scope, "shared()").to_i128(), Some(2));
 }
 
 /// IEEE 1800-2017 §10.9.1, §7.10.3. The greatest explicit index sizes a

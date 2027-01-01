@@ -1555,10 +1555,11 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **Rules**
 
-- A fixed-size unpacked array, a dynamic array or a queue as the target of an assignment makes `{...}` an unpacked array concatenation. This includes initializers, parameter overrides, returns, arguments and their defaults, tagged union payloads and nondefault pattern entries (§10.8).
+- A fixed-size unpacked array, a dynamic array or a queue as the target of an assignment makes `{...}` an unpacked array concatenation. This includes initializers, parameter overrides, returns, arguments and their defaults, tagged union payloads and nondefault pattern entries (§10.8). The initializer in `new[n](...)` takes the dynamic array type (§7.5.1).
 - Parentheses, the result arms of `?:` and the alternatives of `min:typ:max` pass the target on. A cast, a pattern's `default` key and the items inside the braces give no array context.
-- Each item is read once at its own width. A value assignable to one element gives one element, including an entire row. An array of compatible elements gives its elements in order. Conversion follows evaluation.
-- An empty list gives zero elements. Queue slices can supply the parts before and after an insertion or deletion. A bounded queue keeps the leading elements that fit (§7.10.3).
+- Each item is read once at its own width. A value assignable to one element gives one element, including an entire row or associative array. An array of compatible elements gives its elements in order. Conversion follows evaluation.
+- An associative source contributes its stored entries in index order (§7.8). A wildcard index orders keys as unsigned. Neither the keys nor a `default` value contribute elements.
+- An empty list gives zero elements. Queue slices can supply the parts before and after an insertion or deletion. A bounded queue keeps the leading elements that fit (§7.10.3). Each conditional arm uses the destination bound before comparison (§11.4.11), even in a replicated or type-keyed pattern entry.
 - An associative target, a replication, an item without a self-determined type, an incompatible item and a wrong count for a fixed-size target are errors. Retained values count against the constant width limit.
 
 **Implemented by**
@@ -1571,6 +1572,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 **Tests**
 
 - `tests/typing_sv.rs::unpacked_concatenations_join_elements_and_arrays_in_order`
+- `tests/typing_sv.rs::unpacked_concatenations_keep_queue_bounds_in_shared_pattern_entries`
+- `tests/typing_sv.rs::unpacked_concatenations_splice_associative_entries_in_key_order`
 - `tests/typing_sv.rs::unpacked_concatenations_convert_self_determined_items`
 - `tests/typing_sv.rs::unpacked_concatenations_take_their_assignment_context`
 - `tests/typing_sv.rs::unpacked_concatenations_are_checked_without_execution`
@@ -4754,6 +4757,19 @@ compares fixed-size arrays in constant expressions and runs the queue
 and dynamic array functions in Verilator at run time. iapyx evaluates
 all of them as constants. Elaboration of a run-time assignment remains
 separate (see [elaboration coverage](elaboration-coverage.md)).
+
+For `{'1, 1'b1}` assigned to either `int A[2]` or `int q[$]`, iapyx gives
+1 and 1. Each item is self-determined (§10.10), so the unbased unsized
+literal is one unsigned bit (§5.7.1) before conversion to `int`. Verilator
+5.054 fills the first element with ones and gives −1 and 1 in both cases.
+The test `unpacked_concatenations_convert_self_determined_items` covers both.
+
+For `int aa[int]` with `aa[3] = 1` and `aa[1] = 2`, `q = {aa}` contributes
+2 then 1 (§7.8, §10.10). Icarus Verilog 13.0 rejects the associative
+declaration. Verilator 5.054 accepts the assignment but the generated
+model fails to compile. The differential test uses
+`foreach (aa[k]) q.push_back(aa[k]);` in Verilator for these nonnegative
+keys and evaluates the direct concatenation in iapyx.
 
 ### Dynamic arrays and queues
 
