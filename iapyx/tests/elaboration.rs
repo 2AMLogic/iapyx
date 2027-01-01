@@ -7540,6 +7540,45 @@ fn assignment_patterns_are_read_in_the_types_of_their_elements() {
 }
 
 #[test]
+fn unpacked_concatenations_initialize_parameters_and_overrides() {
+    let found = systemverilog(
+        r#"module leaf #(parameter int A[3] = {1, 2, 3})();
+  if (A[0] * 100 + A[1] * 10 + A[2] == 123) begin : original wire ok; end
+  if (A[0] * 100 + A[1] * 10 + A[2] == 456) begin : changed wire ok; end
+endmodule
+module top;
+  function automatic int f();
+    int q[$];
+    q = {q, 7};
+    q = {3, q};
+    return q[0] * 10 + q[1];
+  endfunction
+  localparam int P = f();
+  localparam int A[3] = {1, 2, 3};
+  localparam int B[1:0] = ({4, 5});
+  localparam int C[3] = ({A}:{B, 6}:{1, 2, 3});
+  // The predicate's vector concatenation leaves the ordinary array
+  // parameter conversion from int to byte in effect.
+  localparam byte D[3] = {1'b1} ? A : C;
+  if (P == 37 && A[2] == 3 && C[0] == 4 && C[2] == 6 && D[2] == 3)
+    begin : selected wire ok; end
+  leaf d();
+  leaf #(.A({B, 6})) u();
+  leaf #(.A(P == 37 ? {4, 5, 6} : {A})) v();
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for path in [
+        "top.selected.ok",
+        "top.d.original.ok",
+        "top.u.changed.ok",
+        "top.v.changed.ok",
+    ] {
+        object(&found, path);
+    }
+}
+
+#[test]
 fn assignment_patterns_initialize_large_unpacked_parameter_tables() {
     let found = systemverilog(
         r#"module leaf #(parameter logic [255:0] A[4097] = '{default: 3})();
@@ -19928,6 +19967,14 @@ fn a_statement_assignment_whose_value_does_not_fit_its_target_is_reported() {
             Code::Assignment,
             16,
             "an operand of a concatenation shall be integral, and this is a int $ [0:3]",
+        ),
+        (
+            "int a[2];",
+            "a",
+            "{1, 2}",
+            Code::Unsupported,
+            15,
+            "an unpacked array concatenation (IEEE 1800 clause 10, §11.4.1) is not elaborated yet",
         ),
         (
             "int a[2];",

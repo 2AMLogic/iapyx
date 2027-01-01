@@ -29,7 +29,7 @@ use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, Vec
 use crate::typing::declaration::{bind_enum_names, bind_typedef, declares_enum, signing_only};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
-    Context, Evaluated, Evaluator, Options, Spendings, ValueProbe, SELF,
+    Evaluated, Evaluator, Options, PatternOrigin, Spendings, ValueProbe, SELF,
 };
 use crate::typing::expr::{
     contains_call_or, counts_from_last, part_select_operator, position_counts_from_last,
@@ -1515,6 +1515,7 @@ impl<'a> Evaluator<'a> {
                     | SyntaxKind::TASK_ENABLE
                     | SyntaxKind::EXPR_STMT
                     | SyntaxKind::ASSIGN_PATTERN
+                    | SyntaxKind::CONCAT
                     | SyntaxKind::TAGGED_EXPR
                     | SyntaxKind::MEMBER_EXPR
             ) || dotted_method(&node).is_some()
@@ -1794,7 +1795,8 @@ impl<'a> Evaluator<'a> {
         let evaluated = self
             .assignment_pattern(node, Some(ty), want)
             .unwrap_or_else(|| {
-                let evaluated = self.assignment_source(node, Context::of_target(ty), want);
+                let evaluated =
+                    self.assignment_source(node, Some(ty), want, PatternOrigin::Expression);
                 self.only_value(evaluated, node.text_range())
             });
         // A pattern can produce a value without reading every entry (§10.9).
@@ -2928,8 +2930,8 @@ impl Frame<'_> {
                     self.check_expression_type(evaluator, mode, &node, false);
                     continue;
                 }
-                // Check patterns and tagged values in their assignment or
-                // return context, even in an untaken branch (§10.9, §11.9).
+                // Check patterns, concatenations and tagged values in their
+                // assignment or return context, even in an untaken branch.
                 BLOCKING_ASSIGN | INC_DEC_STMT | RETURN_STMT
                     if mode == FrameMode::CheckDeclarations && !takes_its_type(&node) => {}
                 // A void member has no storage. Type the destination without
@@ -6456,10 +6458,11 @@ fn foreach_dimensions(ty: &DataType) -> Vec<Iterated> {
 }
 
 /// Whether `node` writes a value that takes its type from its context, an
-/// assignment pattern or a tagged union expression, which is checked where
-/// its target is known (IEEE 1800-2017 §10.9, §11.9).
+/// assignment pattern, possible array concatenation or tagged union expression,
+/// checked where its target is known (IEEE 1800-2017 §10.9, §10.10, §11.9).
 fn takes_its_type(node: &SyntaxNode) -> bool {
     node.descendant(SyntaxKind::ASSIGN_PATTERN).is_some()
+        || node.descendant(SyntaxKind::CONCAT).is_some()
         || node.descendant(SyntaxKind::TAGGED_EXPR).is_some()
 }
 

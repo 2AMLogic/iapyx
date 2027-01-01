@@ -12,7 +12,7 @@ use super::hierarchy::MAX_ELEMENTS;
 use super::value::Value;
 use crate::design::{Code, Diagnostic, Element, Loc, Section};
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, RealType};
-use crate::typing::{signing_only, writes_type};
+use crate::typing::{signing_only, writes_type, Evaluator};
 
 /// The scope a parameter's type and value are read in. A constant
 /// expression of it is read whole by the typing layer's evaluator over the
@@ -811,9 +811,13 @@ fn evaluate_value(
                 }
             }
         },
-        _ if form == ASSIGN_PATTERN => {
-            // A pattern takes its shape from the declaration, including for
-            // an instance override read in the parent's scope (§10.9).
+        _ if form == ASSIGN_PATTERN
+            || matches!(ty, ResolvedType::Array { .. })
+                && Evaluator::has_array_concatenation(&inner) =>
+        {
+            // A pattern or unpacked concatenation takes its shape from the
+            // declaration, including for an override read in the parent's
+            // scope. Conditional arms and delay corners inherit it (§10.8).
             let target = const_fn::declared_parameter_type(ty);
             plain(cx.expression(node, target.as_ref()).value)
         }

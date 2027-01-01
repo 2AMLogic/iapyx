@@ -666,6 +666,15 @@ impl PatternOrigin {
     }
 }
 
+/// An unpacked array target travels only through the assignment-like
+/// operands of an expression (§10.8). Its elements each have their own
+/// self-determined width (§10.10).
+#[derive(Clone, Copy)]
+pub(super) struct ArrayTarget<'a> {
+    pub ty: &'a DataType,
+    pub origin: PatternOrigin,
+}
+
 /// An assignment pattern or allocation that takes its type from the target.
 enum Top {
     Pattern(ast::AssignPattern),
@@ -935,7 +944,7 @@ impl<'a> Evaluator<'a> {
         let Some(target) = target else {
             return self.eval(expr, SELF, true).value;
         };
-        let result = self.assignment_source(expr, Context::of_target(target), true);
+        let result = self.assignment_source(expr, Some(target), true, origin);
         if result.incompatible_assignment(target, true) {
             self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
             return None;
@@ -944,18 +953,25 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Read the source of an assignment or of an assignment-like context
-    /// (IEEE 1800-2017 §10.8) whose target gives `ctx`. A streaming
+    /// (IEEE 1800-2017 §10.8). An array target makes braces an unpacked
+    /// array concatenation (§10.10). A streaming
     /// concatenation at the top of `expr`, through any parentheses, does not
     /// extend as an integral value does: in a wider target it is
     /// left-justified and filled with zeros on the right (§11.4.14). Any
     /// other expression is read by [`Self::eval`].
-    pub(crate) fn assignment_source(
+    pub(super) fn assignment_source(
         &mut self,
         expr: &SyntaxNode,
-        ctx: Context,
+        target: Option<&DataType>,
         want: bool,
+        origin: PatternOrigin,
     ) -> Evaluated {
-        let mut evaluated = self.with_stream_source(expr, |this| this.eval(expr, ctx, want));
+        let ctx = target.map_or(SELF, Context::of_target);
+        let array = target
+            .filter(|ty| ty.array().is_some())
+            .map(|ty| ArrayTarget { ty, origin });
+        let mut evaluated =
+            self.with_stream_source(expr, |this| this.eval_in(expr, ctx, want, array));
         let Some(target) = ctx.width else {
             return evaluated;
         };
@@ -1034,7 +1050,7 @@ impl<'a> Evaluator<'a> {
         if self.pattern_or_new(expr, Some(target), false).is_some() {
             return;
         }
-        let result = self.assignment_source(expr, Context::of_target(target), false);
+        let result = self.assignment_source(expr, Some(target), false, PatternOrigin::Expression);
         if result.incompatible_assignment(target, false) {
             self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
         }
