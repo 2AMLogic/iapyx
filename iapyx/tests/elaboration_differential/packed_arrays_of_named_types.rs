@@ -266,62 +266,46 @@ fn a_range_after_a_type_name_is_refused_where_the_references_refuse_it() {
 
 /// A packed array is made of types that hold bits (IEEE 1800-2017 §7.4.1): a
 /// range after the name of a `real` or of a `string` is an error where the
-/// type is written, as Icarus Verilog refuses it. Verilator accepts each;
-/// `docs/elaboration-coverage/disagreements/178-a-range-after-a-type-that-holds-no-bits.md`
-/// records it.
+/// type is written, in a declaration, a typedef and the value an instance
+/// gives a type parameter, as both references refuse each.
 #[test]
-fn a_range_after_a_type_that_holds_no_bits_is_refused_as_icarus_refuses_it() {
-    let cases = [
+fn a_range_after_a_type_that_holds_no_bits_is_refused_as_the_references_refuse_it() {
+    let real = "`real` has no bits to sign or to repeat in a dimension";
+    let string = "`string` has no bits to sign or to repeat in a dimension";
+    let icarus = "is not packed";
+    let cases: &[Refused] = &[
         (
             "module top;\n  typedef real r_t;\n  r_t [1:0] x;\nendmodule\n",
             "r_t [1:0] x",
-            "`real` has no bits to sign or to repeat in a dimension",
+            real,
+            icarus,
+            "Unpacked data type 'real' in packed array",
         ),
         (
             // Icarus Verilog reads a typedef where a declaration names it.
             "module top;\n  typedef real r_t;\n  typedef r_t [1:0] rr_t;\n  rr_t x;\nendmodule\n",
             "r_t [1:0] rr_t",
-            "`real` has no bits to sign or to repeat in a dimension",
+            real,
+            icarus,
+            "Unpacked data type 'real' in packed array",
         ),
         (
             "module top;\n  typedef string s_t;\n  s_t [1:0] x;\nendmodule\n",
             "s_t [1:0] x",
-            "`string` has no bits to sign or to repeat in a dimension",
+            string,
+            icarus,
+            "Unpacked data type 'string' in packed array",
         ),
         (
             "module leaf #(parameter type T = logic) ();\n  T x;\nendmodule\nmodule top;\n  \
              typedef real r_t;\n  leaf #(.T(r_t [1:0])) u ();\nendmodule\n",
             "r_t [1:0])",
-            "`real` has no bits to sign or to repeat in a dimension",
+            real,
+            icarus,
+            "Unpacked data type 'real' in packed array",
         ),
     ];
-    let work = Scratch::new("iapyx-elab", "packed-arrays-of-types-that-hold-no-bits");
-    let path = work.path().join("top.sv");
-    let references = references();
-    for (program, at, message) in cases {
-        assert_eq!(
-            errors_without_notes(program, Language::SystemVerilog).unwrap(),
-            [(place(program, at), message.to_owned())],
-            "{program}"
-        );
-        fs::write(&path, program).unwrap();
-        for (simulator, _, version) in &references {
-            let (accepted, stderr) = reference_stderr(
-                simulator,
-                &reference_flags(simulator, Language::SystemVerilog),
-                &path,
-                &work.path().join("top.vvp"),
-            );
-            if *simulator == "iverilog" {
-                assert!(
-                    !accepted && stderr.contains("is not packed"),
-                    "{version}: {program}: {stderr}"
-                );
-            } else {
-                assert!(accepted, "{version}: {program}: {stderr}");
-            }
-        }
-    }
+    all_three_refuse("packed-arrays-of-types-that-hold-no-bits", cases);
 }
 
 /// A packed dimension is a range (IEEE 1800-2017 Annex A.2.5

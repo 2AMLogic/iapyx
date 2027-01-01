@@ -7,8 +7,8 @@
   The name is a typedef or a type parameter of the scope, and the range
   stands before the dimensions of the type it names, with bounds read in
   each instance and each generate block. A range after a `real` or a
-  `string` type is an error, as Icarus Verilog refuses it and Verilator does
-  not, and so is a size in brackets, `word_t [2] x;`, as Verilator refuses it
-  and Icarus Verilog does not. A packed array of a signed type,
+  `string` type is an error, as both references refuse it, and so is a size
+  in brackets, `word_t [2] x;`, as Verilator refuses it and Icarus Verilog
+  does not. A packed array of a signed type,
   `typedef logic signed [3:0] s_t; s_t [1:0] x;`, and a type named through a
   scope are still reported as not elaborated yet.
