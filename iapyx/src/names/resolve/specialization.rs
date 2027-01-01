@@ -443,7 +443,7 @@ impl Builder {
             .element
             .unwrap();
         self.selected_specialization(&member.qualifier, object)
-            .is_some_and(|requested| self.different_specializations(owner, object, &requested, 0))
+            .is_some_and(|requested| self.different_specializations(owner, object, &requested))
     }
 
     fn report_other_specialization(&mut self, at: Use, member: ScopedMember) {
@@ -475,9 +475,8 @@ impl Builder {
         reference: &TypeRef,
         bindings: &[(SymbolId, ClassArgument)],
         scope: ScopeId,
-        depth: usize,
     ) -> Vec<SymbolId> {
-        self.type_parameter_read(reference, bindings, None, scope, depth)
+        self.type_parameter_read(reference, bindings, None, scope, 0)
             .into_iter()
             .collect()
     }
@@ -1428,7 +1427,7 @@ impl Builder {
             .class_parameters(class)
             .into_iter()
             .all(|parameter| self.has_default(parameter) || given.contains(&parameter));
-        complete.then(|| self.substituted_bindings(&arguments, enclosing, 0))
+        complete.then(|| self.substituted_bindings(&arguments, enclosing))
     }
 
     /// The named arguments of a call held at a type parameter. The formal a
@@ -1687,7 +1686,7 @@ impl Builder {
             // A hidden member of a generic class is read in the accessing
             // specialization alone (§8.25).
             return (self.in_generic_class(self.elements[owner].scope)
-                && self.different_specializations(owner, enclosing, given, 0))
+                && self.different_specializations(owner, enclosing, given))
             .then(|| {
                 format!(
                     "`{}` is `{qualifier}` in the class `{}`, and this access selects a different specialization ({})",
@@ -1709,7 +1708,7 @@ impl Builder {
         target: &ConstructorTarget,
         enclosing: &ClassBindings,
     ) -> Option<String> {
-        let mut bindings = self.substituted_bindings(&target.bindings, enclosing, 0);
+        let mut bindings = self.substituted_bindings(&target.bindings, enclosing);
         bindings.extend_from_slice(enclosing);
         // The class the specialization gives shall not be abstract either
         // (§8.21, §8.26.5).
@@ -1726,7 +1725,7 @@ impl Builder {
         if self.may_read(&read_in, class, qualifier) {
             let given = self.specialization_bindings(class, &given, enclosing);
             return (self.in_generic_class(scope)
-                && self.different_specializations(class, enclosing, &given, 0))
+                && self.different_specializations(class, enclosing, &given))
             .then(|| {
                 format!(
                     "`new` is `{qualifier}` in the class `{}`, and this access selects a different specialization (new)",
@@ -2450,7 +2449,7 @@ impl Builder {
         path: &HandlePath,
         object: &[(SymbolId, ClassArgument)],
     ) -> Option<ClassBindings> {
-        let mut enclosing = self.substituted_bindings(&path.arguments, object, 0);
+        let mut enclosing = self.substituted_bindings(&path.arguments, object);
         enclosing.extend_from_slice(object);
         for handle in &path.handles {
             let Some(reference) = self.named_types.get(handle) else {
@@ -2552,9 +2551,8 @@ impl Builder {
         class: ElementId,
         left: &[(SymbolId, ClassArgument)],
         right: &[(SymbolId, ClassArgument)],
-        depth: usize,
     ) -> bool {
-        self.compare_specializations(class, left, right, depth) == TypeRelation::Different
+        self.compare_specializations(class, left, right, 0) == TypeRelation::Different
     }
 
     pub(super) fn compare_specializations(
@@ -2842,9 +2840,8 @@ impl Builder {
         &self,
         bindings: &[(SymbolId, ClassArgument)],
         enclosing: &[(SymbolId, ClassArgument)],
-        depth: usize,
     ) -> ClassBindings {
-        self.substitute_bindings(bindings, enclosing, depth, Substitution::Concrete)
+        self.substitute_bindings(bindings, enclosing, 0, Substitution::Concrete)
     }
 
     pub(super) fn substitute_bindings(

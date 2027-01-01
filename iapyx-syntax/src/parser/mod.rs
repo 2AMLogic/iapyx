@@ -3552,7 +3552,7 @@ impl<'s> Parser<'s> {
             } else {
                 break;
             }
-            if !self.at(DOT) || self.at_named_param(0) {
+            if !self.at(DOT) || self.at_named_param() {
                 break;
             }
             self.bump();
@@ -3563,7 +3563,7 @@ impl<'s> Parser<'s> {
     /// The `named_parameter_assignment { , named_parameter_assignment }` of
     /// a use clause (IEEE 1800 §A.1.5): `.name([value])`.
     fn config_named_params(&mut self) {
-        if !self.at_named_param(0) {
+        if !self.at_named_param() {
             return;
         }
         let list = self.start(CONFIG_PARAM_LIST);
@@ -3600,12 +3600,10 @@ impl<'s> Parser<'s> {
         self.complete(list);
     }
 
-    /// Whether a `.` at `dot`, an identifier after it and a `(` after that
-    /// stand at the current token: a named parameter assignment begins.
-    fn at_named_param(&self, dot: usize) -> bool {
-        self.nth(dot) == DOT
-            && matches!(self.nth(dot + 1), IDENT | ESCAPED_IDENT)
-            && self.nth(dot + 2) == LPAREN
+    /// Whether a `.`, an identifier after it and a `(` after that stand at
+    /// the current token: a named parameter assignment begins.
+    fn at_named_param(&self) -> bool {
+        self.at(DOT) && matches!(self.nth(1), IDENT | ESCAPED_IDENT) && self.nth(2) == LPAREN
     }
 
     /// `[library .] cell` in a configuration, with `*` and `.` as a path.

@@ -10867,7 +10867,7 @@ impl Builder {
             array_type
                 .into_iter()
                 .chain(key_type)
-                .flat_map(|ty| self.type_parameters_read(ty, bindings, scope, 0))
+                .flat_map(|ty| self.type_parameters_read(ty, bindings, scope))
                 .collect::<Vec<_>>()
         };
         let mut parameters = parameters_read(&receiver.bindings, scope);
@@ -10879,11 +10879,11 @@ impl Builder {
             // through the handle it was matched through, if one forwards them.
             if let Some(path) = &value.qualifier {
                 let owner = self.symbols[declaration].scope;
-                parameters = self.type_parameters_read(key, &[], owner, 0);
+                parameters = self.type_parameters_read(key, &[], owner);
                 qualified = Some(path.clone());
             } else {
                 let key = self.substitute_type(key, &value.bindings, 0, Substitution::Forwarding);
-                parameters = self.type_parameters_read(&key, &receiver.bindings, scope, 0);
+                parameters = self.type_parameters_read(&key, &receiver.bindings, scope);
             }
         } else if let Some(path) = &receiver.qualifier {
             let types = array_type.into_iter().chain(key_type);
@@ -10975,7 +10975,7 @@ impl Builder {
         let owner = self.symbols[symbol].scope;
         declared
             .into_iter()
-            .any(|ty| !self.type_parameters_read(ty, &[], owner, 0).is_empty())
+            .any(|ty| !self.type_parameters_read(ty, &[], owner).is_empty())
             && self.path_forwards_type(path, scope)
     }
 
@@ -10998,10 +10998,7 @@ impl Builder {
         let mut types: Vec<_> = types.collect();
         let mut aliases = BTreeSet::new();
         while let Some(reference) = types.pop() {
-            if !self
-                .type_parameters_read(reference, &[], scope, 0)
-                .is_empty()
-            {
+            if !self.type_parameters_read(reference, &[], scope).is_empty() {
                 return true;
             }
             if let Some(alias) = reference.symbol().filter(|&symbol| {
@@ -11301,7 +11298,7 @@ impl Builder {
             // A type parameter of the enclosing class is known only once
             // the specializations used by the design are known (§8.25).
             let reader = if self
-                .type_parameters_read(reference, &bindings, scope, 0)
+                .type_parameters_read(reference, &bindings, scope)
                 .is_empty()
             {
                 // The class is known here, and an abstract one is not
@@ -11488,7 +11485,7 @@ impl Builder {
         scope: ScopeId,
     ) -> Option<SymbolId> {
         if !self
-            .type_parameters_read(reference, bindings, scope, 0)
+            .type_parameters_read(reference, bindings, scope)
             .is_empty()
         {
             return None;
@@ -15123,7 +15120,7 @@ impl Builder {
                     && self.wildcard_uses.is_none()
                     && self.named_types.get(&symbol).is_some_and(|reference| {
                         !self
-                            .type_parameters_read(reference, &bindings, read_in.scope, 0)
+                            .type_parameters_read(reference, &bindings, read_in.scope)
                             .is_empty()
                     });
                 if !deferred {
@@ -15261,7 +15258,7 @@ impl Builder {
                         // e.g. U::Nested#(U)::T. Read it at the same use site.
                         if let Some(enclosing) = enclosing {
                             scope_arguments =
-                                self.substituted_bindings(&scope_arguments, enclosing, 0);
+                                self.substituted_bindings(&scope_arguments, enclosing);
                         }
                         qualifier
                     };
@@ -15660,7 +15657,7 @@ impl Builder {
         };
         let reads = self.named_types.get(&symbol).is_some_and(|reference| {
             !self
-                .type_parameters_read(reference, bindings, scope, 0)
+                .type_parameters_read(reference, bindings, scope)
                 .is_empty()
         });
         if reads {
@@ -20098,11 +20095,11 @@ impl Builder {
                     let owner = root
                         .symbol()
                         .map_or(written_in, |id| self.symbols[id].scope);
-                    (Some(path), self.type_parameters_read(root, &[], owner, 0))
+                    (Some(path), self.type_parameters_read(root, &[], owner))
                 }
                 None => (
                     None,
-                    self.type_parameters_read(reference, bindings, written_in, 0),
+                    self.type_parameters_read(reference, bindings, written_in),
                 ),
             };
             held = !parameters.is_empty();
@@ -20494,7 +20491,7 @@ impl Builder {
             || source.qualifier.is_some()
             || self.pattern_root_type(source).is_some_and(|ty| {
                 let ty = self.substitute_type(ty, &source.bindings, 0, Substitution::Forwarding);
-                !self.type_parameters_read(&ty, &[], scope, 0).is_empty()
+                !self.type_parameters_read(&ty, &[], scope).is_empty()
             });
         if dependent {
             let mut value = source.clone();
