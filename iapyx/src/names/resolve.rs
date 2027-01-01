@@ -1368,7 +1368,7 @@ fn dimension_bounds(
         return None;
     }
     let mut bounds = ast::exprs(dimension);
-    let left = plan.constant(scope, &bounds.next()?)?;
+    let left = index_bound(plan, scope, &bounds.next()?)?;
     let Some(right) = bounds.next() else {
         return Some((left, None));
     };
@@ -1379,8 +1379,19 @@ fn dimension_bounds(
     if !range {
         return None;
     }
-    let right = plan.constant(scope, &right)?;
+    let right = index_bound(plan, scope, &right)?;
     Some((left, Some(right)))
+}
+
+/// The index a bound of an unpacked dimension reads as, under the rule the
+/// plan and elaboration share ([`crate::elab::plan::element_index`]), so
+/// that the resolver counts the elements the design will have.
+fn index_bound(
+    plan: &crate::elab::plan::Plan,
+    scope: crate::elab::plan::ScopeId,
+    bound: &SyntaxNode,
+) -> Option<i128> {
+    crate::elab::plan::element_index(bound, plan.constant(scope, bound)).map(i128::from)
 }
 
 /// The size of an unpacked dimension of a fixed-size array, `[size]` or

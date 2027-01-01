@@ -3843,6 +3843,41 @@ fn an_instance_array_declared_in_a_generate_loop_is_compared_with_its_own_sizes(
 }
 
 #[test]
+fn an_instance_array_bound_is_read_as_a_hierarchical_index_reads_it() {
+    // The declaration, an interface connection and a hierarchical name read
+    // a directly written wide decimal alike (§23.3.2, §23.6), so the second
+    // dimension below has two elements, not 4294967296, and the element the
+    // design gives that index answers to its own index.
+    let design = resolve(concat!(
+        "interface bus; endinterface\n",
+        "module leaf(bus p); endmodule\n",
+        "module top; bus a[2][2147483648:2147483647](); leaf u[2][2](a); endmodule\n",
+    ));
+    clean(&design);
+    let design = resolve(concat!(
+        "module leaf; wire w; endmodule\n",
+        "module top; leaf u[1:0][4294967298:4294967298]();\n",
+        "initial $display(u[1][64'd4294967298].w); endmodule\n",
+    ));
+    clean(&design);
+    // The element of the ordinary 32-bit reading of that bound is none.
+    one_error(
+        &resolve(concat!(
+            "module leaf; wire w; endmodule\n",
+            "module top; leaf u[1:0][4294967298:4294967298]();\n",
+            "initial $display(u[1][2].w); endmodule\n",
+        )),
+        &[selects_nothing(
+            "2",
+            "instance array `u`",
+            "its elements are indexed 4294967298",
+            "u[1][2].w",
+        )
+        .as_str()],
+    );
+}
+
+#[test]
 fn an_index_of_a_loop_generate_block_out_of_range_is_reported_at_the_index() {
     // "The index values in this array are the values assumed by the genvar
     // during elaboration" (§27.4), which need not be contiguous.

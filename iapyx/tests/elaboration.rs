@@ -52111,3 +52111,43 @@ fn bounds_defparams_and_hierarchical_names_read_one_wide_index_alike() {
     ));
     assert!(found.has_errors(), "{}", found.render());
 }
+
+#[test]
+fn an_instance_array_bound_outside_the_design_index_range_is_reported() {
+    // A declaration, a defparam and a hierarchical name reach an element by
+    // the same signed 64-bit index, so the largest of them elaborates and a
+    // bound beyond them is reported where it is written rather than leaving
+    // an element no name can reach.
+    let found = systemverilog(
+        "module leaf; parameter P = 0; endmodule\n\
+         module top; leaf u[0:0][9223372036854775807:9223372036854775807]();\n\
+           defparam u[0][9223372036854775807].P = 5;\n\
+           initial $display(u[0][9223372036854775807].P);\n\
+         endmodule\n",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        parameter_value(&found, "top.u[0][9223372036854775807].P"),
+        Const::int(5, 32, true)
+    );
+    let found = systemverilog(
+        "module leaf; parameter P = 0; endmodule\n\
+         module top; leaf u[0:0][64'h8000000000000000:64'h8000000000000000]();\n\
+           defparam u[0][64'h8000000000000000].P = 7;\n\
+           initial $display(u[0][64'h8000000000000000].P);\n\
+         endmodule\n",
+    );
+    let report = found.render();
+    assert!(found.has_errors(), "{report}");
+    assert!(
+        report.contains(
+            "an instance array whose bound 9223372036854775808 is outside the indices of an \
+             elaborated design"
+        ),
+        "{report}"
+    );
+    assert!(
+        report.contains("an index 9223372036854775808 of a defparam target that is outside"),
+        "{report}"
+    );
+}

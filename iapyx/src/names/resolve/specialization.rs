@@ -2214,7 +2214,8 @@ impl Builder {
                     symbol(scope) != symbol(plan_scope)
                 });
         if !local {
-            return plan.constant(reference, index);
+            return crate::elab::plan::element_index(index, plan.constant(reference, index))
+                .map(i128::from);
         }
         let bindings =
             self.plan_parameter_bindings(plan, plan_scope, reference, &mut HashMap::new());
@@ -2227,7 +2228,8 @@ impl Builder {
         };
         let mut diagnostics = Diagnostics::new();
         let value = Evaluator::new(&reader, &mut diagnostics).evaluate(index, None)?;
-        diagnostics.is_empty().then(|| value.to_i128()).flatten()
+        let evaluated = diagnostics.is_empty().then(|| value.to_i128()).flatten();
+        crate::elab::plan::element_index(index, evaluated).map(i128::from)
     }
 
     /// The bindings of `previous` that `bindings` gives the same thing.

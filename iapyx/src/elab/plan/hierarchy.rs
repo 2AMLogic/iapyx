@@ -224,6 +224,14 @@ struct Extent {
     left: i128,
 }
 
+/// What an index of an instance array reads as: an element's index, a known
+/// integer no element can answer to, or no constant integer at all.
+enum IndexRead {
+    Index(i64),
+    Unaddressable(i128),
+    Unknown,
+}
+
 /// What an instantiation names: a definition, or a gate type.
 struct Target<'a> {
     definition: Option<usize>,
@@ -2558,27 +2566,46 @@ impl Builder {
                 return None;
             }
         };
-        let (first, first_index) = self.index_value(design, scope, &first);
-        let second = second.map(|bound| self.index_value(design, scope, &bound));
+        let (first_value, first_index) = self.index_value(design, scope, &first);
+        let second = second.map(|bound| (bound.clone(), self.index_value(design, scope, &bound)));
+        // A bound no element can answer to is reported where it is written.
+        for (bound, read) in [(&first, &first_index)]
+            .into_iter()
+            .chain(second.iter().map(|(bound, (_, read))| (bound, read)))
+        {
+            if let IndexRead::Unaddressable(number) = read {
+                self.report(
+                    bound,
+                    file,
+                    format!(
+                        "an instance array whose bound {number} is outside the indices of an \
+                         elaborated design, which are the signed 64-bit integers"
+                    ),
+                );
+                return None;
+            }
+        }
         let extent = match second {
-            Some((second, second_index)) => match (first_index, second_index) {
-                (Some(left), Some(right)) => Some(Extent {
-                    low: left.min(right),
-                    high: left.max(right),
-                    left,
+            Some((_, (second_value, second_index))) => match (first_index, second_index) {
+                (IndexRead::Index(left), IndexRead::Index(right)) => Some(Extent {
+                    low: i128::from(left.min(right)),
+                    high: i128::from(left.max(right)),
+                    left: i128::from(left),
                 }),
-                _ if matches!(first, Value::Error) || matches!(second, Value::Error) => {
+                _ if matches!(first_value, Value::Error)
+                    || matches!(second_value, Value::Error) =>
+                {
                     return None
                 }
                 _ => None,
             },
             None => match first_index {
-                Some(size) if size > 0 => Some(Extent {
+                IndexRead::Index(size) if size > 0 => Some(Extent {
                     low: 0,
-                    high: size - 1,
+                    high: i128::from(size) - 1,
                     left: 0,
                 }),
-                Some(_) => {
+                IndexRead::Index(_) => {
                     self.report(
                         array,
                         file,
@@ -2586,8 +2613,9 @@ impl Builder {
                     );
                     return None;
                 }
-                None if matches!(first, Value::Error) => return None,
-                None => None,
+                IndexRead::Unaddressable(_) => return None,
+                IndexRead::Unknown if matches!(first_value, Value::Error) => return None,
+                IndexRead::Unknown => None,
             },
         };
         if extent.is_none() {
@@ -2601,15 +2629,15 @@ impl Builder {
     }
 
     /// The value of a bound of an instance array or of an index of a
-    /// `defparam` target, and the integer it reads as. A decimal integer
-    /// written alone keeps its magnitude, as an index of a hierarchical
-    /// name does, so that all three name the same element.
+    /// `defparam` target, and the index it reads as under the rule every
+    /// path shares ([`super::element_index`]), so that the declaration, a
+    /// `defparam` and a hierarchical name all reach the same element.
     fn index_value(
         &mut self,
         design: &super::Plan,
         scope: ScopeId,
         expr: &SyntaxNode,
-    ) -> (Value, Option<i128>) {
+    ) -> (Value, IndexRead) {
         let mut cx = Context {
             builder: self,
             design,
@@ -2617,10 +2645,16 @@ impl Builder {
             in_specparam: false,
         };
         let value = cx.expression(expr, None).value;
-        let index = crate::typing::literal::decimal_index(expr)
-            .map(i128::from)
-            .or_else(|| value.to_i128());
-        (value, index)
+        let evaluated = value.to_i128();
+        let read = match super::element_index(expr, evaluated) {
+            Some(index) => IndexRead::Index(index),
+            // A known integer outside the range no element can answer to.
+            None => match evaluated {
+                Some(number) => IndexRead::Unaddressable(number),
+                None => IndexRead::Unknown,
+            },
+        };
+        (value, read)
     }
 
     fn one_instance(
@@ -2706,8 +2740,20 @@ impl Builder {
                     };
                     let (value, read) = self.index_value(design, scope, index);
                     match read {
-                        Some(value) => current.indices.push(value),
-                        None => {
+                        IndexRead::Index(index) => current.indices.push(i128::from(index)),
+                        IndexRead::Unaddressable(number) => {
+                            self.diagnostics.push(Diagnostic::error(
+                                Code::Parameter,
+                                loc(file, index.text_range()),
+                                format!(
+                                    "an index {number} of a defparam target that is outside the \
+                                     indices of an elaborated design, which are the signed 64-bit \
+                                     integers"
+                                ),
+                            ));
+                            return None;
+                        }
+                        IndexRead::Unknown => {
                             if !matches!(value, Value::Error) {
                                 self.diagnostics.push(Diagnostic::error(
                                     Code::Parameter,

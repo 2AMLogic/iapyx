@@ -36,6 +36,26 @@ use crate::design::{Code, Diagnostic, Loc, Scale, Section, Severity, TimeScale};
 #[cfg(test)]
 use crate::design::{path_segments, PathSegment};
 
+/// The index that a bound of an instance array, an index of a `defparam`
+/// target or an index in a hierarchical name reads `expr` as, where
+/// `evaluated` is the integer ordinary expression sizing gives it. Every
+/// path that names an element of an instance array uses this one rule, so
+/// that one index names one element: a directly written wide decimal keeps
+/// its magnitude ([`crate::typing::literal::decimal_index`]), and an
+/// elaborated design gives an element only an index of the signed 64-bit
+/// range that a range bound and a hierarchical select read (IEEE 1800
+/// §23.3.2, §23.6). `None` for an expression that is no such index; the
+/// plan reports a bound outside the range where it is written.
+pub(crate) fn element_index(
+    expr: &iapyx_syntax::SyntaxNode,
+    evaluated: Option<i128>,
+) -> Option<i64> {
+    match crate::typing::literal::decimal_index(expr) {
+        Some(index) => Some(index),
+        None => i64::try_from(evaluated?).ok(),
+    }
+}
+
 /// Which kind of definition a scope is an instance of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DefinitionKind {
