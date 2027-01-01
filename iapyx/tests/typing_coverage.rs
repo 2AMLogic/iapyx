@@ -6,7 +6,8 @@
 //! something names a function of the crate and a test that shows it, the
 //! totals under the table agree with its rows, and every construct a row
 //! lists as not done, in the block under the table, is reported as
-//! unsupported where it is written.
+//! unsupported where it is written, or, where the parser does not read it
+//! yet, as a syntax error there.
 
 mod common;
 
@@ -113,16 +114,6 @@ const PROBES: &[Probe] = &[
     },
     Probe {
         section: "§10.9",
-        construct: "union",
-        source: "typedef union { int a; bit b; } u_t; localparam u_t U = '{1, 0};",
-    },
-    Probe {
-        section: "§10.9",
-        construct: "no type from its context",
-        source: "localparam P = '{1, 2};",
-    },
-    Probe {
-        section: "§10.9",
         construct: "concatenation as a target",
         source: "function automatic int f(); shortint a, b; int d; int c[2] = '{1, 2}; \
                  '{{a, b}, d} = c; return d; endfunction localparam P = f();",
@@ -196,6 +187,27 @@ const PROBES: &[Probe] = &[
 /// the `#( ... )` and the `( ... )` of a module whose body is empty. No row
 /// lists one at present.
 const HEADER_PROBES: &[Probe] = &[];
+
+/// A construct a row lists as not done that the parser does not read yet:
+/// the body of a module it is written in is a syntax error inside the
+/// probe, so nothing of the construct reaches the typing layer, which has
+/// no diagnostic of its own to give. The probe fails when the parser reads
+/// the construct: the row then says what the typing layer makes of it. No
+/// row lists one at present: the parser reads an assignment pattern as the
+/// target of an assignment, the one construct this list held, and §10.9
+/// says what the typing layer makes of it.
+const UNPARSED_PROBES: &[Probe] = &[];
+
+/// Where a probe stands, and so how it is read.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    /// In the body of a module, which parses.
+    Body,
+    /// In the header of a module whose body is empty, which parses.
+    Header,
+    /// In the body of a module, which does not parse.
+    Unparsed,
+}
 
 #[test]
 fn every_row_of_the_coverage_table_names_what_reads_it_and_a_test_that_shows_it() {
@@ -296,14 +308,15 @@ fn every_construct_a_row_lists_as_not_done_is_reported_where_it_is_written() {
     let probes = || {
         PROBES
             .iter()
-            .map(|probe| (probe, false))
-            .chain(HEADER_PROBES.iter().map(|probe| (probe, true)))
+            .map(|probe| (probe, Place::Body))
+            .chain(HEADER_PROBES.iter().map(|probe| (probe, Place::Header)))
+            .chain(UNPARSED_PROBES.iter().map(|probe| (probe, Place::Unparsed)))
     };
     for row in &table.rows {
         let (section, status, not_done) = (row[1].as_str(), row[3].as_str(), row[4].as_str());
         let constructs = code_spans(not_done);
         for construct in &constructs {
-            let Some((probe, in_header)) = probes()
+            let Some((probe, place)) = probes()
                 .find(|(probe, _)| probe.section == section && probe.construct == *construct)
             else {
                 problems.push(format!("{section}: `{construct}` has no probe"));
@@ -314,18 +327,26 @@ fn every_construct_a_row_lists_as_not_done_is_reported_where_it_is_written() {
                 problems.push(format!("{section}: a row that is done lists `{construct}`"));
                 continue;
             }
-            let reported = if in_header {
-                unsupported_of_header(probe.source)
-            } else {
-                unsupported_of(probe.source)
+            let in_header = place == Place::Header;
+            let reported = match place {
+                Place::Header => unsupported_of_header(probe.source),
+                Place::Body => unsupported_of(probe.source),
+                Place::Unparsed => syntax_error_of(probe.source),
             };
-            let Some(place) = reported else {
+            let Some(reported) = reported else {
                 // A header probe is read by `unsupported_of_header` alone:
                 // the reader of a body does not parse a `#( ... )` list.
-                let messages = if in_header {
-                    "the header reports no unsupported construct".to_owned()
-                } else {
-                    format!("{:?}", diagnostics_of(probe.source).messages())
+                let messages = match place {
+                    Place::Header => "the header reports no unsupported construct".to_owned(),
+                    Place::Body => format!("{:?}", diagnostics_of(probe.source).messages()),
+                    Place::Unparsed => {
+                        problems.push(format!(
+                            "{section}: the parser reads `{construct}` now: `{}` parses, and \
+                             the row says what the typing layer makes of it",
+                            probe.source
+                        ));
+                        continue;
+                    }
                 };
                 problems.push(format!(
                     "{section}: `{construct}` is not reported as unsupported: `{}` {messages}",
@@ -341,8 +362,8 @@ fn every_construct_a_row_lists_as_not_done_is_reported_where_it_is_written() {
             let body = source
                 .find(probe.source)
                 .expect("the probe is in the module");
-            let start = place.start.as_usize();
-            let end = place.end.as_usize();
+            let start = reported.start.as_usize();
+            let end = reported.end.as_usize();
             if start < body || end > body + probe.source.len() {
                 problems.push(format!(
                     "{section}: `{construct}` is reported at {start}..{end}, outside its probe"
@@ -390,6 +411,17 @@ fn diagnostics_of(source: &str) -> Diagnostics {
         scope.add_item(&item, &mut diagnostics);
     }
     diagnostics
+}
+
+/// The range of the first syntax error of a module body the parser does
+/// not read, and `None` for one it reads.
+fn syntax_error_of(source: &str) -> Option<iapyx_syntax::TextRange> {
+    Language::SystemVerilog
+        .parse(&format!("module m;\n{source}\nendmodule\n"))
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.severity == iapyx_syntax::Severity::Error)
+        .map(|diagnostic| diagnostic.range)
 }
 
 /// The range of the first construct a module body reports as unsupported.
