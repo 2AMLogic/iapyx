@@ -212,19 +212,16 @@ impl Elaborator<'_> {
     /// What a cast converts to, in the scope the cast stands in. `None`
     /// where the reading reported why there is none.
     fn cast_target(&mut self, ctx: Ctx, cast: &ast::CastExpr, loc: Loc) -> Option<CastTarget> {
-        let site = plan::Site {
-            reference: Some(loc),
-            in_specparam: true,
-            declaration: &|name| self.procedural_declaration(ctx, name, loc),
-        };
         let lowered = self.lowered();
-        let read = plan::query_expression_resolved(
-            self.hierarchy,
-            ctx.plan_scope,
-            site,
-            lowered,
-            |evaluator| evaluator.written_cast(cast).ok(),
-        );
+        let read = self.with_procedural_site(ctx, loc, |site| {
+            plan::query_expression_resolved(
+                self.hierarchy,
+                ctx.plan_scope,
+                site,
+                lowered,
+                |evaluator| evaluator.written_cast(cast).ok(),
+            )
+        });
         let written = match read {
             Ok(written) => written?,
             Err(problems) => {
@@ -730,17 +727,9 @@ impl Elaborator<'_> {
             return Some(value);
         }
         let loc = self.loc(node);
-        plan::expression_resolved(
-            self.hierarchy,
-            ctx.plan_scope,
-            node,
-            None,
-            plan::Site {
-                reference: Some(loc),
-                in_specparam: true,
-                declaration: &|name| self.procedural_declaration(ctx, name, loc),
-            },
-        )
+        self.with_procedural_site(ctx, loc, |site| {
+            plan::expression_resolved(self.hierarchy, ctx.plan_scope, node, None, site)
+        })
         .value
         .to_i128()
     }
@@ -1425,24 +1414,21 @@ impl Elaborator<'_> {
             );
             return;
         }
-        let site = plan::Site {
-            reference: Some(loc),
-            in_specparam: true,
-            declaration: &|name| self.procedural_declaration(ctx, name, loc),
-        };
         let lowered = self.lowered();
         let mut depth_limited = false;
-        let queried = plan::query_expression_resolved(
-            self.hierarchy,
-            ctx.plan_scope,
-            site,
-            lowered,
-            |evaluator| {
-                let ty = evaluator.type_of(value);
-                depth_limited = evaluator.depth_limited();
-                ty
-            },
-        );
+        let queried = self.with_procedural_site(ctx, loc, |site| {
+            plan::query_expression_resolved(
+                self.hierarchy,
+                ctx.plan_scope,
+                site,
+                lowered,
+                |evaluator| {
+                    let ty = evaluator.type_of(value);
+                    depth_limited = evaluator.depth_limited();
+                    ty
+                },
+            )
+        });
         // Lowering reads a long chain of operators iteratively (§11.3.2),
         // and the evaluator stops at its depth limit. The operands of a
         // net's value are then typed one by one, so that the limit alone
@@ -1576,21 +1562,18 @@ impl Elaborator<'_> {
             pending[from..].reverse();
         }
         let locs: Vec<Loc> = operands.iter().map(|(node, _)| self.loc(node)).collect();
-        let site = plan::Site {
-            reference: Some(loc),
-            in_specparam: true,
-            declaration: &|name| self.procedural_declaration(ctx, name, loc),
-        };
         let mut types = Vec::new();
-        let queried = plan::query_expression_resolved(
-            self.hierarchy,
-            ctx.plan_scope,
-            site,
-            self.lowered(),
-            |evaluator| {
-                types.extend(operands.iter().map(|(node, _)| evaluator.type_of(node)));
-            },
-        );
+        let queried = self.with_procedural_site(ctx, loc, |site| {
+            plan::query_expression_resolved(
+                self.hierarchy,
+                ctx.plan_scope,
+                site,
+                self.lowered(),
+                |evaluator| {
+                    types.extend(operands.iter().map(|(node, _)| evaluator.type_of(node)));
+                },
+            )
+        });
         if let Err(found) = &queried {
             self.report_in_value(loc, found);
         }

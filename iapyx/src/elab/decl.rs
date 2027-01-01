@@ -1557,8 +1557,24 @@ impl Elaborator<'_> {
         }
     }
 
+    /// Hands `read` the site of a procedural expression standing at `loc`:
+    /// source order is enforced there, a specparam may be read, and a name
+    /// of a procedural scope is the declaration visible at `loc`.
+    pub(super) fn with_procedural_site<T>(
+        &self,
+        ctx: Ctx,
+        loc: Loc,
+        read: impl FnOnce(super::plan::Site<'_>) -> T,
+    ) -> T {
+        read(super::plan::Site {
+            reference: Some(loc),
+            in_specparam: true,
+            declaration: &|name| self.procedural_declaration(ctx, name, loc),
+        })
+    }
+
     /// The declaration visible to the typing evaluator at a procedural use site.
-    pub(super) fn procedural_declaration(
+    fn procedural_declaration(
         &self,
         ctx: Ctx,
         name: &str,
