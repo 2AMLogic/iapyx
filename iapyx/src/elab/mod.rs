@@ -726,7 +726,7 @@ impl Elaborator<'_> {
     /// Lists what the text defines: its modules, and every other
     /// description and compilation-unit item, which it reports.
     fn add_gates(&mut self) {
-        for kind in GATES {
+        for &kind in GateKind::ALL {
             let name = kind.name().to_owned();
             let def = self.builder.add_def(Def {
                 name: name.clone(),
@@ -2619,36 +2619,6 @@ fn port_initializer_message(
         },
     }
 }
-
-/// Every gate and switch type of the language.
-const GATES: [GateKind; 26] = [
-    GateKind::And,
-    GateKind::Nand,
-    GateKind::Or,
-    GateKind::Nor,
-    GateKind::Xor,
-    GateKind::Xnor,
-    GateKind::Buf,
-    GateKind::Not,
-    GateKind::Bufif0,
-    GateKind::Bufif1,
-    GateKind::Notif0,
-    GateKind::Notif1,
-    GateKind::Nmos,
-    GateKind::Pmos,
-    GateKind::Cmos,
-    GateKind::Rnmos,
-    GateKind::Rpmos,
-    GateKind::Rcmos,
-    GateKind::Tran,
-    GateKind::Tranif0,
-    GateKind::Tranif1,
-    GateKind::Rtran,
-    GateKind::Rtranif0,
-    GateKind::Rtranif1,
-    GateKind::Pullup,
-    GateKind::Pulldown,
-];
 
 /// What a port of a module header writes where it is not a declaration
 /// (IEEE 1800-2017 §23.2.2, A.2.1.2).

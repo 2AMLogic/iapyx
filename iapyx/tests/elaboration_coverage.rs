@@ -13,7 +13,7 @@ use common::{
     code_tables, coverage_table, crate_dir, defines_function, escaped_cells, is_separator_row,
     read, repo_root, says_nothing, unfenced,
 };
-use iapyx::design::{Code, ProcessKind, Section, Severity, SourceUnit};
+use iapyx::design::{Code, DefKind, GateKind, ProcessKind, Section, Severity, SourceUnit};
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_syntax::Language;
 use std::collections::BTreeMap;
@@ -1119,5 +1119,110 @@ fn an_attribute_instance_is_read_after_an_operator_and_rejected_before_an_operan
             );
             assert_eq!(bodies(&found), [kept], "{language:?}:\n{}", found.render());
         }
+    }
+}
+
+/// Every gate and switch type by its keyword (IEEE 1364-2005 clause 7; IEEE
+/// 1800 clause 28), in the order a design defines them, which is the order
+/// the `gates` probe instantiates them in. It is written out here and read
+/// from no list of the crate, so a type the crate leaves out, repeats, moves
+/// or spells another way is one the tests below disagree with.
+const GATE_KEYWORDS: [(&str, GateKind); 26] = [
+    ("and", GateKind::And),
+    ("nand", GateKind::Nand),
+    ("or", GateKind::Or),
+    ("nor", GateKind::Nor),
+    ("xor", GateKind::Xor),
+    ("xnor", GateKind::Xnor),
+    ("buf", GateKind::Buf),
+    ("not", GateKind::Not),
+    ("bufif0", GateKind::Bufif0),
+    ("bufif1", GateKind::Bufif1),
+    ("notif0", GateKind::Notif0),
+    ("notif1", GateKind::Notif1),
+    ("nmos", GateKind::Nmos),
+    ("pmos", GateKind::Pmos),
+    ("cmos", GateKind::Cmos),
+    ("rnmos", GateKind::Rnmos),
+    ("rpmos", GateKind::Rpmos),
+    ("rcmos", GateKind::Rcmos),
+    ("tran", GateKind::Tran),
+    ("tranif0", GateKind::Tranif0),
+    ("tranif1", GateKind::Tranif1),
+    ("rtran", GateKind::Rtran),
+    ("rtranif0", GateKind::Rtranif0),
+    ("rtranif1", GateKind::Rtranif1),
+    ("pullup", GateKind::Pullup),
+    ("pulldown", GateKind::Pulldown),
+];
+
+#[test]
+fn the_gates_probe_holds_every_gate_under_the_definition_of_its_keyword() {
+    // What the row says of gates, held to the design and not to the
+    // diagnostics alone: a gate whose type has no definition is left out of
+    // the design without a word, so a probe that reports nothing is no
+    // evidence that every gate of it was read. The probe instantiates every
+    // type once, in the order of the table, and `and` a second time.
+    let written = (0..GATE_KEYWORDS.len()).chain([0]);
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let probe = probes().remove("gates").unwrap();
+        let found = elaborate_probe(&Probe { language, ..probe });
+        assert!(
+            found.diagnostics.is_empty(),
+            "{language:?}:\n{}",
+            found.render()
+        );
+        let design = &found.design;
+        // The definitions are numbered as they are added: every type once,
+        // in the order of the table, and the module after them.
+        let defined: Vec<(&str, DefKind)> = design
+            .defs()
+            .iter()
+            .map(|def| (def.name.as_str(), def.kind))
+            .collect();
+        let expected: Vec<(&str, DefKind)> = GATE_KEYWORDS
+            .iter()
+            .map(|(keyword, kind)| (*keyword, DefKind::Gate(*kind)))
+            .chain([("top", DefKind::Module)])
+            .collect();
+        assert_eq!(defined, expected, "{language:?}");
+        // An instance a gate written, each under the definition of its own
+        // keyword.
+        let top = design.roots()[0];
+        let children = design.children(top);
+        let held: Vec<(usize, DefKind)> = children
+            .iter()
+            .map(|child| {
+                let def = design.instance(*child).def;
+                (def.index(), design.def(def).kind)
+            })
+            .collect();
+        let expected: Vec<(usize, DefKind)> = written
+            .clone()
+            .map(|index| (index, DefKind::Gate(GATE_KEYWORDS[index].1)))
+            .collect();
+        assert_eq!(held, expected, "{language:?}");
+        // A process an instance, in the order of the instances.
+        let evaluated: Vec<_> = design
+            .processes_of(top)
+            .filter_map(|process| match &design.process(process).kind {
+                ProcessKind::Gate { instance, .. } => Some(*instance),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(evaluated, children, "{language:?}");
+    }
+}
+
+#[test]
+fn a_gate_type_is_named_by_its_keyword_in_lower_case_alone() {
+    for (keyword, kind) in GATE_KEYWORDS {
+        assert_eq!(GateKind::from_name(keyword), Some(kind), "{keyword}");
+        assert_eq!(kind.name(), keyword);
+        // Every keyword is defined in lower case only (IEEE 1364-2005 §3.7.2).
+        assert_eq!(GateKind::from_name(&keyword.to_uppercase()), None);
+    }
+    for other in ["", "and ", "andx", "tranif", "pull", "primitive", "supply0"] {
+        assert_eq!(GateKind::from_name(other), None, "{other:?}");
     }
 }
