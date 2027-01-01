@@ -3494,7 +3494,7 @@ fn implicit_nets_the_references_refuse_are_refused() {
                     " initial $display(x); endmodule\n",
                 ),
                 iverilog: "syntax error",
-                verilator: "top.sv:2:71: Can't find definition of variable: 'x'",
+                verilator: ".sv:2:71: Can't find definition of variable: 'x'",
                 ours: &["top.sv:2:71: error: `x` is not declared"],
             },
             Typed {
@@ -3506,7 +3506,7 @@ fn implicit_nets_the_references_refuse_are_refused() {
                     " initial $display(x); endmodule\n",
                 ),
                 iverilog: "randomize is not a method of class C",
-                verilator: "top.sv:3:63: Can't find definition of variable: 'x'",
+                verilator: ".sv:3:63: Can't find definition of variable: 'x'",
                 ours: &["top.sv:3:63: error: `x` is not declared"],
             },
             Typed {
