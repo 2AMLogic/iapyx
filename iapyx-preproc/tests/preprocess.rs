@@ -833,6 +833,22 @@ fn directives_for_later_stages_pass_through_unchanged_and_are_checked() {
 }
 
 #[test]
+fn malformed_directive_offsets_belong_to_the_emitted_text() {
+    // The selected branch inserts a space before the first expansion.
+    // The second expansion goes into a temporary buffer for the file name.
+    let out = Memory::default().one(concat!(
+        "`define BAD `default_nettype bogus\n",
+        "`ifdef OFF\n",
+        "`else`BAD\n",
+        "`endif\n",
+        "`include `BAD\n",
+        "`default_nettype none\n",
+    ));
+    let tick = out.text.find("`default_nettype bogus").unwrap();
+    assert_eq!(out.malformed_directives, [tick].into());
+}
+
+#[test]
 fn the_next_token_on_a_directive_line_is_source() {
     let memory = Memory::default();
     for source in ["`nounconnected_drive pull0\n", "`delay_mode_zero extra\n"] {

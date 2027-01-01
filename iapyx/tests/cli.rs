@@ -587,6 +587,69 @@ fn a_bad_default_nettype_is_reported_once_and_keeps_the_previous_default() {
 }
 
 #[test]
+fn default_nettype_errors_in_separate_expansions_are_distinct() {
+    let sources = Sources::new("default-nettype-expansions");
+    // Preprocessing sees a valid `wire` in the second expansion. Only
+    // elaboration sees the whole operand after the following text joins it.
+    sources.write(
+        "top.sv",
+        concat!(
+            "`define NET(t) `default_nettype t\n",
+            "`default_nettype none\n",
+            "`NET(bogus)\n",
+            "`NET(wire)bad\n",
+            "module top; assign x = 1; endmodule\n",
+        ),
+    );
+    for args in [&["top.sv"][..], &["--verilog", "top.sv"]] {
+        let run = sources.iapyx(args);
+        assert_eq!(run.status, REJECTED);
+        let lines = run.lines();
+        assert_eq!(lines.len(), 7, "{}", run.stderr);
+        assert!(lines[0].starts_with("top.sv:1:16: error: malformed `default_nettype`"));
+        assert!(lines[0].contains("`bogus`"));
+        assert_eq!(
+            lines[1..],
+            [
+                "top.sv:3:1: note: in this expansion of macro `NET'",
+                "top.sv:1:9: note: macro `NET' defined here",
+                "top.sv:1:16: error: `default_nettype wirebad` names no net type",
+                "top.sv:4:1: note: in this expansion of macro `NET`",
+                "top.sv:1:9: note: macro `NET` defined here",
+                "top.sv:5:20: error: `x` is not declared, and `default_nettype none` forbids an implicit net",
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_bad_default_nettype_after_other_macro_text_is_reported_once() {
+    let sources = Sources::new("default-nettype-macro-text");
+    sources.write(
+        "top.sv",
+        concat!(
+            "`define BAD module a; endmodule `default_nettype supply0\n",
+            "`BAD\n",
+            "module top; assign x = 1; endmodule\n",
+        ),
+    );
+    for args in [&["top.sv"][..], &["--verilog", "top.sv"]] {
+        let run = sources.iapyx(args);
+        assert_eq!(run.status, REJECTED);
+        let lines = run.lines();
+        assert_eq!(lines.len(), 3, "{}", run.stderr);
+        assert!(lines[0].contains("error: malformed `default_nettype` directive: `supply0`"));
+        assert_eq!(
+            lines[1..],
+            [
+                "top.sv:2:1: note: in this expansion of macro `BAD'",
+                "top.sv:1:9: note: macro `BAD' defined here",
+            ]
+        );
+    }
+}
+
+#[test]
 fn a_run_stopped_after_parsing_rejects_what_does_not_preprocess_or_parse() {
     let sources = Sources::new("parsing-errors");
     sources
