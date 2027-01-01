@@ -17300,10 +17300,9 @@ fn constant_functions_of_ieee_1800() {
 /// language.
 #[test]
 fn unsupported_constructs_report_a_diagnostic_with_their_location() {
-    let cases: [(&str, &str); 5] = [
+    let cases: [(&str, &str); 4] = [
         ("'{1, 2}", "an assignment pattern"),
         ("new (3)", "`new`"),
-        ("tagged a 1", "a tagged union expression"),
         ("a matches 1", "a `matches` expression"),
         ("a++", "an increment or a decrement in an expression"),
     ];
@@ -35367,8 +35366,7 @@ fn invalid_tagged_comparisons_are_reported_at_the_item() {
     }
 }
 
-/// The type the context gives is checked as the target of an assignment is,
-/// and a context that writes no type gives none.
+/// The type the context gives is checked as the target of an assignment is.
 #[test]
 fn a_tagged_union_expression_without_a_tagged_union_around_it_is_reported() {
     for (expression, message) in [
@@ -35376,14 +35374,560 @@ fn a_tagged_union_expression_without_a_tagged_union_around_it_is_reported() {
         ("1 == tagged Word 1", "the target has type"),
         ("1'b0 ? 1 : tagged Word 1", "the target has type"),
         ("u_t'(tagged Other 1)", "has no member `Other`"),
-        ("signed'(tagged Word 1)", "tagged union expression"),
-        ("tagged Word 1 == tagged Word 1", "tagged union expression"),
     ] {
         let source = format!("module m; {TAGGED} localparam P = {expression}; endmodule");
         let (_, diagnostics) = module_reporting_sv(&source);
         let messages = format!("{:?}", diagnostics.messages());
         assert!(messages.contains(message), "{expression}: {messages}");
     }
+}
+
+/// What a tagged union expression reports where nothing gives it a type.
+const UNTYPED_TAGGED: &str = "`tagged` makes a value of a tagged union, and nothing around it \
+                              gives the type of the union: write it in a cast";
+
+/// The errors of the items `items` adds to [`TAGGED`], in source order: the
+/// text each is reported at and its message. No construct of them is
+/// reported as one this crate does not read.
+fn tagged_errors(items: &str) -> Vec<(String, String)> {
+    let source = format!("module m; {TAGGED} {items} endmodule");
+    let (_, diagnostics) = module_reporting_sv(&source);
+    assert!(
+        diagnostics.unsupported_constructs().is_empty(),
+        "{items}: {:?}",
+        diagnostics.messages()
+    );
+    let mut errors = diagnostics.errors().to_vec();
+    errors.sort_by_key(|error| (error.range.start, error.range.end));
+    errors
+        .iter()
+        .map(|error| {
+            let at = &source[error.range.start.as_usize()..error.range.end.as_usize()];
+            (at.to_owned(), error.message.clone())
+        })
+        .collect()
+}
+
+/// [`UNTYPED_TAGGED`] at each text of `reported`, as [`tagged_errors`]
+/// lists it.
+fn untyped_at(reported: &[&str]) -> Vec<(String, String)> {
+    reported
+        .iter()
+        .map(|at| ((*at).to_owned(), UNTYPED_TAGGED.to_owned()))
+        .collect()
+}
+
+/// The type of a tagged union expression shall be known from its context
+/// (IEEE 1800-2017 §11.9). Where nothing gives it one, the expression breaks
+/// that rule: one error of the language at the expression, and no construct
+/// this crate does not read. That is so for an operand of an arithmetic, a
+/// logical, a shift or a reduction operator, of a concatenation, a
+/// replication or a stream, of a system function, of a select and of a
+/// `type` reference; for the condition of `?:` and the left-hand operand of
+/// `inside`, which give the other operands their type and take none; for
+/// two operands that each need one; and for a signing cast, a size cast and
+/// a `const` cast, which write no type (§6.24.1) and are no assignment-like
+/// context (§10.8), so the target around one does not reach its operand,
+/// where a `const` cast of a cast that writes the type is read.
+/// The value after the member name is the whole expression that follows
+/// (Annex A.8.3), so `tagged Word 1 + 1` is one expression, with `1 + 1`.
+#[test]
+fn a_tagged_union_expression_with_no_type_from_its_context_is_an_error() {
+    let cases: &[(&str, &[&str])] = &[
+        // An untyped parameter takes its type from its value, which has none.
+        ("localparam P = tagged Word 1;", &["tagged Word 1"]),
+        ("localparam P = (tagged None);", &["tagged None"]),
+        ("localparam P = tagged Word 1 + 1;", &["tagged Word 1 + 1"]),
+        (
+            "localparam P = tagged Word 5 == W;",
+            &["tagged Word 5 == W"],
+        ),
+        ("localparam P = tagged Nope 1;", &["tagged Nope 1"]),
+        (
+            "localparam P = tagged Word (tagged Word 1);",
+            &["tagged Word (tagged Word 1)"],
+        ),
+        // A cast that writes no type, alone and under a target.
+        ("localparam P = signed'(tagged Word 1);", &["tagged Word 1"]),
+        (
+            "localparam P = unsigned'(tagged Word 1);",
+            &["tagged Word 1"],
+        ),
+        ("localparam P = const'(tagged Word 1);", &["tagged Word 1"]),
+        ("localparam P = 8'(tagged Word 1);", &["tagged Word 1"]),
+        (
+            "localparam u_t P = signed'(tagged Word 1);",
+            &["tagged Word 1"],
+        ),
+        (
+            "localparam u_t P = const'(tagged Word 1);",
+            &["tagged Word 1"],
+        ),
+        ("localparam u_t P = 34'(tagged Word 1);", &["tagged Word 1"]),
+        (
+            "localparam P = u_t'(signed'(tagged Word 1));",
+            &["tagged Word 1"],
+        ),
+        (
+            "localparam P = u_t'(const'(tagged Word 1));",
+            &["tagged Word 1"],
+        ),
+        (
+            "localparam P = W == const'(tagged Word 5);",
+            &["tagged Word 5"],
+        ),
+        (
+            "localparam P = W inside {signed'(tagged Word 5)};",
+            &["tagged Word 5"],
+        ),
+        (
+            "localparam u_t P = 1 ? const'(tagged Word 1) : tagged None;",
+            &["tagged Word 1"],
+        ),
+        (
+            "localparam u_t A[2] = '{const'(tagged Word 1), tagged None};",
+            &["tagged Word 1"],
+        ),
+        // Two operands that each need a type, and the branches of a
+        // conditional with no target.
+        (
+            "localparam P = (tagged Word 1) == (tagged Nib 2);",
+            &["tagged Word 1", "tagged Nib 2"],
+        ),
+        (
+            "localparam P = (tagged Word 1) !== (tagged Nib 2);",
+            &["tagged Word 1", "tagged Nib 2"],
+        ),
+        (
+            "localparam P = (tagged Word 1) ==? (tagged Nib 2);",
+            &["tagged Word 1", "tagged Nib 2"],
+        ),
+        (
+            "localparam P = (tagged Word 1) < (tagged Nib 2);",
+            &["tagged Word 1", "tagged Nib 2"],
+        ),
+        (
+            "localparam P = 1 ? tagged Word 1 : tagged None;",
+            &["tagged Word 1", "tagged None"],
+        ),
+        // An operand of an operator that compares nothing, beside a union
+        // or under a target as beside a number.
+        ("localparam P = (tagged Word 1) + 1;", &["tagged Word 1"]),
+        ("localparam P = W + tagged Word 1;", &["tagged Word 1"]),
+        ("localparam P = W & tagged Word 1;", &["tagged Word 1"]),
+        (
+            "localparam u_t P = (tagged Word 1) + 1;",
+            &["tagged Word 1"],
+        ),
+        ("localparam P = -(tagged Word 1);", &["tagged Word 1"]),
+        ("localparam P = !(tagged Word 1);", &["tagged Word 1"]),
+        ("localparam P = &(tagged Word 1);", &["tagged Word 1"]),
+        ("localparam P = 1 || (tagged Word 1);", &["tagged Word 1"]),
+        ("localparam P = 2 << (tagged Word 1);", &["tagged Word 1"]),
+        ("localparam P = {tagged Word 1, 1'b0};", &["tagged Word 1"]),
+        ("localparam P = {2{tagged Word 1}};", &["tagged Word 1"]),
+        ("localparam P = {<<{tagged Word 1}};", &["tagged Word 1"]),
+        ("localparam P = W == -(tagged Word 5);", &["tagged Word 5"]),
+        ("localparam P = W == {tagged Word 5};", &["tagged Word 5"]),
+        // The operand of a system function, of a select and of `type`.
+        ("localparam P = $bits(tagged Word 1);", &["tagged Word 1"]),
+        ("localparam P = $signed(tagged Word 1);", &["tagged Word 1"]),
+        ("localparam P = W[tagged Word 1];", &["tagged Word 1"]),
+        ("localparam P = (tagged Word 1).Word;", &["tagged Word 1"]),
+        (
+            "localparam P = $bits(type(tagged Word 1));",
+            &["tagged Word 1"],
+        ),
+        // A condition is given no type, and the left-hand operand of
+        // `inside` gives the members its union and takes none from them.
+        (
+            "localparam P = (tagged Word 1) ? 1 : 0;",
+            &["tagged Word 1"],
+        ),
+        (
+            "localparam P = (tagged Word 1) inside {W};",
+            &["tagged Word 1"],
+        ),
+        // A skipped operand is checked as one that is read.
+        (
+            "localparam P = 0 && ((tagged Word 1) == (tagged Nib 2));",
+            &["tagged Word 1", "tagged Nib 2"],
+        ),
+        (
+            "localparam P = 1 ? 4 : -(tagged Word 1);",
+            &["tagged Word 1"],
+        ),
+    ];
+    for (items, reported) in cases {
+        assert_eq!(tagged_errors(items), untyped_at(reported), "{items}");
+    }
+    let scope = scope_of_sv(TAGGED);
+    assert_eq!(
+        eval_sv(&scope, "const'(u_t'(tagged Word 5)) == W").to_i128(),
+        Some(1)
+    );
+}
+
+/// The selector of a `case` is evaluated once and before its items (IEEE
+/// 1800-2017 §12.5), to which it gives its union: a selector that is a
+/// tagged union expression takes none from them. The condition of an `if`
+/// and of a loop, an index and the right-hand side of a compound assignment
+/// give none either. Each is one error where the statement runs and where a
+/// constant condition leaves it.
+#[test]
+fn a_statement_of_a_constant_function_gives_a_tagged_selector_no_type() {
+    for (body, reported) in [
+        (
+            "case (tagged Word 1) W: return 1; default: return 0; endcase",
+            "tagged Word 1",
+        ),
+        (
+            "case (tagged Word 1) tagged Word 1: return 1; default: return 0; endcase",
+            "tagged Word 1",
+        ),
+        (
+            "casez (tagged Word 1) W: return 1; default: return 0; endcase",
+            "tagged Word 1",
+        ),
+        (
+            "case (tagged Word 1) inside W: return 1; default: return 0; endcase",
+            "tagged Word 1",
+        ),
+        (
+            "case (tagged Word 1) matches tagged Word .n: return n; default: return 0; endcase",
+            "tagged Word 1",
+        ),
+        ("if (tagged Word 1) return 1; return 0;", "tagged Word 1"),
+        ("while (tagged Word 1) return 1; return 0;", "tagged Word 1"),
+        (
+            "for (int i = 0; tagged Word 1; i++) return 1; return 0;",
+            "tagged Word 1",
+        ),
+        ("u_t x; x += tagged Word 1; return 0;", "tagged Word 1"),
+        (
+            "u_t x; x = signed'(tagged Word 1); return 0;",
+            "tagged Word 1",
+        ),
+        (
+            "u_t x; x = const'(tagged Word 1); return x.Word;",
+            "tagged Word 1",
+        ),
+        ("int a[2]; a[tagged Word 1] = 1; return 0;", "tagged Word 1"),
+        ("return $bits(tagged Word 1);", "tagged Word 1"),
+        // A statement a constant condition leaves.
+        (
+            "if (0) begin u_t y; y = const'(tagged Word 1); end return 7;",
+            "tagged Word 1",
+        ),
+        (
+            "if (0) begin int y; y = $bits(tagged Word 1); end return 7;",
+            "tagged Word 1",
+        ),
+        (
+            "if (0) case (tagged Word 1) W: return 1; endcase return 7;",
+            "tagged Word 1",
+        ),
+    ] {
+        let items = format!("function automatic int f(); {body} endfunction localparam P = f();");
+        assert_eq!(tagged_errors(&items), untyped_at(&[reported]), "{body}");
+    }
+    // A cast that writes no type gives an argument and a `return` none.
+    for (items, reported) in [
+        (
+            "function automatic int word(input u_t x); return x.Word; endfunction \
+             localparam P = word(const'(tagged Word 9));",
+            "tagged Word 9",
+        ),
+        (
+            "function automatic u_t made(); return signed'(tagged Word 9); endfunction \
+             localparam u_t P = made();",
+            "tagged Word 9",
+        ),
+    ] {
+        assert_eq!(tagged_errors(items), untyped_at(&[reported]), "{items}");
+    }
+}
+
+/// The operand that would give a tagged union expression its type failed:
+/// it is the one error, reported once, and the expression it leaves without
+/// a type reports nothing of its own.
+#[test]
+fn a_failed_operand_is_the_one_error_beside_a_tagged_union_expression() {
+    for expression in [
+        "(tagged Word 1) == bogus",
+        "bogus !== (tagged Word 1)",
+        "(tagged Word 1) < bogus",
+        "1 ? tagged Word 1 : bogus",
+        "1 ? bogus : tagged None",
+        "bogus inside {tagged Word 1}",
+        "bogus == (W : tagged Word 1 : W)",
+        "W == (bogus : tagged Word 1 : W)",
+        "bogus matches .v ? W : tagged Word 1",
+        "type(bogus)'(tagged Word 1)",
+    ] {
+        assert_eq!(
+            tagged_errors(&format!("localparam P = {expression};")),
+            [(
+                "bogus".to_owned(),
+                "`bogus` is not a name this scope knows".to_owned()
+            )],
+            "{expression}"
+        );
+    }
+    // In a statement of a constant function, where it runs and where a
+    // constant condition leaves it.
+    for body in [
+        "if ((tagged None) == bogus) return 1; return 0;",
+        "if (0) begin bit y; y = bogus == (tagged None); end return 0;",
+    ] {
+        let items = format!("function automatic int f(); {body} endfunction localparam P = f();");
+        let errors = tagged_errors(&items);
+        assert_eq!(errors.len(), 1, "{body}: {errors:?}");
+        assert_eq!(errors[0].0, "bogus", "{body}: {errors:?}");
+    }
+}
+
+/// An assignment-like context reaches each expression of a `min:typ:max`
+/// as it reaches each branch of a conditional (IEEE 1800-2017 §10.8): every
+/// corner that is a tagged union expression takes the union of the target,
+/// of a cast and of the other operand of a comparison, and the corner the
+/// scope selects, `typ`, gives the value. A corner that is not selected is
+/// checked against the union all the same, and without a type from the
+/// context the first corner is the error.
+#[test]
+fn a_min_typ_max_gives_each_tagged_corner_the_type_of_its_context() {
+    let scope = scope_of_sv(&format!(
+        "{TAGGED} \
+         localparam u_t T = (tagged Word 1 : tagged Word 2 : tagged Word 3); \
+         localparam u_t C = 1 ? (tagged Nib 1 : tagged Nib 2 : tagged Nib 3) : tagged None; \
+         function automatic int word(input u_t x); return x.Word; endfunction \
+         function automatic u_t made(); \
+           return (tagged Nib 4 : tagged Nib 5 : tagged Nib 6); \
+         endfunction \
+         function automatic int assigned(); \
+           u_t x; \
+           x = (tagged Word 7 : tagged Word 8 : tagged Word 9); \
+           return x.Word; \
+         endfunction"
+    ));
+    for (text, expected) in [
+        ("T.Word", 2),
+        ("C.Nib", 2),
+        (
+            "word((tagged Word 10 : tagged Word 11 : tagged Word 12))",
+            11,
+        ),
+        ("made().Nib", 5),
+        ("assigned()", 8),
+        ("W == (tagged Word 1 : tagged Word 5 : tagged Word 3)", 1),
+        ("(tagged Word 5 : tagged Word 1 : tagged Word 5) == W", 0),
+        (
+            "W inside {(tagged Word 1 : tagged Word 5 : tagged Word 3)}",
+            1,
+        ),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    assert_eq!(
+        tagged_errors("localparam P = (tagged Word 1 : tagged Word 2 : tagged Word 3);"),
+        untyped_at(&["tagged Word 1"])
+    );
+    assert_eq!(
+        tagged_errors("localparam u_t P = (tagged Word 1 : tagged Word 2 : tagged Other 3);"),
+        [(
+            "Other".to_owned(),
+            "`union tagged packed { void None, int Word, bit [3:0] Nib }` has no member `Other`"
+                .to_owned()
+        )]
+    );
+}
+
+/// A type given to a `min:typ:max` reaches each corner on its own (IEEE
+/// 1800-2017 §10.8): one that is a tagged union expression takes it beside
+/// corners that have a type already, selected or not, from a target, a
+/// cast, the other operand of a comparison, the selector of `inside` and of
+/// a `case`, and the other branch of a conditional. A target reaches the
+/// branches of a conditional in the same way.
+#[test]
+fn a_tagged_corner_beside_a_typed_one_takes_the_type_of_the_context() {
+    let scope = scope_of_sv(&format!(
+        "{TAGGED} \
+         localparam u_t T = (W : tagged Word 2 : W); \
+         localparam u_t U = (tagged Word 2 : W : tagged Nib 3); \
+         localparam u_t A[2] = '{{(W : tagged Word 3 : W), W}}; \
+         localparam u_t C = 1 ? (W : tagged Word 4 : W) : (W : W : tagged None); \
+         localparam u_t D = 1 ? tagged Word 6 : 0; \
+         function automatic int word(input u_t x); return x.Word; endfunction \
+         function automatic u_t made(); return (W : tagged Word 7 : W); endfunction \
+         function automatic int picked(); \
+           case (W) \
+             (W : tagged Word 1 : W): return 1; \
+             (W : tagged Word 5 : W): return 2; \
+             default: return 3; \
+           endcase \
+         endfunction"
+    ));
+    for (text, expected) in [
+        ("T.Word", 2),
+        ("U.Word", 5),
+        ("A[0].Word", 3),
+        ("C.Word", 4),
+        ("D.Word", 6),
+        ("word((W : tagged Word 9 : W))", 9),
+        ("made().Word", 7),
+        ("picked()", 2),
+        ("u_t'((W : tagged Word 2 : W)) == W", 0),
+        ("u_t'((W : tagged Word 5 : W)) == W", 1),
+        ("W == (W : tagged Word 5 : W)", 1),
+        ("(W : tagged Word 4 : W) == W", 0),
+        ("W inside {(W : tagged Word 5 : W)}", 1),
+        ("(1 ? (W : tagged Word 5 : W) : W) == W", 1),
+        ("(0 ? W : (W : tagged Word 4 : W)) == W", 0),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    // A corner that is not selected is checked against the union.
+    for items in [
+        "localparam u_t P = (W : W : tagged Other 3);",
+        "localparam P = u_t'((tagged Other 3 : W : W));",
+        "localparam P = W == (W : W : tagged Other 3);",
+    ] {
+        assert_eq!(
+            tagged_errors(items),
+            [(
+                "Other".to_owned(),
+                "`union tagged packed { void None, int Word, bit [3:0] Nib }` has no member \
+                 `Other`"
+                    .to_owned()
+            )],
+            "{items}"
+        );
+    }
+    // A target that is no tagged union is named, and no corner gives a type
+    // to another or to the other operand of a comparison.
+    assert_eq!(
+        tagged_errors("localparam int P = (1 : tagged Word 2 : 3);"),
+        [(
+            "tagged Word 2".to_owned(),
+            "`tagged` makes a value of a tagged union, and the target has type `int`".to_owned()
+        )]
+    );
+    assert_eq!(
+        tagged_errors("localparam P = (W : tagged Word 2 : W);"),
+        untyped_at(&["tagged Word 2"])
+    );
+    assert_eq!(
+        tagged_errors("localparam P = (W : tagged Word 2 : W) == (tagged Word 5);"),
+        untyped_at(&["tagged Word 2", "tagged Word 5"])
+    );
+    // A branch still has the union of the other under a target that is none.
+    let scope = scope_of_sv(&format!(
+        "{TAGGED} localparam bit [33:0] P = 1 ? tagged Word 5 : W;"
+    ));
+    assert_eq!(eval_sv(&scope, "P == W").to_i128(), Some(1));
+}
+
+/// The variables a pattern binds are in scope in the first branch of a
+/// conditional alone (IEEE 1800-2017 §12.6.3), so the branch that gives the
+/// other its union (§11.9) is read in its own scope: a variable named as
+/// the constant of the second branch gives the first no type.
+#[test]
+fn a_pattern_variable_gives_no_type_from_the_second_branch() {
+    let scope = scope_of_sv(&format!(
+        "{TAGGED} \
+         typedef union tagged packed {{ int Word; void None; bit [3:0] Nib; }} r_t; \
+         localparam r_t R = tagged Word 9; \
+         typedef union tagged packed {{ void Empty; u_t Held; }} h_t; \
+         localparam h_t H = tagged Held tagged Word 9;"
+    ));
+    for name in ["W", "v"] {
+        for (branch, expected) in [
+            ("tagged Word 5", 1),
+            ("(tagged Word 1 : tagged Word 5 : tagged Word 3)", 1),
+            ("(tagged Word 5 : tagged Word 1 : tagged Word 5)", 0),
+        ] {
+            let text = format!("(R matches .{name} ? {branch} : W) == W");
+            assert_eq!(eval_sv(&scope, &text).to_i128(), Some(expected), "{text}");
+        }
+    }
+    // The first branch gives the second its type through the variable.
+    for (text, expected) in [
+        ("(H matches tagged Held .v ? v : tagged Word 5).Word", 9),
+        ("(H matches tagged Empty ? W : tagged Word 7).Word", 7),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    // The second branch does not read the variable.
+    assert_eq!(
+        tagged_errors("localparam P = W matches .v ? tagged Word 1 : v;"),
+        [(
+            "v".to_owned(),
+            "`v` is not a name this scope knows".to_owned()
+        )]
+    );
+}
+
+/// The type a query gives a tagged union expression holds for that query:
+/// an evaluator asked again about the same syntax with another target, or
+/// with none, gives the answer a new evaluator gives (IEEE 1800-2017
+/// §11.9). A function whose body an earlier query checked still gives its
+/// `case` items their union.
+#[test]
+fn a_target_of_one_query_gives_no_type_to_the_next() {
+    let scope = scope_of_sv(&format!(
+        "{TAGGED} \
+         typedef union tagged packed {{ int Word; void None; bit [3:0] Nib; }} r_t; \
+         localparam r_t R = tagged Word 9; \
+         function automatic int picked(input u_t x); \
+           case (x) tagged Word 5: return 1; tagged None: return 2; default: return 3; endcase \
+         endfunction"
+    ));
+    let union = scope.get("W").unwrap().ty().unwrap().clone();
+    let other = scope.get("R").unwrap().ty().unwrap().clone();
+    for text in [
+        "(tagged Word 1 : tagged Word 2 : tagged Word 3)",
+        "1 ? tagged Word 2 : tagged None",
+        "1 ? (tagged Word 1 : tagged Word 2 : tagged Word 3) : tagged None",
+        "tagged Word 2",
+    ] {
+        let node = expr_sv(text);
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
+        let word = |tag: i128| Some(tag << 32 | 2);
+        evaluator.check_assignment(&node, &union);
+        assert_eq!(evaluator.evaluate(&node, None), None, "{text}");
+        assert_eq!(evaluator.type_of(&node), DataType::Error, "{text}");
+        for (target, tag) in [(&union, 1), (&other, 0), (&union, 1)] {
+            let value = evaluator.evaluate(&node, Some(target));
+            assert_eq!(value.and_then(|value| value.to_i128()), word(tag), "{text}");
+            assert_eq!(evaluator.evaluate(&node, None), None, "{text}");
+            assert_eq!(evaluator.type_of(&node), DataType::Error, "{text}");
+        }
+        assert!(
+            diagnostics
+                .errors()
+                .iter()
+                .all(|error| error.message == UNTYPED_TAGGED),
+            "{text}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    // A target does not stay with a branch that takes the type of the other.
+    let node = expr_sv("1 ? tagged Word 5 : W");
+    let mut diagnostics = Diagnostics::new();
+    let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
+    evaluator.check_assignment(&node, &other);
+    let value = evaluator.evaluate(&node, None);
+    assert_eq!(
+        value.and_then(|value| value.to_i128()),
+        eval_sv(&scope, "W").to_i128()
+    );
+    let call = expr_sv("picked(W)");
+    for _ in 0..2 {
+        let value = evaluator.evaluate(&call, None);
+        assert_eq!(value.and_then(|value| value.to_i128()), Some(1));
+    }
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
 }
 
 // ---- the reduction methods of an unpacked array (IEEE 1800-2017 §7.12.3, §7.12.4) ----

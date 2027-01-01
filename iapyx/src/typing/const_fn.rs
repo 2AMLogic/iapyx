@@ -2772,8 +2772,9 @@ impl Frame<'_> {
                 }
                 CASE_STMT => {
                     // Bind items before visiting their expressions, even in
-                    // a branch that never runs. The value pass shares these
-                    // targets and still stops at the first match (§11.9, §12.5).
+                    // a branch that never runs (§11.9, §12.5). The value pass
+                    // binds them again: a later query may run a body checked
+                    // in this one.
                     let case = ast::CaseStmt::from_syntax(node.clone());
                     let mut tagged = Vec::new();
                     for item in case.arms().filter_map(ast::CaseItem::cast) {
@@ -2782,7 +2783,7 @@ impl Frame<'_> {
                             .child_nodes(VALUE_RANGE)
                             .flat_map(|range| ast::exprs(&range));
                         for expr in item.patterns().chain(bounds) {
-                            tagged.extend(Evaluator::untyped_tagged(&SyntaxElement::Node(expr)));
+                            tagged.extend(evaluator.untyped_tagged(&SyntaxElement::Node(expr)));
                         }
                     }
                     if !tagged.is_empty() {
@@ -4312,6 +4313,10 @@ impl Frame<'_> {
         }
         if statement.is_inside() {
             return self.case_inside(evaluator, statement, &selector, &selector_type, range);
+        }
+        for (pattern, _) in &items {
+            let tagged = evaluator.untyped_tagged(&SyntaxElement::Node(pattern.clone()));
+            evaluator.give_tagged_type(&tagged, &selector_type);
         }
         let mut types = vec![selector_type];
         for (pattern, _) in &items {

@@ -700,8 +700,9 @@ pub struct Evaluator<'a> {
     /// their checks whatever the values of the variables they name.
     pub(super) checked_operands: Rc<RefCell<Vec<SyntaxNode>>>,
     /// The type each tagged union expression takes from its cast, operator,
-    /// assignment or case selector (IEEE 1800-2017 §11.9). The declaration
-    /// and value passes share these types by expression node.
+    /// assignment or case selector (IEEE 1800-2017 §11.9), the latest last.
+    /// The declaration and value passes of one query share these types by
+    /// expression node, and [`Self::query`] drops them with it.
     pub(super) tagged_targets: Rc<RefCell<Vec<(SyntaxNode, DataType)>>>,
     /// A record or enum declaration has one identity across the scopes
     /// used to check and execute a function (§6.22.1).
@@ -841,7 +842,7 @@ impl<'a> Evaluator<'a> {
     /// [`DataType::Error`] when it reports a diagnostic.
     pub fn type_of(&mut self, expr: &SyntaxNode) -> DataType {
         let met = self.diags.undetermined_met();
-        let ty = self.eval(expr, SELF, false).ty;
+        let ty = self.query(|this| this.eval(expr, SELF, false).ty);
         if self.diags.undetermined_met() != met {
             self.check_parameter_reads(expr, None, false);
             return DataType::Error;
@@ -876,8 +877,10 @@ impl<'a> Evaluator<'a> {
     /// on its own: what [`Self::evaluate`] reads with no target, keeping the
     /// type. A reader that asks for both reports no error twice.
     pub(crate) fn evaluate_whole(&mut self, expr: &SyntaxNode) -> Evaluated {
-        self.pattern_or_new(expr, None, true)
-            .unwrap_or_else(|| self.eval(expr, SELF, true))
+        self.query(|this| {
+            this.pattern_or_new(expr, None, true)
+                .unwrap_or_else(|| this.eval(expr, SELF, true))
+        })
     }
 
     /// The type and the value of a streaming concatenation that initializes
@@ -890,7 +893,8 @@ impl<'a> Evaluator<'a> {
     pub(crate) fn untyped_stream(&mut self, expr: &SyntaxNode) -> Option<Evaluated> {
         stream_at(expr)?;
         let met = self.diags.undetermined_met();
-        let read = self.with_stream_source(expr, |this| this.eval(expr, SELF, true));
+        let read =
+            self.query(|this| this.with_stream_source(expr, |this| this.eval(expr, SELF, true)));
         if self.diags.undetermined_met() != met {
             self.check_parameter_reads(expr, None, true);
             return Some(Self::poison());
@@ -911,6 +915,15 @@ impl<'a> Evaluator<'a> {
     }
 
     fn evaluate_assignment(
+        &mut self,
+        expr: &SyntaxNode,
+        target: Option<&DataType>,
+        origin: PatternOrigin,
+    ) -> Option<Value> {
+        self.query(|this| this.assigned_value(expr, target, origin))
+    }
+
+    fn assigned_value(
         &mut self,
         expr: &SyntaxNode,
         target: Option<&DataType>,
@@ -1014,6 +1027,10 @@ impl<'a> Evaluator<'a> {
     /// the target declares for them, and a `new` with a size at its top
     /// has its size and its value in parentheses typed.
     pub fn check_assignment(&mut self, expr: &SyntaxNode, target: &DataType) {
+        self.query(|this| this.type_assignment(expr, target));
+    }
+
+    fn type_assignment(&mut self, expr: &SyntaxNode, target: &DataType) {
         if self.pattern_or_new(expr, Some(target), false).is_some() {
             return;
         }
@@ -1102,15 +1119,13 @@ impl<'a> Evaluator<'a> {
                 SyntaxKind::TAGGED_EXPR if target.is_some() => {
                     ast::TaggedExpr::cast(node).map(Top::Tagged)
                 }
-                // The branches of a conditional that are all tagged union
-                // expressions take the target. It is read as any other
-                // conditional is.
-                SyntaxKind::CONDITIONAL_EXPR => {
+                // The branches of a conditional, or the corners of a
+                // `min:typ:max`, that are tagged union expressions take the
+                // target (IEEE 1800-2017 §10.8). It is read as any other
+                // conditional or `min:typ:max` is.
+                SyntaxKind::CONDITIONAL_EXPR | SyntaxKind::MIN_TYP_MAX => {
                     if let Some(target) = target {
-                        self.give_tagged_type(
-                            &Self::untyped_tagged(&SyntaxElement::Node(node)),
-                            target,
-                        );
+                        self.give_context_type(&node, target);
                     }
                     None
                 }
