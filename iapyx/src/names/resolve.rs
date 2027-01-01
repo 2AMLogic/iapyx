@@ -54,6 +54,8 @@ use super::{
     SymbolId, Target, TextRange, ROOT,
 };
 use crate::connections::{match_connections, Matches, Reached, Wildcard};
+use crate::elab::plan::IndexRead;
+use crate::typing::data_type::Range;
 use crate::typing::methods::{EnumMethod, Method, StringMethod};
 use crate::typing::reductions::IteratorClause;
 use crate::typing::scope::identifier_key;
@@ -1023,12 +1025,19 @@ impl IndexProblem {
 }
 
 enum RangeEnds {
-    /// The endpoints the plan gives a value, lowest first. An endpoint outside
-    /// `i128` is `None` and cannot be a legal index of a dimension with known
-    /// bounds. An endpoint that needs an unevaluated operand is absent, not
-    /// `None`: nothing proves it out of range.
-    Bounds(Vec<Option<i128>>),
+    /// Lowest endpoint first when both are known. A single known endpoint
+    /// can prove a select invalid, but both are needed to count its elements.
+    Bounds([IndexRead; 2]),
     InvalidWidth(super::TextRange, i128),
+}
+
+impl RangeEnds {
+    fn size(&self) -> Option<u128> {
+        let Self::Bounds([first, second]) = self else {
+            return None;
+        };
+        Range::new(first.value()?, second.value()?).checked_len()
+    }
 }
 
 /// What an instance select selects an element of (IEEE 1800 §23.6): an
@@ -1260,15 +1269,15 @@ enum ProblemKind {
     /// The leading actual dimensions must match the instance array.
     InstanceSize {
         instance: SymbolId,
-        expected: Vec<i128>,
-        actual: Vec<i128>,
+        expected: Vec<u128>,
+        actual: Vec<u128>,
     },
     /// A dimension of the expression has another size than the dimension
     /// of the array of interface ports it corresponds to (§23.3.3.5): the
     /// sizes of the port's dimensions and of the expression's.
     Size {
-        port: Vec<i128>,
-        actual: Vec<i128>,
+        port: Vec<u128>,
+        actual: Vec<u128>,
         distributed_by: Option<SymbolId>,
     },
 }
@@ -1356,7 +1365,9 @@ struct At {
 /// `[left:right]` (IEEE 1800 §7.6, A.2.5), as the scope `scope` of the
 /// elaboration plan reads its constant expressions: `size` alone, or `left`
 /// and `right`. `None` for a dynamic, an associative or a queue dimension,
-/// and for a bound the scope gives no integer.
+/// and for a bound with no integer in the resolver's signed 128-bit range.
+/// A known bound outside the design's signed 64-bit range still contributes
+/// to the size and index checks here. Elaboration reports it at the declaration.
 fn dimension_bounds(
     plan: &crate::elab::plan::Plan,
     scope: crate::elab::plan::ScopeId,
@@ -1369,9 +1380,11 @@ fn dimension_bounds(
         return None;
     }
     let mut bounds = ast::exprs(dimension);
-    let left = plan.constant(scope, &bounds.next()?)?;
+    let left = plan.constant_index(scope, &bounds.next()?).value()?;
     let Some(right) = bounds.next() else {
-        return Some((left, None));
+        // A nonpositive size declares no legal index. Elaboration diagnoses
+        // the declaration itself. Keep its empty extent for comparisons.
+        return Some((left.max(0), None));
     };
     let range = bounds.next().is_none()
         && dimension
@@ -1380,23 +1393,22 @@ fn dimension_bounds(
     if !range {
         return None;
     }
-    let right = plan.constant(scope, &right)?;
+    let right = plan.constant_index(scope, &right).value()?;
     Some((left, Some(right)))
 }
 
 /// The size of an unpacked dimension of a fixed-size array, `[size]` or
 /// `[left:right]` (IEEE 1800 §7.6, A.2.5), as the scope `scope` of the
 /// elaboration plan reads its constant expressions. `None` for a dynamic, an
-/// associative or a queue dimension, and for a bound the scope gives no
-/// integer.
+/// associative or a queue dimension, or an unknown or unrepresentable size.
 fn dimension_size(
     plan: &crate::elab::plan::Plan,
     scope: crate::elab::plan::ScopeId,
     dimension: &SyntaxNode,
-) -> Option<i128> {
+) -> Option<u128> {
     match dimension_bounds(plan, scope, dimension)? {
-        (size, None) => Some(size),
-        (left, Some(right)) => left.checked_sub(right)?.abs().checked_add(1),
+        (size, None) => u128::try_from(size).ok(),
+        (left, Some(right)) => Range::new(left, right).checked_len(),
     }
 }
 
@@ -1415,31 +1427,9 @@ fn dimension_range(
     }
 }
 
-/// The size of a range select on the actual of an interface port,
-/// `[left:right]`, `[base+:width]` or `[base-:width]` (IEEE 1800 §11.5.1),
-/// as the scope `scope` of the elaboration plan reads its constant
-/// expressions.
-fn range_size(
-    plan: &crate::elab::plan::Plan,
-    scope: crate::elab::plan::ScopeId,
-    select: &SyntaxNode,
-) -> Option<i128> {
-    let mut bounds = ast::exprs(select);
-    let first = plan.constant(scope, &bounds.next()?)?;
-    let second = plan.constant(scope, &bounds.next()?)?;
-    if select
-        .children_with_tokens()
-        .any(|child| child.kind() == COLON)
-    {
-        Some(first.checked_sub(second)?.abs().checked_add(1)?)
-    } else {
-        Some(second)
-    }
-}
-
 /// `2 elements`, `2x3 instances`: the size of each array dimension.
-fn shape(sizes: &[i128], unit: &str) -> String {
-    let sizes: Vec<_> = sizes.iter().map(i128::to_string).collect();
+fn shape(sizes: &[u128], unit: &str) -> String {
+    let sizes: Vec<_> = sizes.iter().map(u128::to_string).collect();
     let sizes = sizes.join("x");
     if sizes == "1" {
         format!("1 {unit}")
@@ -2097,7 +2087,21 @@ struct MethodArgument {
     data_type: Option<method_types::Written>,
 }
 
+/// The named arguments of the subroutine `node`, their types unread.
 fn method_arguments(node: &SyntaxNode) -> Vec<MethodArgument> {
+    arguments_of(node, None)
+}
+
+/// The named arguments of a subroutine with the built-in types its header
+/// spells out, the names of their dimensions read in its scopes.
+fn typed_arguments(subroutine: &method_types::Subroutine<'_>) -> Vec<MethodArgument> {
+    arguments_of(subroutine.node(), Some(subroutine))
+}
+
+fn arguments_of(
+    node: &SyntaxNode,
+    typed: Option<&method_types::Subroutine<'_>>,
+) -> Vec<MethodArgument> {
     let mut arguments = Vec::new();
     let mut direction = "input";
     // A port that writes nothing before its name takes the type of the one
@@ -2117,20 +2121,22 @@ fn method_arguments(node: &SyntaxNode) -> Vec<MethodArgument> {
                 } else {
                     !arguments.is_empty()
                 };
-            let own = match method_types::port_type(port.syntax()) {
-                method_types::Header::Read(written) => Some(written),
-                method_types::Header::Unread => None,
-                method_types::Header::Omitted if inherits => inherited.clone(),
-                // A later declaration in the body may complete the type of a
-                // port declared there.
-                method_types::Header::Omitted if list.kind() == BLOCK_ITEM => None,
-                method_types::Header::Omitted => {
-                    match method_types::default_port_type(port.syntax()) {
-                        method_types::Header::Read(written) => Some(written),
-                        _ => None,
+            let own = typed.and_then(|subroutine| {
+                match method_types::port_type(subroutine, port.syntax()) {
+                    method_types::Header::Read(written) => Some(written),
+                    method_types::Header::Unread => None,
+                    method_types::Header::Omitted if inherits => inherited.clone(),
+                    // A later declaration in the body may complete the type
+                    // of a port declared there.
+                    method_types::Header::Omitted if list.kind() == BLOCK_ITEM => None,
+                    method_types::Header::Omitted => {
+                        match method_types::default_port_type(subroutine, port.syntax()) {
+                            method_types::Header::Read(written) => Some(written),
+                            _ => None,
+                        }
                     }
                 }
-            };
+            });
             inherited.clone_from(&own);
             if let Some(explicit) = explicit {
                 direction = if port.is_const() {
@@ -2144,8 +2150,9 @@ fn method_arguments(node: &SyntaxNode) -> Vec<MethodArgument> {
                     name: identifier_key(name).to_owned(),
                     direction,
                     default: port.default_value(),
-                    data_type: own
-                        .and_then(|own| method_types::with_dimensions(&own, port.syntax())),
+                    data_type: own.zip(typed).and_then(|(own, subroutine)| {
+                        method_types::with_dimensions(subroutine, &own, port.syntax())
+                    }),
                 });
             }
         }
@@ -2157,8 +2164,8 @@ fn method_arguments(node: &SyntaxNode) -> Vec<MethodArgument> {
 /// in the definition must be syntactically identical.
 fn method_argument_mismatch(
     method: &str,
-    prototype: &SyntaxNode,
-    definition: &SyntaxNode,
+    prototype: &method_types::Subroutine<'_>,
+    definition: &method_types::Subroutine<'_>,
 ) -> Option<String> {
     fn tokens(node: &SyntaxNode) -> impl Iterator<Item = (iapyx_syntax::SyntaxKind, &str)> {
         node.descendant_tokens()
@@ -2172,17 +2179,17 @@ fn method_argument_mismatch(
             })
     }
 
-    let declared = method_arguments(prototype);
-    let given = method_arguments(definition);
+    let declared = typed_arguments(prototype);
+    let given = typed_arguments(definition);
     if let (Some(declared), Some(given)) = (
         method_types::return_type(prototype),
         method_types::return_type(definition),
     ) {
         if !given.matches(&declared) {
             return Some(format!(
-                "declares the return type `{}` where the prototype of `{method}` declares `{}`",
-                given.text(),
-                declared.text()
+                "declares the return type {} where the prototype of `{method}` declares {}",
+                given.shown(),
+                declared.shown()
             ));
         }
     }
@@ -2210,9 +2217,9 @@ fn method_argument_mismatch(
         if let (Some(given), Some(declared)) = (&given.data_type, &declared.data_type) {
             if !given.matches(declared) {
                 return Some(format!(
-                    "declares argument `{name}` of type `{}` where the prototype declares `{}`",
-                    given.text(),
-                    declared.text()
+                    "declares argument `{name}` of type {} where the prototype declares {}",
+                    given.shown(),
+                    declared.shown()
                 ));
             }
         }
@@ -3135,7 +3142,21 @@ impl Builder {
             self.outside_again(file, at, written, first);
             return None;
         }
-        if let Some(difference) = method_argument_mismatch(method, &in_class, &node) {
+        // The arguments of both are read in the class, and the type before
+        // the name where each is written (§8.24).
+        let prototype_file = self.symbols[symbol].file;
+        let difference = method_argument_mismatch(
+            method,
+            &method_types::Subroutine::new(
+                self,
+                prototype_file,
+                &in_class,
+                class_scope,
+                class_scope,
+            ),
+            &method_types::Subroutine::new(self, file, &node, class_scope, scope),
+        );
+        if let Some(difference) = difference {
             self.error(
                 file,
                 at,
@@ -8426,15 +8447,20 @@ impl Builder {
                 written(overridden)
             ));
         }
+        // Each header is read in the class that declares its method.
+        let [given, declared] = [method, overridden].map(|symbol| {
+            let (file, class) = (symbol.file, symbol.scope);
+            method_types::Subroutine::new(self, file, &symbol.node, class, class)
+        });
         if let (Some(given), Some(declared)) = (
-            method_types::return_type(&method.node),
-            method_types::return_type(&overridden.node),
+            method_types::return_type(&given),
+            method_types::return_type(&declared),
         ) {
             if !given.matches(&declared) {
                 return Some(format!(
-                    "returns `{}` where the method it overrides returns `{}`",
-                    given.text(),
-                    declared.text()
+                    "returns {} where the method it overrides returns {}",
+                    given.shown(),
+                    declared.shown()
                 ));
             }
         }
@@ -8449,8 +8475,8 @@ impl Builder {
         if unnamed(&method.node) || unnamed(&overridden.node) {
             return None;
         }
-        let given = method_arguments(&method.node);
-        let declared = method_arguments(&overridden.node);
+        let given = typed_arguments(&given);
+        let declared = typed_arguments(&declared);
         if given.len() != declared.len() {
             return Some(format!(
                 "has {} arguments where the method it overrides has {}",
@@ -8477,9 +8503,9 @@ impl Builder {
                 .filter(|(given, declared)| !given.matches(declared))
             {
                 Some(format!(
-                    "has argument `{name}` of type `{}` where the method it overrides has `{}`",
-                    given.text(),
-                    declared.text()
+                    "has argument `{name}` of type {} where the method it overrides has {}",
+                    given.shown(),
+                    declared.shown()
                 ))
             } else if given.default.is_some() != declared.default.is_some() {
                 let (has, lacks) = if given.default.is_some() {
@@ -10829,7 +10855,7 @@ impl Builder {
             array_type
                 .into_iter()
                 .chain(key_type)
-                .flat_map(|ty| self.type_parameters_read(ty, bindings, scope, 0))
+                .flat_map(|ty| self.type_parameters_read(ty, bindings, scope))
                 .collect::<Vec<_>>()
         };
         let mut parameters = parameters_read(&receiver.bindings, scope);
@@ -10841,11 +10867,11 @@ impl Builder {
             // through the handle it was matched through, if one forwards them.
             if let Some(path) = &value.qualifier {
                 let owner = self.symbols[declaration].scope;
-                parameters = self.type_parameters_read(key, &[], owner, 0);
+                parameters = self.type_parameters_read(key, &[], owner);
                 qualified = Some(path.clone());
             } else {
                 let key = self.substitute_type(key, &value.bindings, 0, Substitution::Forwarding);
-                parameters = self.type_parameters_read(&key, &receiver.bindings, scope, 0);
+                parameters = self.type_parameters_read(&key, &receiver.bindings, scope);
             }
         } else if let Some(path) = &receiver.qualifier {
             let types = array_type.into_iter().chain(key_type);
@@ -10937,7 +10963,7 @@ impl Builder {
         let owner = self.symbols[symbol].scope;
         declared
             .into_iter()
-            .any(|ty| !self.type_parameters_read(ty, &[], owner, 0).is_empty())
+            .any(|ty| !self.type_parameters_read(ty, &[], owner).is_empty())
             && self.path_forwards_type(path, scope)
     }
 
@@ -10960,10 +10986,7 @@ impl Builder {
         let mut types: Vec<_> = types.collect();
         let mut aliases = BTreeSet::new();
         while let Some(reference) = types.pop() {
-            if !self
-                .type_parameters_read(reference, &[], scope, 0)
-                .is_empty()
-            {
+            if !self.type_parameters_read(reference, &[], scope).is_empty() {
                 return true;
             }
             if let Some(alias) = reference.symbol().filter(|&symbol| {
@@ -11263,7 +11286,7 @@ impl Builder {
             // A type parameter of the enclosing class is known only once
             // the specializations used by the design are known (§8.25).
             let reader = if self
-                .type_parameters_read(reference, &bindings, scope, 0)
+                .type_parameters_read(reference, &bindings, scope)
                 .is_empty()
             {
                 // The class is known here, and an abstract one is not
@@ -11450,7 +11473,7 @@ impl Builder {
         scope: ScopeId,
     ) -> Option<SymbolId> {
         if !self
-            .type_parameters_read(reference, bindings, scope, 0)
+            .type_parameters_read(reference, bindings, scope)
             .is_empty()
         {
             return None;
@@ -15085,7 +15108,7 @@ impl Builder {
                     && self.wildcard_uses.is_none()
                     && self.named_types.get(&symbol).is_some_and(|reference| {
                         !self
-                            .type_parameters_read(reference, &bindings, read_in.scope, 0)
+                            .type_parameters_read(reference, &bindings, read_in.scope)
                             .is_empty()
                     });
                 if !deferred {
@@ -15223,7 +15246,7 @@ impl Builder {
                         // e.g. U::Nested#(U)::T. Read it at the same use site.
                         if let Some(enclosing) = enclosing {
                             scope_arguments =
-                                self.substituted_bindings(&scope_arguments, enclosing, 0);
+                                self.substituted_bindings(&scope_arguments, enclosing);
                         }
                         qualifier
                     };
@@ -15622,7 +15645,7 @@ impl Builder {
         };
         let reads = self.named_types.get(&symbol).is_some_and(|reference| {
             !self
-                .type_parameters_read(reference, bindings, scope, 0)
+                .type_parameters_read(reference, bindings, scope)
                 .is_empty()
         });
         if reads {
@@ -16288,25 +16311,24 @@ impl Builder {
                         let Some(index) = ast::exprs(select).next() else {
                             continue;
                         };
-                        let Some(value) = self.select_index(plan, reference, read_in.scope, &index)
-                        else {
-                            continue;
-                        };
-                        vec![Some(value), Some(value)]
+                        [self.select_index(plan, reference, read_in.scope, &index); 2]
                     };
                     let Some(values) = values else {
                         continue;
                     };
-                    let Some(index) = indices
-                        .into_iter()
-                        .find(|index| index.is_none_or(|value| !values.contains(value)))
-                    else {
+                    let Some(index) = indices.into_iter().find(|index| match index {
+                        IndexRead::Unknown => false,
+                        IndexRead::Overflow => true,
+                        IndexRead::Index(n) => !values.contains(i128::from(*n)),
+                        IndexRead::Unaddressable(n) => !values.contains(*n),
+                    }) else {
                         continue;
                     };
-                    let index = index.map_or_else(
-                        || "an endpoint".to_owned(),
-                        |value| format!("index {value}"),
-                    );
+                    let index = match index.value() {
+                        Some(value) => format!("index {value}"),
+                        None if range.is_some() => "an endpoint".to_owned(),
+                        None => format!("index {}", compact(&ast::exprs(select).next()?)),
+                    };
                     let range = range
                         .map(|written| format!("the range select `{written}` of "))
                         .unwrap_or_default();
@@ -16336,7 +16358,8 @@ impl Builder {
     /// names, `[left:right]`, `[base+:width]` or `[base-:width]` (IEEE 1800
     /// §11.5.1), as the scope `scope` reads its constant expressions in the
     /// plan scope `reference` (§23.6), or the location and value of an invalid
-    /// width. `None` if the plan gives no value to a required expression.
+    /// width. Sizing an interface slice and checking its endpoints use
+    /// this same reading in the scope of the connection.
     fn range_ends(
         &self,
         plan: &crate::elab::plan::Plan,
@@ -16355,24 +16378,34 @@ impl Builder {
             })?;
         let first = self.select_index(plan, reference, scope, &first_expr);
         let second = self.select_index(plan, reference, scope, &second_expr);
-        if let Some(second) = second.filter(|&second| form != COLON && second <= 0) {
-            return Some(RangeEnds::InvalidWidth(second_expr.text_range(), second));
+        if form == COLON {
+            let mut ends = [first, second];
+            if matches!((first.value(), second.value()), (Some(a), Some(b)) if a > b) {
+                ends.reverse();
+            }
+            return Some(RangeEnds::Bounds(ends));
         }
-        // An operand the plan gives no value leaves the endpoints that need
-        // it unknown; each endpoint that does not is still checked.
-        Some(RangeEnds::Bounds(match (form, first, second) {
-            (COLON, Some(first), Some(second)) => {
-                vec![Some(first.min(second)), Some(first.max(second))]
+        // A known base can be checked even if the width is unknown.
+        let end = match (first.value(), second.value()) {
+            (_, Some(width)) if width <= 0 => {
+                return Some(RangeEnds::InvalidWidth(second_expr.text_range(), width));
             }
-            (COLON, Some(end), None) | (COLON, None, Some(end)) => vec![Some(end)],
-            (PLUS_COLON, Some(first), Some(second)) => {
-                vec![Some(first), first.checked_add(second - 1)]
+            (Some(base), Some(width)) => {
+                let span = width - 1;
+                let end = if form == PLUS_COLON {
+                    base.checked_add(span)
+                } else {
+                    base.checked_sub(span)
+                };
+                end.map_or(IndexRead::Overflow, IndexRead::from)
             }
-            (DASH_COLON, Some(first), Some(second)) => {
-                vec![first.checked_sub(second - 1), Some(first)]
-            }
-            (PLUS_COLON | DASH_COLON, Some(first), None) => vec![Some(first)],
-            _ => return None,
+            _ if second == IndexRead::Overflow => IndexRead::Overflow,
+            _ => IndexRead::Unknown,
+        };
+        Some(RangeEnds::Bounds(if form == PLUS_COLON {
+            [first, end]
+        } else {
+            [end, first]
         }))
     }
 
@@ -16424,10 +16457,10 @@ impl Builder {
         // The plan scope of the iteration the path has selected so far.
         let mut reached = None;
         for iteration in read_in.iterations {
-            let Some(value) = ast::exprs(&iteration.index)
-                .next()
-                .and_then(|index| self.select_index(plan, reference, read_in.scope, &index))
-            else {
+            let Some(value) = ast::exprs(&iteration.index).next().and_then(|index| {
+                self.select_index(plan, reference, read_in.scope, &index)
+                    .value()
+            }) else {
                 return declared.to_vec();
             };
             let mut blocks =
@@ -17346,7 +17379,10 @@ impl Builder {
             };
             let mut actual = Vec::with_capacity(array.remaining());
             for select in &array.ranges {
-                actual.push(range_size(plan, connection, select));
+                actual.push(
+                    self.range_ends(plan, connection, at.scope, select)
+                        .and_then(|ends| ends.size()),
+                );
             }
             for dimension in dimensions.iter().skip(unselected) {
                 actual.push(dimension_size(plan, declaration, dimension));
@@ -20047,11 +20083,11 @@ impl Builder {
                     let owner = root
                         .symbol()
                         .map_or(written_in, |id| self.symbols[id].scope);
-                    (Some(path), self.type_parameters_read(root, &[], owner, 0))
+                    (Some(path), self.type_parameters_read(root, &[], owner))
                 }
                 None => (
                     None,
-                    self.type_parameters_read(reference, bindings, written_in, 0),
+                    self.type_parameters_read(reference, bindings, written_in),
                 ),
             };
             held = !parameters.is_empty();
@@ -20443,7 +20479,7 @@ impl Builder {
             || source.qualifier.is_some()
             || self.pattern_root_type(source).is_some_and(|ty| {
                 let ty = self.substitute_type(ty, &source.bindings, 0, Substitution::Forwarding);
-                !self.type_parameters_read(&ty, &[], scope, 0).is_empty()
+                !self.type_parameters_read(&ty, &[], scope).is_empty()
             });
         if dependent {
             let mut value = source.clone();

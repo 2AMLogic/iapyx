@@ -87,7 +87,7 @@ fn write_value(out: &mut String, value: &Value, ty: Option<&DataType>) -> Result
                 Some(ArrayDimension::Any) => None,
                 _ => return Err(Problem::Incompatible),
             };
-            let sign = index.and_then(DataType::sign).unwrap_or(Sign::Unsigned);
+            let sign = array.key_sign();
             let element = array.element_type();
             let mut ordered: Vec<_> = entries.iter().collect();
             ordered.sort_by(|a, b| compare_assoc_keys(&a.0, &b.0, sign));

@@ -13842,29 +13842,433 @@ fn a_stream_is_left_justified_in_a_wider_assignment_target() {
     }
 }
 
-/// An operand with a part of a variable size is not read yet, one that is
-/// no bit-stream is an error, and so is a stream wider than a value may be.
+/// A stream takes a dynamically sized operand whole: a string its bytes, a
+/// dynamic array and a queue their elements from index 0, and an associative
+/// array its entries in the order of its keys (IEEE 1800-2017 §6.24.3,
+/// §11.4.14.1). The width of the stream is that of what they hold.
 #[test]
-fn streaming_operands_that_are_not_read_are_reported_at_the_operand() {
+fn streaming_takes_dynamically_sized_operands_whole() {
     let scope = scope_of_sv(
-        "localparam string S = \"ab\"; localparam real R[2] = '{1.0, 2.0}; \
-         localparam string T[2] = '{\"a\", \"b\"};",
+        "localparam string S = \"ab\"; localparam string E = \"\"; \
+         localparam string T[2] = '{\"cd\", \"\"}; localparam P = {>>{S}}; \
+         localparam CHOICE = {>>{0 ? E : S}}; \
+         localparam MIXED = {<<byte{S, 4'h5}}; localparam NONE = {>>{E}}; \
+         localparam NESTED = {>>{{<<byte{S}}, T}}; \
+         function automatic logic [31:0] queued(); byte v[$] = '{1, 2, 3}; \
+           logic [31:0] x; x = {>>{v}}; return x; endfunction \
+         function automatic int cast(); byte v[] = '{1, 2}; \
+           return int'({<<byte{v}}); endfunction \
+         function automatic logic [15:0] keyed(); byte m[int]; m[5] = 8'h55; \
+           m[-1] = 8'h11; return {>>{m}}; endfunction \
+         function automatic logic [31:0] empty(); byte v[$]; return {>>{v}}; endfunction \
+         function automatic logic [15:0] given(input logic [15:0] a); return a; endfunction \
+         function automatic logic [15:0] passed(); string s = \"hi\"; \
+           return given({>>{s}}); endfunction",
     );
-    for (operand, problem) in [
-        ("S", "dynamically sized bit-stream operand"),
-        ("T", "dynamically sized bit-stream operand"),
-        ("R", "must have a bit-stream type"),
+    for (expression, same) in [
+        ("P", "16'h6162"),
+        ("$bits(P)", "32'sd16"),
+        ("CHOICE", "16'h6162"),
+        ("MIXED", "20'h25166"),
+        ("NESTED", "32'h62616364"),
+        ("NONE", "1'b0"),
+        ("16'({>>{S}})", "16'h6162"),
+        ("queued()", "32'h01020300"),
+        ("cast()", "32'sh0201"),
+        ("keyed()", "16'h1155"),
+        ("empty()", "32'h0"),
+        ("passed()", "16'h6869"),
     ] {
-        let node = expr_sv(&format!("{{>>{{{operand}}}}}"));
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            eval_sv(&scope, same).to_string(),
+            "{expression}"
+        );
+    }
+}
+
+/// The index type of an associative array orders its entries in a stream, in
+/// an aggregate that holds the array too: a wildcard index as unsigned
+/// values, whatever the signedness of each key and the order of the writes,
+/// and a signed index by its sign (IEEE 1800-2017 §7.8.1, §7.8.4, §6.24.3).
+#[test]
+fn a_stream_takes_associative_entries_in_the_order_of_the_index_type() {
+    let scope = scope_of_sv(
+        "typedef struct { byte n; byte a[*]; } held_t; \
+         function automatic logic [15:0] up(); byte a[*]; \
+           a[8'h01] = 8'h11; a[8'shff] = 8'h22; return {>>{a}}; endfunction \
+         function automatic logic [15:0] down(); byte a[*]; \
+           a[8'shff] = 8'h22; a[8'h01] = 8'h11; return {>>{a}}; endfunction \
+         function automatic logic [23:0] member(); held_t h; h.n = 8'h77; \
+           h.a[8'h01] = 8'h11; h.a[8'shff] = 8'h22; return {>>{h}}; endfunction \
+         function automatic logic [31:0] elements(); byte a[2][*]; \
+           a[0][8'h01] = 8'h11; a[0][8'shff] = 8'h22; \
+           a[1][8'shff] = 8'h44; a[1][8'h01] = 8'h33; return {>>{a}}; endfunction \
+         function automatic logic [15:0] signed_keys(); byte a[2][byte]; \
+           a[1][8'h01] = 8'h11; a[1][8'hff] = 8'h22; return {>>{a}}; endfunction \
+         function automatic logic [15:0] unsigned_keys(); byte a[byte unsigned]; \
+           a[8'hff] = 8'h22; a[8'h01] = 8'h11; return {>>{a}}; endfunction",
+    );
+    for (expression, same) in [
+        ("up()", "16'h1122"),
+        ("down()", "16'h1122"),
+        ("member()", "24'h771122"),
+        ("elements()", "32'h11223344"),
+        ("signed_keys()", "16'h2211"),
+        ("unsigned_keys()", "16'h1122"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            eval_sv(&scope, same).to_string(),
+            "{expression}"
+        );
+    }
+}
+
+/// Enough wildcard keys of both signednesses for a sort to notice an order
+/// that is none: the bit queries, which ask no order (IEEE 1800-2017 §20.9),
+/// and a stream read every entry (§11.4.14.1, §7.8.1).
+#[test]
+fn many_wildcard_keys_of_both_signednesses_are_read_in_one_order() {
+    let scope = scope_of_sv(
+        "typedef byte unsigned keyed_t[*]; \
+         function automatic keyed_t filled(); keyed_t a; \
+           for (int i = 0; i < 21; i++) \
+             if (i % 2) a[byte'(i * 15)] = 8'(i * 15); \
+             else a[$unsigned(byte'(i * 15))] = 8'(i * 15); \
+           return a; endfunction \
+         function automatic int ones(); keyed_t a = filled(); return $countones(a); endfunction \
+         function automatic int zeros(); keyed_t a = filled(); \
+           return $countbits(a, '0); endfunction \
+         function automatic logic [167:0] streamed(); keyed_t a = filled(); \
+           return {>>{a}}; endfunction",
+    );
+    let mut keys: Vec<u8> = (0..21u32).map(|i| (i * 15) as u8).collect();
+    keys.sort_unstable();
+    let ones: u32 = keys.iter().map(|key| key.count_ones()).sum();
+    let stream: String = keys.iter().map(|key| format!("{key:02x}")).collect();
+    for (expression, same) in [
+        ("ones()", format!("32'sd{ones}")),
+        ("zeros()", format!("32'sd{}", 168 - ones)),
+        ("streamed()", format!("168'h{stream}")),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            eval_sv(&scope, &same).to_string(),
+            "{expression}"
+        );
+    }
+}
+
+/// A stream inside another that holds no bit adds none to it, in any
+/// grouping and at any depth, and the whole is one zero bit only when every
+/// operand is empty (IEEE 1800-2017 §11.4.14.1).
+#[test]
+fn an_empty_nested_stream_adds_no_bit() {
+    let scope = scope_of_sv(
+        "localparam string E = \"\"; \
+         localparam DIRECT = {>>{8'h80, E, 8'h42}}; \
+         localparam NESTED = {>>{8'h80, {>>{E}}, 8'h42}}; \
+         localparam GROUPED = {>>{8'h80, ({<<byte{E}}), 8'h42}}; \
+         localparam DEEP = {>>{8'h80, {>>{{>>{E}}, E}}, 8'h42}}; \
+         localparam logic [15:0] TYPED = {>>{8'h80, {>>{E}}, 8'h42}}; \
+         localparam EMPTY = {>>{{>>{E}}, {>>{E}}}}; \
+         localparam logic [7:0] FILLED = {>>{{>>{E}}}};",
+    );
+    for (expression, same) in [
+        ("DIRECT", "16'h8042"),
+        ("NESTED", "16'h8042"),
+        ("GROUPED", "16'h8042"),
+        ("DEEP", "16'h8042"),
+        ("TYPED", "16'h8042"),
+        ("24'({>>{8'h80, {>>{E}}, 8'h42}})", "24'h8042"),
+        ("EMPTY", "1'b0"),
+        ("FILLED", "8'h00"),
+        ("4'({>>{{>>{E}}}})", "4'h0"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            eval_sv(&scope, same).to_string(),
+            "{expression}"
+        );
+    }
+}
+
+/// The width of a stream of a dynamically sized operand is not that of a
+/// type, so such a stream is read as the source of an assignment or as the
+/// operand of a cast that writes its type, and nowhere else (IEEE 1800-2017
+/// §11.4.14).
+#[test]
+fn a_dynamically_sized_stream_is_not_read_as_an_operand() {
+    let scope = scope_of_sv("localparam string S = \"ab\";");
+    for expression in [
+        "{>>{S}}",
+        "{>>{S}} + 1",
+        "{>>{S}} ? 1 : 0",
+        "$bits({>>{S}})",
+        "$signed({>>{S}})",
+        "$bits($unsigned({>>{S}}))",
+        "$clog2({>>{S}})",
+        "{{>>{S}}, 1'b1}",
+        "signed'({>>{S}})",
+        "const'({>>{S}})",
+        "$bits({>>{{>>{S}}}})",
+        "{{>>{{>>{S}}}}, 1'b1}",
+    ] {
+        let node = expr_sv(expression);
         let mut diagnostics = Diagnostics::new();
         let value = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
-        assert!(value.is_none(), "{operand}: {value:?}");
+        assert!(value.is_none(), "{expression}: {value:?}");
         let [error] = diagnostics.all()[..] else {
-            panic!("{operand}: {:?}", diagnostics.all())
+            panic!("{expression}: {:?}", diagnostics.all())
         };
         assert!(
-            error.message.contains(problem),
-            "{operand}: {}",
+            error
+                .message
+                .contains("dynamically sized bit-stream operand"),
+            "{expression}: {}",
+            error.message
+        );
+        assert_eq!(node.text_at(error.range).trim(), "S");
+    }
+}
+
+/// A condition of a constant function is no assignment, so a stream whose
+/// width only its value gives is reported there, in an `if` and a loop as in
+/// a `case` (IEEE 1800-2017 §11.4.14). A stream of a fixed width is read.
+#[test]
+fn a_condition_does_not_read_a_dynamically_sized_stream() {
+    let declared = "string t; t = \"A\";";
+    for statement in [
+        "if ({>>{t}}) return 1;",
+        "while ({>>{t}}) return 1;",
+        "for (int i = 0; {>>{t}}; i++) return 1;",
+        "do begin end while ({>>{t}});",
+        "case ({>>{t}}) 8'h41: return 1; default: return 2; endcase",
+    ] {
+        let source =
+            format!("function automatic int f(); {declared} {statement} return 0; endfunction");
+        let scope = scope_of_sv(&source);
+        let node = expr_sv("f()");
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
+        assert!(value.is_none(), "{statement}: {value:?}");
+        let [error] = diagnostics.all()[..] else {
+            panic!("{statement}: {:?}", diagnostics.all())
+        };
+        assert!(
+            error
+                .message
+                .contains("dynamically sized bit-stream operand"),
+            "{statement}: {}",
+            error.message
+        );
+    }
+    let scope =
+        scope_of_sv("function automatic int f(); if ({>>{8'h41}}) return 1; return 0; endfunction");
+    assert_eq!(eval_sv(&scope, "f()"), Value::int(1, 32, Sign::Signed));
+}
+
+/// A parameter a constant function declares without a type takes the width
+/// of the value of the stream that initializes it, as one of a module does
+/// (IEEE 1800-2017 §6.20.2, §11.4.14): no operand is dropped for want of a
+/// width where the declarations of the body are read.
+#[test]
+fn an_untyped_parameter_of_a_constant_function_keeps_every_bit_of_its_stream() {
+    let make = "function automatic string make_s(); return \"AB\"; endfunction \
+                typedef byte bytes_t[$];";
+    for (declaration, bits, value) in [
+        ("localparam P = {>>{make_s()}};", 16, "32'h4142"),
+        ("localparam P = ({>>{make_s()}});", 16, "32'h4142"),
+        ("localparam P = {>>{8'h01, make_s()}};", 24, "32'h014142"),
+        (
+            "localparam P = {>>{{<<byte{make_s()}}, 8'h01}};",
+            24,
+            "32'h424101",
+        ),
+        (
+            "localparam string S = \"ab\"; localparam P = {>>{S.toupper()}};",
+            16,
+            "32'h4142",
+        ),
+        (
+            "localparam signed P = {>>{8'h80, make_s()}};",
+            24,
+            "32'hff804142",
+        ),
+        (
+            "localparam Q = {>>{make_s()}}, P = {>>{Q, make_s()}};",
+            32,
+            "32'h41424142",
+        ),
+        ("localparam P = {>>{bytes_t'{1, 2, 3}}};", 24, "32'h010203"),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "{make} function automatic int width(); {declaration} return $bits(P); endfunction \
+             function automatic logic [31:0] value(); {declaration} return 32'(P); endfunction \
+             function automatic int skipped(); \
+               if (0) begin {declaration} return $bits(P); end return 7; endfunction"
+        ));
+        assert_eq!(
+            eval_sv(&scope, "width()"),
+            Value::int(bits, 32, Sign::Signed),
+            "{declaration}"
+        );
+        assert_eq!(
+            eval_sv(&scope, "value()").to_string(),
+            eval_sv(&scope, value).to_string(),
+            "{declaration}"
+        );
+        assert_eq!(
+            eval_sv(&scope, "skipped()"),
+            Value::int(7, 32, Sign::Signed),
+            "{declaration}"
+        );
+    }
+}
+
+/// A stream is the source of an assignment wherever a body writes one, also
+/// where an operand is a typed pattern, which the walk of the declarations
+/// types before the body runs (IEEE 1800-2017 §10.9, §11.4.14).
+#[test]
+fn a_stream_of_a_typed_pattern_is_read_in_each_assignment_of_a_body() {
+    for body in [
+        "logic [15:0] x; x = {>>{bytes_t'{1, 2}}}; return x;",
+        "logic [15:0] x = {>>{bytes_t'{1, 2}}}; return x;",
+        "return {>>{bytes_t'{1, 2}}};",
+        "localparam P = {>>{bytes_t'{1, 2}}}; return P;",
+        "localparam logic [15:0] P = {>>{bytes_t'{1, 2}}}; return P;",
+        "for (logic [15:0] x = {>>{bytes_t'{1, 2}}}; 1; x++) return x;",
+        "logic [15:0] x; for (x = {>>{bytes_t'{1, 2}}}; 1; x++) return x;",
+        "logic [15:0] x; x = 16'h0102; if (0) x = {>>{bytes_t'{3, 4}}}; return x;",
+    ] {
+        let scope = scope_of_sv(&format!(
+            "typedef byte bytes_t[$]; \
+             function automatic logic [15:0] f(); {body} endfunction"
+        ));
+        let node = expr_sv("f()");
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
+        assert!(
+            diagnostics.all().is_empty(),
+            "{body}: {:?}",
+            diagnostics.all()
+        );
+        assert_eq!(
+            value.and_then(|value| value.to_i128()),
+            Some(0x0102),
+            "{body}"
+        );
+    }
+}
+
+/// A formal argument gives a stream its type, so a query of the type of a
+/// call reads no operand of one (IEEE 1800-2017 §20.6.2), and neither does a
+/// call in the arm of a conditional that is not selected (§11.4.11): not
+/// where the formal has a width, and not where it is a string.
+#[test]
+fn a_type_query_does_not_run_a_stream_given_to_an_argument() {
+    let scope = scope_of_sv(
+        "string s; \
+         function automatic string spin(); while (1) ; return \"A\"; endfunction \
+         function automatic logic [31:0] bits(input logic [31:0] a); return a; endfunction \
+         function automatic int text(input string a); return a.len(); endfunction",
+    );
+    for (expression, value) in [
+        ("$bits(bits({>>{s}}))", 32),
+        ("$bits(bits({>>{{<<{s}}, 8'h1}}))", 32),
+        ("$bits(text({>>{s}}))", 32),
+        ("1 ? 7 : bits({>>{spin()}})", 7),
+        ("1 ? 7 : text({>>{spin()}})", 7),
+        ("1 ? 7 : 32'({>>{spin()}})", 7),
+    ] {
+        let node = expr_sv(expression);
+        let mut diagnostics = Diagnostics::new();
+        let read = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
+        assert!(
+            diagnostics.all().is_empty(),
+            "{expression}: {:?}",
+            diagnostics.all()
+        );
+        assert_eq!(
+            read.and_then(|read| read.to_i128()),
+            Some(value),
+            "{expression}"
+        );
+    }
+}
+
+/// A cast that writes a type or a size fixes the width of its result, so a
+/// query of that type alone is answered without reading the operand of the
+/// stream (IEEE 1800-2017 §6.24.1): the illegal constant read of a variable
+/// never happens, and a stream of the same operand outside such a cast is
+/// still reported.
+#[test]
+fn a_cast_that_writes_a_width_answers_a_type_query_without_the_stream() {
+    let scope = scope_of_sv("string s;");
+    for (expression, bits) in [("$bits(32'({>>{s}}))", 32), ("$bits(int'({>>{s}}))", 32)] {
+        let node = expr_sv(expression);
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
+        assert!(
+            diagnostics.all().is_empty(),
+            "{expression}: {:?}",
+            diagnostics.all()
+        );
+        assert_eq!(
+            value,
+            Some(Value::int(bits, 32, Sign::Signed)),
+            "{expression}"
+        );
+    }
+}
+
+/// A stream whose width comes from its value is read inside another stream
+/// that is itself read, nested to any depth (IEEE 1800-2017 §11.4.14).
+#[test]
+fn a_nested_stream_is_read_where_the_stream_around_it_is() {
+    for expression in ["{>>{{>>{S}}}}", "{>>{{>>{{>>{S}}}}}}", "16'({>>{{>>{S}}}})"] {
+        let scope = scope_of_sv(&format!(
+            "localparam string S = \"ab\"; localparam P = {expression};"
+        ));
+        let node = expr_sv("P");
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
+        assert!(
+            diagnostics.all().is_empty(),
+            "{expression}: {:?}",
+            diagnostics.all()
+        );
+        let Some(Value::Int(bits, _)) = value else {
+            panic!("{expression}: {value:?}")
+        };
+        assert_eq!(bits.width(), 16, "{expression}");
+    }
+}
+
+/// An operand that is no bit-stream is an error at the operand, and so is a
+/// stream wider than a value may be.
+#[test]
+fn streaming_operands_that_are_not_read_are_reported_at_the_operand() {
+    let scope = scope_of_sv("localparam real R[2] = '{1.0, 2.0}; localparam string S = \"AB\";");
+    for (stream, operand, target) in [
+        ("{>>{R}}", "R", None),
+        (
+            "{>>{S, 1 ? 1.0 : 2.0}}",
+            "1 ? 1.0 : 2.0",
+            Some(DataType::int()),
+        ),
+    ] {
+        let node = expr_sv(stream);
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, target.as_ref());
+        assert!(value.is_none(), "{stream}: {value:?}");
+        let [error] = diagnostics.all()[..] else {
+            panic!("{stream}: {:?}", diagnostics.all())
+        };
+        assert!(
+            error.message.contains("must have a bit-stream type"),
+            "{stream}: {}",
             error.message
         );
         assert_eq!(node.text_at(error.range).trim(), operand);
@@ -34371,6 +34775,48 @@ fn an_empty_reduction_checks_calls_without_running_the_projection() {
          endfunction",
     );
     assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(1));
+}
+
+/// A cast in a projection reads a dynamically sized stream, of the iterator
+/// too, and a stream reads a reduction as an operand (§7.12.3, §11.4.14). The
+/// clause is an expression of its own, so a stream around the call does not
+/// let a bare stream in the clause take its width from its value.
+#[test]
+fn a_reduction_reads_a_dynamically_sized_stream_where_a_cast_gives_its_width() {
+    let declarations = "byte a[2][$]; byte b[$] = '{0, 0, 0, 3};
+         int q[$] = '{1, 2}; shortint s[$] = '{1, 2};";
+    let function = |call: &str| {
+        format!(
+            "function automatic int f();
+               {declarations}
+               a[0] = '{{0, 0, 0, 1}}; a[1] = '{{0, 0, 1, 0}};
+               return {call};
+             endfunction"
+        )
+    };
+    for (call, value) in [
+        ("a.sum with (int'({>>{item}}))", 257),
+        ("q.sum(v) with (v + int'({>>{b}}))", 9),
+        ("int'({>>{s.sum, s.product}})", 0x0003_0002),
+    ] {
+        let scope = scope_of_sv(&function(call));
+        assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(value), "{call}");
+    }
+    for call in ["q.sum with ({>>{b}})", "int'({>>{q.sum with ({>>{b}})}})"] {
+        let (_, diagnostics, source) =
+            scope_reporting(&format!("{} localparam R = f();", function(call)));
+        let [error] = diagnostics.all()[..] else {
+            panic!("{source}: {diagnostics:?}");
+        };
+        assert!(
+            error
+                .message
+                .contains("dynamically sized bit-stream operand"),
+            "{source}: {error:?}"
+        );
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], "b", "{source}");
+    }
 }
 
 /// The iterator is a value. Its index is selected with a dot (§7.12.4).

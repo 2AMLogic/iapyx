@@ -7,7 +7,7 @@
 //! its scope and the parameters and the specparams it names, `top.u0 P=7`.
 //!
 //! Name resolution reads a constant from a finished plan through
-//! [`Plan::constant`]: the size of a dimension of an array of interface ports
+//! [`Plan::constant_index`]: the size of a dimension of an array of interface ports
 //! and of the array connected to it (IEEE 1800 §23.3.3.5) is the value of a
 //! constant expression written in a scope the plan elaborates, so the plan
 //! gives it, per instance.
@@ -338,10 +338,11 @@ impl Probe<'_> {
                         .identifier
                         .strip_prefix('\\')
                         .unwrap_or(&segment.identifier);
-                    match segment.index {
-                        Some(index) => format!("{name}[{index}]"),
-                        None => name.to_owned(),
+                    let mut name = name.to_owned();
+                    for index in &segment.indices {
+                        name.push_str(&format!("[{index}]"));
                     }
+                    name
                 }),
         );
         let mut path = path;
@@ -369,7 +370,7 @@ impl Probe<'_> {
                 token_resolved(self.design, self.scope, token, site)
             }),
             (None, Some(node)) => probe_expression(self, |site| {
-                expression_resolved(self.design, self.scope, node, None, site)
+                expression_resolved(self.design, self.scope, node, site)
             }),
             (None, None) => return None,
         };
@@ -397,29 +398,22 @@ fn probe_expression(
 }
 
 impl Plan {
-    /// The value of the constant expression `node` as the scope `scope` of
-    /// the plan reads it, which is as a range bound or a generate condition
-    /// reads one (IEEE 1364-2005 §3.12, §12.2.2): a parameter or a loop index
-    /// gives it, a specparam does not. The read's reports are dropped, as the
-    /// caller asks only for a value. `None` when the scope gives it none or
-    /// the value is not an integer.
-    pub(crate) fn constant(&self, scope: ScopeId, node: &SyntaxNode) -> Option<i128> {
-        match expression_resolved(
+    /// Read an instance index or bound in the finished plan, with the
+    /// parameters and loop indices of this scope (IEEE 1800 §23.6).
+    /// The caller checks the index and supplies its own diagnostics.
+    pub(crate) fn constant_index(&self, scope: ScopeId, node: &SyntaxNode) -> super::IndexRead {
+        let evaluated = expression_resolved(
             self,
             scope,
             node,
-            None,
             Site {
                 reference: None,
                 in_specparam: false,
                 declaration: &|_| None,
             },
         )
-        .value
-        {
-            Value::Error => None,
-            value => value.to_i128(),
-        }
+        .value;
+        super::element_index(node, &evaluated)
     }
 }
 

@@ -17,8 +17,8 @@ use super::param::{self, Declared, Expressions, ParamType, Read, ResolvedType};
 use super::value::Value;
 use super::{
     loc, render_path, scope_path, ArrayElement, Code, DefinitionKind, Diagnostic,
-    GenerateConstruct, Loc, Origin, Parameter, Plan, Scope, ScopeId, ScopeKind, ScopeSegment,
-    Section, Specparam, ValueSource,
+    GenerateConstruct, IndexRead, Loc, Origin, Parameter, Plan, Scope, ScopeId, ScopeKind,
+    ScopeSegment, Section, Specparam, ValueSource,
 };
 use crate::design::Severity;
 use crate::typing::data_type::{ArrayDimension, DataType};
@@ -213,6 +213,12 @@ struct Site<'a> {
     node: Option<SyntaxNode>,
     instantiation: Option<ast::Instantiation>,
     element: Option<ArrayElement>,
+}
+
+/// Where the plan needs a signed 64-bit instance index.
+enum IndexSite<'a> {
+    Bound(&'a SyntaxNode),
+    Defparam,
 }
 
 /// An instance array's extent: its bounds from the smaller to the larger,
@@ -809,7 +815,7 @@ impl Expressions for Context<'_> {
 /// Each instantiation or generate declaration on the way to the root,
 /// with its array or loop index. Alternatives with the same name have
 /// distinct locations, even when they instantiate the same module.
-type ScopeSites = Vec<(Loc, Option<i128>)>;
+type ScopeSites = Vec<(Loc, Vec<i128>)>;
 
 struct CollectedDefparams {
     scope_sites: ScopeSites,
@@ -881,7 +887,7 @@ impl Builder {
                 design,
                 None,
                 Site {
-                    segment: ScopeSegment::new(name, None),
+                    segment: ScopeSegment::new(name, []),
                     definition,
                     overrides: &[],
                     root: true,
@@ -932,7 +938,7 @@ impl Builder {
             .filter_map(|id| {
                 let scope = &self.scopes[id].scope;
                 let at = loc(self.file(scope.parent?), scope.node.as_ref()?.text_range());
-                Some((at, scope.index()))
+                Some((at, scope.indices().to_vec()))
             })
             .collect()
     }
@@ -2450,115 +2456,186 @@ impl Builder {
             self.one_instance(
                 design,
                 scope,
-                ScopeSegment::new(name, None),
+                ScopeSegment::new(name, []),
                 target,
                 instance.syntax().clone(),
                 None,
             );
             return;
         };
-        if let Some(extra) = instance.syntax().child_nodes(DIMENSION).nth(1) {
-            self.unsupported(
-                &extra,
+        // IEEE 1800 §23.3.2 writes any number of unpacked dimensions after
+        // the name; the Verilog-2005 grammar takes one range.
+        let arrays: Vec<SyntaxNode> = instance.syntax().child_nodes(DIMENSION).collect();
+        let mut extents = Vec::with_capacity(arrays.len());
+        for array in &arrays {
+            let Some(extent) = self.instance_extent(design, scope, array) else {
+                return;
+            };
+            extents.push(extent);
+        }
+        let count = extents.iter().try_fold(1usize, |count, extent| {
+            let span = extent.high.checked_sub(extent.low)?;
+            let span = usize::try_from(span).ok()?.checked_add(1)?;
+            count
+                .checked_mul(span)
+                .filter(|&count| count <= MAX_ELEMENTS)
+        });
+        let Some(count) = count else {
+            self.report(
+                &array,
                 file,
-                Section::InstanceArrays,
-                "not supported yet: a multidimensional instance array",
+                format!("an instance array with more than {MAX_ELEMENTS} elements"),
             );
             return;
+        };
+        // No dimension is longer than the count of elements, so each span
+        // fits.
+        let spans: std::sync::Arc<[usize]> = extents
+            .iter()
+            .map(|extent| (extent.high - extent.low) as usize + 1)
+            .collect();
+        // The elements in the order of their indices, the rightmost varying
+        // fastest.
+        let mut indices: Vec<i128> = extents.iter().map(|extent| extent.low).collect();
+        loop {
+            // The left bound as written names the first element, whichever
+            // bound is the larger, and the rightmost dimension varies most
+            // rapidly (IEEE 1800 §23.3.3.5).
+            let ordinal = extents.iter().zip(spans.iter()).zip(&indices).fold(
+                0,
+                |ordinal, ((extent, &span), &index)| {
+                    let place = if extent.left == extent.high {
+                        extent.high - index
+                    } else {
+                        index - extent.low
+                    };
+                    ordinal * span + place as usize
+                },
+            );
+            self.one_instance(
+                design,
+                scope,
+                ScopeSegment::new(name, indices.iter().copied()),
+                target,
+                instance.syntax().clone(),
+                Some(ArrayElement {
+                    count,
+                    ordinal,
+                    spans: spans.clone(),
+                }),
+            );
+            // Step the indices on, from the rightmost dimension.
+            let Some(at) = indices
+                .iter()
+                .zip(&extents)
+                .rposition(|(&index, extent)| index < extent.high)
+            else {
+                break;
+            };
+            indices[at] += 1;
+            for (index, extent) in indices.iter_mut().zip(&extents).skip(at + 1) {
+                *index = extent.low;
+            }
         }
+    }
+
+    /// The bounds of one dimension of an instance array, or `None` once
+    /// they are reported.
+    fn instance_extent(
+        &mut self,
+        design: &super::Plan,
+        scope: ScopeId,
+        array: &SyntaxNode,
+    ) -> Option<Extent> {
+        let file = self.file(scope);
         // IEEE 1800-2017 §7.4.2: a dimension written as a size starts
         // at zero. A range instead uses its two explicit bounds.
-        let mut bounds = ast::exprs(&array);
+        let mut bounds = ast::exprs(array);
         let (first, second) = match (bounds.next(), bounds.next()) {
             (Some(first), second) if second.is_some() || array.language().is_systemverilog() => {
                 (first, second)
             }
             _ => {
                 self.report(
-                    &array,
+                    array,
                     file,
                     "an instance array without both its bounds".to_owned(),
                 );
-                return;
+                return None;
             }
         };
+        let first = self.index_value(design, scope, &first, IndexSite::Bound(array))?;
+        let (left, right) = if let Some(second) = second {
+            let right = self.index_value(design, scope, &second, IndexSite::Bound(array))?;
+            (first, right)
+        } else if first > 0 {
+            (0, first - 1)
+        } else {
+            self.report(
+                array,
+                file,
+                "an instance array whose size is not positive".to_owned(),
+            );
+            return None;
+        };
+        Some(Extent {
+            low: i128::from(left.min(right)),
+            high: i128::from(left.max(right)),
+            left: i128::from(left),
+        })
+    }
+
+    /// A declaration and a defparam must name an element by the same
+    /// index as a hierarchical reference. Reject a bad index before
+    /// creating a scope or adding a segment to an override path.
+    fn index_value(
+        &mut self,
+        design: &super::Plan,
+        scope: ScopeId,
+        expr: &SyntaxNode,
+        site: IndexSite<'_>,
+    ) -> Option<i64> {
         let mut cx = Context {
             builder: self,
             design,
             scope,
             in_specparam: false,
         };
-        let first = cx.expression(&first, None).value;
-        let second = second.map(|bound| cx.expression(&bound, None).value);
-        let extent = match second {
-            Some(second) => match (first.to_i128(), second.to_i128()) {
-                (Some(left), Some(right)) => Some(Extent {
-                    low: left.min(right),
-                    high: left.max(right),
-                    left,
-                }),
-                _ if matches!(first, Value::Error) || matches!(second, Value::Error) => return,
-                _ => None,
-            },
-            None => match first.to_i128() {
-                Some(size) if size > 0 => Some(Extent {
-                    low: 0,
-                    high: size - 1,
-                    left: 0,
-                }),
-                Some(_) => {
-                    self.report(
-                        &array,
-                        file,
-                        "an instance array whose size is not positive".to_owned(),
-                    );
-                    return;
-                }
-                None if matches!(first, Value::Error) => return,
-                None => None,
-            },
-        };
-        let Some(extent) = extent else {
-            self.report(
-                &array,
-                file,
-                "an instance array whose bounds are not constant integers".to_owned(),
-            );
-            return;
-        };
-        match extent
-            .high
-            .checked_sub(extent.low)
-            .and_then(|span| usize::try_from(span).ok())
-        {
-            Some(span) if span < MAX_ELEMENTS => {
-                let count = span + 1;
-                for index in extent.low..=extent.high {
-                    // The left bound as written names the first element, whichever bound is the larger.
-                    let ordinal = if extent.left == extent.high {
-                        extent.high - index
-                    } else {
-                        index - extent.low
+        let value = cx.expression(expr, None).value;
+        let file = self.file(scope);
+        let number = match super::element_index(expr, &value) {
+            IndexRead::Index(index) => return Some(index),
+            IndexRead::Unaddressable(number) => number.to_string(),
+            IndexRead::Overflow => expr.text().to_string(),
+            IndexRead::Unknown => {
+                if !matches!(value, Value::Error) {
+                    let (at, message) = match site {
+                        IndexSite::Bound(array) => (
+                            array,
+                            "an instance array whose bounds are not constant integers",
+                        ),
+                        IndexSite::Defparam => (
+                            expr,
+                            "an index of a defparam target that is not a constant integer",
+                        ),
                     };
-                    self.one_instance(
-                        design,
-                        scope,
-                        ScopeSegment::new(name, Some(index)),
-                        target,
-                        instance.syntax().clone(),
-                        Some(ArrayElement {
-                            count,
-                            ordinal: ordinal as usize,
-                        }),
-                    );
+                    self.report(at, file, message.to_owned());
                 }
+                return None;
             }
-            _ => self.report(
-                &array,
-                file,
-                format!("an instance array with more than {MAX_ELEMENTS} elements"),
+        };
+        let what = match site {
+            IndexSite::Bound(_) => format!("an instance array whose bound {number} is"),
+            IndexSite::Defparam => format!("an index {number} of a defparam target that is"),
+        };
+        self.report(
+            expr,
+            file,
+            format!(
+                "{what} outside the indices of an elaborated design, which are the signed 64-bit integers"
             ),
-        }
+        );
+        None
     }
 
     fn one_instance(
@@ -2625,7 +2702,7 @@ impl Builder {
         for child in path.children() {
             match child.kind() {
                 PATH_NAME => {
-                    segments.push(ScopeSegment::new(child.first_token_text()?, None));
+                    segments.push(ScopeSegment::new(child.first_token_text()?, []));
                     names.push(child.text_range());
                 }
                 SELECT => {
@@ -2642,41 +2719,8 @@ impl Builder {
                         );
                         return None;
                     };
-                    if current.index.is_some() {
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                Code::Unsupported,
-                                loc(file, child.text_range()),
-                                "not supported yet: multiple indices on a defparam target segment"
-                                    .to_owned(),
-                            )
-                            .in_section(Section::Parameters),
-                        );
-                        return None;
-                    }
-                    let value = {
-                        let mut cx = Context {
-                            builder: self,
-                            design,
-                            scope,
-                            in_specparam: false,
-                        };
-                        cx.expression(index, None).value
-                    };
-                    match value.to_i128() {
-                        Some(value) => current.index = Some(value),
-                        None => {
-                            if !matches!(value, Value::Error) {
-                                self.diagnostics.push(Diagnostic::error(
-                                    Code::Parameter,
-                                    loc(file, index.text_range()),
-                                    "an index of a defparam target that is not a constant integer"
-                                        .to_owned(),
-                                ));
-                            }
-                            return None;
-                        }
-                    }
+                    let index = self.index_value(design, scope, index, IndexSite::Defparam)?;
+                    current.indices.push(i128::from(index));
                 }
                 _ => {}
             }
@@ -2848,7 +2892,7 @@ impl Builder {
             {
                 return descend(None);
             }
-            let module_name = first.index.is_none()
+            let module_name = first.indices.is_empty()
                 && matches!(scope.kind, ScopeKind::Instance { definition }
                     if design.definitions[definition].name == name);
             let enclosing = (instance_name || module_name).then_some(id);
@@ -2972,7 +3016,7 @@ impl Builder {
             let Some((parameter, parents)) = defparam.segments.split_last() else {
                 continue;
             };
-            if parameter.index.is_some() {
+            if !parameter.indices.is_empty() {
                 diagnostics.push(Diagnostic::error(
                     Code::Parameter,
                     loc(defparam.file, defparam.node.text_range()),
@@ -3077,7 +3121,7 @@ impl Builder {
                             &ty,
                             (last.as_str(), module.name.as_str()),
                         ),
-                        None => (cx.expression(&defparam.expr, None).value, None),
+                        None => (cx.expression_in_width(&defparam.expr, None).value, None),
                     }
                 })
             });

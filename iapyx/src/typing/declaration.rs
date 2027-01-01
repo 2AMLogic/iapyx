@@ -1525,14 +1525,19 @@ impl Evaluator<'_> {
     ) -> Option<Binding> {
         let met = self.diags.undetermined_met();
         let inferred = declared_element.is_none();
+        let signed = |ty: DataType| match signing {
+            Some(sign) => ty.with_sign(sign),
+            None => ty,
+        };
         let element = match declared_element {
             Some(ty) => ty,
             None => {
-                let ty = self.eval(value, SELF, false).ty;
-                match signing {
-                    Some(sign) => ty.with_sign(sign),
-                    None => ty,
+                if let Some(read) = self.untyped_stream(value) {
+                    let ty = signed(read.ty);
+                    let value = read.value?.convert_to(&ty);
+                    return Some(Binding::constant(ty, value));
                 }
+                signed(self.eval(value, SELF, false).ty)
             }
         };
         let ty = self.with_unpackaged(element, dimensions.iter().cloned());
@@ -1599,12 +1604,13 @@ impl Evaluator<'_> {
             return Some((name, Binding::variable(DataType::Error)));
         }
         let value = assign.value()?;
-        let ty = written.cloned().unwrap_or_else(|| self.type_of(&value));
-        let (ty, value) = if written.is_none() {
-            self.value_of_inferred_type(&value, ty)?
+        let (ty, value) = if let Some(ty) = written {
+            (ty.clone(), self.evaluate(&value, Some(ty))?)
+        } else if let Some(read) = self.untyped_stream(&value) {
+            (read.ty, read.value?)
         } else {
-            let read = self.evaluate(&value, Some(&ty))?;
-            (ty, read)
+            let ty = self.type_of(&value);
+            self.value_of_inferred_type(&value, ty)?
         };
         Some((name, Binding::constant(ty, value)))
     }

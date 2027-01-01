@@ -1044,7 +1044,7 @@ impl Evaluator<'_> {
         // integral (IEEE 1800-2017 §7.8).
         if formal.any_integral(receiver) {
             let at = argument.syntax().text_range();
-            let evaluated = self.argument(argument, SELF, want);
+            let evaluated = self.argument(argument, want);
             let evaluated = self.only_value(evaluated, at);
             if evaluated.ty == DataType::Error {
                 return None;

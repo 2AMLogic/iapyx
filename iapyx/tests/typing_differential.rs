@@ -364,6 +364,8 @@ fn systemverilog_cases() -> Vec<Case> {
         "{>>4{u12}}",
         "{<<8{u8, u4}}",
         "{>>8{u8, u4}}",
+        "{>>{u8, 1'b1 ? 4'h3 : 4'h4}}",
+        "{>>{u8, 1'b0 -> 1'b0}}",
         "{<<{u8}}",
         "{>>{u8}}",
         "{<<8{u12, 8'h0F}}",
@@ -2238,6 +2240,47 @@ const STREAM_OPERANDS: Fixture = Fixture {
         localparam row_t ROW = '{8'hab, '{4'hc, 4'hd}};",
     functions: "",
 };
+
+/// A stream of a queue or a dynamic array in a constant function, into a
+/// target of its own width, against Verilator at run time (IEEE 1800-2017
+/// §11.4.14.1). A wider target is not compared: the two place the stream
+/// differently, as `docs/typing-coverage.md` records. Verilator refuses a
+/// string and an associative array as operands.
+#[test]
+fn streams_of_dynamically_sized_operands_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 rejects a streaming concatenation",
+    ) {
+        return;
+    }
+    let body = "function automatic logic [23:0] queued(input byte first); \
+        byte v[$]; logic [23:0] x; v.push_back(first); v.push_back(2); v.push_back(3); \
+        x = {>>{v}}; return x; endfunction \
+        function automatic logic [15:0] reversed(input byte first); \
+        byte v[]; logic [15:0] x; v = new [2]; v[0] = first; v[1] = 2; \
+        x = {<<byte{v}}; return x; endfunction";
+    let scope = typing_common::scope_of_sv(body);
+    let runtime = format!(
+        "module top; {body}\ninitial begin\nbyte first = 8'h12;\n\
+         $display(\"0 %h\", queued(first));\n$display(\"1 %h\", reversed(first));\n\
+         $finish;\nend\nendmodule\n"
+    );
+    let dir = Scratch::new("iapyx-typing-differential", "stream-dynamic");
+    let seen = parse_output(&run_verilator(&dir, "stream_dynamic", &runtime));
+    for (id, call, value) in [
+        (0, "queued(8'h12)", "120203"),
+        (1, "reversed(8'h12)", "0212"),
+    ] {
+        let width = value.len() * 4;
+        assert_eq!(
+            typing_common::eval_sv(&scope, call),
+            typing_common::eval_sv(&scope, &format!("{width}'h{value}")),
+            "{call}"
+        );
+        assert_eq!(seen[&id], value, "{call}");
+    }
+}
 
 /// Verilator 5.054 folds no stream of an unpacked operand into a constant
 /// (`Unknown node type in emitInitializerBody`), so it reads the streams

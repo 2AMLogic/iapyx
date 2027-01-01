@@ -171,7 +171,7 @@ const PROBES: [Probe; 18] = [
     Probe {
         section: "§11.4.14",
         construct: "dynamically sized bit-stream operand",
-        source: "localparam string S = \"ab\"; localparam P = {<< byte {S}};",
+        source: "localparam string S = \"ab\"; localparam P = $bits({<< byte {S}});",
     },
     Probe {
         section: "§11.4.14",

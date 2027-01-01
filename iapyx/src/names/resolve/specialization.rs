@@ -5,18 +5,19 @@
 use super::interface_names::InterfaceChecks;
 use super::{
     lookup, path, ArrayShape, Builder, Callees, ClassArgument, ClassBindings, Cursor, ElementId,
-    FileId, HeldArgument, HeldAssignments, InstanceId, ResultReceiver, ResultTail, ScopeId,
-    ScopeKind, Site, Substitution, SymbolId, SymbolKind, SyntaxNode, Target, TextRange, TypeActual,
-    TypeName, TypeRef, Use,
+    FileId, HeldArgument, HeldAssignments, InstanceId, Miss, ResultReceiver, ResultTail, ScopeId,
+    ScopeKind, Site, Substitution, SymbolId, SymbolKind, SyntaxNode, Tables, Target, TextRange,
+    TypeActual, TypeName, TypeRef, Use,
 };
+use crate::design::TimeScale;
 use crate::names::build::{PackedDimension, UnpackedDimension};
 use crate::names::ElementKind;
-use crate::typing::scope::identifier_key;
+use crate::typing::scope::{identifier_key, DelayCorner};
 use crate::typing::{ArrayDimension, Binding, DataType, Diagnostics, Evaluator, Resolver};
 use iapyx_syntax::ast::{AstNode, ParamAssign};
 use iapyx_syntax::text::TextSize;
 use iapyx_syntax::SyntaxKind::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 // Recursive qualifiers can produce an unbounded sequence of distinct classes.
@@ -442,7 +443,7 @@ impl Builder {
             .element
             .unwrap();
         self.selected_specialization(&member.qualifier, object)
-            .is_some_and(|requested| self.different_specializations(owner, object, &requested, 0))
+            .is_some_and(|requested| self.different_specializations(owner, object, &requested))
     }
 
     fn report_other_specialization(&mut self, at: Use, member: ScopedMember) {
@@ -474,9 +475,8 @@ impl Builder {
         reference: &TypeRef,
         bindings: &[(SymbolId, ClassArgument)],
         scope: ScopeId,
-        depth: usize,
     ) -> Vec<SymbolId> {
-        self.type_parameter_read(reference, bindings, None, scope, depth)
+        self.type_parameter_read(reference, bindings, None, scope, 0)
             .into_iter()
             .collect()
     }
@@ -1427,7 +1427,7 @@ impl Builder {
             .class_parameters(class)
             .into_iter()
             .all(|parameter| self.has_default(parameter) || given.contains(&parameter));
-        complete.then(|| self.substituted_bindings(&arguments, enclosing, 0))
+        complete.then(|| self.substituted_bindings(&arguments, enclosing))
     }
 
     /// The named arguments of a call held at a type parameter. The formal a
@@ -1686,7 +1686,7 @@ impl Builder {
             // A hidden member of a generic class is read in the accessing
             // specialization alone (§8.25).
             return (self.in_generic_class(self.elements[owner].scope)
-                && self.different_specializations(owner, enclosing, given, 0))
+                && self.different_specializations(owner, enclosing, given))
             .then(|| {
                 format!(
                     "`{}` is `{qualifier}` in the class `{}`, and this access selects a different specialization ({})",
@@ -1708,7 +1708,7 @@ impl Builder {
         target: &ConstructorTarget,
         enclosing: &ClassBindings,
     ) -> Option<String> {
-        let mut bindings = self.substituted_bindings(&target.bindings, enclosing, 0);
+        let mut bindings = self.substituted_bindings(&target.bindings, enclosing);
         bindings.extend_from_slice(enclosing);
         // The class the specialization gives shall not be abstract either
         // (§8.21, §8.26.5).
@@ -1725,7 +1725,7 @@ impl Builder {
         if self.may_read(&read_in, class, qualifier) {
             let given = self.specialization_bindings(class, &given, enclosing);
             return (self.in_generic_class(scope)
-                && self.different_specializations(class, enclosing, &given, 0))
+                && self.different_specializations(class, enclosing, &given))
             .then(|| {
                 format!(
                     "`new` is `{qualifier}` in the class `{}`, and this access selects a different specialization (new)",
@@ -2189,20 +2189,24 @@ impl Builder {
     /// Read an index in its lexical scope (§23.6), with the parameter values
     /// of this elaborated instance. The plan can evaluate the expression itself
     /// when intervening class or procedural scopes do not change its names.
+    /// Both evaluators preserve numeric overflow for the endpoint check.
     pub(super) fn select_index(
         &self,
         plan: &crate::elab::plan::Plan,
         reference: crate::elab::plan::ScopeId,
         scope: ScopeId,
         index: &SyntaxNode,
-    ) -> Option<i128> {
-        let plan_scope =
-            std::iter::successors(Some(scope), |&id| self.scopes[id].parent).find(|&id| {
+    ) -> super::IndexRead {
+        let Some(plan_scope) = std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
+            .find(|&id| {
                 !matches!(
                     self.scopes[id].kind,
                     ScopeKind::Class | ScopeKind::Block | ScopeKind::Function | ScopeKind::Task
                 )
-            })?;
+            })
+        else {
+            return super::IndexRead::Unknown;
+        };
         let tables = self.tables();
         let local = scope != plan_scope
             && index
@@ -2214,7 +2218,7 @@ impl Builder {
                     symbol(scope) != symbol(plan_scope)
                 });
         if !local {
-            return plan.constant(reference, index);
+            return plan.constant_index(reference, index);
         }
         let bindings =
             self.plan_parameter_bindings(plan, plan_scope, reference, &mut HashMap::new());
@@ -2224,10 +2228,17 @@ impl Builder {
             enclosing: &bindings,
             depth: 0,
             constants: &RefCell::new(BTreeMap::new()),
+            strict: None,
         };
         let mut diagnostics = Diagnostics::new();
-        let value = Evaluator::new(&reader, &mut diagnostics).evaluate(index, None)?;
-        diagnostics.is_empty().then(|| value.to_i128()).flatten()
+        // A local expression contains an identifier, so it cannot be a
+        // directly written decimal.
+        match Evaluator::new(&reader, &mut diagnostics).evaluate(index, None) {
+            Some(crate::typing::Value::Int(bits, sign)) if diagnostics.is_empty() => {
+                super::IndexRead::from_bits(&bits, sign)
+            }
+            _ => super::IndexRead::Unknown,
+        }
     }
 
     /// The bindings of `previous` that `bindings` gives the same thing.
@@ -2438,7 +2449,7 @@ impl Builder {
         path: &HandlePath,
         object: &[(SymbolId, ClassArgument)],
     ) -> Option<ClassBindings> {
-        let mut enclosing = self.substituted_bindings(&path.arguments, object, 0);
+        let mut enclosing = self.substituted_bindings(&path.arguments, object);
         enclosing.extend_from_slice(object);
         for handle in &path.handles {
             let Some(reference) = self.named_types.get(handle) else {
@@ -2540,9 +2551,8 @@ impl Builder {
         class: ElementId,
         left: &[(SymbolId, ClassArgument)],
         right: &[(SymbolId, ClassArgument)],
-        depth: usize,
     ) -> bool {
-        self.compare_specializations(class, left, right, depth) == TypeRelation::Different
+        self.compare_specializations(class, left, right, 0) == TypeRelation::Different
     }
 
     pub(super) fn compare_specializations(
@@ -2678,6 +2688,38 @@ impl Builder {
             .unwrap_or(TypeRelation::Same)
     }
 
+    /// What `read` evaluates of a constant expression written at `used` in
+    /// `scope`, from the constants name resolution gives whatever the
+    /// instantiation: local parameters and the parameters of a package or of
+    /// the compilation unit (IEEE 1800 §6.20.4). `None` when the reading
+    /// reports anything or needs what an instantiation or elaboration gives:
+    /// the value of a parameter that can be overridden, a name that a base
+    /// given by a specialization can declare, the scale of time or the delay
+    /// corner. The scope has no hierarchical name, so a `%m` is reported and
+    /// not read.
+    pub(super) fn constant_in<T>(
+        &self,
+        scope: ScopeId,
+        used: Use,
+        read: impl FnOnce(&mut Evaluator<'_>) -> Option<T>,
+    ) -> Option<T> {
+        let elaborated = Cell::new(false);
+        let reader = ArgumentScope {
+            builder: self,
+            scope,
+            enclosing: &[],
+            depth: 0,
+            constants: &RefCell::new(BTreeMap::new()),
+            strict: Some(Strict {
+                used,
+                elaborated: &elaborated,
+            }),
+        };
+        let mut diagnostics = Diagnostics::new();
+        let value = read(&mut Evaluator::new(&reader, &mut diagnostics));
+        value.filter(|_| diagnostics.is_empty() && !elaborated.get())
+    }
+
     /// Evaluate the unpacked dimensions where their declaration was written.
     pub(super) fn declared_dimensions(
         &self,
@@ -2691,6 +2733,7 @@ impl Builder {
             enclosing,
             depth: 0,
             constants: &RefCell::new(BTreeMap::new()),
+            strict: None,
         };
         self.dimensions_of(symbol)
             .iter()
@@ -2728,6 +2771,7 @@ impl Builder {
                     enclosing,
                     depth: 0,
                     constants: &RefCell::new(BTreeMap::new()),
+                    strict: None,
                 };
                 let mut diagnostics = Diagnostics::new();
                 Evaluator::new(&reader, &mut diagnostics)
@@ -2750,6 +2794,7 @@ impl Builder {
             enclosing: &reference.arguments,
             depth: 0,
             constants: &RefCell::new(BTreeMap::new()),
+            strict: None,
         };
         let mut diagnostics = Diagnostics::new();
         let mut evaluator = Evaluator::new(&reader, &mut diagnostics);
@@ -2795,9 +2840,8 @@ impl Builder {
         &self,
         bindings: &[(SymbolId, ClassArgument)],
         enclosing: &[(SymbolId, ClassArgument)],
-        depth: usize,
     ) -> ClassBindings {
-        self.substitute_bindings(bindings, enclosing, depth, Substitution::Concrete)
+        self.substitute_bindings(bindings, enclosing, 0, Substitution::Concrete)
     }
 
     pub(super) fn substitute_bindings(
@@ -2837,13 +2881,23 @@ impl Builder {
                     enclosing,
                     depth: 0,
                     constants: &RefCell::new(BTreeMap::new()),
+                    strict: None,
                 };
                 let mut diagnostics = Diagnostics::new();
                 let mut evaluator = Evaluator::new(&reader, &mut diagnostics);
-                let ty = self
-                    .parameter_type(parameter, &mut evaluator)
-                    .unwrap_or_else(|| evaluator.type_of(expr));
-                let value = evaluator.evaluate(expr, Some(&ty));
+                let declared = self.parameter_type(parameter, &mut evaluator);
+                let stream = match &declared {
+                    None => evaluator.untyped_stream(expr),
+                    Some(_) => None,
+                };
+                let (ty, value) = match stream {
+                    Some(read) => (read.ty, read.value),
+                    None => {
+                        let ty = declared.unwrap_or_else(|| evaluator.type_of(expr));
+                        let value = evaluator.evaluate(expr, Some(&ty));
+                        (ty, value)
+                    }
+                };
                 match value {
                     Some(value) if diagnostics.is_empty() => {
                         ClassArgument::Constant(Binding::constant(ty, value))
@@ -2892,27 +2946,80 @@ struct ArgumentScope<'a> {
     enclosing: &'a [(SymbolId, ClassArgument)],
     depth: usize,
     constants: &'a RefCell<BTreeMap<SymbolId, Option<Binding>>>,
+    /// A reading of what is constant whatever the instantiation, for
+    /// `constant_in`.
+    strict: Option<Strict<'a>>,
+}
+
+/// How `constant_in` reads: each name as it is declared where it is used,
+/// and nothing that elaboration alone gives a scope.
+#[derive(Clone, Copy)]
+struct Strict<'a> {
+    /// Where the expression is written: a declaration that follows it is
+    /// not visible to it (IEEE 1800 §6.5, §26.3).
+    used: Use,
+    /// Set when the reading asks the scope for its scale of time or its
+    /// delay corner. The initializer of a parameter the reading names sets
+    /// it too.
+    elaborated: &'a Cell<bool>,
+}
+
+impl ArgumentScope<'_> {
+    fn asks_elaboration(&self) {
+        if let Some(strict) = self.strict {
+            strict.elaborated.set(true);
+        }
+    }
+
+    /// What the scope rules read the simple name `name` as: for a strict
+    /// reading, as it is declared where it is used. `None` when a strict
+    /// reading cannot tell, the search having passed a class with a base
+    /// whose members are not read. A specialization can give that base a
+    /// member of the name, which hides what is declared further out (IEEE
+    /// 1800 §8.15, §8.25).
+    fn find(&self, tables: &Tables<'_>, name: &str) -> Option<Result<SymbolId, Miss>> {
+        let used = self.strict.map(|strict| strict.used);
+        let found = lookup(tables, self.scope, name, used).map(|(symbol, _)| symbol);
+        let scopes = &self.builder.scopes;
+        let holds = |scope: ScopeId, symbol: SymbolId| {
+            scopes[scope].symbols.get(name) == Some(&symbol)
+                || scopes[scope]
+                    .element
+                    .is_some_and(|class| tables.inherited_class_member(class, name) == Some(symbol))
+        };
+        let unread = self.strict.is_some()
+            && std::iter::successors(Some(self.scope), |&scope| scopes[scope].parent)
+                .take_while(|&scope| !found.as_ref().is_ok_and(|&symbol| holds(scope, symbol)))
+                .any(|scope| self.builder.unread_base(scope));
+        (!unread).then_some(found)
+    }
 }
 
 impl Resolver for ArgumentScope<'_> {
+    fn time_scale(&self) -> TimeScale {
+        self.asks_elaboration();
+        TimeScale::DEFAULT
+    }
+
+    fn delay_corner(&self) -> DelayCorner {
+        self.asks_elaboration();
+        DelayCorner::Typ
+    }
+
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
         if self.depth > 32 {
             return None;
         }
         let tables = self.builder.tables();
         let symbol = match path {
-            [name] => {
-                lookup(&tables, self.scope, identifier_key(name), None)
-                    .ok()?
-                    .0
-            }
+            [name] => self.find(&tables, identifier_key(name))?.ok()?,
             [package, name] => {
                 // A prefix the scope rules do not resolve is a package
                 // (§23.7.1).
                 let package = identifier_key(package);
-                let prefix = match lookup(&tables, self.scope, package, None) {
-                    Ok((prefix, _)) => prefix,
-                    Err(super::Miss::NotFound | super::Miss::DeclaredLater(_)) => {
+                let prefix = match self.find(&tables, package)? {
+                    Ok(prefix) => prefix,
+                    Err(Miss::NotFound | Miss::DeclaredLater(_)) => {
                         *self.builder.packages.get(package)?
                     }
                     Err(_) => return None,
@@ -2954,23 +3061,26 @@ impl Resolver for ArgumentScope<'_> {
         let reader = Self {
             depth: self.depth + 1,
             scope: declared.scope,
+            // The initializer reads its names where it is written.
+            strict: self.strict.map(|strict| Strict {
+                used: Use::at(declared.file, &declared.node),
+                ..strict
+            }),
             ..*self
         };
         let mut diagnostics = Diagnostics::new();
         let mut evaluator = Evaluator::new(&reader, &mut diagnostics);
         let param = ParamAssign::cast(declared.node.clone())?;
-        let holder = self.builder.files[declared.file]
-            .parse
-            .syntax()
-            .descendants()
-            .filter(|node| {
-                node.kind() == PARAM_DECL
-                    && node.text_range().contains(declared.node.text_range().start)
-            })
-            .find(|node| {
-                node.child_nodes(PARAM_ASSIGN)
-                    .any(|assign| assign == declared.node)
-            })?;
+        // The declaration that holds the assignment gives its type.
+        let start = declared.node.text_range().start;
+        let mut holder = self.builder.files[declared.file].parse.syntax();
+        while !(holder.kind() == PARAM_DECL
+            && holder
+                .child_nodes(PARAM_ASSIGN)
+                .any(|assign| assign == declared.node))
+        {
+            holder = holder.child_at(start)?;
+        }
         let ty = evaluator.type_in(&holder);
         let (_, value) = evaluator.parameter(&param, ty.as_ref(), None, false)?;
         if !diagnostics.is_empty() {

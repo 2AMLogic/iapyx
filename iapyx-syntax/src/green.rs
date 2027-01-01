@@ -113,6 +113,14 @@ impl GreenNode {
     pub fn child_offset(&self, index: usize) -> TextSize {
         self.offsets[index]
     }
+
+    /// The index of the child that holds the byte at `offset`, relative to
+    /// this node; `None` past its end.
+    pub(crate) fn child_index_at(&self, offset: TextSize) -> Option<usize> {
+        // The last child that starts at or before `offset`. An empty child
+        // starts where the next one does, so it is never the last.
+        (offset < self.text_len).then(|| self.offsets.partition_point(|&start| start <= offset) - 1)
+    }
 }
 
 impl Drop for GreenNode {

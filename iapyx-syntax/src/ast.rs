@@ -4067,7 +4067,7 @@ impl StreamConcat {
     pub fn expressions(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
         self.0
             .children()
-            .filter(|node| matches!(node.kind(), EXPR | WITH_CLAUSE))
+            .filter(|node| is_expr(node) || node.kind() == WITH_CLAUSE)
     }
 }
 
@@ -4435,10 +4435,14 @@ fn class_types_after(
     keyword: SyntaxKind,
 ) -> impl Iterator<Item = ClassType> + use<> {
     let mut inside = false;
-    node.children_with_tokens().filter_map(move |element| {
+    // The clauses end with the header, which the items of the body follow.
+    let header = node
+        .children_with_tokens()
+        .take_while(|element| element.kind() != SEMI);
+    header.filter_map(move |element| {
         if element.kind() == keyword {
             inside = true;
-        } else if matches!(element.kind(), KW_implements | SEMI) {
+        } else if element.kind() == KW_implements {
             inside = false;
         }
         match element {

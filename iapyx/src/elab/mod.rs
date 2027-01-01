@@ -1408,7 +1408,7 @@ impl Elaborator<'_> {
                         site.expect("gate instance"),
                         &scope.name,
                         kind,
-                        scope.element,
+                        scope.element.clone(),
                     );
                 }
                 return;
@@ -1438,9 +1438,13 @@ impl Elaborator<'_> {
                     }
                 };
                 let (connections, delay) = match (parent, site, &scope.instantiation) {
-                    (Some(parent), Some(node), Some(instantiation)) => {
-                        self.instance_inputs(parent, def, node, instantiation, scope.element)
-                    }
+                    (Some(parent), Some(node), Some(instantiation)) => self.instance_inputs(
+                        parent,
+                        def,
+                        node,
+                        instantiation,
+                        scope.element.clone(),
+                    ),
                     _ => (Vec::new(), None),
                 };
                 let instance = self.builder.add_instance(Instance {
@@ -1553,7 +1557,7 @@ impl Elaborator<'_> {
                 let specparam = &scope.specparams[index];
                 let loc = self.name_loc(&specparam.declared.decl);
                 let (value, ty) = self.constant_object(&specparam.value, &specparam.ty, loc);
-                specparams.push((specparam.name.clone(), &specparam.declared.decl));
+                specparams.push((specparam.name.clone(), index, &specparam.declared.decl));
                 let object = self.declare(Object {
                     name: specparam.name.clone(),
                     scope: ctx.scope,
@@ -2334,42 +2338,39 @@ impl Elaborator<'_> {
     }
 
     /// Keeps the value of a specparam under each of the `min`, `typ` and
-    /// `max` selections, where it has one.
-    fn record_specparam_values(&mut self, ctx: Ctx, object: ObjectId, declaration: &SyntaxNode) {
+    /// `max` selections, where it has one: each in the type of the
+    /// declaration, as an expression that names the specparam reads it.
+    fn record_specparam_values(
+        &mut self,
+        ctx: Ctx,
+        object: ObjectId,
+        index: usize,
+        declaration: &SyntaxNode,
+    ) {
         let ObjKind::Specparam {
-            value: Some(typed), ..
+            value: Some(typical),
+            ..
         } = &self.design().object(object).kind
         else {
             return;
         };
-        let typed = typed.clone();
-        let Some(written) = ast::exprs(declaration).last() else {
-            return;
-        };
-        let corners = [DelayCorner::Min, DelayCorner::Typ, DelayCorner::Max];
-        let [min, typ, max] = corners.map(|corner| {
-            let site = decl::ConstantSite::PathDelay(corner);
-            constant(&self.declaration_constant(ctx, &written, site))
-        });
-        // The declared value carries the range of the specparam, so it
-        // stands for every selection the expression does not tell apart.
-        let values = if min == typ && typ == max {
-            [Some(typed.clone()), Some(typed.clone()), Some(typed)]
-        } else {
-            [min, Some(typed), max]
-        };
+        let typical = typical.clone();
+        let [min, max] = [DelayCorner::Min, DelayCorner::Max]
+            .map(|corner| constant(&self.specparam_constant(ctx, declaration, index, corner)));
         let facts = self.builder.specify_facts();
-        facts.specparam_values.insert(object, values);
+        facts
+            .specparam_values
+            .insert(object, [min, Some(typical), max]);
     }
 
     /// Records which specparams of the scope the value of each one names,
     /// for an annotator that changes one (IEEE 1364-2001 §16.2.3).
-    fn record_specparam_reads(&mut self, ctx: Ctx, specparams: &[(String, &SyntaxNode)]) {
-        for (name, declaration) in specparams {
+    fn record_specparam_reads(&mut self, ctx: Ctx, specparams: &[(String, usize, &SyntaxNode)]) {
+        for (name, index, declaration) in specparams {
             let Some(reader) = self.design().lookup(ctx.scope, name) else {
                 continue;
             };
-            self.record_specparam_values(ctx, reader, declaration);
+            self.record_specparam_values(ctx, reader, *index, declaration);
             let read: Vec<ObjectId> = declaration
                 .descendant_tokens()
                 .filter(|token| !token.is_trivia())

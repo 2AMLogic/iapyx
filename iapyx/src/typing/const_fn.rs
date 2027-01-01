@@ -3105,7 +3105,7 @@ impl Frame<'_> {
             }
             let errors = evaluator.diags.error_count();
             let receiver = self.read_declarations(evaluator, |inner| {
-                inner.path_before(&callee, SELF, false, Some(&name))
+                inner.path_before(&callee, false, Some(&name))
             });
             if evaluator.diags.error_count() != errors {
                 reported.push(TextRange::new(at.start, name.text_range().start));
@@ -4830,7 +4830,7 @@ impl Frame<'_> {
         // The type of what precedes the name tells a method from a member of
         // a struct of the same name, and is read without a value.
         let receiver = self.read(evaluator, |inner| {
-            inner.path_before(callee, SELF, false, Some(&name))
+            inner.path_before(callee, false, Some(&name))
         });
         if receiver.ty == DataType::Error {
             return Err(());
@@ -5189,7 +5189,7 @@ impl Frame<'_> {
         ) {
             return None;
         }
-        let receiver = evaluator.path_before(callee, SELF, true, Some(&method));
+        let receiver = evaluator.path_before(callee, true, Some(&method));
         if receiver.ty == DataType::Error {
             return Some(receiver);
         }
@@ -5239,7 +5239,7 @@ impl Frame<'_> {
         let Some(method) = bare_write_name(callee) else {
             return Ok(None);
         };
-        let receiver = evaluator.path_before(callee, SELF, false, Some(&method));
+        let receiver = evaluator.path_before(callee, false, Some(&method));
         if receiver.ty == DataType::Error {
             return Err(());
         }

@@ -1008,8 +1008,6 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 **What is not resolved**
 
 - A dimension whose constant expression the elaboration plan cannot read, one naming a parameter of a package or of `$unit`, is not compared, nor is a bound of a range select that the plan cannot read.
-- The sizes of a multidimensional array of instances are not compared either, as the plan reads none;
-- its count is.
 
 **Read by**
 
@@ -1488,6 +1486,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A method that overrides a virtual method is a function where that is a function and a task where it is a task, has as many arguments, names them the same, gives them the same directions, `const ref` apart from `ref`, and gives a default to the same ones; the defaults themselves may differ (§8.20). A method that overrides an override inherits the rule, and a `local` method, a constructor and a method that is not virtual are not held to it. The method an interface class is implemented by, one a base class provides included, and a method that overrides a prototype in an interface class that extends it, are held to the prototype (§8.26). The report is at the method, and for an inherited implementation at the `implements` clause.
 - The built-in argument and return types of a method shall match those of the method it overrides or implements (§8.20) and those of the `extern` prototype that a declaration outside the class completes (§8.24). Under §6.22.1, `reg` matches `logic`, `realtime` matches `real`, and `int` matches `bit signed [31:0]`. Verilator 5.054 checks the types outside the class, rejects the last pair there and accepts overrides with mismatching types. See `built_in_method_types_are_matched_as_the_standard_matches_types` in `tests/name_resolution_differential.rs`.
 - Fixed dimensions match by their evaluated bounds and direction. The unpacked size `[3+1]` matches `[0:3]` (§7.4.2). Associative dimensions match when both use `[*]` or their index types match (§6.22.1, §7.8). A queue bound does not affect the match (§7.10).
+- A bound that names a constant is read where its header is written, each name as it is declared there (§6.5, §26.3): a local parameter, and a parameter of a package or of the compilation unit, which nothing overrides (§6.20.4). The arguments of both headers of a method declared outside its class are read in the class, and the type before its name where the declaration is written (§8.24). A virtual method and the method it overrides or implements are each read in the class that declares them, a constant the class inherits included (§8.15, §8.20). The report of a type with such a bound gives what was read after what is written, `int[W]` (read as `int[0:3]`). See `named_bounds_in_method_prototypes` in `tests/name_resolution_differential.rs`.
 - An object of a `virtual` class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21);
 - an object of an interface class shall not be constructed (§8.26.5).
 - A `new` or `new(...)` without a class name and a typed constructor call `C::new`, which constructs an object of the class its scope names (§8.8), are each reported at `new` where they construct one, wherever the class is named, by its name, through a typedef, a package, a nested class and a parameter assignment, and wherever the `new` is written;
@@ -1523,7 +1522,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 **What is not resolved**
 
-- Comparing method types still requires further work for typedefs, type parameters, classes, inline aggregates and enums, and ports whose type is completed in the body. Dimension comparisons cover constant expressions independent of the declaring scope, including the length of `$sformatf("%0d", 12)`. Formatting a time with `%t` requires the declaring time scale. Bounds that need a declared name or time unit and associative indexes named by a typedef remain open (§8.20, §8.24).
+- Comparing method types still requires further work for typedefs, type parameters, classes, inline aggregates and enums, and ports whose type is completed in the body. Dimension comparisons cover constant expressions of literals, local parameters and the parameters of a package or of the compilation unit, including the length of `$sformatf("%0d", 12)`. A bound is not compared when it reads a parameter that an instantiation or a specialization may override or a constant initialized from one, an enumeration name, a name written through a class or `$unit`, a name the method itself declares, a name whose search passes a class with a base that is not read before it finds the name, as a specialization can give a type parameter in the `extends` clause a class that declares it (§8.15, §8.25), the hierarchical name `%m` writes, a `min:typ:max` expression, whose value the delay selection of a run gives, or the declaring time scale, as a time literal and a `%t` conversion do. Associative indexes named by a typedef remain open too (§8.20, §8.24). So does a constant that the keyword `parameter` declares in the body of a class or in a generate block, which is a local parameter there (§6.20.4). Verilator 5.054 reports a definition outside the class whose bound differs from the default of an overridable parameter the prototype names.
 - Neither reference reads a method declared outside its class named through `$unit`, so that form has no agreeing reference and the standard decides.
 - A method built into every object is not read after the name of the class, `C::randomize()` written in a method of `C`, which Verilator 5.054 accepts and Icarus Verilog 13.0 refuses at syntax;
 - whether the standard reads it is not checked.
@@ -1877,6 +1876,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_built_in_argument_type_matches_the_prototype`
 - `tests/name_resolution.rs::a_port_with_no_type_takes_the_type_the_header_gives_it`
 - `tests/name_resolution.rs::a_built_in_return_type_matches_the_prototype`
+- `tests/name_resolution.rs::a_bound_that_names_a_constant_is_compared_with_the_prototype`
+- `tests/name_resolution.rs::each_header_reads_a_named_bound_in_its_own_scope`
+- `tests/name_resolution.rs::an_override_reads_a_named_bound_in_the_class_that_declares_it`
+- `tests/name_resolution.rs::a_bound_name_resolution_cannot_read_is_not_compared`
 - `tests/name_resolution.rs::only_a_virtual_method_is_held_to_its_overrides`
 - `tests/name_resolution.rs::an_override_inherits_virtual_dispatch_through_each_base`
 - `tests/name_resolution.rs::an_implementation_of_an_interface_class_matches_its_prototype`
@@ -3193,10 +3196,9 @@ their verdicts. Those rows ran on the conda-forge build of the Verilator
 
 The resolver compares the sizes as it does for an array port, through the
 elaboration plan, which reads an instance array written as a size, `[3]`,
-as the range §7.4.2 makes it, `[0:2]`. Two sizes are not compared. The
-plan reads no multidimensional array of instances, so `leaf u[2][3](a)`
-with `bus a[2][4]()` is compared by count only, where Verilator 5.054
-refuses it with the message of those rows. A generic interface port at an
+as the range §7.4.2 makes it, `[0:2]`. Every dimension of a
+multidimensional array of instances is compared, so `leaf u[2][3](a)`
+with `bus a[2][4]()` is an error. A generic interface port at an
 array of instances, `leaf u[4](a)` with `leaf(interface p)`, is an internal
 fault of Verilator 5.054, `Not every generic interface implicit param is
 used`, as two instances of one generic port are, so the resolver's reading
@@ -3483,6 +3485,23 @@ for associative indexes `[int]` and `[bit signed [31:0]]`. The resolver
 accepts both pairs under §6.22.1, §7.4.2 and §8.24. Icarus Verilog 13.0
 rejects the wildcard syntax and reports unsupported external methods on
 the other six programs.
+
+The test `named_bounds_in_method_prototypes` checks twelve programs whose
+bounds name a constant (§6.20.4). Verilator 5.054 agrees with the resolver
+on a local parameter paired with itself, with its value and with another
+value, on a packed range, on a parameter of a package or of the compilation
+unit, and on an argument bound that the class and the module each declare,
+which both headers read in the class (§8.24). It accepts two definitions
+the resolver reports: a return type `logic [W-1:0]` written before `C::f`
+where the module and the class each declare a `W`, which §8.24 reads in the
+scope of the declaration, and an argument `int a[W]` where a wildcard
+import between the class and the definition gives the definition another
+`W` (§26.3). It reports `int a[5]` for the prototype `int a[N]`, `N` a
+parameter of the module with the default 4, which the resolver does not
+compare. It accepts an override whose bound differs from the one it
+inherits, which the resolver reports under §8.20. Icarus Verilog 13.0
+reports unsupported external methods on the ten external programs and
+unsupported unpacked subroutine ports on the two overrides.
 
 Verilator 5.054 and the resolver accept equivalent escaped and plain formal
 names. With the same default `V` written in a prototype and its definition,

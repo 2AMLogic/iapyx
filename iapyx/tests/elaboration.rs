@@ -4184,6 +4184,83 @@ fn instance_arrays_bind_their_ports_by_bit() {
 }
 
 #[test]
+fn instance_arrays_of_several_dimensions_bind_by_bit_with_the_rightmost_fastest() {
+    // The elements of every dimension share the actual, the rightmost
+    // dimension varying most rapidly and the left bound of each as written
+    // taking the more significant bits (IEEE 1800 §23.3.3.5).
+    let found = systemverilog(concat!(
+        "module top; wire [3:0] a, y; wire en;\n",
+        "  leaf u[1:0][0:1] (.a(a), .y(y)); leaf v[2][2] (.a(en), .y());\n",
+        "  buf g[1:0][1:0] (y, a);\n",
+        "endmodule\n",
+        "module leaf(input a, output y); assign y = ~a; endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (element, bit) in [("[1][0]", 3), ("[1][1]", 2), ("[0][0]", 1), ("[0][1]", 0)] {
+        assert_eq!(
+            connected(&found, &format!("top.u{element}")),
+            [format!("a[{bit}]"), format!("y[{bit}]")]
+        );
+    }
+    for (element, bit) in [("[0][0]", 3), ("[1][1]", 0)] {
+        assert_eq!(
+            connected(&found, &format!("top.v{element}")),
+            ["en", "<unconnected>"]
+        );
+        assert_eq!(
+            connected(&found, &format!("top.g[{}][{}]", bit / 2, bit % 2)),
+            [format!("y[{bit}]"), format!("a[{bit}]")]
+        );
+    }
+}
+
+#[test]
+fn a_hierarchical_name_takes_one_index_for_each_dimension_of_an_instance_array() {
+    let found = systemverilog(concat!(
+        "module leaf; reg [1:0] r; endmodule\n",
+        "module top; leaf u[1:0][1:0](); reg x;\n",
+        "  initial x = u[1][0].r[1];\n",
+        "  initial $dumpvars(0, u[1][0]);\n",
+        "  defparam u[1][1].P = 2;\n",
+        "endmodule\n",
+    ));
+    // The one diagnostic is of the parameter `leaf` does not declare.
+    let report = found.render();
+    assert_eq!(found.diagnostics.len(), 1, "{report}");
+    assert!(report.contains("no parameter named `P`"), "{report}");
+
+    // A `defparam` reaches the one element its indices name.
+    let found = systemverilog(concat!(
+        "module leaf; parameter P = 0; endmodule\n",
+        "module top; leaf u[1:0][1:0](); defparam u[1][0].P = 5; endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (element, value) in [("[1][0]", 5), ("[0][1]", 0), ("[1][1]", 0)] {
+        let path = format!("top.u{element}.P");
+        assert_eq!(
+            parameter_value(&found, &path),
+            Const::int(value, 32, true),
+            "{path}"
+        );
+    }
+
+    for (name, expected) in [
+        ("u[1].r", "takes one index for each, and this name has 1"),
+        ("u[1][0][1].r", "and this name has 3"),
+        ("u[1][2].r", "`u` has no element [1][2]"),
+        ("u.r", "`u` is an array"),
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf; reg r; endmodule\n\
+             module top; leaf u[1:0][1:0](); reg x; initial x = {name}; endmodule\n"
+        ));
+        let report = found.render();
+        assert!(report.contains(expected), "{name}: {report}");
+    }
+}
+
+#[test]
 fn instance_arrays_split_literals_in_declared_bit_order() {
     // A literal actual splits like a vector: the left element takes the
     // most significant bits (IEEE 1800 §23.3.3), and an unbased literal in a
@@ -6250,6 +6327,44 @@ fn a_null_generate_branch_that_is_taken_is_an_empty_scope() {
                 ("genblk7", 1),
             ]
         );
+    }
+}
+
+/// A generate `case` compares its selector in the width of the comparison,
+/// not as an assignment to it: a streaming concatenation narrower than an
+/// item is zero-extended as any other value is, and is not left-justified
+/// the way §11.4.14 places a stream in a wider target.
+#[test]
+fn a_generate_case_compares_a_stream_in_the_comparison_width() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  case ({>>{8'h12}}) 16'h0012: begin : extended wire w; end",
+        " 16'h1200: begin : justified wire w; end",
+        " default: begin : fell_back wire w; end endcase\n",
+        "  localparam logic [15:0] P = {>>{8'h12}};\n",
+        "  case (P) 16'h0012: begin : target_extended wire w; end",
+        " 16'h1200: begin : target_justified wire w; end",
+        " default: begin : target_fell_back wire w; end endcase\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (block, taken) in [
+        ("extended", true),
+        ("justified", false),
+        ("fell_back", false),
+        // A stream that is the source of an assignment is left-justified in
+        // a wider target, so the parameter holds `16'h1200` (§11.4.14).
+        ("target_extended", false),
+        ("target_justified", true),
+        ("target_fell_back", false),
+    ] {
+        let scope = match found.design.find(&format!("top.{block}")) {
+            Some(Found::Scope(scope)) => Some(scope),
+            None => None,
+            other => panic!("`top.{block}` is {other:?}"),
+        };
+        assert_eq!(scope.is_some(), taken, "top.{block}");
     }
 }
 
@@ -30293,6 +30408,133 @@ fn inside_and_streaming_concatenation_are_read_where_a_constant_is_read() {
     );
 }
 
+/// A stream of a string takes its width from the string each instance gives
+/// (IEEE 1800-2017 §11.4.14, §6.24.3), with a written type and without.
+#[test]
+fn streaming_a_string_takes_its_width_in_each_instance() {
+    let found = systemverilog(
+        r#"module child #(parameter string S = "ab");
+             localparam P = {<< byte {S}};
+             localparam logic [31:0] W = {>> {S}};
+             if (32'({>> {S}}) == 32'h636465) begin : three
+               localparam SELECTED = 7;
+             end
+           endmodule
+           module top; child two(); child #(.S("cde")) more(); endmodule"#,
+    );
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (instance, reversed, width, left) in [
+        ("two", 0x6261, 16, 0x6162_0000),
+        ("more", 0x65_6463, 24, 0x6364_6500),
+    ] {
+        assert_eq!(
+            top_parameter(&found, &format!("{instance}.P")),
+            Some(Const::int(reversed, width, false))
+        );
+        assert_eq!(
+            top_parameter(&found, &format!("{instance}.W")),
+            Some(Const::int(left, 32, false))
+        );
+    }
+    assert!(found.design.find("top.two.three").is_none());
+    assert_eq!(
+        top_parameter(&found, "more.three.SELECTED"),
+        Some(Const::int(7, 32, true))
+    );
+}
+
+/// The conditional contributes its selected byte to the stream (§11.4.14)
+/// before the generate condition reads the parameter.
+#[test]
+fn a_stream_keeps_an_unparenthesized_conditional_operand() {
+    let found = systemverilog(
+        r#"module top;
+             localparam string S = "AB";
+             localparam logic [23:0] P = {>>{S, 1 ? 8'h43 : 8'h44}};
+             if (P == 24'h414243) begin : correct
+               localparam MATCH = 1;
+             end else begin : wrong
+               localparam MATCH = 0;
+             end
+           endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        top_parameter(&found, "P"),
+        Some(Const::int(0x41_4243, 24, false))
+    );
+    assert_eq!(
+        top_parameter(&found, "correct.MATCH"),
+        Some(Const::int(1, 32, true))
+    );
+    assert!(found.design.find("top.wrong").is_none());
+}
+
+/// Only the initializer of a parameter places a stream whose width its value
+/// gives (IEEE 1800-2017 §11.4.14): a generate condition, a generate `case`
+/// and a range are not assignments, and report its operand.
+#[test]
+fn a_stream_of_a_string_is_read_by_an_initializer_and_not_by_a_condition() {
+    for item in [
+        "if ({>>{S}}) begin : taken wire w; end",
+        "case ({>>{S}}) 8'h41: begin : taken wire w; end endcase",
+        "wire [{>>{S}}:0] w;",
+        "localparam P = $signed({>>{S}});",
+    ] {
+        let found = systemverilog(&format!(
+            "module top; localparam string S = \"A\"; {item} endmodule"
+        ));
+        let [error] = &found.diagnostics[..] else {
+            panic!("{item}: {}", found.render())
+        };
+        assert!(
+            error
+                .message
+                .contains("dynamically sized bit-stream operand"),
+            "{item}: {}",
+            error.message
+        );
+    }
+    let found = systemverilog(
+        r#"module top;
+             localparam string S = "AB";
+             string s;
+             function automatic string spin(); while (1) ; return "A"; endfunction
+             function automatic string make_s(); return S; endfunction
+             function automatic logic [31:0] given(input logic [31:0] a);
+               return a; endfunction
+             function automatic int width_of_p();
+               localparam P = {>>{8'h01, make_s()}}; return $bits(P); endfunction
+             localparam P = {>>{S}};
+             localparam signed Q = {>>{S}};
+             localparam real R = {>>{S}};
+             localparam string T = {>>{S}};
+             localparam int WIDTH = width_of_p();
+             localparam int QUERY = $bits(given({>>{s}}));
+             localparam int SKIPPED = 1 ? 7 : given({>>{spin()}});
+             specparam D = {>>{S}};
+             specify specparam E = {<<byte{S}}; endspecify
+           endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, value) in [
+        ("P", Const::int(0x4142, 16, false)),
+        ("Q", Const::int(0x4142, 16, true)),
+        ("WIDTH", Const::int(24, 32, true)),
+        ("QUERY", Const::int(32, 32, true)),
+        ("SKIPPED", Const::int(7, 32, true)),
+    ] {
+        assert_eq!(top_parameter(&found, name), Some(value), "{name}");
+    }
+    for (path, bits) in [("top.D", 0x4142), ("top.E", 0x4241)] {
+        let ObjKind::Specparam { value, .. } = &found.design.object(object(&found, path)).kind
+        else {
+            panic!("{path} is no specparam")
+        };
+        assert_eq!(*value, Some(Const::int(bits, 16, false)), "{path}");
+    }
+}
+
 #[test]
 fn streaming_uses_the_slice_type_of_each_instance() {
     let found = systemverilog(
@@ -51966,5 +52208,225 @@ fn a_real_operand_of_a_concatenation_driven_by_a_port_or_an_argument_is_refused_
     ] {
         let found = systemverilog(&design(item));
         assert!(found.diagnostics.is_empty(), "{item}: {}", found.render());
+    }
+}
+
+#[test]
+fn an_unpacked_actual_splits_dimension_by_dimension_over_an_instance_array() {
+    // Each dimension of the actual is indexed by the element's position in
+    // that dimension of the array, from the left bound of each as written
+    // (IEEE 1800 §23.3.3.5).
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  wire w[2][3]; leaf u[2][3](w);\n",
+        "  wire r[5:4][0:2]; leaf v[0:1][2:0](r);\n",
+        "  wire p[2][3][2]; pair q[2][3](p);\n",
+        "endmodule\n",
+        "module leaf(input wire a); endmodule\n",
+        "module pair(input wire a[2]); endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for i in 0..2 {
+        for j in 0..3 {
+            for (path, actual) in [
+                (format!("top.u[{i}][{j}]"), format!("w[{i}][{j}]")),
+                (
+                    format!("top.v[{i}][{j}]"),
+                    format!("r[{}][{}]", 5 - i, 2 - j),
+                ),
+                (format!("top.q[{i}][{j}]"), format!("p[{i}][{j}]")),
+            ] {
+                assert_eq!(connected(&found, &path), [actual], "{path}");
+            }
+        }
+    }
+
+    // A flat array of as many elements has not the dimensions of the array.
+    let found = systemverilog(concat!(
+        "module top; wire w[6]; leaf u[2][3](w); endmodule\n",
+        "module leaf(input wire a); endmodule\n",
+    ));
+    let report = found.render();
+    assert!(found.has_errors(), "{report}");
+    assert!(report.contains("dimensions of 2 by 3 elements"), "{report}");
+}
+
+#[test]
+fn bounds_defparams_and_hierarchical_names_read_one_wide_index_alike() {
+    // A decimal integer written alone keeps its magnitude in all three, so
+    // each names the same element.
+    for bound in ["4294967298", "64'd4294967298"] {
+        let found = systemverilog(&format!(
+            "module leaf; parameter P = 0; endmodule\n\
+             module top; leaf u[0:0][{bound}:{bound}]();\n\
+               defparam u[0][4294967298].P = 9;\n\
+               initial $display(u[0][4294967298].P);\n\
+             endmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(
+            parameter_value(&found, "top.u[0][4294967298].P"),
+            Const::int(9, 32, true)
+        );
+    }
+    let found = systemverilog(concat!(
+        "module leaf; parameter P = 0; endmodule\n",
+        "module top; leaf u[0:0][4294967298:4294967298](); initial $display(u[0][2].P); endmodule\n",
+    ));
+    assert!(found.has_errors(), "{}", found.render());
+}
+
+#[test]
+fn an_instance_array_bound_outside_the_design_index_range_is_reported() {
+    // A declaration, a defparam and a hierarchical name reach an element by
+    // the same signed 64-bit index, so the largest of them elaborates and a
+    // bound beyond them is reported where it is written rather than leaving
+    // an element no name can reach.
+    let found = systemverilog(
+        "module leaf; parameter P = 0; endmodule\n\
+         module top; leaf u[0:0][9223372036854775807:9223372036854775807]();\n\
+           defparam u[0][9223372036854775807].P = 5;\n\
+           initial $display(u[0][9223372036854775807].P);\n\
+         endmodule\n",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        parameter_value(&found, "top.u[0][9223372036854775807].P"),
+        Const::int(5, 32, true)
+    );
+    let found = systemverilog(
+        "module leaf; parameter P = 0; endmodule\n\
+         module top; leaf u[0:0][64'h8000000000000000:64'h8000000000000000]();\n\
+           defparam u[0][64'h8000000000000000].P = 7;\n\
+           initial $display(u[0][64'h8000000000000000].P);\n\
+         endmodule\n",
+    );
+    let report = found.render();
+    assert!(found.has_errors(), "{report}");
+    assert!(
+        report.contains(
+            "an instance array whose bound 9223372036854775808 is outside the indices of an \
+             elaborated design"
+        ),
+        "{report}"
+    );
+    assert!(
+        report.contains("an index 9223372036854775808 of a defparam target that is outside"),
+        "{report}"
+    );
+    // A bound written as a plain decimal keeps its magnitude, so the same
+    // bound one past the range is reported rather than read as the value
+    // 32-bit decimal sizing would truncate it to, which would elaborate an
+    // element under an index nothing wrote.
+    let found = systemverilog(
+        "module leaf; parameter P = 0; endmodule\n\
+         module top; leaf u[0:0][9223372036854775808:9223372036854775808]();\n\
+         endmodule\n",
+    );
+    let report = found.render();
+    assert!(found.has_errors(), "{report}");
+    assert!(
+        report.contains(
+            "an instance array whose bound 9223372036854775808 is outside the indices of an \
+             elaborated design"
+        ),
+        "{report}"
+    );
+}
+
+#[test]
+fn an_oversized_instance_index_cannot_read_element_zero() {
+    // A wider representation of zero is still a legal index. A decimal
+    // inside an arithmetic expression keeps ordinary expression sizing.
+    let found = systemverilog(
+        "module leaf; parameter P = 0; endmodule\n\
+         module top; leaf u[1][256'd0:0]();\n\
+           defparam u[0][256'd0].P = 5;\n\
+           initial $display(u[0][256'd0].P);\n\
+           initial $dumpvars(0, u[0][256'd0]);\n\
+           initial $display(u[0][4294967296+0].P);\n\
+         endmodule\n",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        parameter_value(&found, "top.u[0][0].P"),
+        Const::int(5, 32, true)
+    );
+
+    // The last select of a scope argument is checked only when the path
+    // resolves to a scope. Both uses must reject the index at that select.
+    for index in [
+        "9223372036854775808",
+        "-18446744073709551616",
+        "170141183460469231731687303715884105728",
+        "128'h8000_0000_0000_0000_0000_0000_0000_0000",
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf; parameter P = 0; endmodule\n\
+             module top; leaf u[1][1]();\n\
+               initial $display(u[0][{index}].P);\n\
+               initial $dumpvars(0, u[0][{index}]);\n\
+             endmodule\n"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 2, "{index}: {errors:?}");
+        for (line, error) in [3, 4].into_iter().zip(errors) {
+            assert!(error.starts_with(&format!("top.sv:{line}:")), "{error}");
+            assert!(
+                error.contains("an index in a hierarchical name must be a known 64-bit integer"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_overflowing_decimal_cannot_create_or_override_element_zero() {
+    use iapyx::design::ParameterOrigin;
+
+    for index in [
+        "170141183460469231731687303715884105728", // i128::MAX + 1
+        "(-340_282_366_920_938_463_463_374_607_431_768_211_456)",
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf; parameter P = 0; endmodule\n\
+             module top; leaf u[1][1]();\n\
+               defparam u[0][{index}].P = 9;\n\
+             endmodule\n"
+        ));
+        let path = "top.u[0][0].P";
+        assert_eq!(
+            parameter_value(&found, path),
+            Const::int(0, 32, true),
+            "{index}"
+        );
+        assert!(matches!(
+            found.design.object(object(&found, path)).kind,
+            ObjKind::Param {
+                origin: ParameterOrigin::Default,
+                ..
+            }
+        ));
+        let report = found.render();
+        assert!(
+            found.has_errors()
+                && report.contains(&format!(
+                    "an index {index} of a defparam target that is outside"
+                )),
+            "{report}"
+        );
+
+        let found = systemverilog(&format!(
+            "module leaf; endmodule\n\
+             module top; leaf u[1][{index}:{index}](); endmodule\n"
+        ));
+        assert!(found.design.find("top.u[0][0]").is_none(), "{index}");
+        let report = found.render();
+        assert!(
+            found.has_errors()
+                && report.contains(&format!("an instance array whose bound {index} is outside")),
+            "{report}"
+        );
     }
 }

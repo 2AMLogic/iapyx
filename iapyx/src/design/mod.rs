@@ -1361,7 +1361,7 @@ impl Design {
             if named && segments == wanted {
                 return Some(Found::Scope(id));
             }
-            if last.index.is_none() && segments == parent {
+            if last.indices.is_empty() && segments == parent {
                 if let Some(object) = self.lookup(id, last.identifier) {
                     return Some(Found::Object(object));
                 }
@@ -1400,7 +1400,7 @@ impl Design {
                 found = Found::Instance(child);
             } else if let Some(child) = self.child_scope(scope, segment) {
                 found = Found::Scope(child);
-            } else if index + 1 == rest.len() && segment.index.is_none() {
+            } else if index + 1 == rest.len() && segment.indices.is_empty() {
                 return self.lookup(scope, segment.identifier).map(Found::Object);
             } else {
                 return None;
@@ -2594,12 +2594,12 @@ impl fmt::Display for Found {
 /// component.
 pub(crate) struct PathSegment<'a> {
     pub(crate) identifier: &'a str,
-    pub(crate) index: Option<i128>,
+    pub(crate) indices: Vec<i128>,
 }
 
 impl PartialEq for PathSegment<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.index == other.index
+        self.indices == other.indices
             && identifier_key(self.identifier) == identifier_key(other.identifier)
     }
 }
@@ -2610,7 +2610,7 @@ impl<'a> PathSegment<'a> {
             .is_some_and(|(candidate, rest)| rest.is_empty() && *self == candidate)
     }
 
-    /// Reads one identifier and its optional index, leaving the next dot.
+    /// Reads one identifier and its indices, if any, leaving the next dot.
     fn parse(path: &'a str) -> Option<(Self, &'a str)> {
         let boundary = if path.starts_with('\\') {
             path.find(char::is_whitespace)
@@ -2621,14 +2621,20 @@ impl<'a> PathSegment<'a> {
         if identifier.is_empty() {
             return None;
         }
-        let rest = rest.trim_start();
-        let (index, rest) = if let Some(select) = rest.strip_prefix('[') {
-            let (index, rest) = select.split_once(']')?;
-            (Some(index.trim().parse().ok()?), rest.trim_start())
-        } else {
-            (None, rest)
-        };
-        Some((Self { identifier, index }, rest))
+        let mut rest = rest.trim_start();
+        let mut indices = Vec::new();
+        while let Some(select) = rest.strip_prefix('[') {
+            let (index, after) = select.split_once(']')?;
+            indices.push(index.trim().parse().ok()?);
+            rest = after.trim_start();
+        }
+        Some((
+            Self {
+                identifier,
+                indices,
+            },
+            rest,
+        ))
     }
 }
 

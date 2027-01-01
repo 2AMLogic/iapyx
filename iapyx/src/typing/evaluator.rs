@@ -141,20 +141,19 @@ impl Context {
     }
 }
 
-/// Whether `expr` is a streaming concatenation, in any grouping parentheses.
-fn is_stream(expr: &SyntaxNode) -> bool {
+/// The streaming concatenation `expr` is, in any grouping parentheses.
+pub(super) fn stream_at(expr: &SyntaxNode) -> Option<SyntaxNode> {
     let mut expr = expr.clone();
     loop {
         let Unwrapped::Node(node) = Evaluator::unwrap(&expr) else {
-            return false;
+            return None;
         };
         match node.kind() {
-            SyntaxKind::STREAM_CONCAT => return true,
-            SyntaxKind::PAREN_EXPR => match ast::ParenExpr::from_syntax(node).inner() {
-                Some(inner) => expr = inner,
-                None => return false,
-            },
-            _ => return false,
+            SyntaxKind::STREAM_CONCAT => return Some(node),
+            SyntaxKind::PAREN_EXPR => {
+                expr = ast::ParenExpr::from_syntax(node).inner()?;
+            }
+            _ => return None,
         }
     }
 }
@@ -179,7 +178,9 @@ pub(crate) enum OperandState {
     Computed(bool),
     /// A replication with a count of zero inside a concatenation: it has no
     /// bits, so the concatenation ignores it, its state as well as its
-    /// width (IEEE 1800-2017 §11.4.12.1).
+    /// width (IEEE 1800-2017 §11.4.12.1). Also a streaming concatenation
+    /// whose operands hold no bit, which a stream around it ignores alike
+    /// (§11.4.14.1).
     Ignored,
 }
 
@@ -218,7 +219,7 @@ impl Evaluated {
 
     /// Records that a concatenation ignores the expression: a replication
     /// with a count of zero, which leaves the state type of the vector to
-    /// the operands that remain.
+    /// the operands that remain, or an empty stream inside another.
     pub(crate) fn ignored(mut self) -> Self {
         self.state = OperandState::Ignored;
         self
@@ -712,6 +713,11 @@ pub struct Evaluator<'a> {
     /// Share the type pass's findings with the constant-read walk, including
     /// in the declaration scopes of default arguments and function bodies.
     pub(super) skipped_reads: Option<Rc<RefCell<SkippedReads>>>,
+    /// The streaming concatenation whose width may come from its value;
+    /// see [`Self::with_stream_source`].
+    /// A range names a node only within one tree: an evaluator that reads
+    /// another tree, as for a function body, starts without one.
+    pub(super) stream_source: Option<TextRange>,
     /// Private control-flow probe for a skipped call that may need a query's value.
     pub(super) skipped_call_probe: Option<&'a super::const_fn::SkippedCallProbe>,
     /// Inside the operand of a type reference (§6.23), hierarchical names
@@ -796,6 +802,7 @@ impl<'a> Evaluator<'a> {
             checked_unused_defaults: Rc::default(),
             in_elaboration_constant: false,
             pattern_origin: PatternOrigin::Expression,
+            stream_source: None,
             skipped_reads: None,
             skipped_call_probe: None,
             in_type_reference: false,
@@ -869,6 +876,24 @@ impl<'a> Evaluator<'a> {
             .unwrap_or_else(|| self.eval(expr, SELF, true))
     }
 
+    /// The type and the value of a streaming concatenation that initializes
+    /// a parameter written without a type, which takes the type of its value
+    /// (IEEE 1800-2017 §6.20.2). The value alone gives the width where an
+    /// operand is dynamically sized (§11.4.14), so the two are read together,
+    /// and the initializer is run once. `None` when `expr` is no stream: its
+    /// type is then read by [`Self::type_of`]. The type is
+    /// [`DataType::Error`] when a diagnostic was reported.
+    pub(crate) fn untyped_stream(&mut self, expr: &SyntaxNode) -> Option<Evaluated> {
+        stream_at(expr)?;
+        let met = self.diags.undetermined_met();
+        let read = self.with_stream_source(expr, |this| this.eval(expr, SELF, true));
+        if self.diags.undetermined_met() != met {
+            self.check_parameter_reads(expr, None, true);
+            return Some(Self::poison());
+        }
+        Some(read)
+    }
+
     /// Read a parameter initializer against its resolved declaration. The
     /// target shape has already passed elaboration's parameter size checks.
     pub(crate) fn evaluate_parameter(
@@ -890,11 +915,10 @@ impl<'a> Evaluator<'a> {
         if let Some(evaluated) = self.recognized(expr, target, true, origin, true) {
             return evaluated.value;
         }
-        let context = target.map_or(SELF, Context::of_target);
-        let result = self.assignment_source(expr, context, true);
         let Some(target) = target else {
-            return result.value;
+            return self.eval(expr, SELF, true).value;
         };
+        let result = self.assignment_source(expr, Context::of_target(target), true);
         if result.incompatible_assignment(target, true) {
             self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
             return None;
@@ -908,17 +932,21 @@ impl<'a> Evaluator<'a> {
     /// extend as an integral value does: in a wider target it is
     /// left-justified and filled with zeros on the right (§11.4.14). Any
     /// other expression is read by [`Self::eval`].
-    pub(super) fn assignment_source(
+    pub(crate) fn assignment_source(
         &mut self,
         expr: &SyntaxNode,
         ctx: Context,
         want: bool,
     ) -> Evaluated {
-        let mut evaluated = self.eval(expr, ctx, want);
+        let mut evaluated = self.with_stream_source(expr, |this| this.eval(expr, ctx, want));
         let Some(target) = ctx.width else {
             return evaluated;
         };
-        let Some(stream) = evaluated.ty.bit_width().filter(|_| is_stream(expr)) else {
+        let Some(stream) = evaluated
+            .ty
+            .bit_width()
+            .filter(|_| stream_at(expr).is_some())
+        else {
             return evaluated;
         };
         if stream < target {
@@ -931,6 +959,27 @@ impl<'a> Evaluator<'a> {
             });
         }
         evaluated
+    }
+
+    /// Run `read` with the streaming concatenation `expr` is, if it is one,
+    /// marked as standing where its width is taken from its value: as the
+    /// source of an assignment, the operand of a cast that writes a type or
+    /// a size, or an operand of another such stream (IEEE 1800-2017
+    /// §11.4.14). Only such a stream reads a dynamically sized operand,
+    /// whose width no type gives. What encloses the stream fixes the type of
+    /// the result, so a read for the type alone does not run the operand;
+    /// an initializer of a parameter without a type, where nothing does, is
+    /// read by [`Self::untyped_stream`].
+    pub(crate) fn with_stream_source<T>(
+        &mut self,
+        expr: &SyntaxNode,
+        read: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let saved = self.stream_source;
+        self.stream_source = stream_at(expr).map(|stream| stream.text_range()).or(saved);
+        let result = read(self);
+        self.stream_source = saved;
+        result
     }
 
     /// An assignment pattern or a `new` with a size at the top of `expr`,
@@ -1107,6 +1156,7 @@ impl<'a> Evaluator<'a> {
             checked_unused_defaults: Rc::clone(&self.checked_unused_defaults),
             in_elaboration_constant: false,
             pattern_origin: PatternOrigin::Expression,
+            stream_source: None,
             skipped_reads: self.skipped_reads.clone(),
             skipped_call_probe: self.skipped_call_probe,
             in_type_reference: false,

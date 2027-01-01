@@ -215,10 +215,7 @@ fn elements(array: &ArrayType, value: Value) -> Vec<(Value, Value)> {
             })
             .collect(),
         Value::Assoc(mut entries, _) => {
-            let sign = match array.dims.first() {
-                Some(ArrayDimension::Associative(index)) => index.sign().unwrap_or_default(),
-                _ => Sign::Unsigned,
-            };
+            let sign = array.key_sign();
             entries.sort_by(|(first, _), (second, _)| compare_assoc_keys(first, second, sign));
             entries
         }
