@@ -969,6 +969,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - Whether an edge is detected and a condition holds is for the kernel to check as the design runs, which it does not yet.
 - Both are of IEEE 1800: read as Verilog-2005, `edge` is a keyword that opens no event and `iff` an identifier, and the control is a syntax error, where Verilator 5.054 reads `edge` and Icarus Verilog 13.0 refuses it.
 - An `iff` belongs to the form in parentheses, an unparenthesized `@` names one event, and the `edge [01]` of a timing check (A.7.5.3) is no form of an event control (A.6.5): each is a syntax error of the parser, as Verilator 5.054 and Icarus Verilog 13.0 refuse each.
+- A list of events belongs to the form in parentheses too: `@a or b` and `@a, b` are syntax errors at the first `or` or `,`, in either language, where each was read as `@(a or b)` (IEEE 1800 A.6.5; IEEE 1364-2005 A.6.5), as Icarus Verilog 13.0 and Verilator 5.054 refuse each.
 - `disable fork` and `wait fork` (IEEE 1800 clause 9) are statements of their own, where each was reported as not elaborated yet, and `wait fork;` was reported as a `wait` without a condition: the design holds `StmtKind::DisableFork` and `StmtKind::WaitFork`, which end, and wait for the end of, every descendant process of the process that runs them, and nothing else.
 - The nonblocking event trigger `->>` (IEEE 1800 §15.5.1) is held on the trigger with the event it names and the delay or event control written before it, `->> #2 ready;`, `->> @(posedge clk) ready;` and `->> repeat (2) @(posedge clk) ready;`, lowered as the control of an assignment is: `StmtKind::Trigger` carries `nonblocking` and `control`, a `->` holds its event alone, and the text of the statement prints `->>` with its control as it is written.
 - The event a `->` or a `->>` names is a named event (IEEE 1364-2005 §9.7.2; IEEE 1800 §15.5.1): the type of the operand decides, in the scope of the trigger and through a hierarchy, so a net, a variable and a constant are errors at the operand, and a whole array of events is not one event;
@@ -1036,6 +1037,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential.rs::edge_events_trigger_on_a_posedge_or_a_negedge_as_the_references_do`
 - `tests/elaboration_differential.rs::iff_qualifies_the_item_it_follows_as_verilator_reads_it`
 - `tests/elaboration_differential.rs::edge_and_iff_require_systemverilog_and_their_misplaced_forms_are_refused_as_the_references_refuse_them`
+- `tests/elaboration_differential.rs::a_list_of_events_without_parentheses_is_refused_as_the_references_refuse_it`
 - `tests/elaboration.rs::edge_and_iff_require_systemverilog_and_their_misplaced_forms_are_syntax_errors`
 - `tests/elaboration.rs::break_and_continue_are_held_as_statements_of_their_loop`
 - `tests/elaboration_differential.rs::break_and_continue_run_as_the_references_run_them`
