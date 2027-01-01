@@ -1713,7 +1713,22 @@ impl Elaborator<'_> {
         name: &str,
         at: Loc,
     ) -> Option<super::plan::Declaration> {
-        match self.visible_declaration(ctx, name, at).0? {
+        let (visible, later) = self.visible_declaration(ctx, name, at);
+        let later = later
+            .filter(|&id| self.reads_later_parameter(ctx, id))
+            .map(LexicalDeclaration::Object);
+        let declaration = match visible.or(later)? {
+            // An earlier enclosing declaration is read past a later block
+            // or instance. A call finds its subroutine in either order.
+            found @ LexicalDeclaration::NonValue(
+                super::NonValueName::Block(_)
+                | super::NonValueName::GenerateBlock(_)
+                | super::NonValueName::Instance(_)
+                | super::NonValueName::Genvar(_),
+            ) => self.visible_value(ctx, name, at).0.unwrap_or(found),
+            found => found,
+        };
+        match declaration {
             LexicalDeclaration::Object(id) => {
                 let design = self.design();
                 let object = design.object(id);

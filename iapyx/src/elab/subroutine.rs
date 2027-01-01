@@ -1779,13 +1779,13 @@ impl Elaborator<'_> {
                     NonValueName::Block(_) => {
                         format!("`{name}` names a block and cannot be called")
                     }
-                    NonValueName::GenerateBlock => {
+                    NonValueName::GenerateBlock(_) => {
                         format!("`{name}` names a generate block and cannot be called")
                     }
-                    NonValueName::Instance => {
+                    NonValueName::Instance(_) => {
                         format!("`{name}` names an instance and cannot be called")
                     }
-                    NonValueName::Genvar => {
+                    NonValueName::Genvar(_) => {
                         format!("`{name}` names a genvar outside its generate loop and cannot be called")
                     }
                     NonValueName::Clocking(_) => {

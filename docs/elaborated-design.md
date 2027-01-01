@@ -286,14 +286,18 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   concatenation such as `assign {x, y} = 2;`. A call or replication is
   invalid as a continuous assignment target. A [driven net select](elaboration-coverage/disagreements/1458-a-name-in-the-index-of-a-select-in-a-connection.md)
   needs a constant index, so `assign w[i] = 1;` and a gate driving
-  `w[i]` cannot declare `i`. A selected name, a part-select bound or width,
+  `w[i]` cannot declare `i`, and neither can the output of a [primitive
+  connected by name](elaboration-coverage/disagreements/1458-the-index-of-a-named-primitive-output.md). A selected name, a part-select bound or width,
   a packed replication count, a delay, a hierarchical name, an assignment
   value and a procedural assignment also declare nothing. Neither does the
   [index of an instance](elaboration-coverage/disagreements/1458-an-undeclared-name-in-an-instance-index.md)
   in `u[i].w`, which is a constant (IEEE 1800 §23.6). A net cannot
   supply a [constant index or base](elaboration-coverage/disagreements/1458-implicit-net-index-on-a-driven-wire.md), bound or width, even when an
   earlier operand of the same concatenation declares it. A type query
-  such as `$bits(n)` or `$bits(top.n)` can supply the index without reading the net's value. A [string replication](elaboration-coverage/disagreements/1458-string-replication-in-a-port.md)
+  such as `$bits(n)` or `$bits(top.n)` can supply the index without reading the net's value. The value itself is checked: a
+  negative replication count, a count of zero outside a concatenation with
+  an operand of a positive size, and a width that is not positive are errors
+  (IEEE 1800 §11.4.12.1, §11.5.1). A [string replication](elaboration-coverage/disagreements/1458-string-replication-in-a-port.md)
   can use an integral runtime count (IEEE 1800 §6.16). If either the
   count or the operand names an object through the hierarchy, elaboration
   checks both types once the names resolve. Grouping parentheses keep a
@@ -309,7 +313,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   A [later declaration](elaboration-coverage/disagreements/1458-a-later-declaration-around-a-generate-block.md)
   of `wire x;` in the module leaves `assign x = 1;` in block `g` driving
   its own implicit `g.x`, and so does a later `event x;` or a specparam
-  `x` of the module body. A later [`$bits(x)`](elaboration-coverage/disagreements/1458-implicit-net-width-in-a-generate-block.md) in that block reads the
+  `x` of the module body. So does any [other name](elaboration-coverage/disagreements/1458-a-later-name-around-a-generate-block.md)
+  the module declares later: a gate, an instance, a block, a subroutine, a
+  genvar or a type. A connection reads a [later parameter of its own scope](elaboration-coverage/disagreements/1458-a-later-parameter-of-the-same-scope.md)
+  and declares no net. An unnamed generate block takes `genblk01` where
+  `genblk1` is an implicit net (IEEE 1800 §27.6). A later [`$bits(x)`](elaboration-coverage/disagreements/1458-implicit-net-width-in-a-generate-block.md) in that block reads the
   same one-bit net in a parameter, a declaration bound or a generate
   condition. Each operand of an instance array connection is typed at
   its own position, so `{~x, x}` and `{x, ~x}` both use that one net.

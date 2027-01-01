@@ -16,3 +16,7 @@
   Parameters, declaration bounds, generate branches and instance arrays
   use the same implicit nets as their connections. A string replication
   in a port can use an integral runtime count, including a hierarchical one.
+  A gate, block or subroutine the module declares later does not claim the
+  name either, and a connection still reads a parameter its own scope
+  declares later. Negative or misplaced zero replication counts and widths
+  that are not positive are now errors in connections and driven targets.

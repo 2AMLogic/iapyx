@@ -181,9 +181,10 @@ enum LexicalDeclaration {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NonValueName {
     Block(Loc),
-    GenerateBlock,
-    Instance,
-    Genvar,
+    GenerateBlock(Loc),
+    /// An instance of a module, a gate or a primitive.
+    Instance(Loc),
+    Genvar(Loc),
     /// Keep the location and type of the same declaration together (IEEE
     /// 1800-2017 §6.18). An unsupported typedef is known by name alone.
     Typedef {
@@ -196,13 +197,30 @@ enum NonValueName {
 }
 
 impl Elaborator<'_> {
+    /// Where a declaration stands, for the uses it has to precede. An
+    /// unsupported typedef is known by name alone.
+    fn declared_loc(&self, declaration: LexicalDeclaration) -> Option<Loc> {
+        match declaration {
+            LexicalDeclaration::Object(id) => Some(self.design().object(id).loc),
+            LexicalDeclaration::NonValue(kind) => match kind {
+                NonValueName::Block(loc)
+                | NonValueName::GenerateBlock(loc)
+                | NonValueName::Instance(loc)
+                | NonValueName::Genvar(loc)
+                | NonValueName::Clocking(loc) => Some(loc),
+                NonValueName::Typedef { read } => read.map(|(loc, _)| loc),
+                NonValueName::Subroutine(id) => Some(self.design().subroutine(id).loc),
+            },
+        }
+    }
+
     /// Why a name that is no value cannot be used as one.
     fn value_error(&self, kind: NonValueName, name: &str) -> String {
         let the = match kind {
             NonValueName::Block(_) => return block_value_error(name),
-            NonValueName::GenerateBlock => "a generate block".to_owned(),
-            NonValueName::Instance => "an instance".to_owned(),
-            NonValueName::Genvar => return genvar_value_error(name),
+            NonValueName::GenerateBlock(_) => "a generate block".to_owned(),
+            NonValueName::Instance(_) => "an instance".to_owned(),
+            NonValueName::Genvar(_) => return genvar_value_error(name),
             NonValueName::Typedef { .. } => "a type".to_owned(),
             NonValueName::Clocking(_) => "a clocking block".to_owned(),
             NonValueName::Subroutine(id) => match self.design().subroutine(id).kind {
@@ -255,6 +273,14 @@ pub(crate) struct Elaborator<'a> {
     /// Self-determined types of array operands whose layout is not in the
     /// design: operators, system functions and selects beyond a single vector.
     array_types: HashMap<ExprId, crate::typing::DataType>,
+    /// The packed replications with a count of zero, which a concatenation
+    /// ignores beside an operand of a positive size.
+    zero_replications: std::collections::HashSet<ExprId>,
+    /// The concatenations that hold replications alone, until each count is
+    /// known: their operands and their place.
+    replications_alone: Vec<(Vec<ExprId>, Loc)>,
+    /// The replications that are operands of a concatenation, by place.
+    concatenated: std::collections::HashSet<Loc>,
     /// The actual of an instance array that calls a function, by the scope
     /// the array is written in and the place of the connection, so that
     /// every element connects the one expression.
@@ -407,6 +433,9 @@ fn lower(
         port_selects: HashMap::new(),
         array_constants: HashMap::new(),
         array_types: HashMap::new(),
+        zero_replications: std::collections::HashSet::new(),
+        replications_alone: Vec::new(),
+        concatenated: std::collections::HashSet::new(),
         array_calls: HashMap::new(),
         operator_operands: 0,
         fixed_slices: Vec::new(),
@@ -1871,7 +1900,7 @@ impl Elaborator<'_> {
         &'s self,
         ctx: Ctx,
         name: &'s str,
-    ) -> impl Iterator<Item = LexicalDeclaration> + 's {
+    ) -> impl Iterator<Item = (ScopeId, LexicalDeclaration)> + 's {
         let design = self.design();
         let key = identifier_key(name);
         std::iter::successors(Some(ctx.scope), |&scope| design.scope(scope).parent).filter_map(
@@ -1886,14 +1915,15 @@ impl Elaborator<'_> {
                             .copied()
                             .map(LexicalDeclaration::NonValue)
                     })
+                    .map(|declaration| (scope, declaration))
             },
         )
     }
 
     pub(crate) fn lookup(&self, ctx: Ctx, name: &str) -> Option<ObjectId> {
         match self.declarations_named(ctx, name).next()? {
-            LexicalDeclaration::Object(id) => Some(id),
-            LexicalDeclaration::NonValue(_) => None,
+            (_, LexicalDeclaration::Object(id)) => Some(id),
+            (_, LexicalDeclaration::NonValue(_)) => None,
         }
     }
 
@@ -1917,9 +1947,23 @@ impl Elaborator<'_> {
         }
     }
 
+    /// Whether a declaration stands after the use at `loc`.
+    fn follows(&self, declaration: LexicalDeclaration, loc: Loc) -> bool {
+        // A specparam in a specify block has no order constraint (§6.20.5).
+        if let LexicalDeclaration::Object(id) = declaration {
+            if let ObjKind::Specparam { ordered: false, .. } = self.design().object(id).kind {
+                return false;
+            }
+        }
+        self.declared_loc(declaration)
+            .is_some_and(|declared| declared.unit == loc.unit && declared.start > loc.start)
+    }
+
     /// Search outwards past objects declared after the use (IEEE 1800
     /// §23.9). Connections and procedural reads see the same declaration.
     /// Keep the nearest skipped object for a diagnostic if none is visible.
+    /// A block, an instance or a subroutine is found in either order, as
+    /// the name of a scope or of a call can precede it.
     fn visible_declaration(
         &self,
         ctx: Ctx,
@@ -1927,22 +1971,61 @@ impl Elaborator<'_> {
         loc: Loc,
     ) -> (Option<LexicalDeclaration>, Option<ObjectId>) {
         let mut later = None;
-        let visible = self.declarations_named(ctx, name).find(|&declaration| {
-            let LexicalDeclaration::Object(id) = declaration else {
-                return true;
-            };
-            let object = self.design().object(id);
-            // A specparam in a specify block has no order constraint (§6.20.5).
-            if object.loc.unit == loc.unit
-                && object.loc.start > loc.start
-                && !matches!(object.kind, ObjKind::Specparam { ordered: false, .. })
-            {
-                later.get_or_insert(id);
-                return false;
-            }
-            true
-        });
+        let visible = self
+            .declarations_named(ctx, name)
+            .map(|(_, declaration)| declaration)
+            .find(|&declaration| match declaration {
+                LexicalDeclaration::Object(id) if self.follows(declaration, loc) => {
+                    later.get_or_insert(id);
+                    false
+                }
+                _ => true,
+            });
         (visible, later)
+    }
+
+    /// [`Self::visible_declaration`] for a name used as a value. In a
+    /// connection or on the left of a continuous assignment no later
+    /// declaration of any kind is a previous one: an instance or a block
+    /// named further on leaves the name to an earlier enclosing declaration
+    /// or to an implicit net (IEEE 1800 §6.10), and the planner declares its
+    /// implicit nets by the same order. Any other read of a name a later
+    /// block or instance of the scope takes is an error. The nearest
+    /// declaration skipped comes second, with the scope that holds it.
+    fn visible_value(
+        &self,
+        ctx: Ctx,
+        name: &str,
+        loc: Loc,
+    ) -> (
+        Option<LexicalDeclaration>,
+        Option<(ScopeId, LexicalDeclaration)>,
+    ) {
+        let mut later = None;
+        let visible = self
+            .declarations_named(ctx, name)
+            .find(|&(scope, declaration)| {
+                let ordered =
+                    ctx.fold_selects || matches!(declaration, LexicalDeclaration::Object(_));
+                let follows = ordered && self.follows(declaration, loc);
+                if follows {
+                    later.get_or_insert((scope, declaration));
+                }
+                !follows
+            })
+            .map(|(_, declaration)| declaration);
+        (visible, later)
+    }
+
+    /// Whether a connection or a continuous assignment target reads `id`, a
+    /// parameter its own scope declares after it, as name resolution does.
+    /// It is no net the use could declare, and both references accept the
+    /// connection.
+    fn reads_later_parameter(&self, ctx: Ctx, id: ObjectId) -> bool {
+        let object = self.design().object(id);
+        ctx.fold_selects
+            && object.scope == ctx.scope
+            && matches!(object.kind, ObjKind::Param { .. })
     }
 
     fn expression_object(
@@ -1952,16 +2035,21 @@ impl Elaborator<'_> {
         loc: Loc,
         implicit: bool,
     ) -> Option<ObjectId> {
-        let (visible, later) = self.visible_declaration(ctx, name, loc);
+        let (visible, later) = self.visible_value(ctx, name, loc);
         if let Some(declaration) = visible {
             return self.referenced_object(declaration, name, loc);
         }
         // A later declaration in this scope would collide with an
-        // implicit net. Report the earlier use at its source position.
-        if implicit && later.is_none_or(|id| self.design().object(id).scope != ctx.scope) {
-            return self.implicit_net(ctx, name, loc);
+        // implicit net. Report the earlier use at its source position. A
+        // parameter alone is read there, as name resolution reads it.
+        match later {
+            Some((_, LexicalDeclaration::Object(id))) if self.reads_later_parameter(ctx, id) => {
+                Some(id)
+            }
+            Some((scope, _)) if scope == ctx.scope => self.missing_object(ctx, name, loc, later),
+            _ if implicit => self.implicit_net(ctx, name, loc),
+            _ => self.missing_object(ctx, name, loc, later),
         }
-        self.missing_object(ctx, name, loc, later)
     }
 
     fn missing_object(
@@ -1969,9 +2057,13 @@ impl Elaborator<'_> {
         ctx: Ctx,
         name: &str,
         loc: Loc,
-        later: Option<ObjectId>,
+        later: Option<(ScopeId, LexicalDeclaration)>,
     ) -> Option<ObjectId> {
-        if let Some(id) = later {
+        let later = later.map(|(_, declaration)| declaration);
+        if let Some(declaration @ LexicalDeclaration::NonValue(_)) = later {
+            return self.referenced_object(declaration, name, loc);
+        }
+        if let Some(LexicalDeclaration::Object(id)) = later {
             // A specparam has its own declaration-order diagnostic.
             if !self.check_reference_order(id, loc) {
                 return None;
@@ -2004,11 +2096,12 @@ impl Elaborator<'_> {
             let instance = self.design().instance(found.instance);
             if instance.name == name
                 || self.design().def(instance.def).name == name
-                || self
-                    .non_value_names
-                    .get(&id)
-                    .and_then(|names| names.get(identifier_key(name)))
-                    == Some(&NonValueName::Instance)
+                || matches!(
+                    self.non_value_names
+                        .get(&id)
+                        .and_then(|names| names.get(identifier_key(name))),
+                    Some(NonValueName::Instance(_))
+                )
             {
                 return true;
             }

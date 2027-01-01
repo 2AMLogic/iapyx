@@ -95,19 +95,40 @@ pub(in crate::elab) enum Declaration {
     Event(ast::DeclItem),
     /// A genvar outside its loop iteration (IEEE 1800-2017 §27.4), which
     /// names no value either.
-    Genvar,
+    Genvar(ast::DeclItem),
     /// A typedef known by name alone at the use site.
     Typedef,
     /// A name the site declares that is no value to read here: a block, a
     /// generate block, an instance, or a parameter of a block whose value the
     /// lowered design does not hold. The string is the error of reading it.
     NoValue(String),
-    Other,
+    /// A name of the scope outside the values and types: a block, an
+    /// instance, a task. It holds where the name is declared; `None` for a
+    /// name visible throughout the scope.
+    Other(Option<TextRange>),
 }
 
 impl Declaration {
+    /// Whether this is a block, an instance, a genvar, a subroutine or a
+    /// typedef declared after `at`. The lookup finds each in either order,
+    /// but it is no declaration made "previously" there, so one of an
+    /// enclosing scope does not stop an implicit net (IEEE 1800 §6.10).
+    pub(super) fn is_later_name(&self, file: usize, at: Loc) -> bool {
+        let declared = match self {
+            Self::Function { function, .. } => loc(file, function.syntax().text_range()),
+            Self::Parameter {
+                typedef: Some(declared),
+                ..
+            } => *declared,
+            Self::Genvar(declarator) => loc(file, declarator.syntax().text_range()),
+            Self::Other(Some(range)) => loc(file, *range),
+            _ => return false,
+        };
+        at.unit == declared.unit && at.start < declared.start
+    }
+
     pub(in crate::elab::plan) fn is_value_name(&self) -> bool {
-        !matches!(self, Self::Other | Self::NoValue(_) | Self::Typedef)
+        !matches!(self, Self::Other(_) | Self::NoValue(_) | Self::Typedef)
     }
 }
 
@@ -133,8 +154,8 @@ fn item_declaration(item: &Item, name: &str, in_generate: bool) -> Option<Declar
     if let Item::Specparam(decl) = item {
         return decl
             .assignments()
-            .any(|assign| assign.name().is_some_and(named))
-            .then_some(Declaration::Other);
+            .find(|assign| assign.name().is_some_and(named))
+            .map(|assign| Declaration::Other(Some(assign.syntax().text_range())));
     }
     if let Item::Function(function) = item {
         return function
@@ -152,14 +173,26 @@ fn item_declaration(item: &Item, name: &str, in_generate: bool) -> Option<Declar
                 declarator,
             },
             Item::Event(_) => Declaration::Event(declarator),
-            Item::Genvar(_) => Declaration::Genvar,
-            _ => Declaration::Other,
+            Item::Genvar(_) => Declaration::Genvar(declarator),
+            _ => Declaration::Other(Some(declarator.syntax().text_range())),
         });
     }
-    let is_named = node.child_text(SyntaxKind::NAME).is_some_and(named)
-        || matches!(item, Item::Process(process) if block_names(process).iter().any(|node| node.first_token_text().is_some_and(named)))
-        || matches!(item, Item::Instantiation(inst) if inst.instances().any(|i| i.name().is_some_and(named)));
-    is_named.then_some(Declaration::Other)
+    let declared = if node.child_text(SyntaxKind::NAME).is_some_and(named) {
+        Some(node.text_range())
+    } else {
+        match item {
+            Item::Process(process) => block_names(process)
+                .iter()
+                .find(|label| label.first_token_text().is_some_and(named))
+                .map(SyntaxNode::text_range),
+            Item::Instantiation(inst) => inst
+                .instances()
+                .find(|instance| instance.name().is_some_and(named))
+                .map(|instance| instance.syntax().text_range()),
+            _ => None,
+        }
+    };
+    declared.map(|range| Declaration::Other(Some(range)))
 }
 
 fn header_declaration(ports: &ast::PortList, name: &str) -> Option<Declaration> {
@@ -169,7 +202,7 @@ fn header_declaration(ports: &ast::PortList, name: &str) -> Option<Declaration> 
             let declarator = named_declarator(&node, name);
             if interface_port(&port) {
                 if declarator.is_some() {
-                    return Some(Declaration::Other);
+                    return Some(Declaration::Other(None));
                 }
                 continue;
             }
@@ -193,9 +226,13 @@ fn generate_item_declaration(
     in_generate: bool,
 ) -> Option<Declaration> {
     if let Some(node) = super::generate_construct(item) {
-        let mut found = false;
-        super::visit_generate_names(node, &mut |block, _| found |= identifier_key(block) == name);
-        return found.then_some(Declaration::Other);
+        let mut found = None;
+        super::visit_generate_names(node, &mut |label, block| {
+            if identifier_key(label) == name {
+                found.get_or_insert(block.text_range());
+            }
+        });
+        return found.map(|range| Declaration::Other(Some(range)));
     }
     match item {
         GenerateKind::Item(item) => item_declaration(item, name, in_generate),
@@ -240,9 +277,10 @@ pub(super) type Located = (ScopeId, Declaration);
 /// An instance is a lexical boundary even when it is inside a generate block.
 ///
 /// A declaration after the reference is skipped, as lowering skips it in
-/// `visible_declaration`. The nearest event or specparam skipped comes
-/// second: it declares nothing at the reference, and says what is wrong
-/// there when no scope around it does.
+/// `visible_value`. The nearest event or specparam skipped comes second: it
+/// declares nothing at the reference, and says what is wrong there when no
+/// scope around it does. Any other name that is no object is found in either
+/// order; [`Declaration::is_later_name`] tells the later ones apart.
 pub(super) fn find_declaration<'a>(
     plan: &Plan,
     mut id: ScopeId,
@@ -320,7 +358,7 @@ pub(super) fn find_declaration<'a>(
                     }
                 })
                 .or(header)
-                .or_else(|| port.then_some(Declaration::Other));
+                .or_else(|| port.then_some(Declaration::Other(None)));
             return (declared.map(|declared| (id, declared)), later);
         } else if let Some(declared) = scope
             .items
@@ -360,7 +398,7 @@ impl Plan {
                         let child = &self.scopes[child];
                         child.is_unnamed_generate() && child.identifier() == name
                     }))
-                .then_some(Declaration::Other)
+                .then_some(Declaration::Other(None))
             };
             (scope, constant.or_else(implicit_block))
         });
@@ -819,7 +857,8 @@ impl Resolver for ScopeView<'_, '_> {
             .scopes
             .declaration(self.id, name)
             .map(|(_, declared)| declared);
-        matches!(declared, Some(Declaration::Genvar)).then(|| crate::elab::genvar_value_error(name))
+        matches!(declared, Some(Declaration::Genvar(_)))
+            .then(|| crate::elab::genvar_value_error(name))
     }
 
     fn constant_name(&self, name: &str) -> ConstantName {
@@ -905,7 +944,7 @@ impl Resolver for ScopeView<'_, '_> {
             // A declaration outside the value/type namespace has no binding.
             // No diagnostic has been reported for this use yet, so leave the
             // lookup site undiagnosed even when only its type is needed.
-            Declaration::Event(_) | Declaration::Genvar | Declaration::Other => return None,
+            Declaration::Event(_) | Declaration::Genvar(_) | Declaration::Other(_) => return None,
         };
         if binding.is_none() {
             self.evaluation.unnamed_value.set(true);
@@ -1584,7 +1623,7 @@ fn read_name(
             .unwrap_or(Value::Error)
     };
     if matches!(value, Value::Error) && !evaluated.is_type {
-        if let Some((_, Declaration::Event(_) | Declaration::Genvar | Declaration::Other)) =
+        if let Some((_, Declaration::Event(_) | Declaration::Genvar(_) | Declaration::Other(_))) =
             declared
         {
             // An instance, a generate block, an event or a genvar outside

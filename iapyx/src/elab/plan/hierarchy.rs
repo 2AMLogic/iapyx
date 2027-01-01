@@ -1782,11 +1782,13 @@ impl Builder {
     }
 
     fn implicit_generate_name(&self, scope: ScopeId, number: u32) -> String {
+        // An implicit net occupies its name as a declared one does (§27.6).
+        let state = &self.scopes[scope];
+        let taken = |name: &str| {
+            state.declared_names.contains(name) || state.scope.implicit_nets.contains_key(name)
+        };
         let mut digits = number.to_string();
-        while self.scopes[scope]
-            .declared_names
-            .contains(&format!("genblk{digits}"))
-        {
+        while taken(&format!("genblk{digits}")) {
             digits.insert(0, '0');
         }
         format!("genblk{digits}")

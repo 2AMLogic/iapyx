@@ -7,8 +7,10 @@ use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{SyntaxNode, SyntaxToken};
 use iapyx_value::{Bit, Vec4};
 
-use super::{Def, DefKind, Elaborator};
-use crate::design::{Code, Const, Loc, Udp, UdpEdge, UdpEntry, UdpLevel, UdpNext, UdpSymbol};
+use super::{plan, Def, DefKind, Elaborator};
+use crate::design::{
+    Code, Const, Direction, Loc, Port, Udp, UdpEdge, UdpEntry, UdpLevel, UdpNext, UdpSymbol,
+};
 use crate::typing::scope::identifier_key;
 use crate::udp::{accepts, fires};
 
@@ -154,6 +156,40 @@ fn conflict(first: &UdpEntry, second: &UdpEntry) -> bool {
                 .all(|row| row.state.is_none_or(|written| accepts(written, state)))
                 && gives(first, state) != gives(second, state)
         })
+}
+
+/// The ports a connection of a primitive can name, before its rules are
+/// checked: the order of the header, whose first port is the output (IEEE
+/// 1364-2005 §8.1.2; IEEE 1800 §29.3.2).
+pub(super) fn planned_ports(primitive: &ast::UdpDecl, file: usize) -> Vec<Port> {
+    let listed: Vec<_> = primitive.syntax().child_nodes(NAME).skip(1).collect();
+    let names = if listed.is_empty() {
+        primitive
+            .ports()
+            .flat_map(|decl| decl.child_nodes(NAME).collect::<Vec<_>>())
+            .collect()
+    } else {
+        listed
+    };
+    names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let text = name.first_token_text().unwrap_or_default().to_owned();
+            Port {
+                object: Some(text.clone()),
+                name: text,
+                members: Vec::new(),
+                direction: Some(if index == 0 {
+                    Direction::Output
+                } else {
+                    Direction::Input
+                }),
+                default: false,
+                loc: plan::loc(file, name.text_range()),
+            }
+        })
+        .collect()
 }
 
 impl Elaborator<'_> {

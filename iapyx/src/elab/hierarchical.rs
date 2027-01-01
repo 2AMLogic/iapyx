@@ -253,6 +253,8 @@ pub(super) enum Typed {
 pub(super) struct Retype {
     ctx: Ctx,
     value: SyntaxNode,
+    /// The lowered form of the value.
+    expr: ExprId,
     /// The references inside the value, by their indices in `met`.
     references: Vec<usize>,
 }
@@ -274,8 +276,8 @@ pub(super) enum Check {
     /// An operand of a concatenation target is no `real`.
     TargetOperand(ExprId),
     /// A bound, a width or the index of a driven select reads no runtime
-    /// value (IEEE 1800 §11.5.1, A.8.5).
-    ConstantOperand(Retype),
+    /// value (IEEE 1800 §11.5.1, A.8.5), and a width is positive.
+    ConstantOperand { operand: Retype, width: bool },
     /// A runtime count requires a string operand (IEEE 1800 §6.16).
     ReplicationCount {
         replication: Retype,
@@ -550,6 +552,7 @@ impl Elaborator<'_> {
         expr: ExprId,
         value: &SyntaxNode,
     ) -> Option<Retype> {
+        let root = expr;
         let mut references = Vec::new();
         let mut pending = vec![expr];
         while let Some(expr) = pending.pop() {
@@ -558,6 +561,7 @@ impl Elaborator<'_> {
         }
         (!references.is_empty()).then(|| Retype {
             ctx,
+            expr: root,
             value: value.clone(),
             references,
         })
@@ -1966,7 +1970,7 @@ impl Elaborator<'_> {
                 None => {
                     let message = match scope.and_then(|scope| self.non_value(scope, &segment.name))
                     {
-                        Some(genvar @ NonValueName::Genvar) => {
+                        Some(genvar @ NonValueName::Genvar(_)) => {
                             self.value_error(genvar, &segment.name)
                         }
                         _ => self.missing_member(tree, node, &segment.name),
@@ -2074,7 +2078,7 @@ impl Elaborator<'_> {
         let key = identifier_key(name);
         if matches!(
             self.non_value(scope, name),
-            Some(NonValueName::Block(_) | NonValueName::Instance)
+            Some(NonValueName::Block(_) | NonValueName::Instance(_))
         ) {
             return true;
         }
@@ -2203,7 +2207,8 @@ impl Elaborator<'_> {
             } => {
                 let ctx = replication.ctx;
                 let hierarchical = self.reference_types(&replication, met);
-                let syntax = ast::Replication::from_syntax(replication.value);
+                let (node, expr) = (replication.value, replication.expr);
+                let syntax = ast::Replication::from_syntax(node.clone());
                 let (Some(count), Some(inner)) = (syntax.count(), syntax.operand()) else {
                     return;
                 };
@@ -2212,11 +2217,16 @@ impl Elaborator<'_> {
                 let runtime = needs_runtime
                     || (string.is_none() && self.reads_runtime_value(ctx, &count, &hierarchical));
                 self.check_replication_count(loc, string, runtime);
+                if !runtime {
+                    self.check_packed_count(ctx, &node, expr, &hierarchical);
+                }
             }
-            Check::ConstantOperand(operand) => {
+            Check::ConstantOperand { operand, width } => {
                 let hierarchical = self.reference_types(&operand, met);
                 if self.reads_runtime_value(operand.ctx, &operand.value, &hierarchical) {
                     self.nonconstant_operand(self.loc(&operand.value));
+                } else if width {
+                    self.check_indexed_width(operand.ctx, &operand.value, &hierarchical);
                 }
             }
             Check::Cast {
@@ -2275,19 +2285,26 @@ impl Elaborator<'_> {
         node: &SyntaxNode,
         hierarchical: &[(SyntaxNode, DataType)],
     ) -> bool {
+        self.inspect_operand(ctx, node, hierarchical, |evaluator| {
+            evaluator.reads_runtime_value(node)
+        })
+    }
+
+    /// What the evaluator reads of an operand of a connection or a target,
+    /// at its own place and with the types its hierarchical names have.
+    pub(super) fn inspect_operand<T>(
+        &self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        hierarchical: &[(SyntaxNode, DataType)],
+        read: impl FnOnce(&mut crate::typing::Evaluator<'_>) -> T,
+    ) -> T {
         let lowered = plan::Lowered {
             hierarchical,
             ..self.lowered()
         };
         self.with_expression_site(ctx, self.loc(node), |site| {
-            plan::inspect_expression_resolved(
-                self.hierarchy,
-                ctx.plan_scope,
-                site,
-                lowered,
-                |evaluator| evaluator.reads_runtime_value(node),
-            )
-            .0
+            plan::inspect_expression_resolved(self.hierarchy, ctx.plan_scope, site, lowered, read).0
         })
     }
 

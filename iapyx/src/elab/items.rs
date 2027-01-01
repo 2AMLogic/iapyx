@@ -623,7 +623,7 @@ impl Elaborator<'_> {
         loc: Loc,
         default: bool,
     ) -> Option<ObjectId> {
-        let (visible, later) = self.visible_declaration(ctx, name, loc);
+        let (visible, later) = self.visible_value(ctx.connection(false), name, loc);
         match visible {
             Some(declaration) => self.referenced_object(declaration, name, loc),
             None if default => None,

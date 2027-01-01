@@ -47,11 +47,18 @@ impl Context<'_> {
         if self.design.default_nettype_at(file, at.start).is_none() {
             return;
         }
-        if let Some(parent) = state.scope.lexical_parent() {
-            let (visible, _) = self.builder.declaration(self.design, parent, key, Some(at));
-            if visible.is_some() {
+        // A previous declaration of any kind stands for the name. One that
+        // an enclosing scope makes later does not (IEEE 1800 §6.10).
+        let mut around = state.scope.lexical_parent();
+        while let Some(scope) = around {
+            let (visible, _) = self.builder.declaration(self.design, scope, key, Some(at));
+            let Some((owner, declared)) = visible else {
+                break;
+            };
+            if !declared.is_later_name(self.builder.file(owner), at) {
                 return;
             }
+            around = self.builder.scopes[owner].scope.lexical_parent();
         }
         self.builder.scopes[self.scope]
             .scope
@@ -157,9 +164,13 @@ fn connections(
                 visit(&connection, gate_drives(kind, index, count));
             }
         } else if let Some(def) = definition {
-            if def.kind == DefinitionKind::Primitive {
+            // The ports of a primitive are connected by order or by name,
+            // and its output is the first of them.
+            if def.kind == DefinitionKind::Primitive
+                && !list.connections().any(|connection| connection.is_named())
+            {
                 for (index, connection) in list.connections().enumerate() {
-                    visit(&connection, index == 0 && !connection.is_named());
+                    visit(&connection, index == 0);
                 }
                 continue;
             }

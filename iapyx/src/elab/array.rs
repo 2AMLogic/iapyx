@@ -236,6 +236,11 @@ impl Elaborator<'_> {
     }
 
     fn unread(&mut self, actual: ExprId, loc: Loc) -> Share {
+        // An invalid operand inside the actual already says why it cannot
+        // be split.
+        if self.reported_in_apart_from_selects(self.design().expr(actual).loc) {
+            return Share::Unconnected;
+        }
         let text = self.design().expr_text(actual);
         self.unsupported(
             Section::InstanceArrays,

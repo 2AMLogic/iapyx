@@ -1071,7 +1071,7 @@ impl Elaborator<'_> {
         let variable = match declaration {
             Some(super::LexicalDeclaration::Object(id)) => Some(self.design().object(id).loc),
             None => later.map(|id| self.design().object(id).loc),
-            Some(super::LexicalDeclaration::NonValue(super::NonValueName::Genvar)) => {
+            Some(super::LexicalDeclaration::NonValue(super::NonValueName::Genvar(_))) => {
                 self.error(
                     Code::Undeclared,
                     loc,

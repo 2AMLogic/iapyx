@@ -547,7 +547,10 @@ impl Plan {
                 time_scale: None,
                 time_diagnostics: Vec::new(),
             };
-            if kind != DefinitionKind::Primitive {
+            if kind == DefinitionKind::Primitive {
+                definition.header_ports.0 =
+                    super::udp::planned_ports(&ast::UdpDecl::from_syntax(node), file);
+            } else {
                 definition.header_ports = super::DeclarationReader {
                     file,
                     diagnostics: &mut definition.port_diagnostics,

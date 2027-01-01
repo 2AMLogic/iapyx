@@ -3480,6 +3480,247 @@ fn a_later_event_of_the_block_does_not_hide_the_wire_around_it_from_the_plan() {
     }
 }
 
+/// A declaration that follows in an enclosing scope is no previous one,
+/// whatever it names (IEEE 1364-2005 §4.5; IEEE 1800 §6.10): a gate, an
+/// instance, a block, a subroutine, a genvar or a type leaves the block its
+/// own net, for the connection, a type query and a generate branch alike.
+#[test]
+fn a_later_name_of_an_enclosing_scope_that_is_no_object_leaves_the_block_its_net() {
+    for later in [
+        "and x(y, 1'b1, 1'b0);",
+        "leaf x(.p(1'b0));",
+        "leaf x[1:0](.p(1'b0));",
+        "if (1) begin : x wire q; end",
+        "genvar i; for (i = 0; i < 1; i = i + 1) begin : x wire q; end",
+        "initial begin : x end",
+        "function x(input a); x = a; endfunction",
+        "task x; begin end endtask",
+        "genvar x;",
+        "typedef logic x;",
+    ] {
+        let body = format!(
+            "wire y; if (1) begin : g leaf u(.p(~x)); localparam N = $bits(x);
+             if (N == 1) begin : one wire a; end assign y = x; end {later}"
+        );
+        let found = systemverilog(&implicit_net_program("", &body));
+        assert!(found.diagnostics.is_empty(), "{later}: {}", found.render());
+        let x = object(&found, "top.g.x");
+        assert!(found.design.object(x).implicit, "{later}");
+        let actual = &found
+            .design
+            .instance(instance(&found, "top.g.u"))
+            .connections[0];
+        assert_eq!(operands(&found, actual.expr.unwrap()), [x], "{later}");
+        let [(_, read)] = assigns(&found, "top")[..] else {
+            panic!("{later}: one assignment");
+        };
+        assert_eq!(expr(&found, read).kind, Ref(x), "{later}");
+        assert!(found.design.find("top.g.one.a").is_some(), "{later}");
+        assert_eq!(names(&found, "top"), ["y"], "{later}");
+        if later.starts_with("and") {
+            instance(&found, "top.x");
+        }
+        if !later.starts_with("typedef") {
+            let port = format!("wire y; if (1) begin : g leaf u(.p(~x)); end {later}");
+            let found = plain(&implicit_net_program("", &port));
+            assert!(found.diagnostics.is_empty(), "{later}: {}", found.render());
+            assert!(found.design.object(object(&found, "top.g.x")).implicit);
+        }
+    }
+
+    // A wire declared first is the one named, past a later gate of the block.
+    let found = systemverilog(&implicit_net_program(
+        "",
+        "wire [3:0] x; if (1) begin : g wire y; leaf u(.p(x[0])); and x(y, 1'b1, 1'b0); end",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let actual = &found
+        .design
+        .instance(instance(&found, "top.g.u"))
+        .connections[0];
+    assert!(operands(&found, actual.expr.unwrap()).contains(&object(&found, "top.x")));
+
+    // In one scope the net and the later name would be one name twice.
+    let found = systemverilog(&implicit_net_program(
+        "",
+        "wire y; leaf u(.p(~x)); and x(y, 1'b1, 1'b0);",
+    ));
+    let [error] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render());
+    };
+    assert_eq!(
+        error.message,
+        "`x` names an instance and cannot be used as a value"
+    );
+    assert_eq!(names(&found, "top"), ["y"]);
+}
+
+/// A connection reads a parameter its own scope declares after it, as name
+/// resolution does. It declares no net beside the parameter, and a target
+/// cannot drive it.
+#[test]
+fn a_connection_reads_a_later_parameter_of_its_own_scope() {
+    for connection in [
+        "leaf u(.p(x));",
+        "leaf u(.p(~x));",
+        "leaf u[1:0](.p(~x));",
+        "wire [3:0] w; leaf u(.p(w[x:x]));",
+        "wire y; and u(y, x, 1'b1);",
+    ] {
+        for declaration in ["localparam", "parameter"] {
+            let text = implicit_net_program("", &format!("{connection} {declaration} x = 1'b1;"));
+            for (language, found) in both_languages(&text) {
+                let at = format!("{language}: {text}");
+                assert!(found.diagnostics.is_empty(), "{at}: {}", found.render());
+                let x = object(&found, "top.x");
+                assert!(matches!(found.design.object(x).kind, ObjKind::Param { .. }));
+                assert_eq!(names(&found, "top").iter().filter(|n| *n == "x").count(), 1);
+                let read = found.design.exprs().iter().any(|expr| expr.kind == Ref(x));
+                assert!(read, "{at}");
+            }
+        }
+    }
+    let text = implicit_net_program("", "assign x = 1; localparam x = 1'b1;");
+    for (language, found) in both_languages(&text) {
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{language}: {}", found.render());
+        };
+        assert_eq!(
+            error.message, "`x` is a localparam and cannot be written",
+            "{language}"
+        );
+    }
+}
+
+/// An implicit net occupies its name as a declared one does, so an unnamed
+/// generate block takes the next spelling (IEEE 1800 §27.6).
+#[test]
+fn an_unnamed_generate_block_does_not_take_the_name_of_an_implicit_net() {
+    for declared in ["", "wire genblk1;"] {
+        let found = systemverilog(&implicit_net_program(
+            "",
+            &format!("{declared} leaf u(.p(~genblk1)); if ($bits(genblk1) == 1) begin wire y; end"),
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(
+            found.design.object(object(&found, "top.genblk1")).implicit,
+            declared.is_empty()
+        );
+        assert!(found.design.find("top.genblk01.y").is_some());
+    }
+}
+
+/// A named connection of a primitive has the direction of its port. The
+/// index of a driven select declares no net, for a generate branch or for
+/// the connection, in whichever order the ports are written.
+#[test]
+fn the_index_of_a_named_primitive_output_declares_no_net() {
+    let primitives = [
+        "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive",
+        "primitive inv(output o, input i); table 0 : 1; 1 : 0; endtable endprimitive",
+    ];
+    for primitive in primitives {
+        for (connections, declares) in [
+            (".o(w[n]), .i(a)", false),
+            (".i(a), .o(w[n])", false),
+            ("w[n], a", false),
+            (".o(n), .i(a)", true),
+            (".i(~n), .o(a)", true),
+            (".i(w[n]), .o(a)", true),
+        ] {
+            let found = systemverilog(&format!(
+                "{primitive} module top; wire a; wire [1:0] w; inv u({connections});
+                 localparam N = $bits(n); if (N == 1) begin : one wire z; end endmodule"
+            ));
+            let at = format!("{connections}: {}", found.render());
+            assert_eq!(found.design.find("top.n").is_some(), declares, "{at}");
+            assert_eq!(found.design.find("top.one.z").is_some(), declares, "{at}");
+            let mut messages: Vec<_> = found.diagnostics.iter().map(|d| &d.message).collect();
+            messages.sort();
+            if declares {
+                assert!(messages.is_empty(), "{at}");
+            } else {
+                assert_eq!(
+                    messages,
+                    ["`n` is not a name this scope knows", "nothing declares `n`"],
+                    "{at}"
+                );
+            }
+        }
+    }
+}
+
+/// A constant count or width has a value the operator takes, whether an
+/// implicit or a declared net supplies its type and whether the name is
+/// read at once or through the hierarchy (IEEE 1800 §11.4.12.1, §11.5.1).
+#[test]
+fn a_constant_count_or_width_in_a_connection_has_a_valid_value() {
+    const NEGATIVE: &str = "a replication count shall not be negative";
+    const ZERO: &str = "a replication count shall be positive";
+    const ALONE: &str = "a replication with a count of zero shall appear only in a concatenation \
+                         with an operand of a positive size";
+    const WIDTH: &str = "the width of an indexed part-select shall be positive";
+    for (body, expected) in [
+        ("pair u(.p({~x, {(BITS-2){x}}}));", Some(NEGATIVE)),
+        ("pair u(.p({~x, {(BITS-1){x}}}));", None),
+        ("pair u(.p({~x, ({(BITS-1){x}})}));", None),
+        ("pair u(.p({~x, {BITS{x}}}));", None),
+        ("leaf v(.p(x)); leaf u(.p({(BITS-1){1'b1}}));", Some(ZERO)),
+        (
+            "leaf v(.p(x)); pair u(.p({2{{(BITS-1){x}}}}));",
+            Some(ALONE),
+        ),
+        (
+            "leaf v(.p(x)); leaf u[1:0](.p({(BITS-2){x}}));",
+            Some(NEGATIVE),
+        ),
+        (
+            "wire [3:0] w; assign {x, w[0 +: BITS-1]} = 2'b10;",
+            Some(WIDTH),
+        ),
+        (
+            "wire [3:0] w; assign {x, w[3 -: BITS-2]} = 2'b10;",
+            Some(WIDTH),
+        ),
+        ("wire [3:0] w; assign {x, w[0 +: BITS]} = 2'b10;", None),
+        (
+            "wire [3:0] w; leaf v(.p(x)); leaf u(.p(w[0 +: BITS-1]));",
+            Some(WIDTH),
+        ),
+        ("wire [3:0] w; leaf u(.p(w[0 +: 0]));", Some(WIDTH)),
+    ] {
+        for bits in ["$bits(x)", "$bits(top.x)"] {
+            // The connection of an instance array reads no hierarchical name.
+            if bits.contains("top") && body.contains("u[") {
+                continue;
+            }
+            for declared in ["", "wire x; "] {
+                let body = format!("{declared}{}", body.replace("BITS", bits));
+                for (language, found) in both_languages(&implicit_net_program("", &body)) {
+                    let messages: Vec<_> = found
+                        .diagnostics
+                        .iter()
+                        .map(|d| d.message.as_str())
+                        .collect();
+                    assert_eq!(
+                        messages,
+                        expected.into_iter().collect::<Vec<_>>(),
+                        "{language}: {body}"
+                    );
+                }
+            }
+        }
+    }
+    // A function the evaluator cannot fold yet is no error of the source.
+    let found = systemverilog(&implicit_net_program(
+        "",
+        "function integer f(input integer a); reg [1:0] r, q;
+         begin {r, q} = a; f = q; end endfunction
+         wire [3:0] w; leaf u(.p({f(1){1'b1}})); leaf v(.p(w[0 +: f(1)]));",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
 #[test]
 fn only_a_prior_implicit_declaration_supplies_a_type_to_the_plan() {
     for body in [

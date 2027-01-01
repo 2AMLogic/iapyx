@@ -431,6 +431,11 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::connections_and_reads_skip_a_later_shadowing_declaration`
 - `tests/elaboration.rs::planning_and_lowering_see_the_same_implicit_net`
 - `tests/elaboration.rs::an_instance_index_in_a_connection_declares_no_net`
+- `tests/elaboration.rs::a_later_name_of_an_enclosing_scope_that_is_no_object_leaves_the_block_its_net`
+- `tests/elaboration.rs::a_connection_reads_a_later_parameter_of_its_own_scope`
+- `tests/elaboration.rs::an_unnamed_generate_block_does_not_take_the_name_of_an_implicit_net`
+- `tests/elaboration.rs::the_index_of_a_named_primitive_output_declares_no_net`
+- `tests/elaboration.rs::a_constant_count_or_width_in_a_connection_has_a_valid_value`
 - `tests/elaboration.rs::only_a_prior_implicit_declaration_supplies_a_type_to_the_plan`
 - `tests/elaboration.rs::an_array_actual_keeps_the_binding_of_each_implicit_operand`
 - `tests/elaboration.rs::an_implicit_operand_cannot_hide_a_runtime_packed_replication_count`
@@ -464,6 +469,11 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::a_later_event_or_specparam_leaves_the_name_to_the_block`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::a_bound_and_a_count_stay_nonconstant_beside_a_constant_operand`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::type_queries_use_the_implicit_net_in_the_generate_block`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_later_enclosing_gate_leaves_the_name_to_the_block_as_both_references_read_it`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_later_enclosing_block_or_subroutine_leaves_the_name_to_the_block_as_icarus_reads_it`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_connection_reads_a_later_parameter_of_its_scope_as_verilator_does`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::both_references_refuse_an_invalid_constant_count_or_width`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_named_primitive_output_cannot_declare_its_index_as_icarus_reports`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::a_string_port_accepts_a_runtime_replication_count`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::implicit_port_connections_require_a_previous_declaration`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::a_later_net_cannot_hide_a_visible_replication_count`

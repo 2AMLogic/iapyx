@@ -773,3 +773,125 @@ fn type_queries_use_the_implicit_net_in_the_generate_block() {
         }
     }
 }
+
+/// A gate the module declares later leaves the name to the block: both
+/// references connect a net and the query reads its one bit.
+#[test]
+fn a_later_enclosing_gate_leaves_the_name_to_the_block_as_both_references_read_it() {
+    let work = Scratch::new("iapyx-elab", "later-gate");
+    let block = |rest: &str| {
+        program(
+            "",
+            &format!(
+                "wire y; if (1) begin : g leaf u(.p(~x)); {rest} end and x(y, 1'b1, 1'b0);"
+            ),
+        )
+    };
+    let query = "localparam N = $bits(x); if (N == 1) begin : one wire a; end \
+                 initial $display(\"N=%0d\", N);";
+    for (name, language, source) in [
+        ("port05", Language::Verilog2005, block("")),
+        ("port12", Language::SystemVerilog, block("")),
+        ("query", Language::SystemVerilog, block(query)),
+    ] {
+        let path = written(&work, name, &source);
+        let found = elaborated(&source, language);
+        assert!(found.diagnostics.is_empty(), "{name}: {}", found.render());
+        assert!(is_implicit_wire(&found, "top.g.x"), "{name}");
+        for (simulator, _, version) in references() {
+            let flags = reference_flags(simulator, language);
+            let (read, printed) =
+                reference_stderr(simulator, &flags, &path, &work.path().join("gate.vvp"));
+            assert!(read, "{name}: {simulator} {version}: {printed}");
+            if simulator == "iverilog" && name == "query" {
+                assert_eq!(
+                    lines(&run_iverilog(&path, work.path(), 0).unwrap()),
+                    ["N=1"]
+                );
+            }
+        }
+    }
+}
+
+/// Any other name the module declares later leaves the block its net too,
+/// as Icarus reads it. Verilator finds the later name and refuses it.
+#[test]
+fn a_later_enclosing_block_or_subroutine_leaves_the_name_to_the_block_as_icarus_reads_it() {
+    let bodies = [
+        "leaf x(.p(1'b0));",
+        "if (1) begin : x wire q; end",
+        "initial begin : x end",
+        "function x(input a); x = a; endfunction",
+        "task x; begin end endtask",
+        "genvar x;",
+    ]
+    .map(|later| format!("if (1) begin : g leaf u(.p(~x)); end {later}"));
+    as_icarus(
+        "later-names",
+        &bodies.each_ref().map(String::as_str),
+        |simulator| simulator == "iverilog",
+        None,
+    );
+}
+
+/// Both references accept a connection to a parameter its own scope
+/// declares later. Verilator and iapyx read the parameter, and Icarus warns
+/// and connects an undriven net.
+#[test]
+fn a_connection_reads_a_later_parameter_of_its_scope_as_verilator_does() {
+    let bodies = ["p(x)", "p(~x)"].map(|actual| format!("leaf u(.{actual}); localparam x = 1'b1;"));
+    let bodies = bodies.each_ref().map(String::as_str);
+    as_icarus("later-parameter", &bodies, |_| true, None);
+
+    let shown = "module show(input wire p); initial #1 $display(\"p=%b\", p); endmodule\n\
+                 module top; show u(.p(x)); localparam x = 1'b1; endmodule\n";
+    let work = Scratch::new("iapyx-elab", "later-parameter-value");
+    let path = written(&work, "shown", shown);
+    let printed = run_iverilog(&path, work.path(), 0).unwrap();
+    assert_eq!(lines(&printed), ["p=z"]);
+    let found = elaborated(shown, Language::SystemVerilog);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let x = object(&found, "top.x");
+    assert!(matches!(
+        found.design.object(x).kind,
+        ObjKind::Param { .. }
+    ));
+}
+
+/// A constant count or width out of range is an error in both references,
+/// and the values beside it are not.
+#[test]
+fn both_references_refuse_an_invalid_constant_count_or_width() {
+    let language = [Language::SystemVerilog];
+    let refused = [
+        "pair u(.p({~x, {($bits(x)-2){x}}}));",
+        "wire x; leaf u(.p({($bits(x)-1){1'b1}}));",
+        "wire [3:0] w; assign {x, w[0 +: $bits(x)-1]} = 2'b10;",
+        "wire [3:0] w; leaf u(.p(w[0 +: 0]));",
+    ];
+    as_icarus_in(&language, "invalid-constants", &refused, |_| false, None);
+    let accepted = [
+        "pair u(.p({~x, {($bits(x)-1){x}}}));",
+        "wire [3:0] w; assign {x, w[0 +: $bits(x)]} = 2'b10;",
+    ];
+    as_icarus_in(&language, "valid-constants", &accepted, |_| true, None);
+}
+
+/// The output of a primitive connected by name needs a constant index, as
+/// Icarus reports. Verilator accepts the runtime index.
+#[test]
+fn a_named_primitive_output_cannot_declare_its_index_as_icarus_reports() {
+    let bodies = [".o(w[n]), .i(a)", ".i(a), .o(w[n])"].map(|connections| {
+        format!(
+            "wire a; wire [1:0] w; inv u({connections}); endmodule \
+             primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive \
+             module unused;"
+        )
+    });
+    as_icarus(
+        "named-primitive",
+        &bodies.each_ref().map(String::as_str),
+        |simulator| simulator != "iverilog",
+        None,
+    );
+}

@@ -2150,21 +2150,12 @@ impl Evaluator<'_> {
                 }
             },
             ([base, len], Some(kind)) => {
-                let width = match self.range_bound(len) {
-                    Index::Known { number } if number > 0 => number,
-                    Index::Known { .. } => {
-                        return Err(self.error(
-                            select.text_range(),
-                            "the width of an indexed part-select shall be positive",
-                        ));
-                    }
-                    Index::Unknown => {
-                        return Err(self.error(
-                            select.text_range(),
-                            "the width of an indexed part-select shall be constant",
-                        ));
-                    }
-                    Index::Broken => return Err(Self::poison()),
+                let written = self.range_bound(len);
+                if let Some(message) = indexed_width_error(&written) {
+                    return Err(self.error(select.text_range(), message));
+                }
+                let Index::Known { number: width } = written else {
+                    return Err(Self::poison());
                 };
                 let span = width - 1;
                 let plus = kind == SyntaxKind::PLUS_COLON;
@@ -2391,6 +2382,18 @@ impl Evaluator<'_> {
             .needs_runtime_value()
     }
 
+    /// The position a constant operand gives, where the evaluator reads
+    /// one. A runtime value and a construct it cannot fold give `None`: the
+    /// first has a diagnostic of its own, and the second is no error of the
+    /// source.
+    pub(crate) fn constant_position(&mut self, node: &SyntaxNode) -> Option<Index> {
+        let element = SyntaxElement::Node(node.clone());
+        let (index, diagnostics) = self.probe(|probe| probe.index_element(&element));
+        (diagnostics.is_empty() && !diagnostics.needs_runtime_value())
+            .then(|| index.into_position(node))
+            .filter(|index| *index != Index::Broken)
+    }
+
     /// Try a declaration-time value when the type of an expression depends
     /// on whether it is constant. Only a runtime read permits a fallback.
     pub(super) fn probe_constant<T>(
@@ -2413,6 +2416,18 @@ impl Evaluator<'_> {
         probe.diags = &mut diagnostics;
         let result = read(&mut probe);
         (result, diagnostics)
+    }
+}
+
+/// Why a width cannot be the one of an indexed part-select (IEEE
+/// 1800-2017 §11.5.1); `None` for a valid one and for one with an error of
+/// its own. One rule for the typing layer and for lowering.
+pub(crate) fn indexed_width_error(width: &Index) -> Option<&'static str> {
+    match width {
+        Index::Known { number } if *number > 0 => None,
+        Index::Known { .. } => Some("the width of an indexed part-select shall be positive"),
+        Index::Unknown => Some("the width of an indexed part-select shall be constant"),
+        Index::Broken => None,
     }
 }
 

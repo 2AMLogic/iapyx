@@ -24,7 +24,9 @@ use crate::typing::system::{
     dynamic_bit_stream_operand, is_standard_function, is_system_task, queries_type,
     written_argument_positions, BitQuery,
 };
-use crate::typing::WrittenCast;
+use crate::typing::{
+    indexed_width_error, replication_count_error, Index, WrittenCast, NO_POSITIVE_OPERAND,
+};
 
 /// The assignment rules to apply now or once a hierarchical name resolves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,7 +155,10 @@ impl Elaborator<'_> {
                 let mut parts = Vec::new();
                 for written in ast::all_exprs(node.clone()) {
                     self.require_sized(ctx, &written);
-                    parts.push(self.written(ctx, &written));
+                    parts.push(self.concatenated(ctx, &written));
+                }
+                if ctx.fold_selects {
+                    self.require_positive_operand(&parts, loc);
                 }
                 let kind = ExprKind::Concat(parts.into_boxed_slice());
                 let concat = self.builder.add_expr(Expr { kind, loc });
@@ -483,7 +488,10 @@ impl Elaborator<'_> {
         let mut parts = Vec::new();
         for written in ast::all_exprs(operand.syntax().clone()) {
             self.require_sized(ctx, &written);
-            parts.push(self.written(ctx, &written));
+            parts.push(self.concatenated(ctx, &written));
+        }
+        if ctx.fold_selects {
+            self.require_positive_operand(&parts, self.loc(operand.syntax()));
         }
         let replication = self.builder.add_expr(Expr {
             kind: ExprKind::Replicate {
@@ -493,12 +501,7 @@ impl Elaborator<'_> {
             loc,
         });
         if ctx.fold_selects {
-            let later = node
-                .language()
-                .is_systemverilog()
-                .then(|| self.retype_later(ctx, replication, node))
-                .flatten();
-            if let Some(replication) = later {
+            if let Some(replication) = self.retype_later(ctx, replication, node) {
                 self.check_later(
                     ctx,
                     Check::ReplicationCount {
@@ -508,6 +511,9 @@ impl Elaborator<'_> {
                 );
             } else {
                 self.check_replication_count(self.loc(&count), string, needs_runtime);
+                if !needs_runtime {
+                    self.check_packed_count(ctx, node, replication, &[]);
+                }
             }
         }
         self.selects(ctx, node.child_nodes(SELECT), replication, loc)
@@ -558,6 +564,96 @@ impl Elaborator<'_> {
             ),
             None if needs_runtime => self.nonconstant_operand(loc),
             _ => {}
+        }
+    }
+
+    /// A constant count of a packed replication is no negative number, and
+    /// zero stands only among the operands of a concatenation (IEEE 1800
+    /// §11.4.12.1). A count that needs a runtime value is reported as one,
+    /// and a count the evaluator cannot fold is no error of the source.
+    pub(super) fn check_packed_count(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        replication: ExprId,
+        hierarchical: &[(SyntaxNode, DataType)],
+    ) {
+        let syntax = ast::Replication::from_syntax(node.clone());
+        let (Some(count), Some(inner)) = (syntax.count(), syntax.operand()) else {
+            return;
+        };
+        let read = self.inspect_operand(ctx, &count, hierarchical, |evaluator| {
+            evaluator.packed_count(&count, inner.syntax())
+        });
+        let Some(read) = read else { return };
+        let in_concatenation = self.concatenated.contains(&self.loc(node));
+        if let Some(message) = replication_count_error(&read, in_concatenation) {
+            self.invalid_constant(self.loc(&count), message);
+        } else if read == (Index::Known { number: 0 }) {
+            self.zero_replications.insert(replication);
+            // A count read through the hierarchy is known after the
+            // concatenation is lowered.
+            let around = self
+                .replications_alone
+                .iter()
+                .position(|(parts, _)| parts.contains(&replication));
+            if let Some(around) = around {
+                let (parts, loc) = self.replications_alone.swap_remove(around);
+                self.require_positive_operand(&parts, loc);
+            }
+        }
+    }
+
+    /// Lowers an operand of a concatenation. A replication that is one,
+    /// grouped or not, can have a count of zero (§11.4.12.1).
+    fn concatenated(&mut self, ctx: Ctx, written: &Written) -> ExprId {
+        if let Some(node) = written.node().filter(|_| ctx.fold_selects) {
+            let operand = ungrouped(node);
+            if operand.kind() == REPLICATION {
+                let loc = self.loc(&operand);
+                self.concatenated.insert(loc);
+            }
+        }
+        self.written(ctx, written)
+    }
+
+    /// An operand of a positive size stands beside the replications with a
+    /// count of zero (§11.4.12.1).
+    fn require_positive_operand(&mut self, parts: &[ExprId], loc: Loc) {
+        let replicated =
+            |part: &ExprId| matches!(self.design().expr(*part).kind, ExprKind::Replicate { .. });
+        if parts.is_empty() || !parts.iter().all(replicated) {
+            return;
+        }
+        if parts
+            .iter()
+            .all(|part| self.zero_replications.contains(part))
+        {
+            self.invalid_constant(loc, NO_POSITIVE_OPERAND);
+        } else {
+            self.replications_alone.push((parts.to_vec(), loc));
+        }
+    }
+
+    /// The width of an indexed part-select is a positive constant (IEEE
+    /// 1800 §11.5.1).
+    pub(super) fn check_indexed_width(
+        &mut self,
+        ctx: Ctx,
+        width: &SyntaxNode,
+        hierarchical: &[(SyntaxNode, DataType)],
+    ) {
+        let read = self.inspect_operand(ctx, width, hierarchical, |evaluator| {
+            evaluator.constant_position(width)
+        });
+        if let Some(message) = read.as_ref().and_then(indexed_width_error) {
+            self.invalid_constant(self.loc(width), message);
+        }
+    }
+
+    fn invalid_constant(&mut self, loc: Loc, message: &str) {
+        if !self.reported_in_apart_from_selects(loc) {
+            self.error(Code::Range, loc, message.to_owned());
         }
     }
 
@@ -724,11 +820,21 @@ impl Elaborator<'_> {
     /// A hierarchical name has no type in the first fold, which can then
     /// stop before such a read: `n` in `n + $bits(top.m)`. The operand is
     /// read again once its names resolve.
-    fn require_constant(&mut self, ctx: Ctx, node: &SyntaxNode, expr: ExprId, runtime: bool) {
+    /// The `width` of an indexed part-select is positive as well.
+    fn require_constant(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        expr: ExprId,
+        runtime: bool,
+        width: bool,
+    ) {
         if runtime {
             self.nonconstant_operand(self.loc(node));
         } else if let Some(operand) = self.retype_later(ctx, expr, node) {
-            self.check_later(ctx, Check::ConstantOperand(operand));
+            self.check_later(ctx, Check::ConstantOperand { operand, width });
+        } else if width {
+            self.check_indexed_width(ctx, node, &[]);
         }
     }
 
@@ -771,12 +877,16 @@ impl Elaborator<'_> {
             .into_iter()
             .enumerate()
             .map(|(position, bound)| {
+                let width = position == 1 && token.is_some();
                 // A directly written wide position keeps all its bits, as the
                 // constant evaluator reads it. A key of an associative array
                 // is a value and takes the ordinary rule.
                 let operand = match literal::decimal_index(&bound) {
                     Some(value) if !self.keyed_by_value(base) => {
                         let loc = self.loc(&bound);
+                        if width && ctx.fold_selects {
+                            self.check_indexed_width(ctx, &bound, &[]);
+                        }
                         self.index_expr(value, loc)
                     }
                     _ => {
@@ -791,7 +901,7 @@ impl Elaborator<'_> {
                         );
                         let runtime = self.fold_operand(ctx, &bound, expr);
                         if constant && ctx.fold_selects {
-                            self.require_constant(ctx, &bound, expr, runtime);
+                            self.require_constant(ctx, &bound, expr, runtime, width);
                         }
                         expr
                     }
@@ -1263,13 +1373,13 @@ impl Elaborator<'_> {
             _ if segments.len() > 1 => true,
             [name] if !path.is_system() => match self.visible_declaration(ctx, name, loc) {
                 (Some(super::LexicalDeclaration::NonValue(kind)), _) => match kind {
-                    super::NonValueName::Instance
+                    super::NonValueName::Instance(_)
                     | super::NonValueName::Block(_)
-                    | super::NonValueName::GenerateBlock => true,
+                    | super::NonValueName::GenerateBlock(_) => true,
                     super::NonValueName::Subroutine(id) => {
                         self.design().subroutine(id).kind == SubroutineKind::Task
                     }
-                    super::NonValueName::Genvar
+                    super::NonValueName::Genvar(_)
                     | super::NonValueName::Clocking(_)
                     | super::NonValueName::Typedef { .. } => false,
                 },
@@ -1935,17 +2045,25 @@ fn is_grouping(node: &SyntaxNode) -> bool {
     matches!(node.kind(), EXPR | PAREN_EXPR)
 }
 
-/// Whether the expression, inside its parentheses, is an operator applied to
-/// operands.
-fn is_operation(node: &SyntaxNode) -> bool {
+/// The expression inside its parentheses.
+fn ungrouped(node: &SyntaxNode) -> SyntaxNode {
     let mut node = node.clone();
     while is_grouping(&node) {
         let Some(inner) = node.children().find(|child| child.kind() != ATTRIBUTE) else {
-            return false;
+            break;
         };
         node = inner;
     }
-    matches!(node.kind(), UNARY_EXPR | BINARY_EXPR | CONDITIONAL_EXPR)
+    node
+}
+
+/// Whether the expression, inside its parentheses, is an operator applied to
+/// operands.
+fn is_operation(node: &SyntaxNode) -> bool {
+    matches!(
+        ungrouped(node).kind(),
+        UNARY_EXPR | BINARY_EXPR | CONDITIONAL_EXPR
+    )
 }
 
 /// The simple identifier a node is, when it is one: a name with no select.
