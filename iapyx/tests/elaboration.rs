@@ -7550,6 +7550,130 @@ fn assignment_patterns_are_read_in_the_types_of_their_elements() {
     assert_eq!(bits("top.B2"), "10101010");
 }
 
+/// The declaration of a typed parameter reaches a pattern in a branch of a
+/// conditional and in a corner of a `min:typ:max`, as it reaches one at the
+/// top of the value (IEEE 1800-2017 §10.8, §10.9): each is read in the
+/// parameter's type, in a default, in an instance override read in the
+/// parent's scope, by name and by position, and in a `defparam`, for an
+/// unpacked array and for a vector, which takes one value per bit. The
+/// value selects a generate branch. Verilator 5.054 reads the same values
+/// (`typing_differential.rs`); Icarus Verilog 13.0 reads no unpacked array
+/// parameter.
+#[test]
+fn a_typed_parameter_reaches_a_pattern_in_a_branch_or_a_corner() {
+    let top = concat!(
+        "module leaf #(parameter int A[2] = 1 ? '{1, 2} : '{3, 4}, ",
+        "parameter logic [1:0] P = 0 ? '{1, 0} : '{0, 1}) ();\n",
+        "  if (A[1] == 6 && P == 2) begin : chosen wire ok; end\n",
+        "endmodule\n",
+        "module top;\n",
+        "  parameter W = 0;\n",
+        "  leaf u0();\n",
+        "  leaf #(.A(W ? '{7, 8} : '{5, 6}), .P(('{0, 0} : '{1, 0} : '{1, 1}))) u1();\n",
+        "  leaf #(1 ? ('{9, 9}) : '{0, 0}, W ? '{0, 0} : '{1, 1}) u2();\n",
+        "  leaf u3();\n",
+        "  defparam u3.A = W ? '{0, 0} : '{4, 2};\n",
+        "  localparam int B[2] = '{7, 8};\n",
+        "  localparam int C[2] = W ? B : '{3, 4};\n",
+        "  localparam int D[2] = ('{1, 2} : '{3, 4} : '{5, 6});\n",
+        "  localparam int E[2][2] = '{'{1, 2}, W ? '{5, 6} : '{3, 4}};\n",
+        "  localparam bit [3:0] Q = W ? '{default: 1} : '{1, 0, 0, 1};\n",
+        "  localparam string S = \"AB\";\n",
+        "  localparam logic [15:0] T[1] = W ? '{16'd0} : '{S};\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(top);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let value = |path: &str| match &found.design.object(object(&found, path)).kind {
+        ObjKind::Param { value, .. } => value.clone().unwrap_or_else(|| panic!("`{path}`")),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    let bits = |path: &str| match value(path) {
+        Const::Int { value, .. } => value.to_string(),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    let numbers_of = |path: &str, value: &Const| match value {
+        Const::Array(elements) => elements
+            .iter()
+            .map(|element| match element {
+                Const::Int { value, .. } => value.to_u128().expect("a known value"),
+                other => panic!("`{path}` holds {other:?}"),
+            })
+            .collect::<Vec<_>>(),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    let numbers = |path: &str| numbers_of(path, &value(path));
+    assert_eq!(numbers("top.u0.A"), [1, 2]);
+    assert_eq!(bits("top.u0.P"), "01");
+    assert_eq!(numbers("top.u1.A"), [5, 6]);
+    assert_eq!(bits("top.u1.P"), "10");
+    assert_eq!(numbers("top.u2.A"), [9, 9]);
+    assert_eq!(bits("top.u2.P"), "11");
+    assert_eq!(numbers("top.u3.A"), [4, 2]);
+    assert_eq!(numbers("top.C"), [3, 4]);
+    assert_eq!(numbers("top.D"), [3, 4]);
+    match value("top.E") {
+        Const::Array(rows) => {
+            let rows: Vec<Vec<u128>> = rows.iter().map(|row| numbers_of("top.E", row)).collect();
+            assert_eq!(rows, [vec![1, 2], vec![3, 4]]);
+        }
+        other => panic!("`top.E` is {other:?}"),
+    }
+    assert_eq!(bits("top.Q"), "1001");
+    // A pattern in a branch converts its values as one at the top of a
+    // parameter's value does: a named string gives a packed element its
+    // bytes (IEEE 1800-2017 §6.16).
+    assert_eq!(numbers("top.T"), [0x4142]);
+    // Only the instance whose override gives `A[1] == 6` and `P == 2`
+    // takes the branch.
+    object(&found, "top.u1.chosen.ok");
+    for other in ["top.u0", "top.u2", "top.u3"] {
+        assert!(
+            found.design.find(&format!("{other}.chosen.ok")).is_none(),
+            "{other}"
+        );
+    }
+    // A pattern in a branch is checked in the parameter's type, and one in
+    // the value of a parameter written without a type has none.
+    for (source, expected) in [
+        (
+            "module top; localparam int A[2] = 1 ? '{1, 2, 3} : '{4, 5}; endmodule\n",
+            "top.sv:1:39: error: the assignment pattern has 3 values, and `int $ [0:1]` has 2 elements",
+        ),
+        (
+            "module top; localparam P = 1 ? '{1, 2} : 3; endmodule\n",
+            "top.sv:1:32: error: an assignment pattern has no type of its own, and nothing here gives it one: write the type before it, as in `T'{...}`",
+        ),
+        (
+            "module leaf #(parameter P = 0) (); endmodule module top; leaf #(.P('{1, 0})) u(); endmodule\n",
+            "top.sv:1:68: error: an assignment pattern has no type of its own, and nothing here gives it one: write the type before it, as in `T'{...}`",
+        ),
+        // A declared type that failed has reported why, and the pattern of
+        // an override has nothing to be read in: it reports nothing more.
+        (
+            "module leaf #(parameter logic [bogus:0] P = 0) (); endmodule module top; leaf #(.P('{1, 0})) u(); endmodule\n",
+            "top.sv:1:32: error: `bogus` is not a name this scope knows",
+        ),
+        (
+            "module leaf #(parameter int A[bogus] = '{1}) (); endmodule module top; leaf #(.A(1 ? '{1, 0} : '{2, 3})) u(); endmodule\n",
+            "top.sv:1:31: error: `bogus` is not a name this scope knows",
+        ),
+    ] {
+        let found = systemverilog(source);
+        let rendered = found.render();
+        assert!(
+            rendered.contains(expected),
+            "missing `{expected}` in:\n{rendered}"
+        );
+        assert_eq!(
+            problems(&found, Severity::Error).len(),
+            1,
+            "{source}: {rendered}"
+        );
+    }
+}
+
 #[test]
 fn assignment_patterns_initialize_large_unpacked_parameter_tables() {
     let found = systemverilog(
@@ -11751,7 +11875,7 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "  covergroup cg; endgroup\n",
         "  import \"DPI-C\" function void f();\n",
         "  constraint other::c { x > 0; }\n",
-        "  wire [3:0] r [0:'{4}];\n",
+        "  wire [3:0] r [0:(1 matches 1)];\n",
         "  specify $setup(u.a, posedge u.b, 1); endspecify\n",
         "  parameter struct packed { logic a; } S = 1;\n",
         "  function fnc; input a; fnc = a; endfunction\n",
@@ -31059,11 +31183,13 @@ fn streaming_slice_size_cannot_skip_a_nonconstant_read() {
 }
 
 /// A `matches` expression (IEEE 1800-2017 §11.4.13), an assignment pattern
-/// (§10.9) and `type(...)` as a value (§6.23) are refused by the typing
-/// layer's evaluator, in its words, wherever elaboration reads a constant
-/// (#526). Icarus Verilog 13.0 and Verilator 5.054 reject each too. The two
-/// layers gave them different words; a parameter initializer, a range bound
-/// and a generate condition now take the typing layer's.
+/// that nothing gives a type (§10.9) and `type(...)` as a value (§6.23) are
+/// refused by the typing layer's evaluator, in its words, wherever
+/// elaboration reads a constant (#526). Icarus Verilog 13.0 and Verilator
+/// 5.054 reject each too. The two layers gave them different words; a
+/// parameter initializer, a range bound and a generate condition now take
+/// the typing layer's. The first is a construct that layer does not read;
+/// the other two break a rule of the language, and are errors.
 #[test]
 fn matches_patterns_and_a_type_as_a_value_are_refused_in_the_typing_layers_words() {
     use iapyx::typing::{Diagnostics, Evaluator};
@@ -31071,7 +31197,11 @@ fn matches_patterns_and_a_type_as_a_value_are_refused_in_the_typing_layers_words
     let declarations = "localparam P = 8; ";
     for (expression, message) in [
         ("P matches 8", "a `matches` expression is not supported yet"),
-        ("'{1, 2}", "an assignment pattern is not supported yet"),
+        (
+            "'{1, 2}",
+            "an assignment pattern has no type of its own, and nothing here gives it one: write \
+             the type before it, as in `T'{...}`",
+        ),
         (
             "type(P)",
             "`type ( expression )` is a type, not a value: it is compared with another `type ( \
