@@ -967,9 +967,8 @@ fn walk_on(
                 };
                 Visit::Node(child, access)
             })),
-            IF_STMT if super::predicate_of(&node).is_some() => {
+            IF_STMT if let Some(terms) = super::predicate_of(&node) => {
                 let statement = ast::IfStmt::from_syntax(node.clone());
-                let terms = super::predicate_of(&node).unwrap_or_default();
                 let start = locals.len();
                 let opened = terms
                     .iter()
@@ -987,16 +986,11 @@ fn walk_on(
                 pending.extend(statement.else_branch().map(branch));
             }
             CONDITIONAL_EXPR
-                if node
+                if let Some(terms) = node
                     .children()
                     .next()
-                    .is_some_and(|condition| predicate_terms(&condition).is_some()) =>
+                    .and_then(|condition| predicate_terms(&condition)) =>
             {
-                let mut children = node.children();
-                let terms = children
-                    .next()
-                    .and_then(|condition| predicate_terms(&condition))
-                    .unwrap_or_default();
                 let start = locals.len();
                 let opened = terms
                     .iter()
