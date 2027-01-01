@@ -1830,7 +1830,8 @@ pub(in crate::elab) type Formals = (SyntaxNode, BTreeMap<String, DataType>);
 pub(in crate::elab) struct Lowered<'a> {
     /// The fixed-size slices already checked in this instance.
     pub fixed_slices: &'a [(SyntaxNode, DataType)],
-    /// The types of the hierarchical names resolved so far.
+    /// Types of resolved paths and the formal types of supplied inputs,
+    /// keyed by the path and the written argument respectively.
     pub hierarchical: &'a [(SyntaxNode, DataType)],
     /// The arguments of the functions the expression calls.
     pub formals: &'a [Formals],

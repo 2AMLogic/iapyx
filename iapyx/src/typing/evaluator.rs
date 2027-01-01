@@ -679,8 +679,9 @@ pub struct Evaluator<'a> {
     pub(crate) scope: &'a dyn Resolver,
     /// Fixed-size slice types supplied by the elaboration of this expression.
     pub(crate) fixed_slices: &'a [(SyntaxNode, DataType)],
-    /// The result types of hierarchical names and callees elaboration has
-    /// resolved, by the path of each. Read for a type alone, never a value.
+    /// Result types of hierarchical names and callees, by path, and
+    /// input types of resolved calls, by written argument. These supply
+    /// types alone, never values.
     pub(crate) hierarchical: &'a [(SyntaxNode, DataType)],
     /// A query that keeps types alongside diagnostics can still use the
     /// element type when a runtime index could not be typed (§7.4.6).

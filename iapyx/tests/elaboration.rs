@@ -8795,6 +8795,119 @@ fn empty_braces_beside_a_hierarchical_operand_are_reported_once() {
         .starts_with("top.sv:4:23: error: `{}` is an empty"));
 }
 
+/// A subroutine initializer is checked in its own scope even when an
+/// operand needs the instance hierarchy. An automatic initializer waits
+/// for a call, while a static one runs at startup.
+#[test]
+fn empty_braces_in_a_subroutine_initializer_wait_for_hierarchical_operands() {
+    let read = |body: &str, call: &str| {
+        systemverilog(&format!(
+            "module leaf;\n  logic [7:0] x;\nendmodule\nmodule top;\n  \
+             leaf u();\n  real v;\n  {body}\n  {call}\nendmodule\n"
+        ))
+    };
+    for (value, column) in [("{u.x, {}}", 19), ("{{}, u.x}", 14), ("{u.x, v, {}}", 22)] {
+        for (header, end, call) in [
+            ("task automatic t();", "endtask", "initial t();"),
+            (
+                "function automatic int f();",
+                "return z; endfunction",
+                "int y = f();",
+            ),
+        ] {
+            let body = format!("{header} bit v;\n    int z = {value};\n  {end}");
+            let found = read(&body, call);
+            assert_eq!(
+                found.render(),
+                format!("top.sv:8:{column}: error: {EMPTY_BRACES}\n"),
+                "{body}"
+            );
+            assert_eq!(found.diagnostics[0].code, Code::Assignment);
+            assert_eq!(read(&body, "").render(), "", "{body}");
+            assert_eq!(
+                read(&body.replace("{}", "1'b0"), call).render(),
+                "",
+                "{body}"
+            );
+        }
+    }
+    let startup = "task static t();\n    int z = {u.x, {}};\n  endtask";
+    assert_eq!(
+        read(startup, "").render(),
+        format!("top.sv:8:19: error: {EMPTY_BRACES}\n")
+    );
+}
+
+/// Supplied inputs are typed in the caller with the formal types of the
+/// resolved instance, including calls inside a larger expression (§13.5).
+#[test]
+fn empty_braces_in_inputs_of_hierarchical_functions_take_the_formal_type() {
+    let read = |value: &str| {
+        systemverilog(&format!(
+            "module leaf;\n  logic [7:0] x; real v;\n  \
+             function automatic int f(input int a); return a; endfunction\n  \
+             function int g(input int a[2], input int b = 0); return b; endfunction\n\
+             endmodule\nmodule top;\n  leaf u();\n  int arr[2];\n  \
+             bit v;\n  function int h(int a); return a; endfunction\n  \
+             int y = {value};\nendmodule\n"
+        ))
+    };
+    for value in [
+        "u.f({1'b1, {}})",
+        "u.f({1'b1, {}}) + 1",
+        "u.f({u.x, {}})",
+        "u.f({{}, u.x})",
+        "h(u.f({v, {}}))",
+        "u.f(u.f({v, {}}))",
+        "u.f(.a({}))",
+        "u.g(.b({}), .a(arr))",
+        "u.g(arr, $bits({}))",
+        "u.g({1, $bits({})})",
+        "u.g($bits({}) ? arr : {1, 2})",
+    ] {
+        let column = 11 + value.find("{}").unwrap();
+        let found = read(value);
+        assert_eq!(
+            found.render(),
+            format!("top.sv:11:{column}: error: {EMPTY_BRACES}\n"),
+            "{value}"
+        );
+        assert_eq!(found.diagnostics[0].code, Code::Assignment);
+        assert_eq!(read(&value.replace("{}", "1'b0")).render(), "", "{value}");
+    }
+    // An array formal takes the braces, even by name or through a
+    // conditional. Evaluating empty arrays is separate work (#1472).
+    for value in [
+        "u.g({})",
+        "u.g(.b(1), .a({}))",
+        "u.g(v ? {} : {})",
+        "u.g({1, 2})",
+        "u.g(arr)",
+        "u.f(u.g(arr))",
+    ] {
+        assert_eq!(read(value).render(), "", "{value}");
+    }
+    assert_eq!(
+        read("u.f(arr)").render(),
+        "top.sv:11:15: error: `arr` is a value of type `int $ [0:1]`, and the target has type `int`\n"
+    );
+    // An invalid binding has no formal order to check against.
+    assert_eq!(
+        read("u.g(.b(1), .a(arr), .a(arr))").render(),
+        "top.sv:11:31: error: the argument `a` of the function `u.g` is given twice\n"
+    );
+    // The target decides only the braces in the branch. The predicate
+    // still checks the call's input after both paths resolve.
+    let found = systemverilog(
+        "module leaf; int x; function int f(int a); return a; endfunction endmodule\n\
+         module top; leaf u(); initial u.x = u.f({}) ? {} : 1; endmodule\n",
+    );
+    assert_eq!(
+        found.render(),
+        format!("top.sv:2:41: error: {EMPTY_BRACES}\ntop.sv:2:47: error: {EMPTY_BRACES}\n")
+    );
+}
+
 /// An array parameter takes the empty braces of its value (IEEE 1800-2017
 /// §10.10), and what stands around them is read as it is beside any other
 /// value: a name that is not declared, in an operand, a corner or the

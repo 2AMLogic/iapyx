@@ -778,7 +778,12 @@ impl Evaluator<'_> {
                 .callee()
                 .and_then(|callee| self.resolved_type(callee.syntax(), want))
             {
-                Some(ty) => self.leaf(ty, None, ctx),
+                Some(ty) => {
+                    if !want {
+                        self.check_resolved_inputs(call);
+                    }
+                    self.leaf(ty, None, ctx)
+                }
                 None => self.call(call, want),
             },
             Some(ExprKind::Member(member)) => self.member_of_value(member, ctx, want, false),
@@ -1260,9 +1265,25 @@ impl Evaluator<'_> {
         )
     }
 
-    /// The type elaboration resolved for a hierarchical name. An optional
+    /// Elaboration resolved the callee in its instance. Check each
+    /// supplied input in the caller's scope, as for a local function
+    /// (IEEE 1800 §13.5.1). Binding handles the other directions.
+    fn check_resolved_inputs(&mut self, call: &ast::Call) {
+        for argument in Self::arguments(call) {
+            let node = argument.syntax();
+            let Some(target) = self.resolved_type(node, false) else {
+                continue;
+            };
+            let source = self.argument_typed(&argument, &target, false);
+            if source.incompatible_assignment(&target, false) {
+                self.cannot_take(node.text_range(), node.text(), &source.ty, &target);
+            }
+        }
+    }
+
+    /// The type elaboration resolved for a path or input. An optional
     /// constant fold can fall back to that type when it needs a runtime value.
-    fn resolved_type(&mut self, path: &SyntaxNode, want: bool) -> Option<DataType> {
+    pub(super) fn resolved_type(&mut self, path: &SyntaxNode, want: bool) -> Option<DataType> {
         let (_, ty) = self.hierarchical.iter().find(|(node, _)| node == path)?;
         if !want {
             return Some(ty.clone());

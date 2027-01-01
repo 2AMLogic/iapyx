@@ -139,12 +139,28 @@ struct PortHeader {
 /// One actual argument of a call.
 #[derive(Clone, Debug)]
 struct Actual {
-    /// The name of a named argument, `.b(x)`.
-    name: Option<String>,
+    /// The argument as written, absent only for a trailing comma.
+    argument: Option<ast::Arg>,
     /// The expression written, `None` for an argument the call leaves out:
     /// an empty one, `,`, `.b()`, or the comma that ends the list, `(a,)`.
     expr: Option<ExprId>,
     loc: Loc,
+}
+
+impl Actual {
+    fn name(&self) -> Option<&str> {
+        self.argument.as_ref().and_then(ast::Arg::name)
+    }
+}
+
+impl HeldCall {
+    /// The caller supplies these expressions. Omitted arguments take
+    /// defaults in the declaration's scope (IEEE 1800 §13.5.3).
+    pub(super) fn supplied(&self) -> impl Iterator<Item = (ExprId, &ast::Arg)> {
+        self.actuals
+            .iter()
+            .filter_map(|actual| Some((actual.expr?, actual.argument.as_ref()?)))
+    }
 }
 
 /// Every port the body of a task or a function declares, `input a;` and
@@ -801,12 +817,20 @@ impl Elaborator<'_> {
             );
             return;
         }
-        let queried =
-            self.expression_query(ctx, &[value], node, |evaluator| evaluator.type_of(node));
+        let mut depth_limited = false;
+        let queried = self.expression_query(ctx, &[value], node, |evaluator| {
+            let ty = evaluator.type_of(node);
+            depth_limited = evaluator.depth_limited();
+            ty
+        });
+        let mut retype = None;
         let queried = match queried {
             Ok(ty) => Some(ty),
             Err(found) => {
                 if quiet {
+                    if !depth_limited {
+                        retype = self.retype_later(ctx, value);
+                    }
                     for diagnostic in found {
                         if diagnostic.code != Code::Unsupported
                             && !self.reads_reference_at(diagnostic.loc)
@@ -822,17 +846,21 @@ impl Elaborator<'_> {
                 None
             }
         };
-        if self.awaits_type(value) {
-            let (target, source) = (Typed::Known(target), Typed::Awaited(value));
-            self.check_assignment_later(ctx, target, Some(source), Braces::default(), node, None);
-            return;
-        }
         // A resolved object or function has a declared type even if typing
         // an operand encountered an unsupported construct.
-        let Some(source) = self.checked_slice_type(value).or(queried) else {
-            return;
+        let source = if self.awaits_type(value) {
+            Some(Typed::Awaited(value))
+        } else {
+            self.checked_slice_type(value).or(queried).map(Typed::Known)
         };
-        self.compare_assignment_types(&target, &source, loc, node.text());
+        self.finish_assignment(
+            ctx,
+            Typed::Known(target),
+            source,
+            Braces::default(),
+            node,
+            retype,
+        );
     }
 
     /// Query an initializer, array connection or bound in its lexical scope.
@@ -847,8 +875,10 @@ impl Elaborator<'_> {
     ) -> Result<T, Vec<Diagnostic>> {
         let loc = self.loc(node);
         let mut formals = Vec::new();
-        for expr in lowered {
-            self.called_formals(*expr, &mut formals);
+        for &root in lowered {
+            for expr in self.design().walk_expr(root) {
+                self.record_formals(expr, &mut formals);
+            }
         }
         let lowered = plan::Lowered {
             fixed_slices: &self.fixed_slices,
@@ -869,36 +899,33 @@ impl Elaborator<'_> {
     /// The types of the arguments of each function the expression calls, as
     /// its declaration elaborated them: a body declaration that completes
     /// one reads the parameters of the body (IEEE 1800 §13.3, §13.4).
-    fn called_formals(&self, expr: ExprId, formals: &mut Vec<plan::Formals>) {
-        let design = self.design();
-        for expr in design.walk_expr(expr) {
-            let ExprKind::Call {
-                callee: Callee::Function(id),
-                ..
-            } = expr.kind
-            else {
-                continue;
-            };
-            let Some(node) = self.subroutine_nodes.get(&id) else {
-                continue;
-            };
-            if formals.iter().any(|(known, _)| known == node) {
-                continue;
-            }
-            let types = design
-                .subroutine(id)
-                .arguments
-                .iter()
-                .map(|argument| {
-                    let ty = design.object(argument.object).ty;
-                    (
-                        identifier_key(&argument.name).to_owned(),
-                        plan::data_type(design.r#type(ty)),
-                    )
-                })
-                .collect();
-            formals.push((node.clone(), types));
+    pub(super) fn record_formals(&self, expr: &Expr, formals: &mut Vec<plan::Formals>) {
+        let ExprKind::Call {
+            callee: Callee::Function(id),
+            ..
+        } = expr.kind
+        else {
+            return;
+        };
+        let Some(node) = self.subroutine_nodes.get(&id) else {
+            return;
+        };
+        if formals.iter().any(|(known, _)| known == node) {
+            return;
         }
+        let types = self
+            .design()
+            .subroutine(id)
+            .arguments
+            .iter()
+            .map(|argument| {
+                (
+                    identifier_key(&argument.name).to_owned(),
+                    self.object_type(argument.object),
+                )
+            })
+            .collect();
+        formals.push((node.clone(), types));
     }
 
     /// A slice of an unpacked array of fixed size has constant bounds in
@@ -1882,10 +1909,9 @@ impl Elaborator<'_> {
         let mut actuals = Vec::new();
         for arg in list.args() {
             let at = self.loc(arg.syntax());
-            let named = arg.name().map(str::to_owned);
             // A named argument written `.b()` gives no expression: the
             // call leaves the argument out, as `,` does.
-            let empty_named = named.is_some()
+            let empty_named = arg.name().is_some()
                 && matches!(
                     arg.expr(),
                     Some(ast::Expr::Node(ast::ExprKind::Paren(ref paren)))
@@ -1893,7 +1919,7 @@ impl Elaborator<'_> {
                 );
             if arg.is_empty() || empty_named {
                 actuals.push(Actual {
-                    name: named,
+                    argument: Some(arg),
                     expr: None,
                     loc: at,
                 });
@@ -1907,7 +1933,7 @@ impl Elaborator<'_> {
                 }
             };
             actuals.push(Actual {
-                name: named,
+                argument: Some(arg),
                 expr,
                 loc: at,
             });
@@ -1917,7 +1943,7 @@ impl Elaborator<'_> {
         // references read it so.
         if let Some(comma) = list.trailing_comma() {
             actuals.push(Actual {
-                name: None,
+                argument: None,
                 expr: None,
                 loc: self.token_loc(&comma),
             });
@@ -2069,7 +2095,7 @@ impl Elaborator<'_> {
         let mut valid = true;
         let mut named = false;
         for (position, actual) in actuals.iter().enumerate() {
-            let index = match &actual.name {
+            let index = match actual.name() {
                 Some(argument) => {
                     named = true;
                     let index = self
@@ -2121,7 +2147,7 @@ impl Elaborator<'_> {
         }
         let positional = actuals
             .iter()
-            .filter(|actual| actual.name.is_none())
+            .filter(|actual| actual.name().is_none())
             .count();
         if positional > count {
             valid = false;

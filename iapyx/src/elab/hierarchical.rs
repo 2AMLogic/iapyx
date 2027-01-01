@@ -24,14 +24,14 @@ use super::stmt::{
 use super::subroutine::{CallSite, HeldCall};
 use super::{plan, Ctx, Elaborator, LexicalDeclaration, NonValueName};
 use crate::design::{
-    path_segments, CastTarget, ClockingDirection, ClockingId, ClockingVar, Code, DefKind, Design,
-    Diagnostic, Edge, Element, ExprId, ExprKind, Found, InstanceId, Loc, LoopDimension,
-    LoopVariable, ObjKind, ObjectId, ScopeId, Section, StmtId, StmtKind, SubroutineId,
-    SubroutineKind,
+    path_segments, Callee, CastTarget, ClockingDirection, ClockingId, ClockingVar, Code, DefKind,
+    Design, Diagnostic, Direction, Edge, Element, ExprId, ExprKind, Found, InstanceId, Loc,
+    LoopDimension, LoopVariable, ObjKind, ObjectId, ScopeId, Section, StmtId, StmtKind,
+    SubroutineId, SubroutineKind,
 };
 use crate::typing::data_type::DataType;
 use crate::typing::scope::{hierarchical_name_error, identifier_key};
-use crate::typing::EMPTY_BRACES;
+use crate::typing::{concatenations_of, EMPTY_BRACES};
 
 /// What lowering makes of a hierarchical name where an expression stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,6 +244,10 @@ pub(super) enum Typed {
 #[derive(Clone, Debug)]
 pub(super) struct Retype {
     ctx: Ctx,
+    /// A local initializer has already checked its slices and the
+    /// declarations that complete the arguments of local functions.
+    fixed_slices: Vec<(SyntaxNode, DataType)>,
+    formals: Vec<plan::Formals>,
     /// The branch the value stood in when the first query ran.
     untaken: Option<TextRange>,
     /// The references inside the value, by their indices in `met`.
@@ -272,7 +276,7 @@ pub(super) enum Check {
         loc: Loc,
         value: SyntaxNode,
         /// Reads the value again where its type or its operands are unknown.
-        retype: Option<Retype>,
+        retype: Option<Box<Retype>>,
     },
     /// An operand of a concatenation target is no `real`.
     TargetOperand(ExprId),
@@ -539,20 +543,39 @@ impl Elaborator<'_> {
 
     /// What it takes to type `expr` once the names inside it resolve.
     pub(super) fn retype_later(&self, ctx: Ctx, expr: ExprId) -> Option<Retype> {
+        // A bare object needs only its declared type. A call also needs
+        // its arguments checked once the callee is known.
+        if self.is_name_reference(expr) {
+            return None;
+        }
         let mut references = Vec::new();
+        let mut formals = Vec::new();
         let mut pending = vec![expr];
         while let Some(expr) = pending.pop() {
-            references.extend(self.references.by_expr.get(&expr).copied());
+            if let Some(&index) = self.references.by_expr.get(&expr) {
+                references.push(index);
+                // The call has no lowered operands until it is bound.
+                if let Referred::Call(held) = &self.references.met[index].kind {
+                    pending.extend(held.supplied().map(|(expr, _)| expr));
+                }
+            }
+            if ctx.initializer.is_some() {
+                self.record_formals(self.design().expr(expr), &mut formals);
+            }
             pending.extend(self.design().expr(expr).operands());
         }
         (!references.is_empty()).then(|| Retype {
             ctx,
+            fixed_slices: self.fixed_slices.clone(),
+            formals,
             untaken: self.untaken_branch(),
             references,
         })
     }
 
-    pub(super) fn check_assignment_later(
+    /// Assignments and declaration initializers can wait for either
+    /// side's type or for the type of an operand inside the value.
+    pub(super) fn finish_assignment(
         &mut self,
         ctx: Ctx,
         target: Typed,
@@ -562,6 +585,15 @@ impl Elaborator<'_> {
         retype: Option<Retype>,
     ) {
         let loc = self.loc(value);
+        if !matches!(target, Typed::Awaited(_))
+            && !matches!(source, Some(Typed::Awaited(_)))
+            && retype.is_none()
+        {
+            if let Some(source) = source {
+                self.compare_assigned(&target, &source, loc, value.text());
+            }
+            return;
+        }
         self.check_later(
             ctx,
             Check::Assignment {
@@ -570,7 +602,7 @@ impl Elaborator<'_> {
                 braces,
                 loc,
                 value: value.clone(),
-                retype,
+                retype: retype.map(Box::new),
             },
         );
     }
@@ -2164,22 +2196,23 @@ impl Elaborator<'_> {
                     );
                     return;
                 }
-                // No array takes the empty braces, and a path that leads
-                // nowhere is the one error of its assignment.
+                // No array takes the empty braces. A path that leads
+                // nowhere is the one error of its assignment. A scalar
+                // target still needs the other operands checked.
                 if !braces.empty.is_empty() {
-                    if !matches!(target, Typed::Unknown) {
-                        for at in braces.empty {
-                            self.error(Code::Assignment, at, EMPTY_BRACES.to_owned());
-                        }
+                    if matches!(target, Typed::Unknown) {
+                        return;
                     }
-                    return;
+                    for at in braces.empty {
+                        self.error(Code::Assignment, at, EMPTY_BRACES.to_owned());
+                    }
                 }
                 let source = match source {
                     Some(Typed::Awaited(expr)) => self.stored_type(expr).map(Typed::Known),
                     source => source,
                 };
                 let source = retype
-                    .and_then(|read| self.retyped(read, &value, loc, met))
+                    .and_then(|read| self.retyped(*read, &value, loc, met))
                     .map(Typed::Known)
                     .or_else(|| source.filter(|_| !self.reported_in_apart_from_selects(loc)));
                 if let Some(source) = source {
@@ -2246,17 +2279,24 @@ impl Elaborator<'_> {
     ) -> Option<DataType> {
         let Retype {
             ctx,
+            fixed_slices,
+            formals,
             untaken,
             references,
         } = retype;
-        let hierarchical: Vec<_> = references
-            .iter()
-            .map(|&index| self.resolved_reference_type(&met[index]))
-            .collect::<Option<_>>()?;
+        let mut hierarchical = Vec::new();
+        for index in references {
+            let reference = &met[index];
+            hierarchical.push(self.resolved_reference_type(reference)?);
+            if let Referred::Call(held) = &reference.kind {
+                self.resolved_inputs(reference.expr, held, &mut hierarchical);
+            }
+        }
         let lowered = plan::Lowered {
             hierarchical: &hierarchical,
+            fixed_slices: &fixed_slices,
+            formals: &formals,
             untaken,
-            ..self.lowered()
         };
         self.with_procedural_site(ctx, loc, |site| {
             plan::query_expression_resolved(
@@ -2284,6 +2324,51 @@ impl Elaborator<'_> {
         })
         .ok()
         .filter(|ty| *ty != DataType::Error)
+    }
+
+    /// Binding has put the actuals in formal order. Match them back to
+    /// their written arguments by expression identity so named arguments
+    /// take the right type and defaults stay in the callee (§13.5).
+    fn resolved_inputs(
+        &self,
+        call: ExprId,
+        held: &HeldCall,
+        types: &mut Vec<(SyntaxNode, DataType)>,
+    ) {
+        let call = self.design().expr(call);
+        // A failed binding retains the actuals in written order for
+        // recovery. They cannot be paired with formals by position.
+        if self.reported_in_apart_from_selects(call.loc) {
+            return;
+        }
+        let ExprKind::Call {
+            callee: Callee::Function(id),
+            args,
+        } = &call.kind
+        else {
+            return;
+        };
+        let supplied: HashMap<_, _> = held.supplied().collect();
+        let formals = &self.design().subroutine(*id).arguments;
+        for (formal, expr) in formals.iter().zip(args) {
+            let Some(arg) = supplied.get(expr) else {
+                continue;
+            };
+            if formal.direction != Direction::Input {
+                continue;
+            }
+            let target = self.object_type(formal.object);
+            // A concatenation passed to an array formal has no
+            // self-determined vector type (§10.10.2).
+            if matches!(target, DataType::Array(_)) {
+                if let Some(ast::Expr::Node(value)) = arg.expr() {
+                    for concat in concatenations_of(value.syntax()) {
+                        types.push((concat, target.clone()));
+                    }
+                }
+            }
+            types.push((arg.syntax().clone(), target));
+        }
     }
 
     /// A `foreach` over an array named through a hierarchy, `foreach

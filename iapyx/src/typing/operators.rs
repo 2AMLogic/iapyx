@@ -1307,6 +1307,17 @@ impl Evaluator<'_> {
     pub(crate) fn concat(&mut self, concat: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         let node = concat;
         let operands = operands_of(node);
+        // A resolved array input supplies the type of its concatenation
+        // (§10.10.2). Check its operands without applying vector width
+        // rules to them. Constructing the array value is separate (#1472).
+        if !want {
+            if let Some(ty @ DataType::Array(_)) = self.resolved_type(node, false) {
+                for operand in &operands {
+                    self.value_of_element(operand, SELF, false);
+                }
+                return Evaluated::new(ty, None);
+            }
+        }
         if operands.is_empty() {
             if !self.taken_braces.nodes.contains(node) {
                 return self.error(node.text_range(), EMPTY_BRACES);
@@ -1890,12 +1901,12 @@ pub(crate) fn is_unsized_literal(node: &SyntaxNode) -> bool {
         && number.size().is_none()
 }
 
-/// The empty braces `{}` that take the target of the assignment-like
+/// The concatenations that take the target of the assignment-like
 /// context `expr` is the source of (IEEE 1800-2017 §10.8): `expr` itself,
 /// through any parentheses, each of the three expressions of a
 /// `min:typ:max`, and the second and the third operand of a conditional, in
 /// the order of the source.
-pub(crate) fn empty_braces_of(expr: &SyntaxNode) -> Vec<SyntaxNode> {
+pub(crate) fn concatenations_of(expr: &SyntaxNode) -> Vec<SyntaxNode> {
     let mut found = Vec::new();
     let mut pending = vec![expr.clone()];
     while let Some(expr) = pending.pop() {
@@ -1903,7 +1914,7 @@ pub(crate) fn empty_braces_of(expr: &SyntaxNode) -> Vec<SyntaxNode> {
             continue;
         };
         match node.kind() {
-            SyntaxKind::CONCAT if operands_of(&node).is_empty() => found.push(node),
+            SyntaxKind::CONCAT => found.push(node),
             SyntaxKind::PAREN_EXPR => pending.extend(ast::ParenExpr::from_syntax(node).inner()),
             SyntaxKind::MIN_TYP_MAX => pending.extend(
                 operands(&node)
@@ -1922,6 +1933,14 @@ pub(crate) fn empty_braces_of(expr: &SyntaxNode) -> Vec<SyntaxNode> {
     // The walk takes the last operand first.
     found.reverse();
     found
+}
+
+/// The empty braces that take the target of the whole expression.
+pub(crate) fn empty_braces_of(expr: &SyntaxNode) -> Vec<SyntaxNode> {
+    concatenations_of(expr)
+        .into_iter()
+        .filter(|node| operands_of(node).is_empty())
+        .collect()
 }
 
 /// The empty braces `{}` of the source of one assignment-like context that

@@ -1499,7 +1499,7 @@ impl Elaborator<'_> {
                 self.report_in_value(loc, found);
                 // A fallback type, such as a function's return type, says
                 // nothing about operands the query could not reach.
-                if !depth_limited && !self.is_reference(rhs) {
+                if !depth_limited {
                     retype = self.retype_later(ctx, rhs);
                 }
             }
@@ -1516,14 +1516,7 @@ impl Elaborator<'_> {
         } else {
             source.map(Typed::Known)
         };
-        if matches!(target, Typed::Awaited(_))
-            || matches!(source, Some(Typed::Awaited(_)))
-            || retype.is_some()
-        {
-            self.check_assignment_later(ctx, target, source, braces, value, retype);
-        } else if let Some(source) = source {
-            self.compare_assigned(&target, &source, loc, value.text());
-        }
+        self.finish_assignment(ctx, target, source, braces, value, retype);
     }
 
     /// Reports each `real` operand of a concatenation that is assigned to,

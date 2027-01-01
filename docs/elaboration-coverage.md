@@ -333,6 +333,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - The value of a variable initializer shall be assignment-compatible with the type of the variable (IEEE 1800 §6.22, §7.6), as the value of an assignment is: a scalar into an unpacked array, an unpacked array into a scalar and arrays of different lengths are errors at the value, for an initializer at the module level, in a named block and in the header of a `for`.
 - The type of the value is read by the typing layer's evaluator in the scope of the initializer, which also reports a type error inside the value that lowering does not, a select of a `real` or an unpacked array as an operand of a concatenation, at it.
 - The evaluator types a slice of a fixed-size unpacked array as an array with the selected range and the original element type (§7.4.6). It checks the other operands in the initializer too, including those whose types become known only after a hierarchical name resolves.
+- A local initializer in a task or function keeps its lexical scope when a hierarchical operand resolves. An automatic initializer is checked when a call reaches its owner. A static initializer is checked even without a call.
+- For a hierarchical function call in an initializer or assignment value, the evaluator checks supplied inputs in the caller's scope against the formal types of the resolved instance (§13.5.1). This includes named arguments and nested calls. An array formal gives its type to an unpacked concatenation (§10.10.2). The evaluator checks the operands but does not yet construct the array or check its element count (#1472).
 - In initializers and assignment values, ordinary slices require constant bounds in declaration order and indexed slices require a positive constant width. As for packed part-selects, the evaluator keeps the written bounds of a reversed slice in a branch that a constant procedural `if` leaves untaken. [Icarus Verilog and Verilator disagree on the untaken branch](elaboration-coverage/disagreements/1473-reversed-unpacked-slice.md).
 - Icarus Verilog 13.0 refuses a slice assigned to an array of the same length and an assignment of a whole array.
 - Verilator 5.054 and elaboration accept both.
@@ -848,6 +850,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_call_through_a_hierarchy_names_the_task_or_the_function_its_path_leads_to`
 - `tests/elaboration.rs::a_call_statement_through_a_hierarchy_names_its_task`
 - `tests/elaboration.rs::a_call_through_a_hierarchy_is_checked_as_a_call_by_name_is`
+- `tests/elaboration.rs::empty_braces_in_inputs_of_hierarchical_functions_take_the_formal_type`
+- `tests/elaboration_differential/empty_braces_after_resolution.rs::empty_braces_after_resolution_are_refused_by_both_references`
 - `tests/elaboration.rs::a_disable_through_a_hierarchy_ends_the_block_or_the_task_its_path_leads_to`
 - `tests/elaboration.rs::a_disable_through_a_hierarchy_names_a_block_or_a_task`
 - `tests/elaboration.rs::a_call_through_a_hierarchy_in_a_body_such_a_call_reaches_is_bound`
@@ -1360,6 +1364,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::an_explicitly_typed_argument_cannot_be_redeclared`
 - `tests/elaboration.rs::subroutine_initializers_require_assignment_compatible_types`
 - `tests/elaboration.rs::a_subroutine_initializer_reports_errors_inside_its_value`
+- `tests/elaboration.rs::empty_braces_in_a_subroutine_initializer_wait_for_hierarchical_operands`
 - `tests/elaboration_differential.rs::subroutine_initializer_type_checks_agree_with_references`
 - `tests/elaboration.rs::an_initializer_call_reads_its_function_in_the_scope_that_declares_it`
 - `tests/elaboration_differential.rs::a_local_initializer_call_reads_a_function_of_its_generate_block`
