@@ -152,8 +152,18 @@ impl Evaluator<'_> {
             .unwrap_or_default()
     }
 
-    /// Reads one argument of a call in a context.
-    pub(crate) fn argument(&mut self, argument: &ast::Arg, ctx: Context, want: bool) -> Evaluated {
+    /// Reads one argument of a call on its own: one of a system function or
+    /// a method, where no formal argument gives it a type.
+    pub(crate) fn argument(&mut self, argument: &ast::Arg, want: bool) -> Evaluated {
+        match argument.expr() {
+            Some(ast::Expr::Node(kind)) => self.eval(kind.syntax(), SELF, want),
+            _ => self.argument_in(argument, SELF, want),
+        }
+    }
+
+    /// Reads one argument of a call as the source of an assignment to a
+    /// formal argument that gives `ctx` (IEEE 1800-2017 §10.8).
+    fn argument_in(&mut self, argument: &ast::Arg, ctx: Context, want: bool) -> Evaluated {
         match argument.expr() {
             Some(ast::Expr::Node(kind)) => self.assignment_source(kind.syntax(), ctx, want),
             Some(ast::Expr::Str(token)) => self.string_literal(&token, ctx),
@@ -177,7 +187,7 @@ impl Evaluator<'_> {
                 return evaluated;
             }
         }
-        self.argument(argument, Context::of_target(target), want)
+        self.argument_in(argument, Context::of_target(target), want)
     }
 
     /// An explicitly typed pattern is a self-determined expression (§10.9).
@@ -261,15 +271,13 @@ impl Evaluator<'_> {
         };
         // A cast that takes its type from its operand -- a signing cast or
         // `const` -- gives a stream no width of its own, so such a stream
-        // does not stand where a dynamically sized operand is read. Every
-        // other cast writes a type or a size and fixes the width of the
-        // result, so the stream needs no value of its own for its type.
+        // does not stand where a dynamically sized operand is read.
         let from_operand = operand_cast(node).is_some();
         let cast_operand = |ev: &mut Self, ctx: Context, want: bool| {
             if from_operand {
                 ev.value_of_node(&inner, ctx, want)
             } else {
-                ev.with_stream_source_sized(&inner, true, |ev| ev.value_of_node(&inner, ctx, want))
+                ev.with_stream_source(&inner, |ev| ev.value_of_node(&inner, ctx, want))
             }
         };
         let operand_type = cast_operand(self, SELF, false).ty;
@@ -677,23 +685,20 @@ impl Evaluator<'_> {
                 "a `with` clause of a streaming concatenation",
             );
         }
-        let source = self
-            .stream_source
-            .filter(|source| source.range == node.text_range());
-        let placed = source.is_some();
-        // A cast that writes a type or a size fixes the width of the result,
-        // so this stream needs no value of its own for its type.
-        let sized = source.is_some_and(|source| source.sized);
+        let placed = self.stream_source == Some(node.text_range());
+        // Whether an operand gave no value and no type gives its width. The
+        // type is then one bit for want of the width: what encloses a placed
+        // stream gives the result its type, and takes none from this one.
+        let mut unread = false;
         let mut parts: Vec<Vec4> = Vec::new();
         let mut total = 0u128;
         for expression in streaming.expressions() {
             // An operand that is itself a stream takes the place of this
             // one: it may read a dynamically sized operand only where this
-            // stream may, and a cast above fixes its width too (§11.4.14).
-            // An unplaced stream passes no permission down, so a nested
-            // stream is reported where a bare one is.
-            let mut evaluated = if placed {
-                self.with_stream_source_sized(&expression, sized, |this| {
+            // stream may (§11.4.14). An unplaced stream passes no permission
+            // down, so a nested stream is reported where a bare one is.
+            let evaluated = if placed {
+                self.with_stream_source(&expression, |this| {
                     this.value_of_node(&expression, SELF, want)
                 })
             } else {
@@ -719,29 +724,12 @@ impl Evaluator<'_> {
                     ))
                 }
             };
-            if width.is_none() {
-                if !placed {
-                    return self.unsupported(
-                        expression.text_range(),
-                        "a dynamically sized bit-stream operand of a streaming concatenation \
-                         that is not the source of an assignment or the operand of a cast",
-                    );
-                }
-                // The type of a stream of constants is its value's width,
-                // which a parameter without a written type takes, so the
-                // value is read for the type too. Where a cast fixes the
-                // width of the result the type is known without it, and the
-                // operand is not run for a type query alone (§6.24.1). A
-                // constant function has no values for its locals where its
-                // statements are typed.
-                if !want && !sized && !self.scope.is_constant_function() {
-                    evaluated = self.with_stream_source(&expression, |this| {
-                        this.value_of_node(&expression, SELF, true)
-                    });
-                    if evaluated.ty == DataType::Error {
-                        return Self::poison();
-                    }
-                }
+            if width.is_none() && !placed {
+                return self.unsupported(
+                    expression.text_range(),
+                    "a dynamically sized bit-stream operand of a streaming concatenation \
+                     that is not the source of an assignment or the operand of a cast",
+                );
             }
             // Refused before the bits of a wide aggregate are built.
             total = total.saturating_add(width.unwrap_or(0));
@@ -764,7 +752,7 @@ impl Evaluator<'_> {
                     parts.extend(bits);
                 }
                 (None, Some(width)) => parts.push(Vec4::unknown(width as u32)),
-                (None, None) => {}
+                (None, None) => unread = true,
             }
         }
         // No integral value has no bits: a stream of empty operands is one
@@ -794,7 +782,7 @@ impl Evaluator<'_> {
         };
         Evaluated::new(
             DataType::vector(total, Sign::Unsigned),
-            want.then_some(Value::Int(value, Sign::Unsigned)),
+            (want && !unread).then_some(Value::Int(value, Sign::Unsigned)),
         )
     }
 
@@ -896,7 +884,7 @@ impl Evaluator<'_> {
             }
             let at = arg.syntax().text_range();
             let text = arg.syntax().text().to_owned();
-            let evaluated = self.argument(arg, SELF, want);
+            let evaluated = self.argument(arg, want);
             if evaluated.ty == DataType::Error {
                 return Self::poison();
             }

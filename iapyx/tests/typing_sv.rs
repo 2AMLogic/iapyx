@@ -13851,6 +13851,8 @@ fn streaming_takes_dynamically_sized_operands_whole() {
     let scope = scope_of_sv(
         "localparam string S = \"ab\"; localparam string E = \"\"; \
          localparam string T[2] = '{\"cd\", \"\"}; localparam P = {>>{S}}; \
+         localparam MIXED = {<<byte{S, 4'h5}}; localparam NONE = {>>{E}}; \
+         localparam NESTED = {>>{{<<byte{S}}, T}}; \
          function automatic logic [31:0] queued(); byte v[$] = '{1, 2, 3}; \
            logic [31:0] x; x = {>>{v}}; return x; endfunction \
          function automatic int cast(); byte v[] = '{1, 2}; \
@@ -13865,9 +13867,9 @@ fn streaming_takes_dynamically_sized_operands_whole() {
     for (expression, same) in [
         ("P", "16'h6162"),
         ("$bits(P)", "32'sd16"),
-        ("{<<byte{S, 4'h5}}", "20'h25166"),
-        ("{>>{{<<byte{S}}, T}}", "32'h62616364"),
-        ("{>>{E}}", "1'b0"),
+        ("MIXED", "20'h25166"),
+        ("NESTED", "32'h62616364"),
+        ("NONE", "1'b0"),
         ("16'({>>{S}})", "16'h6162"),
         ("queued()", "32'h01020300"),
         ("cast()", "32'sh0201"),
@@ -13891,8 +13893,13 @@ fn streaming_takes_dynamically_sized_operands_whole() {
 fn a_dynamically_sized_stream_is_not_read_as_an_operand() {
     let scope = scope_of_sv("localparam string S = \"ab\";");
     for expression in [
+        "{>>{S}}",
         "{>>{S}} + 1",
+        "{>>{S}} ? 1 : 0",
         "$bits({>>{S}})",
+        "$signed({>>{S}})",
+        "$bits($unsigned({>>{S}}))",
+        "$clog2({>>{S}})",
         "{{>>{S}}, 1'b1}",
         "signed'({>>{S}})",
         "const'({>>{S}})",
@@ -13914,6 +13921,171 @@ fn a_dynamically_sized_stream_is_not_read_as_an_operand() {
             error.message
         );
         assert_eq!(node.text_at(error.range).trim(), "S");
+    }
+}
+
+/// A condition of a constant function is no assignment, so a stream whose
+/// width only its value gives is reported there, in an `if` and a loop as in
+/// a `case` (IEEE 1800-2017 §11.4.14). A stream of a fixed width is read.
+#[test]
+fn a_condition_does_not_read_a_dynamically_sized_stream() {
+    let declared = "string t; t = \"A\";";
+    for statement in [
+        "if ({>>{t}}) return 1;",
+        "while ({>>{t}}) return 1;",
+        "for (int i = 0; {>>{t}}; i++) return 1;",
+        "do begin end while ({>>{t}});",
+        "case ({>>{t}}) 8'h41: return 1; default: return 2; endcase",
+    ] {
+        let source =
+            format!("function automatic int f(); {declared} {statement} return 0; endfunction");
+        let scope = scope_of_sv(&source);
+        let node = expr_sv("f()");
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
+        assert!(value.is_none(), "{statement}: {value:?}");
+        let [error] = diagnostics.all()[..] else {
+            panic!("{statement}: {:?}", diagnostics.all())
+        };
+        assert!(
+            error
+                .message
+                .contains("dynamically sized bit-stream operand"),
+            "{statement}: {}",
+            error.message
+        );
+    }
+    let scope =
+        scope_of_sv("function automatic int f(); if ({>>{8'h41}}) return 1; return 0; endfunction");
+    assert_eq!(eval_sv(&scope, "f()"), Value::int(1, 32, Sign::Signed));
+}
+
+/// A parameter a constant function declares without a type takes the width
+/// of the value of the stream that initializes it, as one of a module does
+/// (IEEE 1800-2017 §6.20.2, §11.4.14): no operand is dropped for want of a
+/// width where the declarations of the body are read.
+#[test]
+fn an_untyped_parameter_of_a_constant_function_keeps_every_bit_of_its_stream() {
+    let make = "function automatic string make_s(); return \"AB\"; endfunction \
+                typedef byte bytes_t[$];";
+    for (declaration, bits, value) in [
+        ("localparam P = {>>{make_s()}};", 16, "32'h4142"),
+        ("localparam P = ({>>{make_s()}});", 16, "32'h4142"),
+        ("localparam P = {>>{8'h01, make_s()}};", 24, "32'h014142"),
+        (
+            "localparam P = {>>{{<<byte{make_s()}}, 8'h01}};",
+            24,
+            "32'h424101",
+        ),
+        (
+            "localparam string S = \"ab\"; localparam P = {>>{S.toupper()}};",
+            16,
+            "32'h4142",
+        ),
+        (
+            "localparam signed P = {>>{8'h80, make_s()}};",
+            24,
+            "32'hff804142",
+        ),
+        (
+            "localparam Q = {>>{make_s()}}, P = {>>{Q, make_s()}};",
+            32,
+            "32'h41424142",
+        ),
+        ("localparam P = {>>{bytes_t'{1, 2, 3}}};", 24, "32'h010203"),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "{make} function automatic int width(); {declaration} return $bits(P); endfunction \
+             function automatic logic [31:0] value(); {declaration} return 32'(P); endfunction \
+             function automatic int skipped(); \
+               if (0) begin {declaration} return $bits(P); end return 7; endfunction"
+        ));
+        assert_eq!(
+            eval_sv(&scope, "width()"),
+            Value::int(bits, 32, Sign::Signed),
+            "{declaration}"
+        );
+        assert_eq!(
+            eval_sv(&scope, "value()").to_string(),
+            eval_sv(&scope, value).to_string(),
+            "{declaration}"
+        );
+        assert_eq!(
+            eval_sv(&scope, "skipped()"),
+            Value::int(7, 32, Sign::Signed),
+            "{declaration}"
+        );
+    }
+}
+
+/// A stream is the source of an assignment wherever a body writes one, also
+/// where an operand is a typed pattern, which the walk of the declarations
+/// types before the body runs (IEEE 1800-2017 §10.9, §11.4.14).
+#[test]
+fn a_stream_of_a_typed_pattern_is_read_in_each_assignment_of_a_body() {
+    for body in [
+        "logic [15:0] x; x = {>>{bytes_t'{1, 2}}}; return x;",
+        "logic [15:0] x = {>>{bytes_t'{1, 2}}}; return x;",
+        "return {>>{bytes_t'{1, 2}}};",
+        "localparam P = {>>{bytes_t'{1, 2}}}; return P;",
+        "localparam logic [15:0] P = {>>{bytes_t'{1, 2}}}; return P;",
+        "for (logic [15:0] x = {>>{bytes_t'{1, 2}}}; 1; x++) return x;",
+        "logic [15:0] x; for (x = {>>{bytes_t'{1, 2}}}; 1; x++) return x;",
+        "logic [15:0] x; x = 16'h0102; if (0) x = {>>{bytes_t'{3, 4}}}; return x;",
+    ] {
+        let scope = scope_of_sv(&format!(
+            "typedef byte bytes_t[$]; \
+             function automatic logic [15:0] f(); {body} endfunction"
+        ));
+        let node = expr_sv("f()");
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
+        assert!(
+            diagnostics.all().is_empty(),
+            "{body}: {:?}",
+            diagnostics.all()
+        );
+        assert_eq!(
+            value.and_then(|value| value.to_i128()),
+            Some(0x0102),
+            "{body}"
+        );
+    }
+}
+
+/// A formal argument gives a stream its type, so a query of the type of a
+/// call reads no operand of one (IEEE 1800-2017 §20.6.2), and neither does a
+/// call in the arm of a conditional that is not selected (§11.4.11): not
+/// where the formal has a width, and not where it is a string.
+#[test]
+fn a_type_query_does_not_run_a_stream_given_to_an_argument() {
+    let scope = scope_of_sv(
+        "string s; \
+         function automatic string spin(); while (1) ; return \"A\"; endfunction \
+         function automatic logic [31:0] bits(input logic [31:0] a); return a; endfunction \
+         function automatic int text(input string a); return a.len(); endfunction",
+    );
+    for (expression, value) in [
+        ("$bits(bits({>>{s}}))", 32),
+        ("$bits(bits({>>{{<<{s}}, 8'h1}}))", 32),
+        ("$bits(text({>>{s}}))", 32),
+        ("1 ? 7 : bits({>>{spin()}})", 7),
+        ("1 ? 7 : text({>>{spin()}})", 7),
+        ("1 ? 7 : 32'({>>{spin()}})", 7),
+    ] {
+        let node = expr_sv(expression);
+        let mut diagnostics = Diagnostics::new();
+        let read = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
+        assert!(
+            diagnostics.all().is_empty(),
+            "{expression}: {:?}",
+            diagnostics.all()
+        );
+        assert_eq!(
+            read.and_then(|read| read.to_i128()),
+            Some(value),
+            "{expression}"
+        );
     }
 }
 
@@ -13946,9 +14118,11 @@ fn a_cast_that_writes_a_width_answers_a_type_query_without_the_stream() {
 /// that is itself read, nested to any depth (IEEE 1800-2017 §11.4.14).
 #[test]
 fn a_nested_stream_is_read_where_the_stream_around_it_is() {
-    let scope = scope_of_sv("localparam string S = \"ab\";");
     for expression in ["{>>{{>>{S}}}}", "{>>{{>>{{>>{S}}}}}}", "16'({>>{{>>{S}}}})"] {
-        let node = expr_sv(expression);
+        let scope = scope_of_sv(&format!(
+            "localparam string S = \"ab\"; localparam P = {expression};"
+        ));
+        let node = expr_sv("P");
         let mut diagnostics = Diagnostics::new();
         let value = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
         assert!(

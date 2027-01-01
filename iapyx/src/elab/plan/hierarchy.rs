@@ -3077,7 +3077,7 @@ impl Builder {
                             &ty,
                             (last.as_str(), module.name.as_str()),
                         ),
-                        None => (cx.expression(&defparam.expr, None).value, None),
+                        None => (cx.expression_in_width(&defparam.expr, None).value, None),
                     }
                 })
             });

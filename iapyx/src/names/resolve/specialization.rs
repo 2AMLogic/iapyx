@@ -2840,10 +2840,19 @@ impl Builder {
                 };
                 let mut diagnostics = Diagnostics::new();
                 let mut evaluator = Evaluator::new(&reader, &mut diagnostics);
-                let ty = self
-                    .parameter_type(parameter, &mut evaluator)
-                    .unwrap_or_else(|| evaluator.type_of(expr));
-                let value = evaluator.evaluate(expr, Some(&ty));
+                let declared = self.parameter_type(parameter, &mut evaluator);
+                let stream = match &declared {
+                    None => evaluator.untyped_stream(expr),
+                    Some(_) => None,
+                };
+                let (ty, value) = match stream {
+                    Some(read) => (read.ty, read.value),
+                    None => {
+                        let ty = declared.unwrap_or_else(|| evaluator.type_of(expr));
+                        let value = evaluator.evaluate(expr, Some(&ty));
+                        (ty, value)
+                    }
+                };
                 match value {
                     Some(value) if diagnostics.is_empty() => {
                         ClassArgument::Constant(Binding::constant(ty, value))

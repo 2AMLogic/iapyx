@@ -1344,6 +1344,25 @@ impl Elaborator<'_> {
         constants.expression(expr, None).value
     }
 
+    /// The value the initializer `expr` gives a specparam at one delay
+    /// corner, before the type of the declaration converts it.
+    pub(super) fn specparam_constant(
+        &mut self,
+        ctx: Ctx,
+        expr: &SyntaxNode,
+        corner: DelayCorner,
+    ) -> Value {
+        let at = self.loc(expr);
+        let mut constants = RangeConstants {
+            elaborator: self,
+            ctx,
+            at,
+            site: ConstantSite::PathDelay(corner),
+            defining: None,
+        };
+        constants.expression_in_width(expr, None).value
+    }
+
     /// The range a `specparam` declaration writes before its names, read in
     /// the scope of the instance as the range of a specparam's type is
     /// (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5): a bound is a constant
@@ -1458,6 +1477,14 @@ impl ConstantSite {
             Self::InputDefault | Self::OutputInitializer | Self::PortSelect => Code::Port,
             Self::PathTerminal | Self::PathDelay(_) => Code::Path,
             Self::CheckTerminal | Self::CheckConstant(_) => Code::TimingCheck,
+        }
+    }
+
+    /// The delay corner the constant is read at.
+    fn corner(self) -> DelayCorner {
+        match self {
+            Self::PathDelay(corner) | Self::CheckConstant(corner) => corner,
+            _ => DelayCorner::Typ,
         }
     }
 
@@ -1682,10 +1709,7 @@ impl RangeConstants<'_, '_> {
 
 impl Expressions for RangeConstants<'_, '_> {
     fn expression(&mut self, node: &SyntaxNode, target: Option<&DataType>) -> Read {
-        let corner = match self.site {
-            ConstantSite::PathDelay(corner) | ConstantSite::CheckConstant(corner) => corner,
-            _ => DelayCorner::Typ,
-        };
+        let corner = self.site.corner();
         let result = self.typed(|site| {
             super::plan::expression_at_corner(
                 self.elaborator.hierarchy,
@@ -1728,13 +1752,15 @@ impl Expressions for RangeConstants<'_, '_> {
     }
 
     fn expression_in_width(&mut self, node: &SyntaxNode, width: Option<u32>) -> Read {
+        let corner = self.site.corner();
         let result = self.typed(|site| {
-            super::plan::in_width_resolved(
+            super::plan::in_width_at_corner(
                 self.elaborator.hierarchy,
                 self.ctx.plan_scope,
                 node,
                 width,
                 site,
+                corner,
             )
         });
         self.record(result)

@@ -713,7 +713,9 @@ pub struct Evaluator<'a> {
     pub(super) skipped_reads: Option<Rc<RefCell<SkippedReads>>>,
     /// The streaming concatenation whose width may come from its value;
     /// see [`Self::with_stream_source`].
-    pub(super) stream_source: Option<StreamSource>,
+    /// A range names a node only within one tree: an evaluator that reads
+    /// another tree, as for a function body, starts without one.
+    pub(super) stream_source: Option<TextRange>,
     /// Private control-flow probe for a skipped call that may need a query's value.
     pub(super) skipped_call_probe: Option<&'a super::const_fn::SkippedCallProbe>,
     /// Inside the operand of a type reference (§6.23), hierarchical names
@@ -770,23 +772,6 @@ pub struct Evaluator<'a> {
     pub(super) selector_reads: Option<SelectorReads>,
     pub(super) function_returns: Cow<'a, FunctionReturnTypes>,
     pub(crate) options: Options,
-}
-
-/// A streaming concatenation marked as standing where its width may come
-/// from its value (IEEE 1800-2017 §11.4.14): see
-/// [`Evaluator::with_stream_source`].
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct StreamSource {
-    /// The node of that stream. A range names a node only within one tree:
-    /// an evaluator that reads another tree, as for a function body, starts
-    /// without one, so no evaluator compares ranges of two trees.
-    pub(super) range: TextRange,
-    /// Whether what encloses the stream fixes the width of the result: the
-    /// operand of a cast that writes a type or a size (§6.24.1). The stream
-    /// still takes its own width from its value, which the cast then
-    /// converts, but a read for the type alone knows the answer without
-    /// that value, so it does not run the operand.
-    pub(super) sized: bool,
 }
 
 impl<'a> Evaluator<'a> {
@@ -850,9 +835,7 @@ impl<'a> Evaluator<'a> {
     /// [`DataType::Error`] when it reports a diagnostic.
     pub fn type_of(&mut self, expr: &SyntaxNode) -> DataType {
         let met = self.diags.undetermined_met();
-        let ty = self
-            .with_stream_source(expr, |this| this.eval(expr, SELF, false))
-            .ty;
+        let ty = self.eval(expr, SELF, false).ty;
         if self.diags.undetermined_met() != met {
             self.check_parameter_reads(expr, None, false);
             return DataType::Error;
@@ -888,7 +871,25 @@ impl<'a> Evaluator<'a> {
     /// type. A reader that asks for both reports no error twice.
     pub(crate) fn evaluate_whole(&mut self, expr: &SyntaxNode) -> Evaluated {
         self.pattern_or_new(expr, None, true)
-            .unwrap_or_else(|| self.with_stream_source(expr, |this| this.eval(expr, SELF, true)))
+            .unwrap_or_else(|| self.eval(expr, SELF, true))
+    }
+
+    /// The type and the value of a streaming concatenation that initializes
+    /// a parameter written without a type, which takes the type of its value
+    /// (IEEE 1800-2017 §6.20.2). The value alone gives the width where an
+    /// operand is dynamically sized (§11.4.14), so the two are read together,
+    /// and the initializer is run once. `None` when `expr` is no stream: its
+    /// type is then read by [`Self::type_of`]. The type is
+    /// [`DataType::Error`] when a diagnostic was reported.
+    pub(crate) fn untyped_stream(&mut self, expr: &SyntaxNode) -> Option<Evaluated> {
+        stream_at(expr)?;
+        let met = self.diags.undetermined_met();
+        let read = self.with_stream_source(expr, |this| this.eval(expr, SELF, true));
+        if self.diags.undetermined_met() != met {
+            self.check_parameter_reads(expr, None, true);
+            return Some(Self::poison());
+        }
+        Some(read)
     }
 
     /// Read a parameter initializer against its resolved declaration. The
@@ -912,11 +913,10 @@ impl<'a> Evaluator<'a> {
         if let Some(evaluated) = self.recognized(expr, target, true, origin, true) {
             return evaluated.value;
         }
-        let context = target.map_or(SELF, Context::of_target);
-        let result = self.assignment_source(expr, context, true);
         let Some(target) = target else {
-            return result.value;
+            return self.eval(expr, SELF, true).value;
         };
+        let result = self.assignment_source(expr, Context::of_target(target), true);
         if result.incompatible_assignment(target, true) {
             self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
             return None;
@@ -961,33 +961,20 @@ impl<'a> Evaluator<'a> {
 
     /// Run `read` with the streaming concatenation `expr` is, if it is one,
     /// marked as standing where its width is taken from its value: as the
-    /// source of an assignment, the operand of a cast or an operand of
-    /// another stream (IEEE 1800-2017 §11.4.14). Only such a stream reads a
-    /// dynamically sized operand, whose width no type gives.
+    /// source of an assignment, the operand of a cast that writes a type or
+    /// a size, or an operand of another such stream (IEEE 1800-2017
+    /// §11.4.14). Only such a stream reads a dynamically sized operand,
+    /// whose width no type gives. What encloses the stream fixes the type of
+    /// the result, so a read for the type alone does not run the operand;
+    /// an initializer of a parameter without a type, where nothing does, is
+    /// read by [`Self::untyped_stream`].
     pub(crate) fn with_stream_source<T>(
         &mut self,
         expr: &SyntaxNode,
         read: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        self.with_stream_source_sized(expr, false, read)
-    }
-
-    /// [`Self::with_stream_source`] where `sized` tells that what encloses
-    /// the stream fixes the width of the result, so a read for the type
-    /// alone needs no value: see [`StreamSource::sized`].
-    pub(crate) fn with_stream_source_sized<T>(
-        &mut self,
-        expr: &SyntaxNode,
-        sized: bool,
-        read: impl FnOnce(&mut Self) -> T,
-    ) -> T {
         let saved = self.stream_source;
-        self.stream_source = stream_at(expr)
-            .map(|stream| StreamSource {
-                range: stream.text_range(),
-                sized,
-            })
-            .or(saved);
+        self.stream_source = stream_at(expr).map(|stream| stream.text_range()).or(saved);
         let result = read(self);
         self.stream_source = saved;
         result

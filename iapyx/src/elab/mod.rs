@@ -2347,10 +2347,8 @@ impl Elaborator<'_> {
             return;
         };
         let corners = [DelayCorner::Min, DelayCorner::Typ, DelayCorner::Max];
-        let [min, typ, max] = corners.map(|corner| {
-            let site = decl::ConstantSite::PathDelay(corner);
-            constant(&self.declaration_constant(ctx, &written, site))
-        });
+        let [min, typ, max] =
+            corners.map(|corner| constant(&self.specparam_constant(ctx, &written, corner)));
         // The declared value carries the range of the specparam, so it
         // stands for every selection the expression does not tell apart.
         let values = if min == typ && typ == max {

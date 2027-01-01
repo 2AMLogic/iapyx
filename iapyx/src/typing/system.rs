@@ -17,7 +17,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::format::{self, Argument};
 use crate::typing::data_type::{ArrayDimension, DataType, Range};
-use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
+use crate::typing::evaluator::{Evaluated, Evaluator};
 use crate::typing::expr::integral_bits;
 use crate::typing::methods::key_before;
 use crate::typing::value::{convert_bits, narrow_single, widen_single, Value};
@@ -959,9 +959,13 @@ impl Evaluator<'_> {
             }
             self.sign_function(name, &args, range, want)
         } else if is_number_function(name) {
-            Self::number_function(callee, call, name, &args, |arg| {
-                Ok(self.argument(arg, SELF, want))
-            })
+            Self::number_function(
+                callee,
+                call,
+                name,
+                &args,
+                |arg| Ok(self.argument(arg, want)),
+            )
             .unwrap_or_else(|diagnostic| self.error(diagnostic.range, diagnostic.message))
         } else {
             self.dispatch(callee, call, name, &args, range, want)
@@ -1090,7 +1094,7 @@ impl Evaluator<'_> {
                 continue;
             }
             let literal = matches!(arg.expr(), Some(ast::Expr::Str(_)));
-            let evaluated = self.argument(arg, SELF, want);
+            let evaluated = self.argument(arg, want);
             let evaluated = self.only_value(evaluated, arg.syntax().text_range());
             if evaluated.ty == DataType::Error {
                 complete = false;
@@ -1192,7 +1196,7 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Option<Evaluated> {
         match args {
-            [arg] => Some(self.argument(arg, SELF, want)),
+            [arg] => Some(self.argument(arg, want)),
             _ => {
                 self.diags
                     .error(range, format!("`${name}` takes one argument"));
@@ -1304,7 +1308,7 @@ impl Evaluator<'_> {
                     evaluated
                 }
                 Some(ast::Expr::Node(kind)) => self.type_query_operand(kind.syntax()),
-                _ => self.argument(arg, SELF, false),
+                _ => self.argument(arg, false),
             },
         }
     }
@@ -1387,7 +1391,7 @@ impl Evaluator<'_> {
                     .push(arg.syntax().clone());
             }
             let characters = want
-                .then(|| self.argument(arg, SELF, true).value)
+                .then(|| self.argument(arg, true).value)
                 .flatten()
                 .and_then(|value| match value {
                     Value::Str(bytes) => Some(bytes.len()),
@@ -1541,7 +1545,7 @@ impl Evaluator<'_> {
                     // arguments are bound, so defer it like a call's value.
                     // A call read for its type alone never needs it.
                     let saved = std::mem::take(self.diags);
-                    let read = self.argument(dimension, SELF, true);
+                    let read = self.argument(dimension, true);
                     let trial = std::mem::replace(self.diags, saved);
                     if trial.has_errors()
                         && !trial.failed_constant_probe()
@@ -1556,7 +1560,7 @@ impl Evaluator<'_> {
                 }
                 let mut evaluated = match trial_read {
                     Some(read) => read,
-                    None => self.argument(dimension, SELF, runs),
+                    None => self.argument(dimension, runs),
                 };
                 if evaluated.ty == DataType::Error {
                     return Self::poison();
@@ -1576,7 +1580,7 @@ impl Evaluator<'_> {
                     // Only the dimension is needed here. A skipped recursive
                     // call may have a type without a foldable value.
                     evaluated.value =
-                        self.skipped_value(|probe| probe.argument(dimension, SELF, true).value);
+                        self.skipped_value(|probe| probe.argument(dimension, true).value);
                 }
                 if (deferred && !folds) || (!runs && evaluated.value.is_none()) {
                     if let Some(reads) = &self.skipped_reads {
@@ -1737,7 +1741,7 @@ impl Evaluator<'_> {
         dimension: &mut Dimension,
     ) -> Result<(), Evaluated> {
         let saved = std::mem::take(self.diags);
-        let read = self.argument(arg, SELF, true);
+        let read = self.argument(arg, true);
         let trial = std::mem::replace(self.diags, saved);
         // A packed string bound needs the actual bytes. Keep the operand's
         // diagnostic when a constant read cannot supply them.
@@ -1963,7 +1967,7 @@ impl Evaluator<'_> {
         if !self.written_expression(arg, &format!("`${name}` requires a bit-stream expression")) {
             return Evaluated::error();
         }
-        let evaluated = self.argument(arg, SELF, want);
+        let evaluated = self.argument(arg, want);
         let Some(parts) = self.bit_stream_parts(name, arg, &evaluated) else {
             return Evaluated::error();
         };
@@ -2005,7 +2009,7 @@ impl Evaluator<'_> {
         if !self.written_expression(value, "`$countbits` requires a bit-stream expression") {
             return Evaluated::error();
         }
-        let evaluated = self.argument(value, SELF, want);
+        let evaluated = self.argument(value, want);
         let Some(parts) = self.bit_stream_parts("countbits", value, &evaluated) else {
             return Evaluated::error();
         };
@@ -2017,7 +2021,7 @@ impl Evaluator<'_> {
             if !self.written_expression(control, CONTROL_BIT) {
                 return Evaluated::error();
             }
-            let evaluated = self.argument(control, SELF, want);
+            let evaluated = self.argument(control, want);
             let Some(bits) = self.control_argument(control, &evaluated) else {
                 return Evaluated::error();
             };

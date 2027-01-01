@@ -30366,6 +30366,71 @@ fn streaming_a_string_takes_its_width_in_each_instance() {
     );
 }
 
+/// Only the initializer of a parameter places a stream whose width its value
+/// gives (IEEE 1800-2017 §11.4.14): a generate condition, a generate `case`
+/// and a range are not assignments, and report its operand.
+#[test]
+fn a_stream_of_a_string_is_read_by_an_initializer_and_not_by_a_condition() {
+    for item in [
+        "if ({>>{S}}) begin : taken wire w; end",
+        "case ({>>{S}}) 8'h41: begin : taken wire w; end endcase",
+        "wire [{>>{S}}:0] w;",
+        "localparam P = $signed({>>{S}});",
+    ] {
+        let found = systemverilog(&format!(
+            "module top; localparam string S = \"A\"; {item} endmodule"
+        ));
+        let [error] = &found.diagnostics[..] else {
+            panic!("{item}: {}", found.render())
+        };
+        assert!(
+            error
+                .message
+                .contains("dynamically sized bit-stream operand"),
+            "{item}: {}",
+            error.message
+        );
+    }
+    let found = systemverilog(
+        r#"module top;
+             localparam string S = "AB";
+             string s;
+             function automatic string spin(); while (1) ; return "A"; endfunction
+             function automatic string make_s(); return S; endfunction
+             function automatic logic [31:0] given(input logic [31:0] a);
+               return a; endfunction
+             function automatic int width_of_p();
+               localparam P = {>>{8'h01, make_s()}}; return $bits(P); endfunction
+             localparam P = {>>{S}};
+             localparam signed Q = {>>{S}};
+             localparam real R = {>>{S}};
+             localparam string T = {>>{S}};
+             localparam int WIDTH = width_of_p();
+             localparam int QUERY = $bits(given({>>{s}}));
+             localparam int SKIPPED = 1 ? 7 : given({>>{spin()}});
+             specparam D = {>>{S}};
+             specify specparam E = {<<byte{S}}; endspecify
+           endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, value) in [
+        ("P", Const::int(0x4142, 16, false)),
+        ("Q", Const::int(0x4142, 16, true)),
+        ("WIDTH", Const::int(24, 32, true)),
+        ("QUERY", Const::int(32, 32, true)),
+        ("SKIPPED", Const::int(7, 32, true)),
+    ] {
+        assert_eq!(top_parameter(&found, name), Some(value), "{name}");
+    }
+    for (path, bits) in [("top.D", 0x4142), ("top.E", 0x4241)] {
+        let ObjKind::Specparam { value, .. } = &found.design.object(object(&found, path)).kind
+        else {
+            panic!("{path} is no specparam")
+        };
+        assert_eq!(*value, Some(Const::int(bits, 16, false)), "{path}");
+    }
+}
+
 #[test]
 fn streaming_uses_the_slice_type_of_each_instance() {
     let found = systemverilog(
