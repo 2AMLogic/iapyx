@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| Given `typedef logic [3:0] row_t [2];` and `logic [3:0] a [2];`, compare `typedef row_t direct_t [3];`, `typedef type(row_t) by_name_t [3];` and `typedef type(a) by_object_t [3];` using `$bits`, `$size` and `$size` of the second dimension | rejects the type operator with a syntax error | prints `top direct=24,3,2 name=24,3,2 object=24,3,2` | matches Verilator for all three typedefs | IEEE 1800-2017 §6.23, §7.4.5. The type operator preserves the row type. The dimension of the new typedef precedes the row's dimension. Measured on 2027-01-01. See `tests/elaboration_differential/typedefs_of_unpacked_array_types.rs::the_type_operator_preserves_an_unpacked_array_in_a_typedef`. |
