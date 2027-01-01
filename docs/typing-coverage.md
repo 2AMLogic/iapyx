@@ -1660,7 +1660,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - A stream that is the source of an assignment, or of an assignment-like context (§10.8), to a wider integral target is left-justified and filled with zeros on the right (§11.4.14). A cast is not such a source: it extends on the left, as Verilator does.
 - Verilator 5.054 left-justifies a stream in a procedural assignment and a `return`, and extends it on the left in the value of a `localparam` and in the argument of a subroutine. Both are assignments or assignment-like contexts (§10.8), so iapyx left-justifies it there too.
 - Verilator 5.054 reads a stream of an unpacked operand at run time and faults where one is the value of a constant (`Unknown node type in emitInitializerBody`); Icarus Verilog 13.0 is not compared.
-- A string gives its bytes, a dynamic array and a queue their elements from index 0, and an associative array its entries in the order of its keys (§6.24.3), so the width of the stream is that of what they hold. Operands that hold no bit give one zero bit, which a target is filled with zeros from, as no value here has no bits.
+- A string gives its bytes, a dynamic array and a queue their elements from index 0, and an associative array its entries in the order of its keys (§6.24.3), so the width of the stream is that of what they hold. The index type gives that order: a wildcard index orders its keys as unsigned values, whatever the signedness of each (§7.8.1). A stream inside another adds the bits it holds and none when it holds none. A whole stream that holds no bit gives one zero bit, which a target is filled with zeros from, as no value here has no bits.
 - Such a stream is read as the source of an assignment, as the operand of a cast that writes a type or a size, and inside a stream that is read there (§11.4.14). The initializer of a parameter or a specparam, an argument a formal gives its type, a default of one and a `return` are such sources. What encloses the stream gives the type of the result, so a query of that type does not run the operand. A parameter or a specparam with no written type takes the type of the value instead, in a module and in a constant function (§6.20.2).
 - Anywhere else no type gives the width of such a stream, and it is reported at the operand: in an operator, a concatenation, a condition of a statement or of a generate construct, a `case`, a range, an argument of a system function such as `$bits`, `$signed` or `$clog2`, and a cast that takes its type from its operand (`signed'`, `const'`). A stream whose operands all have a fixed width is read in each of these.
 - The local, unpinned 5.050 build of Verilator (not the pinned 5.054) streams a queue and a dynamic array at run time and refuses a string and an associative array (`Unsupported: Stream operation on a variable of a type`); Icarus Verilog 13.0 refuses every stream. With a target as wide as the stream Verilator and iapyx agree. With a wider one they differ: for the bytes 1, 2, 3 of a queue in an assignment to 32 bits Verilator gives `00010203`, where §11.4.14 left-justifies to `01020300`, and for `int'({<<byte{v}})` of the bytes 1, 2 it gives `02010000`, where iapyx extends on the left as it does for a cast of any stream. Measured on 2027-01-01.
@@ -1682,6 +1682,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::streaming_concatenation`
 - `tests/typing_sv.rs::streaming_takes_fixed_size_unpacked_aggregates_apart`
 - `tests/typing_sv.rs::streaming_takes_dynamically_sized_operands_whole`
+- `tests/typing_sv.rs::a_stream_takes_associative_entries_in_the_order_of_the_index_type`
+- `tests/typing_sv.rs::many_wildcard_keys_of_both_signednesses_are_read_in_one_order`
+- `tests/typing_sv.rs::an_empty_nested_stream_adds_no_bit`
 - `tests/typing_sv.rs::a_dynamically_sized_stream_is_not_read_as_an_operand`
 - `tests/typing_sv.rs::a_condition_does_not_read_a_dynamically_sized_stream`
 - `tests/typing_sv.rs::an_untyped_parameter_of_a_constant_function_keeps_every_bit_of_its_stream`
@@ -1689,6 +1692,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::a_type_query_does_not_run_a_stream_given_to_an_argument`
 - `tests/elaboration.rs::a_stream_of_a_string_is_read_by_an_initializer_and_not_by_a_condition`
 - `tests/elaboration.rs::streaming_a_string_takes_its_width_in_each_instance`
+- `tests/sdf_annotate.rs::an_increment_starts_from_the_converted_value_at_each_corner`
 - `tests/typing_sv.rs::a_stream_is_left_justified_in_a_wider_assignment_target`
 - `tests/typing_sv.rs::streaming_operands_that_are_not_read_are_reported_at_the_operand`
 - `tests/typing_differential.rs::streams_of_unpacked_operands_match_verilator`

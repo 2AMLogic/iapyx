@@ -178,7 +178,9 @@ pub(crate) enum OperandState {
     Computed(bool),
     /// A replication with a count of zero inside a concatenation: it has no
     /// bits, so the concatenation ignores it, its state as well as its
-    /// width (IEEE 1800-2017 §11.4.12.1).
+    /// width (IEEE 1800-2017 §11.4.12.1). Also a streaming concatenation
+    /// whose operands hold no bit, which a stream around it ignores alike
+    /// (§11.4.14.1).
     Ignored,
 }
 
@@ -217,7 +219,7 @@ impl Evaluated {
 
     /// Records that a concatenation ignores the expression: a replication
     /// with a count of zero, which leaves the state type of the vector to
-    /// the operands that remain.
+    /// the operands that remain, or an empty stream inside another.
     pub(crate) fn ignored(mut self) -> Self {
         self.state = OperandState::Ignored;
         self

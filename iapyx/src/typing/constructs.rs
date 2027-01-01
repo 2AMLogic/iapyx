@@ -11,7 +11,8 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, ArrayType, DataType, Range, StructType};
 use crate::typing::evaluator::{
-    checked_total, checked_width, Context, Evaluated, Evaluator, PatternOrigin, Unwrapped, SELF,
+    checked_total, checked_width, stream_at, Context, Evaluated, Evaluator, OperandState,
+    PatternOrigin, Unwrapped, SELF,
 };
 use crate::typing::expr::operands;
 use crate::typing::expr::{index_number, integral_bits, signs_together, wildcard_eq, Index, Tag};
@@ -707,6 +708,13 @@ impl Evaluator<'_> {
             if evaluated.ty == DataType::Error {
                 return Self::poison();
             }
+            // A stream inside this one that holds no bit adds none: the zero
+            // bit it stands for is that of a whole value alone. One that gave
+            // no value leaves the width of this one open too.
+            if evaluated.state == OperandState::Ignored {
+                continue;
+            }
+            unread |= evaluated.value.is_none() && stream_at(&expression).is_some();
             // An integral operand is one part. An unpacked array or struct
             // of a fixed width is the parts of its elements, from the left
             // bound, and of its members, in the order declared (§11.4.14.1).
@@ -738,7 +746,7 @@ impl Evaluator<'_> {
             }
             let bits = evaluated.value.as_ref().and_then(|value| match integral {
                 Some(_) => integral_bits(value).map(|bits| vec![bits]),
-                None => super::system::stream_parts(value),
+                None => super::system::stream_parts(value, &evaluated.ty),
             });
             match (bits, width) {
                 (Some(bits), Some(_)) => parts.extend(bits),
@@ -757,7 +765,8 @@ impl Evaluator<'_> {
         }
         // No integral value has no bits: a stream of empty operands is one
         // zero bit, which a target is filled with zeros from.
-        if parts.iter().all(|part| part.width() == 0) {
+        let empty = parts.iter().all(|part| part.width() == 0);
+        if empty {
             parts = vec![Vec4::zero(1)];
         }
         let references: Vec<&Vec4> = parts.iter().collect();
@@ -780,10 +789,15 @@ impl Evaluator<'_> {
             let references: Vec<&Vec4> = slices.iter().collect();
             Vec4::concat(&references)
         };
-        Evaluated::new(
+        let evaluated = Evaluated::new(
             DataType::vector(total, Sign::Unsigned),
             (want && !unread).then_some(Value::Int(value, Sign::Unsigned)),
-        )
+        );
+        if empty && evaluated.value.is_some() {
+            evaluated.ignored()
+        } else {
+            evaluated
+        }
     }
 
     // ---- assignment patterns (IEEE 1800-2017 §10.9) ------------------------------

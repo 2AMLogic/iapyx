@@ -1625,26 +1625,13 @@ pub(in crate::elab) fn expression_at_corner(
     site: Site<'_>,
     corner: DelayCorner,
 ) -> ExpressionResult {
-    at_corner(plan, &site, corner, |scopes| {
-        read(scopes, scope, node, target)
-    })
-}
-
-/// What `read` gives in a finished plan at one delay corner, with what the
-/// constants it reads there report.
-fn at_corner(
-    plan: &Plan,
-    site: &Site<'_>,
-    corner: DelayCorner,
-    read: impl FnOnce(Scopes<'_, '_>) -> ExpressionResult,
-) -> ExpressionResult {
-    let mut scopes = Scopes::resolved(plan, site);
+    let mut scopes = Scopes::resolved(plan, &site);
     if corner == DelayCorner::Typ {
-        return read(scopes);
+        return read(scopes, scope, node, target);
     }
     let delay = PathDelay::new(corner);
     scopes.path_delay = Some(&delay);
-    let mut result = read(scopes);
+    let mut result = read(scopes, scope, node, target);
     result.diagnostics.extend(delay.diagnostics.into_inner());
     result
 }
@@ -1672,7 +1659,21 @@ pub(in crate::elab) fn expression_annotated(
     result
 }
 
-/// The value of the specparam `index` of `scope` under the same reading.
+/// The value of the specparam `index` of `scope` at one delay corner, in the
+/// type of its declaration, as a path delay that names it reads it there.
+/// The value is [`Value::Error`] when it has none.
+pub(in crate::elab) fn specparam_at_corner(
+    plan: &Plan,
+    scope: ScopeId,
+    index: usize,
+    corner: DelayCorner,
+) -> (Value, Vec<Diagnostic>) {
+    let delay = PathDelay::new(corner);
+    let value = specparam_read(plan, scope, index, &delay).unwrap_or(Value::Error);
+    (value, delay.diagnostics.into_inner())
+}
+
+/// The value of the specparam `index` of `scope` with the annotated values.
 pub(in crate::elab) fn specparam_annotated(
     plan: &Plan,
     scope: ScopeId,
@@ -1680,14 +1681,24 @@ pub(in crate::elab) fn specparam_annotated(
     annotated: &HashMap<(ScopeId, usize), Value>,
     corner: DelayCorner,
 ) -> Option<Value> {
-    let delay = PathDelay::annotated(corner, annotated);
+    specparam_read(plan, scope, index, &PathDelay::annotated(corner, annotated))
+}
+
+/// The value `delay` gives the specparam `index` of `scope`; `None` when a
+/// diagnostic was reported.
+fn specparam_read(
+    plan: &Plan,
+    scope: ScopeId,
+    index: usize,
+    delay: &PathDelay<'_>,
+) -> Option<Value> {
     let site = Site {
         reference: None,
         in_specparam: true,
         declaration: &|_| None,
     };
     let mut scopes = Scopes::resolved(plan, &site);
-    scopes.path_delay = Some(&delay);
+    scopes.path_delay = Some(delay);
     let binding = delay.specparam(scopes, scope, index)?;
     if !delay.diagnostics.borrow().is_empty() {
         return None;
@@ -1695,19 +1706,15 @@ pub(in crate::elab) fn specparam_annotated(
     value_of(binding.ty()?, binding.value()?.clone()).ok()
 }
 
-/// [`in_width`] in a finished plan at one delay corner, where the expression
-/// stands in `site`.
-pub(in crate::elab) fn in_width_at_corner(
+/// [`in_width`] in a finished plan, where the expression stands in `site`.
+pub(in crate::elab) fn in_width_resolved(
     plan: &Plan,
     scope: ScopeId,
     node: &SyntaxNode,
     width: Option<u32>,
     site: Site<'_>,
-    corner: DelayCorner,
 ) -> ExpressionResult {
-    at_corner(plan, &site, corner, |scopes| {
-        in_width(scopes, scope, node, width)
-    })
+    in_width(Scopes::resolved(plan, &site), scope, node, width)
 }
 
 /// The self-determined type of a process expression in the finished plan,

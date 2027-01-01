@@ -1344,23 +1344,27 @@ impl Elaborator<'_> {
         constants.expression(expr, None).value
     }
 
-    /// The value the initializer `expr` gives a specparam at one delay
-    /// corner, before the type of the declaration converts it.
+    /// The value of the specparam `index` of the scope at one delay corner,
+    /// converted to the type of its declaration. `decl` is the declaration.
     pub(super) fn specparam_constant(
         &mut self,
         ctx: Ctx,
-        expr: &SyntaxNode,
+        decl: &SyntaxNode,
+        index: usize,
         corner: DelayCorner,
     ) -> Value {
-        let at = self.loc(expr);
-        let mut constants = RangeConstants {
+        let (value, diagnostics) =
+            super::plan::specparam_at_corner(self.hierarchy, ctx.plan_scope, index, corner);
+        let at = self.loc(decl);
+        RangeConstants {
             elaborator: self,
             ctx,
             at,
             site: ConstantSite::PathDelay(corner),
             defining: None,
-        };
-        constants.expression_in_width(expr, None).value
+        }
+        .record_diagnostics(&diagnostics);
+        value
     }
 
     /// The range a `specparam` declaration writes before its names, read in
@@ -1477,14 +1481,6 @@ impl ConstantSite {
             Self::InputDefault | Self::OutputInitializer | Self::PortSelect => Code::Port,
             Self::PathTerminal | Self::PathDelay(_) => Code::Path,
             Self::CheckTerminal | Self::CheckConstant(_) => Code::TimingCheck,
-        }
-    }
-
-    /// The delay corner the constant is read at.
-    fn corner(self) -> DelayCorner {
-        match self {
-            Self::PathDelay(corner) | Self::CheckConstant(corner) => corner,
-            _ => DelayCorner::Typ,
         }
     }
 
@@ -1709,7 +1705,10 @@ impl RangeConstants<'_, '_> {
 
 impl Expressions for RangeConstants<'_, '_> {
     fn expression(&mut self, node: &SyntaxNode, target: Option<&DataType>) -> Read {
-        let corner = self.site.corner();
+        let corner = match self.site {
+            ConstantSite::PathDelay(corner) | ConstantSite::CheckConstant(corner) => corner,
+            _ => DelayCorner::Typ,
+        };
         let result = self.typed(|site| {
             super::plan::expression_at_corner(
                 self.elaborator.hierarchy,
@@ -1752,15 +1751,13 @@ impl Expressions for RangeConstants<'_, '_> {
     }
 
     fn expression_in_width(&mut self, node: &SyntaxNode, width: Option<u32>) -> Read {
-        let corner = self.site.corner();
         let result = self.typed(|site| {
-            super::plan::in_width_at_corner(
+            super::plan::in_width_resolved(
                 self.elaborator.hierarchy,
                 self.ctx.plan_scope,
                 node,
                 width,
                 site,
-                corner,
             )
         });
         self.record(result)

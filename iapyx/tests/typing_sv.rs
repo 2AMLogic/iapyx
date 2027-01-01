@@ -13885,6 +13885,113 @@ fn streaming_takes_dynamically_sized_operands_whole() {
     }
 }
 
+/// The index type of an associative array orders its entries in a stream, in
+/// an aggregate that holds the array too: a wildcard index as unsigned
+/// values, whatever the signedness of each key and the order of the writes,
+/// and a signed index by its sign (IEEE 1800-2017 §7.8.1, §7.8.4, §6.24.3).
+#[test]
+fn a_stream_takes_associative_entries_in_the_order_of_the_index_type() {
+    let scope = scope_of_sv(
+        "typedef struct { byte n; byte a[*]; } held_t; \
+         function automatic logic [15:0] up(); byte a[*]; \
+           a[8'h01] = 8'h11; a[8'shff] = 8'h22; return {>>{a}}; endfunction \
+         function automatic logic [15:0] down(); byte a[*]; \
+           a[8'shff] = 8'h22; a[8'h01] = 8'h11; return {>>{a}}; endfunction \
+         function automatic logic [23:0] member(); held_t h; h.n = 8'h77; \
+           h.a[8'h01] = 8'h11; h.a[8'shff] = 8'h22; return {>>{h}}; endfunction \
+         function automatic logic [31:0] elements(); byte a[2][*]; \
+           a[0][8'h01] = 8'h11; a[0][8'shff] = 8'h22; \
+           a[1][8'shff] = 8'h44; a[1][8'h01] = 8'h33; return {>>{a}}; endfunction \
+         function automatic logic [15:0] signed_keys(); byte a[2][byte]; \
+           a[1][8'h01] = 8'h11; a[1][8'hff] = 8'h22; return {>>{a}}; endfunction \
+         function automatic logic [15:0] unsigned_keys(); byte a[byte unsigned]; \
+           a[8'hff] = 8'h22; a[8'h01] = 8'h11; return {>>{a}}; endfunction",
+    );
+    for (expression, same) in [
+        ("up()", "16'h1122"),
+        ("down()", "16'h1122"),
+        ("member()", "24'h771122"),
+        ("elements()", "32'h11223344"),
+        ("signed_keys()", "16'h2211"),
+        ("unsigned_keys()", "16'h1122"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            eval_sv(&scope, same).to_string(),
+            "{expression}"
+        );
+    }
+}
+
+/// Enough wildcard keys of both signednesses for a sort to notice an order
+/// that is none: the bit queries, which ask no order (IEEE 1800-2017 §20.9),
+/// and a stream read every entry (§11.4.14.1, §7.8.1).
+#[test]
+fn many_wildcard_keys_of_both_signednesses_are_read_in_one_order() {
+    let scope = scope_of_sv(
+        "typedef byte unsigned keyed_t[*]; \
+         function automatic keyed_t filled(); keyed_t a; \
+           for (int i = 0; i < 21; i++) \
+             if (i % 2) a[byte'(i * 15)] = 8'(i * 15); \
+             else a[$unsigned(byte'(i * 15))] = 8'(i * 15); \
+           return a; endfunction \
+         function automatic int ones(); keyed_t a = filled(); return $countones(a); endfunction \
+         function automatic int zeros(); keyed_t a = filled(); \
+           return $countbits(a, '0); endfunction \
+         function automatic logic [167:0] streamed(); keyed_t a = filled(); \
+           return {>>{a}}; endfunction",
+    );
+    let mut keys: Vec<u8> = (0..21u32).map(|i| (i * 15) as u8).collect();
+    keys.sort_unstable();
+    let ones: u32 = keys.iter().map(|key| key.count_ones()).sum();
+    let stream: String = keys.iter().map(|key| format!("{key:02x}")).collect();
+    for (expression, same) in [
+        ("ones()", format!("32'sd{ones}")),
+        ("zeros()", format!("32'sd{}", 168 - ones)),
+        ("streamed()", format!("168'h{stream}")),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            eval_sv(&scope, &same).to_string(),
+            "{expression}"
+        );
+    }
+}
+
+/// A stream inside another that holds no bit adds none to it, in any
+/// grouping and at any depth, and the whole is one zero bit only when every
+/// operand is empty (IEEE 1800-2017 §11.4.14.1).
+#[test]
+fn an_empty_nested_stream_adds_no_bit() {
+    let scope = scope_of_sv(
+        "localparam string E = \"\"; \
+         localparam DIRECT = {>>{8'h80, E, 8'h42}}; \
+         localparam NESTED = {>>{8'h80, {>>{E}}, 8'h42}}; \
+         localparam GROUPED = {>>{8'h80, ({<<byte{E}}), 8'h42}}; \
+         localparam DEEP = {>>{8'h80, {>>{{>>{E}}, E}}, 8'h42}}; \
+         localparam logic [15:0] TYPED = {>>{8'h80, {>>{E}}, 8'h42}}; \
+         localparam EMPTY = {>>{{>>{E}}, {>>{E}}}}; \
+         localparam logic [7:0] FILLED = {>>{{>>{E}}}};",
+    );
+    for (expression, same) in [
+        ("DIRECT", "16'h8042"),
+        ("NESTED", "16'h8042"),
+        ("GROUPED", "16'h8042"),
+        ("DEEP", "16'h8042"),
+        ("TYPED", "16'h8042"),
+        ("24'({>>{8'h80, {>>{E}}, 8'h42}})", "24'h8042"),
+        ("EMPTY", "1'b0"),
+        ("FILLED", "8'h00"),
+        ("4'({>>{{>>{E}}}})", "4'h0"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            eval_sv(&scope, same).to_string(),
+            "{expression}"
+        );
+    }
+}
+
 /// The width of a stream of a dynamically sized operand is not that of a
 /// type, so such a stream is read as the source of an assignment or as the
 /// operand of a cast that writes its type, and nowhere else (IEEE 1800-2017
