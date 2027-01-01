@@ -1001,14 +1001,15 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - Packed unions: members of equal width, all at bit 0
 - Packed tagged unions (§7.3.2): members of any widths, `void` among them, all at bit 0, under a tag that numbers them in the order written, in as few bits as hold the last number, at the most significant end; `$bits` is the tag and the widest member. The bits between a narrower member and the tag, which the standard leaves undefined, are `0`.
 - `tagged Member value` (§11.9) takes its union from an assignment-like context: an initializer, an assignment, an argument, a `return`, an entry of an assignment pattern or the value of an enclosing `tagged` expression or `tagged` pattern constant.
-- It also takes its union (§11.9) from a cast that writes the type, `u_t'(tagged Member value)`; from the other operand of `==`, `!=`, `===` or `!==`; and from the other branch of `?:`. Branches that are both `tagged` expressions take the union of the assignment, cast or comparison around them. When neither side of an operator has a type of its own, neither is given one.
+- A cast that writes the type, `u_t'(tagged Member value)`, the other operand of an equality, case equality, wildcard equality or relational comparison, and the other branch of `?:` can also supply the union (§11.9). When both branches are `tagged` expressions, the conditional takes the union from its context.
+- In `inside` (§11.4.13) and a constant function's `case`, `casez`, `casex` or `case ... inside` (§12.5), the selector supplies its union to each `tagged` item and each finite range bound. The comparison includes the tag and payload. A case checks all items for type errors and stops evaluating their values at the first match.
 - A member of a tagged union is read and written only while the union holds it: another member, or a tag with an unknown bit, is an error at the select, and a `void` member is never read. A variable whose members are all two-state starts with every bit `0`, which is the tag of the first member.
 - In a pattern-matching case (§12.6, §12.6.1), `tagged Member` matches by the tag, and `tagged Member pattern` matches the member's value too. A union with an unknown tag matches no `tagged` pattern. Neither reference reads tagged unions (Icarus Verilog 13.0 reports a syntax error; Verilator 5.054 reports them unsupported), so the standard alone decides these rules.
 
 **What is not done**
 
 - a `tagged union that is not packed`
-- a `tagged union expression` as a member of a set-membership set, as an item of a plain case statement, beside a wildcard equality or any operator other than an equality or case equality, or as the operand of a signing or constant cast
+- a `tagged union expression` without a type from its context, including a selector on its own, two operands that both need a type, an operand of an arithmetic operator, or the operand of a signing or constant cast
 
 **Implemented by**
 
@@ -1018,12 +1019,20 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tagged_against`
 - `untyped_tagged`
 - `type_tagged_pair`
+- `inside_members`
+- `check_statement_types`
 
 **Tests**
 
 - `tests/typing_sv.rs::packed_unions_require_equal_member_widths`
 - `tests/typing_sv.rs::a_packed_tagged_union_holds_its_tag_above_its_member`
 - `tests/typing_sv.rs::a_tagged_union_expression_takes_its_type_from_the_expression_around_it`
+- `tests/typing_sv.rs::tagged_values_in_comparisons_and_inside`
+- `tests/typing_sv.rs::case_selectors_give_tagged_items_their_type`
+- `tests/typing_sv.rs::tagged_items_preserve_each_case_keywords_wildcards`
+- `tests/typing_sv.rs::invalid_tagged_comparisons_are_reported_at_the_item`
+- `tests/typing_differential.rs::tagged_comparisons_match_the_packed_layout`
+- `tests/elaboration.rs::tagged_case_items_select_a_parameter_and_a_generate_branch`
 - `tests/typing_sv.rs::a_tagged_union_expression_without_a_tagged_union_around_it_is_reported`
 - `tests/typing_sv.rs::case_matches_selects_a_tagged_member_and_binds_its_value`
 - `tests/typing_sv.rs::a_constant_function_builds_and_writes_a_tagged_union`
@@ -5321,6 +5330,11 @@ width of `shortreal` (IEEE 1800-2017 §6.12 and §11.4.14.2). Measured on
 
 ## How the table is kept true
 
+- On 2027-01-01, `tagged_comparisons_match_the_packed_layout` checked five
+  calls against both Icarus Verilog 13.0 and Verilator 5.054 and five
+  more using `inside` against Verilator alone. Both references reject
+  `tagged`, so they compared five-bit vectors with the tag above the
+  four-bit payload (§7.3.2). All 15 comparisons agreed.
 - On 2026-12-26,
   `methods_on_the_value_of_an_expression_match_verilator_at_runtime` made
   31 comparisons with zero mismatches against Verilator 5.054. Icarus

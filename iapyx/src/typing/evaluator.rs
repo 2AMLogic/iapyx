@@ -699,9 +699,9 @@ pub struct Evaluator<'a> {
     /// Skipped operands in the bodies of constant functions that passed
     /// their checks whatever the values of the variables they name.
     pub(super) checked_operands: Rc<RefCell<Vec<SyntaxNode>>>,
-    /// The type each tagged union expression takes from the cast, the
-    /// operator or the assignment around it (IEEE 1800-2017 §11.9), by the
-    /// node of the expression.
+    /// The type each tagged union expression takes from its cast, operator,
+    /// assignment or case selector (IEEE 1800-2017 §11.9). The declaration
+    /// and value passes share these types by expression node.
     pub(super) tagged_targets: Rc<RefCell<Vec<(SyntaxNode, DataType)>>>,
     /// Defaults validated for a supplied argument in this evaluator's instance.
     /// An optional constant fold can skip checks required by a constant expression.

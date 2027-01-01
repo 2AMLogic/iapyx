@@ -744,10 +744,13 @@ struct or an array.
 
 A packed tagged union (IEEE 1800-2017 §7.3.2) is an integral type: its
 tag is in the most significant bits and the member it holds in the least.
-`tagged Member value` makes one where an assignment, a type cast, an
-equality operator or the other branch of `?:` gives it its type (§11.9), a
-member is read or written only while the union holds it, and a
-pattern-matching case selects on the tag (§12.6). The rules are in the
+`tagged Member value` takes its type from an assignment, a type cast, the
+other operand of a comparison or the other branch of `?:` (§11.9).
+In `inside` and a constant function's `case`, the selector gives its type
+to tagged items and range bounds. These comparisons use the whole packed
+value, including the tag. A pattern in `case ... matches` can select by
+the tag alone (§12.6). A member is read or written only while the union
+holds it. The rules are in the
 §7.3 section of [`typing-coverage.md`](typing-coverage.md).
 
 ## Tests

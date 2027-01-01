@@ -19407,6 +19407,32 @@ fn literal_bounds_keep_their_value_and_dimension_order() {
 }
 
 #[test]
+fn tagged_case_items_select_a_parameter_and_a_generate_branch() {
+    let found = systemverilog(
+        "module top;
+           function automatic int classify(input int n);
+             typedef union tagged packed { logic [3:0] Word; void Empty; } u_t;
+             u_t v = tagged Word n;
+             case (v)
+               tagged Empty: return 0;
+               tagged Word 3: return 1;
+             endcase
+             case (v) inside
+               [tagged Word 4:tagged Word 7]: return 2;
+               default: return 3;
+             endcase
+           endfunction
+           localparam int P = classify(3);
+           if (classify(5) != 2 || classify(8) != 3) begin : wrong
+             missing_module u();
+           end
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "P"), Some(Const::int(1, 32, true)));
+}
+
+#[test]
 fn wide_decimal_selects_use_the_declared_range_in_generate_conditions() {
     let found = systemverilog(
         "module top;

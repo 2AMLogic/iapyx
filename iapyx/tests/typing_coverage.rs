@@ -119,8 +119,7 @@ const PROBES: [Probe; 15] = [
     Probe {
         section: "§7.3",
         construct: "tagged union expression",
-        source: "typedef union tagged packed { int a; bit b; } u_t; localparam u_t U = tagged a 1; \
-                 localparam P = U inside {tagged a 1};",
+        source: "localparam P = signed'(tagged a 1);",
     },
     Probe {
         section: "§10.9",

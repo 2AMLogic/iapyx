@@ -422,6 +422,9 @@ impl Evaluator<'_> {
             if bound && is_unbounded_endpoint(&member) {
                 return Ok(None);
             }
+            // The selector supplies the union before this member or bound
+            // contributes to the common comparison width (§11.9, §11.4.13).
+            self.give_tagged_type(&Self::untyped_tagged(&member), &operand_type);
             let (ty, array) = self
                 .inside_type(&member, saw_string, !bound)
                 .ok_or_else(Self::poison)?;
@@ -991,7 +994,7 @@ impl Evaluator<'_> {
     /// Records the type the context of each tagged union expression of
     /// `nodes` gives it. A type that already failed gives none.
     pub(super) fn give_tagged_type(&mut self, nodes: &[SyntaxNode], ty: &DataType) {
-        if *ty == DataType::Error {
+        if nodes.is_empty() || *ty == DataType::Error {
             return;
         }
         let mut targets = self.tagged_targets.borrow_mut();

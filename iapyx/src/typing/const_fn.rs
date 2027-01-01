@@ -2786,6 +2786,32 @@ impl Frame<'_> {
                     pending[start..].reverse();
                     continue;
                 }
+                CASE_STMT => {
+                    // Bind items before visiting their expressions, even in
+                    // a branch that never runs. The value pass shares these
+                    // targets and still stops at the first match (§11.9, §12.5).
+                    let case = ast::CaseStmt::from_syntax(node.clone());
+                    let mut tagged = Vec::new();
+                    for item in case.arms().filter_map(ast::CaseItem::cast) {
+                        let bounds = item
+                            .syntax()
+                            .child_nodes(VALUE_RANGE)
+                            .flat_map(|range| ast::exprs(&range));
+                        for expr in item.patterns().chain(bounds) {
+                            tagged.extend(Evaluator::untyped_tagged(&SyntaxElement::Node(expr)));
+                        }
+                    }
+                    if !tagged.is_empty() {
+                        let selector = case.selector().ok_or(())?;
+                        let ty = self.read_for_check(evaluator, mode, |inner| {
+                            inner.value_of_node(&selector, SELF, false).ty
+                        });
+                        if ty == DataType::Error {
+                            return Err(());
+                        }
+                        evaluator.give_tagged_type(&tagged, &ty);
+                    }
+                }
                 SEQ_BLOCK | FOR_STMT | FOREACH_STMT => {
                     self.shadowed.push(Vec::new());
                     pending.push(Visit::LeaveScope);
@@ -2993,9 +3019,13 @@ impl Frame<'_> {
         statement: bool,
     ) {
         use SyntaxKind::*;
-        // A typed pattern is self-determined. Its enclosing operators and
-        // suffixes can be checked together with its entries.
-        if expression.descendant(TYPED_ASSIGN_PATTERN).is_some() {
+        // Check the whole expression so operators supply the context of
+        // tagged values. Case items already have their selector's type.
+        // A type reference is compared by case_of_types, never as a value.
+        if (expression.descendant(TYPED_ASSIGN_PATTERN).is_some()
+            || expression.descendant(TAGGED_EXPR).is_some())
+            && whole_expression::<ast::TypeExpr>(expression).is_none()
+        {
             self.read_for_check(evaluator, mode, |inner| inner.type_of(expression));
             return;
         }
@@ -3016,7 +3046,7 @@ impl Frame<'_> {
             }
             check_calls_only |= matches!(
                 node.kind(),
-                ASSIGN_PATTERN | TAGGED_EXPR | TYPE_EXPR | PATTERN_ITEM | NEW_EXPR
+                ASSIGN_PATTERN | TYPE_EXPR | PATTERN_ITEM | NEW_EXPR
             );
             pending.extend(node.children());
         }
