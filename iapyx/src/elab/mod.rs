@@ -50,7 +50,7 @@ use crate::design::{
     ParameterOrigin, Port, Scope, ScopeId, ScopeKind, Section, Select, Severity, SourceUnit,
     Sources, StmtId, SubroutineId, Type, TypeId,
 };
-use crate::directives::{default_nettypes, DefaultNettype};
+use crate::directives::NetTypeHistory;
 use crate::typing::scope::{identifier_key, DelayCorner};
 use clocking::DefaultClaim;
 use hierarchical::{HierarchicalNames, References};
@@ -209,10 +209,6 @@ fn block_value_error(name: &str) -> String {
 pub(crate) fn genvar_value_error(name: &str) -> String {
     format!("`{name}` names a genvar outside its generate loop and cannot be used as a value")
 }
-
-/// Default net types by source offset in one compilation unit. `None`
-/// records an explicit `` `default_nettype none ``.
-type NetTypeHistory = Vec<(u32, Option<NetType>)>;
 
 pub(crate) struct Elaborator<'a> {
     hierarchy: &'a plan::Plan,
@@ -484,7 +480,12 @@ impl Elaborator<'_> {
                 }
                 self.report(Diagnostic::from_syntax(self.unit, found));
             }
-            let nettypes = self.collect_default_nettypes(&root);
+            let nettypes = NetTypeHistory::read(&root, None, |token, message| {
+                self.report(
+                    Diagnostic::error(Code::Syntax, self.token_loc(token), message)
+                        .in_section(Section::ImplicitNets),
+                );
+            });
             self.default_nettypes.push(nettypes);
             self.check_design_declarations(&root);
             self.collect_definitions(&root);
@@ -715,43 +716,9 @@ impl Elaborator<'_> {
 
     // ---- the directives -------------------------------------------------
 
-    /// Records `` `default_nettype `` and `` `resetall `` by position (IEEE 1364-2005 clause 19).
-    fn collect_default_nettypes(&mut self, root: &SyntaxNode) -> NetTypeHistory {
-        let mut changes = Vec::new();
-        for (token, read) in default_nettypes(root) {
-            let loc = self.token_loc(&token);
-            let net = match read {
-                DefaultNettype::Net(net) => Some(net),
-                DefaultNettype::Forbidden => None,
-                DefaultNettype::Unknown(name) => {
-                    self.error(
-                        Code::TimeScale,
-                        loc,
-                        format!("`default_nettype {name}` names no net type"),
-                    );
-                    continue;
-                }
-                DefaultNettype::Missing => {
-                    self.error(
-                        Code::TimeScale,
-                        loc,
-                        "`default_nettype` names no net type".to_owned(),
-                    );
-                    continue;
-                }
-            };
-            changes.push((loc.start, net));
-        }
-        changes
-    }
-
     /// The default net type at an offset, initially `wire` in each unit.
     fn default_nettype_at(&self, offset: u32) -> Option<NetType> {
-        let changes = &self.default_nettypes[self.unit as usize];
-        let end = changes.partition_point(|(at, _)| *at <= offset);
-        changes[..end]
-            .last()
-            .map_or(Some(NetType::Wire), |&(_, net)| net)
+        self.default_nettypes[self.unit as usize].at(offset)
     }
 
     // ---- definitions ----------------------------------------------------
@@ -2501,10 +2468,6 @@ impl Elaborator<'_> {
             Item::Typedef(decl) if decl.is_forward() => {
                 (Section::AggregateTypes, "a forward typedef")
             }
-            Item::Typedef(decl) if decl.dimensions().next().is_some() => (
-                Section::AggregateTypes,
-                "a typedef of an unpacked array type",
-            ),
             Item::Typedef(_) => (Section::AggregateTypes, "a typedef"),
             Item::Import(_) => (Section::Packages, "an import declaration"),
             Item::Export(_) => (Section::Packages, "an export declaration"),
@@ -2861,26 +2824,6 @@ pub(crate) fn direction_of(word: &str) -> Option<Direction> {
         "ref" => Some(Direction::Ref),
         _ => None,
     }
-}
-
-/// A net type keyword.
-pub(crate) fn net_type(word: &str) -> Option<NetType> {
-    Some(match word {
-        "wire" => NetType::Wire,
-        "tri" => NetType::Tri,
-        "tri0" => NetType::Tri0,
-        "tri1" => NetType::Tri1,
-        "wand" => NetType::Wand,
-        "wor" => NetType::Wor,
-        "triand" => NetType::Triand,
-        "trior" => NetType::Trior,
-        "supply0" => NetType::Supply0,
-        "supply1" => NetType::Supply1,
-        "trireg" => NetType::Trireg,
-        "uwire" => NetType::Uwire,
-        "interconnect" => NetType::Interconnect,
-        _ => return None,
-    })
 }
 
 /// An element its keyword names.

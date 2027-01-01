@@ -235,13 +235,7 @@ fn a_reversed_part_select_is_refused_in_each_position_where_the_statement_can_ru
             index += 1;
             fs::write(&path, &source).expect("the source");
             for (simulator, _, version) in &references {
-                let flags = reference_flags(simulator, language);
-                let (accepted, printed) = reference_stderr(
-                    simulator,
-                    &flags,
-                    &path,
-                    &work.path().join(format!("case{index}.vvp")),
-                );
+                let (accepted, printed) = read_by(simulator, language, &path);
                 if *simulator == "iverilog" {
                     if read {
                         assert!(
@@ -312,13 +306,7 @@ fn a_part_select_in_the_direction_of_the_declaration_is_read_in_each_position() 
             index += 1;
             fs::write(&path, &source).expect("the source");
             for (simulator, _, version) in &references {
-                let flags = reference_flags(simulator, language);
-                let (accepted, printed) = reference_stderr(
-                    simulator,
-                    &flags,
-                    &path,
-                    &work.path().join(format!("case{index}.vvp")),
-                );
+                let (accepted, printed) = read_by(simulator, language, &path);
                 assert!(
                     accepted,
                     "{at}: {simulator} {version} refuses it: {printed}"

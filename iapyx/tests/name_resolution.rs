@@ -15,6 +15,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use iapyx::design::NetType;
 use iapyx::names::{
     Design, Direction, ElementKind, ScopeKind, Site, SourceFile, SymbolId, SymbolKind, Target, ROOT,
 };
@@ -16590,12 +16591,17 @@ fn a_subprogram_local_can_override_the_default_lifetime() {
 
 #[test]
 fn a_non_ansi_output_can_have_a_separate_net_or_variable_declaration() {
-    for declaration in ["output y; wire y;", "reg y; output y;"] {
+    for (declaration, net_type) in [
+        ("output y; wire y;", Some(NetType::Wire)),
+        ("tri y; output y;", Some(NetType::Tri)),
+        ("reg y; output y;", None),
+    ] {
         let source = format!("module top(y); {declaration} endmodule");
         let design = Design::resolve(vec![SourceFile::verilog2005("legacy.v", &source)]);
         clean(&design);
         let port = design.symbols_of(body(&design, "top"))["y"];
         assert!(matches!(design.symbol(port).kind, SymbolKind::Port { .. }));
+        assert_eq!(design.symbol(port).net_type, net_type);
         assert_eq!(target(&design, "y"), Target::Symbol(port));
     }
 
@@ -17479,9 +17485,143 @@ fn default_nettype_none_forbids_an_implicit_net() {
     );
 }
 
+/// An implicit net takes the default where it is declared (§6.10, §22.8).
+/// A written net type wins even where the name also occurs in a connection.
+#[test]
+fn an_implicit_net_keeps_the_default_at_its_declaration() {
+    let design = resolve(concat!(
+        "module leaf(input wire a, b); endmodule\n",
+        "module first; assign x = 1; endmodule\n",
+        "`default_nettype /* pull up */ tri1\n",
+        "module top;\n",
+        "  wand a, b; wire w; logic v;\n",
+        "  leaf u(a, ~x); and g(y, x, w); assign z = y;\n",
+        "  if (1) begin : block1 assign q = 1; end\n",
+        "  initial $display(block1.q);\n",
+        "endmodule\n",
+        "`default_nettype wor\n",
+        "module later; assign x = 1; endmodule\n",
+        "`resetall\n",
+        "module last; assign x = 1; endmodule\n",
+    ));
+    clean(&design);
+    let net = |module, name: &str| {
+        let symbol = design.symbols_of(body(&design, module))[name];
+        design.symbol(symbol).net_type
+    };
+    assert_eq!(net("first", "x"), Some(NetType::Wire));
+    for name in ["x", "y", "z"] {
+        assert_eq!(net("top", name), Some(NetType::Tri1), "{name}");
+    }
+    let Target::Symbol(q) = target(&design, "block1.q") else {
+        panic!("expected the net in block1");
+    };
+    assert_eq!(design.symbol(q).net_type, Some(NetType::Tri1));
+    assert_eq!(net("later", "x"), Some(NetType::Wor));
+    assert_eq!(net("last", "x"), Some(NetType::Wire));
+    for name in ["a", "b"] {
+        assert_eq!(net("leaf", name), Some(NetType::Wire));
+        assert_eq!(net("top", name), Some(NetType::Wand));
+    }
+    assert_eq!(net("top", "w"), Some(NetType::Wire));
+    assert_eq!(net("top", "v"), None);
+}
+
+/// Every default the preprocessor accepts gives implicit nets the same
+/// built-in net type in both languages (IEEE 1364-2005 §4.5, clause 19,
+/// IEEE 1800 §6.10, §22.8).
+#[test]
+fn default_nettype_records_each_builtin_default_in_both_languages() {
+    for ty in [
+        NetType::Wire,
+        NetType::Tri,
+        NetType::Tri0,
+        NetType::Tri1,
+        NetType::Wand,
+        NetType::Triand,
+        NetType::Wor,
+        NetType::Trior,
+        NetType::Trireg,
+        NetType::Uwire,
+    ] {
+        let source = format!("`default_nettype {ty}\nmodule top; assign x = 1; endmodule\n");
+        for file in [
+            SourceFile::verilog2005("legacy.v", &source),
+            SourceFile::systemverilog("top.sv", &source),
+        ] {
+            let design = Design::resolve(vec![file]);
+            clean(&design);
+            let id = design.symbols_of(body(&design, "top"))["x"];
+            assert_eq!(design.symbol(id).kind, SymbolKind::Net);
+            assert_eq!(design.symbol(id).net_type, Some(ty));
+        }
+    }
+}
+
+/// The files form one compilation unit. A malformed directive in a file
+/// with no design elements is still diagnosed at its own source location.
+#[test]
+fn default_nettype_carries_the_type_across_files_and_errors() {
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("default.sv", "`default_nettype tri0\n"),
+        SourceFile::systemverilog("empty.sv", ""),
+        SourceFile::systemverilog(
+            "bad.sv",
+            concat!(
+                "  `default_nettype /* comment */ bogus\n",
+                "`default_nettype\n",
+                "`default_nettype supply0\n",
+                "`default_nettype supply1\n",
+                "`default_nettype interconnect\n",
+            ),
+        ),
+        SourceFile::systemverilog("top.sv", "module top; assign x = 1; endmodule\n"),
+    ]);
+    assert_eq!(
+        rendered(&design),
+        [
+            "bad.sv:1:3: error: `default_nettype bogus` names no net type",
+            "bad.sv:2:1: error: `default_nettype` names no net type",
+            "bad.sv:3:1: error: `supply0` is not a valid default net type",
+            "bad.sv:4:1: error: `supply1` is not a valid default net type",
+            "bad.sv:5:1: error: `interconnect` is not a valid default net type",
+        ]
+    );
+    let symbol = design.symbols_of(body(&design, "top"))["x"];
+    assert_eq!(design.symbol(symbol).net_type, Some(NetType::Tri0));
+}
+
+/// An invalid directive is diagnosed once at the directive. It leaves the
+/// previous default in effect, including `none` (IEEE 1800 §22.8).
+#[test]
+fn invalid_default_nettypes_do_not_enable_implicit_nets() {
+    for (directive, error) in [
+        (
+            "`default_nettype bogus",
+            "`default_nettype bogus` names no net type",
+        ),
+        (
+            "`default_nettype // wire",
+            "`default_nettype` names no net type",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "`default_nettype none\n{directive}\nmodule top; assign x = 1; endmodule\n"
+        ));
+        assert_eq!(
+            rendered(&design),
+            [
+                format!("t.sv:2:1: error: {error}"),
+                "t.sv:3:20: error: `x` is not declared, and `default_nettype none` forbids an implicit net".to_owned(),
+            ],
+        );
+        assert!(!design.symbols_of(body(&design, "top")).contains_key("x"));
+    }
+}
+
 /// A comment is white space (IEEE 1364-2005 §3.2), so one that touches a
 /// word of the directive, or stands between its words, leaves the directive
-/// as it is. One that names no net type leaves the one before it in effect.
+/// as it is.
 #[test]
 fn default_nettype_is_read_past_its_comments() {
     for directives in [
@@ -17489,8 +17629,6 @@ fn default_nettype_is_read_past_its_comments() {
         "`default_nettype none/* strict */",
         "`default_nettype /* strict */ none",
         "`default_nettype/**//* strict */none // strict",
-        "`default_nettype none\n`default_nettype bogus",
-        "`default_nettype none\n`default_nettype // wire",
         "`default_nettype /*a*/ wire // /*\n`default_nettype none\n// */",
         "`resetall `default_nettype none",
         "`default_nettype wire `default_nettype none",

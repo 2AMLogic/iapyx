@@ -48,9 +48,7 @@ fn assert_refused(work: &Scratch, tag: usize, statement: &str, operands: &[&str]
     let path = work.path().join(format!("refused{tag}.sv"));
     fs::write(&path, &source).expect("the source");
     for (simulator, _, version) in &references() {
-        let flags = reference_flags(simulator, Language::SystemVerilog);
-        let (accepted, stderr) =
-            reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
+        let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
         let message = if *simulator == "iverilog" {
             "be real"
         } else {
@@ -128,9 +126,7 @@ fn a_packed_concatenation_target_and_a_real_alone_are_accepted() {
         let path = work.path().join(format!("accepted{index}.sv"));
         fs::write(&path, &source).expect("the source");
         for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let (accepted, stderr) =
-                reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
             assert!(accepted, "{version} refused {statement}: {stderr}");
         }
     }

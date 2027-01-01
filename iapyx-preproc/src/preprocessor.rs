@@ -2,7 +2,7 @@
 //! conditionals decided, and every byte of the result mapped back to where
 //! it came from.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -143,6 +143,9 @@ pub struct Preprocessed {
     pub text: String,
     pub map: SourceMap,
     pub diagnostics: Vec<Diagnostic>,
+    /// Byte offsets in `text` of the backticks of directives passed through
+    /// with a syntax error. Each expansion has its own offset.
+    pub malformed_directives: BTreeSet<usize>,
     /// The text macros defined when the last file ended, by name.
     pub macros: Vec<String>,
 }
@@ -175,6 +178,7 @@ pub fn preprocess_with(loader: &dyn Loader, files: &[PathBuf], options: &Options
         text: engine.out,
         map: SourceMap::finish(engine.sources, engine.segments, len),
         diagnostics: engine.diags.into_vec(),
+        malformed_directives: engine.malformed_directives,
         macros,
     }
 }
@@ -221,6 +225,7 @@ struct Engine<'a> {
     loaded: HashMap<(PathBuf, ReadKind), FileId>,
     out: String,
     segments: Vec<(usize, Origin)>,
+    malformed_directives: BTreeSet<usize>,
     stack: Vec<Level>,
     conds: Vec<Cond>,
     /// A space to put before the next thing written, where a directive was
@@ -255,6 +260,7 @@ impl<'a> Engine<'a> {
             loaded: HashMap::new(),
             out: String::new(),
             segments: Vec::new(),
+            malformed_directives: BTreeSet::new(),
             stack: Vec::new(),
             conds: Vec::new(),
             pending: None,
@@ -1209,6 +1215,7 @@ impl<'a> Engine<'a> {
         }
         let saved_out = std::mem::take(&mut self.out);
         let saved_segments = std::mem::take(&mut self.segments);
+        let saved_directives = std::mem::take(&mut self.malformed_directives);
         let saved_pending = self.pending.take();
         let saved_depth = self.string_depth;
         let saved_squash = self.squash;
@@ -1234,6 +1241,7 @@ impl<'a> Engine<'a> {
         self.stack.truncate(depth);
         let text = std::mem::replace(&mut self.out, saved_out);
         let segments = std::mem::replace(&mut self.segments, saved_segments);
+        self.malformed_directives = saved_directives;
         self.conds = saved_conds;
         self.pending = saved_pending;
         self.string_depth = saved_depth;
@@ -1651,7 +1659,9 @@ impl<'a> Engine<'a> {
     }
 
     fn pass_through(&mut self, name: &str, cursor: &mut Cursor, origin: Origin, tick: usize) {
-        match directive::check(name, cursor) {
+        let result = directive::check(name, cursor);
+        let malformed = result.is_err();
+        match result {
             Ok(None) => {}
             Ok(Some(warning)) => self.warning(origin, warning),
             Err(message) => {
@@ -1665,7 +1675,14 @@ impl<'a> Engine<'a> {
         // Keep trailing trivia up to the next token. A comment that crosses
         // the line or never closes is handled by end_directive below.
         cursor.skip_blank();
+        let before = self.out.len();
         self.copy(tick, cursor.pos);
+        if malformed {
+            // A pending separator can precede the backtick in the output.
+            if let Some(at) = self.out[before..].find('`') {
+                self.malformed_directives.insert(before + at);
+            }
+        }
         let lines = self.end_directive(cursor);
         self.emit_newlines(lines, origin);
         self.set_pos(cursor);

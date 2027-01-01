@@ -71,13 +71,7 @@ fn a_loop_genvar_as_a_block_label_is_refused_as_verilator_refuses_it_where_icaru
                 index += 1;
                 fs::write(&path, &source).expect("the source");
                 for (simulator, _, version) in &references {
-                    let flags = reference_flags(simulator, *language);
-                    let (accepted, printed) = reference_stderr(
-                        simulator,
-                        &flags,
-                        &path,
-                        &work.path().join(format!("loop{index}.vvp")),
-                    );
+                    let (accepted, printed) = read_by(simulator, *language, &path);
                     let read = *simulator == "iverilog" || !spelled;
                     if read && !accepted {
                         failures.push(format!(

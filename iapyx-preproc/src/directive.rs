@@ -48,7 +48,8 @@ const KEYWORD_VERSIONS: &[&str] = &[
     "1800-2017",
 ];
 
-const NET_TYPES: &[&str] = &[
+/// Operands of `` `default_nettype `` (IEEE 1800 §22.8), including `none`.
+pub const DEFAULT_NET_TYPES: &[&str] = &[
     "wire", "tri", "tri0", "tri1", "wand", "triand", "wor", "trior", "trireg", "uwire", "none",
 ];
 
@@ -245,7 +246,7 @@ pub fn check(name: &str, cursor: &mut Cursor) -> Result<Option<String>, String> 
             cursor.skip_blank();
             cursor.number().ok_or("expected an integer")?;
         }
-        "default_nettype" => word(cursor, NET_TYPES, "a net type")?,
+        "default_nettype" => word(cursor, DEFAULT_NET_TYPES, "a net type")?,
         "unconnected_drive" => word(cursor, &["pull0", "pull1"], "`pull0` or `pull1`")?,
         _ => {}
     }

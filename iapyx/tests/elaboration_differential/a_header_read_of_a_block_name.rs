@@ -206,11 +206,9 @@ fn a_header_read_of_the_name_of_a_block_of_the_body_names_the_block_whichever_th
                     SystemVerilog => "sv",
                 };
                 let path = work.path().join(format!("case{index}-{kind}.{ending}"));
-                let model = work.path().join(format!("case{index}-{kind}.vvp"));
                 fs::write(&path, &source).expect("the source");
                 for (simulator, _, version) in &references {
-                    let flags = reference_flags(simulator, *language);
-                    let (accepted, printed) = reference_stderr(simulator, &flags, &path, &model);
+                    let (accepted, printed) = read_by(simulator, *language, &path);
                     if *simulator == "iverilog" {
                         match (icarus[*kind], accepted) {
                             (Some(wanted), false) if printed.contains(wanted) => {}
@@ -274,11 +272,9 @@ fn a_header_read_of_the_name_of_a_block_of_the_body_names_the_block_whichever_th
                 SystemVerilog => "sv",
             };
             let path = work.path().join(format!("control{index}.{ending}"));
-            let model = work.path().join(format!("control{index}.vvp"));
             fs::write(&path, &source).expect("the source");
             for (simulator, _, version) in &references {
-                let flags = reference_flags(simulator, *language);
-                let (accepted, printed) = reference_stderr(simulator, &flags, &path, &model);
+                let (accepted, printed) = read_by(simulator, *language, &path);
                 if !accepted {
                     failures.push(format!("{at}, {simulator} {version}: refused {printed:?}"));
                 }

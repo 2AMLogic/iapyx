@@ -39,12 +39,7 @@ fn empty_named_assignments_check_the_parameter_and_its_uniqueness() {
                 "{assignments}"
             );
             for (simulator, _, version) in &references {
-                let (accepted, stderr) = reference_stderr(
-                    simulator,
-                    &reference_flags(simulator, language),
-                    &path,
-                    &work.path().join("top.vvp"),
-                );
+                let (accepted, stderr) = read_by(simulator, language, &path);
                 if *simulator == "iverilog" {
                     assert!(accepted, "{version}: {assignments}: {stderr}");
                 } else {

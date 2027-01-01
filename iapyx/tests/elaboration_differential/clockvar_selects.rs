@@ -16,7 +16,6 @@ const DECLARATIONS: &str = "
 fn clockvar_reads_and_drives_select_one_dimension_at_a_time() {
     let work = Scratch::new("iapyx-elab", "clockvar-selects");
     let source = work.path().join("top.sv");
-    let model = work.path().join("top.vvp");
     let references = references();
     for hierarchy in [false, true] {
         for (statement, excess) in [
@@ -64,8 +63,7 @@ fn clockvar_reads_and_drives_select_one_dimension_at_a_time() {
             }
             fs::write(&source, &program).unwrap();
             for (simulator, _, version) in &references {
-                let flags = reference_flags(simulator, Language::SystemVerilog);
-                let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+                let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &source);
                 if *simulator == "iverilog" {
                     assert!(
                         !accepted && stderr.contains("syntax error"),
@@ -95,7 +93,6 @@ fn clockvar_reads_and_drives_select_one_dimension_at_a_time() {
 fn explicitly_bound_clockvars_have_the_dimensions_of_their_expression() {
     let work = Scratch::new("iapyx-elab", "clockvar-bound-selects");
     let source = work.path().join("top.sv");
-    let model = work.path().join("top.vvp");
     let references = references();
     for hierarchy in [false, true] {
         for direction in ["input", "output"] {
@@ -143,14 +140,7 @@ fn explicitly_bound_clockvars_have_the_dimensions_of_their_expression() {
                     format!("{path}.tap{select} <= 1;")
                 };
                 let program = format!("{module}\n  logic x;\n  initial {statement}\nendmodule\n");
-                check_binding(
-                    &program,
-                    excess,
-                    verilator_accepts,
-                    &source,
-                    &model,
-                    &references,
-                );
+                check_binding(&program, excess, verilator_accepts, &source, &references);
             }
         }
     }
@@ -160,7 +150,6 @@ fn explicitly_bound_clockvars_have_the_dimensions_of_their_expression() {
 fn clockvar_selects_follow_the_resolved_result_in_either_declaration_order() {
     let work = Scratch::new("iapyx-elab", "clockvar-result");
     let source = work.path().join("top.sv");
-    let model = work.path().join("top.vvp");
     let references = references();
     for (direction, bound) in [
         ("input", "u.bus"),
@@ -191,14 +180,7 @@ module top;
 endmodule
 "
                 );
-                check_binding(
-                    &program,
-                    excess,
-                    excess.is_none(),
-                    &source,
-                    &model,
-                    &references,
-                );
+                check_binding(&program, excess, excess.is_none(), &source, &references);
             }
         }
     }
@@ -208,7 +190,6 @@ endmodule
 fn clockvars_can_bind_to_a_bus_slice_through_an_indexed_instance() {
     let work = Scratch::new("iapyx-elab", "clockvar-indexed-instance");
     let source = work.path().join("top.sv");
-    let model = work.path().join("top.vvp");
     let references = references();
     for direction in ["input", "output"] {
         for (select, excess) in [("[0]", None), ("[leaves[1].index][0]", Some("[0]"))] {
@@ -228,14 +209,7 @@ module top;
 endmodule
 "
             );
-            check_binding(
-                &program,
-                excess,
-                excess.is_none(),
-                &source,
-                &model,
-                &references,
-            );
+            check_binding(&program, excess, excess.is_none(), &source, &references);
         }
     }
 }
@@ -244,7 +218,6 @@ endmodule
 fn clockvar_selects_use_the_types_of_fixed_unpacked_slices() {
     let work = Scratch::new("iapyx-elab", "clockvar-unpacked-slices");
     let source = work.path().join("top.sv");
-    let model = work.path().join("top.vvp");
     let references = references();
     for direction in ["input", "output"] {
         for (binding, name, selects, extra) in [
@@ -273,14 +246,7 @@ module top;
 endmodule
 "
                 );
-                check_binding(
-                    &program,
-                    excess,
-                    excess.is_none(),
-                    &source,
-                    &model,
-                    &references,
-                );
+                check_binding(&program, excess, excess.is_none(), &source, &references);
             }
         }
     }
@@ -290,7 +256,6 @@ endmodule
 fn clockvars_computed_from_hierarchical_names_have_their_result_type() {
     let work = Scratch::new("iapyx-elab", "clockvar-hierarchical-result");
     let source = work.path().join("top.sv");
-    let model = work.path().join("top.vvp");
     let references = references();
     for bound in [
         "u.bus + u.bus",
@@ -319,14 +284,7 @@ module top;
 endmodule
 "
             );
-            check_binding(
-                &program,
-                excess,
-                excess.is_none(),
-                &source,
-                &model,
-                &references,
-            );
+            check_binding(&program, excess, excess.is_none(), &source, &references);
         }
     }
 }
@@ -335,7 +293,6 @@ endmodule
 fn a_clockvar_bound_to_an_element_of_a_hierarchical_array_is_that_array() {
     let work = Scratch::new("iapyx-elab", "clockvar-array-element");
     let source = work.path().join("top.sv");
-    let model = work.path().join("top.vvp");
     let references = references();
     for (direction, statement, accepted) in [
         ("input", "x = cb.row;", false),
@@ -376,8 +333,7 @@ endmodule
             if *simulator == "iverilog" {
                 continue;
             }
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let (found, stderr) = reference_stderr(simulator, &flags, &source, &model);
+            let (found, stderr) = read_by(simulator, Language::SystemVerilog, &source);
             assert_eq!(found, accepted, "{simulator} {version}, {program}{stderr}");
         }
     }
@@ -389,7 +345,6 @@ endmodule
 fn a_clockvar_binding_that_reads_itself_stops_both_references() {
     let work = Scratch::new("iapyx-elab", "clockvar-binding-cycle");
     let source = work.path().join("top.sv");
-    let model = work.path().join("top.vvp");
     let references = references();
     for blocks in [
         "clocking cb @(posedge clk); input p = cb.p; endclocking",
@@ -410,8 +365,7 @@ fn a_clockvar_binding_that_reads_itself_stops_both_references() {
         assert_eq!(error.code, Code::Clocking, "{}", found.render());
         fs::write(&source, &program).unwrap();
         for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &source);
             let reason = if *simulator == "iverilog" {
                 "syntax error"
             } else {
@@ -431,7 +385,6 @@ fn a_clockvar_binding_that_reads_itself_stops_both_references() {
 fn a_clockvar_part_select_has_the_dimensions_of_its_result() {
     let work = Scratch::new("iapyx-elab", "clockvar-part-selects");
     let source = work.path().join("top.sv");
-    let model = work.path().join("top.vvp");
     let references = references();
     for statement in ["x = cb.d", "cb.q"] {
         for (select, excess) in [
@@ -454,14 +407,7 @@ fn a_clockvar_part_select_has_the_dimensions_of_its_result() {
                 "module top;{DECLARATIONS}\n  logic x;\n  initial begin\n    \
                  localparam int WIDTH = 1;\n    {assignment}\n  end\nendmodule\n"
             );
-            check_binding(
-                &program,
-                excess,
-                excess.is_none(),
-                &source,
-                &model,
-                &references,
-            );
+            check_binding(&program, excess, excess.is_none(), &source, &references);
         }
     }
 }
@@ -472,7 +418,6 @@ fn a_clockvar_part_select_has_the_dimensions_of_its_result() {
 fn a_replication_count_of_a_binding_reads_a_hierarchical_type() {
     let work = Scratch::new("iapyx-elab", "clockvar-replication-count");
     let source = work.path().join("top.sv");
-    let model = work.path().join("top.vvp");
     let references = references();
     for (select, excess) in [("[2]", None), ("[2][1]", Some("[1]"))] {
         let program = format!(
@@ -486,14 +431,7 @@ module top;
 endmodule
 "
         );
-        check_binding(
-            &program,
-            excess,
-            excess.is_none(),
-            &source,
-            &model,
-            &references,
-        );
+        check_binding(&program, excess, excess.is_none(), &source, &references);
     }
 }
 
@@ -503,7 +441,6 @@ endmodule
 fn a_runtime_file_position_index_still_takes_one_dimension() {
     let work = Scratch::new("iapyx-elab", "clockvar-file-position-index");
     let source = work.path().join("top.sv");
-    let model = work.path().join("top.vvp");
     let references = references();
     for (item, statement, excess) in [
         ("input q;", "x = cb.q[$ftell(fd)];", None),
@@ -530,14 +467,7 @@ module top;
 endmodule
 "
         );
-        check_binding(
-            &program,
-            excess,
-            excess.is_none(),
-            &source,
-            &model,
-            &references,
-        );
+        check_binding(&program, excess, excess.is_none(), &source, &references);
     }
 }
 
@@ -547,7 +477,6 @@ endmodule
 fn a_sampled_index_keeps_the_element_type_of_a_clockvar() {
     let work = Scratch::new("iapyx-elab", "clockvar-sampled-index");
     let source = work.path().join("top.sv");
-    let model = work.path().join("top.vvp");
     let references = references();
     for direction in ["input", "output"] {
         for (binding, selected) in [
@@ -580,14 +509,7 @@ endmodule
                 // even when the drive uses exactly the available dimensions.
                 let verilator_accepts =
                     excess.is_none() && (direction == "input" || binding == "matrix");
-                check_binding(
-                    &program,
-                    excess,
-                    verilator_accepts,
-                    &source,
-                    &model,
-                    &references,
-                );
+                check_binding(&program, excess, verilator_accepts, &source, &references);
             }
         }
     }
@@ -599,7 +521,6 @@ endmodule
 fn a_real_index_of_a_clockvar_or_its_binding_is_reported_at_the_index() {
     let work = Scratch::new("iapyx-elab", "clockvar-real-index");
     let source = work.path().join("top.sv");
-    let model = work.path().join("top.vvp");
     let references = references();
     for (item, statement) in [
         ("input q;", "x = cb.q[1.5];"),
@@ -619,13 +540,12 @@ module top;
 endmodule
 "
         );
-        check_binding(&program, Some("1.5"), false, &source, &model, &references);
+        check_binding(&program, Some("1.5"), false, &source, &references);
         check_binding(
             &program.replace("1.5", "2"),
             None,
             true,
             &source,
-            &model,
             &references,
         );
     }
@@ -636,7 +556,6 @@ fn check_binding(
     excess: Option<&str>,
     verilator_accepts: bool,
     source: &std::path::Path,
-    model: &std::path::Path,
     references: &[(&str, std::path::PathBuf, String)],
 ) {
     let parsed = Language::SystemVerilog.parse(program);
@@ -664,8 +583,7 @@ fn check_binding(
     }
     fs::write(source, program).unwrap();
     for (simulator, _, version) in references {
-        let flags = reference_flags(simulator, Language::SystemVerilog);
-        let (accepted, stderr) = reference_stderr(simulator, &flags, source, model);
+        let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, source);
         if *simulator == "iverilog" {
             assert!(
                 !accepted && stderr.contains("syntax error"),

@@ -116,13 +116,7 @@ fn a_block_label_of_a_subroutine_body_is_read_as_the_references_read_it() {
                     index += 1;
                     fs::write(&path, &source).expect("the source");
                     for (simulator, _, version) in &references {
-                        let flags = reference_flags(simulator, *language);
-                        let (accepted, printed) = reference_stderr(
-                            simulator,
-                            &flags,
-                            &path,
-                            &work.path().join(format!("hidden{index}.vvp")),
-                        );
+                        let (accepted, printed) = read_by(simulator, *language, &path);
                         // Icarus Verilog 13.0 has no syntax for the name of
                         // a typedef where a label stands.
                         let unread = *simulator == "iverilog" && typedef;
@@ -165,13 +159,7 @@ fn a_block_label_of_a_subroutine_body_is_read_as_the_references_read_it() {
             index += 1;
             fs::write(&path, source).expect("the source");
             for (simulator, _, version) in &references {
-                let flags = reference_flags(simulator, *language);
-                let (accepted, printed) = reference_stderr(
-                    simulator,
-                    &flags,
-                    &path,
-                    &work.path().join(format!("twice{index}.vvp")),
-                );
+                let (accepted, printed) = read_by(simulator, *language, &path);
                 let refused = match *simulator {
                     "iverilog" => ICARUS,
                     _ => VERILATOR,

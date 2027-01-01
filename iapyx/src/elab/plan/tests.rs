@@ -3288,7 +3288,7 @@ fn a_defparam_an_expression_and_a_mismatched_value_are_reported_for_these_parame
         ),
         (
             "module top; parameter logic [31:0] r [3:0] = '{1, 2, 3, 4}; parameter logic [31:0] s [0:2] = r; endmodule\n",
-            "top.sv:1:94: error: an array of 4 elements, `[3:0]`, given to an array parameter of 3 elements",
+            "top.sv:1:94: error: an array of type `logic [31:0] $ [3:0]` cannot be assigned to an array parameter of type `logic [31:0] $ [0:2]`",
         ),
         (
             "module top; localparam string s = 2.5; endmodule\n",

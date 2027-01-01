@@ -201,10 +201,8 @@ fn a_randcase_with_no_item_or_a_default_item_is_refused_as_the_references_refuse
     for (name, program) in [("empty", EMPTY), ("default", DEFAULT)] {
         let source = work.path().join(format!("{name}.sv"));
         fs::write(&source, program).expect("the source");
-        for (at, (simulator, _, _)) in references.iter().enumerate() {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let model = work.path().join(format!("{name}{at}.vvp"));
-            let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+        for (simulator, _, _) in references.iter() {
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &source);
             assert!(!accepted, "{simulator} reads `{name}`");
             assert!(
                 stderr.contains("syntax error"),
@@ -262,11 +260,7 @@ fn a_weight_of_another_type_is_refused_where_verilator_reads_a_real() {
     fs::write(&real, REAL).expect("the source");
     fs::write(&string, STRING).expect("the source");
     for (index, (simulator, _, _)) in references.iter().enumerate() {
-        let ran = |source: &Path| {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let model = work.path().join(format!("case{index}.vvp"));
-            reference_stderr(simulator, &flags, source, &model)
-        };
+        let ran = |source: &Path| read_by(simulator, Language::SystemVerilog, source);
         let (accepted, stderr) = ran(&real);
         if *simulator == "verilator" {
             assert!(accepted, "Verilator reads a real weight: {stderr}");
@@ -320,10 +314,8 @@ fn a_randcase_requires_systemverilog_as_the_references_do() {
     let work = Scratch::new("iapyx-elab", "randcase-1364");
     let source = work.path().join("top.v");
     fs::write(&source, PROGRAM).expect("the source");
-    for (index, (simulator, _, _)) in references.iter().enumerate() {
-        let flags = reference_flags(simulator, Language::Verilog2005);
-        let model = work.path().join(format!("case{index}.vvp"));
-        let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+    for (simulator, _, _) in references.iter() {
+        let (accepted, stderr) = read_by(simulator, Language::Verilog2005, &source);
         assert!(!accepted, "{simulator} reads it as 1364-2005");
         assert!(stderr.contains("syntax error"), "{simulator}: {stderr}");
     }

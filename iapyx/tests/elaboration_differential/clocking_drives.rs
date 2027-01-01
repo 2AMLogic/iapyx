@@ -165,9 +165,7 @@ fn drives_and_events_of_a_clocking_block_run_as_verilator_runs_them() {
     fs::write(&source, DRIVE).expect("the source");
     for (index, (simulator, _, version)) in references.iter().enumerate() {
         if *simulator == "iverilog" {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let model = work.path().join(format!("case{index}.vvp"));
-            let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &source);
             assert!(!accepted, "Icarus Verilog {version} reads a clocking block");
             assert!(
                 stderr.contains("syntax error"),
@@ -319,9 +317,7 @@ fn the_rules_of_a_clockvar_are_refused_as_verilator_refuses_them() {
         let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, program).expect("the source");
         for (simulator, _, version) in references.iter() {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let model = work.path().join(format!("case{index}-{simulator}.vvp"));
-            let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &source);
             assert!(!accepted, "{simulator} {version} reads case {index}");
             let expected = if *simulator == "verilator" {
                 refused.verilator
@@ -376,10 +372,8 @@ fn a_disable_of_a_clocking_block_is_read_by_verilator_and_refused_here() {
     let work = Scratch::new("iapyx-elab", "clocking-disable");
     let source = work.path().join("top.sv");
     fs::write(&source, PROGRAM).expect("the source");
-    for (index, (simulator, _, version)) in references.iter().enumerate() {
-        let flags = reference_flags(simulator, Language::SystemVerilog);
-        let model = work.path().join(format!("case{index}.vvp"));
-        let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+    for (simulator, _, version) in references.iter() {
+        let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &source);
         if *simulator == "verilator" {
             assert!(accepted, "{simulator} {version} reads it: {stderr}");
         } else {
