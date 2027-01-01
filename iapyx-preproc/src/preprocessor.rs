@@ -1662,6 +1662,9 @@ impl<'a> Engine<'a> {
         if name == "resetall" && self.design_depth > 0 {
             self.error(origin, "`resetall` is not allowed inside a design element");
         }
+        // Keep trailing trivia up to the next token. A comment that crosses
+        // the line or never closes is handled by end_directive below.
+        cursor.skip_blank();
         self.copy(tick, cursor.pos);
         let lines = self.end_directive(cursor);
         self.emit_newlines(lines, origin);

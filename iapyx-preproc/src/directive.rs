@@ -66,7 +66,7 @@ pub fn is_directive(name: &str) -> bool {
     DIRECTIVES.contains(&name)
 }
 
-fn word<'a>(cursor: &mut Cursor<'a>, allowed: &[&str], what: &str) -> Result<&'a str, String> {
+fn word(cursor: &mut Cursor, allowed: &[&str], what: &str) -> Result<(), String> {
     cursor.skip_blank();
     let found = cursor
         .identifier()
@@ -77,16 +77,7 @@ fn word<'a>(cursor: &mut Cursor<'a>, allowed: &[&str], what: &str) -> Result<&'a
             allowed.join(", ")
         ));
     }
-    Ok(found)
-}
-
-fn nothing(cursor: &mut Cursor) -> Result<Option<String>, String> {
-    cursor.skip_blank();
-    if cursor.at_line_end() {
-        Ok(None)
-    } else {
-        Err("it takes no argument".into())
-    }
+    Ok(())
 }
 
 fn time_unit<'a>(cursor: &mut Cursor<'a>) -> Result<(&'a str, i32), String> {
@@ -120,10 +111,6 @@ fn timescale(cursor: &mut Cursor) -> Result<Option<String>, String> {
         return Err("expected `/` between the unit and the precision".into());
     }
     let (precision_mag, precision) = time_unit(cursor)?;
-    cursor.skip_blank();
-    if !cursor.at_line_end() {
-        return Err("unexpected text after the precision".into());
-    }
     if log10(precision_mag) + precision > log10(unit_mag) + unit {
         return Err("the precision is less precise than the unit".into());
     }
@@ -239,49 +226,31 @@ fn pragma(cursor: &mut Cursor) -> Result<Option<String>, String> {
     }
 }
 
-fn default_decay_time(cursor: &mut Cursor) -> Result<Option<String>, String> {
-    cursor.skip_blank();
-    match cursor.peek() {
-        Some(b) if b.is_ascii_digit() => cursor
-            .number()
-            .map(|_| ())
-            .ok_or_else(|| "bad number".into()),
-        _ => word(cursor, &["infinite"], "`infinite`").map(|_| ()),
-    }?;
-    nothing(cursor)
-}
-
-fn default_trireg_strength(cursor: &mut Cursor) -> Result<Option<String>, String> {
-    cursor.skip_blank();
-    cursor.number().ok_or("expected an integer")?;
-    nothing(cursor)
-}
-
-fn default_nettype(cursor: &mut Cursor) -> Result<Option<String>, String> {
-    word(cursor, DEFAULT_NET_TYPES, "a net type")?;
-    nothing(cursor)
-}
-
-fn unconnected_drive(cursor: &mut Cursor) -> Result<Option<String>, String> {
-    word(cursor, &["pull0", "pull1"], "`pull0` or `pull1`")?;
-    nothing(cursor)
-}
-
 /// Checks a directive the preprocessor passes through, reading it from the
-/// cursor, which sits after the directive's name. The cursor stops after the
-/// directive. The result is a warning to report for a well-formed directive
+/// cursor, which sits after the directive's name. Except for a pragma the
+/// cursor stops at the last operand, leaving even same-line source to the
+/// normal scanner. The result is a warning for a well-formed directive
 /// this preprocessor cannot honour, or an error saying what is malformed.
 pub fn check(name: &str, cursor: &mut Cursor) -> Result<Option<String>, String> {
     match name {
-        "timescale" => timescale(cursor),
-        "begin_keywords" => begin_keywords(cursor),
-        "pragma" => pragma(cursor),
-        "default_decay_time" => default_decay_time(cursor),
-        "default_trireg_strength" => default_trireg_strength(cursor),
-        "default_nettype" => default_nettype(cursor),
-        "unconnected_drive" => unconnected_drive(cursor),
-        _ => nothing(cursor),
+        "timescale" => return timescale(cursor),
+        "begin_keywords" => return begin_keywords(cursor),
+        "pragma" => return pragma(cursor),
+        "default_decay_time" => {
+            cursor.skip_blank();
+            if cursor.number().is_none() {
+                word(cursor, &["infinite"], "`infinite`")?;
+            }
+        }
+        "default_trireg_strength" => {
+            cursor.skip_blank();
+            cursor.number().ok_or("expected an integer")?;
+        }
+        "default_nettype" => word(cursor, DEFAULT_NET_TYPES, "a net type")?,
+        "unconnected_drive" => word(cursor, &["pull0", "pull1"], "`pull0` or `pull1`")?,
+        _ => {}
     }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -304,16 +273,36 @@ mod tests {
         assert!(check("timescale", " 1 ns / 100 ns").is_err());
         assert_eq!(check("timescale", " 1 s / 1 ms"), Ok(None));
         assert!(check("timescale", " 1ns").is_err());
-        assert!(check("timescale", " 1 ns / 1 ps extra").is_err());
     }
 
     #[test]
-    fn the_directives_without_arguments_take_none() {
+    fn a_complete_directive_leaves_the_following_source_unread() {
+        for (name, operand, rest) in [
+            ("timescale", " 1 ns / 1 ps", " extra"),
+            ("celldefine", "", " /* x */ pull0"),
+            ("nounconnected_drive", "", " pull0"),
+            ("unconnected_drive", " pull1", " `define M"),
+            ("default_nettype", " none", "`resetall"),
+            ("begin_keywords", " \"1364-2005\"", " module m;"),
+            ("default_decay_time", " infinite", " bogus"),
+            ("default_trireg_strength", " 36", " `ifdef M"),
+        ] {
+            let text = format!("{operand}{rest}");
+            let mut cursor = Cursor::new(&text, 0);
+            assert_eq!(
+                crate::directive::check(name, &mut cursor),
+                Ok(None),
+                "{name}"
+            );
+            assert_eq!(&text[cursor.pos..], rest, "{name}");
+        }
+    }
+
+    #[test]
+    fn directive_operands_are_checked() {
         assert_eq!(check("celldefine", ""), Ok(None));
         assert_eq!(check("celldefine", " // comment\n"), Ok(None));
         assert_eq!(check("celldefine", " /* a\nb */ module m;"), Ok(None));
-        assert!(check("celldefine", " /* x */ pull0").is_err());
-        assert!(check("nounconnected_drive", " pull0").is_err());
         assert!(check("unconnected_drive", " pull2").is_err());
         assert_eq!(check("unconnected_drive", " pull1"), Ok(None));
         assert!(check("default_nettype", " bogus").is_err());
