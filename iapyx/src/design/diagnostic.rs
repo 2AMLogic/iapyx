@@ -29,7 +29,8 @@ impl fmt::Display for Severity {
 /// Why a diagnostic was reported, as a token a tool can match on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Code {
-    /// A parser diagnostic or a malformed compiler directive.
+    /// A parser diagnostic, or a compiler directive that is malformed or
+    /// written where it cannot be used.
     Syntax,
     /// A construct elaboration does not read yet.
     Unsupported,

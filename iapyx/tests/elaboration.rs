@@ -2188,6 +2188,98 @@ fn invalid_default_nettypes_leave_the_previous_type_in_force() {
     }
 }
 
+/// `default_nettype` can be used only outside of a module definition (IEEE
+/// 1364-2005 §19.2) and of a design element (IEEE 1800-2017 §22.8). One
+/// inside a module is reported at the directive, and the type before it
+/// stays in force there and in the modules after it.
+#[test]
+fn a_default_nettype_inside_a_module_is_reported_and_changes_nothing() {
+    let text = concat!(
+        "`default_nettype tri\n",
+        "module a;\n",
+        "  `default_nettype none\n",
+        "  assign x = 1;\n",
+        "endmodule\n",
+        "module b; assign y = 1; endmodule\n",
+        "module c; wire w; `default_nettype wand\n",
+        "endmodule `default_nettype wor\n",
+        "module d; assign z = 1; endmodule\n",
+    );
+    for (found, file) in [(plain(text), "top.v"), (systemverilog(text), "top.sv")] {
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [
+                format!("{file}:3:3: `default_nettype` is not allowed inside the module `a`"),
+                format!("{file}:7:19: `default_nettype` is not allowed inside the module `c`"),
+            ]
+        );
+        assert!(found
+            .diagnostics
+            .iter()
+            .all(|d| d.code == Code::Syntax && d.section == Some(Section::ImplicitNets)));
+        for (path, net) in [
+            ("a.x", NetType::Tri),
+            ("b.y", NetType::Tri),
+            ("d.z", NetType::Wor),
+        ] {
+            assert_eq!(
+                found.design.object(object(&found, path)).kind,
+                ObjKind::Net(net),
+                "{file}: {path}"
+            );
+        }
+    }
+}
+
+/// A header the parser could not read names no module. The directive
+/// inside the module is reported all the same, beside the syntax error.
+#[test]
+fn a_default_nettype_inside_a_module_without_a_name_is_reported() {
+    for (text, element) in [
+        ("module ;\n`default_nettype none\nendmodule\n", "a module"),
+        (
+            "package ;\n`default_nettype none\nendpackage\n",
+            "a package",
+        ),
+    ] {
+        let found = systemverilog(text);
+        let expected = format!("top.sv:2:1: `default_nettype` is not allowed inside {element}");
+        assert!(
+            problems(&found, Severity::Error).contains(&expected),
+            "{}",
+            found.render()
+        );
+    }
+}
+
+/// A primitive is a design element of IEEE 1800-2017 (§3.2), which keeps
+/// `default_nettype` outside of each (§22.8). IEEE 1364-2005 §19.2 names
+/// the module definition alone, so a Verilog-2005 file reads the directive
+/// inside a primitive, from where it stands.
+#[test]
+fn a_default_nettype_inside_a_primitive_is_reported_in_systemverilog_alone() {
+    let text = concat!(
+        "primitive inv(o, i); output o; input i;\n",
+        "`default_nettype none\n",
+        "table 0 : 1; 1 : 0; endtable\n",
+        "endprimitive\n",
+        "module top; assign x = 1; endmodule\n",
+    );
+    assert_eq!(
+        problems(&plain(text), Severity::Error),
+        ["top.v:5:20: `x` is not declared, and `default_nettype none` forbids an implicit net"]
+    );
+    let found = systemverilog(text);
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:2:1: `default_nettype` is not allowed inside the primitive `inv`"]
+    );
+    assert_eq!(
+        found.design.object(object(&found, "top.x")).kind,
+        ObjKind::Net(NetType::Wire)
+    );
+}
+
 #[test]
 fn timeunit_and_timeprecision_override_the_directive() {
     let found = systemverilog(concat!(

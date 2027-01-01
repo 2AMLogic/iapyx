@@ -271,7 +271,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
 - **Implicit nets.** A name nothing declares in a port expression or on
   the left of a continuous assignment is declared a scalar net of the
   `` `default_nettype `` in force there (IEEE 1364-2005 clause 3; IEEE
-  1800 §6.10); after `` `default_nettype none `` it is an error.
+  1800 §6.10); after `` `default_nettype none `` it is an error. The
+  directive can be used only outside of design elements (IEEE 1800
+  §22.8), and of module definitions in Verilog-2005 (IEEE 1364-2005
+  §19.2): one written inside is an error at the directive, and the type
+  in force before it stays in force.
 - **Literals.** An integer literal's bits, width and signedness are read
   from its size, base and digits (IEEE 1364-2005 §2.5): a sized literal is
   extended with zeros, or with `x` or `z` when its leftmost digit is one

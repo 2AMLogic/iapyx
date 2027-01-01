@@ -445,6 +445,9 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_coverage.rs::implicit_nets`
 - `tests/elaboration.rs::implicit_nets_are_declared_where_a_connection_or_an_assignment_needs_one`
 - `tests/elaboration.rs::timescale_and_default_nettype_apply_from_where_they_stand`
+- `tests/elaboration.rs::a_default_nettype_inside_a_module_is_reported_and_changes_nothing`
+- `tests/elaboration.rs::a_default_nettype_inside_a_module_without_a_name_is_reported`
+- `tests/elaboration.rs::a_default_nettype_inside_a_primitive_is_reported_in_systemverilog_alone`
 
 ### Modules, instances and the top-level modules
 

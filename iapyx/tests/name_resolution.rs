@@ -17679,6 +17679,285 @@ fn default_nettype_reaches_the_files_after_it() {
     clean(&read(&[top, none]));
 }
 
+/// `default_nettype` "can be used only outside of design elements" (IEEE
+/// 1800-2017 §22.8): a module, an interface, a program, a package, a
+/// checker, a primitive and a configuration (§3.2). One written in any of
+/// them is reported where it stands, with the element that holds it.
+#[test]
+fn default_nettype_inside_a_design_element_is_reported() {
+    for (program, element) in [
+        (
+            "module top;\n`default_nettype wire\nendmodule\n",
+            "the module `top`",
+        ),
+        (
+            "macromodule top;\n`default_nettype none\nendmodule\n",
+            "the module `top`",
+        ),
+        (
+            "interface bus;\n`default_nettype tri\nendinterface\n",
+            "the interface `bus`",
+        ),
+        (
+            "program pg;\n`default_nettype none\nendprogram\n",
+            "the program `pg`",
+        ),
+        (
+            "package pk;\n`default_nettype none\nendpackage\n",
+            "the package `pk`",
+        ),
+        (
+            "checker ck;\n`default_nettype none\nendchecker\n",
+            "the checker `ck`",
+        ),
+        (
+            concat!(
+                "primitive inv(output o, input i);\n`default_nettype none\n",
+                "table 0 : 1; 1 : 0; endtable\nendprimitive\n",
+            ),
+            "the primitive `inv`",
+        ),
+        (
+            "module top; endmodule\nconfig cfg;\n`default_nettype none\ndesign top;\nendconfig\n",
+            "the configuration `cfg`",
+        ),
+        (
+            "module \\top ;\n`default_nettype none\nendmodule\n",
+            "the module `top`",
+        ),
+        (
+            "module \\a+b ;\n`default_nettype none\nendmodule\n",
+            "the module `\\a+b`",
+        ),
+    ] {
+        let line = program
+            .lines()
+            .position(|line| line.starts_with('`'))
+            .unwrap()
+            + 1;
+        assert_eq!(
+            rendered(&resolve(program)),
+            [format!(
+                "t.sv:{line}:1: error: `default_nettype` is not allowed inside {element}"
+            )],
+            "{program}"
+        );
+    }
+}
+
+/// The element is the whole declaration, from its header to the keyword
+/// that closes it: a directive in the header, in a generate block, in a
+/// subprogram, in a class of the element and before `endmodule` is inside
+/// it, and a checker declared in a module holds its own (§22.8, §17.2).
+#[test]
+fn default_nettype_is_inside_an_element_wherever_the_element_holds_it() {
+    for (program, element) in [
+        (
+            "module top\n`default_nettype none\n(input wire a); endmodule\n",
+            "module `top`",
+        ),
+        (
+            "module top #(\n`default_nettype none\nparameter P = 1) (); endmodule\n",
+            "module `top`",
+        ),
+        (
+            "module top;\nif (1) begin : g\n`default_nettype none\nend endmodule\n",
+            "module `top`",
+        ),
+        (
+            concat!(
+                "module top;\nfunction int f(int a);\n`default_nettype none\n",
+                "return a; endfunction endmodule\n",
+            ),
+            "module `top`",
+        ),
+        (
+            "package pk;\nclass C;\n`default_nettype none\nendclass endpackage\n",
+            "package `pk`",
+        ),
+        (
+            "module top; wire x;\n`default_nettype none\nendmodule\n",
+            "module `top`",
+        ),
+        (
+            "module top; wire x; `default_nettype none\nendmodule\n",
+            "module `top`",
+        ),
+        (
+            "module top;\nchecker ck;\n`default_nettype none\nendchecker endmodule\n",
+            "checker `ck`",
+        ),
+        (
+            "module top; checker ck; endchecker\n`default_nettype none\nendmodule\n",
+            "module `top`",
+        ),
+        (
+            "module top; endmodule\n`default_nettype none\n: top\n",
+            "module `top`",
+        ),
+        (
+            "(* keep *)\n`default_nettype none\nmodule top; endmodule\n",
+            "module `top`",
+        ),
+    ] {
+        let found = rendered(&resolve(program));
+        assert_eq!(found.len(), 1, "{program}: {found:?}");
+        let at = program.find('`').unwrap();
+        let line = program[..at].matches('\n').count() + 1;
+        let column = at - program[..at].rfind('\n').map_or(0, |end| end + 1) + 1;
+        let at = format!("t.sv:{line}:{column}: error:");
+        assert_eq!(
+            found[0],
+            format!("{at} `default_nettype` is not allowed inside the {element}"),
+            "{program}"
+        );
+    }
+}
+
+/// A directive before the keyword of an element, after the keyword that
+/// closes it or after its label, on the same line or not, is outside the
+/// element. So is one in a class, a function or a task of the compilation
+/// unit, none of which is a design element (§3.2). Each is in effect from
+/// where it stands (§22.8).
+#[test]
+fn default_nettype_outside_a_design_element_is_in_effect() {
+    let refused = "`x` is not declared, and `default_nettype none` forbids an implicit net";
+    let top = "module top; assign x = 1; endmodule\n";
+    for before in [
+        "`default_nettype none\n",
+        "`default_nettype none ",
+        "module a; endmodule `default_nettype none\n",
+        "module a; endmodule\n`default_nettype none\n",
+        "module a; endmodule : a `default_nettype none\n",
+        "package pk; endpackage : pk\n`default_nettype none\n",
+        "class C;\n`default_nettype none\nendclass\n",
+        "function int f(int a);\n`default_nettype none\nreturn a; endfunction\n",
+        "task t;\n`default_nettype none\nendtask\n",
+        "`default_nettype none\n(* keep *) ",
+    ] {
+        one_error(&resolve(&format!("{before}{top}")), &[refused]);
+    }
+    for after in [
+        "`default_nettype none\n",
+        " `default_nettype none",
+        "\n`default_nettype none // strict\n",
+    ] {
+        clean(&resolve(&format!("{}{after}", top.trim_end())));
+    }
+}
+
+/// A directive inside a design element is reported and changes nothing:
+/// the default before it stays in effect in the element, in the elements
+/// after it and in the files after its own (§22.8).
+#[test]
+fn default_nettype_inside_a_design_element_leaves_the_default_in_effect() {
+    let misplaced = "`default_nettype` is not allowed inside the module `top`";
+    let refused = "`x` is not declared, and `default_nettype none` forbids an implicit net";
+    // `none` inside the module forbids nothing, there or afterwards.
+    let design = resolve(concat!(
+        "module top;\n`default_nettype none\nassign x = 1; endmodule\n",
+        "module later; assign y = 1; endmodule\n",
+    ));
+    reports(&design, &[&format!("t.sv:2:1: error: {misplaced}")]);
+    for (element, name) in [("top", "x"), ("later", "y")] {
+        let symbol = design.symbols_of(body(&design, element))[name];
+        assert_eq!(design.symbol(symbol).net_type, Some(NetType::Wire));
+    }
+    // `wire` inside the module does not lift the `none` before it.
+    let design = resolve(
+        "`default_nettype none\nmodule top;\n`default_nettype wire\nassign x = 1; endmodule\n",
+    );
+    reports(
+        &design,
+        &[
+            &format!("t.sv:3:1: error: {misplaced}"),
+            &format!("t.sv:4:8: error: {refused}"),
+        ],
+    );
+    assert!(!design.symbols_of(body(&design, "top")).contains_key("x"));
+    // The type before the element is the type of its implicit nets.
+    let design = resolve(
+        "`default_nettype tri0\nmodule top;\n`default_nettype wand\nassign x = 1; endmodule\n",
+    );
+    reports(&design, &[misplaced]);
+    let symbol = design.symbols_of(body(&design, "top"))["x"];
+    assert_eq!(design.symbol(symbol).net_type, Some(NetType::Tri0));
+    // The files after its own read the default it did not change.
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog(
+            "first.sv",
+            "module top;\n`default_nettype none\nendmodule\n",
+        ),
+        SourceFile::systemverilog("second.sv", "module second; assign x = 1; endmodule\n"),
+    ]);
+    reports(&design, &[&format!("first.sv:2:1: error: {misplaced}")]);
+    assert!(design.symbols_of(body(&design, "second")).contains_key("x"));
+}
+
+/// A directive whose operand is missing or no default net type is reported
+/// for its operand alone, inside a design element as outside one, as the
+/// preprocessor reports it (§22.8).
+#[test]
+fn default_nettype_with_a_bad_operand_inside_a_design_element_is_reported_once() {
+    for (directive, error) in [
+        (
+            "`default_nettype bogus",
+            "`default_nettype bogus` names no net type",
+        ),
+        ("`default_nettype", "`default_nettype` names no net type"),
+        (
+            "`default_nettype supply0",
+            "`supply0` is not a valid default net type",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "module top;\n{directive}\nassign x = 1; endmodule\n"
+        ));
+        assert_eq!(rendered(&design), [format!("t.sv:2:1: error: {error}")]);
+        assert!(design.symbols_of(body(&design, "top")).contains_key("x"));
+    }
+}
+
+/// IEEE 1364-2005 §19.2 keeps `default_nettype` "outside of module
+/// definitions" and names no other description, so in a Verilog-2005 file
+/// one inside a module is reported, and one inside a primitive or a
+/// configuration is in effect from where it stands.
+#[test]
+fn default_nettype_in_verilog_2005_is_kept_outside_module_definitions() {
+    let read = |text: &str| Design::resolve(vec![SourceFile::verilog2005("t.v", text)]);
+    for keyword in ["module", "macromodule"] {
+        let design = read(&format!(
+            "{keyword} top;\n`default_nettype none\nassign x = 1; endmodule\n"
+        ));
+        assert_eq!(
+            rendered(&design),
+            ["t.v:2:1: error: `default_nettype` is not allowed inside the module `top`"]
+        );
+        assert!(design.symbols_of(body(&design, "top")).contains_key("x"));
+    }
+    let refused = "`x` is not declared, and `default_nettype none` forbids an implicit net";
+    for (before, line) in [
+        (
+            concat!(
+                "primitive inv(o, i); output o; input i;\n`default_nettype none\n",
+                "table 0 : 1; 1 : 0; endtable\nendprimitive\n",
+            ),
+            5,
+        ),
+        (
+            "config cfg;\n`default_nettype none\ndesign top;\nendconfig\n",
+            5,
+        ),
+    ] {
+        let design = read(&format!("{before}module top; assign x = 1; endmodule\n"));
+        assert_eq!(
+            rendered(&design),
+            [format!("t.v:{line}:20: error: {refused}")],
+            "{before}"
+        );
+    }
+}
+
 /// A checker instance in procedural code declares no implicit net for the
 /// names of its connections (§6.10, §17.3), with a `begin` around it or
 /// not; a static one does.
