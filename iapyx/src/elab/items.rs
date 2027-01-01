@@ -384,6 +384,9 @@ impl Elaborator<'_> {
     fn driven_actual(&mut self, ctx: Ctx, expr: ExprId, port_name: Option<&str>) -> Option<ExprId> {
         if self.check_writable_target(expr) {
             if self.is_lvalue(expr) {
+                // The operands are those of a concatenation that is
+                // assigned to (IEEE 1800 §11.4.12, §23.3.3).
+                self.check_concatenation_target(ctx, expr);
                 return Some(expr);
             }
             let text = self.design().expr_text(expr);
