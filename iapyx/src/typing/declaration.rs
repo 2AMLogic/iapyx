@@ -22,7 +22,7 @@ use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
     checked_repeat, checked_total, Context, Evaluated, Evaluator, Unwrapped, SELF,
 };
-use crate::typing::expr::{index_number, Index};
+use crate::typing::expr::{index_number, undetermined_parameter_read, Index};
 use crate::typing::literal::{self, MAX_WIDTH};
 use crate::typing::operators::operator_name;
 use crate::typing::scope::{identifier_key, Binding, FunctionReturnTypes, MapScope, Resolver};
@@ -47,8 +47,8 @@ struct TypeParts {
     /// A struct, a union or an enum written in place, or the type of a
     /// `DATA_TYPE` node.
     record: Option<DataType>,
-    /// A type named by a path.
-    named: Option<Vec<String>>,
+    /// Keep the position of a type name for source-order checks.
+    named: Option<SyntaxNode>,
 }
 
 impl TypeParts {
@@ -438,9 +438,9 @@ impl Evaluator<'_> {
         let is_size = match &size {
             SyntaxElement::Node(node) if node.kind() == SyntaxKind::TYPE_EXPR => false,
             SyntaxElement::Node(node) if node.kind() == SyntaxKind::PATH_EXPR => {
-                let path = path_of(node);
-                let path: Vec<&str> = path.iter().map(String::as_str).collect();
-                !matches!(self.scope.lookup_type(&path), Some(Binding::Type(_)))
+                // An invalid type reference is reported by named_type.
+                // Do not evaluate a later typedef to classify the cast.
+                !matches!(self.type_binding(node), Ok(Some(Binding::Type(_))) | Err(_))
             }
             SyntaxElement::Node(node) => ast::is_expr(node),
             SyntaxElement::Token(token) => matches!(
@@ -561,7 +561,7 @@ impl Evaluator<'_> {
                 TypeStep::More
             }
             SyntaxKind::PATH_EXPR => {
-                parts.named = Some(path_of(child));
+                parts.named = Some(child.clone());
                 TypeStep::More
             }
             SyntaxKind::TYPE_EXPR => {
@@ -926,24 +926,44 @@ impl Evaluator<'_> {
         }
     }
 
-    /// A named type resolved through the scope; a name the scope does not
-    /// know is an error here.
-    fn named_type(&mut self, path: &[String], range: TextRange) -> DataType {
+    /// A possible type name, including a cast target or pattern key.
+    /// Check source order before a lazy resolver evaluates the declaration.
+    pub(super) fn type_binding(&self, node: &SyntaxNode) -> Result<Option<Binding>, String> {
+        let path = path_of(node);
         let names: Vec<&str> = path.iter().map(String::as_str).collect();
-        match self.scope.lookup(&names) {
-            Some(Binding::Type(ty)) => ty,
-            Some(_) => {
-                self.error(range, format!("`{}` is not a type", path.join("::")))
-                    .ty
+        if let [name] = names.as_slice() {
+            if let Some(message) = self.scope.reference_error(name, node.text_range()) {
+                // An untyped parameter port is a value. Its expression
+                // reader tracks all undetermined reads, including those
+                // in the value paired with an assignment pattern index.
+                if message == undetermined_parameter_read(name) {
+                    return Ok(None);
+                }
+                return Err(message);
             }
-            None if path.len() > 1 => {
-                // A type in another scope, `pkg::T`: name resolution's.
-                self.unsupported(range, "a type in another scope").ty
-            }
-            None => {
+        }
+        Ok(self.scope.lookup_type(&names))
+    }
+
+    /// A named type resolved through the scope.
+    fn named_type(&mut self, node: &SyntaxNode, range: TextRange) -> DataType {
+        match self.type_binding(node) {
+            Err(message) => self.error(node.text_range(), message).ty,
+            Ok(Some(Binding::Type(ty))) => ty,
+            Ok(Some(_)) => {
                 self.error(
                     range,
-                    format!("`{}` is not a type this scope knows", path[0]),
+                    format!("`{}` is not a type", path_of(node).join("::")),
+                )
+                .ty
+            }
+            Ok(None) if node.child_nodes(SyntaxKind::PATH_NAME).nth(1).is_some() => {
+                self.unsupported(range, "a type in another scope").ty
+            }
+            Ok(None) => {
+                self.error(
+                    range,
+                    format!("`{}` is not a type this scope knows", node.text()),
                 )
                 .ty
             }
@@ -1088,10 +1108,9 @@ impl Evaluator<'_> {
             return None;
         };
         let path = iapyx_syntax::ast::PathExpr::cast(inner)?;
-        let segments: Vec<String> = path.segments().collect();
-        let names: Vec<&str> = segments.iter().map(String::as_str).collect();
-        match self.scope.lookup(&names) {
-            Some(Binding::Type(ty)) => Some(self.referenced_named_type(ty, &path)),
+        match self.type_binding(path.syntax()) {
+            Ok(Some(Binding::Type(ty))) => Some(self.referenced_named_type(ty, &path)),
+            // A bad reference will be diagnosed when read as a size.
             _ => None,
         }
     }

@@ -603,6 +603,18 @@ impl Plan {
                                 );
                             }
                         }
+                        // A typedef names its type in each instance, as a
+                        // localparam type does (IEEE 1800-2017 §6.18).
+                        ast::GenerateKind::Item(Item::Typedef(decl)) => {
+                            if let Some(declared) = param::collect_typedef(&decl) {
+                                push_param(
+                                    &mut design.diagnostics,
+                                    &mut definition,
+                                    declared,
+                                    file,
+                                );
+                            }
+                        }
                         // A specparam is read in the body of a module (IEEE
                         // 1364-2005 §3.12; IEEE 1800 §6.20.5). In an
                         // interface or a program it is an error of the
@@ -787,16 +799,23 @@ fn push_param(
     declared: Declared,
     file: usize,
 ) {
-    if definition
+    if let Some(existing) = definition
         .params
         .iter()
-        .any(|existing| existing.name == declared.name)
+        .find(|existing| existing.name == declared.name)
     {
+        // A typedef and a parameter share the names of the scope (IEEE
+        // 1800-2017 §3.13).
+        let what = if declared.typedef || existing.typedef {
+            "name"
+        } else {
+            "parameter"
+        };
         diagnostics.push(Diagnostic::error(
             Code::Parameter,
-            loc(file, declared.decl.text_range()),
+            loc(file, param::declared_at(&declared).text_range()),
             format!(
-                "the parameter `{}` is declared twice in `{}`",
+                "the {what} `{}` is declared twice in `{}`",
                 declared.name, definition.name
             ),
         ));

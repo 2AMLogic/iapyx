@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use iapyx_syntax::ast::{self, AstNode, ModuleDecl, UnpackedDimension};
 use iapyx_syntax::SyntaxElement::{Node, Token};
 use iapyx_syntax::SyntaxKind::*;
-use iapyx_syntax::SyntaxNode;
+use iapyx_syntax::{SyntaxNode, TextRange};
 
 use super::plan::param::{Expressions, Read};
 use super::plan::{param, Value};
@@ -978,13 +978,11 @@ impl Elaborator<'_> {
             };
             self.unsupported(Section::AggregateTypes, loc, what);
         }
-        // A type named with one identifier is the type of a type parameter
-        // of the scope, when the scope declares one of that name (IEEE 1800
-        // §6.20.3); any other named type is reported below.
+        // A single identifier can name a type parameter or a typedef.
         if let Some(ty) = scan
             .type_name
             .as_ref()
-            .and_then(|named| self.type_parameter_type(ctx, named, scan.signing, loc))
+            .and_then(|named| self.named_type(ctx, named, scan.signing, loc))
         {
             return View {
                 net,
@@ -1048,9 +1046,10 @@ impl Elaborator<'_> {
         }
     }
 
-    /// The type of the type parameter a declaration's data type names, when
-    /// it names one. A range or a signing written after the name is not read.
-    fn type_parameter_type(
+    /// The type of the type parameter or of the typedef a declaration's
+    /// data type names, when it names one (IEEE 1800-2017 §6.18, §6.20.3).
+    /// A range or a signing written after the name is not read.
+    fn named_type(
         &mut self,
         ctx: Ctx,
         named: &SyntaxNode,
@@ -1058,12 +1057,29 @@ impl Elaborator<'_> {
         loc: Loc,
     ) -> Option<TypeId> {
         let path = named.child_node(PATH_EXPR)?;
-        let id = self.lookup(ctx, path.child_text(PATH_NAME)?)?;
-        let ty = match &self.design().object(id).kind {
-            ObjKind::Param {
-                value: Some(Const::Type(ty)),
-                ..
-            } => *ty,
+        let name = super::expr::simple_name(&path)?;
+        let at = self.loc(&path);
+        let ty = match self.visible_declaration(ctx, name, at).0? {
+            LexicalDeclaration::Object(id) => {
+                let object = self.design().object(id);
+                match &object.kind {
+                    ObjKind::Param {
+                        value: Some(Const::Type(ty)),
+                        ..
+                    } => *ty,
+                    // A failed type parameter already has a diagnostic at
+                    // its definition. Carry that error through its uses.
+                    ObjKind::Param { value: None, .. }
+                        if self.design().r#type(object.ty).is_error() =>
+                    {
+                        return Some(object.ty)
+                    }
+                    _ => return None,
+                }
+            }
+            LexicalDeclaration::NonValue(super::NonValueName::Typedef {
+                read: Some(binding),
+            }) => self.typedef_type(name, binding, at),
             _ => return None,
         };
         if named.child_nodes(DIMENSION).next().is_some() || signing.is_some() {
@@ -1569,15 +1585,81 @@ fn scalar(value: &Const) -> Value {
 }
 
 impl Elaborator<'_> {
-    /// Keep the name of an unread typedef in its scope. A cast of the form
-    /// `T'(x)` needs to distinguish a type name from a constant size.
-    pub(super) fn declare_typedef_name(&mut self, ctx: Ctx, decl: &ast::TypedefDecl) {
-        if let Some(name) = decl.name() {
-            self.non_value_names.entry(ctx.scope).or_default().insert(
-                identifier_key(name).to_owned(),
-                super::NonValueName::Typedef,
-            );
+    /// A typedef in the plan holds its resolved type. Keep unsupported
+    /// names too, so a cast can distinguish a type from a constant size.
+    pub(super) fn declare_typedef_name(
+        &mut self,
+        ctx: Ctx,
+        decl: &ast::TypedefDecl,
+        ty: Option<TypeId>,
+    ) {
+        let Some(name) = decl.name() else {
+            return;
+        };
+        let loc = self.name_loc(decl.syntax());
+        let own = decl
+            .syntax()
+            .child_node(NAME)
+            .map_or_else(|| decl.syntax().text_range(), |name| name.text_range());
+        if ty.is_some() && self.typedef_name_is_taken(ctx, name, loc, own) {
+            return;
         }
+        self.non_value_names.entry(ctx.scope).or_default().insert(
+            identifier_key(name).to_owned(),
+            super::NonValueName::Typedef {
+                read: ty.map(|ty| (loc, ty)),
+            },
+        );
+    }
+
+    /// Whether the scope already declares the name of a typedef written at
+    /// `loc`: a typedef shares the names of its scope with the objects, the
+    /// blocks, the instances and the subroutines of it (IEEE 1800-2017
+    /// §3.13). The name is declared twice, at the later of the two with a
+    /// note at the earlier. A parameter and another typedef of the name are
+    /// the plan's to report, where it holds the first of the two.
+    fn typedef_name_is_taken(&mut self, ctx: Ctx, name: &str, loc: Loc, own: TextRange) -> bool {
+        if let Some(previous) = self.design().lookup(ctx.scope, name) {
+            let previous = self.design().object(previous);
+            if !matches!(previous.kind, ObjKind::Param { .. }) {
+                let (later, first) = super::subroutine::later_of(loc, previous.loc);
+                self.duplicate_object(name, later, first);
+            }
+            return true;
+        }
+        let taken = self
+            .non_value_names
+            .get(&ctx.scope)
+            .and_then(|names| names.get(identifier_key(name)))
+            .copied();
+        let previous = match taken {
+            None => return false,
+            Some(super::NonValueName::Typedef { .. }) => return true,
+            Some(
+                super::NonValueName::Block(previous) | super::NonValueName::Clocking(previous),
+            ) => Some(previous),
+            Some(super::NonValueName::Subroutine(previous)) => {
+                Some(self.design().subroutine(previous).loc)
+            }
+            // A generate block, an instance or a genvar the plan names.
+            Some(_) => self.hierarchy.scopes[ctx.plan_scope]
+                .other_declaration_than(name, Some(own))
+                .map(|declared| self.loc(&declared)),
+        };
+        let (later, first) = previous.map_or((loc, loc), |previous| {
+            super::subroutine::later_of(loc, previous)
+        });
+        self.duplicate_object(name, later, first);
+        true
+    }
+
+    /// Check the order of the very declaration that supplied the type.
+    fn typedef_type(&mut self, name: &str, (declared, ty): (Loc, TypeId), at: Loc) -> TypeId {
+        if let Some(message) = param::typedef_order_error(name, declared, at) {
+            self.report(param::early_typedef(at, message));
+            return self.builder.add_type(Type::ERROR);
+        }
+        ty
     }
 
     /// Hands `read` the site of a procedural expression standing at `loc`:
@@ -1627,9 +1709,11 @@ impl Elaborator<'_> {
                     }
                 })
             }
-            // A task or a function is the plan's to declare, with its body.
-            LexicalDeclaration::NonValue(super::NonValueName::Subroutine(_)) => None,
-            LexicalDeclaration::NonValue(super::NonValueName::Typedef) => {
+            // The plan resolves these at the position of the actual name.
+            LexicalDeclaration::NonValue(
+                super::NonValueName::Subroutine(_) | super::NonValueName::Typedef { read: Some(_) },
+            ) => None,
+            LexicalDeclaration::NonValue(super::NonValueName::Typedef { read: None }) => {
                 Some(super::plan::Declaration::Typedef)
             }
             LexicalDeclaration::NonValue(kind) => Some(super::plan::Declaration::NoValue(
@@ -1684,7 +1768,7 @@ impl RangeConstants<'_, '_> {
             // constant function declares twice waits until every scope is
             // lowered; any other error of the language is the range's, the
             // port's or the parameter's.
-            if diagnostic.code == Code::Unsupported {
+            if matches!(diagnostic.code, Code::Unsupported | Code::Undeclared) {
                 self.elaborator.hierarchy_diagnostic(diagnostic);
                 continue;
             }
@@ -1763,11 +1847,19 @@ impl Expressions for RangeConstants<'_, '_> {
         self.record(result)
     }
 
-    /// The value a parameter or a loop index of this scope denotes, when the
-    /// name is one; reports nothing.
-    fn lookup(&mut self, name: &str) -> Option<Value> {
+    fn lookup_at(&mut self, name: &str, at: &SyntaxNode) -> Option<Value> {
         self.typed(|site| {
-            super::plan::lookup_resolved(self.elaborator.hierarchy, self.ctx.plan_scope, name, site)
+            super::plan::lookup_resolved(
+                self.elaborator.hierarchy,
+                self.ctx.plan_scope,
+                name,
+                at,
+                site,
+            )
+        })
+        .unwrap_or_else(|diagnostic| {
+            self.elaborator.report(diagnostic);
+            Some(Value::Error)
         })
     }
 
@@ -1790,5 +1882,10 @@ impl Expressions for RangeConstants<'_, '_> {
         }
         self.elaborator
             .unsupported(Section::Typing, self.elaborator.loc(node), what);
+    }
+
+    fn unsupported_typedef(&mut self, node: &SyntaxNode, what: &str) {
+        self.elaborator
+            .unsupported(Section::AggregateTypes, self.elaborator.loc(node), what);
     }
 }

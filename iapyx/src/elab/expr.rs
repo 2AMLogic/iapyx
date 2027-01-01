@@ -823,17 +823,20 @@ impl Elaborator<'_> {
                 self.unsupported(Section::SvExpressions, arg_loc, "a named argument");
             }
             let written = arg.expr();
-            if name == "typename"
+            let written_type = name == "typename"
                 && (arg.syntax().child_node(DATA_TYPE).is_some()
-                    || matches!(written, Some(Written::Node(ast::ExprKind::Type(_)))))
+                    || matches!(written, Some(Written::Node(ast::ExprKind::Type(_)))));
+            if written_type
+                || (args.is_empty()
+                    && queries_type(name)
+                    && self.names_typedef(ctx, written.as_ref()))
             {
-                args.push(self.query_type_argument(ctx, &arg));
+                args.push(self.query_type_argument(ctx, name, &arg));
                 continue;
             }
             match written {
                 Some(written) => {
-                    let position = args.len();
-                    args.push(self.system_call_argument(ctx, name, &written, position));
+                    args.push(self.system_call_argument(ctx, name, &written, args.len()));
                 }
                 None => {
                     self.unsupported(Section::SvExpressions, arg_loc, "an argument");
@@ -849,14 +852,36 @@ impl Elaborator<'_> {
         args
     }
 
-    /// Keep the written type of a `$typename` operand in the design after
-    /// instance specialization (§20.6.1), just as for a type parameter.
-    fn query_type_argument(&mut self, ctx: Ctx, arg: &ast::Arg) -> ExprId {
+    /// A path such as `t[2:0]` can select a value or add a packed dimension
+    /// to a typedef. Only the latter is a type operand (§6.18, §7.4.1).
+    fn names_typedef(&self, ctx: Ctx, written: Option<&Written>) -> bool {
+        let Some(Written::Node(ast::ExprKind::Path(path))) = written else {
+            return false;
+        };
+        let node = path.syntax();
+        if path.is_system() || node.child_nodes(PATH_NAME).count() != 1 {
+            return false;
+        }
+        path.name().is_some_and(|name| {
+            matches!(
+                self.visible_declaration(ctx, name, self.loc(node)).0,
+                Some(super::LexicalDeclaration::NonValue(
+                    super::NonValueName::Typedef { read: Some(_) }
+                ))
+            )
+        })
+    }
+
+    /// Resolve the whole operand of a type query (§20.6, §20.7) in this
+    /// instance, including any packed dimensions following a typedef name.
+    fn query_type_argument(&mut self, ctx: Ctx, name: &str, arg: &ast::Arg) -> ExprId {
         let node = arg.syntax();
         let loc = self.loc(node);
         match self.expression_query(ctx, &[], node, |evaluator| {
             evaluator.type_or_expression(arg).ty
         }) {
+            // A failed declaration already has a diagnostic at its source.
+            Ok(DataType::Error) => {}
             Ok(ty) => {
                 if let Some(ty) = plan::elaborated_type(&ty) {
                     let id = self.builder.add_type(ty);
@@ -868,7 +893,7 @@ impl Elaborator<'_> {
                 self.unsupported(
                     Section::Typing,
                     loc,
-                    "a `$typename` operand of a type the design cannot represent",
+                    &format!("a `${name}` operand of a type the design cannot represent"),
                 );
             }
             Err(diagnostics) => {
@@ -1086,7 +1111,7 @@ impl Elaborator<'_> {
                     }
                     super::NonValueName::Genvar
                     | super::NonValueName::Clocking(_)
-                    | super::NonValueName::Typedef => false,
+                    | super::NonValueName::Typedef { .. } => false,
                 },
                 (None, None) => self.is_module_scope(ctx, name),
                 _ => false,

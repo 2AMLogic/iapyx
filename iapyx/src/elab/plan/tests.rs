@@ -2895,6 +2895,7 @@ fn a_named_type_a_wide_signed_negative_and_an_unknown_bit_index_are_not_misread(
         "module top;\n",
         "  typedef logic [3:0] nibble_t;\n",
         "  localparam nibble_t P=8'hff;\n",
+        "  localparam pkg::nibble_t Q=8'hff;\n",
         "  localparam real R=-128'sd1;\n",
         "  localparam real S = (R < 0) ? 1.0 : 2.0;\n",
         "  parameter [7:0] W=8'hff;\n",
@@ -2902,6 +2903,9 @@ fn a_named_type_a_wide_signed_negative_and_an_unknown_bit_index_are_not_misread(
         "endmodule\n",
     ));
     let rendered = design.render_diagnostics();
+    // The typedef gives `P` its four bits (IEEE 1800-2017 §6.18). A type
+    // named through a scope is reported and not read as an inferred one.
+    assert_eq!(decimal(&design, "top", "P"), "15");
     assert!(
         rendered.contains("a parameter of a named type"),
         "{rendered}"

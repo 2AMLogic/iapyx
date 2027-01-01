@@ -457,6 +457,19 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   errors, as both references report them. `$bits` of a real, a string or an
   event type is an error (IEEE 1800 §20.6.2), where Verilator 5.054 gives
   64 for a real type and Icarus Verilog 13.0 rejects it too.
+- **Typedefs.** A typedef of the body of a module or of a generate block
+  (IEEE 1800-2017 §6.18) is resolved into the type of each declaration that
+  names it and holds no object of its own, so a consumer of the design never
+  meets its name. The hierarchy pass reads the type the typedef writes where
+  it stands, once in each instance and once in each generate block, and a
+  parameter, a variable, a net, a port, an argument, a cast, `$bits` and a
+  type parameter that name it take that type: `typedef logic [W-1:0] word_t;
+  word_t x;` declares `x` as `logic [W-1:0]` with the `W` of its instance.
+  A typedef is no parameter, so an override or a defparam that names it
+  names no parameter; its name is declared once in its scope (§3.13) and
+  names the type only after the declaration.
+  [`elaboration-coverage.md`](elaboration-coverage.md#structures-unions-enumerations-typedefs-and-the-const-rand-and-lifetime-qualifiers)
+  lists the typedefs that are not read yet.
 - **Fixed-size queries of nets and variables.** `$bits` of an operand that
   names a net or a variable reads its declared type and none of its value,
   in a parameter initializer, a range bound, a generate condition, an

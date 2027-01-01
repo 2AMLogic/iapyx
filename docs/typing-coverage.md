@@ -1401,7 +1401,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `fill_parts`
 - `pattern_key`
 - `type_key`
-- `selected_type_key`
+- `named_type_key`
 - `packed_dimension`
 - `assembled`
 - `argument_typed`

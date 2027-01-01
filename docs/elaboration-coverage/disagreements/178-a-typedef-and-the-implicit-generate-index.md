@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| A loop with `for (genvar i = 0; i < 1; ++i)` or a separately declared `genvar i` has `typedef logic [3:0] i;` and `localparam int B = $bits(i);` in its block | prints `top.g[0] B=4` in both cases | rejects both with `Reference to 'i' before declaration` and also reports a name collision for the inline genvar | reports the duplicate at the typedef before evaluating `B` | IEEE 1800-2017 §27.4 gives each iteration an implicit localparam named `i`. Under §3.13 the typedef cannot redeclare it in that scope. See `tests/elaboration_differential/typedefs_of_a_module_and_a_generate_block.rs::a_typedef_and_the_implicit_generate_index_share_one_scope`. |

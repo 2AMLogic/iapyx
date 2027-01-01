@@ -87,6 +87,8 @@ impl ParamState {
                     true,
                 )
             }
+            // A typedef writes a data type, which no selection changes.
+            None if self.declared.typedef => return None,
             None => (self.declared.default.as_ref()?, id, false),
         };
         Some(ValueSource {
@@ -789,12 +791,11 @@ impl Expressions for Context<'_> {
         self.record(read)
     }
 
-    /// The value a parameter or a loop index of this scope denotes, when the
-    /// name is one. Reports nothing, so a name that is not one may still be
-    /// read another way: as the data type a type parameter names (IEEE 1800
-    /// §6.20.3), or as the size of a size cast (§6.24.1).
-    fn lookup(&mut self, name: &str) -> Option<Value> {
-        const_fn::lookup(self, name)
+    fn lookup_at(&mut self, name: &str, at: &SyntaxNode) -> Option<Value> {
+        const_fn::lookup_at(self, name, at).unwrap_or_else(|diagnostic| {
+            self.builder.diagnostics.push(diagnostic);
+            Some(Value::Error)
+        })
     }
 
     fn report(&mut self, node: &SyntaxNode, message: String) {
@@ -807,6 +808,16 @@ impl Expressions for Context<'_> {
             node,
             file,
             Section::Parameters,
+            &format!("not supported yet: {what}"),
+        );
+    }
+
+    fn unsupported_typedef(&mut self, node: &SyntaxNode, what: &str) {
+        let file = self.builder.scopes[self.scope].scope.file;
+        self.builder.unsupported(
+            node,
+            file,
+            Section::AggregateTypes,
             &format!("not supported yet: {what}"),
         );
     }
@@ -1103,6 +1114,7 @@ impl Builder {
                 };
                 match node.kind() {
                     DATA_TYPE => (param::data_type(&mut cx, &node), None),
+                    TYPEDEF_DECL => (param::typedef_type(&mut cx, &node), None),
                     _ => param::evaluate(&mut cx, &node, &ty, of),
                 }
             }),
@@ -1387,10 +1399,11 @@ impl Builder {
         for override_value in overrides {
             let found = match &override_value.name {
                 None => positional.next(),
+                // A typedef is no parameter (IEEE 1800-2017 §6.18, §23.10).
                 Some(name) => self.scopes[id]
                     .params
                     .iter()
-                    .position(|param| param.declared.name == *name),
+                    .position(|param| !param.declared.typedef && param.declared.name == *name),
             };
             let Some(index) = found else {
                 let message = match &override_value.name {
@@ -1511,6 +1524,25 @@ impl Builder {
                                         "the parameter `{}` is declared twice in this scope",
                                         declared.name,
                                     ),
+                                );
+                            } else {
+                                self.scopes[scope].params.push(ParamState::new(declared));
+                            }
+                        }
+                    }
+                    Item::Typedef(decl)
+                        if matches!(state.scope.kind, ScopeKind::Generate { .. }) =>
+                    {
+                        if let Some(declared) = param::collect_typedef(decl) {
+                            if self.scopes[scope]
+                                .params
+                                .iter()
+                                .any(|param| param.declared.name == declared.name)
+                            {
+                                self.report(
+                                    &param::declared_at(&declared),
+                                    file,
+                                    format!("`{}` is declared twice in this scope", declared.name,),
                                 );
                             } else {
                                 self.scopes[scope].params.push(ParamState::new(declared));
@@ -2016,6 +2048,29 @@ impl Builder {
             Some(body) => (None, vec![ast::GenerateItem::from_syntax(body).kind()]),
             None => (None, Vec::new()),
         };
+        // The loop index is an implicit localparam of each iteration
+        // (§27.4). Check the body's own typedefs here, before a dependent
+        // constant can read the index in place of the type (§3.13).
+        for item in &items {
+            let GenerateKind::Item(Item::Typedef(decl)) = item else {
+                continue;
+            };
+            if decl
+                .name()
+                .is_some_and(|name| crate::typing::scope::identifier_key(name) == variable)
+            {
+                let at = decl
+                    .syntax()
+                    .child_node(NAME)
+                    .unwrap_or_else(|| decl.syntax().clone());
+                self.report(
+                    &at,
+                    file,
+                    format!("`{variable}` is declared twice in this scope"),
+                );
+                return Err(at.text_range());
+            }
+        }
         let named = block_name.is_some();
         let block_name = block_name.unwrap_or_else(|| self.implicit_generate_name(scope, number));
         let step_value = step.value();
@@ -3063,7 +3118,12 @@ impl Builder {
                 continue;
             };
             let module = &design.definitions[definition];
-            let Some(param) = module.params.iter().find(|param| param.name == *last) else {
+            // A typedef is no parameter a defparam may name.
+            let Some(param) = module
+                .params
+                .iter()
+                .find(|param| !param.typedef && param.name == *last)
+            else {
                 diagnostics.push(Diagnostic::error(
                     Code::Parameter,
                     defparam.name_loc(defparam.names.len() - 1),
