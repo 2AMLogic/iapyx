@@ -2196,6 +2196,9 @@ impl Elaborator<'_> {
                     return false;
                 }
                 if self.is_lvalue(expr) {
+                    // The operands are those of a concatenation that is
+                    // assigned to (IEEE 1800 §11.4.12, §13.5.1).
+                    self.check_concatenation_target(ctx, expr);
                     return true;
                 }
                 let clause = if written {

@@ -30293,6 +30293,41 @@ fn inside_and_streaming_concatenation_are_read_where_a_constant_is_read() {
     );
 }
 
+/// A stream of a string takes its width from the string each instance gives
+/// (IEEE 1800-2017 §11.4.14, §6.24.3), with a written type and without.
+#[test]
+fn streaming_a_string_takes_its_width_in_each_instance() {
+    let found = systemverilog(
+        r#"module child #(parameter string S = "ab");
+             localparam P = {<< byte {S}};
+             localparam logic [31:0] W = {>> {S}};
+             if (32'({>> {S}}) == 32'h636465) begin : three
+               localparam SELECTED = 7;
+             end
+           endmodule
+           module top; child two(); child #(.S("cde")) more(); endmodule"#,
+    );
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (instance, reversed, width, left) in [
+        ("two", 0x6261, 16, 0x6162_0000),
+        ("more", 0x65_6463, 24, 0x6364_6500),
+    ] {
+        assert_eq!(
+            top_parameter(&found, &format!("{instance}.P")),
+            Some(Const::int(reversed, width, false))
+        );
+        assert_eq!(
+            top_parameter(&found, &format!("{instance}.W")),
+            Some(Const::int(left, 32, false))
+        );
+    }
+    assert!(found.design.find("top.two.three").is_none());
+    assert_eq!(
+        top_parameter(&found, "more.three.SELECTED"),
+        Some(Const::int(7, 32, true))
+    );
+}
+
 #[test]
 fn streaming_uses_the_slice_type_of_each_instance() {
     let found = systemverilog(
@@ -51914,37 +51949,57 @@ fn a_static_cast_reports_what_it_cannot_convert() {
     );
 }
 
-/// A stream of a string takes its width from the string each instance gives
-/// (IEEE 1800-2017 §11.4.14, §6.24.3), with a written type and without.
 #[test]
-fn streaming_a_string_takes_its_width_in_each_instance() {
-    let found = systemverilog(
-        r#"module child #(parameter string S = "ab");
-             localparam P = {<< byte {S}};
-             localparam logic [31:0] W = {>> {S}};
-             if (32'({>> {S}}) == 32'h636465) begin : three
-               localparam SELECTED = 7;
-             end
-           endmodule
-           module top; child two(); child #(.S("cde")) more(); endmodule"#,
+fn a_real_operand_of_a_concatenation_driven_by_a_port_or_an_argument_is_refused_once() {
+    const DECLARATIONS: &str = concat!(
+        "module sub(output logic [15:0] o); endmodule\n",
+        "module child; real r; task t(output logic [15:0] o); o = 0; endtask endmodule\n",
+        "module top;\n",
+        "  child u(); real r, s; real a [2]; logic [7:0] q, p;\n",
+        "  task t(output logic [15:0] o); o = 0; endtask\n",
+        "  task io(inout logic [15:0] o); o = 0; endtask\n",
     );
-    assert!(found.design.is_complete(), "{}", found.render());
-    for (instance, reversed, width, left) in [
-        ("two", 0x6261, 16, 0x6162_0000),
-        ("more", 0x65_6463, 24, 0x6364_6500),
+    let design = |item: &str| format!("{DECLARATIONS}  {item}\nendmodule\n");
+    // The item and the columns of the refused operands.
+    for (item, columns) in [
+        ("sub m({r, q});", &[10][..]),
+        ("sub m(.o({r, q}));", &[13]),
+        ("sub m({{r, p}, q});", &[11]),
+        ("sub m({u.r, q});", &[10]),
+        ("sub m({r, {q, s}});", &[10, 17]),
+        ("sub m({a[0], q});", &[10]),
+        ("initial t({r, q});", &[14]),
+        ("initial io({u.r, q});", &[15]),
+        ("initial u.t({u.r, q});", &[16]),
+        ("initial begin t({r, q}); end", &[20]),
     ] {
-        assert_eq!(
-            top_parameter(&found, &format!("{instance}.P")),
-            Some(Const::int(reversed, width, false))
-        );
-        assert_eq!(
-            top_parameter(&found, &format!("{instance}.W")),
-            Some(Const::int(left, 32, false))
-        );
+        let found = systemverilog(&design(item));
+        let errors = problems(&found, Severity::Error);
+        let expected: Vec<String> = columns
+            .iter()
+            .map(|column| format!("top.sv:7:{column}: an operand of a concatenation"))
+            .collect();
+        assert_eq!(errors.len(), expected.len(), "{item}: {}", found.render());
+        for (error, expected) in errors.iter().zip(&expected) {
+            assert!(error.starts_with(expected), "{item}: {}", found.render());
+        }
     }
-    assert!(found.design.find("top.two.three").is_none());
+    // A default the call passes is checked where it stands, once.
+    let found = systemverilog(&design(
+        "task d(output logic [15:0] o = {r, q}); o = 0; endtask\n  initial begin d(); d(); end",
+    ));
     assert_eq!(
-        top_parameter(&found, "more.three.SELECTED"),
-        Some(Const::int(7, 32, true))
+        problems(&found, Severity::Error).len(),
+        1,
+        "{}",
+        found.render()
     );
+    for item in [
+        "sub m({p, q});",
+        "initial t({p, q});",
+        "initial u.t({p, q});",
+    ] {
+        let found = systemverilog(&design(item));
+        assert!(found.diagnostics.is_empty(), "{item}: {}", found.render());
+    }
 }
