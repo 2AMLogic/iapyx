@@ -9,14 +9,15 @@ use super::{
     ScopeKind, Site, Substitution, SymbolId, SymbolKind, SyntaxNode, Target, TextRange, TypeActual,
     TypeName, TypeRef, Use,
 };
+use crate::design::TimeScale;
 use crate::names::build::{PackedDimension, UnpackedDimension};
 use crate::names::ElementKind;
-use crate::typing::scope::identifier_key;
+use crate::typing::scope::{identifier_key, DelayCorner};
 use crate::typing::{ArrayDimension, Binding, DataType, Diagnostics, Evaluator, Resolver};
 use iapyx_syntax::ast::{AstNode, ParamAssign};
 use iapyx_syntax::text::TextSize;
 use iapyx_syntax::SyntaxKind::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 // Recursive qualifiers can produce an unbounded sequence of distinct classes.
@@ -2224,6 +2225,7 @@ impl Builder {
             enclosing: &bindings,
             depth: 0,
             constants: &RefCell::new(BTreeMap::new()),
+            strict: None,
         };
         let mut diagnostics = Diagnostics::new();
         let value = Evaluator::new(&reader, &mut diagnostics).evaluate(index, None)?;
@@ -2678,6 +2680,37 @@ impl Builder {
             .unwrap_or(TypeRelation::Same)
     }
 
+    /// What `read` evaluates of a constant expression written at `used` in
+    /// `scope`, from the constants name resolution gives whatever the
+    /// instantiation: local parameters and the parameters of a package or of
+    /// the compilation unit (IEEE 1800 §6.20.4). `None` when the reading
+    /// reports anything or needs what an instantiation or elaboration gives:
+    /// the value of a parameter that can be overridden, the scale of time or
+    /// the delay corner. The scope has no hierarchical name, so a `%m` is
+    /// reported and not read.
+    pub(super) fn constant_in<T>(
+        &self,
+        scope: ScopeId,
+        used: Use,
+        read: impl FnOnce(&mut Evaluator<'_>) -> Option<T>,
+    ) -> Option<T> {
+        let elaborated = Cell::new(false);
+        let reader = ArgumentScope {
+            builder: self,
+            scope,
+            enclosing: &[],
+            depth: 0,
+            constants: &RefCell::new(BTreeMap::new()),
+            strict: Some(Strict {
+                used,
+                elaborated: &elaborated,
+            }),
+        };
+        let mut diagnostics = Diagnostics::new();
+        let value = read(&mut Evaluator::new(&reader, &mut diagnostics));
+        value.filter(|_| diagnostics.is_empty() && !elaborated.get())
+    }
+
     /// Evaluate the unpacked dimensions where their declaration was written.
     pub(super) fn declared_dimensions(
         &self,
@@ -2691,6 +2724,7 @@ impl Builder {
             enclosing,
             depth: 0,
             constants: &RefCell::new(BTreeMap::new()),
+            strict: None,
         };
         self.dimensions_of(symbol)
             .iter()
@@ -2728,6 +2762,7 @@ impl Builder {
                     enclosing,
                     depth: 0,
                     constants: &RefCell::new(BTreeMap::new()),
+                    strict: None,
                 };
                 let mut diagnostics = Diagnostics::new();
                 Evaluator::new(&reader, &mut diagnostics)
@@ -2750,6 +2785,7 @@ impl Builder {
             enclosing: &reference.arguments,
             depth: 0,
             constants: &RefCell::new(BTreeMap::new()),
+            strict: None,
         };
         let mut diagnostics = Diagnostics::new();
         let mut evaluator = Evaluator::new(&reader, &mut diagnostics);
@@ -2837,6 +2873,7 @@ impl Builder {
                     enclosing,
                     depth: 0,
                     constants: &RefCell::new(BTreeMap::new()),
+                    strict: None,
                 };
                 let mut diagnostics = Diagnostics::new();
                 let mut evaluator = Evaluator::new(&reader, &mut diagnostics);
@@ -2892,9 +2929,49 @@ struct ArgumentScope<'a> {
     enclosing: &'a [(SymbolId, ClassArgument)],
     depth: usize,
     constants: &'a RefCell<BTreeMap<SymbolId, Option<Binding>>>,
+    /// A reading of what is constant whatever the instantiation, for
+    /// `constant_in`.
+    strict: Option<Strict<'a>>,
+}
+
+/// How `constant_in` reads: each name as it is declared where it is used,
+/// and nothing that elaboration alone gives a scope.
+#[derive(Clone, Copy)]
+struct Strict<'a> {
+    /// Where the expression is written: a declaration that follows it is
+    /// not visible to it (IEEE 1800 §6.5, §26.3).
+    used: Use,
+    /// Set when the reading asks the scope for its scale of time or its
+    /// delay corner. The initializer of a parameter the reading names sets
+    /// it too.
+    elaborated: &'a Cell<bool>,
+}
+
+impl ArgumentScope<'_> {
+    fn asks_elaboration(&self) {
+        if let Some(strict) = self.strict {
+            strict.elaborated.set(true);
+        }
+    }
+
+    /// Where the names of the reading are used, for the order of
+    /// declarations; `None` reads a name wherever it is declared.
+    fn used(&self) -> Option<Use> {
+        self.strict.map(|strict| strict.used)
+    }
 }
 
 impl Resolver for ArgumentScope<'_> {
+    fn time_scale(&self) -> TimeScale {
+        self.asks_elaboration();
+        TimeScale::DEFAULT
+    }
+
+    fn delay_corner(&self) -> DelayCorner {
+        self.asks_elaboration();
+        DelayCorner::Typ
+    }
+
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
         if self.depth > 32 {
             return None;
@@ -2902,7 +2979,7 @@ impl Resolver for ArgumentScope<'_> {
         let tables = self.builder.tables();
         let symbol = match path {
             [name] => {
-                lookup(&tables, self.scope, identifier_key(name), None)
+                lookup(&tables, self.scope, identifier_key(name), self.used())
                     .ok()?
                     .0
             }
@@ -2910,7 +2987,7 @@ impl Resolver for ArgumentScope<'_> {
                 // A prefix the scope rules do not resolve is a package
                 // (§23.7.1).
                 let package = identifier_key(package);
-                let prefix = match lookup(&tables, self.scope, package, None) {
+                let prefix = match lookup(&tables, self.scope, package, self.used()) {
                     Ok((prefix, _)) => prefix,
                     Err(super::Miss::NotFound | super::Miss::DeclaredLater(_)) => {
                         *self.builder.packages.get(package)?
@@ -2954,6 +3031,11 @@ impl Resolver for ArgumentScope<'_> {
         let reader = Self {
             depth: self.depth + 1,
             scope: declared.scope,
+            // The initializer reads its names where it is written.
+            strict: self.strict.map(|strict| Strict {
+                used: Use::at(declared.file, &declared.node),
+                ..strict
+            }),
             ..*self
         };
         let mut diagnostics = Diagnostics::new();

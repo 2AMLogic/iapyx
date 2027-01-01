@@ -2096,7 +2096,21 @@ struct MethodArgument {
     data_type: Option<method_types::Written>,
 }
 
+/// The named arguments of the subroutine `node`, their types unread.
 fn method_arguments(node: &SyntaxNode) -> Vec<MethodArgument> {
+    arguments_of(node, None)
+}
+
+/// The named arguments of a subroutine with the built-in types its header
+/// spells out, the names of their dimensions read in its scopes.
+fn typed_arguments(subroutine: &method_types::Subroutine<'_>) -> Vec<MethodArgument> {
+    arguments_of(subroutine.node(), Some(subroutine))
+}
+
+fn arguments_of(
+    node: &SyntaxNode,
+    typed: Option<&method_types::Subroutine<'_>>,
+) -> Vec<MethodArgument> {
     let mut arguments = Vec::new();
     let mut direction = "input";
     // A port that writes nothing before its name takes the type of the one
@@ -2116,20 +2130,22 @@ fn method_arguments(node: &SyntaxNode) -> Vec<MethodArgument> {
                 } else {
                     !arguments.is_empty()
                 };
-            let own = match method_types::port_type(port.syntax()) {
-                method_types::Header::Read(written) => Some(written),
-                method_types::Header::Unread => None,
-                method_types::Header::Omitted if inherits => inherited.clone(),
-                // A later declaration in the body may complete the type of a
-                // port declared there.
-                method_types::Header::Omitted if list.kind() == BLOCK_ITEM => None,
-                method_types::Header::Omitted => {
-                    match method_types::default_port_type(port.syntax()) {
-                        method_types::Header::Read(written) => Some(written),
-                        _ => None,
+            let own = typed.and_then(|subroutine| {
+                match method_types::port_type(subroutine, port.syntax()) {
+                    method_types::Header::Read(written) => Some(written),
+                    method_types::Header::Unread => None,
+                    method_types::Header::Omitted if inherits => inherited.clone(),
+                    // A later declaration in the body may complete the type
+                    // of a port declared there.
+                    method_types::Header::Omitted if list.kind() == BLOCK_ITEM => None,
+                    method_types::Header::Omitted => {
+                        match method_types::default_port_type(subroutine, port.syntax()) {
+                            method_types::Header::Read(written) => Some(written),
+                            _ => None,
+                        }
                     }
                 }
-            };
+            });
             inherited.clone_from(&own);
             if let Some(explicit) = explicit {
                 direction = if port.is_const() {
@@ -2143,8 +2159,9 @@ fn method_arguments(node: &SyntaxNode) -> Vec<MethodArgument> {
                     name: identifier_key(name).to_owned(),
                     direction,
                     default: port.default_value(),
-                    data_type: own
-                        .and_then(|own| method_types::with_dimensions(&own, port.syntax())),
+                    data_type: own.zip(typed).and_then(|(own, subroutine)| {
+                        method_types::with_dimensions(subroutine, &own, port.syntax())
+                    }),
                 });
             }
         }
@@ -2156,8 +2173,8 @@ fn method_arguments(node: &SyntaxNode) -> Vec<MethodArgument> {
 /// in the definition must be syntactically identical.
 fn method_argument_mismatch(
     method: &str,
-    prototype: &SyntaxNode,
-    definition: &SyntaxNode,
+    prototype: &method_types::Subroutine<'_>,
+    definition: &method_types::Subroutine<'_>,
 ) -> Option<String> {
     fn tokens(node: &SyntaxNode) -> impl Iterator<Item = (iapyx_syntax::SyntaxKind, &str)> {
         node.descendant_tokens()
@@ -2171,17 +2188,17 @@ fn method_argument_mismatch(
             })
     }
 
-    let declared = method_arguments(prototype);
-    let given = method_arguments(definition);
+    let declared = typed_arguments(prototype);
+    let given = typed_arguments(definition);
     if let (Some(declared), Some(given)) = (
         method_types::return_type(prototype),
         method_types::return_type(definition),
     ) {
         if !given.matches(&declared) {
             return Some(format!(
-                "declares the return type `{}` where the prototype of `{method}` declares `{}`",
-                given.text(),
-                declared.text()
+                "declares the return type {} where the prototype of `{method}` declares {}",
+                given.shown(),
+                declared.shown()
             ));
         }
     }
@@ -2209,9 +2226,9 @@ fn method_argument_mismatch(
         if let (Some(given), Some(declared)) = (&given.data_type, &declared.data_type) {
             if !given.matches(declared) {
                 return Some(format!(
-                    "declares argument `{name}` of type `{}` where the prototype declares `{}`",
-                    given.text(),
-                    declared.text()
+                    "declares argument `{name}` of type {} where the prototype declares {}",
+                    given.shown(),
+                    declared.shown()
                 ));
             }
         }
@@ -3152,7 +3169,21 @@ impl Builder {
             self.outside_again(file, at, written, first);
             return None;
         }
-        if let Some(difference) = method_argument_mismatch(method, &in_class, &node) {
+        // The arguments of both are read in the class, and the type before
+        // the name where each is written (§8.24).
+        let prototype_file = self.symbols[symbol].file;
+        let difference = method_argument_mismatch(
+            method,
+            &method_types::Subroutine::new(
+                self,
+                prototype_file,
+                &in_class,
+                class_scope,
+                class_scope,
+            ),
+            &method_types::Subroutine::new(self, file, &node, class_scope, scope),
+        );
+        if let Some(difference) = difference {
             self.error(
                 file,
                 at,
@@ -8443,15 +8474,20 @@ impl Builder {
                 written(overridden)
             ));
         }
+        // Each header is read in the class that declares its method.
+        let [given, declared] = [method, overridden].map(|symbol| {
+            let (file, class) = (symbol.file, symbol.scope);
+            method_types::Subroutine::new(self, file, &symbol.node, class, class)
+        });
         if let (Some(given), Some(declared)) = (
-            method_types::return_type(&method.node),
-            method_types::return_type(&overridden.node),
+            method_types::return_type(&given),
+            method_types::return_type(&declared),
         ) {
             if !given.matches(&declared) {
                 return Some(format!(
-                    "returns `{}` where the method it overrides returns `{}`",
-                    given.text(),
-                    declared.text()
+                    "returns {} where the method it overrides returns {}",
+                    given.shown(),
+                    declared.shown()
                 ));
             }
         }
@@ -8466,8 +8502,8 @@ impl Builder {
         if unnamed(&method.node) || unnamed(&overridden.node) {
             return None;
         }
-        let given = method_arguments(&method.node);
-        let declared = method_arguments(&overridden.node);
+        let given = typed_arguments(&given);
+        let declared = typed_arguments(&declared);
         if given.len() != declared.len() {
             return Some(format!(
                 "has {} arguments where the method it overrides has {}",
@@ -8494,9 +8530,9 @@ impl Builder {
                 .filter(|(given, declared)| !given.matches(declared))
             {
                 Some(format!(
-                    "has argument `{name}` of type `{}` where the method it overrides has `{}`",
-                    given.text(),
-                    declared.text()
+                    "has argument `{name}` of type {} where the method it overrides has {}",
+                    given.shown(),
+                    declared.shown()
                 ))
             } else if given.default.is_some() != declared.default.is_some() {
                 let (has, lacks) = if given.default.is_some() {
