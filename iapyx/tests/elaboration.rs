@@ -19459,6 +19459,26 @@ fn unpacked_tagged_values_select_a_parameter_and_a_generate_branch() {
 }
 
 #[test]
+fn queue_writes_after_a_pop_select_a_parameter_and_a_generate_branch() {
+    let found = systemverilog(
+        "module top;
+           function automatic int change(input int n);
+             typedef struct { int q[$]; } record_t;
+             record_t r = '{q: '{2, 5, n}};
+             r.q[$-1] = r.q.pop_back();
+             return r.q[0] * 10 + r.q[1];
+           endfunction
+           localparam int P = change(7);
+           if (change(4) != 45) begin : wrong
+             missing_module u();
+           end
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "P"), Some(Const::int(75, 32, true)));
+}
+
+#[test]
 fn wide_decimal_selects_use_the_declared_range_in_generate_conditions() {
     let found = systemverilog(
         "module top;

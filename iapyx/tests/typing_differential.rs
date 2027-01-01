@@ -7171,6 +7171,33 @@ fn dollar_as_an_operand_of_a_queue_index_matches_verilator_at_runtime() {
                         q[$-1:$] = '{1, 2};
                         return q[0] * 10000 + q[1] * 100 + q[2];
                       endfunction
+                      function automatic int after_pop(input int i);
+                        int q[$] = '{10, 20, 30};
+                        case (i)
+                          0: q[$-1] = q.pop_back();
+                          1: q[$-1] += q.pop_back();
+                          2: q[$-1] += q.pop_front();
+                          3: q[$-1] = q.pop_front();
+                          4: q[$-1:$] = '{q.pop_back(), 99};
+                          5: q[$-2] = q.pop_back();
+                          6: q[$-1] = q.pop_back() + q.pop_back();
+                          default: q[$-0] = q.pop_back + 1;
+                        endcase
+                        return q.size() * 1000000 + q[0] * 10000 + q[1] * 100 + q[2];
+                      endfunction
+                      function automatic int kept(input int i);
+                        typedef struct packed { int pop_front; } record_t;
+                        int q[$] = '{1, 0, 2};
+                        int low = 0;
+                        record_t r = '{0};
+                        case (i)
+                          0: q[low:$-0] = '{q.pop_back(), 9};
+                          1: q[$-1:q[0]] = '{q.pop_front(), 9};
+                          2: q[$-r.pop_front] = q.pop_back();
+                          default: q[$-r.pop_front] += q.pop_front();
+                        endcase
+                        return q.size() * 1000000 + q[0] * 10000 + q[1] * 100 + q[2];
+                      endfunction
                       function automatic int nested();
                         int p[$][$];
                         p = '{'{1, 2}, '{3, 4, 5}};
@@ -7186,6 +7213,18 @@ fn dollar_as_an_operand_of_a_queue_index_matches_verilator_at_runtime() {
         "written()",
         "sliced()",
         "slice_written()",
+        "after_pop(0)",
+        "after_pop(1)",
+        "after_pop(2)",
+        "after_pop(3)",
+        "after_pop(4)",
+        "after_pop(5)",
+        "after_pop(6)",
+        "after_pop(7)",
+        "kept(0)",
+        "kept(1)",
+        "kept(2)",
+        "kept(3)",
         "nested()",
     ]);
     compare_at_runtime(
@@ -7195,6 +7234,71 @@ fn dollar_as_an_operand_of_a_queue_index_matches_verilator_at_runtime() {
         &fixture,
         &cases,
     );
+}
+
+/// The compound assignment reads 20 before the pop and writes to index 0
+/// afterwards (§7.10.1, §7.10.2). When the right side also reads q[0],
+/// Verilator 5.054 gives a different sum. Pin the two results separately.
+#[test]
+fn a_compound_queue_write_with_a_second_read_on_the_right() {
+    pin_queue_write(
+        "queue-compound-pop",
+        "int q[$] = '{10, 20, 30}; q[$-1] += q.pop_back() + q[0]; return q[0];",
+        60,
+        "50",
+    );
+}
+
+/// A slice bound without a `$` operand is read before the right-hand side,
+/// as every ordinary index is, so `q[0]` is 0 and the slice is `[0:1]` at
+/// the write (§7.10.1). Verilator 5.054 reads it after the pop, as 1.
+#[test]
+fn a_queue_slice_write_whose_other_bound_reads_the_popped_queue() {
+    for (tag, high) in [("queue-slice-operand", "$-0"), ("queue-slice-last", "$")] {
+        pin_queue_write(
+            tag,
+            &format!(
+                "int q[$] = '{{0, 1, 2}}; q[q[0]:{high}] = '{{q.pop_front(), 9}}; \
+                 return q.size() * 100 + q[0] * 10 + q[1];"
+            ),
+            209,
+            "210",
+        );
+    }
+}
+
+/// Checks a queue write in a function of `body` that the references read
+/// another way: it gives `ours` here and `verilator` in Verilator, and is a
+/// syntax error in Icarus Verilog.
+fn pin_queue_write(tag: &str, body: &str, ours: i128, verilator: &str) {
+    let function = format!("function automatic int f();\n{body}\nendfunction");
+    let scope = typing_common::scope_of_sv(&function);
+    let found = typing_common::eval_sv(&scope, "f()").to_i128();
+    assert_eq!(found, Some(ours), "{body}");
+    let source = format!(
+        "module m;\n{function}\ninitial begin $display(\"%0d\", f()); $finish; end\nendmodule\n"
+    );
+    let dir = Scratch::new("iapyx-typing-differential", tag);
+    let task = "check a queue write with a pop and a second read";
+    if have_reference("iverilog", task) {
+        let file = dir.path().join("queue.sv");
+        std::fs::write(&file, &source).unwrap();
+        let out = std::process::Command::new("iverilog")
+            .args(["-g2012", "-tnull"])
+            .arg(&file)
+            .output()
+            .expect("run iverilog");
+        let diagnostics = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && diagnostics.contains("syntax error"),
+            "{diagnostics}"
+        );
+    }
+    if have_reference("verilator", task) {
+        let output = run_verilator(&dir, "queue", &source);
+        let printed = output.lines().next().map(str::trim);
+        assert_eq!(printed, Some(verilator), "{body}\n{output}");
+    }
 }
 
 /// A slice of a queue in a constant function (IEEE 1800-2017 §7.10.1):

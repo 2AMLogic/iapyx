@@ -1134,6 +1134,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `$` selects the last element of a queue and of no other array (§7.10.1): a read takes that element of a local, an argument, a constant of the scope, a member and a queue inside a queue, and a queue that holds none gives the default value of the element type;
 - on the left-hand side `$` names the last element when the write happens, so a pop on the right-hand side is read first, and a queue that holds none takes no element from the write, the right-hand side still read;
 - `$` is an operand too, in an index and in a slice bound, `q[$-1]`, `q[$+1] = x` and `q[1:$-1]`: it is the `int` index of the last element, -1 for a queue that holds none, a nested select counts from its own queue, and a write at the index that is then the size appends;
+- when the right-hand side pops a queue, a computed index or slice bound containing `$` counts from the new last element at the write (§7.10.1, §7.10.2). The other bound of the slice keeps its value. A compound assignment reads its original element before the pop. Each dimension uses the length of the queue selected by the preceding dimensions.
+- a plain assignment reads nothing of its destination before the right-hand side, so an inactive tagged union member, or a `$` bound that is not known, is an error only if it is so at the write;
 - a slice `q[lo:hi]` of a queue gives a queue of the same type with the elements at the indices from `lo` to `hi`, `$` in a bound the index of the last element, a range that reaches past the first or the last element the elements the queue holds there, and a range that names none a queue that holds none (§7.10.1);
 - the bounds are constant integers read in order, the low one first, a bound that is not known is an error at the bound, the slice is a value of its own that shares nothing with its queue, and a select after it reads it;
 - on the left-hand side of an assignment a slice gives the elements at the indices from its low to its high bound, `$` in a bound naming the last element when the write happens, those of a right-hand side of as many elements, from a pattern, a queue, a slice, a fixed-size array or a dynamic array, each converted to the element type without truncating the outer source length, and charged together to the width limit by the net change in width, in a constant function on a local, an argument, a member of a struct, an element of an array and a queue inside a queue;
@@ -1144,7 +1146,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **What is not done**
 
-- a method that writes an array through `a select that appends` an element to a queue and `a slice on the left-hand side` of an assignment that reaches past the elements the queue holds, whose bounds are reversed or that takes a right-hand side of another number of elements than it names, and `a $ as an operand` in an index of a queue whose length changes before the element is used, by a pop on the right-hand side or in the index
+- a method that writes an array through `a select that appends` an element to a queue
+- `a slice on the left-hand side` of an assignment that reaches past the elements the queue holds, whose bounds are reversed or that takes a right-hand side of another number of elements than it names
+- `a $ as an operand` when a pop in an index or method argument changes the queue length before the element is used, or when a changed length would require evaluating an index or slice bound containing a call again
 
 **Implemented by**
 
@@ -1183,8 +1187,16 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::a_pop_outside_a_constant_function_is_reported_as_unsupported`
 - `tests/typing_differential.rs::methods_that_write_an_array_match_verilator_at_runtime`
 - `tests/typing_sv.rs::dollar_as_an_operand_counts_from_the_last_element_of_a_queue`
+- `tests/typing_sv.rs::a_queue_write_counts_from_the_last_element_after_a_pop`
+- `tests/typing_sv.rs::a_queue_write_refits_nested_selects_without_repeating_a_pop`
+- `tests/typing_sv.rs::a_queue_slice_write_refits_only_the_bound_computed_from_the_last_element`
+- `tests/typing_sv.rs::a_plain_queue_write_checks_the_destination_at_the_write`
+- `tests/typing_sv.rs::a_member_named_as_a_pop_is_read_again_and_a_pop_is_not`
+- `tests/elaboration.rs::queue_writes_after_a_pop_select_a_parameter_and_a_generate_branch`
 - `tests/typing_sv.rs::dollar_as_an_operand_reports_what_it_does_not_read`
 - `tests/typing_differential.rs::dollar_as_an_operand_of_a_queue_index_matches_verilator_at_runtime`
+- `tests/typing_differential.rs::a_compound_queue_write_with_a_second_read_on_the_right`
+- `tests/typing_differential.rs::a_queue_slice_write_whose_other_bound_reads_the_popped_queue`
 - `tests/typing_sv.rs::a_pop_as_an_operand_of_a_larger_expression_is_read_where_it_is_written`
 - `tests/typing_sv.rs::a_pop_as_an_operand_is_typed_where_no_value_is_read`
 - `tests/typing_differential.rs::pops_as_operands_of_a_larger_expression_match_verilator_at_runtime`
@@ -4718,10 +4730,18 @@ it. They are called as statements on a variable of the function, a member
 of one or an element of one, and a pop is also read as the whole of the
 value an assignment, an initializer or a `return` takes, by a compound
 assignment and as a condition. When a pop shortens the destination queue
-of an assignment, the evaluated index is checked against the new length:
-an index equal to the new length appends if the bound permits, and a
-larger index ignores the write. A pop is read as an operand of a larger
-expression too, where it is written: the queue loses the element before
+of an assignment, an ordinary index keeps its evaluated position. An
+index equal to the new length appends if the bound permits, and a larger
+index ignores the write. An index or slice bound computed from `$` counts
+from the new last element, as a lone `$` does (§7.10.1). The other bound
+of the slice is an ordinary index unless it has a `$` of its own. A
+compound assignment reads the old element before the pop and writes the
+result at the new position. A plain assignment reads no old element, so
+an inactive member or an unknown bound is reported only if the write
+itself meets it. An index or bound that would run a call again to obtain
+the new position is reported as unsupported at the select.
+
+A pop in a larger expression removes the element where the call appears, before
 the operands after it are read and before the element the assignment
 gives a value to is chosen again, as `q.pop_back() + q.size()` gives the
 element and a size one less; a branch of a conditional that is not taken
@@ -4806,8 +4826,10 @@ before. Neither reference reads a constant of either type:
 | `int q[$] = '{1, 2, 3}; q[$] = q.pop_back();`, the same with `pop_front`, and `q[$] += q.pop_back()` | aborts on an assertion in `elab_lval.cc` where it elaborates the write | `20013`, `20021` and `20016`: it reads the `$` of the left-hand side after the right-hand side | the same three values |
 | `q[$-1]`, `$` as an operand in an index of a queue | a syntax error | reads and writes it at run time, as `dollar_as_an_operand_of_a_queue_index_matches_verilator_at_runtime` compares | the same values |
 | `q[$+1]`, `q[$/2]` and `q[q[$-2] + $ - 1]`, `$` under another operator in a constant function | a syntax error | `Unsupported: Unbounded ('$') outside of queue or string operations` (measured on 2026-12-30 with 5.054) | read as §7.10.1 gives them, checked in `tests/typing_sv.rs` alone |
-| `q[$-1] = q.pop_back()` on `int q[$] = '{10, 20, 30}` | not measured | leaves `{30, 20}`: it counts from the length after the pop | unsupported at the left-hand side |
-| `int q[$] = '{1, 2, 3}; q[q.size() - 1] = q.pop_back();` | compiles, and aborts in `vthread.cc` where the function runs | `20013`: the queue is `{1, 3}`, the index being read after the right-hand side | `30123`: the queue is `{1, 2, 3}`; the index is read before the right-hand side, as every index of a left-hand side is but `$`, and one equal to the length after the pop appends |
+| `q[$-1] = q.pop_back()`, `q[$-1] += q.pop_back()` and `q[$-1:$] = '{q.pop_back(), 99}` on `int q[$] = '{10, 20, 30}` | syntax errors at the assignments | leaves `{30, 20}`, `{50, 20}` and `{30, 99}` respectively, counting from the length after the pop | the same three results (§7.10.1, §7.10.2), compared at run time on 2027-01-01 |
+| `q[$-1] += q.pop_back() + q[0]` on the same queue | syntax error | writes 50 to index 0 | writes 60 to index 0. The compound assignment reads 20 before the pop and adds 30 and 10. The write counts from the shortened queue (§7.10.1, §7.10.2). Measured on 2027-01-01. |
+| `q[q[0]:$-0] = '{q.pop_front(), 9}` and `q[q[0]:$] = '{q.pop_front(), 9}` on `int q[$] = '{0, 1, 2}` | syntax errors at the assignments | leaves `{1, 0}` for both: it reads `q[0]` after the pop | leaves `{0, 9}` for both. The low bound keeps the 0 it had before the pop, as an ordinary index does, and the slice is `[0:1]` at the write (§7.10.1). Pinned in `a_queue_slice_write_whose_other_bound_reads_the_popped_queue`. |
+| `int q[$] = '{1, 2, 3}; q[q.size() - 1] = q.pop_back();` | compiles, and aborts in `vthread.cc` where the function runs | `20013`: the queue is `{1, 3}`, the index being read after the right-hand side | `30123`: the queue is `{1, 2, 3}`; an ordinary index keeps its position and a write at the new length appends |
 | `d[$]` of a dynamic array and `a[$]` of a fixed-size array | not measured | `Unsupported: Unbounded ('$') outside of queue or string operations` | an error at the `$` |
 | `d = new[3];` for a size of 0, 1, 7 and 1000 and a computed size, `int d[] = new[3];`, a second `new` after a write and after a `delete`, for `int`, `bit`, `byte` and `real` elements, and `d = new[5](a)` from a dynamic array, to a larger and a smaller array and from the array itself | runs them at run time, in the same 18 calls | runs them at run time, in the same 18 calls | the same values, in a constant function |
 | `string d[]; d = new[2];` and `rec_t d[]; d = new[2];`, `int d[][]; d = new[2];`, and `d = new[5](a)` from a fixed-size array and `d = new[2](q)` from a queue | `has no method "len(...)"` for an element of a dynamic array of strings, a syntax error at a dynamic array of structs, `Dynamic array of type ... is not yet supported`, an assertion in `elab_expr.cc` for the fixed-size source and one in `vvp_darray.cc` at run time for the queue | reads them at run time, in the same 29 calls | the same values, in a constant function |
