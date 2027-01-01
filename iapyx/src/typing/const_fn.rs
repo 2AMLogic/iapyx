@@ -666,12 +666,6 @@ const MAX_PROBE_DEPTH: usize = 32;
 /// arguments each time.
 const MAX_PROBED_CALLS: usize = 1024;
 
-/// Reports and fails.
-fn fail(evaluator: &mut Evaluator<'_>, range: TextRange, message: impl Into<String>) -> Ran {
-    evaluator.diags.error(range, message);
-    Err(())
-}
-
 /// Whether a value may be read as a condition.
 fn readable_as_truth(ty: &DataType) -> bool {
     ty.is_integral() || ty.is_real() || *ty == DataType::String
@@ -2629,7 +2623,7 @@ impl Frame<'_> {
         spent.set(steps);
         if steps > evaluator.options.max_steps {
             evaluator.diags.evaluation_limited = true;
-            fail(
+            report(
                 evaluator,
                 range,
                 format!(
@@ -3264,7 +3258,7 @@ impl Frame<'_> {
             _ => ast::VarDecl::cast(item.clone()),
         };
         let Some(decl) = declaration else {
-            return fail(
+            return report(
                 evaluator,
                 item.text_range(),
                 "this block item is not a declaration of a variable",
@@ -3357,7 +3351,7 @@ impl Frame<'_> {
             }),
             ast::StmtKind::If(statement) => {
                 let Some(condition) = statement.condition() else {
-                    return fail(evaluator, range, "`if` has no condition");
+                    return report(evaluator, range, "`if` has no condition");
                 };
                 if let Some(terms) = case_matches::predicate_terms(&condition) {
                     // The variables of the patterns live in the condition
@@ -3394,7 +3388,7 @@ impl Frame<'_> {
             }
             ast::StmtKind::While(statement) => {
                 let Some(condition) = statement.condition() else {
-                    return fail(evaluator, range, "`while` has no condition");
+                    return report(evaluator, range, "`while` has no condition");
                 };
                 loop {
                     match self.truth_of(evaluator, &condition)? {
@@ -3417,7 +3411,7 @@ impl Frame<'_> {
                     Flow::Next | Flow::Continued => {}
                 }
                 let Some(condition) = statement.condition() else {
-                    return fail(evaluator, range, "`do` has no condition");
+                    return report(evaluator, range, "`do` has no condition");
                 };
                 match self.truth_of(evaluator, &condition)? {
                     Some(true) => {}
@@ -3426,11 +3420,11 @@ impl Frame<'_> {
             },
             ast::StmtKind::Repeat(statement) => {
                 let Some(count) = statement.count() else {
-                    return fail(evaluator, range, "`repeat` has no count");
+                    return report(evaluator, range, "`repeat` has no count");
                 };
                 let count = self.value_of(evaluator, &count, None)?;
                 let Some(count) = count.to_i128() else {
-                    return fail(
+                    return report(
                         evaluator,
                         range,
                         "the count of `repeat` shall be a known integer",
@@ -3473,9 +3467,9 @@ impl Frame<'_> {
             ast::StmtKind::Break => Ok(Flow::Broken),
             ast::StmtKind::Continue => Ok(Flow::Continued),
             ast::StmtKind::Par(_) => {
-                fail(evaluator, range, "a parallel block in a constant function")
+                report(evaluator, range, "a parallel block in a constant function")
             }
-            ast::StmtKind::Nonblocking(_) => fail(
+            ast::StmtKind::Nonblocking(_) => report(
                 evaluator,
                 range,
                 "a nonblocking assignment in a constant function",
@@ -3483,19 +3477,19 @@ impl Frame<'_> {
             ast::StmtKind::Delay(_, _)
             | ast::StmtKind::Event(_, _)
             | ast::StmtKind::Cycle(_, _) => {
-                fail(evaluator, range, "a timing control in a constant function")
+                report(evaluator, range, "a timing control in a constant function")
             }
             ast::StmtKind::Wait(_) | ast::StmtKind::WaitOrder(_) => {
-                fail(evaluator, range, "a wait in a constant function")
+                report(evaluator, range, "a wait in a constant function")
             }
             ast::StmtKind::Disable(statement) => {
                 let target = self.disable_targets[&statement.syntax().text_range()];
                 Ok(Flow::Disabled(target))
             }
             ast::StmtKind::Trigger(_) => {
-                fail(evaluator, range, "an event trigger in a constant function")
+                report(evaluator, range, "an event trigger in a constant function")
             }
-            ast::StmtKind::ProcdAssign(_) => fail(
+            ast::StmtKind::ProcdAssign(_) => report(
                 evaluator,
                 range,
                 "a procedural continuous assignment in a constant function",
@@ -3552,7 +3546,7 @@ impl Frame<'_> {
                     .first_token_text()
                     .unwrap_or("a task")
                     .to_owned();
-                fail(
+                report(
                     evaluator,
                     range,
                     format!("a call of `{name}` in a constant function"),
@@ -3612,7 +3606,7 @@ impl Frame<'_> {
             | ast::StmtKind::Randcase(_)
             | ast::StmtKind::Randsequence(_)
             | ast::StmtKind::ClockingBlock(_)
-            | ast::StmtKind::CheckerInstantiation(_) => fail(
+            | ast::StmtKind::CheckerInstantiation(_) => report(
                 evaluator,
                 range,
                 "a verification statement in a constant function",
@@ -3636,7 +3630,7 @@ impl Frame<'_> {
         range: TextRange,
     ) -> Ran {
         let Some(spec) = statement.spec() else {
-            return fail(evaluator, range, "`for` has no header");
+            return report(evaluator, range, "`for` has no header");
         };
         let mut condition = None;
         let mut steps: Vec<SyntaxNode> = Vec::new();
@@ -3724,7 +3718,7 @@ impl Frame<'_> {
             SyntaxKind::INC_DEC_STMT => {
                 self.inc_dec(evaluator, &ast::IncDecStmt::from_syntax(clause.clone()))
             }
-            _ => fail(
+            _ => report(
                 evaluator,
                 clause.text_range(),
                 "unrecognized clause of a `for` header",
@@ -3908,7 +3902,7 @@ impl Frame<'_> {
         range: TextRange,
     ) -> Ran {
         let Some(path) = statement.array() else {
-            return fail(evaluator, range, "`foreach` names no array");
+            return report(evaluator, range, "`foreach` names no array");
         };
         let names = statement.loop_variable_slots();
         let (ty, dimensions) = self.foreach_header(evaluator, &path, &names, FrameMode::Execute)?;
@@ -4186,7 +4180,7 @@ impl Frame<'_> {
         range: TextRange,
     ) -> Ran {
         if !selector_type.is_integral() && *selector_type != DataType::String {
-            return fail(
+            return report(
                 evaluator,
                 selector.text_range(),
                 format!(
@@ -4252,7 +4246,7 @@ impl Frame<'_> {
         range: TextRange,
     ) -> Ran {
         let Some(selector) = statement.selector() else {
-            return fail(evaluator, range, "the `case` has no selector");
+            return report(evaluator, range, "the `case` has no selector");
         };
         if statement.is_matches() {
             return self.case_matches(evaluator, statement, &selector);
@@ -4304,7 +4298,7 @@ impl Frame<'_> {
                 let at = index
                     .checked_sub(1)
                     .map_or(&selector, |item| &items[item].0);
-                return fail(
+                return report(
                     evaluator,
                     at.text_range(),
                     CaseComparison::refused(&types, index),
@@ -4319,7 +4313,7 @@ impl Frame<'_> {
             .value
         };
         let Some(selected) = value(evaluator, &selector) else {
-            return fail(
+            return report(
                 evaluator,
                 selector.text_range(),
                 "the selector of a `case` is not a constant",
@@ -4415,13 +4409,13 @@ impl Frame<'_> {
         range: TextRange,
     ) -> Ran {
         let Some(lvalue) = assignment.lvalue() else {
-            return fail(evaluator, range, "the assignment has no left-hand side");
+            return report(evaluator, range, "the assignment has no left-hand side");
         };
         let Some(value) = assignment.value() else {
-            return fail(evaluator, range, "the assignment has no value");
+            return report(evaluator, range, "the assignment has no value");
         };
         if assignment.control().is_some() {
-            return fail(
+            return report(
                 evaluator,
                 range,
                 "a timing control on an assignment in a constant function",
@@ -4446,7 +4440,7 @@ impl Frame<'_> {
                 // An invalid array index reads the element type's default.
                 default
             } else {
-                return fail(
+                return report(
                     evaluator,
                     lvalue.syntax().text_range(),
                     "the left-hand side of the assignment is not a value",
@@ -5868,7 +5862,7 @@ impl Frame<'_> {
     fn inc_dec(&mut self, evaluator: &mut Evaluator<'_>, statement: &ast::IncDecStmt) -> Ran {
         let range = statement.syntax().text_range();
         let Some(lvalue) = statement.lvalue() else {
-            return fail(evaluator, range, "the increment has no left-hand side");
+            return report(evaluator, range, "the increment has no left-hand side");
         };
         let kind = if statement.operator() == Some("++") {
             SyntaxKind::PLUS
@@ -5969,7 +5963,7 @@ impl Frame<'_> {
             } else {
                 format!("the {aggregate} `{name}` has no constant value to update")
             };
-            return fail(evaluator, range, message);
+            return report(evaluator, range, message);
         };
         // Only a string or an aggregate replacement can change the size of
         // a fixed-size array, but any element appended to a variable-size
@@ -6031,7 +6025,7 @@ impl Frame<'_> {
                         break;
                     }
                     let Some(initial) = Value::initial(ty) else {
-                        return fail(
+                        return report(
                             evaluator,
                             range,
                             "the queue element has no default constant value",

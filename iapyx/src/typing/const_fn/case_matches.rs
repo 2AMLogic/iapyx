@@ -4,7 +4,7 @@
 
 use crate::typing::constructs::{flag, member_key};
 
-use super::{fail, readable_as_truth, report, validate::BodyError, Frame, FrameMode, Local, Ran};
+use super::{readable_as_truth, report, validate::BodyError, Frame, FrameMode, Local, Ran};
 use crate::typing::{
     case::{CaseComparison, DontCares},
     data_type::{Member, StructType},
@@ -913,7 +913,7 @@ impl Frame<'_> {
                 continue;
             };
             let Some(pattern) = declarations.case_patterns.get(&item.syntax().text_range()) else {
-                return fail(
+                return report(
                     evaluator,
                     item.syntax().text_range(),
                     "internal error: the case pattern was not resolved",
