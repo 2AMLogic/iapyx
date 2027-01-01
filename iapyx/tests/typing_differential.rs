@@ -8438,7 +8438,8 @@ fn verilator_parts_from_the_standard_on_a_reduction() {
 /// A reduction Verilator 5.054 refuses as this crate does, in a statement
 /// that does not run (IEEE 1800-2017 §7.12, §7.12.3): more arguments than an
 /// iterator, an argument without a `with` clause, declared or not, an
-/// expression as the iterator, and an unpacked struct as the operand.
+/// expression as the iterator, a scope qualifier on an iterator, and an
+/// unpacked struct as the operand.
 #[test]
 fn verilator_refuses_a_malformed_reduction_in_a_statement_that_does_not_run() {
     if !have_reference("verilator", "compare the reductions that are refused") {
@@ -8454,6 +8455,11 @@ fn verilator_refuses_a_malformed_reduction_in_a_statement_that_does_not_run() {
             "expects simple variable name",
         ),
         ("struct_operand", "s.sum()", "expects a numeric"),
+        (
+            "qualified_index",
+            "a.sum with (item::index() == 1 ? 1 : 2)",
+            "Package/class for ':: reference' not found",
+        ),
     ] {
         let function = format!(
             "typedef struct {{ int score; }} s_t;\nfunction automatic int f(); int a[2]; \

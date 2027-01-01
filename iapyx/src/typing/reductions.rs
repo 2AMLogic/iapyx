@@ -16,12 +16,12 @@
 //! clause inside a clause hides or reads the iterator around it.
 
 use iapyx_syntax::ast::{self, AstNode};
-use iapyx_syntax::{SyntaxKind, SyntaxNode, TextRange};
+use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, TextRange};
 use iapyx_value::Sign;
 
 use crate::typing::data_type::{ArrayDimension, ArrayType, DataType};
 use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
-use crate::typing::expr::whole_expression;
+use crate::typing::expr::{value_selections, whole_expression};
 use crate::typing::methods::{compare_assoc_keys, Method, MethodCall};
 use crate::typing::operators::Operand;
 use crate::typing::scope::{identifier_key, Binding, IteratorIndex, LocalNames};
@@ -135,6 +135,25 @@ impl IteratorClause {
             &call.child_node(SyntaxKind::WITH_CLAUSE)?,
             arguments.as_ref(),
         )
+    }
+
+    /// The element and its index, with just their types when checking a clause.
+    fn bindings(&self, array: &ArrayType, at: Option<(Value, Value)>) -> LocalNames {
+        let (key, element) = at.unzip();
+        let key_type = match array.dims.first() {
+            Some(ArrayDimension::Any) => None,
+            Some(ArrayDimension::Associative(index)) => Some((**index).clone()),
+            _ => Some(DataType::int()),
+        };
+        let index = IteratorIndex {
+            binding: key_type.map(|ty| Binding::Value { ty, value: key }),
+            dimensions: array.dimension_count(),
+        };
+        let element = Binding::Value {
+            ty: array.element_type(),
+            value: element,
+        };
+        LocalNames::iterator(&self.name, element, index)
     }
 }
 
@@ -295,6 +314,15 @@ impl Evaluator<'_> {
             };
             result = Some(value.convert_to(&ty));
         }
+        // With no elements the projection was typed but never evaluated.
+        // Check its callees as in an untaken conditional arm (§13.4.3).
+        if let (None, Some(clause)) = (&result, &clause) {
+            let names = clause.bindings(array, None);
+            let expression = SyntaxElement::Node(clause.expression.clone());
+            if !self.with_local_names(&names, |inner| inner.check_untaken_expression(&expression)) {
+                return Self::poison();
+            }
+        }
         let value = result.unwrap_or_else(|| empty(&ty));
         Evaluated::new(ty, Some(value))
     }
@@ -366,21 +394,7 @@ impl Evaluator<'_> {
         at: Option<(Value, Value)>,
     ) -> Evaluated {
         let want = at.is_some();
-        let (key, element) = at.unzip();
-        let key_type = match array.dims.first() {
-            Some(ArrayDimension::Any) => None,
-            Some(ArrayDimension::Associative(index)) => Some((**index).clone()),
-            _ => Some(DataType::int()),
-        };
-        let index = IteratorIndex {
-            binding: key_type.map(|ty| Binding::Value { ty, value: key }),
-            dimensions: array.dimension_count(),
-        };
-        let element = Binding::Value {
-            ty: array.element_type(),
-            value: element,
-        };
-        let names = LocalNames::iterator(&clause.name, element, index);
+        let names = clause.bindings(array, at);
         self.with_local_names(&names, |inner| {
             // What a mixed `inside` selector keeps of a read holds for one
             // element, and the next one reads the same expression.
@@ -414,19 +428,19 @@ impl Evaluator<'_> {
         callee: &ast::PathExpr,
         want: bool,
     ) -> Option<Evaluated> {
-        let parts: Vec<_> = callee.syntax().children().collect();
-        let [name, member] = parts.as_slice() else {
-            return None;
+        let name = callee.name()?;
+        self.scope.iterator_index(name)?;
+        // Like a bare index, a call selects a member of a value. Keep the
+        // separator so `::` is diagnosed at the qualifier.
+        let mut steps = value_selections(callee.syntax(), 1);
+        let member = match steps.next()? {
+            Ok(member) => member,
+            Err((at, message)) => return Some(self.error(at, message)),
         };
-        if member.kind() != SyntaxKind::PATH_NAME {
+        if member.kind() != SyntaxKind::PATH_NAME || steps.next().is_some() {
             return None;
         }
-        self.index_of_iterator(
-            name.first_token_text()?,
-            member,
-            &MethodCall::from(call),
-            want,
-        )
+        self.index_of_iterator(name, &member, &MethodCall::from(call), want)
     }
 
     /// `index` after a parenthesized iterator, `(v).index`.

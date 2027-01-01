@@ -1324,6 +1324,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::a_reduction_gives_the_width_of_a_declaration_of_an_elaborated_design`
 - `tests/typing_sv.rs::the_iterator_of_a_reduction_is_local_to_its_with_clause`
 - `tests/typing_sv.rs::a_reduction_can_project_a_conditional`
+- `tests/typing_sv.rs::a_reduction_in_a_later_enum_initializer_opens_its_own_scope`
+- `tests/typing_sv.rs::an_empty_reduction_checks_calls_without_running_the_projection`
+- `tests/typing_sv.rs::a_reduction_requires_a_dot_before_the_iterator_index`
 - `tests/typing_sv.rs::a_reduction_keeps_its_iterator_in_a_skipped_operand`
 - `tests/typing_sv.rs::a_reduction_reads_the_index_type_in_a_type_reference`
 - `tests/typing_sv.rs::reductions_of_unknown_bits_of_reals_of_structs_and_of_no_element`
@@ -5143,6 +5146,13 @@ result (§11.4.7, §11.4.11). In `type(A.sum with (item.index))`, the result
 has the index type of `A` (§6.23, §7.12.4). A constant function can also
 use the iterator to select a queue to update. In
 `a.sum with (q[item].pop_front())` the pop changes `q[item]`.
+
+An iterator declared in an enum initializer has its own scope, even when
+the enum has already declared other members (§6.19). The iterator is a
+value, so `item.index()` reads its index and `item::index()` is an error
+at `::` (§7.12.4). An empty array gives zero in the projected type.
+The evaluator checks the functions called by the clause without running
+the clause (§13.4.3).
 
 The rows were measured on 2027-01-01 with the pinned Icarus Verilog 13.0
 (`iverilog -g2012`) and Verilator 5.054 (`verilator --binary -Wno-fatal`).

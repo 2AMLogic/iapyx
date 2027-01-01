@@ -34287,6 +34287,110 @@ fn a_reduction_can_project_a_conditional() {
     assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(6));
 }
 
+/// An enumerator initializer sees the preceding members (§6.19), but its
+/// projection declares the iterator in a scope of its own (§7.12).
+#[test]
+fn a_reduction_in_a_later_enum_initializer_opens_its_own_scope() {
+    for call in ["A.sum with (item)", "(A).sum(ZERO) with (ZERO)"] {
+        let scope = scope_of_sv(&format!(
+            "localparam int A[2] = '{{1, 2}};
+             function automatic int f();
+               typedef enum int {{ ZERO = 0, TOTAL = {call}, NEXT = TOTAL + 1 }} state_t;
+               return TOTAL + ZERO;
+             endfunction"
+        ));
+        assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(3), "{call}");
+    }
+
+    // A pattern in the initializer still checks its own declarations.
+    let (_, diagnostics, _) = scope_reporting(
+        "typedef struct packed { bit a, b; } pair_t;
+         localparam pair_t P = '{1, 0};
+         function automatic int f();
+           typedef enum int { ZERO = 0, TOTAL = P matches '{.dup, .dup} ? 1 : 2 } state_t;
+           return TOTAL;
+         endfunction
+         localparam R = f();",
+    );
+    assert_eq!(diagnostics.messages(), ["the pattern binds `dup` twice"]);
+
+    // A member still conflicts with an earlier declaration in its block.
+    let (_, diagnostics, source) = scope_reporting(
+        "localparam int A[2] = '{1, 2};
+         function automatic int f();
+           begin
+             int TOTAL;
+             typedef enum int { ZERO = 0, TOTAL = A.sum with (item) } state_t;
+             return TOTAL;
+           end
+         endfunction
+         localparam R = f();",
+    );
+    declared_twice_at_second(&diagnostics, &source, "TOTAL");
+}
+
+/// A projection over no elements still checks the functions it calls
+/// (§13.4.3), without evaluating the arguments or the calls.
+#[test]
+fn an_empty_reduction_checks_calls_without_running_the_projection() {
+    for (body, at, message) in [
+        (
+            "int a[2]; return a.sum(1, 2);",
+            "a.sum(1, 2)",
+            "takes no arguments",
+        ),
+        ("return signal + n;", "signal", "`signal` is a variable"),
+    ] {
+        for (array, call) in [
+            ("q[$]", "q.sum with (bad(item))"),
+            ("q[]", "(q).product(v) with (bad(v))"),
+            ("q[int]", "q.or with (bad(item.index()))"),
+        ] {
+            let (scope, diagnostics, source) = scope_reporting(&format!(
+                "int signal;
+                 function automatic int bad(int n); {body} endfunction
+                 function automatic int f(); int {array}; return {call}; endfunction
+                 localparam R = f();"
+            ));
+            let [error] = diagnostics.errors() else {
+                panic!("{source}: {diagnostics:?}");
+            };
+            assert!(error.message.contains(message), "{source}: {error:?}");
+            let (start, end) = error.range.as_usize();
+            assert_eq!(&source[start..end], at);
+            assert!(scope.get("R").and_then(Binding::value).is_none());
+        }
+    }
+
+    let scope = scope_of_sv(
+        "function automatic shortint id(int v); return v; endfunction
+         function automatic int f();
+           int q[$]; int p[$] = '{7};
+           int total = q.sum with (id(item + p.pop_front()));
+           return total * 10 + p.size();
+         endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(1));
+}
+
+/// The iterator is a value. Its index is selected with a dot (§7.12.4).
+#[test]
+fn a_reduction_requires_a_dot_before_the_iterator_index() {
+    let scope = scope_of_sv("localparam int A[1:2] = '{1, 2};");
+    for projection in ["item.index()", "item.index() == 1 ? 1 : 2"] {
+        let valid = format!("A.sum with ({projection})");
+        assert_eq!(eval_sv(&scope, &valid).to_i128(), Some(3));
+        let invalid = valid.replace("item.", "item::");
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, &invalid, &mut diagnostics), None);
+        let [error] = diagnostics.errors() else {
+            panic!("{invalid}: {diagnostics:?}");
+        };
+        assert_eq!(reported_text(&invalid, error.range), "::");
+        assert_eq!(error.message, "a value cannot be used as the scope of `::`");
+    }
+}
+
 /// For each operator the first element skips the right operand and the
 /// other two read it. Only the iterator is bound by the clause (§11.4.7).
 #[test]

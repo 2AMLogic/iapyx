@@ -94,8 +94,9 @@ enum Visit {
     /// `matches`.
     PredicateTerm(super::case_matches::Term, Access),
     Declare(String, Local, TextRange),
+    /// An enum member and the declarations in its scope before the enum.
+    DeclareMember(ast::EnumName, std::ops::Range<usize>),
     LeaveScope(usize),
-    LeaveEnum,
 }
 
 /// Declares the variables of a pattern and reads its constants.
@@ -745,10 +746,8 @@ fn walk_on(
     let at_site = matches!(site, WalkSite::Expression(_));
     let mut disable_targets = DisableTargets::new();
     let mut declared_enum = None;
-    // Where the block being walked began in `locals`, and where the enum
-    // whose names are being declared began.
+    // Where each enclosing block began in `locals`.
     let mut blocks: Vec<usize> = Vec::new();
-    let mut enums: Vec<usize> = Vec::new();
     // The operands of the type queries met so far, each read for a type.
     let mut operands: Vec<TextRange> = Vec::new();
     while let Some(visit) = pending.pop() {
@@ -784,20 +783,30 @@ fn walk_on(
                 continue;
             }
             Visit::Declare(name, kind, at) => {
-                // An internal repeat is diagnosed by enum typing. Only compare
-                // members with declarations that precede this enum.
                 let base = blocks.last().copied().unwrap_or(0);
-                let before = enums.last().copied().unwrap_or(locals.len());
-                declare_local(&mut locals, base..before, name, kind, at)?;
+                let end = locals.len();
+                declare_local(&mut locals, base..end, name, kind, at)?;
+                continue;
+            }
+            Visit::DeclareMember(member, before) => {
+                // Enum typing diagnoses repeats within the enum itself.
+                if let Some(name) = member.name() {
+                    let at = name_range(member.syntax());
+                    for name in enum_member_names(name, member.range())? {
+                        declare_local(
+                            &mut locals,
+                            before.clone(),
+                            name,
+                            Local::ConstantOrType,
+                            at,
+                        )?;
+                    }
+                }
                 continue;
             }
             Visit::LeaveScope(count) => {
                 locals.truncate(count);
                 blocks.pop();
-                continue;
-            }
-            Visit::LeaveEnum => {
-                enums.pop();
                 continue;
             }
         };
@@ -1134,12 +1143,19 @@ fn walk_on(
                 }
             }
             ENUM_DECL => {
-                // A name one enum declares twice is reported where the enum
-                // is read, so its names are checked against the names the
-                // scope declared before the enum alone.
-                pending.extend(node.children().map(|child| Visit::Node(child, access)));
-                pending.push(Visit::LeaveEnum);
-                enums.push(locals.len());
+                let declaration = ast::EnumDecl::from_syntax(node);
+                let before = blocks.last().copied().unwrap_or(0)..locals.len();
+                if let Some(base) = declaration.base_type() {
+                    pending.push(Visit::Node(base.syntax().clone(), access));
+                }
+                for member in declaration.names() {
+                    // The initializer sees only the preceding members. Its
+                    // own declarations use their full lexical scope.
+                    if let Some(value) = member.value() {
+                        pending.push(Visit::Node(value, access));
+                    }
+                    pending.push(Visit::DeclareMember(member, before.clone()));
+                }
             }
             TYPEDEF_DECL => {
                 let decl = ast::TypedefDecl::from_syntax(node);
@@ -1162,19 +1178,6 @@ fn walk_on(
                         kind,
                         name_range(decl.syntax()),
                     ));
-                }
-            }
-            ENUM_NAME => {
-                let member = ast::EnumName::from_syntax(node);
-                if let Some(value) = member.value() {
-                    pending.push(Visit::Node(value, access));
-                }
-                if let Some(name) = member.name() {
-                    // The initializer sees only the preceding members.
-                    let at = name_range(member.syntax());
-                    for name in enum_member_names(name, member.range())? {
-                        pending.push(Visit::Declare(name, Local::ConstantOrType, at));
-                    }
                 }
             }
             _ => pending.extend(node.children().map(|child| Visit::Node(child, access))),
