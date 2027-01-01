@@ -34160,9 +34160,13 @@ fn an_unpacked_tagged_default_uses_only_the_first_member() {
     let scope = scope_of_sv(&format!(
         "{UNPACKED_TAGGED}
          typedef union tagged {{ int First; int Unused[1000000]; }} large_t;
+         typedef union tagged {{ int Rows[1048576][$]; void Empty; }} rows_t;
          function automatic int f();
            choice_t u;
            large_t a[2];
+           rows_t source[2] = '{{default: tagged Empty}};
+           rows_t copied[] = new[2](source);
+           if (copied[1] != tagged Empty) return -1;
            a[0].First += 3;
            return (u == E) + a[0].First + a[1].First;
          endfunction"
@@ -34195,6 +34199,120 @@ fn an_unpacked_tagged_value_charges_its_active_payload_to_the_width_limit() {
             diagnostics.all()
         );
     }
+}
+
+#[test]
+fn a_local_tagged_union_keeps_its_type_throughout_a_call() {
+    for body in [
+        "return u == tagged A 42;",
+        "return u === tagged A 42;",
+        "t v = 1 ? u : tagged B; return v == u;",
+        "localparam t P = tagged A 42; return u == P;",
+        "typedef union tagged { t Inner; void E; } outer_t;
+         outer_t v = tagged Inner u;
+         if (v matches tagged Inner .x) u = x;
+         case (v) matches
+           tagged Inner .y: return y == u;
+           default: return 0;
+         endcase",
+        "begin
+           union tagged { int A; void B; } v = tagged A 42;
+           return v == tagged A 42;
+         end",
+    ] {
+        let scope = scope_of_sv(&format!(
+            "function automatic int f();
+               typedef union tagged {{ int A; void B; }} t;
+               t u = tagged A 42;
+               {body}
+             endfunction
+             localparam int P1 = f() + f();"
+        ));
+        assert_eq!(eval_sv(&scope, "P1").to_i128(), Some(2), "{body}");
+    }
+
+    one_error_at(
+        "function automatic int f();
+           typedef union tagged { int A; void B; } t;
+           typedef union tagged { int A; void B; } other_t;
+           t u = tagged A 42;
+           other_t v = tagged A 42;
+           return u == v;
+         endfunction
+         localparam int P = f();",
+        "u == v",
+        "compares operands of equivalent types",
+    );
+}
+
+#[test]
+fn copies_of_a_tagged_payload_count_empty_values_as_well_as_bits() {
+    for body in [
+        "t u[1025] = '{1025{tagged Rows '{default: 0}}};",
+        "t u[]; u = new[1025];",
+        "t u[]; t src[1] = '{tagged E}; u = new[1025](src);",
+        "t u[$]; t row; for (int i = 0; i < 1025; i++) u.push_back(row);",
+        "t u[$]; t row; for (int i = 0; i < 1025; i++) u[i] = row;",
+        "t u[int]; t row; for (int i = 0; i < 1025; i++) u[i] = row;",
+        "typedef union tagged { void E; } unit_t;
+         unit_t a[1025][1024] = '{default: '{default: tagged E}};",
+    ] {
+        let source = format!(
+            "module m;
+             function automatic int f();
+               typedef union tagged {{ int Rows[1024][$]; void E; }} t;
+               {body}
+               return 1;
+             endfunction
+             localparam int P = f();
+             endmodule"
+        );
+        let (scope, diagnostics) = module_reporting_sv(&source);
+        assert_eq!(
+            diagnostics.messages(),
+            ["the array has too many elements"],
+            "{body}"
+        );
+        assert!(scope.get("P").and_then(Binding::value).is_none());
+    }
+}
+
+#[test]
+fn a_tagged_queue_charges_only_retained_active_values() {
+    // Each union, payload array and 1022 empty queues occupy 1024 slots.
+    // The full queue is exactly at the limit. A void tag costs one more.
+    let function = "function automatic int f(input int extra);
+                      typedef union tagged { int Rows[1022][$]; void E; } t;
+                      t row;
+                      t u[$];
+                      for (int i = 0; i < 1024; i++) u.push_back(row);
+                      u.pop_front();
+                      u.push_front(row);
+                      u[0] = tagged E;
+                      u[0:0] = '{row};
+                      if (extra) u.push_back(tagged E);
+                      return u.size();
+                    endfunction";
+    let scope = scope_of_sv(function);
+    assert_eq!(eval_sv(&scope, "f(0)").to_i128(), Some(1024));
+    let (message, _) = one_diagnostic(&format!("{function} localparam int P = f(1);"));
+    assert_eq!(message, "the array has too many elements");
+
+    // A full bounded queue drops a push at the back and evicts its last
+    // element on insertion. Neither operation increases its footprint.
+    let bounded = scope_of_sv(
+        "function automatic int f();
+           typedef union tagged { int Rows[1022][$]; void E; } t;
+           t row;
+           t u[$:1023] = '{1025{row}};
+           u.push_back(row);
+           u.insert(1, row);
+           u.delete(0);
+           u.push_front(row);
+           return u.size();
+         endfunction",
+    );
+    assert_eq!(eval_sv(&bounded, "f()").to_i128(), Some(1024));
 }
 
 #[test]
@@ -34276,6 +34394,8 @@ fn an_inactive_unpacked_member_cannot_be_read_or_written() {
         ("u.Small++;", "Small"),
         ("u.Rows.push_back(2);", "Rows"),
         ("u.Rows[5] = 2;", "Rows"),
+        ("u.Rows[$ - 1] = 2;", "Rows"),
+        ("u.Rows[$ - 1:$] = '{1, 2};", "Rows"),
         ("return u.Rows.pop_back();", "Rows"),
     ] {
         let source = format!(

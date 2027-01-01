@@ -552,12 +552,8 @@ impl Evaluator<'_> {
                 parts.record = self.type_in(child);
                 TypeStep::More
             }
-            SyntaxKind::STRUCT_DECL | SyntaxKind::UNION_DECL => {
-                parts.record = Some(self.record(child));
-                TypeStep::More
-            }
-            SyntaxKind::ENUM_DECL => {
-                parts.record = Some(self.enumeration(child));
+            SyntaxKind::STRUCT_DECL | SyntaxKind::UNION_DECL | SyntaxKind::ENUM_DECL => {
+                parts.record = Some(self.nominal_type(child));
                 TypeStep::More
             }
             SyntaxKind::PATH_EXPR => {
@@ -1094,6 +1090,28 @@ impl Evaluator<'_> {
             Some(Binding::Type(ty)) => Some(self.referenced_named_type(ty, &path)),
             _ => None,
         }
+    }
+
+    /// Resolve the declaration in each pass so that reads of its bounds
+    /// and initializers are checked in that scope. Share the member or name
+    /// list with earlier reads of this very node, including those retained
+    /// by pattern bindings, local parameters and inferred tagged targets.
+    fn nominal_type(&mut self, node: &SyntaxNode) -> DataType {
+        let errors = self.diags.error_count();
+        let ty = if node.kind() == SyntaxKind::ENUM_DECL {
+            self.enumeration(node)
+        } else {
+            self.record(node)
+        };
+        if ty == DataType::Error || self.diags.error_count() != errors {
+            return ty;
+        }
+        let mut types = self.nominal_types.borrow_mut();
+        if let Some((_, known)) = types.iter().find(|(decl, _)| decl == node) {
+            return known.clone();
+        }
+        types.push((node.clone(), ty.clone()));
+        ty
     }
 
     /// A `struct` or a `union`, packed or not (§7.2, §7.3).

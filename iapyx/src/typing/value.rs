@@ -48,6 +48,100 @@ pub enum Value {
     Assoc(Vec<(Value, Value)>, Option<Box<Value>>),
 }
 
+/// One budget for constructing an aggregate and updating it in a function.
+/// A declared width reserves its fixed storage. Otherwise count the values
+/// held below the root as well as their bits, since an empty queue or a
+/// single `void` tag can occupy a slot without contributing any bits.
+#[derive(Clone, Default)]
+pub(super) struct AggregateSize {
+    bits: u128,
+    parts: u128,
+    pub(super) declared: bool,
+}
+
+impl AggregateSize {
+    pub(super) fn new(width: Option<u128>) -> Self {
+        Self {
+            bits: width.unwrap_or(0),
+            parts: 0,
+            declared: width.is_some(),
+        }
+    }
+
+    pub(super) fn of(ty: &DataType, value: &Value) -> Self {
+        let mut size = Self::new(ty.value_bits());
+        size.bits += value.unaccounted_bits_of(ty, size.declared);
+        if !size.declared {
+            size.parts = value.allocated_parts() - 1;
+        }
+        size
+    }
+
+    pub(super) fn check(&self) -> Result<(), String> {
+        checked_total(self.bits, "the constant")?;
+        if self.parts > u128::from(MAX_WIDTH) {
+            return Err("the array has too many elements".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn retain(&mut self, parts: u128) -> Result<(), String> {
+        self.parts += parts;
+        self.check()
+    }
+
+    pub(super) fn charge_slot(
+        &mut self,
+        ty: &DataType,
+        value: &Value,
+        copies: usize,
+    ) -> Result<(), String> {
+        self.charge(ty, value, copies, !self.declared)
+    }
+
+    /// Packed subparts of an entry are assembled into one value, so only
+    /// the containing slot counts toward the allocation limit.
+    pub(super) fn charge(
+        &mut self,
+        ty: &DataType,
+        value: &Value,
+        copies: usize,
+        count_parts: bool,
+    ) -> Result<(), String> {
+        self.bits += value.unaccounted_bits_of(ty, self.declared) * copies as u128;
+        if count_parts {
+            self.parts += value.allocated_parts() * copies as u128;
+        }
+        self.check()
+    }
+
+    /// A compound write can shrink a newly created default, or replace
+    /// several elements at once. Check its final size after all changes.
+    pub(super) fn add(&mut self, ty: &DataType, value: &Value) {
+        self.bits += value.unaccounted_bits_of(ty, self.declared);
+        if !self.declared {
+            self.parts += value.allocated_parts();
+        }
+    }
+
+    pub(super) fn remove(&mut self, ty: &DataType, value: &Value) {
+        self.bits -= value.unaccounted_bits_of(ty, self.declared);
+        if !self.declared {
+            self.parts -= value.allocated_parts();
+        }
+    }
+
+    pub(super) fn add_entry(&mut self, key: &Value, value: &Value, ty: &DataType) {
+        self.bits += Value::entry_bits(key, value, ty);
+        self.parts += key.allocated_parts() + value.allocated_parts();
+    }
+
+    pub(super) fn remove_entry(&mut self, key: &Value, value: &Value, ty: &DataType) {
+        self.bits -= Value::entry_bits(key, value, ty);
+        self.parts -= key.allocated_parts() + value.allocated_parts();
+    }
+}
+
 impl Value {
     /// The low `width` bits of `value` (IEEE 1364-2005 §5.4.1 truncates a
     /// value assigned to a narrower variable).
@@ -686,12 +780,14 @@ impl Value {
         }
         let no_default = || format!("the type `{ty}` has no representable default constant value");
         if ty.is_aggregate() {
-            let bits = ty
-                .value_bits()
+            let declared = ty.value_bits();
+            let bits = declared
                 .or_else(|| initial_stored_bits(ty))
                 .ok_or_else(no_default)?;
             checked_total(bits, "the default value")?;
-            if allocated_parts(ty).is_none_or(|parts| parts > u128::from(MAX_WIDTH)) {
+            if initial_parts(ty, declared.is_some())
+                .is_none_or(|parts| parts > u128::from(MAX_WIDTH))
+            {
                 return Err(format!(
                     "the default value exceeds the allocation limit of {MAX_WIDTH} parts"
                 ));
@@ -800,23 +896,28 @@ fn initial_stored_bits(ty: &DataType) -> Option<u128> {
     }
 }
 
-/// The values allocated for the default of `ty`, each at least one bit: a
-/// fixed dimension holds one for each element, and a dynamic array or a
-/// queue, which starts empty, none. `None` past what fits in a count.
-fn allocated_parts(ty: &DataType) -> Option<u128> {
+/// The slots below the root of a default, before allocating any of them.
+/// A fixed-width array reserves its elements by their declared width.
+/// In a variable-size value, count the nested array containers too, as
+/// `Value::allocated_parts` does when the value is copied.
+fn initial_parts(ty: &DataType, declared: bool) -> Option<u128> {
+    let child = |ty: &DataType| {
+        let slot = !declared || !matches!(ty, DataType::Array(_));
+        initial_parts(ty, declared)?.checked_add(u128::from(slot))
+    };
     match ty {
         DataType::Array(array) => match array.dims.first()? {
             ArrayDimension::Fixed(range) => range
                 .checked_len()?
-                .checked_mul(allocated_parts(&array.element_type())?.max(1)),
-            _ => Some(1),
+                .checked_mul(child(&array.element_type())?),
+            _ => Some(0),
         },
         DataType::Struct(record) if !record.packed && record.tagged => {
             let first = &record.members.first()?.ty;
             if *first == DataType::Void {
-                Some(1)
+                Some(0)
             } else {
-                allocated_parts(first)?.checked_add(1)
+                child(first)
             }
         }
         DataType::Struct(StructType {
@@ -825,10 +926,10 @@ fn allocated_parts(ty: &DataType) -> Option<u128> {
             tagged: false,
             members,
             ..
-        }) => members.iter().try_fold(1u128, |total, member| {
-            total.checked_add(allocated_parts(&member.ty)?)
-        }),
-        _ => Some(1),
+        }) => members
+            .iter()
+            .try_fold(0u128, |total, member| total.checked_add(child(&member.ty)?)),
+        _ => Some(0),
     }
 }
 
@@ -1053,9 +1154,19 @@ impl core::fmt::Display for Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{collapse_unknown, convert_bits, convert_string_bits, Value};
-    use crate::typing::data_type::{DataType, RealType};
+    use super::{collapse_unknown, convert_bits, convert_string_bits, initial_parts, Value};
+    use crate::typing::data_type::{ArrayDimension, ArrayType, DataType, Range, RealType};
     use iapyx_value::{Bit, Sign};
+
+    #[test]
+    fn a_default_reserves_rows_only_when_the_aggregate_has_no_fixed_width() {
+        let matrix = DataType::Array(ArrayType {
+            element: Box::new(DataType::logic()),
+            dims: vec![ArrayDimension::Fixed(Range::new(0, 1023)); 2],
+        });
+        assert_eq!(initial_parts(&matrix, true), Some(1_048_576));
+        assert_eq!(initial_parts(&matrix, false), Some(1_048_576 + 1024));
+    }
 
     #[test]
     fn integers_keep_their_width_and_sign() {

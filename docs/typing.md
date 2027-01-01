@@ -511,6 +511,12 @@ default into the struct. An element or member assignment in a constant
 function checks the size of the resulting array or struct, including
 strings in nested rows, structs and members.
 
+When the type has no fixed storage width, the evaluator also allows at most
+2^20 values below the root of an aggregate. Each nested container counts,
+including an empty queue. A tagged union contributes only its active payload
+in addition to the union itself. A `void` tag takes no payload slot. A
+bounded queue counts the elements it keeps after an insertion.
+
 A declared type is bounded as a value is. The bits of a type's element
 times every packed dimension written around it, a named type repeated by a
 dimension, and the members of a packed struct together may hold at most

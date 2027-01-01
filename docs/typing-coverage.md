@@ -1002,6 +1002,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - Packed unions: members of equal width, all at bit 0
 - Packed tagged unions (§7.3.2): members of any widths, `void` among them, all at bit 0, under a tag that numbers them in the order written, in as few bits as hold the last number, at the most significant end; `$bits` is the tag and the widest member. The bits between a narrower member and the tag, which the standard leaves undefined, are `0`.
 - An unpacked tagged union (§7.3.2) holds the index of the active member and its value in the declared type. A `void` member has no payload. The default uses the first member. Assigning the whole union can change the active member. A copy keeps its own payload, including nested arrays, structures and tagged unions.
+- A function-local declaration keeps its type identity (§6.22.1) when an expression takes a type from context, a pattern binds a payload or a local parameter supplies a value. Separate union declarations remain distinct even when they list the same members.
+- The allocation limit counts every retained union and its active payload, including empty arrays. An inactive member adds no storage.
 - `tagged Member value` (§11.9) takes its union from an initializer, an assignment, an argument, a `return`, an entry of an assignment pattern or the value of an enclosing `tagged` expression or `tagged` pattern constant.
 - A cast that writes the type, `u_t'(tagged Member value)`, the other operand of an equality or case equality, and the other branch of `?:` can also supply the union (§11.9). When both branches are `tagged` expressions, the conditional takes the union from its context. Equality of unpacked tagged values compares the tags first and compares payloads only for the same member, under the same equality operator.
 - For a packed tagged union, wildcard equality and relational comparisons can also supply the type. In `inside` (§11.4.13) and a constant function's `case`, `casez`, `casex` or `case ... inside` (§12.5), the selector supplies its packed union to each `tagged` item and each finite range bound. The comparison includes the tag and payload. A case checks all items for type errors and stops evaluating their values at the first match.
@@ -1015,6 +1017,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 **Implemented by**
 
 - `record`
+- `nominal_type`
 - `tagged_value`
 - `member_mut`
 - `part_equality`
@@ -1031,6 +1034,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::an_unpacked_tagged_union_holds_one_typed_member`
 - `tests/typing_sv.rs::an_unpacked_tagged_default_uses_only_the_first_member`
 - `tests/typing_sv.rs::an_unpacked_tagged_value_charges_its_active_payload_to_the_width_limit`
+- `tests/typing_sv.rs::a_local_tagged_union_keeps_its_type_throughout_a_call`
+- `tests/typing_sv.rs::copies_of_a_tagged_payload_count_empty_values_as_well_as_bits`
+- `tests/typing_sv.rs::a_tagged_queue_charges_only_retained_active_values`
 - `tests/typing_sv.rs::unpacked_tagged_patterns_bind_only_the_active_payload`
 - `tests/typing_sv.rs::a_constant_function_can_update_and_replace_an_unpacked_tagged_member`
 - `tests/typing_sv.rs::unpacked_tagged_equality_compares_the_tag_then_the_payload`

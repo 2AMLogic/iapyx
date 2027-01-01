@@ -795,22 +795,6 @@ impl DataType {
         Some(DataType::Array(array))
     }
 
-    /// Whether a value can hold an array that takes no bits when empty.
-    pub(crate) fn has_variable_size_array(&self) -> bool {
-        match self {
-            Self::Array(array) => {
-                let (mut dims, base) = array.shape();
-                dims.any(|dim| !matches!(dim, ArrayDimension::Fixed(_)))
-                    || base.has_variable_size_array()
-            }
-            Self::Struct(record) if !record.packed && (!record.union || record.tagged) => record
-                .members
-                .iter()
-                .any(|member| member.ty.has_variable_size_array()),
-            _ => false,
-        }
-    }
-
     /// An unmatched member of this type can require recursive application
     /// of type and default keys (§10.9.2). A simple bit vector is a leaf.
     pub(crate) fn has_pattern_subparts(&self) -> bool {
