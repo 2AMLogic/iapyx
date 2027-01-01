@@ -153,102 +153,75 @@ pub enum DefKind {
     Udp,
 }
 
-/// A gate or switch type (IEEE 1364-2005 clause 7; IEEE 1800 clause 28).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GateKind {
-    And,
-    Nand,
-    Or,
-    Nor,
-    Xor,
-    Xnor,
-    Buf,
-    Not,
-    Bufif0,
-    Bufif1,
-    Notif0,
-    Notif1,
-    Nmos,
-    Pmos,
-    Cmos,
-    Rnmos,
-    Rpmos,
-    Rcmos,
-    Tran,
-    Tranif0,
-    Tranif1,
-    Rtran,
-    Rtranif0,
-    Rtranif1,
-    Pullup,
-    Pulldown,
+/// Declares each gate and switch type once, with its keyword, and emits the
+/// type, the lookups in both directions between a type and its keyword, and
+/// the list of every type. The order here is the order of the variants and of
+/// that list, which is the order elaboration defines the types in and so the
+/// order of their definitions in a design.
+macro_rules! gate_kinds {
+    ($($kind:ident => $keyword:literal,)*) => {
+        /// A gate or switch type (IEEE 1364-2005 clause 7; IEEE 1800 clause 28).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum GateKind {
+            $($kind,)*
+        }
+
+        impl GateKind {
+            /// Every gate type, in the order declared.
+            pub(crate) const ALL: &[GateKind] = &[$(GateKind::$kind,)*];
+
+            /// Every gate type, by its keyword.
+            // A keyword given to two types names the first alone, and a gate
+            // of the first is held under the definition of the second. A
+            // repeated keyword is an error here, where it is otherwise a
+            // warning.
+            #[deny(unreachable_patterns)]
+            pub fn from_name(name: &str) -> Option<GateKind> {
+                Some(match name {
+                    $($keyword => GateKind::$kind,)*
+                    _ => return None,
+                })
+            }
+
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(GateKind::$kind => $keyword,)*
+                }
+            }
+        }
+    };
+}
+
+gate_kinds! {
+    And => "and",
+    Nand => "nand",
+    Or => "or",
+    Nor => "nor",
+    Xor => "xor",
+    Xnor => "xnor",
+    Buf => "buf",
+    Not => "not",
+    Bufif0 => "bufif0",
+    Bufif1 => "bufif1",
+    Notif0 => "notif0",
+    Notif1 => "notif1",
+    Nmos => "nmos",
+    Pmos => "pmos",
+    Cmos => "cmos",
+    Rnmos => "rnmos",
+    Rpmos => "rpmos",
+    Rcmos => "rcmos",
+    Tran => "tran",
+    Tranif0 => "tranif0",
+    Tranif1 => "tranif1",
+    Rtran => "rtran",
+    Rtranif0 => "rtranif0",
+    Rtranif1 => "rtranif1",
+    Pullup => "pullup",
+    Pulldown => "pulldown",
 }
 
 impl GateKind {
-    /// Every gate type, by its keyword.
-    pub fn from_name(name: &str) -> Option<GateKind> {
-        Some(match name {
-            "and" => GateKind::And,
-            "nand" => GateKind::Nand,
-            "or" => GateKind::Or,
-            "nor" => GateKind::Nor,
-            "xor" => GateKind::Xor,
-            "xnor" => GateKind::Xnor,
-            "buf" => GateKind::Buf,
-            "not" => GateKind::Not,
-            "bufif0" => GateKind::Bufif0,
-            "bufif1" => GateKind::Bufif1,
-            "notif0" => GateKind::Notif0,
-            "notif1" => GateKind::Notif1,
-            "nmos" => GateKind::Nmos,
-            "pmos" => GateKind::Pmos,
-            "cmos" => GateKind::Cmos,
-            "rnmos" => GateKind::Rnmos,
-            "rpmos" => GateKind::Rpmos,
-            "rcmos" => GateKind::Rcmos,
-            "tran" => GateKind::Tran,
-            "tranif0" => GateKind::Tranif0,
-            "tranif1" => GateKind::Tranif1,
-            "rtran" => GateKind::Rtran,
-            "rtranif0" => GateKind::Rtranif0,
-            "rtranif1" => GateKind::Rtranif1,
-            "pullup" => GateKind::Pullup,
-            "pulldown" => GateKind::Pulldown,
-            _ => return None,
-        })
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            GateKind::And => "and",
-            GateKind::Nand => "nand",
-            GateKind::Or => "or",
-            GateKind::Nor => "nor",
-            GateKind::Xor => "xor",
-            GateKind::Xnor => "xnor",
-            GateKind::Buf => "buf",
-            GateKind::Not => "not",
-            GateKind::Bufif0 => "bufif0",
-            GateKind::Bufif1 => "bufif1",
-            GateKind::Notif0 => "notif0",
-            GateKind::Notif1 => "notif1",
-            GateKind::Nmos => "nmos",
-            GateKind::Pmos => "pmos",
-            GateKind::Cmos => "cmos",
-            GateKind::Rnmos => "rnmos",
-            GateKind::Rpmos => "rpmos",
-            GateKind::Rcmos => "rcmos",
-            GateKind::Tran => "tran",
-            GateKind::Tranif0 => "tranif0",
-            GateKind::Tranif1 => "tranif1",
-            GateKind::Rtran => "rtran",
-            GateKind::Rtranif0 => "rtranif0",
-            GateKind::Rtranif1 => "rtranif1",
-            GateKind::Pullup => "pullup",
-            GateKind::Pulldown => "pulldown",
-        }
-    }
-
     /// How many terminals the gate takes: the fewest, and the most when
     /// the count is fixed.
     pub fn terminals(self) -> (usize, Option<usize>) {

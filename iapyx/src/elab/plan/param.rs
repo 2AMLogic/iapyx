@@ -878,13 +878,16 @@ fn evaluate_value(
     let inner = const_fn::through_paren(node);
     let form = inner.kind();
     match ty {
-        // Still check the initializer, but a failed declared type cannot
-        // take the initializer's self-determined width and value. A value
-        // that reaches a pattern has neither: the pattern takes the declared
-        // type (§10.9), which has reported why it failed, and read with no
-        // type it would be reported as standing where nothing gives it one.
+        // Still check the initializer. Where the declaration would give a
+        // tagged expression or an assignment pattern its type (§10.8, §11.9,
+        // §10.9), preserve the failed target so it cannot be mistaken for an
+        // absent one: the type has reported why it failed, and a pattern read
+        // with no type would be reported as standing where nothing gives it
+        // one.
         ResolvedType::Error => {
-            if !Evaluator::reaches_assignment_pattern(node) {
+            if Evaluator::reaches_tagged(node) || Evaluator::reaches_assignment_pattern(node) {
+                cx.expression(node, Some(&DataType::Error));
+            } else {
                 cx.expression_in_width(node, None);
             }
             plain(Value::Error)

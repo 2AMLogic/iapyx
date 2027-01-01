@@ -167,11 +167,15 @@ table, under a heading that names the row: `What is not elaborated` and
 - An `inside` expression (§11.4.13) and a streaming concatenation (§11.4.14) are read by the typing layer's evaluator wherever elaboration reads a constant, in a parameter initializer, a range bound, a generate condition, a case selector, a loop limit and a defparam value alike (#526): the left operand is compared with each candidate by `==`, a string among them, and the bits are taken in the order the slice size names.
 - A `matches` expression (§11.4.13), an assignment pattern that nothing gives a type (§10.9) and `type(...)` as a value (§6.23) are refused in that layer's words, in each of those places, the first as a construct that layer does not read and the other two as errors of the language; `type(...)` is read there as an operand of `==`, `!=`, `===` and `!==` beside another, and as the selector and the items of a `case` that holds nothing else.
 - `new`, an increment and a decrement, and an assertion or a constraint expression are reported by elaboration where they stand.
-- A tagged union expression in a constant expression is the typing layer's to read (IEEE 1800-2017 §11.9): one that no context gives a union, as the value of a parameter written without a type, a range bound, a generate condition or an override, is an error of the design at the expression, reported once. The initializer of an integral parameter is read in the width of its type, so `localparam int Q = tagged Valid 1;` is reported in the same words. In a process expression a tagged union expression is reported by elaboration where it stands.
+- A `tagged` expression needs a tagged union type from its context (IEEE 1800-2017 §11.9). In a constant expression, the typing layer reports a missing union type once at `tagged`. A range bound, a generate condition and an override of an integral or untyped parameter supply no union type. An integral parameter gives its initializer only a width, so `localparam int Q = tagged Valid 1;` gives the same error. In a process expression a tagged union expression is reported by elaboration where it stands.
+- When a parameter declares a tagged union type that elaboration cannot represent, the declaration or typedef reports the unsupported type. A `tagged` initializer, instance override or `defparam` value needs no cast. The declared type reaches through parentheses, both arms of a conditional and each corner of a `min:typ:max` (§10.8).
 
 **Tests**
 
 - `tests/elaboration_coverage.rs::typing`
+- `tests/elaboration.rs::a_tagged_initializer_keeps_the_context_of_an_unsupported_parameter_type`
+- `tests/elaboration.rs::a_tagged_override_of_an_integral_or_inferred_parameter_has_no_union_context`
+- `tests/elaboration.rs::an_unsupported_tagged_parameter_type_still_checks_the_override`
 - `tests/elaboration.rs::a_name_in_a_constant_expression_is_read_by_the_typing_layer`
 - `tests/elaboration.rs::a_select_reports_a_name_that_has_no_value_or_type`
 - `tests/elaboration.rs::a_hierarchical_name_the_typing_evaluator_reaches_is_reported_as_one`
@@ -1384,6 +1388,8 @@ table, under a heading that names the row: `What is not elaborated` and
 
 - `tests/elaboration_coverage.rs::gates`
 - `tests/elaboration.rs::gates_check_their_terminals_and_keep_their_delay_and_strength`
+- `tests/elaboration_coverage.rs::the_gates_probe_holds_every_gate_under_the_definition_of_its_keyword`
+- `tests/elaboration_coverage.rs::a_gate_type_is_named_by_its_keyword_in_lower_case_alone`
 
 ### User-defined primitives
 
