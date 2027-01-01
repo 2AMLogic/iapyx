@@ -482,7 +482,7 @@ pub struct ArrayType {
 impl ArrayType {
     /// Typedefs can split the unpacked dimensions across several array
     /// types. Compare the declared bounds in order through those aliases.
-    fn shape(&self) -> (impl Iterator<Item = &ArrayDimension>, &DataType) {
+    pub(crate) fn shape(&self) -> (impl Iterator<Item = &ArrayDimension>, &DataType) {
         let layers = std::iter::successors(Some(self), |array| array.element.array());
         let base = &*layers
             .clone()
