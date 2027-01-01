@@ -639,6 +639,10 @@ pub(crate) struct Builder {
     /// The prototypes a class declares with `extern`, whose body a
     /// declaration outside the class gives (IEEE 1800 §8.24).
     pub(super) extern_methods: BTreeSet<SymbolId>,
+    /// Where a name nothing declares stands in a position an implicit net
+    /// fills (IEEE 1800 §6.10) while `default_nettype none` is in effect: the
+    /// walk reports the directive there and not a plain miss.
+    pub(super) refused_implicit_nets: BTreeSet<(FileId, TextSize)>,
     /// The `bind` directives of the files (IEEE 1800 §23.11), in order.
     pub(super) binds: Vec<PendingBind>,
     /// Per-instance declarations for each bound name, keyed by the symbol
@@ -814,6 +818,7 @@ impl Builder {
             out_of_block_constraints: BTreeMap::new(),
             refused_outside: BTreeSet::new(),
             extern_methods: BTreeSet::new(),
+            refused_implicit_nets: BTreeSet::new(),
             binds: Vec::new(),
             bound: BTreeMap::new(),
             in_bind: InBind::None,
@@ -3793,7 +3798,7 @@ mod tests {
             "module m; int w; function int f(int x); return x; endfunction\n",
             "initial w = f(f(f(1)));\n",
             "endmodule\n",
-            "module n; int q; assign r = q; endmodule\n",
+            "module n; int q; assign q = r; endmodule\n",
         );
         let mut builder = Builder::collect(vec![SourceFile::systemverilog("t.sv", source)]);
         builder.walk_depth_limit = 2;
@@ -3831,7 +3836,7 @@ mod tests {
         // operators long resolves whole in each, and every name in it.
         let chain = format!("w{}", " + w".repeat(2_000));
         let source = format!(
-            "module m; int w; int q = {chain}; initial w = {chain}; assign r = {chain}; endmodule\n"
+            "module m; int w; int q = {chain}; initial w = {chain}; assign q = {chain}; initial q = r; endmodule\n"
         );
         let mut builder = Builder::collect(vec![SourceFile::systemverilog("t.sv", &source)]);
         builder.walk_depth_limit = 2;

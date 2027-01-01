@@ -105,8 +105,11 @@ impl Use {
         }
     }
 
+    /// Whether the declaration `declaration` of `file` stands at or before
+    /// the use. A use written at the position of the declaration is the
+    /// declaration itself, as the name of an implicit net is (§6.10).
     fn follows(self, file: FileId, declaration: &SyntaxNode) -> bool {
-        Self::at(file, declaration) < self
+        Self::at(file, declaration) <= self
     }
 }
 
@@ -2078,6 +2081,41 @@ fn import_parts(item: &SyntaxNode) -> (Option<String>, Option<String>, bool) {
     (package, rest, wildcard)
 }
 
+/// The simple names `written` writes: itself when it is a name, and each
+/// simple name among the operands of a concatenation (IEEE 1800 §6.10).
+fn implicit_net_names(written: &SyntaxNode, names: &mut Vec<SyntaxNode>) {
+    match ast::expr_kind(written.clone()) {
+        Some(ast::ExprKind::Path(path)) => names.push(path.syntax().clone()),
+        Some(ast::ExprKind::Concat(concat)) => {
+            for operand in concat.operands() {
+                implicit_net_names(&operand, names);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Where `default_nettype` stands in a file, in order, with whether an
+/// undeclared name declares an implicit net from there on: `` `default_nettype
+/// none `` forbids one, any other net type and `` `resetall `` permit it
+/// (IEEE 1800 §6.10; IEEE 1364-2005 §4.5). Before the first, `wire` is the
+/// default.
+fn default_nettypes(root: &SyntaxNode) -> Vec<(TextSize, bool)> {
+    root.descendant_tokens()
+        .filter(|token| token.kind() == DIRECTIVE)
+        .filter_map(|token| {
+            let mut words = token.text().split_whitespace();
+            let allowed = match (words.next(), words.next()) {
+                (Some("`resetall"), _) => true,
+                (Some("`default_nettype"), Some("none")) => false,
+                (Some("`default_nettype"), Some(_)) => true,
+                _ => return None,
+            };
+            Some((token.text_range().start, allowed))
+        })
+        .collect()
+}
+
 struct MethodArgument {
     name: String,
     direction: &'static str,
@@ -2666,6 +2704,10 @@ impl Builder {
         for &scope in &other {
             self.resolve_imports(scope);
         }
+        // The imports resolved, an undeclared name of a port connection or
+        // of the left of a continuous assignment declares its implicit net
+        // before any use is read (§6.10).
+        self.declare_implicit_nets();
         self.resolve_bases_and_wildcards(&mut other, Vec::new(), &mut bases);
         self.check_extern_prototypes();
         self.check_base_cycles(&bases);
@@ -3824,6 +3866,12 @@ impl Builder {
                     )
                 } else if let Some(package) = package {
                     package
+                } else if self.in_bind == InBind::None
+                    && self.refused_implicit_nets.contains(&(file, range.start))
+                {
+                    format!(
+                        "`{name}` is not declared, and `default_nettype none` forbids an implicit net"
+                    )
                 } else if self.in_bind == InBind::None {
                     format!(
                         "`{name}` is not declared: no declaration in this scope, its enclosing scopes, `$unit` or a package import"
@@ -9287,9 +9335,6 @@ impl Builder {
                 self.queue(pending, scope, file, &child);
             }
             MODULE_HEADER => self.walk_header(scope, file, &child),
-            NET_ASSIGN if self.wildcard_uses.is_none() => {
-                self.walk_net_assignment(scope, file, &child);
-            }
             INSTANTIATION => {
                 if let Some(uses) = &mut self.wildcard_uses {
                     uses.push((
@@ -13705,39 +13750,137 @@ impl Builder {
         });
     }
 
-    fn walk_net_assignment(&mut self, scope: ScopeId, file: FileId, assignment: &SyntaxNode) {
-        for child in assignment.children() {
-            let Some(node) = child
-                .child_node(PATH_EXPR)
-                .filter(|_| child.kind() == LVALUE)
-            else {
-                self.walk(scope, file, &child);
-                continue;
-            };
-            let parsed = path::parse(&node);
-            let missing_net = matches!(parsed.segments.as_slice(), [name]
-                if !name.system && name.keyword.is_none() && name.selects.is_empty()
-                    && self.lookup(scope, &name.text, self.used(file, &node)) == Err(Miss::NotFound));
-            if !missing_net {
-                self.walk(scope, file, &child);
+    /// An identifier used in a port connection of an instance, in a
+    /// terminal of a gate or a primitive, or on the left of a continuous
+    /// assignment, which nothing declares there, declares an implicit net
+    /// of the scope the construct is written in (IEEE 1800 §6.10; IEEE
+    /// 1364-2005 §4.5). The net is declared where that identifier stands, so
+    /// a use before it is a use before its declaration (§6.5) and the name
+    /// resolves from there on. A name within a concatenation is one of
+    /// them; a select, a hierarchical name, a `.name` connection, a `.*`
+    /// and a procedural assignment declare none. While `default_nettype
+    /// none` is in effect, none is declared and the use is reported there.
+    /// The instantiation of a `bind` directive is read in its target
+    /// (§23.11) and declares nothing here.
+    fn declare_implicit_nets(&mut self) {
+        let allowed: Vec<Vec<(TextSize, bool)>> = self
+            .files
+            .iter()
+            .map(|file| default_nettypes(&file.parse.syntax()))
+            .collect();
+        // The construct each scope is the scope of: read in source order,
+        // the walk enters a generate scope when it reaches its construct
+        // and passes over what belongs to any other scope, where no
+        // continuous assignment and no instantiation stands.
+        let owners: HashMap<(FileId, TextRange), ScopeId> = self
+            .scopes
+            .iter()
+            .enumerate()
+            .filter_map(|(scope, inner)| {
+                let node = inner.node.as_ref()?;
+                Some(((inner.file, node.text_range()), scope))
+            })
+            .collect();
+        for root in 0..self.scopes.len() {
+            if !matches!(
+                self.scopes[root].kind,
+                ScopeKind::Module | ScopeKind::Interface | ScopeKind::Program
+            ) {
                 continue;
             }
-            self.error(
-                file,
-                node.text_range(),
-                format!(
-                    "`{}` is not declared; implicit nets in continuous assignments are not resolved yet",
-                    parsed.text()
-                ),
-            );
-            self.references.push(Reference {
-                node,
-                scope,
-                file,
-                target: None,
-                instance: None,
-                sites: Vec::new(),
-            });
+            let Some(node) = self.scopes[root].node.clone() else {
+                continue;
+            };
+            let file = self.scopes[root].file;
+            let mut pending = vec![(root, node)];
+            while let Some((scope, node)) = pending.pop() {
+                match node.kind() {
+                    NET_ASSIGN => {
+                        for lvalue in node.child_nodes(LVALUE) {
+                            for written in ast::exprs(&lvalue) {
+                                self.implicit_nets_in(scope, file, &written, &allowed[file]);
+                            }
+                        }
+                        continue;
+                    }
+                    INSTANTIATION => {
+                        for instance in node.child_nodes(INSTANCE) {
+                            for connection in ast::Instance::from_syntax(instance)
+                                .connections()
+                                .into_iter()
+                                .flat_map(|connections| connections.connections())
+                            {
+                                let Some(written) =
+                                    connection.expr().and_then(|expr| expr.node().cloned())
+                                else {
+                                    continue;
+                                };
+                                self.implicit_nets_in(scope, file, &written, &allowed[file]);
+                            }
+                        }
+                        continue;
+                    }
+                    BIND_DECL => continue,
+                    _ => {}
+                }
+                let children: Vec<SyntaxNode> = node.children().collect();
+                for child in children.into_iter().rev() {
+                    match owners.get(&(file, child.text_range())) {
+                        Some(&owner)
+                            if matches!(
+                                self.scopes[owner].kind,
+                                ScopeKind::GenerateBlock | ScopeKind::GenerateLoop
+                            ) =>
+                        {
+                            pending.push((owner, child))
+                        }
+                        Some(_) => {}
+                        None => pending.push((scope, child)),
+                    }
+                }
+            }
+        }
+    }
+
+    /// The simple names `written` is, a name alone or one per simple
+    /// operand of a concatenation, declared as implicit nets in `scope`
+    /// where nothing declares them and `allowed`, the `default_nettype`
+    /// history of the file, permits one.
+    fn implicit_nets_in(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        written: &SyntaxNode,
+        allowed: &[(TextSize, bool)],
+    ) {
+        let mut names = Vec::new();
+        implicit_net_names(written, &mut names);
+        for path in names {
+            let parsed = path::parse(&path);
+            let [name] = parsed.segments.as_slice() else {
+                continue;
+            };
+            if name.system || name.keyword.is_some() || !name.selects.is_empty() {
+                continue;
+            }
+            let used = self.used(file, &path);
+            if !matches!(
+                lookup(&self.tables(), scope, &name.text, used),
+                Err(Miss::NotFound)
+            ) {
+                continue;
+            }
+            let at = path.text_range().start;
+            let permitted = allowed
+                .iter()
+                .rev()
+                .find(|&&(start, _)| start < at)
+                .is_none_or(|&(_, allowed)| allowed);
+            if !permitted {
+                self.refused_implicit_nets.insert((file, at));
+                continue;
+            }
+            self.declare(scope, &name.text, SymbolKind::Net, path, file);
         }
     }
 

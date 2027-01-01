@@ -9140,17 +9140,19 @@ fn an_ordered_connection_with_no_port_at_its_position_is_reported() {
             "t.sv:2:47: error: `leaf` declares one port; ordered connection 3 (`y`) has no port",
         ]
     );
-    // The names of a reported connection are still resolved.
+    // The names of a reported connection are still read: `z` is an
+    // implicit net, as any identifier of a port connection is (§6.10).
     let design = resolve(concat!(
         "module leaf(input logic a, input logic b); endmodule\n",
         "module top; logic x, y; leaf u(x, y, z); endmodule",
     ));
     assert_eq!(
         rendered(&design),
-        [
-            "t.sv:2:38: error: `leaf` declares 2 ports; ordered connection 3 (`z`) has no port",
-            "t.sv:2:38: error: `z` is not declared: no declaration in this scope, its enclosing scopes, `$unit` or a package import",
-        ]
+        ["t.sv:2:38: error: `leaf` declares 2 ports; ordered connection 3 (`z`) has no port"]
+    );
+    assert_eq!(
+        declared(&design, element(&design, "top"), "z"),
+        SymbolKind::Net
     );
 }
 
@@ -16293,7 +16295,7 @@ fn an_undeclared_variable_is_not_taken_for_a_class_of_std() {
             "`mailbox` is not declared",
         ),
         (
-            "module top; wire a; assign process = a; endmodule",
+            "module top; wire a; assign a = process; endmodule",
             "`process` is not declared",
         ),
         (
@@ -16608,22 +16610,437 @@ module top; wire y; leaf u(.\y+ (y)); endmodule",
     one_error(&design, &["`y` is already declared in this scope"]);
 }
 
+/// "If an identifier is used in a port expression declaration, a primitive
+/// instance terminal, or the left-hand side of a continuous assignment"
+/// and nothing declares it, an implicit net is declared with that name
+/// (IEEE 1800 §6.10; IEEE 1364-2005 §4.5): each use from there on names the
+/// net, in each of the three positions, and a simple name within a
+/// concatenation is one too.
 #[test]
-fn an_implicit_net_in_a_continuous_assignment_reports_the_limitation_at_the_lvalue() {
+fn an_undeclared_name_in_an_implicit_net_position_declares_a_net() {
+    let design = resolve(concat!(
+        "module leaf(input p, output q); endmodule\n",
+        "module top;\n",
+        "  assign x = 1;\n",
+        "  initial $display(x);\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        declared(&design, element(&design, "top"), "x"),
+        SymbolKind::Net
+    );
+    all_resolved(&design, "x");
+
+    let design = resolve(concat!(
+        "module leaf(input p, output q); endmodule\n",
+        "module top;\n",
+        "  logic a;\n",
+        "  leaf u(.p(b), .q(c));\n",
+        "  leaf v(d, e);\n",
+        "  assign f = b & c & d & e;\n",
+        "  and g(h, f, a);\n",
+        "  initial $display(f, h);\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let top = element(&design, "top");
+    for name in ["b", "c", "d", "e", "f", "h"] {
+        assert_eq!(declared(&design, top, name), SymbolKind::Net, "{name}");
+        all_resolved(&design, name);
+    }
+    // `a`, the six implicit nets and the two instances.
+    assert_eq!(design.symbols_of(body(&design, "top")).len(), 10);
+
+    // A simple name within a concatenation, on the left of an assignment
+    // and in a connection; a select of a declared name beside it declares
+    // nothing.
+    let design = resolve(concat!(
+        "module leaf(input [1:0] p); endmodule\n",
+        "module top;\n",
+        "  wire [1:0] y;\n",
+        "  assign {y[1], x} = 2'b10;\n",
+        "  leaf u({x, y[0]});\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        declared(&design, element(&design, "top"), "x"),
+        SymbolKind::Net
+    );
+    assert_eq!(
+        design
+            .symbols_of(body(&design, "top"))
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["u", "x", "y"]
+    );
+
+    // Two assignments to one undeclared name declare one net, and a module
+    // of the same name does not stand in the way (§3.13).
+    let design = resolve(concat!(
+        "module x; endmodule\n",
+        "module top;\n",
+        "  assign x = 1;\n",
+        "  assign x = 2;\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let uses = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == "x")
+        .map(|reference| reference.target)
+        .collect::<Vec<_>>();
+    assert_eq!(uses.len(), 2, "{uses:?}");
+    assert_eq!(uses[0], uses[1], "one net");
+}
+
+/// The implicit net is declared in the scope its name is written in, a
+/// generate block or the body of a loop generate included, where a
+/// hierarchical name reaches it (§6.10, §23.6). From outside that scope the
+/// name declares nothing there.
+#[test]
+fn an_implicit_net_is_declared_in_the_scope_it_is_written_in() {
+    let design = resolve(concat!(
+        "module top;\n",
+        "  if (1) begin : g\n",
+        "    assign x = 1;\n",
+        "    initial $display(x);\n",
+        "  end\n",
+        "  initial $display(g.x);\n",
+        "  for (genvar i = 0; i < 2; i = i + 1) begin : h\n",
+        "    assign y = i;\n",
+        "  end\n",
+        "  initial $display(h[0].y, h[1].y);\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let g = design
+        .scopes()
+        .iter()
+        .position(|scope| scope.name.as_deref() == Some("g"))
+        .unwrap();
+    assert_eq!(design.lookup(g, "y"), None, "`y` is not in `g`");
+    assert_eq!(
+        design.lookup(design.element_by_id(element(&design, "top")).scope, "x"),
+        None
+    );
+    assert_eq!(
+        design.symbol(design.lookup(g, "x").unwrap()).kind,
+        SymbolKind::Net
+    );
+    assert_eq!(
+        target(&design, "g.x"),
+        Target::Symbol(design.lookup(g, "x").unwrap())
+    );
+    all_resolved(&design, "h[0].y");
+    all_resolved(&design, "h[1].y");
+
+    // A single item of a conditional or of a loop, with no block of its
+    // own, is a scope as well (§27.5).
+    let design = resolve(concat!(
+        "module top;\n",
+        "  if (1) assign x = 1;\n",
+        "  for (genvar i = 0; i < 2; i = i + 1) assign y = i;\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let top = body(&design, "top");
+    assert_eq!(design.symbols_of(top).get("x"), None);
+    assert_eq!(design.symbols_of(top).get("y"), None);
+    assert_eq!(
+        design
+            .scopes()
+            .iter()
+            .filter(|scope| scope.symbols.contains_key("x"))
+            .count(),
+        1
+    );
+}
+
+/// The net is declared where its name stands in one of the three
+/// positions. A use before that is a use before its declaration (§6.5),
+/// and a use in one of the positions before another declares it there.
+#[test]
+fn an_implicit_net_is_declared_where_its_name_stands() {
+    let design = resolve(concat!(
+        "module top;\n",
+        "  assign y = x;\n",
+        "  assign x = 1;\n",
+        "endmodule\n",
+    ));
+    reports(
+        &design,
+        &["t.sv:2:14: error: `x` is used before its declaration: the net is declared at 3:10"],
+    );
+    all_resolved(&design, "y");
+
+    let design = resolve(concat!(
+        "module leaf(input p); endmodule\n",
+        "module top;\n",
+        "  leaf u(.p(x));\n",
+        "  assign x = 1;\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let uses = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == "x")
+        .map(|reference| reference.target)
+        .collect::<Vec<_>>();
+    assert_eq!(uses.len(), 2, "{uses:?}");
+    assert_eq!(uses[0], uses[1], "one net, declared at the connection");
+    assert!(uses[0].is_some());
+    // A declaration of the name written later in the same scope comes
+    // too late for the use before it, as for a declared net.
+    let design = resolve("module top;\n  assign x = 1;\n  wire x;\nendmodule\n");
+    reports(
+        &design,
+        &["t.sv:2:10: error: `x` is used before its declaration: the net is declared at 3:8"],
+    );
+    assert_eq!(
+        design
+            .symbols_of(body(&design, "top"))
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["x"]
+    );
+}
+
+/// An implicit net is declared where nothing declares the name: a net or
+/// a variable of the scope or of an enclosing one, and a name a package
+/// exports, are read instead; a name two wildcard imports export stays
+/// ambiguous (§26.3).
+#[test]
+fn an_implicit_net_is_declared_where_nothing_declares_the_name() {
+    let design = resolve(concat!(
+        "module top;\n",
+        "  wire x;\n",
+        "  assign x = 1;\n",
+        "  if (1) begin : g\n",
+        "    assign x = 2;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        design
+            .symbols_of(body(&design, "top"))
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["g", "x"]
+    );
+    assert_eq!(
+        design
+            .scopes()
+            .iter()
+            .filter(|scope| scope.symbols.contains_key("x"))
+            .count(),
+        1
+    );
+    all_resolved(&design, "x");
+
+    let design = resolve(concat!(
+        "module top;\n",
+        "  logic x;\n",
+        "  leaf u(.p(x));\n",
+        "endmodule\n",
+        "module leaf(input p); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        design
+            .symbol(design.lookup(body(&design, "top"), "x").unwrap())
+            .kind,
+        SymbolKind::Var
+    );
+
+    let design = resolve(concat!(
+        "package p; parameter x = 1; endpackage\n",
+        "module top;\n",
+        "  import p::*;\n",
+        "  assign x = 1;\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    assert!(design.symbols_of(body(&design, "top")).is_empty());
+    assert!(matches!(
+        target(&design, "x"),
+        Target::Symbol(symbol) if design.symbol(symbol).kind == SymbolKind::Param { local: false }
+    ));
+
+    let design = resolve(concat!(
+        "package a; parameter x = 1; endpackage\n",
+        "package b; parameter x = 2; endpackage\n",
+        "module top;\n",
+        "  import a::*, b::*;\n",
+        "  assign x = 1;\n",
+        "endmodule\n",
+    ));
+    one_error(&design, &["`x` is ambiguous: it is exported by"]);
+}
+
+/// While `default_nettype none` is in effect, no implicit net is declared
+/// and the name is reported where it stands; `` `resetall `` and another
+/// `default_nettype` let one be declared again, from where they stand, in
+/// the file they are in (IEEE 1800 §6.10; IEEE 1364-2005 clause 19).
+#[test]
+fn default_nettype_none_forbids_an_implicit_net() {
+    let refused = "`x` is not declared, and `default_nettype none` forbids an implicit net";
+    let design = resolve(concat!(
+        "`default_nettype none\n",
+        "module top;\n",
+        "  assign x = 1;\n",
+        "endmodule\n",
+    ));
+    one_error(&design, &["t.sv:3:10: error:", refused]);
+    assert!(design.symbols_of(body(&design, "top")).is_empty());
+
+    let design = resolve(concat!(
+        "`default_nettype none\n",
+        "module leaf(input p); endmodule\n",
+        "module top;\n",
+        "  leaf u(.p(x));\n",
+        "  and g(y, x);\n",
+        "endmodule\n",
+    ));
+    reports(
+        &design,
+        &[
+            &format!("t.sv:4:13: error: {refused}"),
+            "t.sv:5:9: error: `y` is not declared, and `default_nettype none` forbids an implicit net",
+            &format!("t.sv:5:12: error: {refused}"),
+        ],
+    );
+    // The name is still read where it is used after.
+    assert_eq!(reference(&design, "x").target, None);
+
+    let design = resolve(concat!(
+        "`default_nettype none\n",
+        "module a; assign x = 1; endmodule\n",
+        "`resetall\n",
+        "module top; assign y = 1; initial $display(y); endmodule\n",
+    ));
+    reports(&design, &[&format!("t.sv:2:18: error: {refused}")]);
+    assert_eq!(
+        declared(&design, element(&design, "top"), "y"),
+        SymbolKind::Net
+    );
+
+    let design = resolve(concat!(
+        "`default_nettype none\n",
+        "module a; assign x = 1; endmodule\n",
+        "`default_nettype wire\n",
+        "module top; assign y = 1; initial $display(y); endmodule\n",
+    ));
+    reports(&design, &[&format!("t.sv:2:18: error: {refused}")]);
+    assert_eq!(
+        declared(&design, element(&design, "top"), "y"),
+        SymbolKind::Net
+    );
+
+    // Two files: the directive of one does not reach the other.
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog(
+            "a.sv",
+            "`default_nettype none\nmodule a; assign x = 1; endmodule\n",
+        ),
+        SourceFile::systemverilog(
+            "b.sv",
+            "module top; assign y = 1; initial $display(y); endmodule\n",
+        ),
+    ]);
+    reports(&design, &[&format!("a.sv:2:18: error: {refused}")]);
+    assert_eq!(
+        declared(&design, element(&design, "top"), "y"),
+        SymbolKind::Net
+    );
+}
+
+/// Only the three positions of §6.10 declare an implicit net: a select or
+/// a hierarchical name on the left of a continuous assignment, the left of
+/// a procedural assignment or of a procedural continuous assignment, a
+/// `.name` connection and a `.*` declare none, and the name is reported
+/// where it stands.
+#[test]
+fn no_implicit_net_is_declared_outside_the_three_positions() {
+    for (program, message) in [
+        (
+            "module top;\n  assign x[0] = 1;\nendmodule\n",
+            "t.sv:2:10: error: `x` is not declared",
+        ),
+        (
+            "module top;\n  assign top.x = 1;\nendmodule\n",
+            "t.sv:2:14: error: `x` is not declared in `top`",
+        ),
+        (
+            "module top;\n  initial x = 1;\nendmodule\n",
+            "t.sv:2:11: error: `x` is not declared",
+        ),
+        (
+            "module top;\n  always x = 1;\nendmodule\n",
+            "t.sv:2:10: error: `x` is not declared",
+        ),
+        (
+            "module top;\n  initial assign x = 1;\nendmodule\n",
+            "t.sv:2:18: error: `x` is not declared",
+        ),
+        (
+            "module leaf(input x); endmodule\nmodule top;\n  leaf u(.x);\nendmodule\n",
+            "t.sv:3:11: error: `x` is not declared",
+        ),
+        (
+            "module leaf(input p); endmodule\nmodule top;\n  leaf u(.*);\nendmodule\n",
+            "t.sv:3:10: error: `.*` finds no `p` in scope",
+        ),
+    ] {
+        let design = resolve(program);
+        one_error(&design, &[message]);
+        let top = design
+            .scopes()
+            .iter()
+            .position(|scope| scope.name.as_deref() == Some("top"))
+            .unwrap();
+        assert!(
+            !design.symbols_of(top).contains_key("x") && !design.symbols_of(top).contains_key("p"),
+            "{program}"
+        );
+    }
+}
+
+/// The rule is Verilog-2005's as well (IEEE 1364-2005 §4.5): a file read
+/// as Verilog-2005 declares the net in each of the three positions.
+#[test]
+fn an_implicit_net_in_verilog_2005_declares_a_net() {
     let source = concat!(
         "`default_nettype wire\n",
+        "module leaf(p, q);\n",
+        "  input p; output q;\n",
+        "  assign q = p;\n",
+        "endmodule\n",
         "module top(output y);\n",
-        "assign x=1'b0;\n",
-        "assign y=x;\n",
-        "endmodule",
+        "  assign x = 1'b0;\n",
+        "  leaf u(x, w);\n",
+        "  assign y = w;\n",
+        "endmodule\n",
     );
     let design = Design::resolve(vec![SourceFile::verilog2005("legacy.v", source)]);
-    let diagnostics = rendered(&design);
-    assert_eq!(diagnostics.len(), 2, "{}", design.render());
-    assert!(diagnostics[0].starts_with("legacy.v:3:8: error:"));
-    assert!(diagnostics[0].contains("implicit nets in continuous assignments"));
-    assert!(diagnostics[1].starts_with("legacy.v:4:10: error:"));
-    assert_eq!(reference(&design, "x").target, None);
+    clean(&design);
+    assert_eq!(
+        declared(&design, element(&design, "top"), "x"),
+        SymbolKind::Net
+    );
+    assert_eq!(
+        declared(&design, element(&design, "top"), "w"),
+        SymbolKind::Net
+    );
+    all_resolved(&design, "x");
+    all_resolved(&design, "w");
 }
 
 #[test]
@@ -26545,7 +26962,7 @@ fn a_long_binary_chain_resolves_on_a_small_stack() {
     // fraction of this length.
     let n = 50_000;
     let source = format!(
-        "module m; int w, a; assign w = {}; endmodule\nmodule n; int q; assign r = 1; endmodule\n",
+        "module m; int w, a; assign w = {}; endmodule\nmodule n; int q; assign q = r; endmodule\n",
         binary_chain(" + ", n)
     );
     resolve_on_stack(source, 1 << 20, move |design| {

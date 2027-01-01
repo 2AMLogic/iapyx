@@ -2985,6 +2985,342 @@ fn use_before_declaration_matches_icarus_and_the_standard() {
     }
 }
 
+/// An implicit net (IEEE 1800 §6.10; IEEE 1364-2005 §4.5): an identifier
+/// used in a port connection, in a terminal of a gate or on the left of a
+/// continuous assignment, which nothing declares, declares a net there.
+/// Icarus Verilog 13.0 and Verilator 5.054 accept each of these programs,
+/// Verilator 5.054 with a warning of the implicit net, and so does the
+/// resolver, which declares the net in the scope the identifier is written
+/// in. Verilator 5.054 reads no checker, so the checker connection is its
+/// probe alone.
+#[test]
+fn implicit_nets_match_the_references() {
+    check_typed(
+        "implicit-nets",
+        &[
+            Typed {
+                name: "the_left_of_a_continuous_assignment",
+                program: "module top; assign x = 1; initial $display(x); endmodule\n",
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_connection_by_name",
+                program: concat!(
+                    "module leaf(input p); endmodule\n",
+                    "module top; leaf u(.p(x)); assign x = 1; endmodule\n"
+                ),
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_connection_by_position",
+                program: concat!(
+                    "module leaf(input p); endmodule\n",
+                    "module top; assign x = 1; leaf u(x); endmodule\n"
+                ),
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "an_output_port_connection",
+                program: concat!(
+                    "module leaf(output p); assign p = 1; endmodule\n",
+                    "module top; leaf u(.p(x)); initial $display(x); endmodule\n",
+                ),
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "the_terminals_of_a_gate",
+                program: "module top; and g(x, a, b); assign a = 1, b = 1; endmodule\n",
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_concatenation_on_the_left",
+                program: "module top; assign {x, y} = 2'b10; initial $display(x, y); endmodule\n",
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_concatenation_in_a_connection",
+                program: concat!(
+                    "module leaf(input [1:0] p); endmodule\n",
+                    "module top; leaf u({x, y}); initial $display(x, y); endmodule\n",
+                ),
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_select_beside_a_simple_name_in_a_concatenation",
+                program: concat!(
+                    "module top; wire [1:0] y; assign {y[1], x} = 2'b10;",
+                    " initial $display(x); endmodule\n",
+                ),
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_generate_block_read_from_within",
+                program: concat!(
+                    "module top; if (1) begin : g assign x = 1;",
+                    " initial $display(x); end endmodule\n",
+                ),
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_connection_then_an_assignment",
+                program: concat!(
+                    "module leaf(input p); endmodule\n",
+                    "module top; leaf u(.p(x)); assign x = 1; endmodule\n"
+                ),
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "two_assignments_to_one_net",
+                program: "module top; assign x = 1; assign x = 2; initial $display(x); endmodule\n",
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_block_and_the_module_each_their_own_net",
+                program: concat!(
+                    "module top; if (1) begin : g assign x = 1;",
+                    " initial $display(\"g\", x); end assign x = 2;",
+                    " initial $display(\"top\", x); endmodule\n",
+                ),
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "resetall_after_default_nettype_none",
+                program: concat!(
+                    "`default_nettype none\nmodule a; wire x; assign x = 1; endmodule\n",
+                    "`resetall\nmodule top; assign y = 1; initial $display(y); endmodule\n",
+                ),
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_module_of_the_same_name",
+                program: concat!(
+                    "module x; endmodule\n",
+                    "module top; assign x = 1; initial $display(x); endmodule\n",
+                ),
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "an_escaped_identifier",
+                program: concat!(
+                    "module top;\n",
+                    "  assign \\x = 1;\n",
+                    "  initial $display(\\x );\n",
+                    "endmodule\n",
+                ),
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "an_interface_body",
+                program: concat!(
+                    "interface ibus; assign x = 1; endinterface\n",
+                    "module top; ibus i(); initial $display(i.x); endmodule\n",
+                ),
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_program_body",
+                program: concat!(
+                    "program p; assign x = 1; initial $display(x); endprogram\n",
+                    "module top; p p1(); endmodule\n",
+                ),
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_checker_connection",
+                program: concat!(
+                    "checker c(input logic a); endchecker\n",
+                    "module top; c ck(x); endmodule\n",
+                ),
+                iverilog: "syntax error",
+                verilator: "",
+                ours: &[],
+            },
+        ],
+    );
+}
+
+/// No implicit net is declared outside the three positions of §6.10, nor
+/// under `default_nettype none`. Icarus Verilog 13.0 and Verilator 5.054
+/// refuse each program, and the resolver reports the name they refuse.
+#[test]
+fn implicit_nets_the_references_refuse_are_refused() {
+    let forbidden = "` is not declared, and `default_nettype none` forbids an implicit net";
+    check_typed(
+        "no-implicit-net",
+        &[
+            Typed {
+                name: "default_nettype_none_on_the_left",
+                program: "`default_nettype none\nmodule top; assign x = 1; endmodule\n",
+                iverilog: "Net x is not defined in this context",
+                verilator: "implicit disabled with `default_nettype",
+                ours: &[forbidden],
+            },
+            Typed {
+                name: "default_nettype_none_in_a_connection",
+                program: concat!(
+                    "`default_nettype none\n",
+                    "module leaf(input p); endmodule\n",
+                    "module top; leaf u(.p(x)); endmodule\n",
+                ),
+                iverilog: "Unable to bind wire/reg/memory `x'",
+                verilator: "implicit disabled with `default_nettype",
+                ours: &[forbidden],
+            },
+            Typed {
+                name: "a_dot_name_connection",
+                program: concat!(
+                    "module leaf(input x); endmodule\n",
+                    "module top; leaf u(.x); endmodule\n",
+                ),
+                iverilog: "Unable to bind wire/reg/memory `x'",
+                verilator: "Can't find definition of variable: 'x'",
+                ours: &["`x` is not declared"],
+            },
+            Typed {
+                name: "a_wildcard_connection",
+                program: concat!(
+                    "module leaf(input p); endmodule\n",
+                    "module top; leaf u(.*); endmodule\n"
+                ),
+                iverilog: "Wildcard named port connection (.*) did not find",
+                verilator: "Can't find definition of variable: 'p'",
+                ours: &["`.*` finds no `p` in scope"],
+            },
+            Typed {
+                name: "a_procedural_assignment",
+                program: "module top; initial x = 1; endmodule\n",
+                iverilog: "Could not find variable ``x''",
+                verilator: "Can't find definition of variable: 'x'",
+                ours: &["`x` is not declared"],
+            },
+            Typed {
+                name: "a_procedural_continuous_assignment",
+                program: "module top; initial assign x = 1; endmodule\n",
+                iverilog: "Could not find variable ``x''",
+                verilator: "Can't find definition of variable: 'x'",
+                ours: &["`x` is not declared"],
+            },
+            Typed {
+                name: "a_hierarchical_name_on_the_left",
+                program: "module top; assign top.x = 1; endmodule\n",
+                iverilog: "Net top.x is not defined in this context",
+                verilator: "Can't find definition of 'x' in dotted variable/method: 'top.x'",
+                ours: &["`x` is not declared in `top`"],
+            },
+            Typed {
+                name: "a_select_of_an_undeclared_name_on_the_left",
+                program: "module top; assign x[0] = 1; endmodule\n",
+                iverilog: "is not defined in this context",
+                verilator: "Illegal bit or array select",
+                ours: &["`x` is not declared"],
+            },
+        ],
+    );
+}
+
+/// Where the references disagree about an implicit net, the resolver
+/// follows the standard. The net is declared where its identifier stands
+/// in one of the three positions (§6.10), so a use before that is a use
+/// before its declaration (§6.5): Icarus Verilog 13.0 refuses each and
+/// Verilator 5.054 accepts it, reading a name as visible in its whole
+/// scope. The net belongs to the scope the identifier is written in, a
+/// generate block included (§23.6): Icarus Verilog 13.0 reads it there and
+/// refuses the name from outside the block, where Verilator 5.054 declares
+/// it in the module instead, refuses `g.x` and reads it from outside.
+#[test]
+fn implicit_nets_where_the_references_disagree_follow_the_standard() {
+    check_typed(
+        "implicit-net-order",
+        &[
+            Typed {
+                name: "a_use_before_the_assignment_that_declares_the_net",
+                program: "module top; assign y = x; assign x = 1; initial $display(y); endmodule\n",
+                iverilog: "declaration after use",
+                verilator: "",
+                ours: &["top.sv:1:24: error: `x` is used before its declaration: the net is declared at 1:34"],
+            },
+            Typed {
+                name: "a_declaration_after_the_assignment",
+                program: "module top; assign x = 1; wire x; endmodule\n",
+                iverilog: "declaration after use",
+                verilator: "",
+                ours: &["top.sv:1:20: error: `x` is used before its declaration: the net is declared at 1:32"],
+            },
+            Typed {
+                name: "a_net_of_a_generate_block_read_from_outside",
+                program: concat!(
+                    "module top; if (1) begin : g assign x = 1; end",
+                    " assign w = x; endmodule\n",
+                ),
+                iverilog: "Unable to bind wire/reg/memory `x' in `top'",
+                verilator: "",
+                ours: &["top.sv:1:59: error: `x` is not declared"],
+            },
+            Typed {
+                name: "a_net_of_a_single_item_read_from_outside",
+                program: "module top; if (1) assign x = 1; initial $display(x); endmodule\n",
+                iverilog: "Unable to bind wire/reg/memory `x' in `top'",
+                verilator: "",
+                ours: &["`x` is not declared"],
+            },
+            Typed {
+                name: "a_net_of_a_generate_block_read_by_name",
+                program: concat!(
+                    "module top; if (1) begin : g assign x = 1; end",
+                    " initial $display(g.x); endmodule\n",
+                ),
+                iverilog: "",
+                verilator: "Can't find definition of 'x' in dotted variable/method: 'g.x'",
+                ours: &[],
+            },
+            Typed {
+                name: "a_net_of_a_loop_body_read_by_iteration",
+                program: concat!(
+                    "module top; for (genvar i = 0; i < 2; i = i + 1) begin : g",
+                    " assign x = i; end initial $display(g[0].x, g[1].x); endmodule\n",
+                ),
+                iverilog: "",
+                verilator: "Can't find definition of 'x' in dotted variable/method",
+                ours: &[],
+            },
+        ],
+    );
+}
+
 /// "If a wildcard imported symbol is made locally visible in a scope, any
 /// later locally visible declaration of the same name in that scope shall
 /// be illegal" (§26.3). Icarus Verilog 13.0 and the resolver reject the
