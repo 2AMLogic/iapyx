@@ -950,17 +950,6 @@ impl Evaluator<'_> {
         }
     }
 
-    /// Direct decimal bounds use the full design index, as in elaboration.
-    /// Operators inside a bound keep their ordinary expression sizing.
-    fn dimension_bound(&mut self, expr: &SyntaxNode) -> Index {
-        if let Some(wide) = literal::decimal_index(expr) {
-            return Index::Known {
-                number: wide.into(),
-            };
-        }
-        self.index(expr)
-    }
-
     /// The range of a `[msb:lsb]` dimension, which shall be constant.
     pub(crate) fn range_of(&mut self, dimension: &SyntaxNode) -> Option<Range> {
         self.fixed_range(dimension, false)
@@ -977,8 +966,7 @@ impl Evaluator<'_> {
             .children_with_tokens()
             .any(|element| element.kind() == SyntaxKind::COLON);
         match exprs.as_slice() {
-            [msb, lsb] if has_colon => match (self.dimension_bound(msb), self.dimension_bound(lsb))
-            {
+            [msb, lsb] if has_colon => match (self.range_bound(msb), self.range_bound(lsb)) {
                 (Index::Known { number: msb, .. }, Index::Known { number: lsb, .. }) => {
                     Some(Range::new(msb, lsb))
                 }
@@ -991,7 +979,7 @@ impl Evaluator<'_> {
                     None
                 }
             },
-            [size] if allow_size && !has_colon => match self.dimension_bound(size) {
+            [size] if allow_size && !has_colon => match self.range_bound(size) {
                 Index::Known { number, .. } if number > 0 => Some(Range::new(0, number - 1)),
                 Index::Broken => None,
                 _ => {

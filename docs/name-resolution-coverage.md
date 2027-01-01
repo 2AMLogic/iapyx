@@ -1476,7 +1476,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 **What is not resolved**
 
-- Comparing method types still requires further work for typedefs, type parameters, classes, inline aggregates and enums, and ports whose type is completed in the body. Dimension comparisons cover constant expressions independent of the declaring scope. Bounds that need a declared name or time unit and associative indexes named by a typedef remain open (§8.20, §8.24).
+- Comparing method types still requires further work for typedefs, type parameters, classes, inline aggregates and enums, and ports whose type is completed in the body. Dimension comparisons cover constant expressions independent of the declaring scope, including the length of `$sformatf("%0d", 12)`. Formatting a time with `%t` requires the declaring time scale. Bounds that need a declared name or time unit and associative indexes named by a typedef remain open (§8.20, §8.24).
 - Neither reference reads a method declared outside its class named through `$unit`, so that form has no agreeing reference and the standard decides.
 - A method built into every object is not read after the name of the class, `C::randomize()` written in a method of `C`, which Verilator 5.054 accepts and Icarus Verilog 13.0 refuses at syntax;
 - whether the standard reads it is not checked.

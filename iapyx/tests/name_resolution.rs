@@ -38987,6 +38987,9 @@ const NONMATCHING: &[(&str, &str)] = &[
     ("int a[string][2]", "int a[string][3]"),
     ("int a[4294967297:4294967297]", "int a[1:1]"),
     ("int a[(4294967297):(4294967297)]", "int a[1:1]"),
+    // A decimal conversion needs no time scale.
+    (r#"int a[$sformatf("%0d", 12).len()]"#, "int a[1]"),
+    (r#"int a[$sformatf("%%t%0d", 12).len()]"#, "int a[3]"),
     // A cast to `int` is 32 bits wide in every scale of time.
     ("int a[$bits(int'(1ns))]", "int a[31]"),
 ];
@@ -39063,6 +39066,12 @@ fn a_built_in_argument_type_matches_the_prototype() {
         "module top; timeunit 1ps; timeprecision 1ps;\n\
          class C; extern function void f(int a[int'(1ns)]); endclass\n\
          function void C::f(int a[1000]); endfunction endmodule\n",
+    ));
+    // The decimal conversion is independent of time, but its argument needs the module's unit.
+    clean(&resolve(
+        "module top; timeunit 1ps; timeprecision 1ps;\n\
+         class C; extern function void f(int a[$sformatf(\"%0d\", int'(1ns)).len()]); endclass\n\
+         function void C::f(int a[4]); endfunction endmodule\n",
     ));
     // `%0t` writes 1 in this module's scale and 1000 in the default one.
     clean(&resolve(

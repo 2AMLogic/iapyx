@@ -119,7 +119,7 @@ pub fn based(
     })
 }
 
-/// A wide plain decimal range bound may use the full signed 64-bit index
+/// A wide plain decimal bound or select may use the full signed 64-bit index
 /// range of an elaborated design. Read its directly written sign and
 /// magnitude here before the expression evaluator's 32-bit decimal rule.
 /// Ordinary literal operators use the expression evaluator. Parentheses
