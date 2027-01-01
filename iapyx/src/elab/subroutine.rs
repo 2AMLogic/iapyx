@@ -1194,7 +1194,7 @@ impl Elaborator<'_> {
         let site = plan::Site {
             reference: Some(loc),
             in_specparam: false,
-            declaration: &|_| None,
+            declaration: &|_, _| None,
         };
         let read = plan::argument_types(self.hierarchy, ctx.plan_scope, node, site);
         let mut types = read.found.unwrap_or_default().into_iter();

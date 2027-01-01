@@ -238,7 +238,6 @@ pub(crate) struct Elaborator<'a> {
     defs: HashMap<String, DefId>,
     /// The module declaration of each definition, by definition index.
     modules: Vec<Option<ModuleDecl>>,
-    default_nettypes: Vec<NetTypeHistory>,
     /// What an `input`, `output` or `inout` declaration of a body says
     /// about a port, by instance and name.
     port_views: HashMap<(InstanceId, String), decl::View>,
@@ -405,7 +404,6 @@ fn lower(
         diagnostics: Vec::new(),
         defs: HashMap::new(),
         modules: Vec::new(),
-        default_nettypes: Vec::new(),
         port_views: HashMap::new(),
         port_data: HashMap::new(),
         port_conflicts: std::collections::HashSet::new(),
@@ -497,8 +495,6 @@ impl Elaborator<'_> {
                 }
                 self.report(Diagnostic::from_syntax(self.unit, found));
             }
-            let nettypes = self.collect_default_nettypes(&root);
-            self.default_nettypes.push(nettypes);
             self.check_design_declarations(&root);
             self.collect_definitions(&root);
         }
@@ -726,7 +722,32 @@ impl Elaborator<'_> {
             .is_some_and(|branch| branch.contains_range(node.text_range()))
     }
 
-    // ---- the directives -------------------------------------------------
+    fn default_nettype_at(&self, offset: u32) -> Option<NetType> {
+        self.hierarchy
+            .default_nettype_at(self.unit as usize, offset)
+    }
+}
+
+/// Read once, before hierarchy construction. Planning and lowering need
+/// the same port directions and the same default net type at each use.
+struct DeclarationReader<'a> {
+    file: usize,
+    diagnostics: &'a mut Vec<Diagnostic>,
+}
+
+impl DeclarationReader<'_> {
+    fn loc(&self, node: &SyntaxNode) -> Loc {
+        plan::loc(self.file, node.text_range())
+    }
+
+    fn error(&mut self, code: Code, loc: Loc, message: String) {
+        self.diagnostics.push(Diagnostic::error(code, loc, message));
+    }
+
+    fn unsupported(&mut self, section: Section, loc: Loc, what: &str) {
+        self.diagnostics
+            .push(Diagnostic::unsupported(section, loc, what));
+    }
 
     /// Records `` `default_nettype `` and `` `resetall `` by position (IEEE 1364-2005 clause 19).
     fn collect_default_nettypes(&mut self, root: &SyntaxNode) -> NetTypeHistory {
@@ -738,7 +759,7 @@ impl Elaborator<'_> {
             // A comment after the operands is not part of the directive.
             let text = strip_comments(token.text());
             let mut words = text.split_whitespace();
-            let loc = self.token_loc(&token);
+            let loc = plan::loc(self.file, token.text_range());
             let net = match (words.next(), words.next()) {
                 (Some("`resetall"), _) => Some(NetType::Wire),
                 (Some("`default_nettype"), Some("none")) => None,
@@ -767,16 +788,9 @@ impl Elaborator<'_> {
         }
         changes
     }
+}
 
-    /// The default net type at an offset, initially `wire` in each unit.
-    fn default_nettype_at(&self, offset: u32) -> Option<NetType> {
-        let changes = &self.default_nettypes[self.unit as usize];
-        let end = changes.partition_point(|(at, _)| *at <= offset);
-        changes[..end]
-            .last()
-            .map_or(Some(NetType::Wire), |&(_, net)| net)
-    }
-
+impl Elaborator<'_> {
     // ---- definitions ----------------------------------------------------
 
     /// Lists what the text defines: its modules, and every other
@@ -863,7 +877,14 @@ impl Elaborator<'_> {
             self.report(diagnostic);
             return;
         }
-        let (ports, written) = self.header_ports(&module);
+        let Some(index) = self.hierarchy.definition(&name) else {
+            return;
+        };
+        let definition = &self.hierarchy.definitions[index];
+        let (ports, written) = definition.header_ports.clone();
+        for diagnostic in &definition.port_diagnostics {
+            self.report(diagnostic.clone());
+        }
         let params = self.header_params(&module);
         let kind = match node.kind() {
             INTERFACE_DECL => DefKind::Interface,
@@ -1017,7 +1038,9 @@ impl Elaborator<'_> {
             plan::DefinitionKind::Interface | plan::DefinitionKind::Program
         )
     }
+}
 
+impl DeclarationReader<'_> {
     /// The ports a module's header lists, in order, and, for each port a
     /// non-ANSI header binds to part of its object or to a concatenation
     /// of its objects, what it writes besides the name (IEEE 1364-2005
@@ -1099,7 +1122,10 @@ impl Elaborator<'_> {
                             members: Vec::new(),
                             direction,
                             default: direction == Some(Direction::Input) && item.value().is_some(),
-                            loc: self.name_loc(item.syntax()),
+                            loc: item
+                                .syntax()
+                                .child_node(NAME)
+                                .map_or_else(|| self.loc(item.syntax()), |name| self.loc(&name)),
                         });
                     }
                 }
@@ -1357,7 +1383,9 @@ impl Elaborator<'_> {
             bindable,
         }
     }
+}
 
+impl Elaborator<'_> {
     /// The parameters a module header's `#( ... )` lists, in order.
     fn header_params(&self, module: &ModuleDecl) -> Vec<Param> {
         let Some(decl) = module.header().and_then(|header| header.params()) else {
@@ -2810,7 +2838,7 @@ fn concatenation_called(port: &Port) -> String {
 
 /// What the port expression of a non-ANSI header writes beside a plain
 /// name (IEEE 1364-2005 §12.3.2).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum PortExpression {
     /// A bit or part select of the object, `bus[1]` or `bus[3:0]`.
     Select(Vec<SyntaxNode>),
@@ -2821,7 +2849,7 @@ enum PortExpression {
     },
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct PortReference {
     path: SyntaxNode,
     direction: Option<Direction>,

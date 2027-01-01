@@ -35,6 +35,26 @@ pub(super) enum AssignmentKind {
     Net,
 }
 
+impl ImplicitNets {
+    pub(super) fn connection(driven: bool) -> Self {
+        if driven {
+            Self::Target
+        } else {
+            Self::Input
+        }
+    }
+
+    /// Parentheses preserve a destination. Only a concatenation contains
+    /// further lvalues (IEEE 1800 A.8.5), so f(x) and {2{x}} cannot declare x.
+    pub(super) fn operand(self, kind: SyntaxKind) -> Self {
+        if self == Self::Target && !matches!(kind, EXPR | PAREN_EXPR | CONCAT | PATH_EXPR) {
+            Self::None
+        } else {
+            self
+        }
+    }
+}
+
 impl Elaborator<'_> {
     /// Lowers an expression node to an expression of the design.
     pub(crate) fn lower_expr(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
@@ -44,15 +64,7 @@ impl Elaborator<'_> {
         if node.contains_error_node() {
             return self.unread_expr(loc);
         }
-        // Only a concatenation contains further lvalues (IEEE 1800 A.8.5).
-        // An invalid target such as f(x) or {2{x}} must not declare x.
-        let ctx = if ctx.implicit_nets == ImplicitNets::Target
-            && !matches!(node.kind(), EXPR | CONCAT | PATH_EXPR)
-        {
-            ctx.with_implicit_nets(ImplicitNets::None)
-        } else {
-            ctx
-        };
+        let ctx = ctx.with_implicit_nets(ctx.implicit_nets.operand(node.kind()));
         match node.kind() {
             EXPR => {
                 let Some(inner) = node
@@ -445,9 +457,18 @@ impl Elaborator<'_> {
             self.unsupported(Section::Expressions, loc, "a replication");
             return self.unread_expr(loc);
         };
-        let runtime = self.string_replication(ctx, &count, operand.syntax());
-        let lowered_count =
-            self.lower_expr(if runtime { ctx } else { ctx.constant_operand() }, &count);
+        // A hierarchical part can still turn out to be a string. Allow
+        // its count to resolve too, without declaring an implicit net for
+        // an unknown packed count.
+        let string = self.string_count_type(ctx, &count, operand.syntax(), &[]);
+        let count_ctx = if string.is_some() {
+            ctx
+        } else if ctx.fold_selects && node.language().is_systemverilog() {
+            ctx.with_implicit_nets(ImplicitNets::None)
+        } else {
+            ctx.constant_operand()
+        };
+        let lowered_count = self.lower_expr(count_ctx, &count);
         let needs_runtime = self.fold_operand(ctx, &count, lowered_count);
         let mut parts = Vec::new();
         for written in ast::all_exprs(operand.syntax().clone()) {
@@ -461,13 +482,22 @@ impl Elaborator<'_> {
             },
             loc,
         });
-        if needs_runtime && !runtime {
-            let loc = self.loc(&count);
-            // A hierarchical operand may turn out to be a string.
-            if let Some(inner) = self.retype_later(ctx, replication, operand.syntax()) {
-                self.check_later(ctx, Check::ReplicationCount { inner, loc });
+        if ctx.fold_selects {
+            let later = node
+                .language()
+                .is_systemverilog()
+                .then(|| self.retype_later(ctx, replication, node))
+                .flatten();
+            if let Some(replication) = later {
+                self.check_later(
+                    ctx,
+                    Check::ReplicationCount {
+                        replication,
+                        needs_runtime,
+                    },
+                );
             } else {
-                self.nonconstant_operand(loc);
+                self.check_replication_count(self.loc(&count), string, needs_runtime);
             }
         }
         self.selects(ctx, node.child_nodes(SELECT), replication, loc)
@@ -475,18 +505,25 @@ impl Elaborator<'_> {
 
     /// A single string makes the concatenation a string. Inspect each
     /// part even if another name has yet to introduce an implicit net.
-    /// Lowering reports unresolved names at their own positions.
-    fn string_replication(&mut self, ctx: Ctx, count: &SyntaxNode, inner: &SyntaxNode) -> bool {
+    pub(super) fn string_count_type(
+        &self,
+        ctx: Ctx,
+        count: &SyntaxNode,
+        inner: &SyntaxNode,
+        hierarchical: &[(SyntaxNode, DataType)],
+    ) -> Option<DataType> {
         if !inner.language().is_systemverilog() {
-            return false;
+            return None;
         }
-        let loc = self.loc(count);
-        let count_type = self.with_expression_site(ctx, loc, |site| {
+        self.with_expression_site(ctx, self.loc(count), |site| {
             plan::inspect_expression_resolved(
                 self.hierarchy,
                 ctx.plan_scope,
                 site,
-                self.lowered(),
+                plan::Lowered {
+                    hierarchical,
+                    ..self.lowered()
+                },
                 |evaluator| {
                     evaluator
                         .allows_runtime_count(inner)
@@ -494,16 +531,24 @@ impl Elaborator<'_> {
                 },
             )
             .0
-        });
-        let Some(ty) = count_type else { return false };
-        if ctx.fold_selects && ty != DataType::Error && !ty.is_integral() {
-            self.error(
+        })
+    }
+
+    pub(super) fn check_replication_count(
+        &mut self,
+        loc: Loc,
+        string: Option<DataType>,
+        needs_runtime: bool,
+    ) {
+        match string {
+            Some(ty) if ty != DataType::Error && !ty.is_integral() => self.error(
                 Code::Range,
                 loc,
                 format!("a string replication requires an integral count, found `{ty}`"),
-            );
+            ),
+            None if needs_runtime => self.nonconstant_operand(loc),
+            _ => {}
         }
-        true
     }
 
     // ---- names ----------------------------------------------------------
@@ -681,6 +726,9 @@ impl Elaborator<'_> {
     fn select(&mut self, ctx: Ctx, node: &SyntaxNode, base: ExprId) -> Option<Select> {
         // An input can read a net as an index. A driven net select needs
         // a constant index (IEEE 1364-2005 §6.1, IEEE 1800 A.8.5).
+        // Instance arrays check the folded destination before splitting
+        // it and report an unknown index at the whole select.
+        let driven = ctx.implicit_nets == ImplicitNets::Target && !ctx.array_actual;
         let ctx = if ctx.implicit_nets == ImplicitNets::Target {
             ctx.with_implicit_nets(ImplicitNets::None)
         } else {
@@ -710,7 +758,7 @@ impl Elaborator<'_> {
                         self.index_expr(value, loc)
                     }
                     _ => {
-                        let constant = position >= constants_from;
+                        let constant = driven || position >= constants_from;
                         let expr = self.lower_expr(
                             if constant {
                                 ctx.constant_operand()

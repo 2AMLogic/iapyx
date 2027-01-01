@@ -206,15 +206,22 @@ fn generate_item_declaration(
 pub(super) fn named_constant<'a>(
     name: &str,
     file: usize,
+    reference: Option<Loc>,
     params: impl Iterator<Item = &'a Declared>,
     specparams: impl Iterator<Item = &'a Declared>,
 ) -> Option<Declaration> {
     if let Some((index, param)) = params.enumerate().find(|(_, param)| param.name == name) {
+        // Typedefs hide outer names throughout the scope. A later
+        // value parameter cannot prevent an earlier implicit declaration.
+        let declared = loc(file, declared_at(param).text_range());
+        if !param.typedef
+            && reference.is_some_and(|at| at.unit == declared.unit && at.start < declared.start)
+        {
+            return None;
+        }
         return Some(Declaration::Parameter {
             index,
-            typedef: param
-                .typedef
-                .then(|| loc(file, declared_at(param).text_range())),
+            typedef: param.typedef.then_some(declared),
         });
     }
     let (index, param) = specparams
@@ -244,6 +251,11 @@ pub(super) fn find_declaration<'a>(
             }
             _ => true,
         };
+        if let Some(declared) = scope.implicit_nets.get(name) {
+            if reference.is_none_or(|at| at.unit != declared.unit || declared.start <= at.start) {
+                return Some((id, Declaration::LoweredVariable(DataType::logic())));
+            }
+        }
         if let Some(index) = scope.loop_index(name) {
             return Some((id, Declaration::Index(index)));
         }
@@ -304,6 +316,7 @@ impl Plan {
             let constant = named_constant(
                 name,
                 scope.file,
+                reference,
                 scope.params.iter().map(|p| &p.declared),
                 scope.specparams.iter().map(|p| &p.declared),
             );
@@ -331,8 +344,8 @@ struct Scopes<'a, 'b> {
     building: Option<&'a RefCell<&'b mut Builder>>,
     /// Procedural declarations visible at the call site. Declaration
     /// scopes resolve names through the hierarchy alone.
-    site_declaration: &'a dyn Fn(&str) -> Option<Declaration>,
-    /// Source order is enforced at procedural call and range sites only.
+    site_declaration: &'a dyn Fn(&str, Option<Loc>) -> Option<Declaration>,
+    /// A name within an expression supplies its own position during lookup.
     reference: Option<Loc>,
     /// Whether the expression at the use site may read a specparam's value.
     allow_specparam_values: bool,
@@ -378,7 +391,7 @@ impl Scopes<'_, '_> {
         let declared = ScopeView {
             scopes: Self {
                 allow_specparam_values: false,
-                site_declaration: &|_| None,
+                site_declaration: &|_, _| None,
                 reference: None,
                 read_at: None,
                 ..self
@@ -443,11 +456,13 @@ impl Scopes<'_, '_> {
     }
 
     fn declaration(&self, id: ScopeId, name: &str) -> Option<(ScopeId, Declaration)> {
-        if let Some(declaration) = (self.site_declaration)(name) {
+        if let Some(declaration) = (self.site_declaration)(name, self.reference) {
             return Some((id, declaration));
         }
         if let Some(builder) = self.building {
-            builder.borrow().declaration(self.plan, id, name)
+            builder
+                .borrow()
+                .declaration(self.plan, id, name, self.reference)
         } else {
             self.plan.declaration_at(id, name, self.reference)
         }
@@ -623,7 +638,7 @@ impl ScopeView<'_, '_> {
         // Both packed and unpacked bounds are lexical to the declaration.
         let owner = ScopeView {
             scopes: Scopes {
-                site_declaration: &|_| None,
+                site_declaration: &|_, _| None,
                 reference: None,
                 read_at: None,
                 ..self.scopes
@@ -654,7 +669,7 @@ pub(in crate::elab::plan) fn probe_variable_type(
         plan,
         path_delay: None,
         building: None,
-        site_declaration: &|name| site_declaration(name, at.get()),
+        site_declaration: &|name, _| site_declaration(name, at.get()),
         reference: Some(loc(plan.scopes[scope].file, decl.text_range())),
         allow_specparam_values: false,
         read_at: None,
@@ -778,17 +793,38 @@ impl Resolver for ScopeView<'_, '_> {
             return None;
         };
         let name = identifier_key(name);
-        let (id, declared) = self.scopes.declaration(self.id, name)?;
         let site = self
             .evaluation
             .lookup_site
             .borrow()
             .as_ref()
             .and_then(|site| site.path.child_node(iapyx_syntax::SyntaxKind::PATH_NAME));
+        // An operand can itself declare a net. Resolve it at its own
+        // position even when typing a larger expression such as {~x, x}.
         let scopes = Scopes {
+            reference: site
+                .as_ref()
+                .map(|node| loc(self.file, node.text_range()))
+                .or(self.scopes.reference),
             read_at: site.as_ref().or(self.scopes.read_at),
             ..self.scopes
         };
+        let (id, declared) = scopes.declaration(self.id, name).or_else(|| {
+            // Declaration bounds and parameter queries can refer forward
+            // to an explicit type. Never look ahead for an implicit net.
+            if self.scopes.reference.is_none() && scopes.reference.is_some() {
+                self.scopes
+                    .declaration(self.id, name)
+                    .filter(|(_, declaration)| {
+                        matches!(
+                            declaration,
+                            Declaration::Object { .. } | Declaration::Parameter { .. }
+                        )
+                    })
+            } else {
+                None
+            }
+        })?;
         let binding = match declared {
             Declaration::Index(value) => index_binding(value),
             Declaration::Parameter { index, .. } => scopes.parameter(id, index),
@@ -1608,7 +1644,7 @@ pub(in crate::elab) struct Site<'a> {
     /// §3.12) and a `$display` probe does.
     pub in_specparam: bool,
     /// A declaration of a procedural scope that the hierarchy does not hold.
-    pub declaration: &'a dyn Fn(&str) -> Option<Declaration>,
+    pub declaration: &'a dyn Fn(&str, Option<Loc>) -> Option<Declaration>,
 }
 
 impl<'a, 'b> Scopes<'a, 'b> {
@@ -1634,7 +1670,7 @@ impl<'a, 'b> Scopes<'a, 'b> {
             plan,
             path_delay: None,
             building: Some(builder),
-            site_declaration: &|_| None,
+            site_declaration: &|_, _| None,
             reference: None,
             allow_specparam_values: in_specparam,
             read_at: None,
@@ -1714,7 +1750,7 @@ pub(in crate::elab) fn expression_annotated(
     let site = Site {
         reference: None,
         in_specparam: true,
-        declaration: &|_| None,
+        declaration: &|_, _| None,
     };
     let mut scopes = Scopes::resolved(plan, &site);
     scopes.path_delay = Some(&delay);
@@ -1759,7 +1795,7 @@ fn specparam_read(
     let site = Site {
         reference: None,
         in_specparam: true,
-        declaration: &|_| None,
+        declaration: &|_, _| None,
     };
     let mut scopes = Scopes::resolved(plan, &site);
     scopes.path_delay = Some(delay);

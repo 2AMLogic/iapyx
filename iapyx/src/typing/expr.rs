@@ -2317,6 +2317,15 @@ impl Evaluator<'_> {
         })
     }
 
+    /// Distinguish a runtime read from a failed constant evaluation when
+    /// the types of hierarchical operands have become available.
+    pub(crate) fn reads_runtime_value(&mut self, node: &SyntaxNode) -> bool {
+        matches!(
+            self.probe_constant(|probe| probe.evaluate_whole(node)),
+            Ok(None)
+        )
+    }
+
     /// Try a declaration-time value when the type of an expression depends
     /// on whether it is constant. Only a runtime read permits a fallback.
     pub(super) fn probe_constant<T>(

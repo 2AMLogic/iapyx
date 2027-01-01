@@ -5,6 +5,7 @@
 //! generate condition is evaluated runs in `const_fn`.
 
 pub(super) mod const_fn;
+mod implicit;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -871,12 +872,14 @@ impl Builder {
         design: &super::Plan,
         scope: ScopeId,
         name: &str,
+        reference: Option<Loc>,
     ) -> Option<(ScopeId, const_fn::Declaration)> {
-        const_fn::find_declaration(design, scope, name, None, |id| {
+        const_fn::find_declaration(design, scope, name, reference, |id| {
             let state = &self.scopes[id];
             let constant = const_fn::named_constant(
                 name,
                 state.scope.file,
+                reference,
                 state.params.iter().map(|p| &p.declared),
                 state.specparams.iter().map(|p| &p.declared),
             );
@@ -1334,6 +1337,7 @@ impl Builder {
             specparams: Vec::new(),
             genvars: Vec::new(),
             declared_names: HashSet::new(),
+            implicit_nets: BTreeMap::new(),
             processes: Vec::new(),
             items: Vec::new(),
             instantiation,
@@ -1364,7 +1368,6 @@ impl Builder {
         if self.applying {
             self.apply_defparams(id);
         }
-        self.resolve_all(design, id);
         let definition = &design.definitions[definition];
         self.scopes[id]
             .declared_names
@@ -1475,7 +1478,6 @@ impl Builder {
 
     fn elab_items(&mut self, design: &super::Plan, scope: ScopeId, items: &[GenerateKind]) {
         let file = self.file(scope);
-        let before = self.scopes[scope].params.len();
         self.scopes[scope].scope.items = items.to_vec();
         let mut scope_names = HashSet::new();
         let mut duplicates = HashSet::new();
@@ -1611,9 +1613,16 @@ impl Builder {
         {
             state.declared_names.insert(name.clone());
         }
-        for index in before..state.params.len() {
-            self.resolve(design, scope, index, None);
+        // Type queries in parameters and generate controls already need
+        // the nets that preceding assignments and connections declare.
+        Context {
+            builder: self,
+            design,
+            scope,
+            in_specparam: false,
         }
+        .collect_implicit_nets(items);
+        self.resolve_all(design, scope);
         for item in items {
             if generate_construct(item).is_some_and(|node| duplicates.contains(&node.text_range()))
             {
@@ -2092,6 +2101,7 @@ impl Builder {
                 specparams: Vec::new(),
                 genvars: Vec::new(),
                 declared_names: HashSet::new(),
+                implicit_nets: BTreeMap::new(),
                 processes: Vec::new(),
                 items: Vec::new(),
                 instantiation: None,
@@ -2321,6 +2331,7 @@ impl Builder {
             specparams: Vec::new(),
             genvars: Vec::new(),
             declared_names: HashSet::new(),
+            implicit_nets: BTreeMap::new(),
             processes: Vec::new(),
             items: Vec::new(),
             instantiation: None,
@@ -2731,6 +2742,7 @@ impl Builder {
                     specparams: Vec::new(),
                     genvars: Vec::new(),
                     declared_names: HashSet::new(),
+                    implicit_nets: BTreeMap::new(),
                     processes: Vec::new(),
                     items: Vec::new(),
                     instantiation: Some(target.instantiation.clone()),

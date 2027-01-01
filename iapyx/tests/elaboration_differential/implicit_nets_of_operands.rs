@@ -9,11 +9,12 @@ use iapyx::design::NetType;
 const LANGUAGES: [Language; 2] = [Language::Verilog2005, Language::SystemVerilog];
 
 /// A module `top` around `body`, with one- and two-bit input modules
-/// and a one-bit output module, under `directive`.
+/// and one- and two-bit output modules, under `directive`.
 fn program(directive: &str, body: &str) -> String {
     format!(
         "{directive}module leaf(input wire p); endmodule\n\
          module pair(input wire [1:0] p); endmodule\n\
+         module outp(output wire [1:0] p); endmodule\n\
          module outl(output wire p); endmodule\n\
          module top; {body} endmodule\n"
     )
@@ -464,10 +465,13 @@ fn a_string_port_accepts_a_runtime_replication_count() {
     let source = r#"module leaf(input var string p);
             initial #1 $display("%s", p);
         endmodule
+        module source; int n = 3; string s = "ab"; endmodule
         module top;
             int n = 3;
             string s = "ab";
+            source child();
             leaf u(.p({n{s}}));
+            leaf v(.p({child.n{child.s}}));
         endmodule"#;
     let work = Scratch::new("iapyx-elab", "runtime-string-count");
     let path = written(&work, "strings", source);
@@ -479,7 +483,7 @@ fn a_string_port_accepts_a_runtime_replication_count() {
             assert!(error.contains("type `string` is not supported"), "{error}");
         } else {
             let output = run_verilator_as(Some("1800-2017"), &path, work.path(), 0).unwrap();
-            assert_eq!(lines(&output), ["ababab"]);
+            assert_eq!(lines(&output), ["ababab", "ababab"]);
         }
     }
 }
@@ -579,4 +583,70 @@ fn both_references_refuse_a_replication_or_call_as_a_continuous_assignment_targe
         |_| false,
         Some("syntax error"),
     );
+}
+
+#[test]
+fn arrays_and_grouped_destinations_keep_their_implicit_net_operands() {
+    as_icarus(
+        "implicit-array-operands",
+        &[
+            "leaf u[1:0](.p({~x, x}));",
+            "wire [1:0] y; and g[1:0](y, ~a, b);",
+            "outp u(.p({(x), y}));",
+        ],
+        |_| true,
+        None,
+    );
+    as_icarus(
+        "implicit-packed-replication",
+        &["wire b; reg [1:0] n; pair u(.p({n{x, top.b}}));"],
+        |_| false,
+        None,
+    );
+}
+
+#[test]
+fn a_driven_select_cannot_read_the_value_of_an_implicit_net() {
+    as_icarus(
+        "implicit-driven-indices",
+        &[
+            "wire [1:0] w; assign {n, w[n]} = 2'b10;",
+            "wire [1:0] w; assign {n, w[n +: 1]} = 2'b10;",
+            "wire [1:0] w; outp u(.p({n, w[n]}));",
+        ],
+        |simulator| simulator == "verilator",
+        None,
+    );
+}
+
+#[test]
+fn type_queries_use_the_implicit_net_in_the_generate_block() {
+    let source = program(
+        "",
+        r#"if (1) begin : g
+            leaf u(.p(~x));
+            localparam N = $bits(x);
+            wire [$bits(x)-1:0] w;
+            initial $display("widths %0d %0d %0d", $bits(x), N, $bits(w));
+        end
+        wire [3:0] x;"#,
+    );
+    let work = Scratch::new("iapyx-elab", "implicit-widths");
+    let path = written(&work, "widths", &source);
+    let found = elaborated(&source, Language::SystemVerilog);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(is_implicit_wire(&found, "top.g.x"));
+    let w = found.design.object(object(&found, "top.g.w"));
+    assert_eq!(found.design.r#type(w.ty).width(), Some(1));
+    for (simulator, _, _) in references() {
+        if simulator == "iverilog" {
+            assert_eq!(
+                lines(&run_iverilog(&path, work.path(), 0).unwrap()),
+                ["widths 1 1 1"]
+            );
+        } else {
+            let output = run_verilator_as(Some("1800-2017"), &path, work.path(), 0).unwrap();
+            assert_eq!(lines(&output), ["widths 4 4 4"]);
+        }
+    }
 }

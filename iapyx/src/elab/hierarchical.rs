@@ -274,7 +274,10 @@ pub(super) enum Check {
     /// An operand of a concatenation target is no `real`.
     TargetOperand(ExprId),
     /// A runtime count requires a string operand (IEEE 1800 §6.16).
-    ReplicationCount { inner: Retype, loc: Loc },
+    ReplicationCount {
+        replication: Retype,
+        needs_runtime: bool,
+    },
     /// The operand of a cast is a value the cast converts.
     Cast {
         target: CastTarget,
@@ -2191,13 +2194,36 @@ impl Elaborator<'_> {
                 }
             }
             Check::TargetOperand(operand) => self.check_target_operand(operand),
-            Check::ReplicationCount { inner, loc } => {
-                if self
-                    .retyped(&inner, met)
-                    .is_some_and(|ty| ty != DataType::String)
-                {
-                    self.nonconstant_operand(loc);
-                }
+            Check::ReplicationCount {
+                replication,
+                needs_runtime,
+            } => {
+                let ctx = replication.ctx;
+                let hierarchical = self.reference_types(&replication, met);
+                let syntax = ast::Replication::from_syntax(replication.value);
+                let (Some(count), Some(inner)) = (syntax.count(), syntax.operand()) else {
+                    return;
+                };
+                let loc = self.loc(&count);
+                let string = self.string_count_type(ctx, &count, inner.syntax(), &hierarchical);
+                // A hierarchical read is not available during the first fold.
+                // Probe again with the resolved types so $bits(child.x) stays constant.
+                let runtime = needs_runtime
+                    || (string.is_none()
+                        && self.with_expression_site(ctx, loc, |site| {
+                            plan::inspect_expression_resolved(
+                                self.hierarchy,
+                                ctx.plan_scope,
+                                site,
+                                plan::Lowered {
+                                    hierarchical: &hierarchical,
+                                    ..self.lowered()
+                                },
+                                |evaluator| evaluator.reads_runtime_value(&count),
+                            )
+                            .0
+                        }));
+                self.check_replication_count(loc, string, runtime);
             }
             Check::Cast {
                 target,
@@ -2247,18 +2273,19 @@ impl Elaborator<'_> {
         }
     }
 
+    fn reference_types(&self, retype: &Retype, met: &[Reference]) -> Vec<(SyntaxNode, DataType)> {
+        retype
+            .references
+            .iter()
+            .filter_map(|&index| self.resolved_reference_type(&met[index]))
+            .collect()
+    }
+
     /// The type of a value, read with what each hierarchical name inside it
     /// turned out to hold. A name that leads nowhere leaves it unknown.
     fn retyped(&self, retype: &Retype, met: &[Reference]) -> Option<DataType> {
-        let Retype {
-            ctx,
-            ref value,
-            ref references,
-        } = *retype;
-        let hierarchical: Vec<_> = references
-            .iter()
-            .filter_map(|&index| self.resolved_reference_type(&met[index]))
-            .collect();
+        let Retype { ctx, ref value, .. } = *retype;
+        let hierarchical = self.reference_types(retype, met);
         let loc = self.loc(value);
         let lowered = plan::Lowered {
             hierarchical: &hierarchical,

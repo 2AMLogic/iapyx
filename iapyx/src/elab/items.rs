@@ -20,6 +20,21 @@ use crate::design::{
 };
 use crate::typing::scope::identifier_key;
 
+/// Output and bidirectional terminals take net destinations (§28).
+pub(super) fn gate_drives(kind: GateKind, index: usize, count: usize) -> bool {
+    match kind {
+        GateKind::Buf | GateKind::Not => index + 1 < count,
+        GateKind::Pullup | GateKind::Pulldown => true,
+        GateKind::Tran
+        | GateKind::Tranif0
+        | GateKind::Tranif1
+        | GateKind::Rtran
+        | GateKind::Rtranif0
+        | GateKind::Rtranif1 => index < 2,
+        _ => index < kind.outputs().0,
+    }
+}
+
 impl Elaborator<'_> {
     /// A continuous assignment: a process with one assignment per `lvalue
     /// = expression` (IEEE 1364-2005 §6.1).
@@ -338,11 +353,7 @@ impl Elaborator<'_> {
         }
         let expr = match written.node() {
             Some(node) => {
-                let implicit_nets = if driven {
-                    ImplicitNets::Target
-                } else {
-                    ImplicitNets::Input
-                };
+                let implicit_nets = ImplicitNets::connection(driven);
                 let expr = self.lower_expr(ctx.with_implicit_nets(implicit_nets), node);
                 if ctx.array_actual {
                     let valid = !self.calls_a_system_task(expr)
@@ -828,7 +839,6 @@ impl Elaborator<'_> {
         };
         let loc = self.name_loc(node);
         let (fewest, most) = kind.terminals();
-        let outputs = kind.outputs().0;
         let Some(list) = instance.connections() else {
             return;
         };
@@ -850,17 +860,7 @@ impl Elaborator<'_> {
         let mut terminals = Vec::new();
         for (index, connection) in connections.iter().enumerate() {
             let loc = self.loc(connection.syntax());
-            let driven = match kind {
-                GateKind::Buf | GateKind::Not => index + 1 < count,
-                GateKind::Pullup | GateKind::Pulldown => true,
-                GateKind::Tran
-                | GateKind::Tranif0
-                | GateKind::Tranif1
-                | GateKind::Rtran
-                | GateKind::Rtranif0
-                | GateKind::Rtranif1 => index < 2,
-                _ => index < outputs,
-            };
+            let driven = gate_drives(kind, index, count);
             terminals.push(Connection {
                 port: Some(index as u32),
                 expr: self.gate_terminal_expr(ctx, kind, connection, loc, driven),

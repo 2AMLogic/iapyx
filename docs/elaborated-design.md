@@ -289,9 +289,13 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `w[i]` cannot declare `i`. A selected name, a part-select bound or width,
   a packed replication count, a delay, a hierarchical name, an assignment
   value and a procedural assignment also declare nothing. A net cannot
-  supply a constant bound or width, even when an earlier operand of the
-  same concatenation declares it. A [string replication](elaboration-coverage/disagreements/1458-string-replication-in-a-port.md)
-  can use an integral runtime count (IEEE 1800 §6.16).
+  supply a [constant index or base](elaboration-coverage/disagreements/1458-implicit-net-index-on-a-driven-wire.md), bound or width, even when an
+  earlier operand of the same concatenation declares it. A type query
+  such as `$bits(n)` can supply the index without reading the net's value. A [string replication](elaboration-coverage/disagreements/1458-string-replication-in-a-port.md)
+  can use an integral runtime count (IEEE 1800 §6.16). If either the
+  count or the operand names an object through the hierarchy, elaboration
+  checks both types once the names resolve. Grouping parentheses keep a
+  destination writable, as in the output connection `.p({(x), y})`.
 
   Connections, assignments and procedural reads look up objects in
   declaration order. A [later local wire](elaboration-coverage/disagreements/1458-declaration-order-in-connections.md)
@@ -302,7 +306,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
 
   A [later declaration](elaboration-coverage/disagreements/1458-a-later-declaration-around-a-generate-block.md)
   of `wire x;` in the module leaves `assign x = 1;` in block `g` driving
-  its own implicit `g.x`. In `{x[0], x}` above a later module declaration
+  its own implicit `g.x`. A later [`$bits(x)`](elaboration-coverage/disagreements/1458-implicit-net-width-in-a-generate-block.md) in that block reads the
+  same one-bit net in a parameter, a declaration bound or a generate
+  condition. Each operand of an instance array connection is typed at
+  its own position, so `{~x, x}` and `{x, ~x}` both use that one net.
+
+  In `{x[0], x}` above a later module declaration
   of `x`, the first use fails because a select needs an existing object.
   The second can declare a local net. In the opposite order, a select of
   the new scalar is an error, including in a procedural expression or

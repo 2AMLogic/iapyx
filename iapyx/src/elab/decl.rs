@@ -1674,7 +1674,7 @@ impl Elaborator<'_> {
         read(super::plan::Site {
             reference: Some(loc),
             in_specparam: true,
-            declaration: &|name| self.expression_declaration(ctx, name, loc),
+            declaration: &|name, at| self.expression_declaration(ctx, name, at.unwrap_or(loc)),
         })
     }
 
@@ -1746,7 +1746,7 @@ impl RangeConstants<'_, '_> {
         read(super::plan::Site {
             reference: self.reference_position(),
             in_specparam: self.site.allows_specparam_values(),
-            declaration: &|name| self.site_declaration(name),
+            declaration: &|name, _| self.site_declaration(name),
         })
     }
 
