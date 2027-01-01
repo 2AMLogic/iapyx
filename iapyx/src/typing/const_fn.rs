@@ -32,8 +32,8 @@ use crate::typing::evaluator::{
     Context, Evaluated, Evaluator, Options, Spendings, ValueProbe, SELF,
 };
 use crate::typing::expr::{
-    counts_from_last, value_selections, variable_read, whole_expression, Bound, ReadPath, Selected,
-    Selection, COUNT_CHANGED,
+    contains_call, counts_from_last, value_selections, variable_read, whole_expression, Bound,
+    ReadPath, Selected, Selection, COUNT_CHANGED,
 };
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{
@@ -4482,7 +4482,6 @@ impl Frame<'_> {
                 Some(call) => self.pop_call(evaluator, &call)?,
                 None => None,
             };
-            self.refit(&name, &mut path);
             let left = Operand::Value(&ty, Some(&current), lvalue.syntax().text_range());
             if let Some((popped, popped_type)) = popped {
                 let right = Operand::Value(&popped_type, Some(&popped), value.text_range());
@@ -4492,30 +4491,19 @@ impl Frame<'_> {
                 .ok_or(())?
             } else {
                 let rhs = SyntaxElement::Node(value);
-                let new = self
-                    .read(evaluator, |inner| {
-                        inner.assignment_operator(
-                            operator,
-                            left,
-                            Operand::Expression(&rhs),
-                            &ty,
-                            true,
-                        )
-                    })?
-                    .ok_or(())?;
-                // A pop written inside the right-hand side may have
-                // shortened the queue the left-hand side selects from.
-                self.refit(&name, &mut path);
-                new
+                self.read(evaluator, |inner| {
+                    inner.assignment_operator(operator, left, Operand::Expression(&rhs), &ty, true)
+                })?
+                .ok_or(())?
             }
         } else {
-            let new = self.value_of(evaluator, &value, Some(&ty))?;
-            // A pop on the right-hand side may have shortened the queue the
-            // left-hand side selects from.
-            self.refit(&name, &mut path);
-            new
+            self.value_of(evaluator, &value, Some(&ty))?
         };
-        self.check_counted(evaluator, &name, &path, lvalue.syntax().text_range())?;
+        // A pop anywhere on the right can change which element receives
+        // the result, even when the operator read the old element above.
+        self.read(evaluator, |inner| {
+            self.refit(inner, &name, &steps, &mut path)
+        })?;
         // Evaluate the right-hand side even when no element takes the result.
         if path.reaches() {
             self.store(evaluator, &name, &path, new, lvalue.syntax().text_range())
@@ -5204,7 +5192,7 @@ impl Frame<'_> {
             return Err(());
         }
         let (ty, mut target) = self.selection_path(evaluator, &variable, &steps, false)?;
-        self.refit(&variable, &mut target);
+        self.refit(evaluator, &variable, &steps, &mut target)?;
         if !evaluator.check_iterator_assignment(method, path, &ty, index) {
             return Err(());
         }
@@ -5648,7 +5636,7 @@ impl Frame<'_> {
                 (Part::Key(key, _), Value::Assoc(entries, default)) => {
                     Value::entry_or_default(entries, default, key.as_ref())
                 }
-                (Part::Append(..) | Part::Missing(_), _) => None,
+                (Part::Append(..) | Part::Missing(..), _) => None,
                 // An index such as `$ - 1` needs the length before the
                 // store can check the tag. Diagnose an inactive member here.
                 (Part::Member(index, Some(at)), value) => Some(
@@ -5670,7 +5658,7 @@ impl Frame<'_> {
         })
     }
 
-    /// Resolve each select and each member name once, using the type the
+    /// Resolve each select and each member name using the type the
     /// ones before it give: an element of an unpacked array, a member of a
     /// struct, then the bits of the integral value they lead to. A member of
     /// a packed struct is a part select of its bits. The next index of a
@@ -5680,6 +5668,8 @@ impl Frame<'_> {
     /// §7.10.1). The right-hand side is read in the type of an unbounded
     /// queue of the same elements so its length is preserved.
     ///
+    /// Keep the lengths used by computed `$` indices so `refit` can
+    /// update just those selects if a pop changes their queue.
     /// The caller supplies the scope of the write. A statement enters the
     /// frame with `read`, while a method inside an expression already sees
     /// its locals, including any iterator used in a selector.
@@ -5739,21 +5729,8 @@ impl Frame<'_> {
                         }
                         _ => None,
                     };
-                    let part = match (position, len, array.dims.first()) {
-                        (Some(pos), Some(len), Some(ArrayDimension::Queue { bound }))
-                            if pos == len && bound.is_none_or(|b| (pos as i128) <= b) =>
-                        {
-                            Part::Append(pos, element.clone())
-                        }
-                        (
-                            Some(pos),
-                            Some(len),
-                            Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }),
-                        ) if pos >= len => Part::Missing(element.clone()),
-                        (Some(pos), _, _) => Part::Element(pos),
-                        (None, _, _) => Part::Missing(element.clone()),
-                    };
-                    path.parts.push(part);
+                    path.parts
+                        .push(Part::element(position, len, array.dims.first(), &element));
                     ty = element;
                 }
                 Selected::Last => {
@@ -5822,97 +5799,86 @@ impl Frame<'_> {
         Ok((ty, path))
     }
 
-    /// Reads the parts of `path`, chosen from what the variable `name` held
-    /// when its selects were evaluated, against what it holds now, keeping
-    /// each index as it was evaluated: a pop on the right-hand side of the
-    /// assignment may have shortened a queue the path goes through. An
-    /// index at the end of a queue now appends, as the next index of a
-    /// queue with room does, and one past it names no element (IEEE
-    /// 1800-2017 §7.10.1, §7.10.2). The `$` of a queue names the last
-    /// element it holds now, as Verilator 5.054 reads the left-hand side's
-    /// `$` after the right-hand side.
-    fn refit(&self, name: &str, path: &mut Target) {
-        let Some(mut ty) = self.declared(name) else {
-            return;
-        };
-        let bindings = self.bindings.borrow();
-        let mut reached = bindings
-            .get(identifier_key(name))
-            .and_then(|local| local.binding().value());
-        for part in &mut path.parts {
-            match part {
-                Part::Element(position) | Part::Append(position, _) => {
-                    let position = *position;
-                    let Some(array) = ty.array() else {
-                        return;
-                    };
-                    let element = array.element_type();
-                    let Some(Value::Array(elements)) = reached else {
-                        return;
-                    };
-                    if position >= elements.len() {
-                        *part = match array.dims.first() {
-                            Some(ArrayDimension::Queue { bound })
-                                if position == elements.len()
-                                    && bound.is_none_or(|b| (position as i128) <= b) =>
-                            {
-                                Part::Append(position, element)
-                            }
-                            _ => Part::Missing(element),
-                        };
-                        return;
-                    }
-                    *part = Part::Element(position);
-                    reached = elements.get(position);
-                    ty = element;
-                }
-                Part::Last { ty: element, .. } => {
-                    let element = element.clone();
-                    let Some(Value::Array(elements)) = reached else {
-                        return;
-                    };
-                    // A queue that holds no element has none for `$` to name.
-                    *part = match elements.len().checked_sub(1) {
-                        Some(position) => Part::Element(position),
-                        None => Part::Missing(element.clone()),
-                    };
-                    reached = elements.last();
-                    ty = element;
-                }
-                // A key names the same entry whatever the right-hand side
-                // wrote; a write gives it an entry if it has none.
-                Part::Key(key, _) => {
-                    let Some(array) = ty.array() else {
-                        return;
-                    };
-                    let element = array.element_type();
-                    let Some(Value::Assoc(entries, default)) = reached else {
-                        return;
-                    };
-                    reached = Value::entry_or_default(entries, default, key.as_ref());
-                    ty = element;
-                }
-                Part::Member(index, _) => {
-                    let DataType::Struct(record) = &ty else {
-                        return;
-                    };
-                    let Some(member) = record.members.get(*index) else {
-                        return;
-                    };
-                    let member_ty = member.ty.clone();
-                    reached = reached.and_then(|value| value.member(*index).ok());
-                    ty = member_ty;
-                }
-                _ => return,
+    /// Fit the destination to the arrays the variable holds at the write
+    /// (IEEE 1800-2017 §7.10.1, §7.10.2). Keep evaluated positions except
+    /// where `$` now names a different last index. Work from the outside in:
+    /// changing the outer position can select a row of a different length.
+    fn refit(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        name: &str,
+        steps: &[SyntaxNode],
+        path: &mut Target,
+    ) -> Result<(), ()> {
+        let mut ty = self.declared(name).ok_or(())?;
+        let mut counts = path.counted.iter_mut().peekable();
+        for (depth, step) in steps.iter().take(path.parts.len()).enumerate() {
+            if let Part::Member(index, _) = path.parts[depth] {
+                let DataType::Struct(record) = &ty else {
+                    return Err(());
+                };
+                ty = record.members[index].ty.clone();
+                continue;
             }
+            let Some(array) = ty.array() else {
+                break; // A string byte has no further unpacked selects.
+            };
+            let element = array.element_type();
+            let dim = array.dims.first();
+            if !matches!(
+                dim,
+                Some(ArrayDimension::Queue { .. } | ArrayDimension::Dynamic)
+            ) {
+                ty = element;
+                continue;
+            }
+
+            let len = self.variable_array_len(evaluator, name, &path.parts[..depth])?;
+            let part = &mut path.parts[depth];
+            let changed = counts
+                .next_if(|(index, _)| *index == depth)
+                .filter(|(_, before)| len != Some(*before));
+            if let Some((_, before)) = changed {
+                // A call can itself pop a queue or write an iterator
+                // argument. Never run it a second time.
+                let Some(now) = len.filter(|_| !contains_call(step)) else {
+                    evaluator
+                        .diags
+                        .unsupported(step.text_range(), COUNT_CHANGED);
+                    return Err(());
+                };
+                let selected = self
+                    .read(evaluator, |inner| {
+                        inner.selection(&ty, step, true, len, false)
+                    })
+                    .map_err(|_| ())?;
+                *part = match selected {
+                    Selected::Element(pos) => Part::element(pos, len, dim, &element),
+                    Selected::Slice(low, high) => Part::Slice(SliceTarget {
+                        low,
+                        high,
+                        range: step.text_range(),
+                    }),
+                    _ => unreachable!("a queue index or slice"),
+                };
+                *before = now;
+            } else {
+                match part {
+                    Part::Last { empty, .. } => *empty = len == Some(0),
+                    Part::Element(pos) | Part::Append(pos, _) | Part::Missing(Some(pos), _) => {
+                        *part = Part::element(Some(*pos), len, dim, &element);
+                    }
+                    _ => {}
+                }
+            }
+            ty = element;
         }
+        Ok(())
     }
 
     /// Reports a path whose index counted from the last element of a queue
     /// with `$` as an operand, `q[$ - 1]`, where the queue's length has
-    /// changed since: the right-hand side of the assignment or an argument
-    /// of the method popped it. Verilator 5.054 counts from the new length,
-    /// which the position already evaluated does not.
+    /// changed while reading the indices or the arguments of a method.
     fn check_counted(
         &self,
         evaluator: &mut Evaluator<'_>,
@@ -5950,7 +5916,7 @@ impl Frame<'_> {
         let mut initial;
         for part in &path.parts {
             value = match (part, value) {
-                (Part::Append(_, ty) | Part::Missing(ty), _) => {
+                (Part::Append(_, ty) | Part::Missing(_, ty), _) => {
                     initial = Value::initial(ty).ok_or_else(|| {
                         evaluator
                             .diags
@@ -6146,7 +6112,7 @@ impl Frame<'_> {
                 break;
             };
             let inner_ty = match part {
-                Part::Missing(_) => break,
+                Part::Missing(..) => break,
                 Part::Append(_, ty) | Part::Key(_, ty) => Some(ty.clone()),
                 Part::Element(_) | Part::Last { .. } | Part::Slice(_) => {
                     reached_ty.array().map(|array| array.element_type())
@@ -6478,7 +6444,8 @@ enum Part {
     /// The next element of a queue with room to grow, at its evaluated index.
     Append(usize, DataType),
     /// An invalid index reads the element type's default and ignores writes.
-    Missing(DataType),
+    /// Keep a known index in case an outer select changes the array.
+    Missing(Option<usize>, DataType),
     /// An unpacked member, with the select to diagnose if a tag is required.
     Member(usize, Option<TextRange>),
     /// The entry of an associative array a key names (IEEE 1800-2017 §7.8),
@@ -6504,10 +6471,30 @@ struct SliceTarget {
 }
 
 impl Part {
+    /// At the first index beyond a queue, a write appends if the bound
+    /// permits it. Other indices beyond the array ignore the write.
+    fn element(
+        position: Option<usize>,
+        len: Option<usize>,
+        dim: Option<&ArrayDimension>,
+        element: &DataType,
+    ) -> Self {
+        match (position, len, dim) {
+            (Some(pos), Some(len), Some(ArrayDimension::Queue { bound }))
+                if pos == len && bound.is_none_or(|b| (pos as i128) <= b) =>
+            {
+                Self::Append(pos, element.clone())
+            }
+            (Some(pos), Some(len), _) if pos >= len => Self::Missing(Some(pos), element.clone()),
+            (Some(pos), _, _) => Self::Element(pos),
+            (None, _, _) => Self::Missing(None, element.clone()),
+        }
+    }
+
     fn missing(&self) -> bool {
         matches!(
             self,
-            Self::Missing(_) | Self::Key(None, _) | Self::Last { empty: true, .. }
+            Self::Missing(..) | Self::Key(None, _) | Self::Last { empty: true, .. }
         )
     }
 }

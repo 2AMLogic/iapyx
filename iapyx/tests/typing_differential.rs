@@ -7171,6 +7171,20 @@ fn dollar_as_an_operand_of_a_queue_index_matches_verilator_at_runtime() {
                         q[$-1:$] = '{1, 2};
                         return q[0] * 10000 + q[1] * 100 + q[2];
                       endfunction
+                      function automatic int after_pop(input int i);
+                        int q[$] = '{10, 20, 30};
+                        case (i)
+                          0: q[$-1] = q.pop_back();
+                          1: q[$-1] += q.pop_back();
+                          2: q[$-1] += q.pop_front();
+                          3: q[$-1] = q.pop_front();
+                          4: q[$-1:$] = '{q.pop_back(), 99};
+                          5: q[$-2] = q.pop_back();
+                          6: q[$-1] = q.pop_back() + q.pop_back();
+                          default: q[$-0] = q.pop_back + 1;
+                        endcase
+                        return q.size() * 1000000 + q[0] * 10000 + q[1] * 100 + q[2];
+                      endfunction
                       function automatic int nested();
                         int p[$][$];
                         p = '{'{1, 2}, '{3, 4, 5}};
@@ -7186,6 +7200,14 @@ fn dollar_as_an_operand_of_a_queue_index_matches_verilator_at_runtime() {
         "written()",
         "sliced()",
         "slice_written()",
+        "after_pop(0)",
+        "after_pop(1)",
+        "after_pop(2)",
+        "after_pop(3)",
+        "after_pop(4)",
+        "after_pop(5)",
+        "after_pop(6)",
+        "after_pop(7)",
         "nested()",
     ]);
     compare_at_runtime(
@@ -7195,6 +7217,43 @@ fn dollar_as_an_operand_of_a_queue_index_matches_verilator_at_runtime() {
         &fixture,
         &cases,
     );
+}
+
+/// The compound assignment reads 20 before the pop and writes to index 0
+/// afterwards (§7.10.1, §7.10.2). When the right side also reads q[0],
+/// Verilator 5.054 gives a different sum. Pin the two results separately.
+#[test]
+fn a_compound_queue_write_with_a_second_read_on_the_right() {
+    let function = "function automatic int f();
+                      int q[$] = '{10, 20, 30};
+                      q[$-1] += q.pop_back() + q[0];
+                      return q[0];
+                    endfunction";
+    let scope = typing_common::scope_of_sv(function);
+    assert_eq!(typing_common::eval_sv(&scope, "f()").to_i128(), Some(60));
+    let source = format!(
+        "module m;\n{function}\ninitial begin $display(\"%0d\", f()); $finish; end\nendmodule\n"
+    );
+    let dir = Scratch::new("iapyx-typing-differential", "queue-compound-pop");
+    let task = "check a compound queue write with a pop and a second read";
+    if have_reference("iverilog", task) {
+        let file = dir.path().join("queue.sv");
+        std::fs::write(&file, &source).unwrap();
+        let out = std::process::Command::new("iverilog")
+            .args(["-g2012", "-tnull"])
+            .arg(&file)
+            .output()
+            .expect("run iverilog");
+        let diagnostics = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && diagnostics.contains("syntax error"),
+            "{diagnostics}"
+        );
+    }
+    if have_reference("verilator", task) {
+        let output = run_verilator(&dir, "queue", &source);
+        assert_eq!(output.lines().next().map(str::trim), Some("50"), "{output}");
+    }
 }
 
 /// A slice of a queue in a constant function (IEEE 1800-2017 §7.10.1):

@@ -28083,8 +28083,80 @@ fn dollar_as_an_operand_counts_from_the_last_element_of_a_queue() {
     }
 }
 
-/// A queue index using its length must still name the same count when the
-/// element is used. Other arrays have no last-index operand.
+fn int_queue(elements: Vec<i128>) -> Value {
+    Value::Array(
+        elements
+            .into_iter()
+            .map(|n| Value::int(n, 32, Sign::Signed))
+            .collect(),
+    )
+}
+
+/// The destination counts from the queue at the write (§7.10.1, §7.10.2).
+/// A compound assignment also reads the original element before the pop.
+#[test]
+fn a_queue_write_counts_from_the_last_element_after_a_pop() {
+    for (statement, expected) in [
+        ("q[$-1] = q.pop_back();", vec![9, 7]),
+        ("q[$-1] = q.pop_front();", vec![3, 9]),
+        ("q[$-offset] = q.pop_back();", vec![9, 7]),
+        ("q[$-1] += q.pop_front();", vec![10, 9]),
+        ("q[$-1] += q.pop_back();", vec![16, 7]),
+        ("q[$-0] = q.pop_back + 1;", vec![3, 10]),
+        ("q[$-1] = q.pop_back() + q.pop_front();", vec![7]),
+        ("q[$-2] = q.pop_back();", vec![3, 7]),
+        ("q[$+1] = q.pop_front();", vec![7, 9, 3]),
+        ("q[$-1:$] = '{q.pop_back(), 4};", vec![9, 4]),
+        ("q[0:$-1] = '{q.pop_front()};", vec![3, 9]),
+        ("q[$-1][1:0] = q.pop_back();", vec![1, 7]),
+        (
+            "q[(1 inside {[$:$-1]}) ? 0 : 1] = q.pop_back();",
+            vec![3, 9],
+        ),
+        (
+            "q[(0 inside {[$:$-1]}) ? 0 : 1] = q.pop_back();",
+            vec![9, 7],
+        ),
+        ("q[$-1] = 0 ? q.pop_back() : 4;", vec![3, 4, 9]),
+        ("q[$] += q.pop_back() + 1;", vec![3, 19]),
+        ("q = '{5}; q[$-0] = q.pop_front();", vec![]),
+        ("q = '{5}; q[$+1] = q.pop_front();", vec![5]),
+        // An ordinary index retains the position it had before the pop.
+        ("q[q.size()-1] = q.pop_back();", vec![3, 7, 9]),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "typedef int queue_t[$]; function automatic queue_t f();
+               int q[$:2] = '{{3, 7, 9}}; int offset = 1; {statement} return q;
+             endfunction"
+        ));
+        assert_eq!(eval_sv(&scope, "f()"), int_queue(expected), "{statement}");
+    }
+}
+
+#[test]
+fn a_queue_write_refits_nested_selects_without_repeating_a_pop() {
+    for (statement, expected) in [
+        // The write moves from row 1 to row 0, which has a different length.
+        ("p[$-1][$-1] = p.pop_back()[0];", vec![1, 8, 3]),
+        ("p[$-1][2] = p.pop_back()[0];", vec![1, 2, 8]),
+        ("p[$-1][$+1] = p.pop_back()[0];", vec![1, 2, 3, 8]),
+        // Only the second select counts from the shortened queue.
+        ("p[i.pop_front()][$-1] = p[0].pop_back();", vec![3, 2]),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "typedef int queue_t[$]; function automatic queue_t f();
+               int p[$][$] = '{{'{{1, 2, 3}}, '{{4}}, '{{8}}}};
+               int i[$] = '{{0, 1}}; {statement}
+               if (i.size() == 0 || p[1][0] != 4) return '{{}};
+               return p[0];
+             endfunction"
+        ));
+        assert_eq!(eval_sv(&scope, "f()"), int_queue(expected), "{statement}");
+    }
+}
+
+/// A call in the index cannot be replayed when the count changes. Other
+/// arrays have no last-index operand.
 #[test]
 fn dollar_as_an_operand_reports_what_it_does_not_read() {
     let changed = "a `$` as an operand in an index of a queue whose length changes before the \
@@ -28094,12 +28166,6 @@ fn dollar_as_an_operand_reports_what_it_does_not_read() {
         ("return d[$-1];", other),
         ("return q[d[$-1]];", other),
         ("return $ - 1;", other),
-        (
-            "q[(0 inside {[$:$-1]}) ? 0 : 1] = q.pop_back(); return 0;",
-            changed,
-        ),
-        ("q[$-1] = q.pop_back(); return 0;", changed),
-        ("q[$-1] += q.pop_front(); return 0;", changed),
         ("return q[$ - q.pop_front()];", changed),
         ("p[$-0].push_back(p.pop_back()[0]); return 0;", changed),
         ("return p[$-0][p.pop_front()[0]];", changed),
@@ -28116,6 +28182,15 @@ fn dollar_as_an_operand_reports_what_it_does_not_read() {
         let found = diagnostics.messages();
         assert_eq!(found, [message], "{statements}");
     }
+    // A pop of another queue in this select must not be run twice.
+    assert_eq!(
+        one_diagnostic(
+            "function automatic int f(); int q[$] = '{3, 7, 9}; int p[$] = '{0, 1};
+               q[$-p.pop_back()] = q.pop_back(); return 0;
+             endfunction localparam int R = f();"
+        ),
+        (changed.to_owned(), "[$-p.pop_back()]".to_owned())
+    );
 }
 
 #[test]
