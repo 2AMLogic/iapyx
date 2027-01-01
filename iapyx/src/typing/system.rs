@@ -19,6 +19,7 @@ use crate::format::{self, Argument};
 use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
 use crate::typing::expr::integral_bits;
+use crate::typing::methods::key_before;
 use crate::typing::value::{convert_bits, narrow_single, widen_single, Value};
 
 /// The type `$clog2`, `$bits` and the array query functions give: `int`.
@@ -708,9 +709,9 @@ fn known_ones(bits: &Vec4) -> u64 {
 
 /// Collect the integral parts and string bytes of a bit-stream value for
 /// the bit queries (IEEE 1800-2017 §20.9, §6.24.3) and a streaming
-/// concatenation (§11.4.14.1). Counts and predicates are independent of bit
-/// position, so associative array values can be visited in storage order; a
-/// stream takes no associative array. Returns `None` for a non-bit-stream part.
+/// concatenation (§11.4.14.1). An associative array gives its entries in the
+/// order of its keys, as a stream takes them (§6.24.3). Returns `None` for a
+/// non-bit-stream part.
 pub(super) fn stream_parts(value: &Value) -> Option<Vec<Vec4>> {
     fn collect(value: &Value, stream: &mut Vec<Vec4>) -> Option<()> {
         match value {
@@ -721,6 +722,8 @@ pub(super) fn stream_parts(value: &Value) -> Option<Vec<Vec4>> {
                 }
             }
             Value::Assoc(entries, _) => {
+                let mut entries: Vec<_> = entries.iter().collect();
+                entries.sort_by(|(a, _), (b, _)| key_before(a, b));
                 for (_, part) in entries {
                     collect(part, stream)?;
                 }

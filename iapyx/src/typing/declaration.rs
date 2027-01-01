@@ -1515,7 +1515,9 @@ impl Evaluator<'_> {
         let element = match declared_element {
             Some(ty) => ty,
             None => {
-                let ty = self.eval(value, SELF, false).ty;
+                let ty = self
+                    .with_stream_source(value, |this| this.eval(value, SELF, false))
+                    .ty;
                 match signing {
                     Some(sign) => ty.with_sign(sign),
                     None => ty,

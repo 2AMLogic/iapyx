@@ -1660,11 +1660,13 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - A stream that is the source of an assignment, or of an assignment-like context (§10.8), to a wider integral target is left-justified and filled with zeros on the right (§11.4.14). A cast is not such a source: it extends on the left, as Verilator does.
 - Verilator 5.054 left-justifies a stream in a procedural assignment and a `return`, and extends it on the left in the value of a `localparam` and in the argument of a subroutine. Both are assignments or assignment-like contexts (§10.8), so iapyx left-justifies it there too.
 - Verilator 5.054 reads a stream of an unpacked operand at run time and faults where one is the value of a constant (`Unknown node type in emitInitializerBody`); Icarus Verilog 13.0 is not compared.
+- A string gives its bytes, a dynamic array and a queue their elements from index 0, and an associative array its entries in the order of its keys (§6.24.3), so the width of the stream is that of what they hold. Operands that hold no bit give one zero bit, which a target is filled with zeros from, as no value here has no bits.
+- Verilator 5.050 streams a queue and a dynamic array at run time and refuses a string and an associative array (`Unsupported: Stream operation on a variable of a type`); Icarus Verilog 13.0 refuses every stream. With a target as wide as the stream Verilator and iapyx agree. With a wider one they differ: for the bytes 1, 2, 3 of a queue in an assignment to 32 bits Verilator gives `00010203`, where §11.4.14 left-justifies to `01020300`, and for `int'({<<byte{v}})` of the bytes 1, 2 it gives `02010000`, where iapyx extends on the left as it does for a cast of any stream. Measured on 2027-01-01.
 - The default block size is one bit. An explicit size is a positive constant integral expression or the width in bits of a simple type. A typedef or type parameter can name a packed type, a real type, or an unpacked aggregate with a fixed width.
 
 **What is not done**
 
-- A `dynamically sized bit-stream operand`: a string, a dynamic array, a queue or an associative array, or an aggregate that holds one; and the `with` range of a stream expression.
+- A `dynamically sized bit-stream operand` in a stream that is not the source of an assignment or the operand of a cast that writes its type, where no value gives the width; and the `with` range of a stream expression.
 
 **Implemented by**
 
@@ -1676,9 +1678,13 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 - `tests/typing_sv.rs::streaming_concatenation`
 - `tests/typing_sv.rs::streaming_takes_fixed_size_unpacked_aggregates_apart`
+- `tests/typing_sv.rs::streaming_takes_dynamically_sized_operands_whole`
+- `tests/typing_sv.rs::a_dynamically_sized_stream_is_not_read_as_an_operand`
+- `tests/elaboration.rs::streaming_a_string_takes_its_width_in_each_instance`
 - `tests/typing_sv.rs::a_stream_is_left_justified_in_a_wider_assignment_target`
 - `tests/typing_sv.rs::streaming_operands_that_are_not_read_are_reported_at_the_operand`
 - `tests/typing_differential.rs::streams_of_unpacked_operands_match_verilator`
+- `tests/typing_differential.rs::streams_of_dynamically_sized_operands_match_verilator`
 - `tests/typing_sv.rs::streaming_slice_sizes_use_the_bits_of_a_type`
 - `tests/typing_sv.rs::invalid_streaming_slice_sizes_are_reported_at_the_size`
 - `tests/elaboration.rs::streaming_uses_the_slice_type_of_each_instance`

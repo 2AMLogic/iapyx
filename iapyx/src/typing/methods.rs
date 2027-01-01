@@ -1687,7 +1687,7 @@ pub(super) fn deferred_array_method(ty: &DataType, name: &str) -> Option<String>
 /// by their characters as `compare` orders them (§6.16.6) and two integral
 /// values by their size, read with the signedness of their index type. A
 /// key that is not known orders after every other.
-fn key_before(earlier: &Value, later: &Value) -> std::cmp::Ordering {
+pub(super) fn key_before(earlier: &Value, later: &Value) -> std::cmp::Ordering {
     compare_assoc_keys(earlier, later, earlier.sign().unwrap_or(Sign::Unsigned))
 }
 

@@ -51864,3 +51864,38 @@ fn a_static_cast_reports_what_it_cannot_convert() {
         "{errors:#?}"
     );
 }
+
+/// A stream of a string takes its width from the string each instance gives
+/// (IEEE 1800-2017 §11.4.14, §6.24.3), with a written type and without.
+#[test]
+fn streaming_a_string_takes_its_width_in_each_instance() {
+    let found = systemverilog(
+        r#"module child #(parameter string S = "ab");
+             localparam P = {<< byte {S}};
+             localparam logic [31:0] W = {>> {S}};
+             if (32'({>> {S}}) == 32'h636465) begin : three
+               localparam SELECTED = 7;
+             end
+           endmodule
+           module top; child two(); child #(.S("cde")) more(); endmodule"#,
+    );
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (instance, reversed, width, left) in [
+        ("two", 0x6261, 16, 0x6162_0000),
+        ("more", 0x65_6463, 24, 0x6364_6500),
+    ] {
+        assert_eq!(
+            top_parameter(&found, &format!("{instance}.P")),
+            Some(Const::int(reversed, width, false))
+        );
+        assert_eq!(
+            top_parameter(&found, &format!("{instance}.W")),
+            Some(Const::int(left, 32, false))
+        );
+    }
+    assert!(found.design.find("top.two.three").is_none());
+    assert_eq!(
+        top_parameter(&found, "more.three.SELECTED"),
+        Some(Const::int(7, 32, true))
+    );
+}

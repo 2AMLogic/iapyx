@@ -1883,7 +1883,7 @@ fn read_typed(
                         .with_elaboration_constant(|evaluator| {
                             evaluator
                                 .pattern_or_new(node, None, true)
-                                .unwrap_or_else(|| evaluator.eval(node, context, true))
+                                .unwrap_or_else(|| evaluator.assignment_source(node, context, true))
                         })
                         .value
                 }
@@ -1901,7 +1901,9 @@ fn read_typed(
         None => {
             // Parameter inference in typing uses this type-only reading.
             let ty = scopes.with_evaluator(id, &evaluation, &mut Diagnostics::new(), |evaluator| {
-                evaluator.eval(node, SELF, false).ty
+                evaluator
+                    .with_stream_source(node, |this| this.eval(node, SELF, false))
+                    .ty
             });
             (ty, evaluate(&mut diagnostics))
         }

@@ -259,8 +259,9 @@ impl Evaluator<'_> {
                 Err(reported) => return reported,
             }
         };
-        let operand_type = self.value_of_node(&inner, SELF, false).ty;
-        let read = |ev: &mut Self, ctx: Context| ev.value_of_node(&inner, ctx, want);
+        let operand_type = self
+            .with_stream_source(&inner, |ev| ev.value_of_node(&inner, SELF, false))
+            .ty;
         if operand_type == DataType::Error {
             return Self::poison();
         }
@@ -271,6 +272,16 @@ impl Evaluator<'_> {
         let (cast_type, signing) = match written_type {
             Ok(cast) => cast,
             Err(reported) => return reported,
+        };
+        // A signing cast takes its width from its operand, so it gives a
+        // stream no width of its own.
+        let signs = signing.is_some();
+        let read = |ev: &mut Self, ctx: Context| {
+            if signs {
+                ev.value_of_node(&inner, ctx, want)
+            } else {
+                ev.with_stream_source(&inner, |ev| ev.value_of_node(&inner, ctx, want))
+            }
         };
         if cast_type == DataType::Error {
             return Self::poison();
@@ -664,10 +675,13 @@ impl Evaluator<'_> {
                 "a `with` clause of a streaming concatenation",
             );
         }
+        let placed = self.stream_source == Some(node.text_range());
         let mut parts: Vec<Vec4> = Vec::new();
         let mut total = 0u128;
         for expression in streaming.expressions() {
-            let evaluated = self.value_of_node(&expression, SELF, want);
+            let mut evaluated = self.with_stream_source(&expression, |this| {
+                this.value_of_node(&expression, SELF, want)
+            });
             if evaluated.ty == DataType::Error {
                 return Self::poison();
             }
@@ -675,16 +689,11 @@ impl Evaluator<'_> {
             // of a fixed width is the parts of its elements, from the left
             // bound, and of its members, in the order declared (§11.4.14.1).
             let integral = evaluated.ty.bit_width();
+            // `None` for an operand whose width its value alone gives.
             let width = match integral {
-                Some(width) => u128::from(width),
+                Some(width) => Some(u128::from(width)),
                 None if super::system::is_bit_stream(&evaluated.ty) => {
-                    let Some(width) = stream_slice_bits(&evaluated.ty) else {
-                        return self.unsupported(
-                            expression.text_range(),
-                            "a dynamically sized bit-stream operand of a streaming concatenation",
-                        );
-                    };
-                    width
+                    stream_slice_bits(&evaluated.ty)
                 }
                 None => {
                     return self.error(expression.text_range(), format!(
@@ -693,8 +702,29 @@ impl Evaluator<'_> {
                     ))
                 }
             };
+            if width.is_none() {
+                if !placed {
+                    return self.unsupported(
+                        expression.text_range(),
+                        "a dynamically sized bit-stream operand of a streaming concatenation \
+                         that is not the source of an assignment or the operand of a cast",
+                    );
+                }
+                // The type of a stream of constants is its value's width,
+                // which a parameter without a written type takes, so the
+                // value is read for the type too. A constant function has no
+                // values for its locals where its statements are typed.
+                if !want && !self.scope.is_constant_function() {
+                    evaluated = self.with_stream_source(&expression, |this| {
+                        this.value_of_node(&expression, SELF, true)
+                    });
+                    if evaluated.ty == DataType::Error {
+                        return Self::poison();
+                    }
+                }
+            }
             // Refused before the bits of a wide aggregate are built.
-            total = total.saturating_add(width);
+            total = total.saturating_add(width.unwrap_or(0));
             if total > u128::from(MAX_WIDTH) {
                 return self.error(node.text_range(), "the streaming concatenation is too wide");
             }
@@ -702,10 +732,25 @@ impl Evaluator<'_> {
                 Some(_) => integral_bits(value).map(|bits| vec![bits]),
                 None => super::system::stream_parts(value),
             });
-            match bits {
-                Some(bits) => parts.extend(bits),
-                None => parts.push(Vec4::unknown(width as u32)),
+            match (bits, width) {
+                (Some(bits), Some(_)) => parts.extend(bits),
+                (Some(bits), None) => {
+                    let read: u128 = bits.iter().map(|part| u128::from(part.width())).sum();
+                    total = total.saturating_add(read);
+                    if total > u128::from(MAX_WIDTH) {
+                        return self
+                            .error(node.text_range(), "the streaming concatenation is too wide");
+                    }
+                    parts.extend(bits);
+                }
+                (None, Some(width)) => parts.push(Vec4::unknown(width as u32)),
+                (None, None) => {}
             }
+        }
+        // No integral value has no bits: a stream of empty operands is one
+        // zero bit, which a target is filled with zeros from.
+        if parts.iter().all(|part| part.width() == 0) {
+            parts = vec![Vec4::zero(1)];
         }
         let references: Vec<&Vec4> = parts.iter().collect();
         let stream = Vec4::concat(&references);

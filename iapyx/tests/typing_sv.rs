@@ -13842,33 +13842,96 @@ fn a_stream_is_left_justified_in_a_wider_assignment_target() {
     }
 }
 
-/// An operand with a part of a variable size is not read yet, one that is
-/// no bit-stream is an error, and so is a stream wider than a value may be.
+/// A stream takes a dynamically sized operand whole: a string its bytes, a
+/// dynamic array and a queue their elements from index 0, and an associative
+/// array its entries in the order of its keys (IEEE 1800-2017 §6.24.3,
+/// §11.4.14.1). The width of the stream is that of what they hold.
 #[test]
-fn streaming_operands_that_are_not_read_are_reported_at_the_operand() {
+fn streaming_takes_dynamically_sized_operands_whole() {
     let scope = scope_of_sv(
-        "localparam string S = \"ab\"; localparam real R[2] = '{1.0, 2.0}; \
-         localparam string T[2] = '{\"a\", \"b\"};",
+        "localparam string S = \"ab\"; localparam string E = \"\"; \
+         localparam string T[2] = '{\"cd\", \"\"}; localparam P = {>>{S}}; \
+         function automatic logic [31:0] queued(); byte v[$] = '{1, 2, 3}; \
+           logic [31:0] x; x = {>>{v}}; return x; endfunction \
+         function automatic int cast(); byte v[] = '{1, 2}; \
+           return int'({<<byte{v}}); endfunction \
+         function automatic logic [15:0] keyed(); byte m[int]; m[5] = 8'h55; \
+           m[-1] = 8'h11; return {>>{m}}; endfunction \
+         function automatic logic [31:0] empty(); byte v[$]; return {>>{v}}; endfunction \
+         function automatic logic [15:0] given(input logic [15:0] a); return a; endfunction \
+         function automatic logic [15:0] passed(); string s = \"hi\"; \
+           return given({>>{s}}); endfunction",
     );
-    for (operand, problem) in [
-        ("S", "dynamically sized bit-stream operand"),
-        ("T", "dynamically sized bit-stream operand"),
-        ("R", "must have a bit-stream type"),
+    for (expression, same) in [
+        ("P", "16'h6162"),
+        ("$bits(P)", "32'sd16"),
+        ("{<<byte{S, 4'h5}}", "20'h25166"),
+        ("{>>{{<<byte{S}}, T}}", "32'h62616364"),
+        ("{>>{E}}", "1'b0"),
+        ("16'({>>{S}})", "16'h6162"),
+        ("queued()", "32'h01020300"),
+        ("cast()", "32'sh0201"),
+        ("keyed()", "16'h1155"),
+        ("empty()", "32'h0"),
+        ("passed()", "16'h6869"),
     ] {
-        let node = expr_sv(&format!("{{>>{{{operand}}}}}"));
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            eval_sv(&scope, same).to_string(),
+            "{expression}"
+        );
+    }
+}
+
+/// The width of a stream of a dynamically sized operand is not that of a
+/// type, so such a stream is read as the source of an assignment or as the
+/// operand of a cast that writes its type, and nowhere else (IEEE 1800-2017
+/// §11.4.14).
+#[test]
+fn a_dynamically_sized_stream_is_not_read_as_an_operand() {
+    let scope = scope_of_sv("localparam string S = \"ab\";");
+    for expression in [
+        "{>>{S}} + 1",
+        "$bits({>>{S}})",
+        "{{>>{S}}, 1'b1}",
+        "signed'({>>{S}})",
+    ] {
+        let node = expr_sv(expression);
         let mut diagnostics = Diagnostics::new();
         let value = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
-        assert!(value.is_none(), "{operand}: {value:?}");
+        assert!(value.is_none(), "{expression}: {value:?}");
         let [error] = diagnostics.all()[..] else {
-            panic!("{operand}: {:?}", diagnostics.all())
+            panic!("{expression}: {:?}", diagnostics.all())
         };
         assert!(
-            error.message.contains(problem),
-            "{operand}: {}",
+            error
+                .message
+                .contains("dynamically sized bit-stream operand"),
+            "{expression}: {}",
             error.message
         );
-        assert_eq!(node.text_at(error.range).trim(), operand);
+        assert_eq!(node.text_at(error.range).trim(), "S");
     }
+}
+
+/// An operand that is no bit-stream is an error at the operand, and so is a
+/// stream wider than a value may be.
+#[test]
+fn streaming_operands_that_are_not_read_are_reported_at_the_operand() {
+    let scope = scope_of_sv("localparam real R[2] = '{1.0, 2.0};");
+    let node = expr_sv("{>>{R}}");
+    let mut diagnostics = Diagnostics::new();
+    let value = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
+    assert!(value.is_none(), "{value:?}");
+    let [error] = diagnostics.all()[..] else {
+        panic!("{:?}", diagnostics.all())
+    };
+    assert!(
+        error.message.contains("must have a bit-stream type"),
+        "{}",
+        error.message
+    );
+    assert_eq!(node.text_at(error.range).trim(), "R");
 }
 
 /// A simple type gives the block width in bits (IEEE 1800-2017 §11.4.14.2).
