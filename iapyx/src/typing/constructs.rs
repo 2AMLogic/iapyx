@@ -74,6 +74,12 @@ fn stream_slice_bits(ty: &DataType) -> Option<u128> {
 const UNPLACED_OPERAND: &str = "a dynamically sized bit-stream operand of a streaming \
      concatenation that is not the source of an assignment or the operand of a cast";
 
+/// What reports a cast of an unpacked array or struct that is not read yet:
+/// a bit-stream cast (IEEE 1800-2017 §6.24.3), and one that changes the
+/// kind of an array as an assignment does (§7.6).
+pub(crate) const UNREAD_AGGREGATE_CAST: &str =
+    "a cast of an unpacked array or struct to a type that is not equivalent to its own";
+
 /// The number of elements an array value holds.
 fn held_count(value: &Option<Value>) -> Option<usize> {
     match value {
@@ -327,16 +333,39 @@ impl Evaluator<'_> {
         if let Some(message) = cast_type.cast_operand_error(&operand_type) {
             return self.error(inner.text_range(), message);
         }
-        if matches!(&cast_type, DataType::Struct(record) if record.tagged && !record.packed)
-            && cast_type.matches_type(&operand_type)
+        // An unpacked array or struct whose type matches the cast's or is
+        // equivalent to it is assignment compatible with it, so the cast
+        // gives what a variable of its type holds once assigned the operand
+        // (IEEE 1800-2017 §6.22.1, §6.22.2, §6.24.1): the operand's parts in
+        // their order, under the bounds the cast's type declares.
+        if cast_type.is_aggregate()
+            && operand_type.is_aggregate()
+            && (cast_type.matches_type(&operand_type)
+                || cast_type.equivalent_element(&operand_type))
         {
-            return read(self, SELF);
+            let evaluated = read(self, SELF);
+            if evaluated.ty == DataType::Error {
+                return Self::poison();
+            }
+            // A value the resolver holds under another shape than its type
+            // is refused as an assignment refuses it.
+            if evaluated
+                .value
+                .as_ref()
+                .is_some_and(|value| !value.fits(&cast_type))
+            {
+                self.cannot_take(inner.text_range(), inner.text(), &evaluated.ty, &cast_type);
+                return Self::poison();
+            }
+            let value = evaluated.value.map(|value| value.convert_to(&cast_type));
+            return Evaluated::new(cast_type, value);
         }
         if operand_type.is_aggregate() {
-            // Streaming an aggregate into an integral type is not read yet;
-            // it would otherwise keep its aggregate value under the scalar
-            // type.
-            return self.unsupported(node.text_range(), "a cast of an unpacked array or struct");
+            // A cast of an aggregate to any other type is a bit-stream cast
+            // (§6.24.3) or changes the kind of an array (§7.6), neither of
+            // which is read yet; the operand would otherwise keep its
+            // aggregate value under the cast's type.
+            return self.unsupported(node.text_range(), UNREAD_AGGREGATE_CAST);
         }
         if !cast_type.is_integral() && !cast_type.is_real() && cast_type != DataType::String {
             return self.error(

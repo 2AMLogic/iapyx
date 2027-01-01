@@ -6046,6 +6046,105 @@ fn unpacked_tagged_choices_match_explicit_branches() {
     );
 }
 
+/// A cast of an unpacked array or struct to a type that matches its own or
+/// is equivalent to it gives what a variable of that type holds once
+/// assigned the operand (IEEE 1800-2017 §6.22.2, §6.24.1). Neither
+/// reference reads the cast, so Verilator runs the same functions with the
+/// plain assignment: Icarus Verilog 13.0 reads no unpacked struct, and it
+/// is not asked. The struct is a type of the module, as Verilator 5.054
+/// stops with an internal error on a typedef in a function it runs
+/// (`Unknown node type reached emitter: TYPEDEF`).
+#[test]
+fn casts_to_an_equivalent_unpacked_type_match_the_plain_assignment() {
+    let cases = cases_of(&["ec_array()", "ec_struct()", "ec_bounds()", "ec_const()"]);
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "typedef struct { int x; int y; } ec_s_t;",
+        functions: "function automatic int ec_array(); int b[2] = '{1, 2}; int a[2]; \
+            a = type(a)'(b); return a[0] * 10 + a[1]; endfunction \
+            function automatic int ec_struct(); ec_s_t b = '{3, 4}; ec_s_t a; \
+            a = ec_s_t'(b); return 10 * a.x + a.y; endfunction \
+            function automatic int ec_bounds(); int b[3:2] = '{7, 9}; int a[0:1]; \
+            a = type(a)'(b); return $left(a) * 100 + a[0] * 10 + a[1]; endfunction \
+            function automatic int ec_const(); int b[2] = '{5, 6}; int a[2]; \
+            a = const'(b); return a[0] * 10 + a[1]; endfunction",
+    };
+    let plain = runtime_module(&fixture, &cases)
+        .replace("type(a)'(b)", "b")
+        .replace("ec_s_t'(b)", "b")
+        .replace("const'(b)", "b");
+    assert_eq!(plain.matches(" a = b;").count(), cases.len(), "{plain}");
+    compare_twin(
+        &["verilator"],
+        "equivalent-casts",
+        "casts to an equivalent unpacked type",
+        &fixture,
+        &cases,
+        &plain,
+    );
+}
+
+/// What each reference says of a cast of an unpacked array or struct to its
+/// own type (IEEE 1800-2017 §6.24.1), which this crate reads: Verilator
+/// 5.054 takes the operand of a cast for a number and does not cast a
+/// struct, and Icarus Verilog 13.0 parses no `type(a)'(b)` and reads no
+/// unpacked struct.
+#[test]
+fn the_references_refuse_a_cast_to_an_equivalent_unpacked_type() {
+    let task = "record what the reference says of a cast of an unpacked array or struct";
+    let icarus = have_reference("iverilog", task);
+    let verilator = have_reference("verilator", task);
+    let dir = Scratch::new("iapyx-typing-differential", "equivalent-casts-refused");
+    for (name, body, icarus_says, verilator_says) in [
+        (
+            "array",
+            "int b[2] = '{1, 2}; int a[2]; a = type(a)'(b); return a[0] * 10 + a[1];",
+            "syntax error",
+            "Operator CAST expects a numeric Cast expr operand",
+        ),
+        (
+            "struct",
+            "typedef struct { int x; int y; } s_t; s_t b = '{3, 4}; s_t a; a = s_t'(b); \
+             return 10 * a.x + a.y;",
+            "Unpacked structs not supported",
+            "Casting non-simple data type",
+        ),
+    ] {
+        let file = dir.path().join(format!("{name}.sv"));
+        std::fs::write(
+            &file,
+            format!(
+                "module m;\nfunction automatic int f(); {body} endfunction\n\
+                 initial begin $display(\"%0d\", f()); $finish; end\nendmodule\n"
+            ),
+        )
+        .unwrap();
+        if icarus {
+            let out = std::process::Command::new("iverilog")
+                .args(["-g2012", "-s", "m", "-o"])
+                .arg(dir.path().join(format!("{name}.vvp")))
+                .arg(&file)
+                .output()
+                .expect("run iverilog");
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{name}: Icarus Verilog reads it");
+            assert!(said.contains(icarus_says), "{name}: {said}");
+        }
+        if verilator {
+            let out = std::process::Command::new("verilator")
+                .args(["--lint-only", "-Wno-fatal", "--Mdir"])
+                .arg(dir.path().join(format!("{name}_obj")))
+                .arg(&file)
+                .current_dir(dir.path())
+                .output()
+                .expect("run verilator");
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{name}: Verilator reads it:\n{said}");
+            assert!(said.contains(verilator_says), "{name}: {said}");
+        }
+    }
+}
+
 /// Neither reference accepts `tagged`. Give them the equivalent packed
 /// vectors (§7.3.2), with one tag bit above the four payload bits. Icarus
 /// Verilog also rejects `inside`, so only Verilator checks those cases.

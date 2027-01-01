@@ -24,7 +24,7 @@ use crate::typing::system::{
     dynamic_bit_stream_operand, is_standard_function, is_system_task, queries_type,
     written_argument_positions, BitQuery,
 };
-use crate::typing::WrittenCast;
+use crate::typing::{WrittenCast, UNREAD_AGGREGATE_CAST};
 
 /// The assignment rules to apply now or once a hierarchical name resolves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,8 +172,17 @@ impl Elaborator<'_> {
         let expr = self.builder.add_expr(Expr { kind, loc });
         if self.awaits_type(operand) {
             self.check_cast_later(ctx, target, operand, loc);
-        } else {
-            self.operand_type(ctx, node, Code::Assignment);
+        } else if self
+            .operand_type(ctx, node, Code::Assignment)
+            .is_some_and(|ty| ty.is_aggregate())
+        {
+            // A constant expression reads the cast of an unpacked array or
+            // struct to its own type (IEEE 1800 §6.22.2, §6.24.1). A process
+            // holds no cast that gives one: `cast_target` refuses a type
+            // that is one, which leaves `const'`, whose type is its
+            // operand's.
+            let what = "a `const` cast of an unpacked array or struct";
+            self.unsupported(Section::SvExpressions, loc, what);
         }
         self.array_operand_type(ctx, node, expr);
         expr
@@ -193,8 +202,7 @@ impl Elaborator<'_> {
             (_, DataType::Error) => return,
             (CastTarget::Const, _) => return,
             (_, ty) if ty.is_aggregate() => {
-                let what = "a cast of an unpacked array or struct";
-                self.unsupported(Section::Typing, loc, what);
+                self.unsupported(Section::Typing, loc, UNREAD_AGGREGATE_CAST);
                 return;
             }
             (CastTarget::Size(_), DataType::String) => {

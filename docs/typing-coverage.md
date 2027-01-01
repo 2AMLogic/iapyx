@@ -70,7 +70,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 | 1364-2005, 1800-2017 | §12.2.1, §3.11; §A.1.3.1, §6.20.2, §6.20.3 | done |
 | 1364-2005, 1800-2017 | §12.3.3, §23.2.2.2–4 | done |
 | 1800-2017 | §6.20.2 | done |
-| 1800-2017 | §6.24 | done |
+| 1800-2017 | §6.24 | partial |
 | 1800-2017 | §7.2 | done |
 | 1800-2017 | §7.3 | done |
 | 1800-2017 | §7.4 | done |
@@ -949,7 +949,16 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - a cast to a real type, which reads an integral value by its known bits and a string by its bytes;
 - a cast to `string`, which takes a string or integral operand with no unknown bit;
 - and `void'`, which reads its operand and gives no value, as a function declared `void` does, so a value of that type gives no other type a value;
-- a cast stands before the member, the method call or the select of a `primary`, `e_t'(2).name()` and `string'(S).len()` (Annex A.8.1), which are read as on any other value
+- a cast stands before the member, the method call or the select of a `primary`, `e_t'(2).name()` and `string'(S).len()` (Annex A.8.1), which are read as on any other value;
+- a cast of an unpacked array or struct to a type that matches its own or is equivalent to it (§6.22.1, §6.22.2) gives what a variable of the cast's type holds once assigned the operand (§6.24.1): the type is the cast's, so `$left` and `$right` give the bounds it declares, the parts keep their order and each is converted to its part of that type;
+- fixed-size arrays are equivalent by the length of each dimension and by their element types, `int` and `bit signed [31:0]` among them, a struct is equivalent to its own type alone, and queues are one kind whatever their bounds, a bounded one keeping no element past its bound (§7.10.5);
+- `const'` gives an unpacked operand its own type, and `type(a)'(b)` names the type of `a` as a typedef does
+
+**What is not done**
+
+- A `bit-stream cast` of an unpacked array or struct (§6.24.3), to an integral type or to an unpacked type that is not equivalent to its own, two elements as three among them, which is reported at the cast.
+- A cast `between kinds of array`, a fixed-size array as a queue or as a dynamic array, which an assignment makes (§7.6), reported at the cast as well.
+- A bit-stream cast of an integral value or of a string to an unpacked type is not read either: it is refused as an error, a value that cannot be cast to the type, where §6.24.3 makes it a cast.
 
 **Implemented by**
 
@@ -960,6 +969,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `member_of_value`
 - `select_of_value`
 - `Value::cast_to_real`
+- `DataType::equivalent_element`
+- `Value::convert_to`
 
 **Tests**
 
@@ -979,6 +990,11 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_differential.rs::size_casts_of_a_real_operand_match_verilator`
 - `tests/typing_sv.rs::a_void_cast_has_the_type_and_no_value`
 - `tests/typing_sv.rs::a_function_input_is_no_size_of_a_size_cast`
+- `tests/typing_sv.rs::a_cast_to_an_equivalent_unpacked_type_gives_what_an_assignment_gives`
+- `tests/typing_sv.rs::casting_an_aggregate_is_reported`
+- `tests/elaboration.rs::a_cast_to_an_equivalent_unpacked_type_is_read_where_a_constant_is_read`
+- `tests/typing_differential.rs::casts_to_an_equivalent_unpacked_type_match_the_plain_assignment`
+- `tests/typing_differential.rs::the_references_refuse_a_cast_to_an_equivalent_unpacked_type`
 
 ### 1800-2017 §7.2
 
@@ -2131,7 +2147,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 ## Totals
 
-59 rows: 52 done, 4 partial, 3 not started.
+59 rows: 51 done, 5 partial, 3 not started.
 
 ## Reference disagreements
 
@@ -5609,8 +5625,39 @@ structs and `real`. For `shortreal`, it warns that it promotes the type to
 width of `shortreal` (IEEE 1800-2017 §6.12 and §11.4.14.2). Measured on
 2026-12-31.
 
+### A cast of an unpacked array or struct to its own type
+
+A cast of an expression that is assignment compatible with the cast's type
+gives what a variable of that type holds once assigned the expression (IEEE
+1800-2017 §6.24.1), and an unpacked array or struct is assignment compatible
+with a type that matches its own or is equivalent to it (§6.22.2, §6.22.3).
+This crate reads such a cast where a constant expression stands. Neither
+reference reads it, so neither gives a value to compare.
+
+| Construct, in a function | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `a = type(a)'(b);` for `int b[2] = '{1, 2}; int a[2];` | refuses it: `syntax error`, `Malformed statement` | refuses it: `Operator CAST expects a numeric Cast expr operand, but it has data type 'int$[0:1]'` | `a` holds 1 and 2 |
+| `a = a_t'(b);` for `typedef int a_t[2];` and the same variables | refuses it: `Array b needs an array index here.` | refuses it with the same error and `Unsupported: static cast to 'int$[0:1]' from 'bit[31:0]'` | `a` holds 1 and 2 |
+| `a = s_t'(b);` for `typedef struct { int x; int y; } s_t; s_t b = '{3, 4}; s_t a;` | refuses the type: `sorry: Unpacked structs not supported.` | stops with `Internal Error: ../V3Width.cpp:3324: Unimplemented: Casting non-simple data type 'struct top.s_t'` | `a.x` is 3 and `a.y` is 4 |
+
+The values are those of the plain assignment, `a = b;`, which Verilator
+5.054 reads as this crate does: `12` and `34` for the first and the third
+row folded as `a[0] * 10 + a[1]` and `10 * a.x + a.y`, and 7 and 9 under the
+bounds `[0:1]` for an `int b[3:2] = '{7, 9}` assigned to an `int a[0:1]`.
+`tests/typing_differential.rs::casts_to_an_equivalent_unpacked_type_match_the_plain_assignment`
+runs the functions with the plain assignment in Verilator and compares them
+with the casts read here, and
+`tests/typing_differential.rs::the_references_refuse_a_cast_to_an_equivalent_unpacked_type`
+holds what each reference says of the first and the third row. Measured on
+2027-01-01.
+
 ## How the table is kept true
 
+- On 2027-01-01,
+  `casts_to_an_equivalent_unpacked_type_match_the_plain_assignment` compared
+  four functions that cast an unpacked array or struct to a type equivalent
+  to its own against Verilator 5.054 running the plain assignment. All four
+  agreed. Both references refuse the cast itself.
 - On 2027-01-01,
   `with_ranges_match_verilators_stream_of_the_elements_they_name` compared
   12 streams containing a `with` range against Verilator 5.054 streaming

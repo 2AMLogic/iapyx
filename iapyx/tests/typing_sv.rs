@@ -22971,12 +22971,197 @@ fn positional_patterns_diagnose_implicit_real_to_string_conversion() {
     assert_eq!(eval_sv(&scope, "A[1]"), Value::Str(b"A".to_vec()));
 }
 
+/// A cast of an unpacked array or struct to a type that neither matches
+/// its own nor is equivalent to it is no assignment: it is a bit-stream cast
+/// (IEEE 1800-2017 §6.24.3), or it changes the kind of the array (§7.6).
+/// Neither is read yet, so each is reported as unsupported at the cast and
+/// gives no value: an array of bytes as a packed word, two `int` elements
+/// as three, `int` elements as four-state ones, which are not equivalent to
+/// them (§6.22.2 c)), and a fixed-size array as a queue.
 #[test]
 fn casting_an_aggregate_is_reported() {
-    let scope = scope_of_sv("typedef logic [15:0] word_t; localparam byte A[2] = '{8'h12, 8'h34};");
-    let mut diagnostics = Diagnostics::new();
-    assert_eq!(eval_sv_diags(&scope, "word_t'(A)", &mut diagnostics), None);
-    assert!(!diagnostics.messages().is_empty());
+    let scope = scope_of_sv(
+        "typedef logic [15:0] word_t; typedef int three_t[3]; \
+         typedef logic signed [31:0] four_state_t[2]; typedef int queue_t[$]; \
+         localparam byte A[2] = '{8'h12, 8'h34}; localparam int B[2] = '{7, 9};",
+    );
+    for cast in [
+        "word_t'(A)",
+        "three_t'(B)",
+        "four_state_t'(B)",
+        "queue_t'(B)",
+    ] {
+        for want in [false, true] {
+            let node = expr_sv(cast);
+            let written = node
+                .descendant(iapyx_syntax::SyntaxKind::CAST_EXPR)
+                .expect("a cast");
+            let mut diagnostics = Diagnostics::new();
+            let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
+            if want {
+                assert_eq!(evaluator.evaluate(&node, None), None, "{cast}");
+            } else {
+                assert_eq!(evaluator.type_of(&node), DataType::Error, "{cast}");
+            }
+            assert!(
+                diagnostics.errors().is_empty(),
+                "{cast}: {:?}",
+                diagnostics.errors()
+            );
+            let [unsupported] = diagnostics.unsupported_constructs() else {
+                panic!("{cast}: {:?}", diagnostics.all());
+            };
+            assert_eq!(
+                unsupported.message,
+                "a cast of an unpacked array or struct to a type that is not equivalent to its \
+                 own is not supported yet",
+                "{cast}"
+            );
+            assert_eq!(unsupported.range, written.text_range(), "{cast}");
+            assert_eq!(written.text(), cast);
+        }
+    }
+}
+
+/// A cast of an unpacked array or struct to a type that matches its own or
+/// is equivalent to it gives what a variable of the cast's type holds once
+/// assigned the operand (IEEE 1800-2017 §6.22.2, §6.24.1): the parts in
+/// their order, under the bounds the cast's type declares, each converted
+/// to its part of that type. Fixed-size arrays are equivalent by the length
+/// of each dimension and by their element types, `int` and
+/// `bit signed [31:0]` among them; a struct is equivalent to its own type
+/// alone; queues are one kind whatever their bounds, and a bounded one
+/// keeps no element past its bound (§7.10.5). `const'` gives its operand's
+/// own type (§6.24.1).
+///
+/// Neither pinned reference gives a value to compare. Icarus Verilog 13.0
+/// refuses `type(a)'(b)` as a syntax error, a named array cast with `Array
+/// b needs an array index here.`, an unpacked struct and an unpacked array
+/// parameter. Verilator 5.054 refuses the array cast, `Operator CAST expects
+/// a numeric Cast expr operand`, and stops with an internal error on the
+/// struct cast. Each value below is what the plain assignment gives, which
+/// Verilator 5.054 reads as this crate does: `12`, `34`, and `7` and `9`
+/// under the bounds `[0:1]`. Measured on 2027-01-01.
+#[test]
+fn a_cast_to_an_equivalent_unpacked_type_gives_what_an_assignment_gives() {
+    let int = |value: i128| Value::int(value, 32, Sign::Signed);
+    let scope = scope_of_sv(
+        "typedef int a_t[0:1]; localparam int B[3:2] = '{7, 9}; localparam a_t C = a_t'(B); \
+         typedef int pair_t[2]; localparam pair_t D = '{1, 2}; localparam pair_t A = pair_t'(D); \
+         typedef bit signed [31:0] bits_t[2]; \
+         typedef int grid_t[1:2][0:1]; localparam int M[2][2] = '{'{1, 2}, '{3, 4}}; \
+         typedef struct { int x; int y; } s_t; localparam s_t S = '{3, 4}; \
+         localparam s_t T = s_t'(S); \
+         typedef struct { int row[2]; } row_t; localparam row_t R = '{'{5, 6}}; \
+         typedef int queue_t[$]; typedef int short_t[$:1]; localparam queue_t Q = '{1, 2, 3};",
+    );
+    let fixed = |left, right| {
+        DataType::Array(ArrayType {
+            element: Box::new(DataType::int()),
+            dims: vec![ArrayDimension::Fixed(Range::new(left, right))],
+        })
+    };
+
+    // The type is the cast's, with its bounds, and the value keeps the
+    // order of the elements.
+    assert_eq!(typed_sv(&scope, "a_t'(B)"), fixed(0, 1));
+    assert_eq!(eval_sv(&scope, "$left(a_t'(B))").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "$right(a_t'(B))").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "$left(B)").to_i128(), Some(3));
+    assert_eq!(
+        eval_sv(&scope, "a_t'(B)"),
+        Value::Array(vec![int(7), int(9)])
+    );
+    for (expr, expected) in [
+        ("C[0]", 7),
+        ("C[1]", 9),
+        ("A[0]", 1),
+        ("A[1]", 2),
+        ("T.x", 3),
+        ("T.y", 4),
+    ] {
+        assert_eq!(eval_sv(&scope, expr).to_i128(), Some(expected), "{expr}");
+    }
+
+    // Equivalent element types, and every dimension by its length.
+    assert_eq!(
+        eval_sv(&scope, "bits_t'(B)"),
+        Value::Array(vec![int(7), int(9)])
+    );
+    assert_eq!(eval_sv(&scope, "$left(grid_t'(M), 1)").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "$right(grid_t'(M), 2)").to_i128(), Some(1));
+    assert_eq!(
+        eval_sv(&scope, "grid_t'(M)"),
+        Value::Array(vec![
+            Value::Array(vec![int(1), int(2)]),
+            Value::Array(vec![int(3), int(4)]),
+        ])
+    );
+
+    // A struct, and one that holds an array.
+    assert_eq!(typed_sv(&scope, "s_t'(S)"), typed_sv(&scope, "S"));
+    assert_eq!(
+        eval_sv(&scope, "s_t'(S)"),
+        Value::Struct(vec![int(3), int(4)])
+    );
+    assert_eq!(
+        eval_sv(&scope, "row_t'(R)"),
+        Value::Struct(vec![Value::Array(vec![int(5), int(6)])])
+    );
+
+    // `const'` keeps the operand's own type, and a type reference names it.
+    assert_eq!(typed_sv(&scope, "const'(B)"), fixed(3, 2));
+    assert_eq!(
+        eval_sv(&scope, "const'(B)"),
+        Value::Array(vec![int(7), int(9)])
+    );
+    assert_eq!(typed_sv(&scope, "type(B)'(C)"), fixed(3, 2));
+    assert_eq!(
+        eval_sv(&scope, "type(B)'(C)"),
+        Value::Array(vec![int(7), int(9)])
+    );
+
+    // Queues are one kind whatever their bounds.
+    assert_eq!(
+        eval_sv(&scope, "queue_t'(Q)"),
+        Value::Array(vec![int(1), int(2), int(3)])
+    );
+    assert_eq!(
+        eval_sv(&scope, "short_t'(Q)"),
+        Value::Array(vec![int(1), int(2)])
+    );
+
+    // In a constant function, where the operand is a variable.
+    for (body, expected) in [
+        (
+            "int b[2] = '{1, 2}; int a[2]; a = type(a)'(b); return a[0] * 10 + a[1];",
+            12,
+        ),
+        (
+            "typedef struct { int x; int y; } local_t; local_t b = '{3, 4}; local_t a; \
+             a = local_t'(b); return 10 * a.x + a.y;",
+            34,
+        ),
+        (
+            "int b[3:2] = '{7, 9}; int a[0:1]; a = a_t'(b); return a[0] * 10 + a[1];",
+            79,
+        ),
+        (
+            "int b[2] = '{1, 2}; int a[2]; a = const'(b); return a[0] * 10 + a[1];",
+            12,
+        ),
+        (
+            "int b[$] = '{1, 2, 3}; int a[$:1]; a = type(a)'(b); return a.size() * 10 + a[1];",
+            22,
+        ),
+    ] {
+        let (scope, diagnostics) = module_reporting_sv(&format!(
+            "module m; typedef int a_t[0:1]; function automatic int f(); {body} endfunction \
+             localparam int P = f(); endmodule"
+        ));
+        assert!(diagnostics.is_empty(), "{body}: {:?}", diagnostics.all());
+        assert_eq!(eval_sv(&scope, "P").to_i128(), Some(expected), "{body}");
+    }
 }
 
 #[test]

@@ -112,6 +112,18 @@ const PROBES: &[Probe] = &[
         source: "specparam PATHPULSE$ = (1, 2);",
     },
     Probe {
+        section: "§6.24",
+        construct: "bit-stream cast",
+        source: "typedef logic [15:0] word_t; localparam byte A[2] = '{8'h12, 8'h34}; \
+                 localparam word_t W = word_t'(A);",
+    },
+    Probe {
+        section: "§6.24",
+        construct: "between kinds of array",
+        source: "typedef int queue_t[$]; localparam int B[2] = '{7, 9}; \
+                 localparam queue_t Q = queue_t'(B);",
+    },
+    Probe {
         section: "§10.9",
         construct: "union",
         source: "typedef union { int a; bit b; } u_t; localparam u_t U = '{1, 0};",
