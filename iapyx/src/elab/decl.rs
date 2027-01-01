@@ -67,6 +67,9 @@ pub(super) struct Scan {
     /// The data type the declaration names with one identifier, when it
     /// does: a type parameter of the scope, or a type not resolved yet.
     type_name: Option<SyntaxNode>,
+    /// The data type the declaration writes with the type operator,
+    /// `var type(a) v`, when it does.
+    type_expr: Option<SyntaxNode>,
     /// `const`, `rand`, `randc`, `static` or `automatic`.
     qualifiers: Vec<&'static str>,
 }
@@ -283,7 +286,7 @@ impl Elaborator<'_> {
     ) {
         let decl = ast::VarDecl::from_syntax(node.clone());
         let scan = self.scan(node);
-        let view = self.view(ctx, node, &scan, None);
+        let view = self.variable_view(ctx, node, &scan);
         for item in decl.names() {
             let Some(name) = item.name() else {
                 continue;
@@ -996,6 +999,10 @@ impl Elaborator<'_> {
                 loc,
             };
         }
+        // The type operator gives a declaration the type of its operand.
+        if let Some(data_type) = scan.type_expr.as_ref() {
+            return self.type_operator_view(ctx, data_type, scan, net, loc);
+        }
         let element = match (scan.complex, scan.element) {
             (true, _) => {
                 self.unsupported(
@@ -1021,6 +1028,73 @@ impl Elaborator<'_> {
             reg: scan.reg,
             net_named: scan.net.is_some(),
             typed: scan.element.is_some() || scan.complex || scan.type_name.is_some(),
+            props: None,
+            loc,
+        }
+    }
+
+    /// The view of a variable declaration. A variable declared by the type
+    /// operator writes `var` (IEEE 1800-2017 §6.23), as the typing layer
+    /// requires of a declaration it reads; a port, a net and the result of a
+    /// function do not.
+    pub(super) fn variable_view(&mut self, ctx: Ctx, node: &SyntaxNode, scan: &Scan) -> View {
+        let mut view = self.view(ctx, node, scan, None);
+        if let Some(operator) = scan.type_expr.as_ref().filter(|_| !scan.variable) {
+            view.ty = self.builder.add_type(Type::ERROR);
+            self.error(
+                Code::Syntax,
+                self.loc(operator),
+                "a variable declared with a type reference requires `var`".to_owned(),
+            );
+        }
+        view
+    }
+
+    /// The view of a declaration whose data type is the type operator,
+    /// `var type(a) v` and `wire type(a[0]) w` (IEEE 1800-2017 §6.23): the
+    /// type of its operand as the typing layer reads it, as a typedef's data
+    /// type is read, once in each instance. A packed dimension written after
+    /// the operator is an error at the dimension: the grammar gives
+    /// `type ( expression )` none, and both references refuse it.
+    fn type_operator_view(
+        &mut self,
+        ctx: Ctx,
+        data_type: &SyntaxNode,
+        scan: &Scan,
+        net: Option<NetType>,
+        loc: Loc,
+    ) -> View {
+        let mut ty = Type::ERROR;
+        let mut packed = false;
+        if let Some(dim) = data_type.child_node(DIMENSION) {
+            self.error(
+                Code::Syntax,
+                self.loc(&dim),
+                "the type operator takes no range".to_owned(),
+            );
+        } else {
+            let mut constants = RangeConstants {
+                elaborator: self,
+                ctx,
+                at: loc,
+                site: ConstantSite::Range,
+                defining: None,
+            };
+            if let Some(read) = constants.written_type(data_type) {
+                if let Some(read) = super::plan::elaborated_type(&read) {
+                    packed = !read.packed.is_empty();
+                    ty = read;
+                }
+            }
+        }
+        View {
+            net,
+            ty: self.builder.add_type(ty),
+            ranged: packed,
+            signing: None,
+            reg: scan.reg,
+            net_named: scan.net.is_some(),
+            typed: true,
             props: None,
             loc,
         }
@@ -1181,6 +1255,9 @@ impl Elaborator<'_> {
                             });
                             if one_name {
                                 scan.type_name = Some(node.clone());
+                            }
+                            if node.child_node(TYPE_EXPR).is_some() {
+                                scan.type_expr = Some(node.clone());
                             }
                             read(scan, &node);
                         }

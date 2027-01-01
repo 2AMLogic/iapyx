@@ -1384,7 +1384,8 @@ impl Elaborator<'_> {
             .filter_map(|item| {
                 let name_node = item.child_node(NAME)?;
                 let name = name_node.first_token_text()?;
-                let base = base.get_or_insert_with(|| self.view(ctx, decl, &self.scan(decl), None));
+                let base =
+                    base.get_or_insert_with(|| self.variable_view(ctx, decl, &self.scan(decl)));
                 let view = self.with_unpacked(ctx, base, &item);
                 let loc = self.loc(&name_node);
                 Some((name.to_owned(), View { loc, ..view }))
