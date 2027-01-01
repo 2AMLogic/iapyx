@@ -36,7 +36,11 @@ impl Elaborator<'_> {
             else {
                 continue;
             };
-            let destination = ctx.with_implicit_nets(ImplicitNets::Target);
+            let destination = Ctx {
+                implicit_nets: ImplicitNets::Target,
+                fold_selects: true,
+                ..ctx
+            };
             let lhs = self.assignment_target(destination, &target);
             let rhs = match ast::exprs(&pair).next() {
                 Some(value) => {
@@ -483,10 +487,7 @@ impl Elaborator<'_> {
                 let expr = connection.expr().and_then(|written| {
                     let expr = self.connection_expr(ctx, &written, index == 0)?;
                     if index == 0 {
-                        if ctx.array_actual {
-                            return self.driven_actual(ctx, expr, Some(&output?.name));
-                        }
-                        self.check_writable_target(expr);
+                        return self.driven_actual(ctx, expr, Some(&output?.name));
                     }
                     Some(expr)
                 });
@@ -611,7 +612,7 @@ impl Elaborator<'_> {
         loc: Loc,
         default: bool,
     ) -> Option<ObjectId> {
-        let (visible, later) = self.declaration_at(ctx, name, loc, |_| true);
+        let (visible, later) = self.visible_declaration(ctx, name, loc);
         match visible {
             Some(declaration) => self.referenced_object(declaration, name, loc),
             None if default => None,

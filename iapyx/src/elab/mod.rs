@@ -146,8 +146,8 @@ pub(crate) struct Ctx {
     in_process: bool,
     /// Read select operands and replication counts for an instance-array actual.
     array_actual: bool,
-    /// Keep the values of the constant select operands of a port connection.
-    port_actual: bool,
+    /// Fold select operands in connections and continuous assignment targets.
+    fold_selects: bool,
     /// Which undeclared names can introduce nets in this expression.
     implicit_nets: ImplicitNets,
     /// The enclosing subroutine while lowering a declaration initializer.
@@ -609,12 +609,12 @@ impl Elaborator<'_> {
         self.error(Code::Call, loc, message);
     }
 
-    /// Reports what is wrong with an actual as a whole, unless it holds a
-    /// call of a system task: the lowering of the call reported it, and the
-    /// call is the one error of the actual.
+    /// An invalid select or call already diagnosed while lowering an
+    /// actual needs no further error about the actual as a whole.
     pub(crate) fn actual_error(&mut self, actual: ExprId, code: Code, message: String) {
-        if !self.calls_a_system_task(actual) {
-            self.error(code, self.design().expr(actual).loc, message);
+        let loc = self.design().expr(actual).loc;
+        if !self.reported_in_apart_from_selects(loc) && !self.calls_a_system_task(actual) {
+            self.error(code, loc, message);
         }
     }
 
@@ -1408,7 +1408,7 @@ impl Elaborator<'_> {
                         plan_scope: id,
                         in_process: false,
                         array_actual: false,
-                        port_actual: false,
+                        fold_selects: false,
                         implicit_nets: ImplicitNets::None,
                         initializer: None,
                         names: HierarchicalNames::Read,
@@ -1503,7 +1503,7 @@ impl Elaborator<'_> {
                     plan_scope: id,
                     in_process: false,
                     array_actual: false,
-                    port_actual: false,
+                    fold_selects: false,
                     implicit_nets: ImplicitNets::None,
                     initializer: None,
                     names: HierarchicalNames::Read,
@@ -1921,39 +1921,14 @@ impl Elaborator<'_> {
         }
     }
 
-    /// A generate block sees enclosing objects declared before the use
-    /// (IEEE 1364-2005 §4.5, IEEE 1800 §6.10). Skip a later declaration
-    /// even for a read, select or constant operand, so all uses see the
-    /// same object. The block's own declarations remain in scope throughout.
-    ///
-    /// A later variable cannot hide an earlier, enclosing declaration at
-    /// the reference position in a procedural scope (IEEE 1800 §6.5). Nor
-    /// can a parameter of the subroutine whose body is being read in order
-    /// when a port's completing declaration has declared it ahead of its
-    /// place.
+    /// Search outwards past objects declared after the use (IEEE 1800
+    /// §23.9). Connections and procedural reads see the same declaration.
+    /// Keep the nearest skipped object for a diagnostic if none is visible.
     fn visible_declaration(
         &self,
         ctx: Ctx,
         name: &str,
         loc: Loc,
-    ) -> (Option<LexicalDeclaration>, Option<ObjectId>) {
-        self.declaration_at(ctx, name, loc, |object| {
-            if ctx.in_process {
-                matches!(object.kind, ObjKind::Var | ObjKind::Net(_))
-            } else {
-                object.scope != ctx.scope
-            }
-        })
-    }
-
-    /// Skip later objects for which source order matters. Keep the nearest
-    /// skipped declaration for a note if no enclosing name is visible.
-    fn declaration_at(
-        &self,
-        ctx: Ctx,
-        name: &str,
-        loc: Loc,
-        requires_prior: impl Fn(&Object) -> bool,
     ) -> (Option<LexicalDeclaration>, Option<ObjectId>) {
         let mut later = None;
         let visible = self.declarations_named(ctx, name).find(|&declaration| {
@@ -1961,7 +1936,10 @@ impl Elaborator<'_> {
                 return true;
             };
             let object = self.design().object(id);
-            if object.loc.unit == loc.unit && object.loc.start > loc.start && requires_prior(object)
+            // A specparam in a specify block has no order constraint (§6.20.5).
+            if object.loc.unit == loc.unit
+                && object.loc.start > loc.start
+                && !matches!(object.kind, ObjKind::Specparam { ordered: false, .. })
             {
                 later.get_or_insert(id);
                 return false;
@@ -1982,7 +1960,9 @@ impl Elaborator<'_> {
         if let Some(declaration) = visible {
             return self.referenced_object(declaration, name, loc);
         }
-        if implicit {
+        // A later declaration in this scope would collide with an
+        // implicit net. Report the earlier use at its source position.
+        if implicit && later.is_none_or(|id| self.design().object(id).scope != ctx.scope) {
             return self.implicit_net(ctx, name, loc);
         }
         self.missing_object(ctx, name, loc, later)
@@ -2175,6 +2155,11 @@ impl Elaborator<'_> {
         expr
     }
 
+    fn is_scalar_object(&self, object: ObjectId) -> bool {
+        let ty = self.design().r#type(self.design().object(object).ty);
+        ty.unpacked.is_empty() && ty.is_vector() && ty.select_range().is_none()
+    }
+
     /// Refuses an expression that applies more selects than its object has
     /// dimensions for (IEEE 1800-2017 §11.5.1): each index consumes one, an
     /// unpacked one first and a packed one next, then the bits of an integer
@@ -2206,9 +2191,14 @@ impl Elaborator<'_> {
                 if indices <= selectable {
                     return;
                 }
+                let loc = self.design().expr(expr).loc;
+                // An invalid index, such as a system task used as a value,
+                // has already been diagnosed while lowering the select.
+                if self.reported_in_apart_from_selects(loc) {
+                    return;
+                }
                 // Quoted from the source, as written. A target written
                 // over several lines is joined into one.
-                let loc = self.design().expr(expr).loc;
                 let object = self.design().object(id);
                 let target = self.design().sources().text(loc).unwrap_or(&object.name);
                 let message = format!(

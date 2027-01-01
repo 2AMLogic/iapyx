@@ -435,20 +435,20 @@ impl Elaborator<'_> {
         }
     }
 
-    // A replication count is a constant expression. Its primary can be a
-    // specparam in a process expression (IEEE 1800 §11.4.12.1 and A.8.4).
+    // A packed replication needs a constant count (§11.4.12.1). A string
+    // replication can read the count at runtime (§6.16), even when a
+    // subsequent byte select makes the result integral.
     fn replication(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
         let loc = self.loc(node);
         let replication = ast::Replication::from_syntax(node.clone());
-        let (count, operand) = match (replication.count(), replication.operand()) {
-            (Some(count), Some(operand)) => {
-                (self.select_or_count_operand(ctx, &count, true), operand)
-            }
-            _ => {
-                self.unsupported(Section::Expressions, loc, "a replication");
-                return self.unread_expr(loc);
-            }
+        let (Some(count), Some(operand)) = (replication.count(), replication.operand()) else {
+            self.unsupported(Section::Expressions, loc, "a replication");
+            return self.unread_expr(loc);
         };
+        let runtime = self.string_replication(ctx, &count, operand.syntax());
+        let lowered_count =
+            self.lower_expr(if runtime { ctx } else { ctx.constant_operand() }, &count);
+        let needs_runtime = self.fold_operand(ctx, &count, lowered_count);
         let mut parts = Vec::new();
         for written in ast::all_exprs(operand.syntax().clone()) {
             self.require_sized(ctx, &written);
@@ -456,12 +456,54 @@ impl Elaborator<'_> {
         }
         let replication = self.builder.add_expr(Expr {
             kind: ExprKind::Replicate {
-                count,
+                count: lowered_count,
                 parts: parts.into_boxed_slice(),
             },
             loc,
         });
+        if needs_runtime && !runtime {
+            let loc = self.loc(&count);
+            // A hierarchical operand may turn out to be a string.
+            if let Some(inner) = self.retype_later(ctx, replication, operand.syntax()) {
+                self.check_later(ctx, Check::ReplicationCount { inner, loc });
+            } else {
+                self.nonconstant_operand(loc);
+            }
+        }
         self.selects(ctx, node.child_nodes(SELECT), replication, loc)
+    }
+
+    /// A single string makes the concatenation a string. Inspect each
+    /// part even if another name has yet to introduce an implicit net.
+    /// Lowering reports unresolved names at their own positions.
+    fn string_replication(&mut self, ctx: Ctx, count: &SyntaxNode, inner: &SyntaxNode) -> bool {
+        if !inner.language().is_systemverilog() {
+            return false;
+        }
+        let loc = self.loc(count);
+        let count_type = self.with_expression_site(ctx, loc, |site| {
+            plan::inspect_expression_resolved(
+                self.hierarchy,
+                ctx.plan_scope,
+                site,
+                self.lowered(),
+                |evaluator| {
+                    evaluator
+                        .allows_runtime_count(inner)
+                        .then(|| evaluator.type_of(count))
+                },
+            )
+            .0
+        });
+        let Some(ty) = count_type else { return false };
+        if ctx.fold_selects && ty != DataType::Error && !ty.is_integral() {
+            self.error(
+                Code::Range,
+                loc,
+                format!("a string replication requires an integral count, found `{ty}`"),
+            );
+        }
+        true
     }
 
     // ---- names ----------------------------------------------------------
@@ -496,9 +538,13 @@ impl Elaborator<'_> {
             loc,
         });
         let expr = self.selects(ctx, node.child_nodes(SELECT), base, loc);
-        // A preceding operand may just have declared a scalar, as in
-        // {x, x[0]}. Arrays check their selects before splitting the input.
-        if selected && ctx.implicit_nets == ImplicitNets::Input && !ctx.array_actual {
+        // Only the declaration distinguishes a scalar from [0:0]. Check
+        // it here even when the consumer never asks for a type, as in
+        // $display(x[0]). Arrays check the whole actual before splitting.
+        if selected
+            && !ctx.array_actual
+            && (ctx.implicit_nets == ImplicitNets::Input || self.is_scalar_object(object))
+        {
             self.check_select_dimensions(expr);
         }
         expr
@@ -589,49 +635,44 @@ impl Elaborator<'_> {
         );
     }
 
-    /// Array splitting needs the integer value in the enclosing instance.
-    /// Evaluate the syntax while its scope and Verilog operand types are
-    /// available, without replacing the expression in a whole connection.
-    fn select_or_count_operand(&mut self, ctx: Ctx, node: &SyntaxNode, constant: bool) -> ExprId {
-        let ctx = if constant {
-            ctx.constant_operand()
-        } else {
-            ctx
-        };
-        let expr = self.lower_expr(ctx, node);
-        if (ctx.array_actual || ctx.port_actual)
-            && !matches!(
+    /// Keep constant operands for array splitting and timing checks. Return
+    /// whether evaluation needed a runtime value. A failed fold alone
+    /// proves nothing about constancy, and a type query can read a net
+    /// without needing its value (IEEE 1800 §11.2.1).
+    fn fold_operand(&mut self, ctx: Ctx, node: &SyntaxNode, expr: ExprId) -> bool {
+        if !ctx.fold_selects
+            || matches!(
                 self.design().expr(expr).kind,
                 ExprKind::Const(_) | ExprKind::Unsupported
             )
         {
-            let evaluated = self.with_expression_site(ctx, self.loc(node), |site| {
-                plan::expression_resolved(self.hierarchy, ctx.plan_scope, node, site)
-            });
-            // A net's value cannot supply a constant, but its type can
-            // (§11.2.1). A failed fold alone proves neither. When an array
-            // needs the width, its own check reports unsupported constructs.
-            if constant
-                && evaluated.needs_runtime_value
-                && !self.reported_in_apart_from_selects(self.loc(node))
-            {
-                self.error(
-                    Code::Range,
-                    self.loc(node),
-                    "a constant expression is required here".to_owned(),
-                );
+            return false;
+        }
+        let evaluated = self.with_expression_site(ctx, self.loc(node), |site| {
+            plan::expression_resolved(self.hierarchy, ctx.plan_scope, node, site)
+        });
+        if let Some(value) = evaluated.value.to_i128() {
+            if ctx.array_actual {
+                self.array_constants.insert(expr, value);
             }
-            if let Some(value) = evaluated.value.to_i128() {
-                if ctx.array_actual {
-                    self.array_constants.insert(expr, value);
-                }
-                if let Ok(value) = i64::try_from(value) {
-                    let facts = self.builder.specify_facts();
-                    facts.select_constants.insert(expr, value);
-                }
+            if let Ok(value) = i64::try_from(value) {
+                self.builder
+                    .specify_facts()
+                    .select_constants
+                    .insert(expr, value);
             }
         }
-        expr
+        evaluated.needs_runtime_value
+    }
+
+    pub(super) fn nonconstant_operand(&mut self, loc: Loc) {
+        if !self.reported_in_apart_from_selects(loc) {
+            self.error(
+                Code::Range,
+                loc,
+                "a constant expression is required here".to_owned(),
+            );
+        }
     }
 
     /// What one `[ ... ]` after a name selects. In a process expression a
@@ -668,7 +709,21 @@ impl Elaborator<'_> {
                         let loc = self.loc(&bound);
                         self.index_expr(value, loc)
                     }
-                    _ => self.select_or_count_operand(ctx, &bound, position >= constants_from),
+                    _ => {
+                        let constant = position >= constants_from;
+                        let expr = self.lower_expr(
+                            if constant {
+                                ctx.constant_operand()
+                            } else {
+                                ctx
+                            },
+                            &bound,
+                        );
+                        if self.fold_operand(ctx, &bound, expr) && constant {
+                            self.nonconstant_operand(self.loc(&bound));
+                        }
+                        expr
+                    }
                 };
                 (bound, operand)
             })
@@ -1515,15 +1570,6 @@ impl Elaborator<'_> {
             self.check_operands(ctx, value, loc);
         } else if let Err(found) = &queried {
             self.forward_value_errors(rhs, loc, found);
-        } else if let Some((object, at)) = self.selected_scalar(rhs) {
-            // The evaluator can read a single bit as a one-bit vector.
-            // Only the declaration distinguishes a scalar from [0:0].
-            let name = &self.design().object(object).name;
-            self.error(
-                Code::Assignment,
-                at,
-                format!("cannot select from scalar `{name}`"),
-            );
         }
         // Only a known type of the value is compared: a call the evaluator
         // could not read has the type its function returns.

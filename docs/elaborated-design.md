@@ -287,18 +287,27 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   invalid as a continuous assignment target. A [driven net select](elaboration-coverage/disagreements/1458-a-name-in-the-index-of-a-select-in-a-connection.md)
   needs a constant index, so `assign w[i] = 1;` and a gate driving
   `w[i]` cannot declare `i`. A selected name, a part-select bound or width,
-  a replication count, a delay, a hierarchical name, an assignment value
-  and a procedural assignment also declare nothing.
+  a packed replication count, a delay, a hierarchical name, an assignment
+  value and a procedural assignment also declare nothing. A net cannot
+  supply a constant bound or width, even when an earlier operand of the
+  same concatenation declares it. A [string replication](elaboration-coverage/disagreements/1458-string-replication-in-a-port.md)
+  can use an integral runtime count (IEEE 1800 §6.16).
 
-  A generate block looks up enclosing objects in declaration order.
+  Connections, assignments and procedural reads look up objects in
+  declaration order. A [later local wire](elaboration-coverage/disagreements/1458-declaration-order-in-connections.md)
+  leaves an earlier enclosing wire visible to `.p`, `.p(p)` and `.*`
+  alike. If no enclosing declaration is visible, using the wire before
+  its declaration in the same scope is an error. A module port is visible
+  from the header.
+
   A [later declaration](elaboration-coverage/disagreements/1458-a-later-declaration-around-a-generate-block.md)
   of `wire x;` in the module leaves `assign x = 1;` in block `g` driving
   its own implicit `g.x`. In `{x[0], x}` above a later module declaration
   of `x`, the first use fails because a select needs an existing object.
   The second can declare a local net. In the opposite order, a select of
-  the new scalar is an error. For an explicit connection or continuous
-  assignment, a declaration in the same scope is read wherever it stands.
-  A module port is visible from the header.
+  the new scalar is an error, including in a procedural expression or
+  primitive terminal. A declared one-bit vector such as `wire [0:0] x;`
+  allows `x[0]`.
 - **Literals.** An integer literal's bits, width and signedness are read
   from its size, base and digits (IEEE 1364-2005 §2.5): a sized literal is
   extended with zeros, or with `x` or `z` when its leftmost digit is one

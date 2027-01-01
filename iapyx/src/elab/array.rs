@@ -14,7 +14,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 use super::plan::{self, ArrayElement};
 use super::{Ctx, DefId, Elaborator};
 use crate::design::{
-    Callee, Code, Const, Dim, Element, Expr, ExprId, ExprKind, Loc, ObjectId, Port, Section, Select,
+    Callee, Code, Const, Dim, Expr, ExprId, ExprKind, Loc, ObjectId, Port, Section, Select,
 };
 use crate::typing::value::convert_string_bits;
 use crate::typing::{ArrayDimension, ArrayType, DataType, Range};
@@ -105,7 +105,7 @@ impl Elaborator<'_> {
         node: &SyntaxNode,
         actual: ExprId,
     ) -> bool {
-        if let Some((object, _)) = self.selected_scalar(actual) {
+        if let Some(object) = self.selected_scalar(actual) {
             let name = &self.design().object(object).name;
             self.error(
                 Code::Connection,
@@ -203,7 +203,7 @@ impl Elaborator<'_> {
 
     /// An explicit select requires an indexable declaration, including when
     /// the select is nested in a concatenation, index or replication count.
-    pub(super) fn selected_scalar(&self, expr: ExprId) -> Option<(ObjectId, Loc)> {
+    fn selected_scalar(&self, expr: ExprId) -> Option<ObjectId> {
         let design = self.design();
         for expr in design.walk_expr(expr) {
             let ExprKind::Select { base, .. } = expr.kind else {
@@ -212,12 +212,8 @@ impl Elaborator<'_> {
             let ExprKind::Ref(object) = design.expr(base).kind else {
                 continue;
             };
-            let ty = design.r#type(design.object(object).ty);
-            if ty.unpacked.is_empty()
-                && ty.packed.is_empty()
-                && matches!(ty.element, Element::Logic | Element::Bit)
-            {
-                return Some((object, expr.loc));
+            if self.is_scalar_object(object) {
+                return Some(object);
             }
         }
         None

@@ -1535,6 +1535,17 @@ impl Evaluator<'_> {
         )
     }
 
+    /// Whether a replication of this concatenation permits a runtime
+    /// count (§6.16). A list of string literals becomes a string in that
+    /// case even though the concatenation alone has a packed type.
+    pub(crate) fn allows_runtime_count(&mut self, inner: &SyntaxNode) -> bool {
+        let operands = operands_of(inner);
+        string_literals(inner, &operands)
+            || operands
+                .iter()
+                .any(|part| self.element_type(part) == DataType::String)
+    }
+
     /// `{i {j, ..., k}}`: the count and the operands are self-determined; the
     /// width is the count times the concatenation's (Table 5-22). A list of
     /// the string type gives its characters `i` times over, as one string
@@ -1565,8 +1576,7 @@ impl Evaluator<'_> {
         // With literal operands the count determines the type: a constant
         // count gives a packed vector, a runtime count a string (§6.16).
         let literal_list = operands_of(&inner);
-        let literals =
-            node.language().is_systemverilog() && literal_list.iter().all(is_string_literal);
+        let literals = string_literals(&inner, &literal_list);
         let constant_count = if literals {
             match self.probe_constant(|probe| probe.index_element(count)) {
                 Ok(value) => value,
@@ -1826,6 +1836,10 @@ pub(super) fn is_unbounded_endpoint(bound: &SyntaxElement) -> bool {
             Some(ast::Expr::Token(token)) if token.kind() == SyntaxKind::DOLLAR
         ),
     }
+}
+
+fn string_literals(node: &SyntaxNode, operands: &[SyntaxElement]) -> bool {
+    node.language().is_systemverilog() && operands.iter().all(is_string_literal)
 }
 
 /// A string literal, including one surrounded by grouping parentheses.

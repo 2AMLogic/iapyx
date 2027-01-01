@@ -87,7 +87,7 @@ impl Ctx {
         };
         Ctx {
             array_actual: array,
-            port_actual: true,
+            fold_selects: true,
             names,
             ..self
         }
@@ -273,6 +273,8 @@ pub(super) enum Check {
     },
     /// An operand of a concatenation target is no `real`.
     TargetOperand(ExprId),
+    /// A runtime count requires a string operand (IEEE 1800 §6.16).
+    ReplicationCount { inner: Retype, loc: Loc },
     /// The operand of a cast is a value the cast converts.
     Cast {
         target: CastTarget,
@@ -1236,6 +1238,15 @@ impl Elaborator<'_> {
                 }
             }
             self.check_writable_target(reference.expr);
+        } else if let Some(select) = reference.selects.first() {
+            if self.is_scalar_object(object) {
+                let name = &self.design().object(object).name;
+                self.error(
+                    Code::Assignment,
+                    reference.select_loc(select),
+                    format!("cannot select from scalar `{name}`"),
+                );
+            }
         }
     }
 
@@ -2180,6 +2191,14 @@ impl Elaborator<'_> {
                 }
             }
             Check::TargetOperand(operand) => self.check_target_operand(operand),
+            Check::ReplicationCount { inner, loc } => {
+                if self
+                    .retyped(&inner, met)
+                    .is_some_and(|ty| ty != DataType::String)
+                {
+                    self.nonconstant_operand(loc);
+                }
+            }
             Check::Cast {
                 target,
                 operand,

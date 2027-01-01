@@ -3265,6 +3265,11 @@ fn an_earlier_use_cannot_bind_to_a_later_enclosing_declaration() {
             Code::Undeclared,
         ),
         ("assign y = @x; leaf u(.p(x));", "wire x;", Code::Undeclared),
+        (
+            "initial #1 $display(@p); leaf u(.p(p));",
+            "localparam p = 1'b1;",
+            Code::Undeclared,
+        ),
         ("pair u(.p({x, @x[0]}));", vector, Code::Assignment),
         (
             "pair u(.p({N, {@N{1'b1}}}));",
@@ -3340,6 +3345,125 @@ fn an_earlier_use_cannot_bind_to_a_later_enclosing_declaration() {
             "{language}"
         );
         assert_eq!(found.design.find("top.g.h.x"), None);
+    }
+}
+
+/// The same source position determines visibility for shorthand, explicit
+/// connections, continuous assignments and procedures (IEEE 1800 §23.9).
+#[test]
+fn connections_and_reads_skip_a_later_shadowing_declaration() {
+    for shorthand in [".p", ".*"] {
+        let text = implicit_net_program(
+            "",
+            &format!(
+                "wire p; if (1) begin : g
+                   leaf v({shorthand}); leaf u(.p(p));
+                   wire q; assign q = p; initial $display(p);
+                   wire p; leaf after_decl(.p(p));
+                 end"
+            ),
+        );
+        let found = systemverilog(&text);
+        assert!(found.diagnostics.is_empty(), "{text}: {}", found.render());
+        let outer = object(&found, "top.p");
+        let local = object(&found, "top.g.p");
+        for (path, id) in [
+            ("top.g.v", outer),
+            ("top.g.u", outer),
+            ("top.g.after_decl", local),
+        ] {
+            let port = &found.design.instance(instance(&found, path)).connections[0];
+            assert_eq!(
+                expr(&found, port.expr.unwrap()).kind,
+                Ref(id),
+                "{text}: {path}"
+            );
+        }
+        assert_eq!(expr(&found, assigns(&found, "top")[0].1).kind, Ref(outer));
+        let mut read = Vec::new();
+        references(&found, procedural(&found, "top", 0).1, &mut read);
+        assert_eq!(read, [outer]);
+    }
+
+    let text = implicit_net_program(
+        "",
+        "localparam p = 1'b1; if (1) begin : g
+           if (1) begin : h
+             initial $display(p); leaf u(.p(p)); wire q; assign q = p;
+           end
+           localparam p = 1'b0;
+         end",
+    );
+    for (language, found) in both_languages(&text) {
+        assert!(
+            found.diagnostics.is_empty(),
+            "{language}: {}",
+            found.render()
+        );
+        let mut read = Vec::new();
+        references(&found, procedural(&found, "top", 0).1, &mut read);
+        let port = &found
+            .design
+            .instance(instance(&found, "top.g.h.u"))
+            .connections[0];
+        read.extend(operands(&found, port.expr.unwrap()));
+        read.extend(operands(&found, assigns(&found, "top")[0].1));
+        assert_eq!(read, [object(&found, "top.p"); 3], "{language}");
+    }
+}
+
+#[test]
+fn a_driven_part_select_cannot_use_an_implicit_net_as_a_bound_or_width() {
+    for select in ["n:0", "1:n", "0 +: n", "1 -: n"] {
+        let text =
+            format!("module top; wire [1:0] w; assign {{n, w[{select}]}} = 2'b10; endmodule");
+        for (language, found) in both_languages(&text) {
+            let [error] = &found.diagnostics[..] else {
+                panic!("{language}: {text}: {}", found.render());
+            };
+            assert_eq!(error.code, Code::Range);
+            let at = text.find("w[").unwrap() + 2 + select.find('n').unwrap();
+            assert_eq!(error.loc.unwrap().start as usize, at);
+            assert!(found.design.object(object(&found, "top.n")).implicit);
+        }
+    }
+    let found =
+        systemverilog("module top; wire [1:0] w; assign {n, w[0 +: $bits(n)]} = 2'b10; endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+#[test]
+fn a_runtime_count_in_a_connection_can_repeat_strings_but_not_bits() {
+    for (value, string) in [
+        ("{n{s}}", true),
+        ("{n{child.s}}", true),
+        ("{n{child.b}}", false),
+        ("{n{s, x}}", true),
+        ("{n{x, s}}", true),
+        ("{n{\"ab\"}}", true),
+        ("{n + 1{s, \"c\"}}", true),
+        ("{n{8'h41}}", false),
+        ("{r{s}}", false),
+        ("{s{s}}", false),
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf(input var string p); endmodule
+             module source; string s; wire b; endmodule
+             module top; source child(); int n = 3; real r; string s = \"ab\"; leaf u(.p({value})); endmodule"
+        ));
+        if string {
+            assert!(found.diagnostics.is_empty(), "{value}: {}", found.render());
+            let port = &found.design.instance(instance(&found, "top.u")).connections[0];
+            assert_eq!(
+                operands(&found, port.expr.unwrap())[0],
+                object(&found, "top.n")
+            );
+        } else {
+            let [error] = &found.diagnostics[..] else {
+                panic!("{value}: {}", found.render());
+            };
+            assert_eq!(error.code, Code::Range);
+        }
     }
 }
 
@@ -3572,6 +3696,45 @@ fn a_read_cannot_select_a_bit_of_an_implicit_or_explicit_scalar() {
             "{language}: {}",
             found.render()
         );
+    }
+}
+
+#[test]
+fn a_scalar_select_is_invalid_in_a_process_or_primitive_terminal() {
+    for item in [
+        "initial $display(x[0]);",
+        "initial if (x[0]) $display(1);",
+        "initial $display(top.x[0]);",
+        "task t(output reg q); q = 1; endtask initial t(x[0]);",
+        "inv v(x[0], a);",
+        "inv v(.o(x[0]), .i(a));",
+    ] {
+        for declaration in ["", "wire x;", "wire [0:0] x;"] {
+            let text = format!(
+                "primitive inv(o,i); output o; input i; table 0:1; 1:0; endtable endprimitive
+                 module leaf(input wire p); endmodule
+                 module top; wire a; {declaration} leaf u(.p(~x)); {item} endmodule"
+            );
+            for (language, found) in both_languages(&text) {
+                let valid = declaration.contains("[0:0]");
+                assert_eq!(
+                    found.diagnostics.len(),
+                    usize::from(!valid),
+                    "{language}: {text}: {}",
+                    found.render()
+                );
+                if !valid {
+                    let error = &found.diagnostics[0];
+                    assert_eq!(error.severity, Severity::Error);
+                    assert!(found
+                        .design
+                        .sources()
+                        .text(error.loc.unwrap())
+                        .unwrap()
+                        .contains("[0]"));
+                }
+            }
+        }
     }
 }
 

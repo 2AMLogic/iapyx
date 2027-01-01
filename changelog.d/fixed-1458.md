@@ -8,5 +8,8 @@
   assignment target. A generate block that assigns to `x` before the
   module declares `wire x;` drives its own implicit net. Earlier reads,
   selects and constant operands can no longer bind to the later declaration.
-  The shorthand `.p` and wildcard `.*` require a previously declared signal.
-  A bit select on a scalar in an assignment value is now diagnosed.
+  The shorthand `.p`, wildcard `.*` and explicit `.p(p)` all see the same
+  earlier declarations. Only the explicit connection can introduce a net.
+  Elaboration rejects scalar selects in procedural reads and primitive
+  terminals, and runtime bounds or widths on driven part-selects. A string
+  replication in a port can use a runtime count.

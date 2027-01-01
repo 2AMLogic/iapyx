@@ -390,12 +390,98 @@ fn a_select_a_constant_or_a_read_cannot_use_a_later_enclosing_declaration() {
             "if (1) begin : g pair u(.p({N, {N{1'b1}}})); end localparam N = 1;",
             "wire [1:0] w; if (1) begin : g pair u(.p({w[N:0], N})); end localparam N = 0;",
             "wire y; if (1) begin : g assign y = x; leaf u(.p(x)); end wire x;",
+            "if (1) begin : g initial #1 $display(p); leaf u(.p(p)); end localparam p = 1'b1;",
+            "leaf u(.p(p)); wire p;",
+            "assign p = 1; wire p;",
             "wire y; if (1) begin : g assign x = 1; assign y = x[1]; end wire [1:0] x;",
             "wire N; if (1) begin : g if (1) begin : h pair u(.p({N{1'b1}})); end localparam N = 2; end",
         ],
         |simulator| simulator == "verilator",
         None,
     );
+}
+
+/// A later local declaration can hide an enclosing wire only after
+/// that declaration (§23.9). Icarus defers the wildcard connection.
+#[test]
+fn a_later_local_wire_does_not_hide_a_visible_port_actual() {
+    let source = program(
+        "",
+        r#"wire p = 1'b1;
+        if (1) begin : g
+            leaf v(.p); leaf u(.p(p)); leaf w(.*);
+            wire p = 1'b0;
+            initial #1 $display("ports %b %b %b", v.p, u.p, w.p);
+        end"#,
+    );
+    let work = Scratch::new("iapyx-elab", "shadowed-port-actual");
+    let path = written(&work, "ports", &source);
+    let found = elaborated(&source, Language::SystemVerilog);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let outer = object(&found, "top.p");
+    for path in ["top.g.v", "top.g.u", "top.g.w"] {
+        let Some(Found::Instance(id)) = found.design.find(path) else {
+            panic!("{path}");
+        };
+        let actual = found.design.instance(id).connections[0].expr.unwrap();
+        assert_eq!(
+            found.design.expr(actual).kind,
+            ExprKind::Ref(outer),
+            "{path}"
+        );
+    }
+    for (simulator, _, _) in references() {
+        if simulator == "iverilog" {
+            assert_eq!(
+                lines(&run_iverilog(&path, work.path(), 0).unwrap()),
+                ["ports 1 1 0"]
+            );
+        } else {
+            let output = run_verilator_as(Some("1800-2017"), &path, work.path(), 0).unwrap();
+            assert_eq!(lines(&output), ["ports 0 0 0"]);
+        }
+    }
+}
+
+#[test]
+fn an_implicit_net_is_neither_a_constant_bound_nor_a_vector() {
+    as_icarus(
+        "implicit-net-selects",
+        &[
+            "wire [1:0] w; assign {n, w[n:0]} = 2'b10;",
+            "wire [1:0] w; assign {n, w[0 +: n]} = 2'b10;",
+            "leaf u(.p(~x)); initial $display(x[0]);",
+            "leaf u(.p(~x)); initial if (x[0]) $display(1);",
+        ],
+        |_| false,
+        None,
+    );
+}
+
+/// IEEE 1800 §6.16 allows an integral runtime count for a string.
+#[test]
+fn a_string_port_accepts_a_runtime_replication_count() {
+    let source = r#"module leaf(input var string p);
+            initial #1 $display("%s", p);
+        endmodule
+        module top;
+            int n = 3;
+            string s = "ab";
+            leaf u(.p({n{s}}));
+        endmodule"#;
+    let work = Scratch::new("iapyx-elab", "runtime-string-count");
+    let path = written(&work, "strings", source);
+    let found = elaborated(source, Language::SystemVerilog);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (simulator, _, _) in references() {
+        if simulator == "iverilog" {
+            let error = build_iverilog_as("-g2012", &path, work.path(), 0).unwrap_err();
+            assert!(error.contains("type `string` is not supported"), "{error}");
+        } else {
+            let output = run_verilator_as(Some("1800-2017"), &path, work.path(), 0).unwrap();
+            assert_eq!(lines(&output), ["ababab"]);
+        }
+    }
 }
 
 #[test]
