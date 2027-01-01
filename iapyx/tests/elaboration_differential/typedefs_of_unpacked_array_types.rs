@@ -211,6 +211,33 @@ endmodule
     );
 }
 
+/// Verilator preserves both dimensions when the type operator names an
+/// array type or a variable of that type. Icarus rejects the type operator.
+#[test]
+fn the_type_operator_preserves_an_unpacked_array_in_a_typedef() {
+    let program = r#"module top;
+  typedef logic [3:0] row_t [2];
+  logic [3:0] a [2];
+  typedef row_t direct_t [3];
+  typedef type(row_t) by_name_t [3];
+  typedef type(a) by_object_t [3];
+  direct_t d;
+  by_name_t n;
+  by_object_t v;
+  initial $display("%m direct=%0d,%0d,%0d name=%0d,%0d,%0d object=%0d,%0d,%0d",
+                   $bits(d), $size(d), $size(d, 2),
+                   $bits(n), $size(n), $size(n, 2),
+                   $bits(v), $size(v), $size(v, 2));
+endmodule
+"#;
+    as_verilator_prints(
+        "type-operator-in-an-unpacked-array-typedef",
+        program,
+        &["top direct=24,3,2 name=24,3,2 object=24,3,2"],
+        Icarus::Refuses("syntax error"),
+    );
+}
+
 /// A parameter of an unpacked array typedef is an array parameter of its
 /// dimensions (IEEE 1800-2017 §6.20.2): it takes an assignment pattern, a
 /// dimension after its name stands before those of the type, and an instance

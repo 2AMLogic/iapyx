@@ -442,11 +442,6 @@ fn read_type(cx: &mut impl Expressions, node: &SyntaxNode) -> Option<DataType> {
     Some(ty)
 }
 
-fn unsupported_type(cx: &mut impl Expressions, node: &SyntaxNode, what: &str) -> Value {
-    cx.unsupported_type(node, what);
-    Value::Error
-}
-
 /// What names the data type being read: a parameter, or a typedef (IEEE
 /// 1800-2017 §6.18). A type this stage does not read is reported for what
 /// writes it, under its own row.
@@ -480,13 +475,11 @@ impl Owner {
         Value::Error
     }
 
-    /// Reports a packed array the design does not hold: its one signing is
-    /// that of the whole value, and an array is unsigned over elements that
-    /// are signed (IEEE 1800-2017 §7.4.1).
-    fn signed_elements(self, cx: &mut impl Expressions, at: &SyntaxNode) -> Value {
+    /// Report a type the design cannot represent under its owner's section.
+    fn unsupported(self, cx: &mut impl Expressions, at: &SyntaxNode, what: &str) -> Value {
         match self {
-            Self::Parameter => cx.unsupported_type(at, SIGNED_ELEMENTS),
-            Self::Typedef => cx.unsupported_typedef(at, SIGNED_ELEMENTS),
+            Self::Parameter => cx.unsupported_type(at, what),
+            Self::Typedef => cx.unsupported_typedef(at, what),
         }
         Value::Error
     }
@@ -546,7 +539,7 @@ fn named_type(
         // A range after the name makes a packed array of the type.
         Some(Value::Type(_)) if ranged => match packed_array_of_named(cx, data_type) {
             Ok(Some(ty)) => Value::Type(ty),
-            Ok(None) => owner.signed_elements(cx, at),
+            Ok(None) => owner.unsupported(cx, at, SIGNED_ELEMENTS),
             Err(()) => Value::Error,
         },
         Some(value @ Value::Type(_)) => value,
@@ -580,7 +573,7 @@ fn ranged_type_name(cx: &mut impl Expressions, path: &SyntaxNode) -> Option<Valu
     Some(match cx.lookup_at(&name, path)? {
         Value::Type(_) => match packed_array_of_named(cx, path) {
             Ok(Some(ty)) => Value::Type(ty),
-            Ok(None) => Owner::Parameter.signed_elements(cx, path),
+            Ok(None) => Owner::Parameter.unsupported(cx, path, SIGNED_ELEMENTS),
             Err(()) => Value::Error,
         },
         // Its own diagnostic was reported where it stands.
@@ -668,34 +661,34 @@ fn written_data_type(cx: &mut impl Expressions, node: &SyntaxNode, owner: Owner)
     let Some(ty) = read_type(cx, &node) else {
         return Value::Error;
     };
-    let ty = match ty {
-        DataType::Vector(_) | DataType::Real(_) | DataType::String | DataType::Event => {
-            // Of these, only a vector with too wide a packed bound has no
-            // type in the design.
-            let Some(ty) = const_fn::elaborated_type(&ty) else {
-                cx.report(
-                    &node,
-                    "a packed dimension whose bounds are not 64-bit integers".to_owned(),
-                );
-                return Value::Error;
-            };
-            ty
-        }
-        DataType::Error => return Value::Error,
-        _ if owner == Owner::Typedef => {
-            cx.unsupported_typedef(
+    // `type(...)` can supply a whole fixed array. Preserve its dimensions
+    // before a typedef adds any outer ones.
+    if let Some(ty) = const_fn::elaborated_type(&ty) {
+        return Value::Type(ty);
+    }
+    match ty {
+        DataType::Vector(_) => {
+            cx.report(
                 &node,
-                "a typedef of a struct, a union, an enum, a class or a chandle",
+                "a packed dimension whose bounds are not 64-bit integers".to_owned(),
             );
-            return Value::Error;
+            Value::Error
         }
-        _ => return unsupported_type(
+        DataType::Array(_) => {
+            owner.unsupported(cx, &node, &format!("the unpacked array type `{ty}`"))
+        }
+        DataType::Error => Value::Error,
+        _ if owner == Owner::Typedef => owner.unsupported(
             cx,
             &node,
-            "a type parameter whose data type is a struct, a union, an enum, a class or a chhandle",
+            "a typedef of a struct, a union, an enum, a class or a chandle",
         ),
-    };
-    Value::Type(ty)
+        _ => owner.unsupported(
+            cx,
+            &node,
+            "a type parameter whose data type is a struct, a union, an enum, a class or a chandle",
+        ),
+    }
 }
 
 /// The type of a parameter declared with a written data type.

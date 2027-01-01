@@ -53500,6 +53500,54 @@ fn a_typedef_of_an_unpacked_array_type_gives_its_dimensions_to_each_declaration(
     }
 }
 
+/// The type operator preserves the array whether its operand names a type
+/// or an object. A new dimension still comes first (§6.23, §7.4.5).
+#[test]
+fn the_type_operator_preserves_unpacked_dimensions_in_a_typedef() {
+    let found = systemverilog(
+        "module top;
+           typedef logic signed [3:0] row_t [7:6];
+           logic signed [3:0] a [7:6];
+           typedef row_t direct_t [4:6];
+           typedef type(row_t) by_name_t [4:6];
+           typedef type(a) by_object_t [4:6];
+           direct_t d;
+           by_name_t n;
+           by_object_t v;
+           localparam type T = type(n);
+           T t;
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let grid = iapyx::design::Type {
+        unpacked: vec![Dim::new(4, 6), Dim::new(7, 6)],
+        ..iapyx::design::Type::logic(vec![Dim::new(3, 0)], true)
+    };
+    for path in ["top.d", "top.n", "top.v", "top.T", "top.t"] {
+        let ty = design.object(object(&found, path)).ty;
+        assert_eq!(design.r#type(ty), &grid, "{path}");
+    }
+}
+
+#[test]
+fn an_unsupported_type_reference_identifies_the_unpacked_array() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int a [];\n",
+        "  typedef type(a) table_t [3];\n",
+        "  localparam type T = type(a);\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    // One report for the dynamic array itself and one for each reference.
+    assert_eq!(errors.len(), 3, "{errors:#?}");
+    for at in ["3:11", "4:23"] {
+        let wanted = format!("top.sv:{at}: the unpacked array type `int $ []`");
+        assert!(has(&errors, &wanted), "{errors:#?}");
+    }
+}
+
 /// An unpacked array type a typedef names is the type of a parameter, which
 /// is an array parameter of its dimensions (IEEE 1800-2017 §6.20.2), with the
 /// dimensions written after the name of the parameter before them, and the
