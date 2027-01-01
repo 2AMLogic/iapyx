@@ -34391,6 +34391,153 @@ fn a_tagged_union_expression_takes_its_type_from_the_expression_around_it() {
     }
 }
 
+/// Comparisons take the union from either side. Only unknown bits
+/// on the right are wildcards, also for a member of an `inside` set.
+#[test]
+fn tagged_values_in_comparisons_and_inside() {
+    let scope = scope_of_sv(&format!(
+        "{TAGGED} \
+         typedef union tagged packed {{ logic [3:0] Data; void Empty; }} data_t; \
+         localparam data_t D = tagged Data 4'b1001; \
+         localparam HIT = W inside {{tagged None, tagged Word 5}};"
+    ));
+    for (text, expected) in [
+        ("HIT", 1),
+        ("W < tagged Word 6", 1),
+        ("(tagged Word 5) <= W", 1),
+        ("N > tagged Word 0", 0),
+        ("B >= (1 ? tagged Word 5 : tagged None)", 1),
+        ("D ==? tagged Data 4'b1?0x", 1),
+        ("D !=? tagged Data 4'b0?0x", 1),
+        ("(tagged Data 4'h9) !=? D", 0),
+        ("D ==? (1 ? tagged Empty : tagged Data 9)", 0),
+        ("D inside {tagged Data 4'b1z0x}", 1),
+        ("D inside {tagged Empty}", 0),
+        ("N inside {tagged Word 0}", 0),
+        ("B inside {(0 ? tagged None : tagged Nib 8'haa)}", 1),
+        ("W inside {[(tagged Word 4):tagged Word 6]}", 1),
+        ("W inside {[$:tagged Word 4]}", 0),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    assert!(eval_sv(&scope, "(tagged Data 4'b1x01) ==? D").is_unknown());
+}
+
+/// Case items use the selector's union before comparison widths are
+/// computed. Typing a later item must not run its payload (§12.5).
+#[test]
+fn case_selectors_give_tagged_items_their_type() {
+    let scope = scope_of_sv(&format!(
+        "{TAGGED}
+         function automatic int choose(input u_t x, input bit pick);
+           int q[$] = '{{5, 6}};
+           case (x)
+             tagged None, tagged Nib 4'ha: return 10;
+             (pick ? tagged Word q.pop_front() : tagged None): return q.size();
+             tagged Word q.pop_front(): return 20;
+             default: return 30;
+           endcase
+         endfunction
+         function automatic int classify(input u_t x);
+           case (x) inside
+             tagged None: return 0;
+             [tagged Word 3:tagged Word 6], tagged Nib 4'ha: return 1;
+             default: return 2;
+           endcase
+         endfunction
+         function automatic int by_type();
+           case (type(W))
+             (type(u_t'(tagged None))): return 1;
+             default: return 0;
+           endcase
+         endfunction"
+    ));
+    for (call, expected) in [
+        ("choose(B, 0)", 10),
+        ("choose(W, 1)", 1),
+        ("choose(W, 0)", 20),
+        ("choose(tagged Word 9, 1)", 30),
+        ("classify(N)", 0),
+        ("classify(W)", 1),
+        ("classify(B)", 1),
+        ("classify(tagged Word 8)", 2),
+        ("by_type()", 1),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+#[test]
+fn tagged_items_preserve_each_case_keywords_wildcards() {
+    for (keyword, x, z) in [("case", 0, 0), ("casez", 0, 2), ("casex", 1, 2)] {
+        let scope = scope_of_sv(&format!(
+            "typedef union tagged packed {{ void Empty; logic [3:0] Data; }} u_t;
+             function automatic int f(input u_t u);
+               {keyword} (u)
+                 tagged Data 4'b0x01: return 1;
+                 tagged Data 4'b1z01: return 2;
+                 default: return 0;
+               endcase
+             endfunction"
+        ));
+        for (bits, expected) in [("0101", x), ("1001", z), ("0x01", 1), ("1z01", 2)] {
+            let call = format!("f(tagged Data 4'b{bits})");
+            assert_eq!(
+                eval_sv(&scope, &call).to_i128(),
+                Some(expected),
+                "{keyword} {call}"
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_tagged_comparisons_are_reported_at_the_item() {
+    for (expression, at, message) in [
+        ("W ==? tagged Other 1", "Other", "has no member"),
+        (
+            "1 inside {tagged Word 1}",
+            "tagged Word 1",
+            "the target has type",
+        ),
+        (
+            "W inside {W, tagged None 1}",
+            "tagged None 1",
+            "a `void` member",
+        ),
+        (
+            "W inside {[tagged Word 0:tagged Word]}",
+            "tagged Word",
+            "needs a value",
+        ),
+    ] {
+        one_error_at(
+            &format!("{TAGGED} localparam P = {expression};"),
+            at,
+            message,
+        );
+    }
+    for statement in [
+        "case (x) W: return 1; tagged Other 2: return 2; endcase",
+        "case (x) inside [tagged Other 2:W]: return 2; endcase",
+        "if (x inside {tagged Other 2}) return 1;",
+        "if (x < tagged Other 2) return 1;",
+    ] {
+        for enabled in [0, 1] {
+            one_error_at(
+                &format!(
+                    "{TAGGED} function automatic int f(input u_t x);
+                       if ({enabled}) {statement}
+                       return 3;
+                     endfunction localparam P = f(W);"
+                ),
+                "Other",
+                "has no member",
+            );
+        }
+    }
+}
+
 /// The type the context gives is checked as the target of an assignment is,
 /// and a context that writes no type gives none.
 #[test]

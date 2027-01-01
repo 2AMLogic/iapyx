@@ -5935,6 +5935,58 @@ fn cases_inside_match_verilator() {
     );
 }
 
+/// Neither reference accepts `tagged`. Give them the equivalent packed
+/// vectors (§7.3.2), with one tag bit above the four payload bits. Icarus
+/// Verilog also rejects `inside`, so only Verilator checks those cases.
+#[test]
+fn tagged_comparisons_match_the_packed_layout() {
+    let cases = cases_of(&[
+        "f(tagged A 4'b0011)",
+        "f(tagged B 4'b0011)",
+        "f(tagged A 4'b0101)",
+        "f(tagged B 4'b0101)",
+        "f(tagged B 4'b1101)",
+    ]);
+    for (references, name, body) in [
+        (
+            &["iverilog", "verilator"][..],
+            "tagged-case",
+            "case (x)
+               tagged A 4'b0011: return 1;
+               tagged B 4'b0011: return 2;
+               default: return (x ==? tagged B 4'b01??) ? 3 : (x < tagged B 4'b0000) ? 4 : 5;
+             endcase",
+        ),
+        (
+            &["verilator"][..],
+            "tagged-inside",
+            "case (x) inside
+               [tagged A 4'b0010:tagged A 4'b0110]: return 1;
+               tagged B 4'b01??: return 2;
+               default: return x inside {tagged B 4'b0011};
+             endcase",
+        ),
+    ] {
+        let fixture = Fixture {
+            language: Language::SystemVerilog,
+            declarations: "typedef union tagged packed { logic [3:0] A, B; } u_t;",
+            functions: &format!("function automatic int f(input u_t x); {body} endfunction"),
+        };
+        let packed = runtime_module(&fixture, &cases)
+            .replace(fixture.declarations, "typedef logic [4:0] u_t;")
+            .replace("tagged A 4'b", "5'b0")
+            .replace("tagged B 4'b", "5'b1");
+        compare_twin(
+            references,
+            name,
+            "tagged comparisons",
+            &fixture,
+            &cases,
+            &packed,
+        );
+    }
+}
+
 /// IEEE 1800-2017 §10.9.1. Neither pinned reference executes these keyed
 /// patterns. Check each compiler's rejection on the same function for
 /// which the evaluator checks the length and element values.

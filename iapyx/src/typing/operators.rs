@@ -656,12 +656,7 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         let range = lhs.text_range().cover(rhs.text_range());
-        if matches!(
-            kind,
-            SyntaxKind::EQ2 | SyntaxKind::NE | SyntaxKind::EQ3 | SyntaxKind::NE3
-        ) {
-            self.type_tagged_pair(lhs, rhs);
-        }
+        self.type_tagged_pair(lhs, rhs);
         let first_operand = self.value_of_element(lhs, SELF, false);
         let second_operand = self.value_of_element(rhs, SELF, false);
         let (first, second) = (&first_operand.ty, &second_operand.ty);
