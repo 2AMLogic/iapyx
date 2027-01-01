@@ -9209,6 +9209,64 @@ fn an_ambiguous_string_conditional_returns_the_common_string_or_the_empty_string
     }
 }
 
+/// A constant function and a parameter initializer combine two arrays that
+/// differ under an ambiguous condition element by element (IEEE 1800-2017
+/// §11.4.11, Table 7-1): `'{1, 2}` and `'{1, 4}` give `'{1, 0}`, the element
+/// that agrees and the default of the one that does not, so the parameter
+/// is 10 and a generate condition reads that value. A known condition reads
+/// the arm it selects. The whole array was defaulted before, giving 0.
+#[test]
+fn an_ambiguous_array_conditional_keeps_the_elements_that_agree() {
+    let program = |predicate: &str, guard: &str| {
+        format!(
+            "module top;
+               function automatic int f();
+                 int d[2] = '{{1, 2}};
+                 int e[2] = '{{1, 4}};
+                 int g[2];
+                 g = {predicate} ? d : e;
+                 return g[0] * 10 + g[1];
+               endfunction
+               localparam int P = f();
+               localparam int D[2] = '{{1, 2}}, E[2] = '{{1, 4}};
+               localparam int C[2] = {predicate} ? D : E;
+               localparam int Q = C[0] * 10 + C[1];
+               if ({guard}) no_such_module u();
+             endmodule"
+        )
+    };
+    for (predicate, value) in [("1'bx", 10), ("1'bz", 10), ("1'b1", 12), ("1'b0", 14)] {
+        let found = systemverilog(&program(
+            predicate,
+            &format!("P != {value} || Q != {value}"),
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{predicate}: {}",
+            found.render()
+        );
+        for name in ["P", "Q"] {
+            assert_eq!(
+                top_parameter(&found, name),
+                Some(Const::int(value, 32, true)),
+                "{predicate}: {name}"
+            );
+        }
+        // The condition that holds selects the instance, which names no
+        // module of the design.
+        for guard in [format!("P == {value}"), format!("Q == {value}")] {
+            let found = systemverilog(&program(predicate, &guard));
+            assert!(
+                found
+                    .render()
+                    .contains("the design defines no module `no_such_module`"),
+                "{predicate}, {guard}: {}",
+                found.render()
+            );
+        }
+    }
+}
+
 /// An arm a conditional selects that is reported as illegal gives the
 /// expression around it no value: no operator masks it into data, whether it
 /// reads the conditional as an operand, a comparison operand or a shift or

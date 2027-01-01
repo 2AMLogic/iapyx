@@ -443,7 +443,9 @@ string method chain.
 A branch of a conditional that is not taken pops nothing. Under an
 ambiguous condition both arms are read, as the arms of a real or a string
 conditional are, and arms of an unpacked type give their common value when
-they agree and the default of the type otherwise (§11.4.11, Table 7-1).
+they agree. Two arrays of one length that differ are combined element by
+element, an element that differs taking the default of its type, and any
+other arms that differ give the default of the type (§11.4.11, Table 7-1).
 `Frame::refit` checks the evaluated index
 of an assignment against the length of the queue after the pop, also
 after a pop written inside the right-hand side of a compound assignment:
