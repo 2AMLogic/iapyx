@@ -39911,9 +39911,8 @@ const MATCHING: &[(&str, &str)] = &[
     ("int a[$bits(int'(1ns))]", "int a[32]"),
     // `var` declares a new argument, `logic` when it writes no type.
     ("int b, logic a", "int b, var a"),
-    // A named type or bound needs its declaration scope.
+    // A named type needs its declaration scope.
     ("int a", "T a"),
-    ("int a", "bit [W-1:0] a"),
 ];
 
 #[test]
@@ -40051,6 +40050,404 @@ fn a_built_in_return_type_matches_the_prototype() {
         "virtual function B f(); return null; endfunction",
         "function C f(); return null; endfunction",
     )));
+}
+
+/// A method outside its class, `function void C::f(<definition>)`, for the
+/// prototype `extern function void f(<prototype>)` of a class of `top`:
+/// `unit` is written before the module, `module` in it before the class,
+/// `class` in the class before the prototype and `between` after the class.
+struct External<'a> {
+    unit: &'a str,
+    module: &'a str,
+    class: &'a str,
+    prototype: &'a str,
+    between: &'a str,
+    definition: &'a str,
+}
+
+impl External<'_> {
+    const NONE: Self = External {
+        unit: "",
+        module: "",
+        class: "",
+        prototype: "",
+        between: "",
+        definition: "",
+    };
+
+    /// The program, with the definition alone on line 2.
+    fn program(&self) -> String {
+        let Self {
+            unit,
+            module,
+            class,
+            prototype,
+            between,
+            definition,
+        } = self;
+        format!(
+            "{unit} module top; {module} class C; {class} extern function void f({prototype}); endclass {between}\n\
+             function void C::f({definition}); endfunction\nendmodule\n"
+        )
+    }
+
+    /// The definition is reported, with `expected` in the report.
+    fn differs(&self, expected: &str) {
+        one_error_at(&self.program(), 2, "C::f", &[expected.to_owned()]);
+    }
+
+    fn matches(&self) {
+        clean(&resolve(&self.program()));
+    }
+}
+
+/// A bound that names a constant is read where its header is written, so
+/// that the types of a prototype and of the declaration outside the class
+/// are matched by what they are (IEEE 1800 §6.22.1, §8.24): a local
+/// parameter, and a parameter of a package or of the compilation unit,
+/// which nothing overrides (§6.20.4).
+#[test]
+fn a_bound_that_names_a_constant_is_compared_with_the_prototype() {
+    let package = "package p; parameter W = 4; parameter V = W + 1; endpackage";
+    for (unit, module, class, bound) in [
+        ("", "localparam W = 4;", "", "W"),
+        ("parameter W = 4;", "", "", "W"),
+        ("", "", "localparam W = 4;", "W"),
+        (package, "", "", "p::W"),
+        (package, "import p::W;", "", "W"),
+        (package, "import p::*;", "", "W"),
+        // The initializer of a constant is read where it is declared.
+        ("parameter N = 2;", "localparam int W = N * 2;", "", "W"),
+        ("", "localparam bit [3:0] W = 4'd4;", "", "W"),
+        (package, "", "", "p::V - 1"),
+        ("", "localparam \\W = 4;", "", "W"),
+    ] {
+        let prototype = format!("int a[{bound}]");
+        let external = |definition| External {
+            unit,
+            module,
+            class,
+            prototype: &prototype,
+            definition,
+            ..External::NONE
+        };
+        external("int a[0:3]").matches();
+        external("int a[4]").matches();
+        external("int a[5]").differs(&format!(
+            "argument `a` of type `int[5]` where the prototype declares `int[{bound}]` (read as `int[0:3]`)"
+        ));
+    }
+    // A packed range and the index type of an associative array name one too.
+    let module = "localparam W = 4;";
+    let external = |prototype, definition| External {
+        module,
+        prototype,
+        definition,
+        ..External::NONE
+    };
+    external("logic [W-1:0] a", "logic [3:0] a").matches();
+    external("logic [W-1:0] a", "logic [4:0] a").differs(
+        "argument `a` of type `logic [4:0]` where the prototype declares `logic [W-1:0]` (read as `logic [3:0]`)",
+    );
+    external("int a[bit [W-1:0]]", "int a[bit [3:0]]").matches();
+    external("int a[bit [W-1:0]]", "int a[bit [2:0]]")
+        .differs("where the prototype declares `int[bit [W-1:0]]` (read as `int[bit [3:0]]`)");
+    // `int` is signed and the vector is not (§6.22.1).
+    external("int a", "bit [W*8-1:0] a")
+        .differs("argument `a` of type `bit [W*8-1:0]` (read as `bit [31:0]`)");
+    // The bound of a queue is no part of its type (§7.10).
+    external("int a[$:W]", "int a[$]").matches();
+    // A `parameter` of the body of a module that has a parameter port list
+    // is a local parameter (§6.20.1).
+    let program = |bound: &str| {
+        format!(
+            "module top #(parameter N = 4); parameter W = 4;\nclass C; extern function void f(int a[W]); endclass\n\
+             function void C::f(int a[{bound}]); endfunction\nendmodule\n"
+        )
+    };
+    clean(&resolve(&program("4")));
+    one_error_at(&program("5"), 3, "C::f", &["(read as `int[0:3]`)".into()]);
+}
+
+/// The arguments of a declaration outside the class are read in the class,
+/// and the type before its name where the declaration is written (§8.24).
+#[test]
+fn each_header_reads_a_named_bound_in_its_own_scope() {
+    let scopes = External {
+        module: "localparam W = 8;",
+        class: "localparam W = 4;",
+        ..External::NONE
+    };
+    External {
+        prototype: "int a[W]",
+        definition: "int a[W]",
+        ..scopes
+    }
+    .matches();
+    External {
+        prototype: "int a[W]",
+        definition: "int a[8]",
+        ..scopes
+    }
+    .differs("`int[8]` where the prototype declares `int[W]` (read as `int[0:3]`)");
+    let returning = |given: &str| {
+        format!(
+            "module top; localparam W = 8;\nclass C; localparam W = 4; extern function logic [W-1:0] f(); endclass\n\
+             function {given} C::f(); return 0; endfunction\nendmodule\n"
+        )
+    };
+    // The `W` before `C::f` is the one of the module.
+    one_error_at(
+        &returning("logic [W-1:0]"),
+        3,
+        "C::f",
+        &["the return type `logic [W-1:0]` (read as `logic [7:0]`) where the prototype of `f` declares `logic [W-1:0]` (read as `logic [3:0]`)".into()],
+    );
+    clean(&resolve(&returning("logic [3:0]")));
+    clean(&resolve(&returning("logic [W/2-1:0]")));
+    // A name is read as it is declared where it is written (§6.5, §26.3):
+    // the prototype is before the import, which gives the definition
+    // another `W`, and before the variable, which hides the parameter.
+    let ordered = |between, definition| External {
+        unit: "package p; localparam W = 8; endpackage localparam W = 4;",
+        prototype: "int a[W]",
+        between,
+        definition,
+        ..External::NONE
+    };
+    ordered("import p::*;", "int a[4]").matches();
+    ordered("import p::*;", "int a[W]").differs(
+        "`int[W]` (read as `int[0:7]`) where the prototype declares `int[W]` (read as `int[0:3]`)",
+    );
+    ordered("int W;", "int a[4]").matches();
+    ordered("int W;", "int a[5]").differs("(read as `int[0:3]`)");
+    // A parameter the module declares after the class is the one the
+    // prototype reads, as every name of a parameter is read.
+    ordered("localparam W = 5;", "int a[5]").matches();
+}
+
+/// A virtual method and the method it overrides or implements are each read
+/// in the class that declares them, an inherited constant included (§8.15,
+/// §8.20, §8.26).
+#[test]
+fn an_override_reads_a_named_bound_in_the_class_that_declares_it() {
+    let program = |base: &str, derived: &str| {
+        format!(
+            "localparam W = 8;\n{base}\nclass D extends B; {derived} endclass\nmodule top; D d; endmodule\n"
+        )
+    };
+    let base = "class B; localparam W = 4; virtual function void f(int a[W]); endfunction endclass";
+    // The `W` of `D` is the one it inherits.
+    clean(&resolve(&program(
+        base,
+        "function void f(int a[W]); endfunction",
+    )));
+    one_error_at(
+        &program(base, "function void f(int a[8]); endfunction"),
+        3,
+        "f(",
+        &["`D::f` has argument `a` of type `int[8]` where the method it overrides has `int[W]` (read as `int[0:3]`)".into()],
+    );
+    one_error_at(
+        &program(base, "localparam W = 5; function void f(int a[W]); endfunction"),
+        3,
+        "f(",
+        &["`int[W]` (read as `int[0:4]`) where the method it overrides has `int[W]` (read as `int[0:3]`)".into()],
+    );
+    // A base class of a package reads the constant of the package, which
+    // the derived class does not inherit.
+    let packaged = "package p; localparam W = 4;\n\
+                    class B; virtual function void f(int a[W]); endfunction endclass endpackage\n\
+                    localparam W = 5;\n\
+                    class D extends p::B; function void f(int a[W]); endfunction endclass\n\
+                    module top; D d; endmodule\n";
+    one_error_at(packaged, 4, "f(", &["(read as `int[0:4]`)".into()]);
+    let returning = "class B; virtual function logic [W-1:0] f(); return 0; endfunction endclass";
+    clean(&resolve(&program(
+        returning,
+        "function logic [7:0] f(); return 0; endfunction",
+    )));
+    one_error_at(
+        &program(returning, "function logic [6:0] f(); return 0; endfunction"),
+        3,
+        "f(",
+        &["returns `logic [6:0]` where the method it overrides returns `logic [W-1:0]` (read as `logic [7:0]`)".into()],
+    );
+    let implementing = |bound: &str| {
+        format!(
+            "interface class I; localparam W = 4; pure virtual function void f(int a[W]); endclass\n\
+             class C implements I; virtual function void f(int a[{bound}]); endfunction endclass\n\
+             module top; C c; endmodule\n"
+        )
+    };
+    clean(&resolve(&implementing("4")));
+    one_error_at(
+        &implementing("5"),
+        2,
+        "f(",
+        &[
+            "(read as `int[0:3]`)".into(),
+            "`I::f` (§8.20, §8.26)".into(),
+        ],
+    );
+}
+
+/// A bound whose value an instantiation, a specialization or elaboration
+/// gives is not compared: nothing is reported for it, whatever the other
+/// header writes.
+#[test]
+fn a_bound_name_resolution_cannot_read_is_not_compared() {
+    for (unit, module, class, prototype, definition) in [
+        // A parameter an instantiation may override, and a constant of one.
+        ("", "parameter N = 4;", "", "int a[N]", "int a[5]"),
+        (
+            "",
+            "parameter N = 4; localparam W = N;",
+            "",
+            "int a[W]",
+            "int a[5]",
+        ),
+        // A variable, an enumeration name and a type name.
+        ("", "int W;", "", "int a[W]", "int a[5]"),
+        ("", "typedef enum {W = 4} e_t;", "", "int a[W]", "int a[5]"),
+        ("", "typedef int T;", "", "int a[T]", "int a[string]"),
+        // A name through a class or `$unit`.
+        ("", "", "localparam W = 4;", "int a[4]", "int a[C::W + 1]"),
+        ("parameter W = 4;", "", "", "int a[$unit::W]", "int a[5]"),
+        // The name of an argument, which is no constant.
+        (
+            "",
+            "localparam n = 4;",
+            "",
+            "int n, int a[n]",
+            "int n, int a[5]",
+        ),
+        // The delay a tool selects, the scale of time and the name of the
+        // instance.
+        ("", "", "", "int a[(1:2:3)]", "int a[5]"),
+        ("", "localparam W = int'(1ns);", "", "int a[W]", "int a[5]"),
+        ("", "", "", r#"int a[$sformatf("%m").len()]"#, "int a[5]"),
+        // A constant that reads itself.
+        (
+            "",
+            "localparam W = V; localparam V = W;",
+            "",
+            "int a[W]",
+            "int a[5]",
+        ),
+    ] {
+        External {
+            unit,
+            module,
+            class,
+            prototype,
+            definition,
+            ..External::NONE
+        }
+        .matches();
+    }
+    // A parameter of the class, whose value a specialization gives.
+    clean(&resolve(
+        "class C #(parameter N = 4); localparam W = N; extern function void f(int a[N], int b[W]); endclass\n\
+         function void C::f(int a[5], int b[5]); endfunction\nmodule top; endmodule\n",
+    ));
+    clean(&resolve(
+        "class B #(parameter N = 2); virtual function void f(int a[N]); endfunction endclass\n\
+         class D extends B#(3); function void f(int a[3]); endfunction endclass\nmodule top; D d; endmodule\n",
+    ));
+    // A base that a type parameter gives can hold a constant that hides the
+    // one declared further out (§8.15, §8.25): `W` is 4 in `Mix#(Base)`.
+    let mixed = |class: &str, rest: &str| {
+        format!(
+            "package q; localparam W = 8; endpackage\n\
+             package p; localparam W = 8;\n\
+             class Base; localparam W = 4; class q; localparam W = 4; endclass\n\
+             virtual function void f(int a[4]); endfunction endclass\n\
+             class Mix #(type T = Base) extends T; {class} endclass\n\
+             {rest}\nendpackage\nmodule top; endmodule\n"
+        )
+    };
+    let method = "virtual function void f(int a[W]); endfunction";
+    let prototype = "extern virtual function void f(int a[W]);";
+    for (class, rest) in [
+        // An override, of a method of the class and in a class derived
+        // from it.
+        (
+            method,
+            "class E extends Mix#(Base); virtual function void f(int a[4]); endfunction endclass",
+        ),
+        (
+            "",
+            "class E extends Mix#(Base); virtual function void f(int a[W]); endfunction endclass\n\
+             class F extends E; virtual function void f(int a[4]); endfunction endclass",
+        ),
+        // A prototype, and a constant initialized in the class.
+        (prototype, "function void Mix::f(int a[4]); endfunction"),
+        (
+            "localparam V = W; extern virtual function void f(int a[V]);",
+            "function void Mix::f(int a[4]); endfunction",
+        ),
+        // A class nested in the class, and a package the base can hide.
+        (
+            "class N; virtual function void g(int a[W]); endfunction endclass\n\
+             class O extends N; virtual function void g(int a[4]); endfunction endclass",
+            "",
+        ),
+        (
+            "extern virtual function void f(int a[q::W]);",
+            "function void Mix::f(int a[4]); endfunction",
+        ),
+    ] {
+        clean(&resolve(&mixed(class, rest)));
+    }
+    // A constant the search finds before it reaches that base is compared.
+    for (class, rest) in [
+        (
+            "localparam W = 5; extern function void g(int a[W]);",
+            "function void Mix::g(int a[4]); endfunction",
+        ),
+        (
+            "localparam W = 5;",
+            "class E extends Mix#(Base); extern function void g(int a[W]); endclass\n\
+             function void E::g(int a[4]); endfunction",
+        ),
+    ] {
+        let design = resolve(&mixed(class, rest));
+        assert_eq!(design.diagnostics().len(), 1, "{}", design.render());
+        assert!(
+            design.render().contains("(read as `int[0:4]`)"),
+            "{}",
+            design.render()
+        );
+    }
+    // What the body of the method declares or imports is read after the
+    // header is compared.
+    for body in [
+        "localparam W = 5;",
+        "typedef enum {W = 5} e_t;",
+        "import p::*;",
+        "begin : W end",
+    ] {
+        clean(&resolve(&format!(
+            "package p; localparam W = 5; endpackage\nmodule top; localparam W = 4;\n\
+             class C; extern function void f(int a[4]); endclass\n\
+             function void C::f(int a[W]); {body} endfunction\nendmodule\n"
+        )));
+    }
+    // A constant the body reads as well is still compared.
+    one_error_at(
+        "module top; localparam W = 4;\nclass C; extern function void f(int a[W]); endclass\n\
+         function void C::f(int a[5]); int tmp[W]; endfunction\nendmodule\n",
+        3,
+        "C::f",
+        &["(read as `int[0:3]`)".into()],
+    );
+    // The constant of each iteration of a generate loop is its own.
+    clean(&resolve(
+        "module top; for (genvar i = 0; i < 2; i++) begin : g\nlocalparam W = i + 1;\n\
+         class C; extern function void f(int a[W]); endclass\n\
+         function void C::f(int a[1]); endfunction\nend endmodule\n",
+    ));
 }
 
 #[test]

@@ -21307,3 +21307,143 @@ fn array_dimensions_in_external_method_prototypes() {
         ],
     );
 }
+
+/// IEEE 1800 §6.20.4, §6.22.1, §8.20 and §8.24. A bound that names a local
+/// parameter, or a parameter of a package or of the compilation unit, is
+/// read where its header is written: the arguments in the class, and the
+/// type before the name of a declaration outside the class where that
+/// declaration stands. Verilator 5.054 reads both headers of an external
+/// method in one scope and compares no override, and Icarus Verilog 13.0
+/// reads neither form.
+#[test]
+fn named_bounds_in_method_prototypes() {
+    let method = |unit: &str, module: &str, class: &str, prototype: &str, definition: &str| {
+        format!(
+            "{unit}module top; {module} class C; {class} extern function void f({prototype}); endclass\n\
+             function void C::f({definition}); endfunction\n\
+             initial begin C c; c = new; end endmodule\n"
+        )
+    };
+    let local = |prototype: &str, definition: &str| {
+        method("", "localparam W = 4;", "", prototype, definition)
+    };
+    let package = "package p; parameter W = 4; endpackage\n";
+    let returning = "module top; localparam W = 8;\n\
+                     class C; localparam W = 4; extern function logic [W-1:0] f(); endclass\n\
+                     function logic [W-1:0] C::f(); return 0; endfunction\n\
+                     initial begin C c; c = new; end endmodule\n";
+    let imported = "package p; localparam W = 8; endpackage\nlocalparam W = 4;\n\
+                    module top; class C; extern function void f(int a[W]); endclass\n\
+                    import p::*;\n\
+                    function void C::f(int a[W]); endfunction\n\
+                    initial begin C c; c = new; end endmodule\n";
+    let overriding = |derived: &str| {
+        format!(
+            "module top; localparam W = 8;\n\
+             class B; localparam W = 4; virtual function void f(int a[W]); endfunction endclass\n\
+             class D extends B; function void f(int a[{derived}]); endfunction endclass\n\
+             initial begin D d; d = new; end endmodule\n"
+        )
+    };
+    let external = "External methods are not yet supported";
+    let unpacked = "Subroutine ports with unpacked dimensions are not yet supported";
+    let mismatch = "PROTOTYPEMIS";
+    check_typed(
+        "method-named-bounds",
+        &[
+            Typed {
+                name: "the_same_local_parameter",
+                program: &local("int a[W]", "int a[W]"),
+                verilator: "",
+                iverilog: external,
+                ours: &[],
+            },
+            Typed {
+                name: "a_local_parameter_and_its_value",
+                program: &local("int a[W]", "int a[4]"),
+                verilator: "",
+                iverilog: external,
+                ours: &[],
+            },
+            Typed {
+                name: "a_local_parameter_and_another_value",
+                program: &local("int a[W]", "int a[5]"),
+                verilator: mismatch,
+                iverilog: external,
+                ours: &["argument `a` of type `int[5]` where the prototype declares `int[W]` (read as `int[0:3]`)"],
+            },
+            Typed {
+                name: "a_packed_range_of_a_local_parameter",
+                program: &local("logic [W-1:0] a", "logic [4:0] a"),
+                verilator: mismatch,
+                iverilog: external,
+                ours: &["argument `a` of type `logic [4:0]` where the prototype declares `logic [W-1:0]` (read as `logic [3:0]`)"],
+            },
+            Typed {
+                name: "a_package_parameter_and_another_value",
+                program: &method(package, "", "", "int a[p::W]", "int a[5]"),
+                verilator: mismatch,
+                iverilog: external,
+                ours: &["where the prototype declares `int[p::W]` (read as `int[0:3]`)"],
+            },
+            Typed {
+                name: "a_compilation_unit_parameter_and_another_value",
+                program: &method("parameter W = 4;\n", "", "", "int a[W]", "int a[5]"),
+                verilator: mismatch,
+                iverilog: external,
+                ours: &["where the prototype declares `int[W]` (read as `int[0:3]`)"],
+            },
+            // The arguments of both headers are read in the class (§8.24).
+            Typed {
+                name: "an_argument_bound_of_the_class",
+                program: &method("", "localparam W = 8;", "localparam W = 4;", "int a[W]", "int a[W]"),
+                verilator: "",
+                iverilog: external,
+                ours: &[],
+            },
+            // The type before `C::f` is read in the module, whose `W` is
+            // another (§8.24): Verilator reads it in the class.
+            Typed {
+                name: "a_return_type_bound_of_the_declaring_scope",
+                program: returning,
+                verilator: "",
+                iverilog: external,
+                ours: &["the return type `logic [W-1:0]` (read as `logic [7:0]`) where the prototype of `f` declares `logic [W-1:0]` (read as `logic [3:0]`)"],
+            },
+            // The wildcard import follows the prototype and precedes the
+            // definition (§26.3): Verilator reads one `W` for both.
+            Typed {
+                name: "an_import_between_the_prototype_and_the_definition",
+                program: imported,
+                verilator: "",
+                iverilog: external,
+                ours: &["`int[W]` (read as `int[0:7]`) where the prototype declares `int[W]` (read as `int[0:3]`)"],
+            },
+            // A parameter an instantiation may override is not compared.
+            Typed {
+                name: "an_overridable_parameter",
+                program: "module top #(parameter N = 4); class C; extern function void f(int a[N]); endclass\n\
+                          function void C::f(int a[5]); endfunction\n\
+                          initial begin C c; c = new; end endmodule\n",
+                verilator: mismatch,
+                iverilog: external,
+                ours: &[],
+            },
+            Typed {
+                name: "an_override_with_the_inherited_bound",
+                program: &overriding("W"),
+                verilator: "",
+                iverilog: unpacked,
+                ours: &[],
+            },
+            // Verilator compares no override (§8.20).
+            Typed {
+                name: "an_override_with_another_bound",
+                program: &overriding("8"),
+                verilator: "",
+                iverilog: unpacked,
+                ours: &["`D::f` has argument `a` of type `int[8]` where the method it overrides has `int[W]` (read as `int[0:3]`)"],
+            },
+        ],
+    );
+}

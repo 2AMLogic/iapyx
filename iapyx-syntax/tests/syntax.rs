@@ -373,6 +373,24 @@ fn the_tree_round_trips_the_source_exactly() {
 }
 
 #[test]
+fn the_child_at_an_offset_is_the_one_whose_range_holds_it() {
+    let source = "// first\nmodule m #(parameter N = 2) (input [N-1:0] a);\n\
+                  wire b = a[0]; assign b = (a);\nendmodule\nmodule n; endmodule\n";
+    for node in ok(source).syntax().descendants() {
+        for offset in 0..=source.len() as u32 + 1 {
+            let offset = TextSize::new(offset);
+            assert_eq!(
+                node.child_at(offset),
+                node.children()
+                    .find(|child| child.text_range().contains(offset)),
+                "{:?} at {offset:?}",
+                node.kind()
+            );
+        }
+    }
+}
+
+#[test]
 fn a_module_header_its_ports_and_parameters_read_through_the_typed_view() {
     let parsed = ok(
         "module counter #(parameter WIDTH = 8, DEPTH = 4, parameter integer T = 3) \
