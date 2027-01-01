@@ -13354,6 +13354,7 @@ fn constant_system_functions_typing_match_the_name_as_written() {
         ("$LN(1)", "$LN", "$ln"),
         ("$CountOnes(v)", "$CountOnes", "$countones"),
         ("$$clog2(8)", "$$clog2", "$clog2"),
+        ("$$atan2(1, 1)", "$$atan2", "$atan2"),
         ("$$$BiTs(v)", "$$$BiTs", "$bits"),
     ] {
         let mut diagnostics = Diagnostics::new();

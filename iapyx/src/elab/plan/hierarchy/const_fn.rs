@@ -2005,6 +2005,12 @@ fn read_typed(
     };
     let evaluation = Evaluation::default();
     let mut diagnostics = Diagnostics::new();
+    // A failed parameter type accounts for the missing value. Keep
+    // independent diagnostics from the initializer without adding a
+    // second error that it gave no value.
+    if matches!(target, DataType::Error) {
+        evaluation.unnamed_value.set(true);
+    }
     let value = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
         // A read in the type of the target is a constant expression of
         // elaboration too: it records the functions its type queries name.
