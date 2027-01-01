@@ -819,17 +819,46 @@ fn directives_for_later_stages_pass_through_unchanged_and_are_checked() {
         "`timescale 1 ns / 10 ns\n",
         "`default_nettype bogus\n",
         "`unconnected_drive pull2\n",
-        "`nounconnected_drive pull0\n",
+        "`unconnected_drive\n",
         "`pragma\n",
         "`begin_keywords 1364-2005\n",
         "`resetall\nmodule m;\n`resetall\nendmodule\n",
         "`default_trireg_strength many\n",
-        "`delay_mode_zero extra\n",
+        "`default_decay_time never\n",
     ] {
         assert!(memory.one(bad).has_errors(), "{bad}");
     }
     assert!(!memory.one("module m; endmodule\n`resetall\n").has_errors());
     assert!(!memory.one("`begin_keywords \"1800-2050\"\n").has_errors());
+}
+
+#[test]
+fn the_next_token_on_a_directive_line_is_source() {
+    let memory = Memory::default();
+    for source in ["`nounconnected_drive pull0\n", "`delay_mode_zero extra\n"] {
+        let out = memory.one(source);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        assert_eq!(out.text, source);
+    }
+    let out = memory.one(concat!(
+        "`resetall `define DECL module top; endmodule\n",
+        "`default_nettype wire `ifdef MISSING\n",
+        "bogus\n",
+        "`else\n",
+        "`unconnected_drive pull0 `DECL\n",
+        "`endif\n",
+    ));
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    assert_eq!(
+        out.text.split_whitespace().collect::<Vec<_>>(),
+        "`resetall `default_nettype wire `unconnected_drive pull0 module top; endmodule"
+            .split_whitespace()
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        memory.errors("`default_nettype wire module top;\n`resetall\nendmodule\n"),
+        ["top.v:2:1: error: `resetall` is not allowed inside a design element"]
+    );
 }
 
 #[test]
@@ -956,6 +985,13 @@ fn an_escaped_identifier_is_no_design_element_keyword() {
 #[test]
 fn a_block_comment_that_runs_past_the_line_ends_a_directive_at_its_first_line_break() {
     let memory = Memory::default();
+    let text = "`timescale 1ns/1ps /* a */ module m; // `resetall\nendmodule\n";
+    let out = memory.one(text);
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    assert_eq!(out.text, text);
+    let module = out.text.find("module").unwrap();
+    assert_eq!(out.map.position(module).unwrap().to_string(), "top.v:1:28");
+
     let out = memory.one("`timescale 1ns/1ps /* a\nb */ module m; endmodule\n");
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
     assert_eq!(out.text, "`timescale 1ns/1ps \n module m; endmodule\n");
@@ -1068,6 +1104,11 @@ fn a_block_comment_before_a_directive_argument_ends_the_directive_without_it() {
 fn a_block_comment_on_a_directive_line_that_never_closes_is_reported_where_it_starts() {
     let memory = Memory::default();
     for (text, at, output) in [
+        (
+            "`begin_keywords \"1800-2012\" /* note\nmodule m; endmodule\n",
+            "top.v:1:29",
+            "`begin_keywords \"1800-2012\" \n\n",
+        ),
         (
             "`timescale 1ns/1ps /* note\nmodule m; endmodule\n",
             "top.v:1:20",

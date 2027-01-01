@@ -2085,6 +2085,56 @@ fn a_directive_after_the_net_type_is_read() {
 }
 
 #[test]
+fn a_same_line_directive_takes_effect_after_preprocessing() {
+    let run = |source: &str| preprocessed_systemverilog(&[("top.sv", source)], &["top.sv"]);
+    let module = "module top; assign x = 1; endmodule\n";
+    let found = run(&format!("`default_nettype none `resetall\n{module}"));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let x = found.design.object(object(&found, "top.x"));
+    assert_eq!((&x.kind, x.implicit), (&ObjKind::Net(NetType::Wire), true));
+
+    for (first, close) in [
+        ("`begin_keywords \"1800-2012\"", "`end_keywords\n"),
+        ("`default_nettype wire", ""),
+        ("`resetall", ""),
+        ("`timescale 1ns/1ps", ""),
+    ] {
+        let found = run(&format!("{first} `default_nettype none\n{module}{close}"));
+        assert_eq!(
+            lines(&found),
+            ["top.sv:2:20: error: `x` is not declared, and `default_nettype none` forbids an implicit net"],
+            "{first}"
+        );
+    }
+    for scale in ["`timescale 1ns/1ps", "`timescale 1 ns /* unit */ / 1 ps"] {
+        let found = run(&format!("{scale} {module}"));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let top = found.design.instance(instance(&found, "top"));
+        assert_eq!(top.time_scale.unwrap().to_string(), "1ns/1ps");
+    }
+}
+
+#[test]
+fn stray_text_after_a_directive_is_a_syntax_error_at_the_token() {
+    for (first, word, at) in [
+        ("`nounconnected_drive", "pull0", "1:22"),
+        ("`delay_mode_zero", "extra", "1:18"),
+        ("`timescale 1 ns / 1 ps", "extra", "1:24"),
+        ("`celldefine /* x */", "pull0", "1:21"),
+        ("`begin_keywords \"1800-2012\" /* note */", "bogus", "1:40"),
+        ("`default_nettype wire /* a\nb */", "bogus", "2:6"),
+    ] {
+        let source = format!("{first} {word}\nmodule top; endmodule\n");
+        let found = preprocessed_systemverilog(&[("top.sv", &source)], &["top.sv"]);
+        assert_eq!(
+            lines(&found),
+            [format!("top.sv:{at}: error: expected a module, a primitive or a configuration, found `{word}`")],
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn default_nettype_starts_at_wire_in_each_compilation_unit() {
     let found = elaborate(
         vec![

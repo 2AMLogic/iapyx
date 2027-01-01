@@ -380,6 +380,33 @@ fn comments_strings_and_directives_are_trivia() {
         directives("`default_nettype /*a*/ // none\n`default_nettype `resetall\n"),
         ["`default_nettype", "`default_nettype", "`resetall"]
     );
+    for first in [
+        "`default_nettype wire",
+        "`resetall",
+        "`celldefine",
+        "`endcelldefine",
+        "`unconnected_drive /* pull0 */ pull1",
+        "`nounconnected_drive",
+        "`begin_keywords \"1800-2012\"",
+        "`end_keywords",
+        "`timescale 1ns/1ps",
+        "`timescale /*a*/ 10 ns /*b*/ / /*c*/ 1 ps",
+        "`default_decay_time 5_0",
+        "`default_decay_time infinite",
+        "`default_trireg_strength 36",
+        "`delay_mode_distributed",
+        "`delay_mode_path",
+        "`delay_mode_unit",
+        "`delay_mode_zero",
+    ] {
+        let source = format!("{first} `default_nettype none");
+        assert_eq!(directives(&source), [first, "`default_nettype none"]);
+        assert_eq!(
+            trivia_kinds(&format!("{first}/* a */`resetall")),
+            [DIRECTIVE, COMMENT, DIRECTIVE],
+            "{first}"
+        );
+    }
     // A `define` body keeps its line continuations.
     assert_eq!(
         lex("`define M(x) \\\n  (x + 1)\nmodule")
