@@ -1609,10 +1609,9 @@ pub(in crate::elab) fn expression_resolved(
     plan: &Plan,
     scope: ScopeId,
     node: &SyntaxNode,
-    target: Option<&DataType>,
     site: Site<'_>,
 ) -> ExpressionResult {
-    expression_at_corner(plan, scope, node, target, site, DelayCorner::Typ)
+    expression_at_corner(plan, scope, node, None, site, DelayCorner::Typ)
 }
 
 /// Read the complete expression at one delay corner, including nested triples.

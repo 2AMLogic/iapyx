@@ -790,7 +790,7 @@ impl Elaborator<'_> {
         let condition = ast::exprs(node).next()?;
         let loc = self.loc(&condition);
         self.with_procedural_site(ctx, loc, |site| {
-            plan::expression_resolved(self.hierarchy, ctx.plan_scope, &condition, None, site)
+            plan::expression_resolved(self.hierarchy, ctx.plan_scope, &condition, site)
         })
         .value
         .truth()
