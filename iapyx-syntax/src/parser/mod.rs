@@ -2134,8 +2134,10 @@ impl<'s> Parser<'s> {
     /// `a [or a ...]`, `posedge a`, `negedge a`, `edge a`, `a, b` (IEEE
     /// 1800 §9.4.2). A checker argument reserves commas for the
     /// surrounding list, except inside a parenthesized event group. The
-    /// edge keyword and `iff` qualifier belong to an item of
-    /// `@(event_expression)` or a checker argument (§9.4.2.3, A.6.5).
+    /// edge keyword, the `iff` qualifier and a list of events belong to
+    /// `@(event_expression)` or a checker argument (§9.4.2.3, A.6.5;
+    /// IEEE 1364-2005 A.6.5): `qualifiers` is false after an `@` without
+    /// parentheses.
     fn event_expr(&mut self, commas: bool, groups: bool, qualifiers: bool) {
         let mark = self.start(EVENT_EXPR);
         loop {
@@ -2167,9 +2169,15 @@ impl<'s> Parser<'s> {
             if qualifiers && self.is_sv() {
                 self.opt_iff();
             }
-            if !(self.eat(KW_or) || commas && self.eat(COMMA)) {
+            if !(self.at(KW_or) || commas && self.at(COMMA)) {
                 break;
             }
+            // An `@` without parentheses names one event. The list is
+            // still read, so that it is reported once.
+            if !qualifiers {
+                self.error("a list of events in an event control requires parentheses");
+            }
+            self.bump();
         }
         self.complete(mark);
     }

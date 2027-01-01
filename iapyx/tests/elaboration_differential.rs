@@ -8187,6 +8187,77 @@ fn edge_and_iff_require_systemverilog_and_their_misplaced_forms_are_refused_as_t
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// An `@` without parentheses names one event (IEEE 1800 A.6.5; IEEE
+/// 1364-2005 A.6.5): `@a or b` and `@a, b` are syntax errors here, as they
+/// are in Icarus Verilog 13.0 and in Verilator 5.054.
+#[test]
+fn a_list_of_events_without_parentheses_is_refused_as_the_references_refuse_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "event-list-syntax");
+    let mut failures = Vec::new();
+    // The statement, the place iapyx reports, and what Verilator prints.
+    let cases = [
+        (
+            "always @a or b q = 1;",
+            "3:13",
+            "syntax error, unexpected or",
+        ),
+        (
+            "always @a, b q = 1;",
+            "3:12",
+            "syntax error, unexpected ','",
+        ),
+        (
+            "initial q <= @a or b 1;",
+            "3:19",
+            "syntax error, unexpected or",
+        ),
+    ];
+    for (index, (statement, place, verilator)) in cases.into_iter().enumerate() {
+        let program = format!("module top;\n  reg a, b, q;\n  {statement}\nendmodule\n");
+        for language in [Language::Verilog2005, Language::SystemVerilog] {
+            let reported = format!(
+                ":{place}: error: a list of events in an event control requires parentheses"
+            );
+            match ours(&program, language) {
+                Err(error) if error.contains(&reported) => {}
+                Err(error) => {
+                    failures.push(format!("`{statement}`: iapyx reports otherwise: {error}"))
+                }
+                Ok(lines) => failures.push(format!(
+                    "`{statement}`: iapyx accepted the program: {lines:?}"
+                )),
+            }
+            let source = work.path().join(format!(
+                "case{index}.{}",
+                if language == Language::Verilog2005 {
+                    "v"
+                } else {
+                    "sv"
+                }
+            ));
+            fs::write(&source, &program).expect("the source");
+            for (simulator, _path, version) in &references {
+                let expected = if *simulator == "iverilog" {
+                    "syntax error"
+                } else {
+                    verilator
+                };
+                let model = work.path().join(format!("case{index}.vvp"));
+                let flags = reference_flags(simulator, language);
+                let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+                if accepted || !printed.contains(expected) {
+                    failures.push(format!(
+                        "`{statement}` read as {language:?}: {simulator} {version} reads it \
+                         otherwise than this test records, which expects `{expected}`: {printed}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A `for` header lists two or more assignments in its initialization and
 /// in its step (IEEE 1800 Annex A.6.8): each is lowered in order, and two
 /// or more of a clause are the statements of a block without a name.

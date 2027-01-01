@@ -1696,7 +1696,6 @@ fn an_edge_keyword_in_an_event_control_requires_parentheses() {
         ("always @negedge clk q = 1;", "negedge"),
         ("initial q <= @edge clk 1;", "edge"),
         ("initial q <= repeat (2) @edge clk 1;", "edge"),
-        ("always @a or edge clk q = 1;", "edge"),
     ] {
         let source = format!("module top; logic clk, a, q; {statement} endmodule");
         let parsed = parse_systemverilog(&source);
@@ -1712,6 +1711,63 @@ fn an_edge_keyword_in_an_event_control_requires_parentheses() {
             "{statement}"
         );
     }
+}
+
+/// A list of events stands in parentheses (IEEE 1800 A.6.5; IEEE 1364-2005
+/// A.6.5): one written after an `@` without them is reported once, at the
+/// first `or` or `,`.
+#[test]
+fn a_list_of_events_in_an_event_control_requires_parentheses() {
+    for (item, separator) in [
+        ("always @a or b q = 1;", "or"),
+        ("always @a, b q = 1;", ","),
+        ("always @a or b, clk q = 1;", "or"),
+        ("always @a or edge clk q = 1;", "or"),
+        ("initial q <= @a or b 1;", "or"),
+        ("initial q = repeat (2) @a, b 1;", ","),
+        ("initial begin @a or b; end", "or"),
+        ("clocking cb @a or b; endclocking", "or"),
+        ("covergroup cg @a or b; endgroup", "or"),
+    ] {
+        let source = format!("module top; logic clk, a, b, q; {item} endmodule");
+        for language in [Language::SystemVerilog, Language::Verilog2005] {
+            let systemverilog_alone = ["clocking", "covergroup", "edge"]
+                .iter()
+                .any(|word| item.contains(word));
+            if language == Language::Verilog2005 && systemverilog_alone {
+                continue;
+            }
+            let source = match language {
+                Language::Verilog2005 => source.replace("logic", "reg"),
+                _ => source.clone(),
+            };
+            let parsed = language.parse(&source);
+            let [diagnostic] = parsed.diagnostics() else {
+                panic!(
+                    "{item}: expected one diagnostic\n{}",
+                    parsed.render("top.sv")
+                );
+            };
+            assert_eq!(
+                parsed.syntax().text_at(diagnostic.range),
+                separator,
+                "{item}"
+            );
+            assert!(
+                diagnostic.message.contains("requires parentheses"),
+                "{item}"
+            );
+        }
+    }
+    ok(concat!(
+        "module top;\n",
+        "  logic clk, a, b, q;\n",
+        "  event e;\n",
+        "  always @(a or b, clk) q = 1;\n",
+        "  initial begin @e; @clk q <= @a 1; @(a, b); end\n",
+        "  property p; @clk a or b; endproperty\n",
+        "endmodule\n",
+    ));
 }
 
 #[test]
