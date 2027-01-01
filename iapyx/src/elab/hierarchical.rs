@@ -2267,7 +2267,21 @@ impl Elaborator<'_> {
                 |evaluator| evaluator.type_of(value),
             )
         })
-        .inspect_err(|found| self.report_in_value(loc, found))
+        .inspect_err(|found| {
+            // Resolution checks casts and clockvar selects itself. Keep
+            // their diagnostics, but still report a different operand.
+            for diagnostic in found {
+                if let Some(at) = diagnostic.loc {
+                    if self.diagnostics.iter().any(|prior| {
+                        prior.severity == crate::design::Severity::Error
+                            && prior.loc.is_some_and(|reported| reported.contains(at))
+                    }) {
+                        continue;
+                    }
+                }
+                self.report_in_value(loc, std::slice::from_ref(diagnostic));
+            }
+        })
         .ok()
         .filter(|ty| *ty != DataType::Error)
     }
