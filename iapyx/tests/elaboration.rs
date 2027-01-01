@@ -19572,6 +19572,129 @@ fn a_tagged_union_expression_with_no_union_from_its_context_is_an_error_of_the_d
     assert_eq!(found.unsupported().count(), 0, "{}", found.render());
 }
 
+const TAGGED_CHILD: &str =
+    "module child #(parameter union tagged packed { void None; int Word; } P = tagged Word 1) ();
+     endmodule";
+
+/// A parameter's written type reaches through parentheses, conditional
+/// arms and min:typ:max corners (IEEE 1800-2017 §10.8, §11.9). When that
+/// type cannot be elaborated, the declaration is the only error.
+#[test]
+fn a_tagged_initializer_keeps_the_context_of_an_unsupported_parameter_type() {
+    let check = |source: &str, section| {
+        let found = systemverilog(source);
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{source}\n{}", found.render());
+        };
+        assert_eq!(
+            (error.severity, error.code, error.section),
+            (Severity::Error, Code::Unsupported, Some(section)),
+            "{source}\n{}",
+            found.render()
+        );
+        assert!(error.message.contains("union"), "{}", found.render());
+    };
+    for instance in [
+        "child #(.P(tagged Word 2)) c();",
+        "child #(.P(((tagged Word 2)))) c();",
+        "child #(.P((tagged Word 1:tagged Word 2:tagged Word 3))) c();",
+        "child #(.P(1 ? tagged Word 2 : tagged None)) c();",
+        "child c(); defparam c.P = tagged Word 2;",
+        "child #(.P(tagged Word 2)) c(); defparam c.P = tagged Word 3;",
+    ] {
+        check(
+            &format!("module top; {instance} endmodule\n{TAGGED_CHILD}"),
+            Section::Parameters,
+        );
+    }
+    let typedef = "typedef union tagged packed { void None; int Word; } u_t;";
+    for argument in [".P(tagged Word 2)", "tagged Word 2"] {
+        check(
+            &format!(
+                "module top; child #({argument}) c(); endmodule
+                 module child; {typedef} parameter u_t P = tagged Word 1; endmodule"
+            ),
+            Section::AggregateTypes,
+        );
+    }
+    check(
+        &format!(
+            "module top; {typedef} child #(.T(u_t), .Q(tagged Word 2)) c(); endmodule
+             module child #(parameter type T = int, parameter T Q = 0) (); endmodule"
+        ),
+        Section::AggregateTypes,
+    );
+    check(
+        "module top; initial begin : b
+           localparam union tagged packed { void None; int Word; } P = tagged Word 1;
+         end endmodule",
+        Section::Parameters,
+    );
+}
+
+#[test]
+fn a_tagged_override_of_an_integral_or_inferred_parameter_has_no_union_context() {
+    for parameter in ["parameter int P = 1", "parameter P = 1"] {
+        let found = systemverilog(&format!(
+            "module top; child #(.P(tagged Valid 2)) c(); endmodule
+             module child #({parameter}) (); endmodule"
+        ));
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{parameter}\n{}", found.render());
+        };
+        assert_eq!(error.severity, Severity::Error);
+        assert_eq!(error.code, Code::Parameter);
+        assert_eq!(
+            found.design.sources().text(error.loc.unwrap()),
+            Some("tagged Valid 2")
+        );
+        assert!(
+            error.message.contains("write it in a cast"),
+            "{}",
+            found.render()
+        );
+    }
+}
+
+#[test]
+fn an_unsupported_tagged_parameter_type_still_checks_the_override() {
+    let unknown = "`nope` is not a name this scope knows";
+    for (value, at, message) in [
+        ("nope + 1", "nope", unknown),
+        ("w", "w", "`w` is a variable"),
+        ("nope ? tagged Word 2 : tagged None", "nope", unknown),
+        ("1 ? tagged Word 2 : nope", "nope", unknown),
+        ("(tagged Word 1) + 2", "tagged Word 1", "write it in a cast"),
+        (
+            "(tagged None) ? tagged Word 2 : tagged None",
+            "tagged None",
+            "write it in a cast",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; wire w; child #(.P({value})) c(); endmodule\n{TAGGED_CHILD}"
+        ));
+        assert_eq!(
+            found.unsupported().collect::<Vec<_>>(),
+            [Section::Parameters]
+        );
+        let mut errors = found
+            .diagnostics
+            .iter()
+            .filter(|d| d.code != Code::Unsupported);
+        let (Some(error), None) = (errors.next(), errors.next()) else {
+            panic!("{value}\n{}", found.render());
+        };
+        assert_eq!(error.severity, Severity::Error);
+        assert_eq!(found.design.sources().text(error.loc.unwrap()), Some(at));
+        assert!(
+            error.message.contains(message),
+            "{value}\n{}",
+            found.render()
+        );
+    }
+}
+
 #[test]
 fn unpacked_tagged_values_select_a_parameter_and_a_generate_branch() {
     let found = systemverilog(

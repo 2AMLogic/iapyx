@@ -273,9 +273,8 @@ impl Evaluator<'_> {
         // A tagged union expression takes the type the cast writes (IEEE
         // 1800-2017 §11.9), which is read first. A signing cast and a
         // `const` cast write none.
-        let gives_type = size.is_none()
-            && operand_cast(node).is_none()
-            && !Self::reached_tagged(&inner).is_empty();
+        let gives_type =
+            size.is_none() && operand_cast(node).is_none() && Self::reaches_tagged(&inner);
         let written_type = if gives_type {
             match self.cast_type(cast, &DataType::Error, &expression, None) {
                 // A type that failed is the one error.
@@ -1288,6 +1287,12 @@ impl Evaluator<'_> {
         found
     }
 
+    /// Whether the type of an assignment or cast reaches a tagged union
+    /// expression in its operand (IEEE 1800-2017 §10.8, §11.9).
+    pub(crate) fn reaches_tagged(operand: &SyntaxNode) -> bool {
+        !Self::reached_tagged(operand).is_empty()
+    }
+
     /// Every tagged union expression a type given to `operand` reaches,
     /// whatever stands beside it.
     fn reached_tagged(operand: &SyntaxNode) -> Vec<SyntaxNode> {
@@ -1317,6 +1322,16 @@ impl Evaluator<'_> {
     /// against it, where a branch of a conditional may still have the union
     /// of the other.
     pub(super) fn give_context_type(&mut self, operand: &SyntaxNode, ty: &DataType) {
+        // A failed target already has a diagnostic. Each expression it
+        // reaches must fail with it, even beside a branch of known type.
+        if *ty == DataType::Error {
+            self.tagged_targets.borrow_mut().extend(
+                Self::reached_tagged(operand)
+                    .into_iter()
+                    .map(|node| (node, DataType::Error)),
+            );
+            return;
+        }
         let nodes = match ty {
             DataType::Struct(record) if record.tagged => Self::reached_tagged(operand),
             _ => self.untyped_tagged(&SyntaxElement::Node(operand.clone())),
