@@ -2000,26 +2000,29 @@ impl<'s> Parser<'s> {
         } else {
             PathStart::Name
         };
-        self.lvalue_from(start);
+        self.lvalue_from(start, true);
     }
 
     /// A left-hand side whose target the grammar names by an identifier no
     /// `package_scope` precedes: the parameter of a `defparam` (§12.2.1)
     /// and the genvar of a loop generate construct (§A.4.2). `$root .` is
-    /// read as in any left-hand side, and `$unit ::` is a syntax error.
+    /// read as in any left-hand side, and `$unit ::` is a syntax error, as
+    /// an assignment pattern is, which names neither.
     fn lvalue_without_unit_scope(&mut self) {
-        self.lvalue_from(if self.at_root_path() {
+        let start = if self.at_root_path() {
             PathStart::RootPath
         } else {
             PathStart::Name
-        });
+        };
+        self.lvalue_from(start, false);
     }
 
-    /// A left-hand side whose hierarchical identifier starts as `start` says.
-    fn lvalue_from(&mut self, start: PathStart) {
+    /// A left-hand side whose hierarchical identifier starts as `start`
+    /// says; `patterns` admits an assignment pattern in its place (A.8.5).
+    fn lvalue_from(&mut self, start: PathStart, patterns: bool) {
         let target = self.range();
         let mark = self.start(LVALUE);
-        self.lvalue_expr(start);
+        self.lvalue_expr(start, patterns);
         self.check_write_target(mark + 1, target);
         self.complete(mark);
     }
@@ -3795,6 +3798,10 @@ impl<'s> Parser<'s> {
             IDENT | ESCAPED_IDENT | LBRACE | KW_this | KW_super => {
                 self.assignment_or_enable(PathStart::Name)
             }
+            // `'{a, b} = c;`, `int'{a, b} = c;` and `type(c)'{a, b} = c;`:
+            // an assignment pattern is a `variable_lvalue` (IEEE 1800-2017
+            // A.8.5), whose type no name has to open.
+            _ if self.at_pattern_lvalue() => self.assignment_or_enable(PathStart::Name),
             LPAREN => self.paren_statement(),
             _ => {
                 self.error(format!("expected a statement, found {}", self.found()));
@@ -4312,14 +4319,16 @@ impl<'s> Parser<'s> {
         let mark = self.start(TASK_ENABLE);
         self.flush_trivia();
         let start = self.events.len();
-        let concatenation = self.at(LBRACE);
-        self.lvalue_expr(path_start);
+        // Neither is the `nonrange_variable_lvalue` that takes a
+        // `dynamic_array_new` (A.6.2).
+        let aggregate = self.at(LBRACE) || self.at_pattern_lvalue();
+        self.lvalue_expr(path_start, true);
         match self.kind() {
             EQ => {
                 self.retype(mark, BLOCKING_ASSIGN);
                 self.wrap_lvalue(start);
                 self.bump();
-                if concatenation || self.at_any(&[HASH, AT, KW_repeat]) {
+                if aggregate || self.at_any(&[HASH, AT, KW_repeat]) {
                     self.delay_or_event_control(DelayBefore::Value);
                     self.expr();
                 } else {
@@ -4371,9 +4380,19 @@ impl<'s> Parser<'s> {
     /// nonblocking assignment, never the operator. A task called as a
     /// statement takes an attribute instance before its arguments in
     /// IEEE 1800 only (A.6.9, A.8.2 `tf_call`); IEEE 1364 has none there.
-    fn lvalue_expr(&mut self, path_start: PathStart) {
+    /// IEEE 1800 adds the streaming concatenation and the assignment
+    /// pattern, bare or after its type (A.8.5 `variable_lvalue` and
+    /// `net_lvalue`, A.6.7.1 `assignment_pattern_variable_lvalue` and
+    /// `assignment_pattern_net_lvalue`, §10.9). The members of a pattern
+    /// are read as the entries of any assignment pattern are, so one that
+    /// is not a target is told apart where the target is typed. `patterns`
+    /// says whether the left-hand side admits one: a `defparam` and a
+    /// genvar name an identifier alone.
+    fn lvalue_expr(&mut self, path_start: PathStart, patterns: bool) {
         if self.is_sv() && self.at_stream_concat() {
             self.stream_concat();
+        } else if patterns && self.at_pattern_lvalue() {
+            self.pattern_lvalue();
         } else if self.at(LBRACE) {
             self.concat(ConcatContext::Bare);
         } else {

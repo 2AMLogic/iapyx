@@ -4119,6 +4119,236 @@ fn explicitly_typed_assignment_pattern_errors_locate_the_type_or_value() {
     }
 }
 
+/// An assignment pattern on the left of an assignment deconstructs the
+/// value on the right, each member taking the element at its position
+/// (IEEE 1800-2017 §10.9, Annex A.6.7.1 `assignment_pattern_variable_lvalue`):
+/// a pattern after a type takes the elements of that type, and one without
+/// a type those of the right-hand side.
+#[test]
+fn pattern_targets_deconstruct_their_value_in_a_constant_function() {
+    for (write, expected) in [
+        ("a_t'{a, b} = c;", 34),
+        ("'{a, b} = c;", 34),
+        ("a_t'{b, a} = c;", 43),
+        ("'{b, a} = c;", 43),
+        // A value without a type of its own is read in the type written.
+        ("a_t'{a, b} = '{3, 4};", 34),
+        ("a_t'{b, a} = '{default: 4};", 44),
+        ("type(c)'{b, a} = c;", 43),
+        // The right-hand side is read before any member is written.
+        ("a = 3; b = 4; a_t'{b, a} = '{a, b};", 43),
+        ("a = 4; b = 3; a_t'{b, a} = a_t'{a, b};", 34),
+        // An element and a part select are targets as a name is.
+        ("'{r[1], r[0]} = c; a = r[0]; b = r[1];", 43),
+        ("'{a, b} = q;", 34),
+        ("'{a, b} = c; '{a, b} = a_t'{b, a};", 43),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "typedef int a_t[2];
+             function automatic int f();
+               int a, b;
+               int c[2] = '{{3, 4}};
+               int r[2];
+               int q[$] = '{{3, 4}};
+               {write}
+               return 10*a+b;
+             endfunction
+             localparam int P = f();"
+        ));
+        assert_eq!(eval_sv(&scope, "P").to_i128(), Some(expected), "{write}");
+    }
+}
+
+/// The elements a pattern target takes are those a positional pattern
+/// gives a value to (§10.9): the members of a struct, the elements of the
+/// first packed dimension from the left (§7.4.1), and the rows of an array
+/// for a pattern written as a member.
+#[test]
+fn pattern_targets_take_the_members_of_structs_and_of_packed_values() {
+    let scope = scope_of_sv(
+        "typedef struct { int x; byte y; } s_t;
+         typedef struct packed { logic [3:0] hi, lo; } pair_t;
+         typedef logic [1:0][3:0] rows_t;
+         typedef int a_t[2];
+         function automatic int members();
+           s_t s = '{7, 2};
+           int a; byte b;
+           '{a, b} = s;
+           return 10*a+b;
+         endfunction
+         function automatic int packed_members();
+           pair_t v = 8'ha3;
+           logic [3:0] x, y;
+           pair_t'{x, y} = v;
+           return 16*y+x;
+         endfunction
+         function automatic int packed_rows();
+           rows_t v = 8'ha3;
+           logic [3:0] x, y;
+           '{y, x} = v;
+           return 16*x+y;
+         endfunction
+         function automatic int nested();
+           int m[2][2] = '{'{1, 2}, '{3, 4}};
+           int a, b, c, d;
+           '{'{a, b}, a_t'{c, d}} = m;
+           return 1000*a + 100*b + 10*c + d;
+         endfunction
+         function automatic int written_members();
+           s_t s;
+           int c[2] = '{5, 6};
+           byte e[2] = '{1, 2};
+           '{s.x, s.x} = c;
+           '{s.y, s.y} = e;
+           return 10*s.x + s.y;
+         endfunction
+         localparam int M = members();
+         localparam int H = packed_members();
+         localparam int R = packed_rows();
+         localparam int N = nested();
+         localparam int W = written_members();",
+    );
+    for (name, expected) in [("M", 72), ("H", 0x3a), ("R", 0x3a), ("N", 1234), ("W", 62)] {
+        assert_eq!(eval_sv(&scope, name).to_i128(), Some(expected), "{name}");
+    }
+}
+
+/// §10.9 requires of a pattern target the positional notation, and of each
+/// member a bit-stream type that is assignment compatible with the element
+/// it takes and has as many bits. Each rule broken is an error at the
+/// member, the pattern or the value that breaks it.
+#[test]
+fn pattern_target_errors_locate_the_member_the_pattern_or_the_value() {
+    for (write, at, message) in [
+        ("'{} = c;", "'{}", "names none"),
+        ("a_t'{} = c;", "'{}", "names none"),
+        ("'{0: a, 1: b} = c;", "0: a", "positional notation"),
+        ("a_t'{default: a} = c;", "default: a", "positional notation"),
+        ("'{2{a}} = c;", "2{a}", "a replication names none"),
+        ("'{a} = c;", "'{a}", "names 1 target, and a value of type"),
+        ("a_t'{a, b, a} = c;", "'{a, b, a}", "names 3 targets"),
+        ("'{a, 3} = c;", "3", "`3` is not a variable"),
+        ("a_t'{a, a + 1} = c;", "a + 1", "`a + 1` is not a variable"),
+        ("'{a, f()} = c;", "f()", "is not a variable"),
+        ("'{a, k} = c;", "k", "cannot assign to const variable `k`"),
+        ("'{a, K} = c;", "K", "shall only assign its own variables"),
+        ("'{a, g} = c;", "g", "shall only assign its own variables"),
+        ("'{a, x} = c;", "x", "bit-stream type"),
+        ("a_t'{x, b} = c;", "x", "bit-stream type"),
+        ("'{a, e} = c;", "e", "the element it takes has type `int`"),
+        (
+            "'{a, b} = t;",
+            "b",
+            "the element it takes has type `string`",
+        ),
+        ("'{a, y} = c;", "y", "`y` has 8 bits"),
+        ("a_t'{y, b} = c;", "y", "of type `int`, has 32"),
+        ("'{w, b} = c;", "w", "`w` has 64 bits"),
+        ("a_t'{a, b} = 5;", "5", "the target has type"),
+        ("a_t'{a, b} = d;", "d", "the target has type"),
+        ("a_t'{a, b} = '{3, 4, 5};", "'{3, 4, 5}", "2 elements"),
+        ("pair_t'{n, n} = 16'h1234;", "16'h1234", "has 16 bits"),
+        ("'{a, b} = '{3, 4};", "'{3, 4}", "from the other side"),
+        ("'{a, b} = 5;", "'{a, b}", "has 32 elements"),
+        (
+            "'{a, b} = x;",
+            "'{a, b}",
+            "constructs an array or a structure",
+        ),
+        (
+            "missing_t'{a, b} = c;",
+            "missing_t",
+            "`missing_t` is not a name",
+        ),
+        ("'{r, '{b}} = m;", "'{b}", "names 1 target"),
+        ("'{a_t'{a, b}, '{y, b}} = m;", "y", "`y` has 8 bits"),
+        ("'{a, b} += c;", "'{a, b}", "takes `=` or `<=` alone"),
+        ("a_t'{a, b}++;", "a_t'{a, b}", "takes `=` or `<=` alone"),
+    ] {
+        // Each write is checked where it stands and in a branch not taken.
+        for guard in ["", "if (0) "] {
+            let body = format!(
+                "typedef int a_t[2];
+                 typedef struct packed {{ logic [3:0] hi, lo; }} pair_t;
+                 typedef struct {{ int x; string y; }} t_t;
+                 typedef enum {{ E0, E1 }} e_t;
+                 localparam int K = 1;
+                 int g;
+                 function automatic int f();
+                   int a, b;
+                   int c[2] = '{{3, 4}};
+                   const int k = 1;
+                   real x;
+                   e_t e;
+                   byte y;
+                   longint w;
+                   byte d[2];
+                   logic [3:0] n;
+                   t_t t;
+                   int m[2][2];
+                   int r[2];
+                   {guard}{write}
+                   return 10*a+b;
+                 endfunction
+                 localparam int P = f();"
+            );
+            let (actual, location) = one_diagnostic(&body);
+            assert!(actual.contains(message), "{guard}{write}: {actual}");
+            assert_eq!(location, at, "{guard}{write}: {actual}");
+        }
+    }
+}
+
+/// A dynamic array or a queue has its size only where the write runs
+/// (§7.5, §7.10): a pattern of another count is an error at the pattern
+/// then, and no error in a branch that does not run.
+#[test]
+fn a_pattern_target_counts_the_elements_of_a_queue_where_it_runs() {
+    let function = |guard: &str| {
+        format!(
+            "function automatic int f();
+               int a, b;
+               int q[$] = '{{3, 4, 5}};
+               {guard}'{{a, b}} = q;
+               return 10*a+b;
+             endfunction
+             localparam int P = f();"
+        )
+    };
+    let (message, location) = one_diagnostic(&function(""));
+    assert!(
+        message.contains("names 2 targets") && message.contains("another number of elements"),
+        "{message}"
+    );
+    assert_eq!(location, "'{a, b}");
+    let scope = scope_of_sv(&function("if (0) "));
+    assert_eq!(eval_sv(&scope, "P").to_i128(), Some(0));
+}
+
+/// A constant function has no nonblocking assignment (IEEE 1800-2017
+/// §13.4.3), whatever its target is.
+#[test]
+fn a_nonblocking_assignment_to_a_pattern_stays_refused_in_a_constant_function() {
+    for write in ["'{a, b} <= c;", "a_t'{a, b} <= c;", "if (0) '{a, b} <= c;"] {
+        let body = format!(
+            "typedef int a_t[2];
+             function automatic int f();
+               int a, b;
+               int c[2] = '{{3, 4}};
+               {write}
+               return 10*a+b;
+             endfunction
+             localparam int P = f();"
+        );
+        let (message, location) = one_diagnostic(&body);
+        assert!(
+            message.contains("a nonblocking assignment in a constant function"),
+            "{write}: {message}"
+        );
+        assert!(location.ends_with("<= c;"), "{write}: {location}");
+    }
+}
+
 /// A positional assignment pattern gives a constant of a fixed-size
 /// unpacked array type one value per element, in order from the left bound
 /// of the declared range whichever way it runs (IEEE 1800-2017 §10.9), and

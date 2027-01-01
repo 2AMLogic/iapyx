@@ -63,6 +63,7 @@ pub(crate) mod literal;
 pub(crate) mod methods;
 mod operators;
 pub(crate) use operators::is_unsized_literal;
+pub(crate) mod pattern_target;
 pub(crate) mod reductions;
 pub mod scope;
 pub(crate) mod system;

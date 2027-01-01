@@ -1267,6 +1267,9 @@ impl<'s> Parser<'s> {
             self.pos = self.index_after_attributes();
         }
         let start = match self.kind() {
+            // `int'{a, b} = c;` and `type(c)'{a, b} = c;` are statements,
+            // whose target is an assignment pattern of that type (A.8.5).
+            _ if self.at_pattern_type() => None,
             KW_input | KW_output | KW_inout | KW_ref if allow_ports => Some(Port),
             KW_const if allow_ports && self.nth(1) == KW_ref => Some(Port),
             KW_parameter | KW_localparam => Some(Parameter),
@@ -1810,7 +1813,11 @@ impl<'s> Parser<'s> {
     pub(super) fn for_assignment_list(&mut self, clause: ForClause) {
         loop {
             let before = self.raw();
-            if clause == ForClause::Step && !self.at_any(&[PLUS2, DASH2, LBRACE]) {
+            // A braced list and an assignment pattern are targets alone.
+            if clause == ForClause::Step
+                && !self.at_any(&[PLUS2, DASH2, LBRACE])
+                && !self.at_pattern_lvalue()
+            {
                 self.for_step_or_call();
             } else {
                 self.for_header_assignment(clause, Self::lvalue);
@@ -2041,7 +2048,34 @@ impl<'s> Parser<'s> {
         self.nth(end) == APOSTROPHE && self.nth(end + 1) == LBRACE
     }
 
+    /// Whether an assignment pattern opens here as the target of an
+    /// assignment: `'{` alone, or after the type that
+    /// `assignment_pattern_expression_type` admits (IEEE 1800-2017
+    /// A.6.7.1, A.8.5). IEEE 1364-2005 has no such target.
+    pub(super) fn at_pattern_lvalue(&self) -> bool {
+        self.is_sv() && (self.at_pattern_type() || self.at(APOSTROPHE) && self.nth(1) == LBRACE)
+    }
+
+    /// The assignment pattern of a left-hand side, with its type when one
+    /// is written. The pattern is the whole target: a member or a select
+    /// after it is no `variable_lvalue` (A.8.5), so none is read here.
+    pub(super) fn pattern_lvalue(&mut self) {
+        if self.at(APOSTROPHE) {
+            self.assign_pattern(false);
+        } else {
+            self.typed_pattern();
+        }
+    }
+
     fn typed_assign_pattern(&mut self) {
+        if let Some(mark) = self.typed_pattern() {
+            self.primary_suffixes(mark);
+        }
+    }
+
+    /// A type and the assignment pattern it is written before. Returns
+    /// where the node starts when the pattern closed on its `}`.
+    fn typed_pattern(&mut self) -> Option<usize> {
         let mark = self.start(TYPED_ASSIGN_PATTERN);
         if self.kind().is_integer_atom_type() {
             let ty = self.start(DATA_TYPE);
@@ -2052,9 +2086,7 @@ impl<'s> Parser<'s> {
         }
         let closed = self.assign_pattern(false);
         self.complete(mark);
-        if closed {
-            self.primary_suffixes(mark);
-        }
+        closed.then_some(mark)
     }
 
     /// `'{ element {, element} }`, an assignment pattern (§A.8.1, §5.10):

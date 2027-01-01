@@ -1419,10 +1419,15 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - a keyed pattern counts the values held by slots containing variable-size arrays against one limit of 1048576, including empty associative arrays and copies of whole values;
 - diagnostics locate invalid counts, indices or member names, repeated names, indices or defaults, and missing values, in a nested pattern as at the top of an initializer;
 - a pattern written as an actual argument of a call, as the default value of an omitted argument, or as an argument of a method, has the type of the formal argument it is passed to (§13.5), as an initializer has the type of what it initializes
+- an assignment pattern is the target of a blocking assignment of a function body, `'{a, b} = c;` or after its type, `T'{a, b} = c;` (§10.9, A.6.7.1, A.8.5). It uses the positional notation and names at least one member. Each member is a variable, an element, a member or a select of one, or a pattern of such, of a bit-stream type (§6.24.3) that is assignment compatible with the element it takes and has as many bits;
+- a pattern target after a type takes the elements of that type. The whole right-hand side is assigned to the type, a value with no type of its own, such as `'{3, 4}`, read in it, and an integral value has as many bits as a packed type. A pattern target without a type takes the elements of the right-hand side, which has a type of its own;
+- a constant function writes through a pattern target: the right-hand side is read once, before any member is written, so `T'{b, a} = '{a, b};` swaps the two (§10.4.1), and each member then takes the element at its position, in order. The elements of a dynamic array or of a queue are counted where the write runs;
+- each rule a pattern target breaks is an error at the member, the pattern or the value that breaks it, in a statement that does not run too, and an assignment operator or an increment on a pattern target is an error at the pattern. A nonblocking assignment stays refused in a constant function (§13.4.3)
 
 **What is not done**
 
 - a pattern for a `union` and an unprefixed pattern with `no type from its context`
+- a `concatenation as a target` written as a member of a pattern target
 
 **Implemented by**
 
@@ -1448,9 +1453,25 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `assembled`
 - `argument_typed`
 - `bind_arguments`
+- `check_pattern_target`
+- `pattern_target_source`
+- `pattern_target_elements`
+- `pattern_target_member`
+- `pattern_elements`
+- `assign_to_pattern`
+- `store_elements`
 
 **Tests**
 
+- `tests/typing_sv.rs::pattern_targets_deconstruct_their_value_in_a_constant_function`
+- `tests/typing_sv.rs::pattern_targets_take_the_members_of_structs_and_of_packed_values`
+- `tests/typing_sv.rs::pattern_target_errors_locate_the_member_the_pattern_or_the_value`
+- `tests/typing_sv.rs::a_pattern_target_counts_the_elements_of_a_queue_where_it_runs`
+- `tests/typing_sv.rs::a_nonblocking_assignment_to_a_pattern_stays_refused_in_a_constant_function`
+- `tests/typing_differential.rs::typed_pattern_targets_match_verilator_at_runtime`
+- `tests/typing_differential.rs::verilator_parts_from_the_standard_on_a_pattern_target`
+- `tests/typing_differential.rs::verilator_parses_no_pattern_target_of_a_continuous_assignment`
+- `tests/typing_differential.rs::iverilog_reads_no_pattern_target`
 - `tests/typing_differential.rs::keyed_dynamic_patterns_against_the_pinned_references`
 - `tests/typing_differential.rs::defaults_through_variable_size_dimensions_against_the_pinned_references`
 - `tests/typing_differential.rs::packed_struct_array_defaults_are_matched_member_by_member`
@@ -3502,6 +3523,31 @@ still checks the assignment to the result and the operands of its operators
 without executing the entries (§13.4.3). Both iapyx and Verilator reject
 `if (0) return type(r)'{1, 2};` and `if (0) return 2 + type(r)'{1, 2};`
 for an `int` result and `int r[2]`.
+
+### An assignment pattern as the target of an assignment
+
+IEEE 1800-2017 §10.9 and Annex A.8.5 make an assignment pattern a
+`variable_lvalue` and a `net_lvalue`, alone or after its type (A.6.7.1
+`assignment_pattern_variable_lvalue`, `assignment_pattern_net_lvalue`).
+Measured on 2027-01-01 with Icarus Verilog 13.0 (`iverilog -g2012`) and
+Verilator 5.054 (`verilator --binary -Wno-fatal`, and `--lint-only` for
+what it refuses), with `typedef int a_t[2]; int a, b; int c[2] = '{3, 4};`:
+
+| Write | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Why |
+|---|---|---|---|---|
+| `'{a, b} = c;` in a process or a function | syntax error | `Unsupported/Illegal: Assignment pattern member not underneath a supported construct: ASSIGN` | a constant function gives `a` 3 and `b` 4, `10*a+b` is 34, and 43 for `'{b, a}` | §10.9 lets a pattern be one side of an assignment whose other side has a type of its own. Neither reference reads it, so the regression checks the values §10.9 gives |
+| `a_t'{a, b} = c;` and `a_t'{b, a} = c;` | syntax error | prints `3 4`; functions called at run time return 34 and 43 | 34 and 43 | as Verilator 5.054 |
+| `a_t'{a, b} = '{3, 4};` | syntax error | 34 | 34 | the value has no type of its own and is read in the type written (§10.9) |
+| `a = 3; b = 4; a_t'{b, a} = '{a, b};` | syntax error | 33: `b` takes `a`, then `a` takes the `b` just written | 43: the two are swapped | the right-hand side is a value before the assignment writes (§10.4.1), and §10.9 gives the pattern expression on the right the value a variable initialized with it would hold |
+| `a_t'{a, y} = c;` with `byte y` | syntax error | reads it, with the warning `WIDTHEXPAND` at `y` | an error at `y`: it has 8 bits and the element it takes has 32 | §10.9 requires of each member as many bits as the element it takes has |
+| `a_t'{a, b} <= c;` | syntax error | prints `3 4` | parsed; a constant function has no nonblocking assignment (§13.4.3), and elaboration reports the target as not elaborated yet | |
+| `assign a_t'{a, b} = c;` and `assign '{a, b} = c;` for nets, `typedef logic [31:0] a_t [2]; wire [31:0] a, b; wire [31:0] c[2];` | syntax error | syntax error at the type, and at `'{` | parsed; elaboration reports the target as not elaborated yet | A.8.5 gives `net_lvalue` the pattern |
+
+The typing layer checks the rules of §10.9 where it types the statements
+of a function body. Elaboration does not lower a pattern target yet: in a
+process and in a continuous assignment it reports the target where it
+stands ([elaboration coverage](elaboration-coverage.md)), so no write is
+dropped and none is read as a concatenation of bits.
 
 ### A pattern for a packed value
 

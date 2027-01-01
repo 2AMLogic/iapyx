@@ -1674,7 +1674,7 @@ impl Evaluator<'_> {
 
     /// The error of an assignment pattern for a value of type `ty`, which
     /// is neither an array nor a structure (IEEE 1800-2017 §10.9).
-    fn no_pattern_parts(&mut self, range: TextRange, ty: &DataType) -> Evaluated {
+    pub(super) fn no_pattern_parts(&mut self, range: TextRange, ty: &DataType) -> Evaluated {
         self.error(
             range,
             format!(
@@ -3373,7 +3373,7 @@ fn assembled(target: &DataType, values: Option<Vec<Value>>) -> Option<Value> {
 /// first range of a vector or of a packed array, or the implicit range of an
 /// integer atom type, whose elements are one bit of the atom's state. `None`
 /// for a scalar of one bit, which has no element.
-fn packed_dimension(ty: &DataType) -> Option<(Range, DataType)> {
+pub(super) fn packed_dimension(ty: &DataType) -> Option<(Range, DataType)> {
     match ty {
         DataType::Vector(vector) => match vector.dims.first() {
             Some(range) => Some((*range, vector.row())),

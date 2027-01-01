@@ -44,6 +44,7 @@ use crate::typing::methods::{
     EnumMethod, Method, MethodCall,
 };
 use crate::typing::operators::Operand;
+use crate::typing::pattern_target::{self, PatternTarget};
 use crate::typing::reductions::{children_in_scope, Reduction};
 use crate::typing::scope::{identifier_key, Binding, ConstantName, FunctionScope, Resolver};
 use crate::typing::system::{constant_function, queries_type};
@@ -1096,10 +1097,6 @@ impl<'a> Evaluator<'a> {
         if ast::PathExpr::cast(target.clone()).is_some_and(|path| !self.check_writable(&path)) {
             return;
         }
-        let ty = self.type_of(&target);
-        if ty == DataType::Error {
-            return;
-        }
         let operator = node
             .children_with_tokens()
             .find_map(|child| match child.kind() {
@@ -1108,6 +1105,21 @@ impl<'a> Evaluator<'a> {
                 kind => kind.compound_assignment_operator(),
             });
         let value = ast::BlockingAssign::cast(node.clone()).and_then(|assign| assign.value());
+        // A pattern deconstructs the value (§10.9), and has no type for an
+        // operator to read.
+        if let Some(pattern) = PatternTarget::cast(&target) {
+            if operator.is_some() {
+                self.diags
+                    .error(pattern.range(), pattern_target::OPERATOR_ON_PATTERN);
+            } else {
+                self.check_pattern_target(&pattern, value.as_ref());
+            }
+            return;
+        }
+        let ty = self.type_of(&target);
+        if ty == DataType::Error {
+            return;
+        }
         match (operator, value) {
             (Some(operator), Some(value)) => {
                 let rhs = SyntaxElement::Node(value);
@@ -4384,6 +4396,15 @@ impl Frame<'_> {
                 "the assignment has no left-hand side",
             );
         };
+        if let Some(pattern) = PatternTarget::cast(&expression) {
+            // An assignment writes a pattern member by member, in
+            // `assign_to_pattern`; only an operator asks for one variable.
+            return report(
+                evaluator,
+                pattern.range(),
+                pattern_target::OPERATOR_ON_PATTERN,
+            );
+        }
         let Some(path) = ast::PathExpr::cast(expression.clone()) else {
             evaluator.diags.unsupported(
                 expression.text_range(),
@@ -4392,6 +4413,75 @@ impl Frame<'_> {
             return Err(());
         };
         self.variable_of(evaluator, &path)
+    }
+
+    /// An assignment to an assignment pattern (IEEE 1800-2017 §10.9): the
+    /// right-hand side is read once, in the type the pattern deconstructs,
+    /// before any member is written, so `T'{b, a} = '{a, b};` swaps the
+    /// two. Each member then takes the element at its position, in order,
+    /// its own selects read where it is written.
+    fn assign_to_pattern(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        pattern: &PatternTarget,
+        value: &SyntaxNode,
+    ) -> Ran {
+        let write = self
+            .read(evaluator, |inner| {
+                inner.check_pattern_target(pattern, Some(value))
+            })
+            .ok_or(())?;
+        let new = self.value_of(evaluator, value, Some(&write.source))?;
+        self.store_elements(
+            evaluator,
+            &write.members,
+            &write.source,
+            &new,
+            pattern.range(),
+        )
+    }
+
+    /// Writes each element of `value`, of type `source`, to the member of a
+    /// pattern target at its position.
+    fn store_elements(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        members: &[pattern_target::Member],
+        source: &DataType,
+        value: &Value,
+        at: TextRange,
+    ) -> Ran {
+        let count = members.len();
+        let Some(elements) = pattern_target::pattern_elements(source, value, count) else {
+            return report(
+                evaluator,
+                at,
+                format!(
+                    "the assignment pattern names {count} target{}, and the value of type \
+                     `{source}` assigned to it holds another number of elements",
+                    if count == 1 { "" } else { "s" },
+                ),
+            );
+        };
+        for (member, element) in members.iter().zip(elements) {
+            match member {
+                pattern_target::Member::Pattern(inner, ty) => {
+                    let element = element.convert_to(ty);
+                    self.store_elements(evaluator, inner, ty, &element, at)?;
+                }
+                pattern_target::Member::Variable(path) => {
+                    let (name, steps) = self.variable_of(evaluator, path)?;
+                    let (ty, target) = self.read(evaluator, |inner| {
+                        self.selection_path(inner, &name, &steps, true)
+                    })?;
+                    if target.reaches() {
+                        let range = path.syntax().text_range();
+                        self.store(evaluator, &name, &target, element.convert_to(&ty), range)?;
+                    }
+                }
+            }
+        }
+        Ok(Flow::Next)
     }
 
     /// Whether the frame's name `name` is a variable the function assigns:
@@ -4457,12 +4547,17 @@ impl Frame<'_> {
                 "a timing control on an assignment in a constant function",
             );
         }
-        let (name, steps) = self.target(evaluator, &lvalue)?;
         let operator = assignment
             .syntax()
             .children_with_tokens()
             .filter_map(|element| element.into_token())
             .find_map(|token| token.kind().compound_assignment_operator());
+        if operator.is_none() {
+            if let Some(pattern) = PatternTarget::of_lvalue(lvalue.syntax()) {
+                return self.assign_to_pattern(evaluator, &pattern, &value);
+            }
+        }
+        let (name, steps) = self.target(evaluator, &lvalue)?;
         let (ty, mut path) = self.read(evaluator, |inner| {
             self.selection_path(inner, &name, &steps, operator.is_none())
         })?;

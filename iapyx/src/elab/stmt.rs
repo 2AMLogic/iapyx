@@ -1738,7 +1738,10 @@ impl Elaborator<'_> {
     /// The left side of an assignment, read for its value.
     fn lvalue_value(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
         match self.lvalue_node(node) {
-            Some(target) => self.lvalue(ctx, &target, false),
+            Some(target) => match self.pattern_target(&target) {
+                Some(unread) => unread,
+                None => self.lvalue(ctx, &target, false),
+            },
             None => self.unread_expr(self.loc(node)),
         }
     }

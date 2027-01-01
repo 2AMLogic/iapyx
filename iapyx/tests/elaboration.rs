@@ -31058,6 +31058,114 @@ fn streaming_slice_size_cannot_skip_a_nonconstant_read() {
     }
 }
 
+/// An assignment pattern as the target of an assignment, bare or after its
+/// type (IEEE 1800-2017 §10.9, Annex A.8.5), deconstructs the value into
+/// its members, which the design does not hold yet. Each write is reported
+/// once, as a pattern target, at the pattern: it is not dropped, and
+/// neither the braces nor the type before them are read as something else,
+/// a concatenation of bits or the call of a task.
+#[test]
+fn a_pattern_target_is_reported_where_it_stands_and_never_dropped() {
+    let variables = "typedef int a_t[2]; int a, b; int c[2];";
+    let nets = "typedef logic [31:0] a_t [2]; wire [31:0] a, b; wire [31:0] c[2];";
+    for (declarations, write, target) in [
+        (variables, "initial '{a, b} = c;", "'{a, b}"),
+        (variables, "initial a_t'{a, b} = c;", "a_t'{a, b}"),
+        (variables, "initial '{a, b} <= c;", "'{a, b}"),
+        (variables, "initial a_t'{a, b} <= c;", "a_t'{a, b}"),
+        (variables, "initial begin a_t'{b, a} = c; end", "a_t'{b, a}"),
+        (variables, "always @(c[0]) '{b, a} = c;", "'{b, a}"),
+        (variables, "initial force a_t'{a, b} = c;", "a_t'{a, b}"),
+        (nets, "assign a_t'{a, b} = c;", "a_t'{a, b}"),
+        (nets, "assign '{a, b} = c;", "'{a, b}"),
+    ] {
+        let text = format!("module top;\n  {declarations}\n  {write}\nendmodule\n");
+        let found = systemverilog(&text);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{write}: {}", found.render())
+        };
+        assert_eq!(diagnostic.code, Code::Unsupported, "{write}");
+        assert_eq!(diagnostic.section, Some(Section::SvExpressions), "{write}");
+        assert!(
+            diagnostic
+                .message
+                .starts_with("an assignment pattern as the target of an assignment "),
+            "{write}: {}",
+            diagnostic.message
+        );
+        let loc = diagnostic.loc.unwrap();
+        assert_eq!(
+            &text[loc.start as usize..loc.end as usize],
+            target,
+            "{write}"
+        );
+        for misread in ["concatenation", "packed", "call", "task", "undeclared"] {
+            assert!(
+                !found.render().contains(misread),
+                "{write}: {}",
+                found.render()
+            );
+        }
+    }
+    // The statements of a function a process calls are lowered as those of
+    // the process are, and the two targets of one body are two reports.
+    let text = "module top;\n  typedef int a_t[2];\n  int v;\n  function automatic int f(input int n);\n    \
+                int a, b;\n    int c[2];\n    c[0] = n;\n    c[1] = n + 1;\n    a_t'{a, b} = c;\n    \
+                '{b, a} = c;\n    return 10*a+b;\n  endfunction\n  initial v = f(v);\nendmodule\n";
+    let found = systemverilog(text);
+    let reported: Vec<&str> = found
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
+            let loc = diagnostic.loc.unwrap();
+            &text[loc.start as usize..loc.end as usize]
+        })
+        .collect();
+    assert_eq!(reported, ["a_t'{a, b}", "'{b, a}"], "{}", found.render());
+}
+
+/// A constant function deconstructs a value through a pattern target in
+/// the typing layer (IEEE 1800-2017 §10.9, §13.4.3), so a parameter takes
+/// the value the function returns: 34 for the targets in the order of the
+/// elements and 43 for them reversed, with the type written or without.
+#[test]
+fn a_constant_function_writes_through_a_pattern_target() {
+    for (write, expected) in [
+        ("a_t'{a, b} = c;", 34),
+        ("'{a, b} = c;", 34),
+        ("a_t'{b, a} = c;", 43),
+        ("'{b, a} = c;", 43),
+        ("a_t'{a, b} = '{3, 4};", 34),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  typedef int a_t[2];\n  function automatic int f();\n    int a, b;\n    \
+             int c[2] = '{{3, 4}};\n    {write}\n    return 10*a+b;\n  endfunction\n  \
+             localparam int P = f();\nendmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{write}: {}", found.render());
+        assert_eq!(
+            parameter_value(&found, "top.P"),
+            int_const(expected),
+            "{write}"
+        );
+    }
+    // What §10.9 refuses is an error of the design at the member.
+    let text =
+        "module top;\n  typedef int a_t[2];\n  function automatic int f();\n    int a;\n    \
+                byte b;\n    int c[2] = '{3, 4};\n    if (0) a_t'{a, b} = c;\n    return a;\n  \
+                endfunction\n  localparam int P = f();\nendmodule\n";
+    let found = systemverilog(text);
+    let reported = problems(&found, Severity::Error);
+    let [diagnostic] = reported.as_slice() else {
+        panic!("{}", found.render())
+    };
+    assert!(
+        diagnostic.starts_with("top.sv:7:20: `b` has 8 bits"),
+        "{diagnostic}"
+    );
+}
+
 /// A `matches` expression (IEEE 1800-2017 §11.4.13), an assignment pattern
 /// (§10.9) and `type(...)` as a value (§6.23) are refused by the typing
 /// layer's evaluator, in its words, wherever elaboration reads a constant

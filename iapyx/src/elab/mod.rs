@@ -2044,6 +2044,25 @@ impl Elaborator<'_> {
         self.builder.add_type(Type::of(element))
     }
 
+    /// An assignment pattern written as the target of an assignment, bare
+    /// or after its type (IEEE 1800-2017 §10.9, Annex A.8.5): the pattern
+    /// deconstructs the value into its members, which the design does not
+    /// hold yet. It is reported where it stands, as a target, so that the
+    /// write is neither dropped nor read as a concatenation of bits or as
+    /// the call its type would be alone. `None` for any other target.
+    pub(crate) fn pattern_target(&mut self, node: &SyntaxNode) -> Option<ExprId> {
+        if !matches!(node.kind(), ASSIGN_PATTERN | TYPED_ASSIGN_PATTERN) {
+            return None;
+        }
+        let loc = self.loc(node);
+        self.unsupported(
+            Section::SvExpressions,
+            loc,
+            "an assignment pattern as the target of an assignment",
+        );
+        Some(self.unread_expr(loc))
+    }
+
     /// The expression on the left of an assignment or in a port
     /// connection. A simple name nothing declares there is an implicit
     /// net, but for the name of a system task or function, which is a call.
@@ -2073,6 +2092,9 @@ impl Elaborator<'_> {
         node: &SyntaxNode,
         implicit: bool,
     ) -> ExprId {
+        if let Some(unread) = self.pattern_target(node) {
+            return unread;
+        }
         let expr = self.lvalue(ctx, node, implicit);
         self.check_writable_target(expr);
         self.check_target_selects(expr);

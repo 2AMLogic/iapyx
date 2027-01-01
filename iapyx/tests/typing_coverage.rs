@@ -122,6 +122,12 @@ const PROBES: &[Probe] = &[
         source: "localparam P = '{1, 2};",
     },
     Probe {
+        section: "§10.9",
+        construct: "concatenation as a target",
+        source: "function automatic int f(); shortint a, b; int d; int c[2] = '{1, 2}; \
+                 '{{a, b}, d} = c; return d; endfunction localparam P = f();",
+    },
+    Probe {
         section: "§7.5, §7.8, §7.10",
         construct: "a slice on the left-hand side",
         source: "function automatic int f(); int q[$] = '{3, 7, 9}; q[1:3] = '{7, 8, 9}; return 1; endfunction \
