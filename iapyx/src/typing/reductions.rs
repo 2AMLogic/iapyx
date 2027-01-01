@@ -14,6 +14,13 @@
 //! inside the `with` clause alone, and `index` of it for the index of that
 //! element. It is a name above the scope of the call ([`LocalNames`]), so a
 //! clause inside a clause hides or reads the iterator around it.
+//!
+//! The iterator holds a copy of its element ([`IteratorElement`](crate::typing::IteratorElement)). A pop of
+//! a queue or a key iterator of an associative array written in the clause
+//! writes the copy: what the clause reads after it sees the write, the next
+//! element starts from its own value, and the array is as it was. §7.12
+//! says that such a side effect may give unpredictable results and names
+//! none, and the copy is what the pinned Verilator gives.
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, TextRange};
@@ -411,12 +418,20 @@ impl Evaluator<'_> {
         })
     }
 
-    /// A method writes through the first name of its target path. An
-    /// iterator in a selector, as in `q[item].pop_front()`, is only read.
-    pub(super) fn writes_iterator(&self, target: &ast::PathExpr) -> bool {
-        target
+    /// Whether `target` starts with the `index` of an iterator, `v.index`,
+    /// which is a value and no variable for a method to write (IEEE
+    /// 1800-2017 §7.12.4). The iterator itself is one: it holds a copy of
+    /// its element ([`IteratorElement`](crate::typing::IteratorElement)).
+    pub(super) fn names_iterator_index(&self, target: &ast::PathExpr) -> bool {
+        let iterates = target
             .name()
-            .is_some_and(|name| self.scope.iterator_index(name).is_some())
+            .is_some_and(|name| self.scope.iterator_index(name).is_some());
+        let first = value_selections(target.syntax(), 1).next();
+        iterates
+            && first.and_then(Result::ok).is_some_and(|member| {
+                member.kind() == SyntaxKind::PATH_NAME
+                    && member.first_token_text().map(identifier_key) == Some("index")
+            })
     }
 
     fn no_iterator_index(&mut self, at: TextRange) -> Evaluated {
@@ -557,11 +572,16 @@ impl Evaluator<'_> {
             .and_then(|value| value.convert_to(&int).to_i128());
         match dimension {
             Some(1) => Ok(()),
-            Some(later) if later > 1 && later <= dimensions as i128 => Err(self.unsupported(
+            // The clause steps through the first dimension alone, so the
+            // element has no index in a later one: the iterator of a clause
+            // on the element gives it, as in the example of §7.12.3.
+            Some(later) if later > 1 && later <= dimensions as i128 => Err(self.error(
                 at,
                 format!(
-                    "the `index` of an iterator in dimension {later}, where the iterator stands \
-                     for an element of the first"
+                    "the `index` of an iterator gives the index of its element in the first \
+                     dimension, the one the iterator steps through, and not in dimension \
+                     {later}: the iterator of a `with` clause on the element gives that one \
+                     (IEEE 1800-2017 §7.12.4)"
                 ),
             )),
             _ => Err(self.error(

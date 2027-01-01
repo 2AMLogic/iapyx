@@ -78,7 +78,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 | 1800-2017 | §7.5, §7.8, §7.10 | done |
 | 1800-2017 | §7.5, §7.8, §7.10 | partial |
 | 1800-2017 | §7.8, §7.9 | done |
-| 1800-2017 | §7.12.3, §7.12.4 | partial |
+| 1800-2017 | §7.12.3, §7.12.4 | done |
 | 1800-2017 | §10.9 | partial |
 | 1800-2017 | §20.7 | done |
 | 1800-2017 | §21.3.3 | done |
@@ -1306,14 +1306,13 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - an associative array gives each entry it stores once, in the order of the keys, and never the value of its `default`;
 - the iterator, `item` or the one identifier that is the argument, is a name of the `with` clause alone, hides a name of the scope there, and is an element of the first dimension, so a clause inside a clause reduces an array of arrays (§7.12);
 - `index` and `index(1)` of the iterator is the declared index of the element of a fixed-size array, the position in a dynamic array or a queue, each an `int`, and the key of an entry in the index type (§7.12.4), and the iterator of an array with the wildcard index type `*` has none, an error at `index` (§7.8.1);
+- the iterator steps through the first dimension alone, so `index(N)` for a later dimension of the array is an error at `N`, in a parameter initializer and in a statement that runs or does not, and the iterator of a `with` clause on the element gives that index, as in the `m.sum with (item.sum with (item))` of §7.12.3;
+- the iterator holds a copy of its element, which a method called in the clause of a constant function writes: `pop_front` and `pop_back` of a queue the iterator is, or holds in a member or an element, with or without their parentheses, and `first`, `last`, `next` and `prev` of an associative array with the iterator, or a member or an element of it, as the variable that takes the key (§7.9.4 to §7.9.8, §7.10.2). What the clause reads after the write sees it, each element starts with its own value, and the array is as it was. §7.12 says that a side effect of the `with` expression may give unpredictable results and names none, so the copy is a choice the standard leaves open, and it is what Verilator 5.054 gives;
+- the `index` of an iterator is a value and no variable, so `a.first(item.index)` is an error at the argument, as it is for `last`, `next` and `prev`;
 - the operation shall be defined for what it combines: an integral value for each, a real for `sum` and `product` alone (§11.4.8), and another type is an error at the method name, or at the expression of the clause;
 - an array that holds no element gives 0 in the type of the result, which the standard does not say and Verilator 5.054 gives too;
 - more arguments than the one iterator, an iterator that is no identifier and an argument without a `with` clause are errors where they are written, in a statement that runs and in one that does not;
 - the value may be done without in a constant function, `a.sum();` and `void'(a.sum());` (§13.4.1).
-
-**What is not done**
-
-- an iterator index in `a dimension after the first` of an array of several unpacked dimensions, `a pop of an element` through the iterator and `a key iterator that writes the iterator` ([#1439](https://github.com/2AMLogic/iapyx/issues/1439))
 
 **Implemented by**
 
@@ -1322,6 +1321,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `projected`
 - `index_of_iterator`
 - `iterator_dimension`
+- `names_iterator_index`
+- `through_iterator`
 - `children_in_scope`
 - `visit_iterator`
 - `value_method_statement`
@@ -1344,7 +1345,12 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::a_reduction_reads_the_index_type_in_a_type_reference`
 - `tests/typing_sv.rs::reductions_of_unknown_bits_of_reals_of_structs_and_of_no_element`
 - `tests/typing_sv.rs::a_reduction_reports_what_breaks_a_rule_where_it_is_written`
+- `tests/typing_sv.rs::a_method_writes_the_copy_the_iterator_of_a_reduction_holds`
+- `tests/typing_sv.rs::a_write_through_the_iterator_of_a_reduction_is_read_by_elaboration`
 - `tests/typing_differential.rs::reductions_of_unpacked_arrays_match_verilator_at_runtime`
+- `tests/typing_differential.rs::writes_through_the_iterator_of_a_reduction_match_verilator_at_runtime`
+- `tests/typing_differential.rs::verilator_parts_from_this_crate_on_a_write_through_an_iterator`
+- `tests/typing_differential.rs::iverilog_reads_no_write_through_an_iterator`
 - `tests/typing_differential.rs::verilator_parts_from_the_standard_on_a_reduction`
 - `tests/typing_differential.rs::verilator_refuses_a_malformed_reduction_in_a_statement_that_does_not_run`
 - `tests/typing_differential.rs::iverilog_has_no_reduction_method`
@@ -2083,7 +2089,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 ## Totals
 
-59 rows: 50 done, 6 partial, 3 not started.
+59 rows: 51 done, 5 partial, 3 not started.
 
 ## Reference disagreements
 
@@ -5192,6 +5198,33 @@ has the index type of `A` (§6.23, §7.12.4). A constant function can also
 use the iterator to select a queue to update. In
 `a.sum with (q[item].pop_front())` the pop changes `q[item]`.
 
+A method of the clause can write the iterator itself. §7.12 calls the
+iterator a variable that designates the element, and says that a side
+effect of the `with` expression may give unpredictable results: it makes
+the write legal and fixes neither its value nor what it does to the array.
+This crate gives the iterator a copy of each element, as Verilator 5.054
+does. For `int q[2][$] = '{'{1, 2}, '{3, 4}}`,
+`q.sum with (item.pop_front() * 10 + item.size())` is 42: the `size` after
+the pop sees one element, and both queues still hold two afterwards. For
+the keys 3, 6 and 9 of `a`, `ks.sum with (a.next(item) * 100 + item)` is
+215 for `int ks[2] = '{3, 6}` and leaves `ks` as it was. The same holds for
+`pop_back`, `first`, `last` and `prev`, for a named iterator, for a queue
+or a key that is a member of a struct element (`item.q.pop_front()`,
+`a.next(item.k)`), and for the elements of a constant. A variable of the
+function with the iterator's name is hidden in the clause and never
+written. The copy lives in `IteratorElement` in
+[`scope.rs`](../iapyx/src/typing/scope.rs), and `Frame::through_iterator`
+holds it as a variable of the function while the method writes it. Outside
+a constant function a pop and a key iterator are unsupported for every
+receiver, the iterator included.
+
+`index(N)` counts the unpacked dimensions as §20.7 does, and §7.12.4 gives
+no rule for a dimension the iterator has not stepped through. The iterator
+stands for an element of the first dimension, so `v.index(2)` of a
+two-dimensional array is an error at `2`, and a clause on the element,
+whose own iterator has that index, reads it:
+`A.sum(r) with (r.sum(c) with (10 * r.index + c.index))`.
+
 An iterator declared in an enum initializer has its own scope, even when
 the enum has already declared other members (§6.19). The iterator is a
 value, so `item.index()` reads its index and `item::index()` is an error
@@ -5218,7 +5251,12 @@ Icarus Verilog has none of the methods: `a.sum()` is `has no method
 `a.or()`, `a.xor()` and a `with` clause are syntax errors
 (`tests/typing_differential.rs::iverilog_has_no_reduction_method`).
 `reductions_of_unpacked_arrays_match_verilator_at_runtime` compares 189
-calls with Verilator at run time and finds no mismatch.
+calls with Verilator at run time and finds no mismatch, and
+`writes_through_the_iterator_of_a_reduction_match_verilator_at_runtime`
+compares 18 calls that pop a queue or write a key through the iterator and
+finds none. Icarus Verilog 13.0 answers a pop, a key iterator and an
+`index(2)` in a `with` clause with `syntax error`, as it does any clause
+(`iverilog_reads_no_write_through_an_iterator`).
 
 | Construct | Verilator 5.054 | This crate | Clause |
 |---|---|---|---|
@@ -5229,7 +5267,12 @@ calls with Verilator at run time and finds no mismatch.
 | `a.sum(v) with (v.index)` of `int a[*]` | builds, and the model aborts when it runs | an error at `index` | §7.8.1: the keys have no one type |
 | `a.sum(v)` without a `with` clause, `v` a declared variable | `The 1 arguments passed to .sum method does not match its requiring 0 arguments` | an error at `v` | §7.12: the argument names the iterator of a clause |
 | `a.sum(1, 2)`; `a.sum(2) with (item)`; `a.sum()` of an array of unpacked structs | refuses each | an error at the call, at `2` and at `sum` | §7.12, §7.12.3 |
-| `a.sum(v) with (v.index(1))` | unsupported | the index | §7.12.4: the dimension is 1 where none is written |
+| `a.sum(v) with (v.index(1))` | `Unknown built-in array method 'index'` | the index | §7.12.4: the dimension is 1 where none is written |
+| `A.sum(v) with (v.index(2))` of `int A[5:4][1:0]` | `Unknown built-in array method 'index'`, as for `index(1)` | an error at `2` | §7.12.4: the iterator steps through the first dimension alone |
+| `ks.sum with (a.next(item) * 100 + item)` of `int ks[2] = '{5, 7}` and the keys 3, 6 and 9 | 12: `next` gives 0 for a key the array does not hold and leaves the iterator | 215 | §7.9.6: `next` finds the smallest key after the one given |
+| `q.sum with (q[item.index].pop_front())` of `int q[2][$] = '{'{1, 2}, '{3, 4}}` | 3, both pops of `q[0]`; 4 for a queue or a dynamic array of the same queues | 4, one pop of each queue | §7.12.4: `index` gives the index of the element |
+| `kb.sum with (w.first(item) * 100 + item)` of `byte kb[2]` and `int w[int] = '{300: 1}` | `Unsupported: Non-variable on LHS of built-in method 'first'` | -112: each copy takes 44 and the method gives -1 | §7.9.8: a key wider than the argument is truncated |
+| `ks.sum with (a.first(item.index))` | reads it | an error at `item.index` | §7.9.4, §7.12.4: the argument is a variable that takes the key, and the index is a value |
 | The five of an array that holds no element | 0 | 0 in the type of the result | none: the standard names no value |
 | `localparam W = A.sum with (int'(item));` | refuses it as no constant, and evaluates it at run time | 17 for `bit [3:0] A[2] = '{4'd15, 4'd2}` | §11.2.1, §13.4.3 |
 

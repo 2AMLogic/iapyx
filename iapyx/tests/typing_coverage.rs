@@ -150,24 +150,6 @@ const PROBES: &[Probe] = &[
                  endfunction localparam P = f();",
     },
     Probe {
-        section: "§7.12.3, §7.12.4",
-        construct: "a dimension after the first",
-        source: "localparam int A[2][2] = '{'{1, 2}, '{3, 4}}; \
-                 localparam P = A.sum(v) with (v.index(2));",
-    },
-    Probe {
-        section: "§7.12.3, §7.12.4",
-        construct: "a pop of an element",
-        source: "function automatic int f(); int q[2][$]; \
-                 return q.sum with (item.pop_front()); endfunction localparam P = f();",
-    },
-    Probe {
-        section: "§7.12.3, §7.12.4",
-        construct: "a key iterator that writes the iterator",
-        source: "function automatic int f(); int ks[2]; int a[int]; \
-                 return ks.sum with (a.first(item)); endfunction localparam P = f();",
-    },
-    Probe {
         section: "§11.4.14",
         construct: "dynamically sized bit-stream operand",
         source: "localparam string S = \"ab\"; localparam P = $bits({<< byte {S}});",

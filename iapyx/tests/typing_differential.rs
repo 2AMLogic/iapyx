@@ -8599,6 +8599,375 @@ fn verilator_parts_from_the_standard_on_a_reduction() {
     assert_eq!(output.lines().next().map(str::trim), Some("-3 4294967293"));
 }
 
+/// A method that writes through the iterator of a reduction in a constant
+/// function (IEEE 1800-2017 §7.12): a pop of a queue the iterator is, with
+/// and without its parentheses, of a named iterator and of a queue that is
+/// a member of a struct element, and `first`, `last`, `next` and `prev`
+/// with the iterator, a named one and a member of a struct element as the
+/// variable that takes the key. §7.12 says that a side effect of the `with`
+/// expression may give unpredictable results and names none. Verilator
+/// 5.054 gives the iterator a copy of each element, and so does this crate:
+/// what the clause reads after the write sees it, and the array is as it
+/// was, which each function reads back after the reduction. The keys given
+/// to `next` and `prev` are ones the array holds, and the iterator that
+/// selects a queue to pop steps through a queue and a dynamic array: where
+/// Verilator parts from this crate is in
+/// `verilator_parts_from_this_crate_on_a_write_through_an_iterator`. Icarus
+/// Verilog 13.0 reads no `with` clause (`iverilog_has_no_reduction_method`).
+#[test]
+fn writes_through_the_iterator_of_a_reduction_match_verilator_at_runtime() {
+    if !have_reference(
+        "verilator",
+        "compare the writes through the iterator of a reduction",
+    ) {
+        return;
+    }
+    let queues = "int q[2][$]; q[0] = '{1, 2}; q[1] = '{3, 4};";
+    let kept = "* 100 + q[0].size() * 10 + q[1].size()";
+    let keys = |first: &str| {
+        format!("int ks[2]; int a[int]; ks = '{{{first}}}; a[3] = 30; a[6] = 60; a[9] = 90;")
+    };
+    let unwritten = "* 100 + ks[0] * 10 + ks[1]";
+    let records = "wr_t s[2]; int a[int]; s[0].k = 3; s[1].k = 6; s[0].q = '{1, 2}; \
+                   s[1].q = '{3, 4}; a[3] = 30; a[6] = 60; a[9] = 90;";
+    let bodies = [
+        (
+            "pop_front",
+            format!("{queues} return q.sum with (item.pop_front()) {kept};"),
+        ),
+        (
+            "pop_back",
+            format!("{queues} return q.sum with (item.pop_back()) {kept};"),
+        ),
+        (
+            "pop_bare",
+            format!("{queues} return q.sum with (item.pop_front) {kept};"),
+        ),
+        (
+            "pop_named",
+            format!("{queues} return q.sum(v) with (v.pop_back()) {kept};"),
+        ),
+        (
+            "pop_then_size",
+            format!("{queues} return q.sum with (item.pop_front() * 10 + item.size());"),
+        ),
+        (
+            "pop_both",
+            format!("{queues} return q.sum with (item.pop_front() * 100 + item.pop_back());"),
+        ),
+        (
+            "pop_in_an_arm",
+            format!(
+                "{queues} return q.sum with (item.size() == 2 && item.pop_front() == 3 \
+                 ? item.pop_back() * 10 + item.size() : item.size());"
+            ),
+        ),
+        (
+            "pop_of_none",
+            "int q[2][$]; return q.sum with (item.pop_front()) + q.sum with (item.size()) + 7;"
+                .to_owned(),
+        ),
+        (
+            "pop_member",
+            format!(
+                "{records} return s.sum with (item.q.pop_front()) * 100 + s[0].q.size() * 10 \
+                 + s[1].q.size();"
+            ),
+        ),
+        (
+            "pop_selected_queue",
+            "int q[$][$]; q.push_back('{1, 2}); q.push_back('{3, 4}); \
+             return q.sum with (q[item.index].pop_front()) * 100 + q[0].size() * 10 \
+             + q[1].size();"
+                .to_owned(),
+        ),
+        (
+            "pop_selected_dynamic",
+            "int q[][$]; q = new[2]; q[0] = '{1, 2}; q[1] = '{3, 4}; \
+             return q.sum with (q[item.index].pop_front()) * 100 + q[0].size() * 10 \
+             + q[1].size();"
+                .to_owned(),
+        ),
+        (
+            "key_first",
+            format!(
+                "{} return ks.sum with (a.first(item) * 100 + item) {unwritten};",
+                keys("5, 7")
+            ),
+        ),
+        (
+            "key_last",
+            format!(
+                "{} return ks.sum with (a.last(item) * 100 + item) {unwritten};",
+                keys("5, 7")
+            ),
+        ),
+        (
+            "key_next",
+            format!(
+                "{} return ks.sum with (a.next(item) * 100 + item) {unwritten};",
+                keys("3, 6")
+            ),
+        ),
+        (
+            "key_prev",
+            format!(
+                "{} return ks.sum with (a.prev(item) * 100 + item) {unwritten};",
+                keys("6, 9")
+            ),
+        ),
+        (
+            "key_named",
+            format!(
+                "{} return ks.sum(k) with (a.next(k) * 100 + k) {unwritten};",
+                keys("3, 6")
+            ),
+        ),
+        (
+            "key_constant",
+            "int a[int]; a[3] = 30; a[6] = 60; a[9] = 90; \
+             return WR_KEYS.sum with (a.next(item) * 100 + item) * 100 + WR_KEYS[0] * 10 \
+             + WR_KEYS[1];"
+                .to_owned(),
+        ),
+        (
+            "key_member",
+            format!(
+                "{records} return s.sum with (a.next(item.k) * 100 + item.k) * 100 + s[0].k * 10 \
+                 + s[1].k;"
+            ),
+        ),
+    ];
+    let mut functions = String::new();
+    let mut calls = Vec::new();
+    for (name, body) in &bodies {
+        functions.push_str(&format!(
+            "function automatic int wr_{name}(); {body} endfunction\n"
+        ));
+        calls.push(format!("wr_{name}()"));
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "typedef struct { int k; int q[$]; } wr_t; \
+                       localparam int WR_KEYS[2] = '{3, 6};",
+        functions: &functions,
+    };
+    let calls: Vec<&str> = calls.iter().map(String::as_str).collect();
+    let cases = cases_of(&calls);
+    assert_eq!(cases.len(), 18);
+    compare_at_runtime(
+        &["verilator"],
+        "iterator-writes",
+        "calls that write through the iterator of a reduction",
+        &fixture,
+        &cases,
+    );
+    // What both give, so that a value neither was meant to have is seen:
+    // the sums of the reference table, and each array as it was.
+    let source = module(&fixture, &cases);
+    let (scope, expressions, reported) = read_module(&source, fixture.language);
+    assert!(reported.is_empty(), "{reported:?}");
+    for (case, value) in cases.iter().zip([
+        422, 622, 422, 622, 42, 406, 41, 7, 422, 411, 411, 20657, 21857, 21536, 20969, 21536,
+        21536, 21536,
+    ]) {
+        let mut diagnostics = Diagnostics::new();
+        let own = Evaluator::new(&scope, &mut diagnostics).evaluate(&expressions[&case.id], None);
+        assert!(diagnostics.messages().is_empty(), "{}", case.text);
+        assert_eq!(
+            own.and_then(|own| own.to_i128()),
+            Some(value),
+            "{}",
+            case.text
+        );
+    }
+}
+
+/// Where Verilator 5.054 and this crate part on a write through the
+/// iterator of a reduction, pinned as each reads it.
+///
+/// - `next` of a key the array does not hold finds the smallest key after
+///   it (IEEE 1800-2017 §7.9.6), where Verilator gives 0 and leaves the
+///   variable, as it does for a variable that is no iterator.
+/// - The iterator that selects a queue is the declared index of its element
+///   in a fixed-size array (§7.12.4), where Verilator gives 0 for each, so
+///   its two pops are of the first queue.
+/// - An iterator narrower than the index type takes the key truncated, and
+///   the method gives -1 (§7.9.8), where Verilator refuses the call.
+/// - The `index` of an iterator is a value and takes no key (§7.12.4),
+///   where Verilator reads the call.
+/// - Verilator has no `index` with an argument, so it refuses `index(1)`,
+///   which this crate reads, as it refuses `index(2)`, which is an error
+///   here: the iterator steps through the first dimension alone (§7.12.4).
+#[test]
+fn verilator_parts_from_this_crate_on_a_write_through_an_iterator() {
+    if !have_reference(
+        "verilator",
+        "pin what it makes of a write through an iterator",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "iterator-write-disagreements");
+    let constant = |body: &str| {
+        typing_common::module_reporting_sv(&format!(
+            "module m; function automatic int f(); {body} endfunction \
+             localparam int R = f(); endmodule"
+        ))
+    };
+    let own_value = |body: &str| {
+        let (scope, diagnostics) = constant(body);
+        assert!(diagnostics.all().is_empty(), "{body}: {diagnostics:?}");
+        scope
+            .get("R")
+            .and_then(|binding| binding.value())
+            .and_then(|value| value.to_i128())
+    };
+    // Values each gives.
+    for (name, body, printed, own) in [
+        (
+            "absent_key",
+            "int ks[2]; int a[int]; ks = '{5, 7}; a[3] = 30; a[6] = 60; a[9] = 90; \
+             return ks.sum with (a.next(item) * 100 + item);",
+            "12",
+            215,
+        ),
+        (
+            "fixed_index",
+            "int q[2][$]; q[0] = '{1, 2}; q[1] = '{3, 4}; \
+             return q.sum with (q[item.index].pop_front()) * 100 + q[0].size() * 10 \
+             + q[1].size();",
+            "302",
+            411,
+        ),
+    ] {
+        let output = run_verilator(
+            &dir,
+            name,
+            &format!(
+                "module m;\nfunction automatic int f(); {body} endfunction\n\
+                 initial begin $display(\"%0d\", f()); $finish; end\nendmodule\n"
+            ),
+        );
+        assert_eq!(
+            output.lines().next().map(str::trim),
+            Some(printed),
+            "{name}: {output}"
+        );
+        assert_eq!(own_value(body), Some(own), "{name}");
+    }
+    // Calls one of the two refuses. `Some` is what Verilator says of the
+    // call it refuses, and `Ok` the value this crate gives.
+    for (name, body, verilator, own) in [
+        (
+            "narrow_key",
+            "byte kb[2]; int w[int]; w[300] = 1; \
+             return kb.sum with (w.first(item) * 100 + item);",
+            Some("Non-variable on LHS of built-in method 'first'"),
+            Ok(-112),
+        ),
+        (
+            "index_key",
+            "int ks[2]; int a[int]; ks = '{5, 7}; a[3] = 30; a[9] = 90; \
+             return ks.sum with (a.first(item.index));",
+            None,
+            Err("the `index` of an iterator is a value"),
+        ),
+        (
+            "index_1",
+            "int A[5:4][1:0]; A[5] = '{1, 2}; A[4] = '{3, 4}; \
+             return A.sum(v) with (v.index(1));",
+            Some("Unknown built-in array method 'index'"),
+            Ok(9),
+        ),
+        (
+            "index_2",
+            "int A[5:4][1:0]; A[5] = '{1, 2}; A[4] = '{3, 4}; \
+             return A.sum(v) with (v.index(2));",
+            Some("Unknown built-in array method 'index'"),
+            Err("(IEEE 1800-2017 §7.12.4)"),
+        ),
+    ] {
+        match own {
+            Ok(value) => assert_eq!(own_value(body), Some(value), "{name}"),
+            Err(said) => {
+                let (_, diagnostics) = constant(body);
+                assert!(
+                    diagnostics.unsupported_constructs().is_empty(),
+                    "{name}: {diagnostics:?}"
+                );
+                let [error] = diagnostics.errors() else {
+                    panic!("{name}: {diagnostics:?}");
+                };
+                assert!(error.message.contains(said), "{name}: {}", error.message);
+            }
+        }
+        let file = dir.path().join(format!("refused_{name}.sv"));
+        std::fs::write(
+            &file,
+            format!(
+                "module m;\nfunction automatic int f(); {body} endfunction\n\
+                 initial begin $display(\"%0d\", f()); $finish; end\nendmodule\n"
+            ),
+        )
+        .unwrap();
+        let out = std::process::Command::new("verilator")
+            .args(["--lint-only", "-Wno-fatal", "-Wno-lint", "-Wno-style"])
+            .arg("--Mdir")
+            .arg(dir.path().join(format!("refused_{name}_obj")))
+            .arg(&file)
+            .current_dir(dir.path())
+            .output()
+            .expect("run verilator");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        match verilator {
+            Some(said) => {
+                assert!(!out.status.success(), "{name}: Verilator reads it");
+                assert!(stderr.contains(said), "{name}: {stderr}");
+            }
+            None => assert!(out.status.success(), "{name}: {stderr}"),
+        }
+    }
+}
+
+/// Icarus Verilog 13.0 reads no `with` clause, so it is no reference for a
+/// write through the iterator of a reduction (IEEE 1800-2017 §7.12): a pop
+/// of the iterator, a key iterator that takes it and an `index` with a
+/// dimension are each a syntax error.
+#[test]
+fn iverilog_reads_no_write_through_an_iterator() {
+    if !have_reference("iverilog", "pin that it reads no write through an iterator") {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "iterator-write-iverilog");
+    for (name, body) in [
+        ("pop", "int q[2][$]; return q.sum with (item.pop_front());"),
+        (
+            "key",
+            "int ks[2]; int a[int]; return ks.sum with (a.first(item));",
+        ),
+        ("index", "int A[2][2]; return A.sum(v) with (v.index(2));"),
+    ] {
+        let file = dir.path().join(format!("{name}.sv"));
+        std::fs::write(
+            &file,
+            format!(
+                "module m;\nfunction automatic int f(); {body} endfunction\n\
+                 initial begin $display(\"%0d\", f()); $finish; end\nendmodule\n"
+            ),
+        )
+        .unwrap();
+        let out = std::process::Command::new("iverilog")
+            .args(["-g2012", "-s", "m", "-o"])
+            .arg(dir.path().join(format!("{name}.vvp")))
+            .arg(&file)
+            .output()
+            .expect("run iverilog");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{name}: Icarus Verilog reads it");
+        assert!(stderr.contains("syntax error"), "{name}: {stderr}");
+    }
+}
+
 /// A reduction Verilator 5.054 refuses as this crate does, in a statement
 /// that does not run (IEEE 1800-2017 §7.12, §7.12.3): more arguments than an
 /// iterator, an argument without a `with` clause, declared or not, an
