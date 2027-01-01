@@ -713,9 +713,7 @@ pub struct Evaluator<'a> {
     pub(super) skipped_reads: Option<Rc<RefCell<SkippedReads>>>,
     /// The streaming concatenation whose width may come from its value;
     /// see [`Self::with_stream_source`].
-    /// A range names a node only within one tree: an evaluator that reads
-    /// another tree, as for a function body, starts without one.
-    pub(super) stream_source: Option<TextRange>,
+    pub(super) stream_source: Option<StreamSource>,
     /// Private control-flow probe for a skipped call that may need a query's value.
     pub(super) skipped_call_probe: Option<&'a super::const_fn::SkippedCallProbe>,
     /// Inside the operand of a type reference (§6.23), hierarchical names
@@ -772,6 +770,23 @@ pub struct Evaluator<'a> {
     pub(super) selector_reads: Option<SelectorReads>,
     pub(super) function_returns: Cow<'a, FunctionReturnTypes>,
     pub(crate) options: Options,
+}
+
+/// A streaming concatenation marked as standing where its width may come
+/// from its value (IEEE 1800-2017 §11.4.14): see
+/// [`Evaluator::with_stream_source`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct StreamSource {
+    /// The node of that stream. A range names a node only within one tree:
+    /// an evaluator that reads another tree, as for a function body, starts
+    /// without one, so no evaluator compares ranges of two trees.
+    pub(super) range: TextRange,
+    /// Whether what encloses the stream fixes the width of the result: the
+    /// operand of a cast that writes a type or a size (§6.24.1). The stream
+    /// still takes its own width from its value, which the cast then
+    /// converts, but a read for the type alone knows the answer without
+    /// that value, so it does not run the operand.
+    pub(super) sized: bool,
 }
 
 impl<'a> Evaluator<'a> {
@@ -954,8 +969,25 @@ impl<'a> Evaluator<'a> {
         expr: &SyntaxNode,
         read: impl FnOnce(&mut Self) -> T,
     ) -> T {
+        self.with_stream_source_sized(expr, false, read)
+    }
+
+    /// [`Self::with_stream_source`] where `sized` tells that what encloses
+    /// the stream fixes the width of the result, so a read for the type
+    /// alone needs no value: see [`StreamSource::sized`].
+    pub(crate) fn with_stream_source_sized<T>(
+        &mut self,
+        expr: &SyntaxNode,
+        sized: bool,
+        read: impl FnOnce(&mut Self) -> T,
+    ) -> T {
         let saved = self.stream_source;
-        self.stream_source = stream_at(expr).map(|stream| stream.text_range()).or(saved);
+        self.stream_source = stream_at(expr)
+            .map(|stream| StreamSource {
+                range: stream.text_range(),
+                sized,
+            })
+            .or(saved);
         let result = read(self);
         self.stream_source = saved;
         result

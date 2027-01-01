@@ -259,9 +259,20 @@ impl Evaluator<'_> {
                 Err(reported) => return reported,
             }
         };
-        let operand_type = self
-            .with_stream_source(&inner, |ev| ev.value_of_node(&inner, SELF, false))
-            .ty;
+        // A cast that takes its type from its operand -- a signing cast or
+        // `const` -- gives a stream no width of its own, so such a stream
+        // does not stand where a dynamically sized operand is read. Every
+        // other cast writes a type or a size and fixes the width of the
+        // result, so the stream needs no value of its own for its type.
+        let from_operand = operand_cast(node).is_some();
+        let cast_operand = |ev: &mut Self, ctx: Context, want: bool| {
+            if from_operand {
+                ev.value_of_node(&inner, ctx, want)
+            } else {
+                ev.with_stream_source_sized(&inner, true, |ev| ev.value_of_node(&inner, ctx, want))
+            }
+        };
+        let operand_type = cast_operand(self, SELF, false).ty;
         if operand_type == DataType::Error {
             return Self::poison();
         }
@@ -273,16 +284,7 @@ impl Evaluator<'_> {
             Ok(cast) => cast,
             Err(reported) => return reported,
         };
-        // A signing cast takes its width from its operand, so it gives a
-        // stream no width of its own.
-        let signs = signing.is_some();
-        let read = |ev: &mut Self, ctx: Context| {
-            if signs {
-                ev.value_of_node(&inner, ctx, want)
-            } else {
-                ev.with_stream_source(&inner, |ev| ev.value_of_node(&inner, ctx, want))
-            }
-        };
+        let read = |ev: &mut Self, ctx: Context| cast_operand(ev, ctx, want);
         if cast_type == DataType::Error {
             return Self::poison();
         }
@@ -675,13 +677,28 @@ impl Evaluator<'_> {
                 "a `with` clause of a streaming concatenation",
             );
         }
-        let placed = self.stream_source == Some(node.text_range());
+        let source = self
+            .stream_source
+            .filter(|source| source.range == node.text_range());
+        let placed = source.is_some();
+        // A cast that writes a type or a size fixes the width of the result,
+        // so this stream needs no value of its own for its type.
+        let sized = source.is_some_and(|source| source.sized);
         let mut parts: Vec<Vec4> = Vec::new();
         let mut total = 0u128;
         for expression in streaming.expressions() {
-            let mut evaluated = self.with_stream_source(&expression, |this| {
-                this.value_of_node(&expression, SELF, want)
-            });
+            // An operand that is itself a stream takes the place of this
+            // one: it may read a dynamically sized operand only where this
+            // stream may, and a cast above fixes its width too (§11.4.14).
+            // An unplaced stream passes no permission down, so a nested
+            // stream is reported where a bare one is.
+            let mut evaluated = if placed {
+                self.with_stream_source_sized(&expression, sized, |this| {
+                    this.value_of_node(&expression, SELF, want)
+                })
+            } else {
+                self.value_of_node(&expression, SELF, want)
+            };
             if evaluated.ty == DataType::Error {
                 return Self::poison();
             }
@@ -712,9 +729,12 @@ impl Evaluator<'_> {
                 }
                 // The type of a stream of constants is its value's width,
                 // which a parameter without a written type takes, so the
-                // value is read for the type too. A constant function has no
-                // values for its locals where its statements are typed.
-                if !want && !self.scope.is_constant_function() {
+                // value is read for the type too. Where a cast fixes the
+                // width of the result the type is known without it, and the
+                // operand is not run for a type query alone (§6.24.1). A
+                // constant function has no values for its locals where its
+                // statements are typed.
+                if !want && !sized && !self.scope.is_constant_function() {
                     evaluated = self.with_stream_source(&expression, |this| {
                         this.value_of_node(&expression, SELF, true)
                     });

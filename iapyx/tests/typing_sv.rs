@@ -13895,6 +13895,9 @@ fn a_dynamically_sized_stream_is_not_read_as_an_operand() {
         "$bits({>>{S}})",
         "{{>>{S}}, 1'b1}",
         "signed'({>>{S}})",
+        "const'({>>{S}})",
+        "$bits({>>{{>>{S}}}})",
+        "{{>>{{>>{S}}}}, 1'b1}",
     ] {
         let node = expr_sv(expression);
         let mut diagnostics = Diagnostics::new();
@@ -13911,6 +13914,52 @@ fn a_dynamically_sized_stream_is_not_read_as_an_operand() {
             error.message
         );
         assert_eq!(node.text_at(error.range).trim(), "S");
+    }
+}
+
+/// A cast that writes a type or a size fixes the width of its result, so a
+/// query of that type alone is answered without reading the operand of the
+/// stream (IEEE 1800-2017 §6.24.1): the illegal constant read of a variable
+/// never happens, and a stream of the same operand outside such a cast is
+/// still reported.
+#[test]
+fn a_cast_that_writes_a_width_answers_a_type_query_without_the_stream() {
+    let scope = scope_of_sv("string s;");
+    for (expression, bits) in [("$bits(32'({>>{s}}))", 32), ("$bits(int'({>>{s}}))", 32)] {
+        let node = expr_sv(expression);
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
+        assert!(
+            diagnostics.all().is_empty(),
+            "{expression}: {:?}",
+            diagnostics.all()
+        );
+        assert_eq!(
+            value,
+            Some(Value::int(bits, 32, Sign::Signed)),
+            "{expression}"
+        );
+    }
+}
+
+/// A stream whose width comes from its value is read inside another stream
+/// that is itself read, nested to any depth (IEEE 1800-2017 §11.4.14).
+#[test]
+fn a_nested_stream_is_read_where_the_stream_around_it_is() {
+    let scope = scope_of_sv("localparam string S = \"ab\";");
+    for expression in ["{>>{{>>{S}}}}", "{>>{{>>{{>>{S}}}}}}", "16'({>>{{>>{S}}}})"] {
+        let node = expr_sv(expression);
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
+        assert!(
+            diagnostics.all().is_empty(),
+            "{expression}: {:?}",
+            diagnostics.all()
+        );
+        let Some(Value::Int(bits, _)) = value else {
+            panic!("{expression}: {value:?}")
+        };
+        assert_eq!(bits.width(), 16, "{expression}");
     }
 }
 

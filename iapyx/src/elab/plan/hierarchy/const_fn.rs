@@ -32,6 +32,7 @@ use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::string::Undefined;
 use iapyx_syntax::SyntaxKind::{
     self, ATTRIBUTE, CONCAT, EXPR, PAREN_EXPR, PATH_EXPR, PATH_NAME, REPLICATION, SELECT,
+    STREAM_CONCAT,
 };
 use iapyx_syntax::{SyntaxElement, SyntaxNode, SyntaxToken, TextRange};
 use iapyx_value::Sign;
@@ -1833,7 +1834,7 @@ fn in_width(
     width: Option<u32>,
 ) -> ExpressionResult {
     let mut result = dispatch(scopes, id, node, |top| match width {
-        Some(width) if matches!(top.kind(), CONCAT | REPLICATION) => read_typed(
+        Some(width) if matches!(top.kind(), CONCAT | REPLICATION | STREAM_CONCAT) => read_typed(
             scopes,
             id,
             &top,
@@ -1883,7 +1884,17 @@ fn read_typed(
                         .with_elaboration_constant(|evaluator| {
                             evaluator
                                 .pattern_or_new(node, None, true)
-                                .unwrap_or_else(|| evaluator.assignment_source(node, context, true))
+                                .unwrap_or_else(|| {
+                                    // The initializer of a parameter without
+                                    // a written type is an assignment source,
+                                    // so a stream at its top takes its width
+                                    // from its value; `context` here may be a
+                                    // comparison width, which does not place
+                                    // the stream in a target (§11.4.14).
+                                    evaluator.with_stream_source(node, |evaluator| {
+                                        evaluator.eval(node, context, true)
+                                    })
+                                })
                         })
                         .value
                 }

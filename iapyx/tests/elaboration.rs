@@ -6253,6 +6253,44 @@ fn a_null_generate_branch_that_is_taken_is_an_empty_scope() {
     }
 }
 
+/// A generate `case` compares its selector in the width of the comparison,
+/// not as an assignment to it: a streaming concatenation narrower than an
+/// item is zero-extended as any other value is, and is not left-justified
+/// the way §11.4.14 places a stream in a wider target.
+#[test]
+fn a_generate_case_compares_a_stream_in_the_comparison_width() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  case ({>>{8'h12}}) 16'h0012: begin : extended wire w; end",
+        " 16'h1200: begin : justified wire w; end",
+        " default: begin : fell_back wire w; end endcase\n",
+        "  localparam logic [15:0] P = {>>{8'h12}};\n",
+        "  case (P) 16'h0012: begin : target_extended wire w; end",
+        " 16'h1200: begin : target_justified wire w; end",
+        " default: begin : target_fell_back wire w; end endcase\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (block, taken) in [
+        ("extended", true),
+        ("justified", false),
+        ("fell_back", false),
+        // A stream that is the source of an assignment is left-justified in
+        // a wider target, so the parameter holds `16'h1200` (§11.4.14).
+        ("target_extended", false),
+        ("target_justified", true),
+        ("target_fell_back", false),
+    ] {
+        let scope = match found.design.find(&format!("top.{block}")) {
+            Some(Found::Scope(scope)) => Some(scope),
+            None => None,
+            other => panic!("`top.{block}` is {other:?}"),
+        };
+        assert_eq!(scope.is_some(), taken, "top.{block}");
+    }
+}
+
 #[test]
 fn a_generate_case_selects_by_a_real_selector() {
     let found = systemverilog(concat!(
