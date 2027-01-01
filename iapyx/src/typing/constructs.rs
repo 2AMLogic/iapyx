@@ -1177,6 +1177,11 @@ impl Evaluator<'_> {
             }
             let at = arg.syntax().text_range();
             let text = arg.syntax().text().to_owned();
+            // The array the value gives is the target's (§7.5.1): braces
+            // with no element are its, and no vector without an operand.
+            if let Some(ast::Expr::Node(kind)) = arg.expr() {
+                self.give_array_braces(kind.syntax(), ty);
+            }
             let evaluated = self.argument(arg, want);
             if evaluated.ty == DataType::Error {
                 return Self::poison();

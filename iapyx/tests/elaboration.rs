@@ -8535,6 +8535,140 @@ fn a_select_after_a_concatenation_or_a_replication_is_read() {
     }
 }
 
+/// The empty braces `{}` that no unpacked array takes are one error of the
+/// design, at the braces, over a design read whole: they are the unpacked
+/// array concatenation of no elements, which stands only as the source of
+/// an assignment-like context whose target is an unpacked array (IEEE
+/// 1800-2017 §10.8, §10.10; Annex A.8.1, footnote 35), and a vector or a
+/// string concatenation has at least one operand (§11.4.12). A `@` marks
+/// the braces reported. The first three programs are the rows of #1473,
+/// which were read with no diagnostic, `$bits({})` as 1; Icarus Verilog
+/// 13.0 and Verilator 5.054 refuse each but the third, which Icarus Verilog
+/// reads as 0 (`tests/typing_differential.rs`). Where an unpacked array
+/// does take the braces the error is not theirs, and what was reported
+/// before is reported still.
+#[test]
+fn empty_braces_that_no_unpacked_array_takes_are_one_error_at_the_braces() {
+    const EMPTY: &str = "`{}` is an empty unpacked array concatenation, which only an \
+                         assignment to an unpacked array takes: a vector or a string \
+                         concatenation has at least one operand";
+    let function = |body: &str| {
+        format!(
+            "  function automatic int f();\n    int x;\n    {body}\n  endfunction\n  \
+             localparam int P = f();\n"
+        )
+    };
+    for body in [
+        "  int z = @{};\n".to_owned(),
+        function("x = @{};\n    return x + 1;"),
+        function("return $bits(@{});"),
+        // A packed vector, and an operand of a concatenation that has one.
+        "  logic [7:0] z = @{};\n".to_owned(),
+        function("return {1'b1, @{}};"),
+        // The other targets that are no unpacked array, and an operand.
+        "  string s = @{};\n".to_owned(),
+        "  real r = @{};\n".to_owned(),
+        "  localparam int P = @{};\n".to_owned(),
+        "  localparam P = @{};\n".to_owned(),
+        "  localparam int P = $bits(@{});\n".to_owned(),
+        "  localparam int P = {3@{}};\n".to_owned(),
+        "  localparam int P = 1 ? @{} : 2;\n".to_owned(),
+        function("return @{};"),
+        function("int y = @{};\n    return y;"),
+        function("int q[$];\n    return q == @{};"),
+        // What a process and a net take, and what an instance is given.
+        "  int x;\n  initial x = @{};\n".to_owned(),
+        "  int x;\n  initial x <= @{};\n".to_owned(),
+        "  int x;\n  initial x = x + @{};\n".to_owned(),
+        "  wire [3:0] w;\n  assign w = @{};\n".to_owned(),
+        "  wire [3:0] w = @{};\n".to_owned(),
+        "  if (@{}) begin : g end\n".to_owned(),
+        "  logic [@{}:0] v;\n".to_owned(),
+    ] {
+        let marked = format!("module top;\n{body}endmodule\n");
+        let at = marked.find('@').expect("a mark");
+        let text = marked.replacen('@', "", 1);
+        let line = text[..at].matches('\n').count() + 1;
+        let column = at - text[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
+        let found = systemverilog(&text);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{body}: {}", found.render());
+        };
+        assert_ne!(diagnostic.code, Code::Unsupported, "{body}");
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:{line}:{column}: {EMPTY}")],
+            "{body}"
+        );
+        assert!(found.design.is_complete(), "{body}");
+    }
+
+    // A parameter an instance overrides, at the braces of the override.
+    let overridden = "module leaf #(parameter int P = 1) ();\nendmodule\nmodule top;\n  \
+                      leaf #(.P({})) u();\nendmodule\n";
+    assert_eq!(
+        problems(&systemverilog(overridden), Severity::Error),
+        [format!("top.sv:4:13: {EMPTY}")]
+    );
+
+    // An unpacked array takes the braces: each program reports what it
+    // reported before, and never that the braces are empty.
+    let not_elaborated = "an unpacked array concatenation (IEEE 1800 clause 10, §11.4.1) is not \
+                          elaborated yet";
+    for (body, expected) in [
+        (
+            "  int a[2] = {};\n",
+            format!("top.sv:2:14: {not_elaborated}"),
+        ),
+        (
+            "  int a[2];\n  initial a = {};\n",
+            format!("top.sv:3:15: {not_elaborated}"),
+        ),
+        (
+            "  int a[2];\n  int c;\n  initial a = c ? {} : {};\n",
+            format!("top.sv:4:15: {not_elaborated}"),
+        ),
+        (
+            "  localparam int A[2] = {};\n",
+            "top.sv:2:25: the array parameter `A` of `top` takes an array, not `{}`".to_owned(),
+        ),
+        (
+            "  localparam int B[2] = '{1, 2};\n  localparam int A[2] = 1 ? {} : B;\n",
+            "top.sv:3:25: the array parameter `A` of `top` takes an array, not `1 ? {} : B`"
+                .to_owned(),
+        ),
+        (
+            "  function automatic int f();\n    int q[$];\n    q = {};\n    return q.size();\n  \
+             endfunction\n  localparam int P = f();\n",
+            "top.sv:4:9: `{}` is a value of type `bit`, and the target has type `int $ [$]`"
+                .to_owned(),
+        ),
+        (
+            "  function automatic int f();\n    int d[];\n    d = {};\n    return d.size();\n  \
+             endfunction\n  localparam int P = f();\n",
+            "top.sv:4:9: `{}` is a value of type `bit`, and the target has type `int $ []`"
+                .to_owned(),
+        ),
+    ] {
+        let found = systemverilog(&format!("module top;\n{body}endmodule\n"));
+        assert_eq!(problems(&found, Severity::Error), [expected], "{body}");
+    }
+
+    // A concatenation that has an operand is read as it was (§11.4.12.1).
+    let found = systemverilog(
+        "module top;\n  localparam int P = $bits({4'hA, 4'hB});\n  \
+         localparam logic Q = {1'b1, {0{1'b0}}};\nendmodule\n",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        top_parameter(&found, "P").and_then(|value| match value {
+            Const::Int { value, .. } => value.to_u128(),
+            _ => None,
+        }),
+        Some(8)
+    );
+}
+
 /// The one error of a program that holds a single reversed part select: at
 /// the `[` of the select, read by each `readers` entry as its file, over a
 /// design read whole. A select is written after what it selects,

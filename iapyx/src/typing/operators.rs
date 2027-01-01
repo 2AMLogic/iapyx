@@ -12,13 +12,22 @@ use crate::typing::constructs::flag;
 use crate::typing::data_type::{DataType, ElementType, RealType, VectorType};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
-    checked_total, checked_width, Context, Evaluated, Evaluator, OperandState, SELF,
+    checked_total, checked_width, Context, Evaluated, Evaluator, OperandState, Unwrapped, SELF,
 };
 use crate::typing::expr::{class_of, integral_bits, signs_together, wildcard_eq, Class, Index};
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::compare;
 use crate::typing::scope::LocalNames;
 use crate::typing::value::Value;
+
+/// The error of the empty braces `{}` that no unpacked array takes. They
+/// are the unpacked array concatenation of no elements, which stands only
+/// as the source of an assignment-like context whose target is an unpacked
+/// array (IEEE 1800-2017 §10.10; Annex A.8.1, footnote 35), and a vector or
+/// a string concatenation has at least one operand (§11.4.12).
+pub(crate) const EMPTY_BRACES: &str =
+    "`{}` is an empty unpacked array concatenation, which only an assignment to an unpacked \
+     array takes: a vector or a string concatenation has at least one operand";
 
 /// The type of `i ? j : k`: a real when a branch is one, a string when a
 /// branch is one (IEEE 1800-2017 §6.16), and else the wider branch with the
@@ -1300,6 +1309,9 @@ impl Evaluator<'_> {
     pub(crate) fn concat(&mut self, concat: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         let node = concat;
         let operands = operands_of(node);
+        if operands.is_empty() && !self.array_braces.borrow().contains(node) {
+            return self.error(node.text_range(), EMPTY_BRACES);
+        }
         let at = Context {
             zero_replication: true,
             ..SELF
@@ -1358,6 +1370,24 @@ impl Evaluator<'_> {
         }
         let packed = self.concatenated(read, width);
         self.selected(packed, node, ctx, want)
+    }
+
+    /// Records the empty braces `{}` that `expr` gives to `target`, an
+    /// unpacked array ([`empty_braces_of`]). There the braces are an
+    /// unpacked array concatenation of no elements (IEEE 1800-2017 §10.10),
+    /// and [`Self::concat`] reports them nowhere else. A target whose type
+    /// failed, as an array with a dimension in error, decides nothing: its
+    /// braces are recorded as well, and the error of the type stands alone.
+    pub(super) fn give_array_braces(&mut self, expr: &SyntaxNode, target: &DataType) {
+        if !matches!(target, DataType::Array(_) | DataType::Error) {
+            return;
+        }
+        let mut taken = self.array_braces.borrow_mut();
+        for braces in empty_braces_of(expr) {
+            if !taken.contains(&braces) {
+                taken.push(braces);
+            }
+        }
     }
 
     fn concat_operand(&mut self, operand: &SyntaxElement, at: Context, want: bool) -> Evaluated {
@@ -1564,9 +1594,12 @@ impl Evaluator<'_> {
         };
         // With literal operands the count determines the type: a constant
         // count gives a packed vector, a runtime count a string (§6.16).
+        // A list of no operand is no list of literals: [`Self::concat`]
+        // reports its braces.
         let literal_list = operands_of(&inner);
-        let literals =
-            node.language().is_systemverilog() && literal_list.iter().all(is_string_literal);
+        let literals = node.language().is_systemverilog()
+            && !literal_list.is_empty()
+            && literal_list.iter().all(is_string_literal);
         let constant_count = if literals {
             match self.probe_constant(|probe| probe.index_element(count)) {
                 Ok(value) => value,
@@ -1854,6 +1887,37 @@ pub(crate) fn is_unsized_literal(node: &SyntaxNode) -> bool {
         && !number.is_real()
         && !number.is_time_literal()
         && number.size().is_none()
+}
+
+/// The empty braces `{}` that take the target of the assignment-like
+/// context `expr` is the source of (IEEE 1800-2017 §10.8): `expr` itself,
+/// through any parentheses, each of the three expressions of a
+/// `min:typ:max`, and the second and the third operand of a conditional.
+pub(crate) fn empty_braces_of(expr: &SyntaxNode) -> Vec<SyntaxNode> {
+    let mut found = Vec::new();
+    let mut pending = vec![expr.clone()];
+    while let Some(expr) = pending.pop() {
+        let Unwrapped::Node(node) = Evaluator::unwrap(&expr) else {
+            continue;
+        };
+        match node.kind() {
+            SyntaxKind::CONCAT if operands_of(&node).is_empty() => found.push(node),
+            SyntaxKind::PAREN_EXPR => pending.extend(ast::ParenExpr::from_syntax(node).inner()),
+            SyntaxKind::MIN_TYP_MAX => pending.extend(
+                operands(&node)
+                    .into_iter()
+                    .filter_map(SyntaxElement::into_node),
+            ),
+            SyntaxKind::CONDITIONAL_EXPR => pending.extend(
+                operands(&node)
+                    .into_iter()
+                    .skip(1)
+                    .filter_map(SyntaxElement::into_node),
+            ),
+            _ => (),
+        }
+    }
+    found
 }
 
 /// The operands of a concatenation, of a replication or of `inside`: its

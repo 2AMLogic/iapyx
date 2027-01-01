@@ -12,7 +12,7 @@ use super::hierarchy::MAX_ELEMENTS;
 use super::value::Value;
 use crate::design::{Code, Diagnostic, Element, Loc, Section};
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, RealType};
-use crate::typing::{signing_only, writes_type};
+use crate::typing::{empty_braces_of, signing_only, writes_type};
 
 /// The scope a parameter's type and value are read in. A constant
 /// expression of it is read whole by the typing layer's evaluator over the
@@ -818,9 +818,16 @@ fn evaluate_value(
             plain(cx.expression(node, target.as_ref()).value)
         }
         ResolvedType::Array { .. } => {
-            let value = cx.expression_in_width(node, None).value;
+            // The array takes empty braces as an unpacked array
+            // concatenation of no elements (§10.10), which is not read
+            // here: they are no vector to evaluate, and no array.
+            let value = empty_braces_of(node)
+                .is_empty()
+                .then(|| cx.expression_in_width(node, None).value);
             match value {
-                Value::Array { .. } | Value::Error => plain(convert(cx, value, ty, node)),
+                Some(value @ (Value::Array { .. } | Value::Error)) => {
+                    plain(convert(cx, value, ty, node))
+                }
                 _ => {
                     let report = format!(
                         "the array parameter `{name}` of `{module}` takes an array, not `{}`",

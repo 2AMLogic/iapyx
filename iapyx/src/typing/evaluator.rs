@@ -703,6 +703,11 @@ pub struct Evaluator<'a> {
     /// assignment or case selector (IEEE 1800-2017 §11.9). The declaration
     /// and value passes share these types by expression node.
     pub(super) tagged_targets: Rc<RefCell<Vec<(SyntaxNode, DataType)>>>,
+    /// The empty braces `{}` that stand as the source of an assignment-like
+    /// context whose target is an unpacked array (IEEE 1800-2017 §10.8,
+    /// §10.10). The declaration and value passes share them by node; any
+    /// other empty braces are an error where they are read.
+    pub(super) array_braces: Rc<RefCell<Vec<SyntaxNode>>>,
     /// A record or enum declaration has one identity across the scopes
     /// used to check and execute a function (§6.22.1).
     pub(super) nominal_types: Rc<RefCell<Vec<(SyntaxNode, DataType)>>>,
@@ -802,6 +807,7 @@ impl<'a> Evaluator<'a> {
             folding_value: false,
             checked_operands: Rc::default(),
             tagged_targets: Rc::default(),
+            array_braces: Rc::default(),
             nominal_types: Rc::default(),
             checked_unused_defaults: Rc::default(),
             in_elaboration_constant: false,
@@ -1073,7 +1079,9 @@ impl<'a> Evaluator<'a> {
     /// Read a target-typed pattern or allocation. Only a pattern can be
     /// enclosed in parentheses. Each pair of parentheses and the construct
     /// itself consume one level of the depth budget. Ordinary evaluation
-    /// reports any depth error if this walk reaches the limit.
+    /// reports any depth error if this walk reaches the limit. Empty braces
+    /// a target of an unpacked array type takes are recorded first, for
+    /// the ordinary evaluation that reads them ([`Self::give_array_braces`]).
     fn recognized(
         &mut self,
         expr: &SyntaxNode,
@@ -1084,6 +1092,9 @@ impl<'a> Evaluator<'a> {
     ) -> Option<Evaluated> {
         if let Some(error) = self.recovered_expression(expr) {
             return Some(error);
+        }
+        if let Some(target) = target {
+            self.give_array_braces(expr, target);
         }
         let mut expr = expr.clone();
         let start_depth = self.spendings.depth.get();
@@ -1157,6 +1168,7 @@ impl<'a> Evaluator<'a> {
             folding_value: self.folding_value,
             checked_operands: Rc::clone(&self.checked_operands),
             tagged_targets: Rc::clone(&self.tagged_targets),
+            array_braces: Rc::clone(&self.array_braces),
             nominal_types: Rc::clone(&self.nominal_types),
             checked_unused_defaults: Rc::clone(&self.checked_unused_defaults),
             in_elaboration_constant: false,

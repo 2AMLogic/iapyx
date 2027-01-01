@@ -1827,7 +1827,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - an operator, a conditional (its predicate too), a nested concatenation or a replication when each of its operands is, where the arm a known condition leaves is typed and not run (§11.4.11), so an unknown bit only its evaluation would produce is not seen;
 - a number literal standing as the operand never (§5.7), and inside an operator when its value holds no unknown bit;
 - and an operand whose value holds an unknown bit never, even when a later operator masks it.
-- The type of an operator's result has a two-state element when each operand's type has one
+- The type of an operator's result has a two-state element when each operand's type has one.
+- Braces with no operand, `{}`, are the unpacked array concatenation of no elements and no vector or string concatenation (§10.10, §10.10.2; footnote 35 of Annex A.8.1), which has at least one operand: they are an error at the braces wherever no unpacked array takes them as the source of an assignment-like context (§10.8), as the value of an integral, a real or a string target, as an operand of an operator, of a concatenation or of a replication, as the argument of a query such as `$bits`, and as the `default` value of a pattern;
+- the braces a target of an unpacked array type takes, through parentheses, the expressions of a `min:typ:max` and the second and third operands of a conditional, are not that error, and what they are read as is not part of this row
 
 **Implemented by**
 
@@ -1838,6 +1840,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `concatenated_two_state`
 - `result_vector`
 - `flag`
+- `empty_braces_of`
+- `give_array_braces`
 
 **Tests**
 
@@ -1845,7 +1849,10 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::concatenation_selects_preserve_the_state_type_of_the_operands`
 - `tests/typing_sv.rs::computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands`
 - `tests/typing_sv.rs::computed_operands_without_a_value_take_their_state_from_their_types`
+- `tests/typing_sv.rs::empty_braces_are_an_error_where_no_unpacked_array_takes_them`
+- `tests/typing_sv.rs::empty_braces_an_unpacked_array_takes_are_not_reported_as_empty`
 - `tests/typing_differential.rs::known_expressions_match_both_references`
+- `tests/typing_differential.rs::empty_braces_no_unpacked_array_takes_are_refused_as_the_references_refuse_them`
 
 ### 1800-2017 §5.6.3, §20.6.1, §20.6.2, §20.9
 
@@ -2544,6 +2551,55 @@ legal under a concatenation`. Before #519 the evaluator refused
 `{3{ {0{u4}} }}` and `{2{ {0{u4}}, {0{u4}} }}` as a vector whose type
 and value had different widths. The regression is
 `tests/typing_sv.rs::a_replication_with_a_count_of_zero_is_ignored_beside_an_operand_of_a_positive_size`.
+
+### Empty braces that no unpacked array takes
+
+`{}` is the unpacked array concatenation of no elements (IEEE 1800-2017
+§10.10; footnote 35 of Annex A.8.1: it "shall not be used in any other
+form of concatenation"). An unpacked array concatenation stands only as
+the source of an assignment-like context (§10.8) whose target is an
+unpacked array, and has no self-determined type (§10.10.2); braces
+anywhere else are a vector or a string concatenation, which has at least
+one operand (§11.4.12, Annex A.8.1). So empty braces that no unpacked
+array takes are an error, which this crate reports at the braces. Before
+#1473 it read them as a vector of no operand with no diagnostic, and
+`$bits({})` as 1. Measured on 2027-01-01, each form in a module of its
+own, with `iverilog -g2012` and `verilator --lint-only -Wno-fatal`:
+
+| Form | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `int z = {};` and `logic [7:0] z = {};` in a module | `Concatenation/replication may not have zero width in this context.` | `Unsupported/Illegal: empty queue ('{}') in this assign context` | the error, at the braces |
+| `int x; x = {};` in a constant function | the same error | the same error | the error, at the braces |
+| `return {1'b1, {}};` in a constant function | the same error | `empty queue ('{}') in this context` | the error, at the inner braces |
+| `string s = {};`, `real r = {};`, `return q == {};` for an `int q[$]` | the same error | `empty queue ('{}') in this context` | the error, at the braces |
+| `return $bits({});` in a constant function | reads it: `P = 0` | `empty queue ('{}') in this context` | the error, at the braces |
+| `localparam int P = {3{}};` | `syntax error` | `syntax error, unexpected '}'` | the error, at the inner braces |
+
+The references disagree on `$bits({})`. Icarus Verilog gives the braces
+no bits and prints 0; Verilator refuses them. The standard decides for
+the refusal: the argument of `$bits` is a data type or an expression
+(§20.6.2), the braces are no vector concatenation, which A.8.1 gives an
+operand, and as an unpacked array concatenation they have no
+self-determined type for the query to read and no array target. Neither 0
+nor 1 is a width of theirs. The last row is a syntax error in both
+references, since A.8.1 gives a replication a concatenation to repeat and
+`{}` is none; this crate parses the braces and reports them as the others.
+
+The braces a target of an unpacked array type takes are not this error:
+`q = {}` for a queue or a dynamic array, through parentheses and the
+branches of a conditional, an argument or a default of such a formal, an
+entry of a pattern whose element is such an array, the array in the
+parentheses of `new`, and an array parameter keep the diagnostic they had,
+and what they are read as is the work of #1472. A `default` entry of a
+pattern is no assignment-like context (§10.8), so `'{default: {}}` is the
+error whatever the pattern is for, as Verilator refuses it for an
+`int q[2][$]`. The regressions are
+`tests/typing_sv.rs::empty_braces_are_an_error_where_no_unpacked_array_takes_them`,
+`tests/typing_sv.rs::empty_braces_an_unpacked_array_takes_are_not_reported_as_empty`,
+`tests/elaboration.rs::empty_braces_that_no_unpacked_array_takes_are_one_error_at_the_braces`
+and `tests/cli.rs::empty_braces_that_no_unpacked_array_takes_are_rejected_at_the_braces`,
+and `tests/typing_differential.rs::empty_braces_no_unpacked_array_takes_are_refused_as_the_references_refuse_them`
+runs five of the forms in both references.
 
 ### A part-select of a packed array of signed structs
 

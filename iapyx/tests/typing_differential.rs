@@ -3182,6 +3182,143 @@ fn parameter_ports_without_a_type_or_a_default_match_both_references() {
     eprintln!("{refused_by} references refuse the instance without an override");
 }
 
+/// Empty braces that no unpacked array takes (IEEE 1800-2017 §10.10,
+/// §11.4.12; Annex A.8.1, footnote 35) are refused by this crate at the
+/// braces, as each reference that refuses the program does: Icarus Verilog
+/// 13.0 with `Concatenation/replication may not have zero width in this
+/// context`, Verilator 5.054 with `empty queue ('{}')`. The references
+/// disagree on `$bits({})`, which Icarus Verilog reads as 0 and Verilator
+/// refuses; the braces have no self-determined type (§10.10.2), so no width
+/// is theirs, and this crate refuses them with Verilator.
+/// `docs/typing-coverage.md` records the disagreement.
+#[test]
+fn empty_braces_no_unpacked_array_takes_are_refused_as_the_references_refuse_them() {
+    use iapyx::elab::{elaborate, SourceFile};
+
+    let task = "compare empty braces that no unpacked array takes with a reference";
+    let have_iverilog = have_reference("iverilog", task);
+    let have_verilator = have_reference("verilator", task);
+    if !have_iverilog && !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "empty-braces");
+    let zero_width = "Concatenation/replication may not have zero width in this context.";
+    let assigned = "empty queue ('{}') in this assign context";
+    let elsewhere = "empty queue ('{}') in this context";
+    let function = |body: &str| {
+        format!(
+            "  function automatic int f();\n    int x;\n    {body}\n  endfunction\n  \
+             localparam int P = f();\n  initial $display(\"P = %0d\", P);\n"
+        )
+    };
+    // The body of `top`, where this crate reports the braces, whether
+    // Icarus Verilog refuses the program, and the words of Verilator.
+    let rows = [
+        (
+            "initializer",
+            "  int z = {};\n".to_owned(),
+            (2, 11),
+            true,
+            assigned,
+        ),
+        (
+            "assignment",
+            function("x = {};\n    return x + 1;"),
+            (4, 9),
+            true,
+            assigned,
+        ),
+        (
+            "bits",
+            function("return $bits({});"),
+            (4, 18),
+            false,
+            elsewhere,
+        ),
+        (
+            "vector",
+            "  logic [7:0] z = {};\n".to_owned(),
+            (2, 19),
+            true,
+            assigned,
+        ),
+        (
+            "operand",
+            function("return {1'b1, {}};"),
+            (4, 19),
+            true,
+            elsewhere,
+        ),
+    ];
+    let (mut refused, mut read) = (0, 0);
+    for (name, body, (line, column), icarus_refuses, verilator_says) in &rows {
+        let source = format!("module top;\n{body}endmodule\n");
+        let file = dir.path().join(format!("{name}.sv"));
+        std::fs::write(&file, &source).unwrap();
+        if have_iverilog && *icarus_refuses {
+            let built = std::process::Command::new("iverilog")
+                .args(["-g2012", "-o"])
+                .arg(dir.path().join(format!("{name}.vvp")))
+                .arg(&file)
+                .current_dir(dir.path())
+                .output()
+                .expect("run iverilog");
+            let said = String::from_utf8_lossy(&built.stderr);
+            assert!(
+                !built.status.success() && said.contains(zero_width),
+                "{name}: Icarus Verilog reads the program or refuses it otherwise:\n{said}"
+            );
+            refused += 1;
+        } else if have_iverilog {
+            // The one program Icarus Verilog reads: the braces are of no
+            // bits to it.
+            let printed = run_iverilog(&dir, name, &source);
+            assert_eq!(printed.trim(), "P = 0", "{name}");
+            read += 1;
+        }
+        if have_verilator {
+            let built = std::process::Command::new("verilator")
+                .args([
+                    "--lint-only",
+                    "-Wno-fatal",
+                    "-Wno-lint",
+                    "-Wno-style",
+                    "--Mdir",
+                ])
+                .arg(dir.path().join(format!("{name}_obj")))
+                .arg(&file)
+                .current_dir(dir.path())
+                .output()
+                .expect("run verilator");
+            let said = String::from_utf8_lossy(&built.stderr);
+            assert!(
+                !built.status.success() && said.contains(verilator_says),
+                "{name}: Verilator reads the program or refuses it otherwise:\n{said}"
+            );
+            refused += 1;
+        }
+        // This crate: the program parses, and elaboration reports the one
+        // error of the design at the braces.
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{name}: {}", parse.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parse)], None);
+        assert_eq!(
+            found.render(),
+            format!(
+                "top.sv:{line}:{column}: error: `{{}}` is an empty unpacked array concatenation, \
+                 which only an assignment to an unpacked array takes: a vector or a string \
+                 concatenation has at least one operand\n"
+            ),
+            "{name}"
+        );
+    }
+    eprintln!(
+        "{} programs with empty braces no unpacked array takes: {refused} refusals by a \
+         reference, {read} read by Icarus Verilog",
+        rows.len()
+    );
+}
+
 /// An inline enum in a type parameter default introduces its names in
 /// the module scope (IEEE 1800-2017 §6.19).
 #[test]

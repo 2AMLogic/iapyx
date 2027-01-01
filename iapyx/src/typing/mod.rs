@@ -62,7 +62,7 @@ mod expr;
 pub(crate) mod literal;
 pub(crate) mod methods;
 mod operators;
-pub(crate) use operators::is_unsized_literal;
+pub(crate) use operators::{empty_braces_of, is_unsized_literal};
 pub(crate) mod reductions;
 pub mod scope;
 pub(crate) mod system;
