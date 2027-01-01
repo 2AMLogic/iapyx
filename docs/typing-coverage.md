@@ -1692,6 +1692,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::a_type_query_does_not_run_a_stream_given_to_an_argument`
 - `tests/elaboration.rs::a_stream_of_a_string_is_read_by_an_initializer_and_not_by_a_condition`
 - `tests/elaboration.rs::streaming_a_string_takes_its_width_in_each_instance`
+- `tests/elaboration.rs::a_stream_keeps_an_unparenthesized_conditional_operand`
 - `tests/sdf_annotate.rs::an_increment_starts_from_the_converted_value_at_each_corner`
 - `tests/typing_sv.rs::a_stream_is_left_justified_in_a_wider_assignment_target`
 - `tests/typing_sv.rs::streaming_operands_that_are_not_read_are_reported_at_the_operand`
@@ -5342,8 +5343,8 @@ width of `shortreal` (IEEE 1800-2017 §6.12 and §11.4.14.2). Measured on
   probe in the test: a module text where it is written, which must report
   it as unsupported, at the construct.
 - On 2026-12-18, Icarus Verilog 13.0 matched all 556 four-state expressions.
-  On 2026-12-31, across 988 distinct known-value expressions, Icarus Verilog
-  13.0 and Verilator 5.054 made 1,638 comparisons with zero mismatches.
+  On 2027-01-01, across 990 distinct known-value expressions, Icarus Verilog
+  13.0 and Verilator 5.054 made 1,640 comparisons with zero mismatches.
   On 2026-12-19, the 18 calls
   of `array_element_assignments_match_both_references` made 36 more, the 14
   calls of `struct_member_assignments_match_both_references` 28 more, and

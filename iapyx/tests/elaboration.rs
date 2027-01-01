@@ -30366,6 +30366,33 @@ fn streaming_a_string_takes_its_width_in_each_instance() {
     );
 }
 
+/// The conditional contributes its selected byte to the stream (§11.4.14)
+/// before the generate condition reads the parameter.
+#[test]
+fn a_stream_keeps_an_unparenthesized_conditional_operand() {
+    let found = systemverilog(
+        r#"module top;
+             localparam string S = "AB";
+             localparam logic [23:0] P = {>>{S, 1 ? 8'h43 : 8'h44}};
+             if (P == 24'h414243) begin : correct
+               localparam MATCH = 1;
+             end else begin : wrong
+               localparam MATCH = 0;
+             end
+           endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        top_parameter(&found, "P"),
+        Some(Const::int(0x41_4243, 24, false))
+    );
+    assert_eq!(
+        top_parameter(&found, "correct.MATCH"),
+        Some(Const::int(1, 32, true))
+    );
+    assert!(found.design.find("top.wrong").is_none());
+}
+
 /// Only the initializer of a parameter places a stream whose width its value
 /// gives (IEEE 1800-2017 §11.4.14): a generate condition, a generate `case`
 /// and a range are not assignments, and report its operand.

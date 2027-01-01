@@ -13851,6 +13851,7 @@ fn streaming_takes_dynamically_sized_operands_whole() {
     let scope = scope_of_sv(
         "localparam string S = \"ab\"; localparam string E = \"\"; \
          localparam string T[2] = '{\"cd\", \"\"}; localparam P = {>>{S}}; \
+         localparam CHOICE = {>>{0 ? E : S}}; \
          localparam MIXED = {<<byte{S, 4'h5}}; localparam NONE = {>>{E}}; \
          localparam NESTED = {>>{{<<byte{S}}, T}}; \
          function automatic logic [31:0] queued(); byte v[$] = '{1, 2, 3}; \
@@ -13867,6 +13868,7 @@ fn streaming_takes_dynamically_sized_operands_whole() {
     for (expression, same) in [
         ("P", "16'h6162"),
         ("$bits(P)", "32'sd16"),
+        ("CHOICE", "16'h6162"),
         ("MIXED", "20'h25166"),
         ("NESTED", "32'h62616364"),
         ("NONE", "1'b0"),
@@ -14248,20 +14250,29 @@ fn a_nested_stream_is_read_where_the_stream_around_it_is() {
 /// stream wider than a value may be.
 #[test]
 fn streaming_operands_that_are_not_read_are_reported_at_the_operand() {
-    let scope = scope_of_sv("localparam real R[2] = '{1.0, 2.0};");
-    let node = expr_sv("{>>{R}}");
-    let mut diagnostics = Diagnostics::new();
-    let value = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
-    assert!(value.is_none(), "{value:?}");
-    let [error] = diagnostics.all()[..] else {
-        panic!("{:?}", diagnostics.all())
-    };
-    assert!(
-        error.message.contains("must have a bit-stream type"),
-        "{}",
-        error.message
-    );
-    assert_eq!(node.text_at(error.range).trim(), "R");
+    let scope = scope_of_sv("localparam real R[2] = '{1.0, 2.0}; localparam string S = \"AB\";");
+    for (stream, operand, target) in [
+        ("{>>{R}}", "R", None),
+        (
+            "{>>{S, 1 ? 1.0 : 2.0}}",
+            "1 ? 1.0 : 2.0",
+            Some(DataType::int()),
+        ),
+    ] {
+        let node = expr_sv(stream);
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, target.as_ref());
+        assert!(value.is_none(), "{stream}: {value:?}");
+        let [error] = diagnostics.all()[..] else {
+            panic!("{stream}: {:?}", diagnostics.all())
+        };
+        assert!(
+            error.message.contains("must have a bit-stream type"),
+            "{stream}: {}",
+            error.message
+        );
+        assert_eq!(node.text_at(error.range).trim(), operand);
+    }
 }
 
 /// A simple type gives the block width in bits (IEEE 1800-2017 §11.4.14.2).

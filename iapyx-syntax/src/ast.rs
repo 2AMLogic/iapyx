@@ -4067,7 +4067,7 @@ impl StreamConcat {
     pub fn expressions(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
         self.0
             .children()
-            .filter(|node| matches!(node.kind(), EXPR | WITH_CLAUSE))
+            .filter(|node| is_expr(node) || node.kind() == WITH_CLAUSE)
     }
 }
 
