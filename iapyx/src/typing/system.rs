@@ -27,32 +27,6 @@ fn int(number: i128) -> Evaluated {
     Evaluated::new(DataType::int(), Some(Value::int(number, 32, Sign::Signed)))
 }
 
-/// The type a system function gives its result in a constant expression,
-/// which elaboration reads beside the value: `int` for `$bits`, `$clog2`,
-/// the array query functions, `$countones` and `$countbits` (IEEE
-/// 1800-2017 §20.6, §20.7, §20.8, §20.9; IEEE 1364-2005 §17.11), one
-/// `bit` for `$onehot`, `$onehot0` and `$isunknown` (§20.9), an
-/// `integer` for `$rtoi` and a `time` for `$realtobits` (IEEE 1364-2005
-/// §17.4; IEEE 1800-2017 §20.4). `name` is the function's without its `$`.
-/// `None` for a function the typing layer types another way or not at all.
-pub(crate) fn constant_result_type(name: &str) -> Option<DataType> {
-    Some(match name {
-        "bits" | "clog2" | "countones" | "countbits" => DataType::int(),
-        "onehot" | "onehot0" | "isunknown" => DataType::bit(),
-        "size"
-        | "left"
-        | "right"
-        | "high"
-        | "low"
-        | "increment"
-        | "dimensions"
-        | "unpacked_dimensions" => DataType::int(),
-        "rtoi" => DataType::integer(),
-        "realtobits" => DataType::time(),
-        _ => return None,
-    })
-}
-
 /// The mathematical functions (IEEE 1364-2005 §17.11; IEEE 1800-2017
 /// §20.8), of which [`TWO_ARGUMENTS`] take two arguments.
 const MATHEMATICAL: [&str; 21] = [
@@ -2010,7 +1984,10 @@ impl Evaluator<'_> {
         let Some(parts) = self.bit_stream_parts(name, arg, &evaluated) else {
             return Evaluated::error();
         };
-        let result_type = constant_result_type(name).expect("the type of a bit-vector query");
+        let result_type = match query {
+            BitQuery::CountOnes => DataType::int(),
+            BitQuery::OneHot | BitQuery::OneHot0 | BitQuery::IsUnknown => DataType::bit(),
+        };
         Evaluated::new(
             result_type,
             parts.map(|parts| {
