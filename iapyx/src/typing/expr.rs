@@ -672,6 +672,15 @@ impl Evaluator<'_> {
             | SyntaxKind::TYPED_ASSIGN_PATTERN
             | SyntaxKind::INSIDE_EXPR
             | SyntaxKind::STREAM_CONCAT => SELF,
+            // A method on an expression, such as `(a).sum with (item)`,
+            // has the same self-determined result as a call on a path.
+            SyntaxKind::MEMBER_EXPR
+                if node.children().any(|child| {
+                    matches!(child.kind(), SyntaxKind::ARG_LIST | SyntaxKind::WITH_CLAUSE)
+                }) =>
+            {
+                SELF
+            }
             _ => ctx,
         };
         let key = SelectorRead {

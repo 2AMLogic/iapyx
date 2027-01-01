@@ -37,10 +37,10 @@ use crate::typing::expr::{
 };
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{
-    array_receiver, array_written, bare_write_name, deferred_array_method, dotted_method_name,
-    gives_no_value, has_no_methods, iterated_key, method_of, no_such_method, putc, sorted_keys,
-    string_byte, string_written, wildcard_index, writing_method, ArrayMethod, EnumMethod, Method,
-    MethodCall,
+    array_receiver, array_written, bare_method_name, bare_write_name, deferred_array_method,
+    dotted_method_name, gives_no_value, has_no_methods, iterated_key, method_of, no_such_method,
+    putc, sorted_keys, string_byte, string_written, wildcard_index, writing_method, ArrayMethod,
+    EnumMethod, Method, MethodCall,
 };
 use crate::typing::operators::Operand;
 use crate::typing::reductions::{children_in_scope, Reduction};
@@ -1516,8 +1516,7 @@ impl<'a> Evaluator<'a> {
                     | SyntaxKind::ASSIGN_PATTERN
                     | SyntaxKind::TAGGED_EXPR
                     | SyntaxKind::MEMBER_EXPR
-            ) || bare_write(&node).is_some()
-                || dotted_name(&node).is_some()
+            ) || dotted_method(&node).is_some()
                 || predicate_of(&node).is_some()
                 || ast::CaseStmt::cast(node).is_some_and(|case| case.is_matches())
         }) {
@@ -2910,7 +2909,7 @@ impl Frame<'_> {
                 // reading the active tag, which depends on execution.
                 LVALUE if mode == FrameMode::CheckDeclarations => {
                     if let Some(target) = ast::Lvalue::from_syntax(node.clone()).expr() {
-                        if target.kind() == MEMBER_EXPR || dotted_name(&target).is_some() {
+                        if target.kind() == MEMBER_EXPR || dotted_method(&target).is_some() {
                             self.read_declarations(evaluator, |inner| inner.type_of(&target));
                             continue;
                         }
@@ -3079,19 +3078,16 @@ impl Frame<'_> {
                 None => pending.extend(children_in_scope(&node)),
             }
             pending[start..].reverse();
-            let (callee, call) = match ast::Call::cast(node.clone()) {
-                Some(call) => (call.callee(), Some(call)),
-                None if callees.contains(&node) => continue,
-                None => (ast::PathExpr::cast(node.clone()), None),
+            if callees.contains(&node) {
+                continue;
+            }
+            let Some((callee, name, call)) = dotted_method(&node) else {
+                continue;
             };
-            let Some(callee) = callee else { continue };
             if call.is_some() {
                 callees.push(callee.syntax().clone());
             }
             let at = callee.syntax().text_range();
-            let Some(name) = dotted_method_name(&callee) else {
-                continue;
-            };
             let text = identifier_key(name.first_token_text().unwrap_or_default());
             // The `with` clause of any other method is reported where the
             // call is typed.
@@ -6495,16 +6491,19 @@ fn bare_write(node: &SyntaxNode) -> Option<ast::PathExpr> {
     ast::PathExpr::cast(node.clone()).filter(|path| bare_write_name(path).is_some())
 }
 
-/// The name a dot of `node` precedes, when `node` is a call whose callee
-/// ends in one, as `q.size()` does, or a path that ends in one, as `s.a`
-/// does (IEEE 1800-2017 Annex A.8.2): where a method is written, whatever
-/// its name. A member of a struct can have the same one.
-fn dotted_name(node: &SyntaxNode) -> Option<SyntaxNode> {
-    let callee = match ast::Call::cast(node.clone()) {
-        Some(call) => call.callee(),
-        None => ast::PathExpr::cast(node.clone()),
-    };
-    dotted_method_name(&callee?)
+/// A possible method on a named receiver (IEEE 1800-2017 Annex A.8.2).
+/// A bare method can have selects on its result, as in `a.sum[0]`. The
+/// receiver's type distinguishes a method from a struct member.
+fn dotted_method(node: &SyntaxNode) -> Option<(ast::PathExpr, SyntaxNode, Option<ast::Call>)> {
+    if let Some(call) = ast::Call::cast(node.clone()) {
+        let path = call.callee()?;
+        let name = dotted_method_name(&path)?;
+        Some((path, name, Some(call)))
+    } else {
+        let path = ast::PathExpr::cast(node.clone())?;
+        let name = bare_method_name(&path)?;
+        Some((path, name, None))
+    }
 }
 
 /// Every path of `expression` that ends in the name of a method that writes

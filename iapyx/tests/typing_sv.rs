@@ -34676,6 +34676,110 @@ fn the_iterator_of_a_reduction_is_local_to_its_with_clause() {
     assert_eq!(eval_sv(&scope, "R").to_i128(), Some(3));
 }
 
+/// Integral and string comparisons read the same reduction (§11.4.13).
+/// Each element runs the projection once, even on a grouped receiver.
+#[test]
+fn a_mixed_inside_selector_evaluates_a_reduction_once() {
+    let scope = scope_of_sv(r#"localparam int A[2] = '{30, 35}; localparam string S = "A";"#);
+    for call in [
+        "A.sum with (item)",
+        "(A).sum with (item)",
+        "A.sum(v) with (v)",
+        "(A).sum(v) with (v)",
+    ] {
+        let expr = format!("{call} inside {{999, S}}");
+        let mut diagnostics = Diagnostics::new();
+        let options = Options {
+            max_steps: 2,
+            ..Options::default()
+        };
+        let value = Evaluator::with_options(&scope, &mut diagnostics, options)
+            .evaluate(&expr_sv(&expr), None);
+        assert_eq!(value, Some(Value::bit(true)), "{expr}: {diagnostics:?}");
+        assert!(diagnostics.all().is_empty(), "{expr}: {diagnostics:?}");
+    }
+
+    for receiver in ["a", "(a)"] {
+        let scope = scope_of_sv(&format!(
+            r#"function automatic int f();
+                 int a[2] = '{{1, 2}};
+                 int p[$] = '{{30, 35, 31, 35}};
+                 string s = "A";
+                 int hit = {receiver}.sum with (p.pop_front()) inside {{999, s}};
+                 return hit * 10 + p.size();
+               endfunction"#
+        ));
+        assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(12), "{receiver}");
+    }
+}
+
+/// A select on the result leaves the operand check in force (§7.12.3).
+/// Checking the method does not execute the selector.
+#[test]
+fn a_bare_reduction_before_a_select_is_checked_in_an_untaken_statement() {
+    for call in [
+        "a.sum[0]",
+        "a.sum[7:0]",
+        "a.sum()[0]",
+        "(a).sum[0]",
+        "rows[1].sum[0]",
+    ] {
+        one_error_at(
+            &format!(
+                "function automatic int f();
+                   struct {{ int score; }} a[2], rows[2][2];
+                   if (0) return {call};
+                   return 55;
+                 endfunction
+                 localparam R = f();"
+            ),
+            "sum",
+            "the `sum` method combines integral or real values",
+        );
+    }
+    let scope = scope_of_sv(
+        "function automatic int f();
+           int a[2] = '{1, 2};
+           int p[$] = '{0};
+           if (0) return a.sum[p.pop_front()];
+           return a.sum[0] * p.size();
+         endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(1));
+}
+
+/// Only array methods can declare an iterator with their argument (§7.12).
+/// An ordinary function argument remains a read even in skipped code.
+#[test]
+fn a_with_clause_on_a_function_does_not_hide_argument_reads() {
+    for name in ["g", "sum"] {
+        one_error_at(
+            &format!(
+                "int signal;
+                 function automatic int {name}(int n); return n; endfunction
+                 localparam R = 1 || {name}(signal) with (1);"
+            ),
+            "signal",
+            "`signal` is a variable",
+        );
+    }
+    for name in ["g", "s.compare", "(s).compare"] {
+        one_error_at(
+            &format!(
+                "function automatic int g(int n); return n; endfunction
+                 function automatic int f();
+                   string s;
+                   if (0) return {name}(missing) with (1);
+                   return 55;
+                 endfunction
+                 localparam R = f();"
+            ),
+            "missing",
+            "`missing` is not a name this scope knows",
+        );
+    }
+}
+
 /// A conditional can be the whole projection (§7.12.3, §11.4.11). Both arms
 /// see the iterator, including when the function body is checked before use.
 #[test]

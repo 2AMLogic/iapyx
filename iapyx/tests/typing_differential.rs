@@ -8498,6 +8498,7 @@ fn verilator_refuses_a_malformed_reduction_in_a_statement_that_does_not_run() {
             "expects simple variable name",
         ),
         ("struct_operand", "s.sum()", "expects a numeric"),
+        ("selected_struct_operand", "s.sum[0]", "expects a numeric"),
         (
             "qualified_index",
             "a.sum with (item::index() == 1 ? 1 : 2)",

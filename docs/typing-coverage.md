@@ -1323,6 +1323,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::a_reduction_has_the_type_of_the_element_or_of_its_with_clause`
 - `tests/typing_sv.rs::a_reduction_gives_the_width_of_a_declaration_of_an_elaborated_design`
 - `tests/typing_sv.rs::the_iterator_of_a_reduction_is_local_to_its_with_clause`
+- `tests/typing_sv.rs::a_mixed_inside_selector_evaluates_a_reduction_once`
+- `tests/typing_sv.rs::a_bare_reduction_before_a_select_is_checked_in_an_untaken_statement`
+- `tests/typing_sv.rs::a_with_clause_on_a_function_does_not_hide_argument_reads`
 - `tests/typing_sv.rs::a_reduction_can_project_a_conditional`
 - `tests/typing_sv.rs::a_reduction_in_a_later_enum_initializer_opens_its_own_scope`
 - `tests/typing_sv.rs::an_empty_reduction_checks_calls_without_running_the_projection`
@@ -5173,6 +5176,18 @@ value, so `item.index()` reads its index and `item::index()` is an error
 at `::` (§7.12.4). An empty array gives zero in the projected type.
 The evaluator checks the functions called by the clause without running
 the clause (§13.4.3).
+
+When an `inside` set contains both integers and strings, its comparisons
+share the result of a projected reduction (§11.4.13). For both `a.sum`
+and `(a).sum`, the projection runs once per element. The declaration pass
+checks the operand of a bare reduction even if a select follows it in an
+untaken statement, as in `if (0) return a.sum[0];`. As for other methods,
+this pass skips type-query operands. In `return $bits(a.sum(1, 2));` the
+argument count is checked only if the statement runs.
+
+Only array manipulation methods bind an iterator (§7.12). A `with` clause
+on an ordinary function call leaves its arguments subject to the usual
+constant-expression checks.
 
 The rows were measured on 2027-01-01 with the pinned Icarus Verilog 13.0
 (`iverilog -g2012`) and Verilator 5.054 (`verilator --binary -Wno-fatal`).

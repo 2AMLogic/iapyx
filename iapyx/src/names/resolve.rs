@@ -56,7 +56,9 @@ use super::{
 use crate::connections::{match_connections, Matches, Reached, Wildcard};
 use crate::elab::plan::IndexRead;
 use crate::typing::data_type::Range;
-use crate::typing::methods::{EnumMethod, Method, StringMethod};
+use crate::typing::methods::{
+    optional_predicate_method, predicate_locator, EnumMethod, Method, StringMethod,
+};
 use crate::typing::reductions::IteratorClause;
 use crate::typing::scope::identifier_key;
 
@@ -220,31 +222,6 @@ const PARAMETERLESS_ARRAY_METHODS: &[&str] = &[
     "pop_back",
     "shuffle",
     "reverse",
-];
-
-/// Array manipulation methods callable with or without an iterator expression (§7.12).
-const OPTIONAL_PREDICATE_METHODS: &[&str] = &[
-    "sort",
-    "rsort",
-    "sum",
-    "product",
-    "and",
-    "or",
-    "xor",
-    "unique",
-    "unique_index",
-    "min",
-    "max",
-];
-
-/// Array locators that require an iterator expression (§7.12.1).
-const PREDICATE_LOCATORS: &[&str] = &[
-    "find",
-    "find_index",
-    "find_first",
-    "find_first_index",
-    "find_last",
-    "find_last_index",
 ];
 
 /// The coverage methods of Table 19-5 that take no argument, and so can be
@@ -2297,13 +2274,6 @@ fn identifier_head(path: &Path) -> Option<&Segment> {
 fn array_method_predicate(call: &SyntaxNode) -> Option<(SyntaxNode, SyntaxNode, String)> {
     let filter = call.child_node(WITH_CLAUSE)?;
     let receiver = call.child_node(PATH_EXPR)?;
-    let path = path::parse(&receiver);
-    let method = path.segments.last()?.text.as_str();
-    if path.links.last() != Some(&Link::Member)
-        || !(PREDICATE_LOCATORS.contains(&method) || OPTIONAL_PREDICATE_METHODS.contains(&method))
-    {
-        return None;
-    }
     let iterator = IteratorClause::of_call(call)?.name;
     Some((receiver, filter, iterator))
 }
@@ -9808,7 +9778,7 @@ impl Builder {
                 }
                 None => node,
             });
-            chain.push((current.text_range(), rest, written, parenthesized));
+            chain.push((current, rest, written, parenthesized));
             match inner {
                 Some(inner) if matches!(inner.kind(), MEMBER_EXPR | SELECT_EXPR) => current = inner,
                 other => break other,
@@ -9831,7 +9801,7 @@ impl Builder {
         let mut steps = Vec::new();
         let mut suffix = String::new();
         selects.written = text.clone();
-        for (range, rest, written, parenthesized) in chain.into_iter().rev() {
+        for (member, rest, written, parenthesized) in chain.into_iter().rev() {
             if let Some(paren) = &parenthesized {
                 selects.written.clone_from(paren);
                 suffix.clear();
@@ -9842,12 +9812,7 @@ impl Builder {
             }
             let arguments = rest.iter().find(|part| part.kind() == ARG_LIST);
             let filter = rest.iter().find(|part| part.kind() == WITH_CLAUSE);
-            let iterator = filter
-                .and_then(|filter| {
-                    let arguments = arguments.cloned().and_then(ast::ArgList::cast);
-                    IteratorClause::of(filter, arguments.as_ref())
-                })
-                .map(|clause| clause.name);
+            let iterator = IteratorClause::of_call(&member).map(|clause| clause.name);
             let mut randomize = false;
             // A `with` clause that is an inline constraint of a call of
             // `randomize()` is read once the receiver of the call is known.
@@ -9867,7 +9832,7 @@ impl Builder {
                 randomize = name_text == "randomize";
                 let index_dimension = selects.iterator_index(name_text);
                 steps.push(ResultStep {
-                    expression_range: Some(range),
+                    expression_range: Some(member.text_range()),
                     parenthesized,
                     segment: Segment {
                         text: name_text.to_owned(),
@@ -20794,11 +20759,11 @@ impl Builder {
         {
             return Ok(Cursor::Builtin);
         }
-        let array_method = PARAMETERLESS_ARRAY_METHODS.contains(&name)
-            || OPTIONAL_PREDICATE_METHODS.contains(&name);
+        let array_method =
+            PARAMETERLESS_ARRAY_METHODS.contains(&name) || optional_predicate_method(name);
         let array_call = call
             && (array_method
-                || PREDICATE_LOCATORS.contains(&name)
+                || predicate_locator(name)
                 || ARRAY_METHODS_WITH_ARGUMENTS.contains(&name));
         if receiver_indices < ty.unpacked_rank {
             return (array_method || array_call)

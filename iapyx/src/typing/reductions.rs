@@ -22,7 +22,10 @@ use iapyx_value::Sign;
 use crate::typing::data_type::{ArrayDimension, ArrayType, DataType};
 use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
 use crate::typing::expr::{value_selections, whole_expression};
-use crate::typing::methods::{compare_assoc_keys, Method, MethodCall};
+use crate::typing::methods::{
+    compare_assoc_keys, dotted_method_name, optional_predicate_method, predicate_locator, Method,
+    MethodCall,
+};
 use crate::typing::operators::Operand;
 use crate::typing::scope::{identifier_key, Binding, IteratorIndex, LocalNames};
 use crate::typing::value::Value;
@@ -102,11 +105,8 @@ fn clause_expression(clause: &SyntaxNode) -> Option<SyntaxNode> {
 }
 
 impl IteratorClause {
-    /// `None` when the clause holds no expression, as the constraint block
-    /// of a `randomize` does (§18.7), or when the arguments are anything but
-    /// one identifier.
-    pub(crate) fn of(clause: &SyntaxNode, arguments: Option<&ast::ArgList>) -> Option<Self> {
-        let expression = clause_expression(clause)?;
+    /// The default iterator or the one identifier supplied by the call.
+    pub(super) fn of(expression: SyntaxNode, arguments: Option<&ast::ArgList>) -> Option<Self> {
         let written: Vec<_> = arguments.iter().flat_map(|list| list.args()).collect();
         let (name, declared) = match written.as_slice() {
             _ if arguments.is_some_and(ast::ArgList::has_trailing_comma) => return None,
@@ -128,13 +128,11 @@ impl IteratorClause {
     /// The clause of `call`, a [`SyntaxKind::CALL`] or a
     /// [`SyntaxKind::MEMBER_EXPR`].
     pub(crate) fn of_call(call: &SyntaxNode) -> Option<Self> {
+        let expression = iterator_expression(call)?;
         let arguments = call
             .child_node(SyntaxKind::ARG_LIST)
             .and_then(ast::ArgList::cast);
-        Self::of(
-            &call.child_node(SyntaxKind::WITH_CLAUSE)?,
-            arguments.as_ref(),
-        )
+        Self::of(expression, arguments.as_ref())
     }
 
     /// The element and its index, with just their types when checking a clause.
@@ -157,11 +155,24 @@ impl IteratorClause {
     }
 }
 
-/// Whether `call` has a `with (expression)`, so that its arguments declare an
-/// iterator and read nothing, well formed or not (IEEE 1800-2017 §7.12).
-pub(crate) fn iterates(call: &SyntaxNode) -> bool {
-    call.child_node(SyntaxKind::WITH_CLAUSE)
-        .is_some_and(|clause| clause_expression(&clause).is_some())
+/// Only a dotted array manipulation method binds an iterator (§7.12).
+/// Recognize the method before checking its arguments so that a malformed
+/// declaration still gets the method's own diagnostic.
+pub(super) fn iterator_expression(call: &SyntaxNode) -> Option<SyntaxNode> {
+    let clause = call.child_node(SyntaxKind::WITH_CLAUSE)?;
+    let name = match call.kind() {
+        SyntaxKind::CALL => {
+            let callee = ast::Call::from_syntax(call.clone()).callee()?;
+            dotted_method_name(&callee)?
+        }
+        SyntaxKind::MEMBER_EXPR => call.child_node(SyntaxKind::PATH_NAME)?,
+        _ => return None,
+    };
+    let method = identifier_key(name.first_token_text()?);
+    if !optional_predicate_method(method) && !predicate_locator(method) {
+        return None;
+    }
+    clause_expression(&clause)
 }
 
 /// The children of `node` that read names of the scope it is written in. The
@@ -169,7 +180,7 @@ pub(crate) fn iterates(call: &SyntaxNode) -> bool {
 /// clause that reads it are left out: the call is read whole, with the
 /// iterator in scope.
 pub(crate) fn children_in_scope(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
-    let iterates = iterates(node);
+    let iterates = iterator_expression(node).is_some();
     node.children().filter(move |child| {
         !(iterates && matches!(child.kind(), SyntaxKind::ARG_LIST | SyntaxKind::WITH_CLAUSE))
     })
@@ -357,14 +368,14 @@ impl Evaluator<'_> {
             self.method_argument_count(Method::Reduction(method), receiver, call)?;
             return Ok(None);
         };
-        if let Some(found) = IteratorClause::of(&clause, call.args.as_ref()) {
-            return Ok(Some(found));
-        }
-        if clause_expression(&clause).is_none() {
+        let Some(expression) = clause_expression(&clause) else {
             return Err(self.error(
                 clause.text_range(),
                 format!("the `with` clause of `{name}` holds an expression in parentheses"),
             ));
+        };
+        if let Some(found) = IteratorClause::of(expression, call.args.as_ref()) {
+            return Ok(Some(found));
         }
         if let Some(argument) = only {
             return Err(self.error(

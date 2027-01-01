@@ -13,7 +13,7 @@ use crate::typing::declaration::{declares_enum, enum_member_names, name_range};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::SkippedReads;
 use crate::typing::methods::{dotted_method_name, writing_method, ArrayMethod, EnumMethod};
-use crate::typing::reductions::{children_in_scope, iterates, IteratorClause};
+use crate::typing::reductions::{children_in_scope, iterator_expression, IteratorClause};
 use crate::typing::scope::{identifier_key, Binding, ConstantName, FunctionScope, Resolver};
 
 pub(super) enum BodyError {
@@ -1063,10 +1063,8 @@ fn walk_on(
                 pending.extend(node.children().map(|child| Visit::Node(child, access)));
             }
             CALL => {
-                let clause = IteratorClause::of_call(&node);
-                call_children(
-                    ast::Call::from_syntax(node.clone()),
-                    iterates(&node),
+                let clause = call_children(
+                    ast::Call::from_syntax(node),
                     access,
                     &locals,
                     scope,
@@ -1481,8 +1479,6 @@ fn port_name_range(port: &ast::TfPort) -> TextRange {
 #[allow(clippy::too_many_arguments)]
 fn call_children(
     call: ast::Call,
-    // Whether the arguments declare an iterator, which reads nothing.
-    iterates: bool,
     access: Access,
     locals: &[(String, Local)],
     scope: &dyn Resolver,
@@ -1491,9 +1487,9 @@ fn call_children(
     operands: &mut Vec<TextRange>,
     calls: Option<&mut Vec<ReferencedCall>>,
     errors: &mut ReadErrors,
-) -> Result<(), BodyError> {
+) -> Result<Option<IteratorClause>, BodyError> {
     let Some(callee) = call.callee() else {
-        return Ok(());
+        return Ok(None);
     };
     let name = callee.name().unwrap_or_default();
     let args = call.args();
@@ -1529,6 +1525,11 @@ fn call_children(
         }
         // Receiver selects have the same restrictions as an ordinary path.
         pending.extend(callee.selects().map(|node| Visit::Node(node, select)));
+        // An array iterator is a declaration. Visit its expression in its
+        // own scope and leave malformed arguments to the method check.
+        if let Some(expression) = iterator_expression(call.syntax()) {
+            return Ok(IteratorClause::of(expression, args.as_ref()));
+        }
     } else if callee.is_system() {
         // The name is checked whether or not the statement runs. A constant
         // value is required of a call tree that is not run; a body that is
@@ -1561,7 +1562,6 @@ fn call_children(
     }
 
     let type_query = is_type_query(&callee);
-    let args = args.filter(|_| !iterates);
     for (index, arg) in args.iter().flat_map(ast::ArgList::args).enumerate() {
         let needs_value = !matches!(access, Access::UntakenRead | Access::UntakenIndex)
             && site.skipped_reads().is_some_and(|(reads, path)| {
@@ -1575,7 +1575,7 @@ fn call_children(
         };
         pending.push(Visit::Node(arg.syntax().clone(), operand));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Whether a path ends in the name of a method that writes a dynamic array,

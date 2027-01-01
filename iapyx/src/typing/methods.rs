@@ -18,7 +18,7 @@
 //! same way (`Frame::array_call` there, and `array_written` here).
 
 use iapyx_syntax::ast::{self, AstNode};
-use iapyx_syntax::{SyntaxKind, SyntaxNode};
+use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, EnumType, VectorType};
@@ -1698,14 +1698,31 @@ pub(super) fn deferred_array_method(ty: &DataType, name: &str) -> Option<String>
         {
             true
         }
-        "find" | "find_index" | "find_first" | "find_first_index" | "find_last"
-        | "find_last_index" | "min" | "max" | "unique" | "unique_index" => false,
+        "min" | "max" | "unique" | "unique_index" => false,
+        _ if predicate_locator(name) => false,
         _ => return None,
     };
     let action = if writes { ", which writes it," } else { "" };
     Some(format!(
         "the `{name}` method of {receiver}{action} in a constant function"
     ))
+}
+
+/// Array manipulation methods callable with or without an iterator expression (§7.12).
+pub(crate) fn optional_predicate_method(name: &str) -> bool {
+    Reduction::from_name(name).is_some()
+        || matches!(
+            name,
+            "sort" | "rsort" | "unique" | "unique_index" | "min" | "max"
+        )
+}
+
+/// Array locators that require an iterator expression (§7.12.1).
+pub(crate) fn predicate_locator(name: &str) -> bool {
+    matches!(
+        name,
+        "find" | "find_index" | "find_first" | "find_first_index" | "find_last" | "find_last_index"
+    )
 }
 
 /// The order of the keys of an associative array (IEEE 1800-2017 §7.8):
@@ -1902,9 +1919,21 @@ pub(super) fn bare_write_name(path: &ast::PathExpr) -> Option<SyntaxNode> {
 
 /// The final dot name of a path, if it can name a method.
 pub(super) fn dotted_method_name(path: &ast::PathExpr) -> Option<SyntaxNode> {
-    let (separator, name) = path
-        .syntax()
-        .children_with_tokens()
+    last_dotted_name(path.syntax().children_with_tokens())
+}
+
+/// In a path with no argument list, trailing selects apply to the result
+/// of a bare method, as in `a.sum[0]` (IEEE 1800-2017 Annex A.8.2).
+pub(super) fn bare_method_name(path: &ast::PathExpr) -> Option<SyntaxNode> {
+    last_dotted_name(
+        path.syntax()
+            .children_with_tokens()
+            .filter(|part| part.kind() != SyntaxKind::SELECT),
+    )
+}
+
+fn last_dotted_name(parts: impl Iterator<Item = SyntaxElement>) -> Option<SyntaxNode> {
+    let (separator, name) = parts
         .filter(|element| !element.is_trivia())
         .fold((None, None), |(_, last), element| (last, Some(element)));
     let name = name?.into_node()?;
