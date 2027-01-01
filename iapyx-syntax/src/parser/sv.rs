@@ -303,6 +303,13 @@ impl<'s> Parser<'s> {
 
     /// `import pkg::* , pkg::item ;` (§A.2.1.1, §26.3).
     pub(super) fn import_decl(&mut self) {
+        // A caller that takes `dpi_import_export` reads it itself, so one
+        // that arrives here is misplaced. The whole declaration is read
+        // after the report, so that what follows it is read as written.
+        if self.nth(1) == STRING {
+            self.error(misplaced_dpi("import"));
+            return self.dpi_import_decl();
+        }
         let mark = self.start(IMPORT_DECL);
         self.bump();
         loop {
@@ -330,6 +337,10 @@ impl<'s> Parser<'s> {
     /// `export *::* ;` or `export pkg::* , pkg::item ;` of a package
     /// (§A.1.1 package_export_declaration, §26.6).
     pub(super) fn export_decl(&mut self) {
+        if self.nth(1) == STRING {
+            self.error(misplaced_dpi("export"));
+            return self.dpi_export_decl();
+        }
         let mark = self.start(EXPORT_DECL);
         self.bump();
         if self.eat(STAR) {
@@ -2323,4 +2334,14 @@ impl<'s> Parser<'s> {
             self.expr();
         }
     }
+}
+
+/// The diagnostic of a DPI declaration where `dpi_import_export` is no item
+/// (§A.1.4, §35.4): a class, a subroutine or a procedural block.
+fn misplaced_dpi(keyword: &str) -> alloc::string::String {
+    alloc::format!(
+        "a DPI {keyword} declaration is not allowed here: it is an item of a module, \
+         an interface, a program, a package, a generate block or the compilation unit \
+         (§A.1.4, §35.4)"
+    )
 }

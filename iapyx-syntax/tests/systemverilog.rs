@@ -8858,6 +8858,48 @@ fn malformed_dpi_declarations_are_rejected() {
 }
 
 #[test]
+fn a_dpi_declaration_in_a_class_or_a_subroutine_is_reported_once_and_read_past() {
+    // `dpi_import_export` is no `class_item` and no `block_item_declaration`
+    // (§A.1.4, §A.1.9). Each declaration gets one diagnostic at its keyword,
+    // and what follows it is read as written.
+    for (declaration, keyword) in [
+        ("import \"DPI-C\" function void f();", "import"),
+        (
+            "import \"DPI-C\" context c_f = function int f(input int a);",
+            "import",
+        ),
+        ("import \"DPI-C\" task t();", "import"),
+        ("export \"DPI-C\" function g;", "export"),
+    ] {
+        let mut sources = vec![
+            format!("module m; class C; {declaration} int x; endclass endmodule"),
+            format!("module m; interface class I; {declaration} endclass endmodule"),
+        ];
+        // `export` is not read where a statement may stand, which reports it
+        // as no statement.
+        if keyword == "import" {
+            sources.push(format!(
+                "module m; function void h(); {declaration} endfunction endmodule"
+            ));
+        }
+        for source in sources {
+            let source = format!("{source}\nmodule n; endmodule");
+            let parsed = parse_systemverilog(&source);
+            let rendered = parsed.render("t.sv");
+            let column = source.find(keyword).unwrap() + 1;
+            assert_eq!(parsed.diagnostics().len(), 1, "{source}\n{rendered}");
+            assert!(
+                rendered.contains(&format!(
+                    "t.sv:1:{column}: error: a DPI {keyword} declaration is not allowed here"
+                )),
+                "{source}\n{rendered}"
+            );
+            assert_eq!(parsed.syntax().text(), source.as_str());
+        }
+    }
+}
+
+#[test]
 fn packed_implicit_types_in_assertion_ports() {
     for decl in ["property", "sequence"] {
         for signing in ["", "signed ", "unsigned "] {
