@@ -213,10 +213,8 @@ module top; logic [7:0] d[3][2]; up u[3](d); endmodule
         }
         let source = work.path().join(format!("case{index}.v"));
         fs::write(&source, &program).expect("the source");
-        let model = work.path().join(format!("case{index}.vvp"));
         for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, language);
-            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            let (accepted, printed) = read_by(simulator, language, &source);
             if *simulator == "iverilog" {
                 assert!(
                     !accepted && printed.contains(icarus),
@@ -266,9 +264,7 @@ fn an_unpacked_array_of_the_wrong_shape_is_refused_as_the_references_refuse_it()
         let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, &program).expect("the source");
         for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let model = work.path().join(format!("case{index}.vvp"));
-            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            let (accepted, printed) = read_by(simulator, Language::SystemVerilog, &source);
             let message = if *simulator == "iverilog" {
                 "needs an array index here"
             } else {

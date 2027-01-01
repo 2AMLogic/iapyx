@@ -325,6 +325,26 @@ pub enum NetType {
 }
 
 impl NetType {
+    /// A net type keyword.
+    pub(crate) fn parse(word: &str) -> Option<Self> {
+        Some(match word {
+            "wire" => NetType::Wire,
+            "tri" => NetType::Tri,
+            "tri0" => NetType::Tri0,
+            "tri1" => NetType::Tri1,
+            "wand" => NetType::Wand,
+            "wor" => NetType::Wor,
+            "triand" => NetType::Triand,
+            "trior" => NetType::Trior,
+            "supply0" => NetType::Supply0,
+            "supply1" => NetType::Supply1,
+            "trireg" => NetType::Trireg,
+            "uwire" => NetType::Uwire,
+            "interconnect" => NetType::Interconnect,
+            _ => return None,
+        })
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             NetType::Wire => "wire",

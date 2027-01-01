@@ -63,9 +63,7 @@ fn udp_arrays_match_their_individual_instances() {
     fs::write(&scalar, program(&instances)).unwrap();
     for (simulator, _, version) in references() {
         let printed = if simulator == "iverilog" {
-            let flags = reference_flags(simulator, Language::Verilog2005);
-            let (ok, stderr) =
-                reference_stderr(simulator, &flags, &source, &work.path().join("arrays.vvp"));
+            let (ok, stderr) = read_by(simulator, Language::Verilog2005, &source);
             assert!(
                 !ok && stderr.contains("UDPs with a range"),
                 "{version}: {stderr}"
@@ -102,9 +100,7 @@ fn udp_array_width_errors_are_reported_at_the_terminal() {
         assert_eq!(found.design.sources().text(error.loc.unwrap()), Some(bad));
         fs::write(&source, &text).unwrap();
         for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, language);
-            let (ok, stderr) =
-                reference_stderr(simulator, &flags, &source, &work.path().join("width.vvp"));
+            let (ok, stderr) = read_by(simulator, language, &source);
             let reason = if *simulator == "iverilog" {
                 "UDPs with a range"
             } else {

@@ -122,6 +122,11 @@ A `` `line `` directive changes what the lines after it report themselves
 as, in diagnostics and in `` `__LINE__ `` and `` `__FILE__ ``, while the
 span still points at the text that was read.
 
+[`Preprocessed::malformed_directives`] records the byte offset in the output
+of each directive passed through with a syntax error. Later stages can
+match a diagnostic to one expansion even when several expansions point
+back to the same macro definition.
+
 ## Command line
 
 ```sh

@@ -168,13 +168,7 @@ fn a_reversed_select_in_a_branch_a_constant_condition_leaves_is_read_as_icarus_r
             index += 1;
             fs::write(&path, &source).expect("the source");
             for (simulator, _, version) in &references {
-                let flags = reference_flags(simulator, language);
-                let (accepted, printed) = reference_stderr(
-                    simulator,
-                    &flags,
-                    &path,
-                    &work.path().join(format!("case{index}.vvp")),
-                );
+                let (accepted, printed) = read_by(simulator, language, &path);
                 if *simulator == "iverilog" {
                     if read {
                         assert!(

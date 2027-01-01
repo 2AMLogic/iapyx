@@ -167,10 +167,8 @@ pub(super) fn check_references(
     verilator_accepts: bool,
 ) {
     fs::write(source, program).expect("the source");
-    let model = source.with_extension("vvp");
     for (simulator, _, version) in references {
-        let flags = reference_flags(simulator, Language::SystemVerilog);
-        let (accepted, printed) = reference_stderr(simulator, &flags, source, &model);
+        let (accepted, printed) = read_by(simulator, Language::SystemVerilog, source);
         assert_eq!(
             accepted,
             *simulator == "verilator" && verilator_accepts,

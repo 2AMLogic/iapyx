@@ -7,6 +7,7 @@ use iapyx_syntax::SyntaxNode;
 
 use super::build::ClassBindings;
 use super::{ElementId, FileId, InstanceId, ScopeId, SymbolId, TextRange};
+use crate::design::NetType;
 
 /// A declaration at the compilation unit or nested in another element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -439,6 +440,10 @@ impl SymbolKind {
 pub struct Symbol {
     pub name: String,
     pub kind: SymbolKind,
+    /// The built-in net type written in a net or port declaration, or
+    /// the default in effect where an implicit net is declared (§6.10).
+    /// User-defined nettypes and ports without a written net type have none.
+    pub net_type: Option<NetType>,
     /// The scope the name is declared in.
     pub scope: ScopeId,
     pub file: FileId,

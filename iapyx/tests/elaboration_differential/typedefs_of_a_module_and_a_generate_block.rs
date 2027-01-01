@@ -44,12 +44,7 @@ pub(super) fn all_three_refuse(name: &str, cases: &[Refused]) {
         );
         fs::write(&path, program).unwrap();
         for (simulator, _, version) in &references {
-            let (accepted, stderr) = reference_stderr(
-                simulator,
-                &reference_flags(simulator, Language::SystemVerilog),
-                &path,
-                &work.path().join("top.vvp"),
-            );
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
             let reason = if *simulator == "iverilog" {
                 icarus
             } else {
@@ -491,12 +486,7 @@ fn a_typedef_and_the_implicit_generate_index_share_one_scope() {
                 let output = run_iverilog(&path, work.path(), 0).unwrap();
                 assert_eq!(lines(&output), ["top.g[0] B=4"], "{version}: {program}");
             } else {
-                let (accepted, stderr) = reference_stderr(
-                    simulator,
-                    &reference_flags(simulator, Language::SystemVerilog),
-                    &path,
-                    &work.path().join("top.vvp"),
-                );
+                let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
                 assert!(
                     !accepted && stderr.contains("Reference to 'i' before declaration"),
                     "{version}: {program}: {stderr}"
@@ -566,12 +556,7 @@ fn a_typedef_named_by_a_data_query_before_its_declaration_is_refused_as_verilato
         );
         fs::write(&path, program).unwrap();
         for (simulator, _, version) in &references {
-            let (accepted, stderr) = reference_stderr(
-                simulator,
-                &reference_flags(simulator, Language::SystemVerilog),
-                &path,
-                &work.path().join("top.vvp"),
-            );
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
             if *simulator == "iverilog" {
                 assert!(accepted, "{version}: {program}: {stderr}");
             } else {
@@ -637,12 +622,7 @@ fn a_later_typedef_in_a_generate_block_hides_the_outer_type() {
                 let output = run_iverilog(&path, work.path(), index).unwrap();
                 assert_eq!(lines(&output).join("\n"), *expected, "{version}: {program}");
             } else {
-                let (accepted, stderr) = reference_stderr(
-                    simulator,
-                    &reference_flags(simulator, Language::SystemVerilog),
-                    &path,
-                    &work.path().join("top.vvp"),
-                );
+                let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
                 assert!(
                     !accepted && stderr.contains("Reference to 't' before declaration"),
                     "{version}: {program}: {stderr}"

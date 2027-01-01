@@ -75,13 +75,7 @@ fn a_range_on_a_parameter_type_that_takes_none_is_refused() {
         let path = work.path().join(format!("range{index}.sv"));
         fs::write(&path, &source).expect("the source");
         for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let (accepted, printed) = reference_stderr(
-                simulator,
-                &flags,
-                &path,
-                &work.path().join(format!("range{index}.vvp")),
-            );
+            let (accepted, printed) = read_by(simulator, Language::SystemVerilog, &path);
             assert!(
                 !accepted && printed.contains("syntax error"),
                 "{keyword}: {simulator} {version}: {printed}"

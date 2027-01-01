@@ -4843,6 +4843,106 @@ fn equality_of_unpacked_values_compares_each_part() {
     }
 }
 
+/// A diagnostic names its binary operator once, in backticks, in the
+/// spelling the syntax crate prints for the token. The two spellings of the
+/// bitwise exclusive nor, `^~` and `~^`, are one operator (IEEE 1800-2017
+/// §11.4.8) and both print as `~^`; the logical equivalence prints as `<->`
+/// (§11.4.7). An unpacked array is an operand of neither (Table 11-1), and
+/// the error is at the whole expression, typed or evaluated.
+#[test]
+fn an_unpacked_operand_names_the_operator_as_the_token_is_spelled() {
+    let scope = scope_of_sv("localparam int D[2] = '{5, 6};");
+    for (expression, expected) in [
+        (
+            "D ^~ 5",
+            "`~^` needs integral or real operands, not `int $ [0:1]` and `logic signed [31:0]`",
+        ),
+        (
+            "D ~^ 5",
+            "`~^` needs integral or real operands, not `int $ [0:1]` and `logic signed [31:0]`",
+        ),
+        (
+            "D <-> 5",
+            "`<->` needs integral, real or string operands, not `int $ [0:1]` and `logic signed [31:0]`",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all())
+        };
+        assert_eq!(error.message, expected, "{expression}");
+        assert_eq!(reported_text(expression, error.range), expression);
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all())
+        };
+        assert_eq!(error.message, expected, "{expression}");
+        assert_eq!(reported_text(expression, error.range), expression);
+    }
+}
+
+/// A compound assignment and an increment store the result of the binary
+/// operator they apply (IEEE 1800-2017 §11.4.1, §11.4.2), and an enum takes
+/// a value of another type through a cast alone (§6.19.3). The error names
+/// that operator once, in backticks, as the syntax crate spells its token:
+/// `+` for `+=` and `++`, `-` for `--`, `<<<` for `<<<=`. It is at the
+/// assignment, and at the statement of an increment.
+#[test]
+fn a_compound_assignment_to_an_enum_names_the_operator_it_applies() {
+    let decls = "typedef enum { ea, eb } e_t; typedef enum logic [3:0] { na, nb } n_t; \
+         function automatic int plus(); e_t e = ea; e += 1; return e; endfunction \
+         function automatic int up(); e_t e = ea; e++; return e; endfunction \
+         function automatic int down(); e_t e = eb; e--; return e; endfunction \
+         function automatic int toggled(); e_t e = ea; e ^= 1; return e; endfunction \
+         function automatic int shifted(); n_t e = na; e <<<= 1; return e; endfunction \
+         function automatic int scaled(); e_t e = ea; e *= 1.5; return e; endfunction";
+    let scope = scope_of_sv(decls);
+    let source = format!("module m;\n{decls}\nendmodule\n");
+    let int_enum = "enum int { ea, eb }";
+    for (call, place, operator, result, target) in [
+        ("plus()", "e += 1", "+", "logic signed [31:0]", int_enum),
+        ("up()", "e++;", "+", "bit signed [31:0]", int_enum),
+        ("down()", "e--;", "-", "bit signed [31:0]", int_enum),
+        ("toggled()", "e ^= 1", "^", "logic signed [31:0]", int_enum),
+        (
+            "shifted()",
+            "e <<<= 1",
+            "<<<",
+            "logic [3:0]",
+            "enum logic [3:0] { na, nb }",
+        ),
+        ("scaled()", "e *= 1.5", "*", "real", int_enum),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics),
+            None,
+            "{call}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{call}: {:?}", diagnostics.all())
+        };
+        assert_eq!(
+            error.message,
+            format!(
+                "the result of `{operator}` has type `{result}`, and the target has type `{target}`"
+            ),
+            "{call}"
+        );
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], place, "{call}");
+    }
+}
+
 /// Two struct types of separate declarations are not equivalent, whatever
 /// their members, and a typedef of one is (§6.22.1, §6.22.2). An integer atom
 /// type and a vector of its width, signing and state are equivalent, as two

@@ -62,13 +62,7 @@ fn a_disable_through_an_instance_select_is_read_by_icarus_and_refused_by_verilat
     let selected = work.path().join("selected.sv");
     fs::write(&selected, SELECTED).expect("the source");
     for (index, (simulator, _, version)) in references.iter().enumerate() {
-        let flags = reference_flags(simulator, Language::SystemVerilog);
-        let (accepted, printed) = reference_stderr(
-            simulator,
-            &flags,
-            &source,
-            &work.path().join(format!("case{index}.vvp")),
-        );
+        let (accepted, printed) = read_by(simulator, Language::SystemVerilog, &source);
         if *simulator == "iverilog" {
             assert!(accepted, "{simulator} {version} refuses it: {printed}");
             for generation in ["-g2012", "-g2005"] {
@@ -87,12 +81,7 @@ fn a_disable_through_an_instance_select_is_read_by_icarus_and_refused_by_verilat
             );
         }
         // The select after the last name: each reference refuses it.
-        let (accepted, printed) = reference_stderr(
-            simulator,
-            &flags,
-            &selected,
-            &work.path().join(format!("selected{index}.vvp")),
-        );
+        let (accepted, printed) = read_by(simulator, Language::SystemVerilog, &selected);
         let refused = match *simulator {
             "iverilog" => "Cannot find scope b['sd0] in top.b",
             _ => "Node of type CELLARRAYREF 'b' referenced by disable",

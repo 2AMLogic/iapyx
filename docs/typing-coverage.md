@@ -4758,6 +4758,16 @@ and dynamic array functions in Verilator at run time. iapyx evaluates
 all of them as constants. Elaboration of a run-time assignment remains
 separate (see [elaboration coverage](elaboration-coverage.md)).
 
+Given `localparam int A[3] = {257, 2, 3}`, `localparam int C[3] = {4, 5, 6}`
+and `typedef byte triple_t [3];`, iapyx and slang 12.3.0 evaluate
+`localparam triple_t D = {1'b1} ? {A} : {C};` to 1, 2 and 3.
+Each splice converts the elements individually (§10.10). Verilator 5.054
+reports missing elements 1 and 2.
+Icarus Verilog 13.0 rejects the unpacked array parameters. With braces
+only in the condition, `{1'b1} ? A : C` gives a whole array whose `int`
+elements are not equivalent to `byte` (§7.6). Both iapyx and slang reject
+that assignment.
+
 For `{'1, 1'b1}` assigned to either `int A[2]` or `int q[$]`, iapyx gives
 1 and 1. Each item is self-determined (§10.10), so the unbased unsized
 literal is one unsigned bit (§5.7.1) before conversion to `int`. Verilator

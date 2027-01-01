@@ -143,12 +143,7 @@ fn check_references(
             let output = run_iverilog_as(generation, &path, work, 0).unwrap();
             assert_eq!(lines(&output), icarus_lines, "{version}");
         } else {
-            let (ok, diagnostic) = reference_stderr(
-                simulator,
-                &reference_flags(simulator, language),
-                &path,
-                &work.join("top.vvp"),
-            );
+            let (ok, diagnostic) = read_by(simulator, language, &path);
             assert!(
                 !ok && diagnostic.contains(verilator_reason),
                 "{version}: {diagnostic}"

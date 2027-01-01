@@ -53,11 +53,9 @@ fn a_displaced_override_is_reported_where_icarus_reads_past_it() {
         let error = ours(&program, Language::SystemVerilog).expect_err("iapyx reports it");
         assert!(error.contains("top.sv:4:"), "`{written}`: {error}");
         let source = work.path().join(format!("case{index}.sv"));
-        let model = work.path().join(format!("case{index}.vvp"));
         fs::write(&source, &program).expect("the source");
         for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            let (accepted, printed) = read_by(simulator, Language::SystemVerilog, &source);
             let as_recorded = if *simulator == "iverilog" {
                 accepted
             } else {

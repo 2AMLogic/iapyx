@@ -127,9 +127,7 @@ fn a_default_of_an_output_an_inout_or_a_ref_argument_is_read_as_recorded() {
                 "iverilog" => row.icarus,
                 _ => row.verilator,
             };
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let model = work.path().join(format!("case{index}.vvp"));
-            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            let (accepted, printed) = read_by(simulator, Language::SystemVerilog, &source);
             if accepted != expected {
                 failures.push(format!(
                     "case {index}: {simulator} {version} reads `{} {}` otherwise than recorded: \
