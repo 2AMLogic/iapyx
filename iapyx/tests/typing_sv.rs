@@ -12031,7 +12031,84 @@ fn unpacked_concatenations_take_their_assignment_context() {
 }
 
 #[test]
+fn skipped_vector_concatenations_keep_their_vector_context() {
+    let scope = scope_of_sv(
+        "localparam int W = 1;
+         function automatic int g(input int row[2], input int n);
+           return row[0] + n;
+         endfunction
+         function automatic int f(input logic [W-1:0] a);
+           int r = 5;
+           logic [3:0] v[2];
+           if (W > 1) begin
+             int b = {a[W-2:0], 1'b0};
+             r = {a[W-2:0], 1'b1};
+             v[0][1:2] = {1'b1, 1'b0};
+             r = g(.n({a[W-2:0], 1'b1}), .row({1, 2}));
+           end
+           return r;
+         endfunction
+         localparam int P = f(1'b1);",
+    );
+    assert_eq!(eval_sv(&scope, "P").to_i128(), Some(5));
+    one_error_at(
+        "function automatic int f(input logic [3:0] a);
+           if (1) return {a[1:2], 1'b0};
+           return 0;
+         endfunction localparam int P = f(1);",
+        "[1:2]",
+        "wrong side",
+    );
+}
+
+#[test]
 fn unpacked_concatenations_are_checked_without_execution() {
+    // The declaration walk checks the array target even when the enclosing
+    // statement, call or initializer never runs. A nested call supplies its
+    // own target, independently of the result of the outer call.
+    for statement in [
+        "a = (1 ? {1} : {2, 3});",
+        "begin int rows[3][2]; rows[0] = {1}; end",
+        "begin int b[3]; b[0:1] = {1}; end",
+        "begin struct { int row[2]; } s; s.row = {1}; end",
+        "begin int q[$][2]; q.push_back({1}); end",
+        "begin int b[2] = {1}; end",
+        "return first({1});",
+        "return id(first(.row({1})));",
+    ] {
+        one_error_at(
+            &format!(
+                "function automatic int first(input int row[2]); return row[0]; endfunction
+                 function automatic int id(input int n); return n; endfunction
+                 function automatic int f();
+                   int a[2];
+                   if (0) {statement}
+                   return 0;
+                 endfunction localparam int P = f();"
+            ),
+            "{1}",
+            "2 elements",
+        );
+    }
+    one_error_at(
+        "typedef int row_t[2];
+         function automatic row_t f();
+           if (0) return {1};
+           return {2, 3};
+         endfunction localparam row_t P = f();",
+        "{1}",
+        "2 elements",
+    );
+    one_error_at(
+        "function automatic int f();
+           chandle h;
+           int d[];
+           if (0) d = new[1]({h});
+           return 0;
+         endfunction localparam int P = f();",
+        "h",
+        "assignment compatible",
+    );
     for source in ["chandle h;", "chandle h[2];"] {
         one_error_at(
             &format!(

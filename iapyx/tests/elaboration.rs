@@ -8971,6 +8971,52 @@ fn a_reversed_part_select_of_a_statement_that_cannot_run_is_read_as_a_target_too
     }
 }
 
+/// A width guard can leave a reversed part select in a vector
+/// concatenation in a constant function (#1071, #1472).
+#[test]
+fn guarded_vector_concatenations_in_constant_functions() {
+    let shift = systemverilog(
+        "module top #(parameter int W = 1);
+           function automatic logic [7:0] shl(input logic [W-1:0] x);
+             if (W > 1) return {x[W-2:0], 1'b0};
+             else return 8'd0;
+           endfunction
+           localparam int P = shl(1'b1);
+         endmodule",
+    );
+    let gray = plain(
+        "module top;
+           parameter W = 1;
+           function [7:0] gray(input [W-1:0] b);
+             if (W > 1) gray = {b[W-1], b[W-1:1] ^ b[W-2:0]};
+             else gray = b;
+           endfunction
+           localparam P = gray(1'b1);
+         endmodule",
+    );
+    let argument = systemverilog(
+        "module top #(parameter int W = 1);
+           function automatic int g(input logic [W-1:0] x);
+             return x;
+           endfunction
+           function automatic int f(input logic [W-1:0] a);
+             int r = 7;
+             if (W > 1) r = g({a[W-2:0], 1'b1});
+             return r;
+           endfunction
+           localparam int P = f(1'b1);
+         endmodule",
+    );
+    for (found, expected) in [
+        (shift, Const::int(0, 32, true)),
+        (gray, Const::int(1, 8, false)),
+        (argument, Const::int(7, 32, true)),
+    ] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(top_parameter(&found, "P"), Some(expected));
+    }
+}
+
 /// The typing layer's other findings in the value of an assignment are
 /// reported beside the reversed part select lowering reported: the select
 /// is the layer's own error, reported once, and it holds back no error

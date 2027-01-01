@@ -1557,6 +1557,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 - A fixed-size unpacked array, a dynamic array or a queue as the target of an assignment makes `{...}` an unpacked array concatenation. This includes initializers, parameter overrides, returns, arguments and their defaults, tagged union payloads and nondefault pattern entries (§10.8). The initializer in `new[n](...)` takes the dynamic array type (§7.5.1).
 - Parentheses, the result arms of `?:` and the alternatives of `min:typ:max` pass the target on. A cast, a pattern's `default` key and the items inside the braces give no array context.
+- A constant function checks unpacked concatenations even in a branch it skips. Each argument takes its own port's type. A vector concatenation alone triggers no such check, so a width guard can leave a reversed part select in it ([#1071](elaboration-coverage/disagreements/1071-reversed-select-untaken-branch.md)).
 - Each item is read once at its own width. A value assignable to one element gives one element, including an entire row or associative array. An array of compatible elements gives its elements in order. Conversion follows evaluation.
 - An associative source contributes its stored entries in index order (§7.8). A wildcard index orders keys as unsigned. Neither the keys nor a `default` value contribute elements.
 - An empty list gives zero elements. Queue slices can supply the parts before and after an insertion or deletion. A bounded queue keeps the leading elements that fit (§7.10.3). Each conditional arm uses the destination bound before comparison (§11.4.11), even in a replicated or type-keyed pattern entry.
@@ -1576,10 +1577,12 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::unpacked_concatenations_splice_associative_entries_in_key_order`
 - `tests/typing_sv.rs::unpacked_concatenations_convert_self_determined_items`
 - `tests/typing_sv.rs::unpacked_concatenations_take_their_assignment_context`
+- `tests/typing_sv.rs::skipped_vector_concatenations_keep_their_vector_context`
 - `tests/typing_sv.rs::unpacked_concatenations_are_checked_without_execution`
 - `tests/typing_sv.rs::unpacked_concatenations_diagnose_the_item_or_the_braces`
 - `tests/typing_sv.rs::unpacked_concatenations_charge_retained_elements_to_the_width_limit`
 - `tests/elaboration.rs::unpacked_concatenations_initialize_parameters_and_overrides`
+- `tests/elaboration.rs::guarded_vector_concatenations_in_constant_functions`
 - `tests/typing_differential.rs::unpacked_concatenations_match_verilator`
 
 ### 1800-2017 §20.7
