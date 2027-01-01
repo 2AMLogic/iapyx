@@ -49,6 +49,12 @@ jobs:
       - name: Build and verify the pinned references
         run: tools/oracle/oracle ensure
 
+      # Keep ccache out of the Verilator build shared with corpus.yml.
+      - name: Cache Verilator runtime objects across models
+        run: |
+          sudo apt-get install -y --no-install-recommends ccache
+          echo "OBJCACHE=ccache" >> "$GITHUB_ENV"
+
       - name: Report the pins
         run: |
           tools/oracle/iverilog -V | head -n 1
