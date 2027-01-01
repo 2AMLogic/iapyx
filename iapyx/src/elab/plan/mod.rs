@@ -36,23 +36,60 @@ use crate::design::{Code, Diagnostic, Loc, Scale, Section, Severity, TimeScale};
 #[cfg(test)]
 use crate::design::{path_segments, PathSegment};
 
-/// The index that a bound of an instance array, an index of a `defparam`
-/// target or an index in a hierarchical name reads `expr` as, where
-/// `evaluated` is the integer ordinary expression sizing gives it. Every
-/// path that names an element of an instance array uses this one rule, so
-/// that one index names one element: a directly written wide decimal keeps
-/// its magnitude ([`crate::typing::literal::decimal_index`]), and an
-/// elaborated design gives an element only an index of the signed 64-bit
-/// range that a range bound and a hierarchical select read (IEEE 1800
-/// §23.3.2, §23.6). `None` for an expression that is no such index; the
-/// plan reports a bound outside the range where it is written.
-pub(crate) fn element_index(
-    expr: &iapyx_syntax::SyntaxNode,
-    evaluated: Option<i128>,
-) -> Option<i64> {
-    match crate::typing::literal::decimal_index(expr) {
-        Some(index) => Some(index),
-        None => i64::try_from(evaluated?).ok(),
+/// What an index of an instance array reads as: an element's index, a known
+/// integer no element can answer to, or no constant integer at all. The
+/// three answers are kept apart because a caller that only checks an index
+/// against a dimension treats them differently: an unaddressable index is a
+/// known value, out of range of every dimension, and is reported as out of
+/// range, while an unknown one leaves the check to elaboration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndexRead {
+    /// An index an elaborated element can answer to.
+    Index(i64),
+    /// A known integer outside the indices an elaborated design gives its
+    /// elements, which are the signed 64-bit integers.
+    Unaddressable(i128),
+    /// No constant integer.
+    Unknown,
+}
+
+impl IndexRead {
+    /// The integer the index is known to be, whether or not an element can
+    /// answer to it. `None` only for an index that is no constant integer,
+    /// which leaves a check against a dimension to elaboration; an
+    /// unaddressable index keeps its value here, so that a check against a
+    /// dimension still reports it as out of range.
+    pub(crate) fn value(self) -> Option<i128> {
+        match self {
+            Self::Index(index) => Some(i128::from(index)),
+            Self::Unaddressable(number) => Some(number),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// How a bound of an instance array, an index of a `defparam` target or an
+/// index in a hierarchical name reads `expr`, where `evaluated` is the
+/// integer ordinary expression sizing gives it. Every path that names an
+/// element of an instance array uses this one rule, so that one index names
+/// one element: a directly written wide decimal keeps its magnitude
+/// ([`crate::typing::literal::decimal_magnitude`]), and an elaborated design
+/// gives an element only an index of the signed 64-bit range that a range
+/// bound and a hierarchical select read (IEEE 1800 §23.3.2, §23.6). A known
+/// integer outside that range is [`IndexRead::Unaddressable`] rather than
+/// unknown, so that every path can tell the two apart; the plan reports such
+/// a bound where it is written.
+pub(crate) fn element_index(expr: &iapyx_syntax::SyntaxNode, evaluated: Option<i128>) -> IndexRead {
+    let number = match crate::typing::literal::decimal_magnitude(expr) {
+        Some(number) => number,
+        None => match evaluated {
+            Some(number) => number,
+            None => return IndexRead::Unknown,
+        },
+    };
+    match i64::try_from(number) {
+        Ok(index) => IndexRead::Index(index),
+        Err(_) => IndexRead::Unaddressable(number),
     }
 }
 

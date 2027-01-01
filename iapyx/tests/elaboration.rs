@@ -52150,4 +52150,22 @@ fn an_instance_array_bound_outside_the_design_index_range_is_reported() {
         report.contains("an index 9223372036854775808 of a defparam target that is outside"),
         "{report}"
     );
+    // A bound written as a plain decimal keeps its magnitude, so the same
+    // bound one past the range is reported rather than read as the value
+    // 32-bit decimal sizing would truncate it to, which would elaborate an
+    // element under an index nothing wrote.
+    let found = systemverilog(
+        "module leaf; parameter P = 0; endmodule\n\
+         module top; leaf u[0:0][9223372036854775808:9223372036854775808]();\n\
+         endmodule\n",
+    );
+    let report = found.render();
+    assert!(found.has_errors(), "{report}");
+    assert!(
+        report.contains(
+            "an instance array whose bound 9223372036854775808 is outside the indices of an \
+             elaborated design"
+        ),
+        "{report}"
+    );
 }

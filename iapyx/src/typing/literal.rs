@@ -123,8 +123,19 @@ pub fn based(
 /// range of an elaborated design. Read its directly written sign and
 /// magnitude here before the expression evaluator's 32-bit decimal rule.
 /// Ordinary literal operators use the expression evaluator. Parentheses
-/// around the bound or the number change neither.
+/// around the bound or the number change neither. `None` for a magnitude
+/// outside the signed 64-bit range, which [`decimal_magnitude`] still
+/// reads, so that a caller that diagnoses an unusable index sees the number
+/// that was written rather than a truncated one.
 pub(crate) fn decimal_index(expr: &SyntaxNode) -> Option<i64> {
+    i64::try_from(decimal_magnitude(expr)?).ok()
+}
+
+/// The sign and magnitude of a directly written wide plain decimal, before
+/// the expression evaluator's 32-bit decimal rule, whether or not it fits
+/// the signed 64-bit index range of an elaborated design. See
+/// [`decimal_index`].
+pub(crate) fn decimal_magnitude(expr: &SyntaxNode) -> Option<i128> {
     let expr = &ungrouped(expr)?;
     let (number, negative) = match expr.kind() {
         SyntaxKind::UNARY_EXPR => {
@@ -147,12 +158,11 @@ pub(crate) fn decimal_index(expr: &SyntaxNode) -> Option<i64> {
     if magnitude <= i128::from(i32::MAX) {
         return None;
     }
-    i64::try_from(if negative {
-        magnitude.checked_neg()?
+    if negative {
+        magnitude.checked_neg()
     } else {
-        magnitude
-    })
-    .ok()
+        Some(magnitude)
+    }
 }
 
 /// The node inside any parentheses and the `EXPR` wrappers around them.

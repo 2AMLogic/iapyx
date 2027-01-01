@@ -1385,13 +1385,18 @@ fn dimension_bounds(
 
 /// The index a bound of an unpacked dimension reads as, under the rule the
 /// plan and elaboration share ([`crate::elab::plan::element_index`]), so
-/// that the resolver counts the elements the design will have.
+/// that the resolver counts the elements the design will have. A bound the
+/// scope knows to be an integer outside the indices of an elaborated design
+/// keeps its value, so that every size and range comparison against the
+/// dimension still happens here; the plan reports the bound itself where it
+/// is written. `None` only for a bound the scope gives no integer, which
+/// leaves the dimension without a fixed size.
 fn index_bound(
     plan: &crate::elab::plan::Plan,
     scope: crate::elab::plan::ScopeId,
     bound: &SyntaxNode,
 ) -> Option<i128> {
-    crate::elab::plan::element_index(bound, plan.constant(scope, bound)).map(i128::from)
+    crate::elab::plan::element_index(bound, plan.constant(scope, bound)).value()
 }
 
 /// The size of an unpacked dimension of a fixed-size array, `[size]` or
@@ -16311,7 +16316,13 @@ impl Builder {
                         let Some(index) = ast::exprs(select).next() else {
                             continue;
                         };
-                        let Some(value) = self.select_index(plan, reference, read_in.scope, &index)
+                        // An index the plan knows to be an integer no
+                        // element can answer to is out of range of every
+                        // dimension, and is checked as one; only an index
+                        // without a constant integer goes unchecked.
+                        let Some(value) = self
+                            .select_index(plan, reference, read_in.scope, &index)
+                            .value()
                         else {
                             continue;
                         };
@@ -16376,8 +16387,12 @@ impl Builder {
                 COLON | PLUS_COLON | DASH_COLON => Some(child.kind()),
                 _ => None,
             })?;
-        let first = self.select_index(plan, reference, scope, &first_expr);
-        let second = self.select_index(plan, reference, scope, &second_expr);
+        let first = self
+            .select_index(plan, reference, scope, &first_expr)
+            .value();
+        let second = self
+            .select_index(plan, reference, scope, &second_expr)
+            .value();
         if let Some(second) = second.filter(|&second| form != COLON && second <= 0) {
             return Some(RangeEnds::InvalidWidth(second_expr.text_range(), second));
         }
@@ -16447,10 +16462,10 @@ impl Builder {
         // The plan scope of the iteration the path has selected so far.
         let mut reached = None;
         for iteration in read_in.iterations {
-            let Some(value) = ast::exprs(&iteration.index)
-                .next()
-                .and_then(|index| self.select_index(plan, reference, read_in.scope, &index))
-            else {
+            let Some(value) = ast::exprs(&iteration.index).next().and_then(|index| {
+                self.select_index(plan, reference, read_in.scope, &index)
+                    .value()
+            }) else {
                 return declared.to_vec();
             };
             let mut blocks =

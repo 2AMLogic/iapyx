@@ -10386,6 +10386,70 @@ fn an_indexed_range_on_an_interface_actual_checks_indices_at_integer_limits() {
 }
 
 #[test]
+fn an_instance_index_outside_the_design_index_range_is_out_of_range_not_unknown() {
+    // An elaborated design indexes its elements by the signed 64-bit
+    // integers (§23.3.2, §23.6), so an index the design knows to be an
+    // integer outside that range answers for no element of any dimension and
+    // is reported as out of range, with the integer that was written. Only
+    // an index the design gives no integer at all is left to elaboration.
+    let read = |index: &str| {
+        format!(
+            "module leaf; wire w; endmodule\n\
+             module top;\n\
+             localparam B = 66'd36893488147419103232;\n\
+             leaf u[4]();\n\
+             initial $display(u[{index}].w);\n\
+             endmodule"
+        )
+    };
+    for (index, value) in [
+        ("B", "36893488147419103232"),
+        // Written as a plain decimal, the index keeps its magnitude instead
+        // of the value 32-bit decimal sizing would truncate it to, which
+        // would read an unusable index as a legal element.
+        ("36893488147419103232", "36893488147419103232"),
+        ("-18446744073709551616", "-18446744073709551616"),
+    ] {
+        one_error_at(
+            &read(index),
+            5,
+            &format!("[{index}].w"),
+            &[selects_nothing(
+                value,
+                "instance array `u`",
+                "its elements are indexed from 0 to 3",
+                &format!("u[{index}].w"),
+            )],
+        );
+    }
+    // An index the design gives no integer stays unchecked here.
+    clean(&resolve(&read("1'bx")));
+
+    // A declared bound outside the range keeps its value too, so the size of
+    // the dimension is still compared with the interface port array.
+    let declared = |bound: &str| {
+        format!(
+            "interface bus; endinterface\n\
+             module leaf(bus p[2]); endmodule\n\
+             module top;\n\
+             localparam B = 66'd36893488147419103232;\n\
+             bus a[{bound}:{bound}]();\n\
+             leaf u(.p(a));\n\
+             endmodule"
+        )
+    };
+    one_error_at(
+        &declared("B"),
+        6,
+        "a)",
+        &["`a` is an array of 1 element".to_owned()],
+    );
+    // A bound the design gives no integer leaves the dimension without a
+    // fixed size, and the comparison to elaboration.
+    clean(&resolve(&declared("1'bx")));
+}
+
+#[test]
 fn an_indexed_range_on_an_interface_actual_requires_a_positive_width() {
     for (base, operator) in [(0, "+:"), (3, "-:")] {
         for width in [0, -1] {

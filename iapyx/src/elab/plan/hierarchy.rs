@@ -17,8 +17,8 @@ use super::param::{self, Declared, Expressions, ParamType, Read, ResolvedType};
 use super::value::Value;
 use super::{
     loc, render_path, scope_path, ArrayElement, Code, DefinitionKind, Diagnostic,
-    GenerateConstruct, Loc, Origin, Parameter, Plan, Scope, ScopeId, ScopeKind, ScopeSegment,
-    Section, Specparam, ValueSource,
+    GenerateConstruct, IndexRead, Loc, Origin, Parameter, Plan, Scope, ScopeId, ScopeKind,
+    ScopeSegment, Section, Specparam, ValueSource,
 };
 use crate::design::Severity;
 use crate::typing::data_type::{ArrayDimension, DataType};
@@ -222,14 +222,6 @@ struct Extent {
     low: i128,
     high: i128,
     left: i128,
-}
-
-/// What an index of an instance array reads as: an element's index, a known
-/// integer no element can answer to, or no constant integer at all.
-enum IndexRead {
-    Index(i64),
-    Unaddressable(i128),
-    Unknown,
 }
 
 /// What an instantiation names: a definition, or a gate type.
@@ -2645,15 +2637,7 @@ impl Builder {
             in_specparam: false,
         };
         let value = cx.expression(expr, None).value;
-        let evaluated = value.to_i128();
-        let read = match super::element_index(expr, evaluated) {
-            Some(index) => IndexRead::Index(index),
-            // A known integer outside the range no element can answer to.
-            None => match evaluated {
-                Some(number) => IndexRead::Unaddressable(number),
-                None => IndexRead::Unknown,
-            },
-        };
+        let read = super::element_index(expr, value.to_i128());
         (value, read)
     }
 
