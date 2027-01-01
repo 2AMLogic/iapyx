@@ -6,7 +6,6 @@ use super::*;
 fn bit_and_part_select_writes_to_a_string_byte() {
     let work = Scratch::new("iapyx-elab", "string-byte-writes");
     let source = work.path().join("top.sv");
-    let model = work.path().join("top.vvp");
     let references = references();
     for (write, icarus_error) in [
         ("s[0][0] = 0;", "number of indices"),
@@ -16,8 +15,7 @@ fn bit_and_part_select_writes_to_a_string_byte() {
         ours(&program, Language::SystemVerilog).unwrap_or_else(|error| panic!("{write}: {error}"));
         fs::write(&source, &program).expect("write the source");
         for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &source);
             if *simulator == "iverilog" {
                 assert!(
                     !accepted && stderr.contains(icarus_error),

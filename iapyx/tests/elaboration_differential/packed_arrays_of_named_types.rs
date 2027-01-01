@@ -361,12 +361,7 @@ endmodule
                     .unwrap_or_else(|error| panic!("{version}: {program}: {error}"));
                 assert_eq!(lines(&output), [icarus], "{version}: {program}");
             } else {
-                let (accepted, stderr) = reference_stderr(
-                    simulator,
-                    &reference_flags(simulator, Language::SystemVerilog),
-                    &path,
-                    &work.path().join("top.vvp"),
-                );
+                let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
                 assert!(
                     !accepted && stderr.contains(verilator),
                     "{version}: {program}: {stderr}"

@@ -1,51 +1,72 @@
-//! The compiler directives the parser keeps as tokens, read once for name
-//! resolution and for elaboration (IEEE 1364-2005 clause 19). What each
-//! layer does with a directive, and how far it carries its effect, stays in
-//! the layer.
+//! Compiler directives the parser keeps as tokens, shared by name
+//! resolution and elaboration (IEEE 1364-2005 clause 19).
 
+use iapyx_preproc::directive::DEFAULT_NET_TYPES;
 use iapyx_syntax::SyntaxKind::DIRECTIVE;
 use iapyx_syntax::{SyntaxNode, SyntaxToken};
 
 use crate::design::NetType;
-use crate::elab::net_type;
 
-/// What a directive makes of an undeclared name in the positions of an
-/// implicit net (IEEE 1800 §6.10) from where it stands.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DefaultNettype {
-    /// The name declares a net of this type: `` `default_nettype tri ``, or
-    /// the `wire` that `` `resetall `` restores.
-    Net(NetType),
-    /// `` `default_nettype none ``: no net is declared.
-    Forbidden,
-    /// The word is no net type, so the directive changes nothing.
-    Unknown(String),
-    /// The directive gives no word, so it changes nothing.
-    Missing,
+/// The default net type by byte offset in one file (IEEE 1800 §6.10,
+/// §22.8). `None` records an explicit `` `default_nettype none ``.
+#[derive(Clone)]
+pub(crate) struct NetTypeHistory {
+    changes: Vec<(u32, Option<NetType>)>,
 }
 
-/// The `` `default_nettype `` and `` `resetall `` directives of a file, in
-/// order.
-pub(crate) fn default_nettypes(
-    root: &SyntaxNode,
-) -> impl Iterator<Item = (SyntaxToken, DefaultNettype)> + use<> {
-    root.descendant_tokens()
-        .filter(|token| token.kind() == DIRECTIVE)
-        .filter_map(|token| {
+impl NetTypeHistory {
+    /// Pass the previous file of the same compilation unit, if any.
+    /// A malformed directive leaves the preceding default in effect.
+    pub(crate) fn read(
+        root: &SyntaxNode,
+        previous: Option<&Self>,
+        mut report: impl FnMut(&SyntaxToken, String),
+    ) -> Self {
+        let mut changes = Vec::new();
+        if let Some(&(_, net)) = previous.and_then(|history| history.changes.last()) {
+            changes.push((0, net));
+        }
+        for token in root
+            .descendant_tokens()
+            .filter(|token| token.kind() == DIRECTIVE)
+        {
             let text = strip_comments(token.text());
             let mut words = text.split_whitespace();
-            let read = match (words.next()?, words.next()) {
-                ("`resetall", _) => DefaultNettype::Net(NetType::Wire),
-                ("`default_nettype", Some("none")) => DefaultNettype::Forbidden,
-                ("`default_nettype", Some(word)) => net_type(word).map_or_else(
-                    || DefaultNettype::Unknown(word.to_owned()),
-                    DefaultNettype::Net,
-                ),
-                ("`default_nettype", None) => DefaultNettype::Missing,
-                _ => return None,
+            let net = match (words.next(), words.next()) {
+                (Some("`resetall"), _) => Some(NetType::Wire),
+                (Some("`default_nettype"), Some("none")) => None,
+                (Some("`default_nettype"), Some(word)) => {
+                    let Some(net) = NetType::parse(word) else {
+                        report(
+                            &token,
+                            format!("`default_nettype {word}` names no net type"),
+                        );
+                        continue;
+                    };
+                    if !DEFAULT_NET_TYPES.contains(&word) {
+                        report(&token, format!("`{word}` is not a valid default net type"));
+                        continue;
+                    }
+                    Some(net)
+                }
+                (Some("`default_nettype"), None) => {
+                    report(&token, "`default_nettype` names no net type".to_owned());
+                    continue;
+                }
+                _ => continue,
             };
-            Some((token, read))
-        })
+            changes.push((token.text_range().start.as_u32(), net));
+        }
+        Self { changes }
+    }
+
+    /// Each compilation unit starts with `wire`.
+    pub(crate) fn at(&self, offset: u32) -> Option<NetType> {
+        let end = self.changes.partition_point(|(at, _)| *at <= offset);
+        self.changes[..end]
+            .last()
+            .map_or(Some(NetType::Wire), |&(_, net)| net)
+    }
 }
 
 /// The directive text without its `//` and `/* */` comments, each of which

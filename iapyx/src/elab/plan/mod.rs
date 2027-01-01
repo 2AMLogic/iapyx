@@ -433,11 +433,7 @@ impl Plan {
         file: usize,
         offset: u32,
     ) -> Option<crate::design::NetType> {
-        let changes = &self.default_nettypes[file];
-        let end = changes.partition_point(|(at, _)| *at <= offset);
-        changes[..end]
-            .last()
-            .map_or(Some(crate::design::NetType::Wire), |&(_, net)| net)
+        self.default_nettypes[file].at(offset)
     }
 
     /// Builds the hierarchy from the caller's selected root definitions.

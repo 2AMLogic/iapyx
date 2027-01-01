@@ -88,10 +88,8 @@ fn check(
     );
     let source = work.path().join("top.sv");
     fs::write(&source, &text).expect("the source");
-    for (index, (simulator, _, _)) in references.iter().enumerate() {
-        let flags = reference_flags(simulator, language);
-        let model = work.path().join(format!("case{index}.vvp"));
-        let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+    for (simulator, _, _) in references.iter() {
+        let (accepted, stderr) = read_by(simulator, language, &source);
         assert!(
             !accepted,
             "{place}, {language:?}: {simulator} reads a timing check as a statement"

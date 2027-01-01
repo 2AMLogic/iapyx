@@ -57,12 +57,7 @@ endmodule
         for (simulator, _, version) in &simulators {
             let icarus = *simulator == "iverilog";
             let output = if icarus {
-                let (ok, warnings) = reference_stderr(
-                    simulator,
-                    &reference_flags(simulator, language),
-                    &file,
-                    &work.path().join("check.vvp"),
-                );
+                let (ok, warnings) = read_by(simulator, language, &file);
                 assert!(
                     ok && warnings.contains("Scope of genblk2.w.P not found"),
                     "{version}: {warnings}"

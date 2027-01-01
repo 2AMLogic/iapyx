@@ -42,10 +42,8 @@ fn a_wait_order_is_refused_by_both_references_and_held_as_written() {
     let work = Scratch::new("iapyx-elab", "wait-order");
     let source = work.path().join("top.sv");
     fs::write(&source, PROGRAM).expect("the source");
-    for (index, (simulator, _, version)) in references.iter().enumerate() {
-        let flags = reference_flags(simulator, Language::SystemVerilog);
-        let model = work.path().join(format!("case{index}.vvp"));
-        let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+    for (simulator, _, version) in references.iter() {
+        let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &source);
         assert!(!accepted, "{simulator} {version} reads a `wait_order`");
         let refused = if *simulator == "verilator" {
             "Unsupported: wait_order"
@@ -177,10 +175,8 @@ fn a_cycle_delay_without_a_default_clocking_is_refused_by_verilator() {
     let work = Scratch::new("iapyx-elab", "cycle-delay-no-default");
     let source = work.path().join("top.sv");
     fs::write(&source, PROGRAM).expect("the source");
-    for (index, (simulator, _, version)) in references.iter().enumerate() {
-        let flags = reference_flags(simulator, Language::SystemVerilog);
-        let model = work.path().join(format!("case{index}.vvp"));
-        let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+    for (simulator, _, version) in references.iter() {
+        let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &source);
         assert!(!accepted, "{simulator} {version} reads it");
         let refused = if *simulator == "verilator" {
             "Usage of cycle delays requires default clocking"
@@ -267,12 +263,8 @@ fn a_count_of_a_cycle_delay_is_held_as_written_where_verilator_reads_it() {
     fs::write(&real, REAL).expect("the source");
     fs::write(&string, STRING).expect("the source");
     fs::write(&bare, BARE_REAL).expect("the source");
-    for (index, (simulator, _, version)) in references.iter().enumerate() {
-        let read = |source: &Path| {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let model = work.path().join(format!("case{index}.vvp"));
-            reference_stderr(simulator, &flags, source, &model)
-        };
+    for (simulator, _, version) in references.iter() {
+        let read = |source: &Path| read_by(simulator, Language::SystemVerilog, source);
         let (accepted, stderr) = read(&real);
         if *simulator == "verilator" {
             assert!(accepted, "Verilator {version}: {stderr}");
@@ -330,10 +322,8 @@ fn a_wait_order_and_a_cycle_delay_require_systemverilog_as_the_references_do() {
     let work = Scratch::new("iapyx-elab", "wait-order-cycle-delay-1364");
     let source = work.path().join("top.v");
     fs::write(&source, PROGRAM).expect("the source");
-    for (index, (simulator, _, version)) in references.iter().enumerate() {
-        let flags = reference_flags(simulator, Language::Verilog2005);
-        let model = work.path().join(format!("case{index}.vvp"));
-        let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+    for (simulator, _, version) in references.iter() {
+        let (accepted, stderr) = read_by(simulator, Language::Verilog2005, &source);
         assert!(!accepted, "{simulator} {version} reads it as 1364-2005");
         assert!(
             stderr.contains("syntax error"),

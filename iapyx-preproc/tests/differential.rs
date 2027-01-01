@@ -301,11 +301,11 @@ const REJECTED: &[&str] = &[
     ),
 ];
 
-/// Programs with a `resetall inside a design element, which an escaped
-/// identifier before it names the keyword that would end. Both references
-/// reject each one when they compile it, so this crate reports the
-/// directive inside the element.
+/// A module can open on a directive's line. An escaped identifier that
+/// spells its closing keyword leaves it open. Both references reject
+/// `resetall inside the module when they compile it.
 const REJECTED_INSIDE: &[&str] = &[
+    "`default_nettype wire module m;\n`resetall\nendmodule\n",
     concat!(
         "module m; wire \\endmodule ;\n",
         "`resetall\n",

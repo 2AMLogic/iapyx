@@ -50,7 +50,7 @@ use crate::design::{
     ParameterOrigin, Port, Scope, ScopeId, ScopeKind, Section, Select, Severity, SourceUnit,
     Sources, StmtId, SubroutineId, Type, TypeId,
 };
-use crate::directives::{default_nettypes, DefaultNettype};
+use crate::directives::NetTypeHistory;
 use crate::typing::scope::{identifier_key, DelayCorner};
 use clocking::DefaultClaim;
 use hierarchical::{HierarchicalNames, References};
@@ -223,10 +223,6 @@ fn block_value_error(name: &str) -> String {
 pub(crate) fn genvar_value_error(name: &str) -> String {
     format!("`{name}` names a genvar outside its generate loop and cannot be used as a value")
 }
-
-/// Default net types by source offset in one compilation unit. `None`
-/// records an explicit `` `default_nettype none ``.
-type NetTypeHistory = Vec<(u32, Option<NetType>)>;
 
 pub(crate) struct Elaborator<'a> {
     hierarchy: &'a plan::Plan,
@@ -752,32 +748,13 @@ impl DeclarationReader<'_> {
 
     /// Records `` `default_nettype `` and `` `resetall `` by position (IEEE 1364-2005 clause 19).
     fn collect_default_nettypes(&mut self, root: &SyntaxNode) -> NetTypeHistory {
-        let mut changes = Vec::new();
-        for (token, read) in default_nettypes(root) {
-            let loc = plan::loc(self.file, token.text_range());
-            let net = match read {
-                DefaultNettype::Net(net) => Some(net),
-                DefaultNettype::Forbidden => None,
-                DefaultNettype::Unknown(name) => {
-                    self.error(
-                        Code::TimeScale,
-                        loc,
-                        format!("`default_nettype {name}` names no net type"),
-                    );
-                    continue;
-                }
-                DefaultNettype::Missing => {
-                    self.error(
-                        Code::TimeScale,
-                        loc,
-                        "`default_nettype` names no net type".to_owned(),
-                    );
-                    continue;
-                }
-            };
-            changes.push((loc.start, net));
-        }
-        changes
+        let file = self.file;
+        NetTypeHistory::read(root, None, |token, message| {
+            self.diagnostics.push(
+                Diagnostic::error(Code::Syntax, plan::loc(file, token.text_range()), message)
+                    .in_section(Section::ImplicitNets),
+            );
+        })
     }
 }
 
@@ -2270,6 +2247,24 @@ impl Elaborator<'_> {
         expr
     }
 
+    /// The trailing bit selects of an expression, `a[i][j]`: the expression
+    /// the first of them is written after, and how many there are, none for
+    /// an expression that is no bit select. A part select ends the walk as
+    /// any other expression does, where `select_base` goes through it. A
+    /// chain is followed without a frame or an allocation per index.
+    fn trailing_indices(&self, mut expr: ExprId) -> (ExprId, usize) {
+        let mut indices = 0;
+        while let ExprKind::Select {
+            base,
+            select: Select::Bit(_),
+        } = &self.design().expr(expr).kind
+        {
+            indices += 1;
+            expr = *base;
+        }
+        (expr, indices)
+    }
+
     /// Whether an expression can take a value: a name, a select of one,
     /// or a concatenation of those.
     pub(crate) fn is_lvalue(&self, expr: ExprId) -> bool {
@@ -2278,20 +2273,14 @@ impl Elaborator<'_> {
             ExprKind::Select { base, select } => {
                 // Each preceding index must leave a dimension for this
                 // select. Only the outermost select may be a part-select.
-                let mut object = *base;
-                let mut indices = 0;
-                while let ExprKind::Select { base, select } = &self.design().expr(object).kind {
-                    if !matches!(select, Select::Bit(_)) {
-                        return false;
-                    }
-                    indices += 1;
-                    object = *base;
+                let (object, indices) = self.trailing_indices(*base);
+                match self.design().expr(object).kind {
+                    ExprKind::Select { .. } => false,
+                    ExprKind::Ref(id) => self
+                        .destination_select_error(id, indices, matches!(select, Select::Bit(_)))
+                        .is_none(),
+                    _ => self.is_name_reference(object),
                 }
-                let ExprKind::Ref(id) = self.design().expr(object).kind else {
-                    return self.is_name_reference(object);
-                };
-                self.destination_select_error(id, indices, matches!(select, Select::Bit(_)))
-                    .is_none()
             }
             _ => self.names_object(expr),
         }
@@ -2930,26 +2919,6 @@ pub(crate) fn direction_of(word: &str) -> Option<Direction> {
         "ref" => Some(Direction::Ref),
         _ => None,
     }
-}
-
-/// A net type keyword.
-pub(crate) fn net_type(word: &str) -> Option<NetType> {
-    Some(match word {
-        "wire" => NetType::Wire,
-        "tri" => NetType::Tri,
-        "tri0" => NetType::Tri0,
-        "tri1" => NetType::Tri1,
-        "wand" => NetType::Wand,
-        "wor" => NetType::Wor,
-        "triand" => NetType::Triand,
-        "trior" => NetType::Trior,
-        "supply0" => NetType::Supply0,
-        "supply1" => NetType::Supply1,
-        "trireg" => NetType::Trireg,
-        "uwire" => NetType::Uwire,
-        "interconnect" => NetType::Interconnect,
-        _ => return None,
-    })
 }
 
 /// An element its keyword names.

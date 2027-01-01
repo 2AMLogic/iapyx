@@ -431,9 +431,7 @@ fn user_defined_primitives_are_read_as_both_references_read_them() {
             } else {
                 *verilator
             };
-            let flags = reference_flags(simulator, *language);
-            let model = work.path().join(format!("case{index}.vvp"));
-            let (accepted, output) = reference_stderr(simulator, &flags, &path, &model);
+            let (accepted, output) = read_by(simulator, *language, &path);
             let verdict = match (accepted, expected) {
                 (true, Verdict::Read) => continue,
                 (false, Verdict::Refuses(text)) if output.contains(text) => continue,
@@ -619,9 +617,7 @@ fn rows_that_disagree_are_read_by_both_references_and_reported_here() {
     let source = work.path().join("top.v");
     fs::write(&source, &text).expect("the source");
     for (index, (simulator, _, version)) in references.iter().enumerate() {
-        let flags = reference_flags(simulator, Language::Verilog2005);
-        let model = work.path().join("lint.vvp");
-        let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+        let (accepted, stderr) = read_by(simulator, Language::Verilog2005, &source);
         assert!(
             accepted && !stderr.contains("warning") && !stderr.contains("Warning"),
             "{simulator} {version}: {stderr}"

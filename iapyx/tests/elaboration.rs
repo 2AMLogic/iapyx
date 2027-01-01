@@ -1973,10 +1973,10 @@ fn a_location_resolves_through_an_include_and_a_macro_expansion() {
 
 #[test]
 fn a_diagnostic_inside_a_macro_expansion_names_the_use_and_the_definition() {
-    // `tagged` is IEEE 1800 alone.
+    // `matches` is IEEE 1800 alone.
     let found = preprocessed_systemverilog(
         &[
-            ("defs.vh", "`define LIMIT localparam L = tagged Valid 2;\n"),
+            ("defs.vh", "`define LIMIT localparam L = 1 matches 2;\n"),
             (
                 "top.v",
                 "`include \"defs.vh\"\nmodule top;\n  `LIMIT\nendmodule\n",
@@ -1986,8 +1986,11 @@ fn a_diagnostic_inside_a_macro_expansion_names_the_use_and_the_definition() {
     );
     let diagnostics = lines(&found);
     assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
-    assert!(diagnostics[0].starts_with("defs.vh:1:"));
-    assert!(diagnostics[0].contains("a tagged union expression"));
+    assert_eq!(
+        diagnostics[0],
+        "defs.vh:1:30: error: a `matches` expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) \
+         is not elaborated yet"
+    );
     assert_eq!(
         diagnostics[1],
         "top.v:3:3: note: in this expansion of macro `LIMIT`"
@@ -2085,6 +2088,56 @@ fn a_directive_after_the_net_type_is_read() {
 }
 
 #[test]
+fn a_same_line_directive_takes_effect_after_preprocessing() {
+    let run = |source: &str| preprocessed_systemverilog(&[("top.sv", source)], &["top.sv"]);
+    let module = "module top; assign x = 1; endmodule\n";
+    let found = run(&format!("`default_nettype none `resetall\n{module}"));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let x = found.design.object(object(&found, "top.x"));
+    assert_eq!((&x.kind, x.implicit), (&ObjKind::Net(NetType::Wire), true));
+
+    for (first, close) in [
+        ("`begin_keywords \"1800-2012\"", "`end_keywords\n"),
+        ("`default_nettype wire", ""),
+        ("`resetall", ""),
+        ("`timescale 1ns/1ps", ""),
+    ] {
+        let found = run(&format!("{first} `default_nettype none\n{module}{close}"));
+        assert_eq!(
+            lines(&found),
+            ["top.sv:2:20: error: `x` is not declared, and `default_nettype none` forbids an implicit net"],
+            "{first}"
+        );
+    }
+    for scale in ["`timescale 1ns/1ps", "`timescale 1 ns /* unit */ / 1 ps"] {
+        let found = run(&format!("{scale} {module}"));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let top = found.design.instance(instance(&found, "top"));
+        assert_eq!(top.time_scale.unwrap().to_string(), "1ns/1ps");
+    }
+}
+
+#[test]
+fn stray_text_after_a_directive_is_a_syntax_error_at_the_token() {
+    for (first, word, at) in [
+        ("`nounconnected_drive", "pull0", "1:22"),
+        ("`delay_mode_zero", "extra", "1:18"),
+        ("`timescale 1 ns / 1 ps", "extra", "1:24"),
+        ("`celldefine /* x */", "pull0", "1:21"),
+        ("`begin_keywords \"1800-2012\" /* note */", "bogus", "1:40"),
+        ("`default_nettype wire /* a\nb */", "bogus", "2:6"),
+    ] {
+        let source = format!("{first} {word}\nmodule top; endmodule\n");
+        let found = preprocessed_systemverilog(&[("top.sv", &source)], &["top.sv"]);
+        assert_eq!(
+            lines(&found),
+            [format!("top.sv:{at}: error: expected a module, a primitive or a configuration, found `{word}`")],
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn default_nettype_starts_at_wire_in_each_compilation_unit() {
     let found = elaborate(
         vec![
@@ -2108,15 +2161,26 @@ fn invalid_default_nettypes_leave_the_previous_type_in_force() {
         "module a; assign x = 1; endmodule\n",
         "`default_nettype // missing operand\n",
         "module b; assign y = 1; endmodule\n",
+        "`default_nettype supply0\n",
+        "module c; supply0 gnd; assign z = gnd; endmodule\n",
     ));
     assert_eq!(
         problems(&found, Severity::Error),
         [
             "top.v:2:1: `default_nettype bogus` names no net type",
             "top.v:4:1: `default_nettype` names no net type",
+            "top.v:6:1: `supply0` is not a valid default net type",
         ]
     );
-    for path in ["a.x", "b.y"] {
+    assert!(found
+        .diagnostics
+        .iter()
+        .all(|d| d.code == Code::Syntax && d.section == Some(Section::ImplicitNets)));
+    assert_eq!(
+        found.design.object(object(&found, "c.gnd")).kind,
+        ObjKind::Net(NetType::Supply0)
+    );
+    for path in ["a.x", "b.y", "c.z"] {
         assert_eq!(
             found.design.object(object(&found, path)).kind,
             ObjKind::Net(NetType::Tri)
@@ -13077,7 +13141,7 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "  covergroup cg; endgroup\n",
         "  import \"DPI-C\" function void f();\n",
         "  constraint other::c { x > 0; }\n",
-        "  wire [3:0] r [0:tagged Valid 4];\n",
+        "  wire [3:0] r [0:'{4}];\n",
         "  specify $setup(u.a, posedge u.b, 1); endspecify\n",
         "  parameter struct packed { logic a; } S = 1;\n",
         "  function fnc; input a; fnc = a; endfunction\n",
@@ -20864,6 +20928,38 @@ fn tagged_case_items_select_a_parameter_and_a_generate_branch() {
     assert_eq!(top_parameter(&found, "P"), Some(Const::int(1, 32, true)));
 }
 
+/// A tagged union expression that no context gives a union is an error of
+/// the design (IEEE 1800-2017 §11.9), reported once where it stands, and no
+/// construct elaboration does not read: as the value of a parameter written
+/// without a type, under a cast that writes none, in a range bound, in a
+/// generate condition and in an override. Elaboration reads the initializer
+/// of an integral parameter in the width of its type, so the `int` of `Q`
+/// is reported in the same words: it names no union either.
+#[test]
+fn a_tagged_union_expression_with_no_union_from_its_context_is_an_error_of_the_design() {
+    let found = systemverilog(concat!(
+        "module child #(parameter int P = 1) (); endmodule\n",
+        "module top;\n",
+        "  localparam L = tagged Valid 2;\n",
+        "  localparam M = signed'(tagged Valid 2);\n",
+        "  localparam int Q = tagged Valid 1;\n",
+        "  wire [3:0] r [0:tagged Valid 4];\n",
+        "  if (tagged Valid 1) begin : g wire w; end\n",
+        "  child #(.P(tagged Valid 2)) c();\n",
+        "endmodule\n",
+    ));
+    const UNTYPED: &str = "`tagged` makes a value of a tagged union, and nothing around it \
+                           gives the type of the union: write it in a cast";
+    let mut errors = problems(&found, Severity::Error);
+    errors.sort();
+    assert_eq!(
+        errors,
+        ["3:18", "4:26", "5:22", "6:19", "7:7", "8:14"]
+            .map(|position| format!("top.sv:{position}: {UNTYPED}"))
+    );
+    assert_eq!(found.unsupported().count(), 0, "{}", found.render());
+}
+
 #[test]
 fn unpacked_tagged_values_select_a_parameter_and_a_generate_branch() {
     let found = systemverilog(
@@ -20880,6 +20976,39 @@ fn unpacked_tagged_values_select_a_parameter_and_a_generate_branch() {
            endfunction
            localparam int P = classify(4);
            if (classify(0) != -1 || classify(2) != 5) begin : wrong
+             missing_module u();
+           end
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "P"), Some(Const::int(7, 32, true)));
+}
+
+/// A tagged union expression takes its union from the other branch of a
+/// conditional, which does not read the pattern variable `W` (IEEE
+/// 1800-2017 §11.9, §12.6.3), and from the function's assignments at each
+/// corner of a `min:typ:max` (§10.8).
+#[test]
+fn tagged_values_beside_typed_ones_select_a_parameter_and_a_generate_branch() {
+    let found = systemverilog(
+        "module top;
+           function automatic bit same();
+             typedef union tagged packed { void None; int Word; bit [3:0] Nib; } u_t;
+             typedef union tagged packed { int Word; void None; bit [3:0] Nib; } r_t;
+             u_t W = tagged Word 5;
+             r_t R = tagged Word 9;
+             return (R matches .W
+               ? (tagged Word 1 : tagged Word 5 : tagged Word 3) : W) == W;
+           endfunction
+           function automatic int corner(input int n);
+             typedef union tagged packed { void None; int Word; } u_t;
+             u_t W = tagged Word 5;
+             u_t x;
+             x = (W : tagged Word n : W);
+             return x.Word;
+           endfunction
+           localparam int P = corner(7);
+           if (!same() || corner(2) != 2) begin : wrong
              missing_module u();
            end
          endmodule",
