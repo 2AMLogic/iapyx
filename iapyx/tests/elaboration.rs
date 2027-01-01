@@ -50805,6 +50805,142 @@ fn a_parameter_is_no_actual_of_a_ref_argument() {
     }
 }
 
+/// An element of an unpacked array is a variable an actual of a `ref`
+/// argument names (IEEE 1800 §13.5.2): `a[1]`, `a[i + 1]`, the sub-array
+/// `m[1]` of a two-dimensional one, an element named through a hierarchy
+/// and a default a call leaves out, by position and by name, for `ref` and
+/// for `const ref` alike. The element is of a type equivalent to that of
+/// the argument (§6.22.2); a select of bits of a packed value, a slice, an
+/// element of a net or of a parameter array, an index past the dimensions
+/// of the array, an element of another type and an element of a `const
+/// ref` array passed by `ref` are refused at the actual.
+#[test]
+fn an_element_of_an_unpacked_array_is_an_actual_of_a_ref_argument() {
+    let found = systemverilog(concat!(
+        "module sub; int a [0:2]; logic [7:0] m [0:1][0:1]; endmodule\n",
+        "module top;\n",
+        "  int a [0:2];\n",
+        "  logic [7:0] m [0:1][0:1];\n",
+        "  int i;\n",
+        "  sub u();\n",
+        "  task automatic r(ref int x = a[1]);\n",
+        "    x = x + 10;\n",
+        "  endtask\n",
+        "  task automatic t(ref int x, ref logic [7:0] y [0:1]);\n",
+        "    x = 1;\n",
+        "  endtask\n",
+        "  task automatic s(const ref int x);\n",
+        "  endtask\n",
+        "  initial begin\n",
+        "    t(a[1], m[1]);\n",
+        "    t(a[i + 1], m[i]);\n",
+        "    t(.y(m[0]), .x(a[2]));\n",
+        "    t(u.a[1], u.m[0]);\n",
+        "    s(a[0]);\n",
+        "    s(u.a[2]);\n",
+        "    r();\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    assert_eq!(
+        found.design.stmt_text(initial_body(&found, "top")),
+        "begin t(a[1], m[1]); t(a[i + 1], m[i]); t(a[2], m[0]); t(u.a[1], u.m[0]); s(a[0]); \
+         s(u.a[2]); r(a[1]); end",
+        "{}",
+        found.render()
+    );
+
+    let refused = "top.sv:6:13: the actual of a `ref` argument `x` of the task `t` shall be a \
+                   variable (IEEE 1800 §13.5.2)";
+    for (declarations, call, expected) in [
+        ("logic [7:0] v;", "t(v[3:0], m[0])", vec![refused]),
+        ("logic [7:0] v;", "t(v[0], m[0])", vec![refused]),
+        ("int a [0:2];", "t(a[1:2], m[0])", vec![refused]),
+        ("int a [0:2];", "t(a[1][0], m[0])", vec![refused]),
+        ("wire [7:0] w [0:1];", "t(w[1], m[0])", vec![refused]),
+        (
+            "parameter int P [0:1] = '{1, 2};",
+            "t(P[1], m[0])",
+            vec![refused],
+        ),
+        ("logic [7:0] v [0:1];", "t(v[0][3:0], m[0])", vec![refused]),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  {declarations}\n  logic [7:0] m [0:1][0:1];\n  \
+             task automatic t(ref int x, ref logic [7:0] y [0:1]);\n  endtask\n  \
+             initial {call};\nendmodule\n"
+        ));
+        assert_eq!(errors_of(&found), expected, "{call}: {}", found.render());
+    }
+    // A select of bits of a packed value and one past the dimensions of an
+    // array, named through a hierarchy, are refused once the path names
+    // its object, and a path that leads nowhere is reported there alone.
+    let found = systemverilog(concat!(
+        "module sub; logic [7:0] v; int a [0:2]; endmodule\n",
+        "module top;\n",
+        "  sub u();\n",
+        "  task automatic t(ref logic x, ref int y);\n",
+        "  endtask\n",
+        "  initial begin\n",
+        "    t(u.v[0], u.a[1][0]);\n",
+        "    t(u.nope[0], u.a[1]);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let mut errors = errors_of(&found);
+    let mut expected = [
+        "top.sv:7:7: the actual of a `ref` argument `x` of the task `t` shall be a variable \
+         (IEEE 1800 §13.5.2)",
+        "top.sv:7:15: the actual of a `ref` argument `y` of the task `t` shall be a variable \
+         (IEEE 1800 §13.5.2)",
+        "top.sv:8:9: the module `sub` declares no `nope`",
+    ]
+    .map(str::to_owned);
+    errors.sort();
+    expected.sort();
+    assert_eq!(errors, expected, "{}", found.render());
+    // An element of another type than the argument's is refused as a whole
+    // array of another type is.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  byte b [0:2];\n",
+        "  task automatic t(ref int x);\n",
+        "  endtask\n",
+        "  initial t(b[1]);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        errors_of(&found),
+        [
+            "top.sv:5:13: the actual of a `ref` argument `x` of the task `t` requires a type \
+          equivalent to `int`, and `b[1]` has type `byte` (IEEE 1800 §13.5.2, §6.22.2)"
+        ],
+        "{}",
+        found.render()
+    );
+    // An element of a `const ref` array is passed to a `const ref` argument
+    // and not by `ref`, as the whole array is not.
+    for (callee, refused) in [("r(n[1]);", true), ("s(n[1]);", false)] {
+        let found = systemverilog(&format!(
+            "module top;\n  task automatic t(const ref int n [0:2]);\n    {callee}\n  \
+             endtask\n  task automatic r(ref int x);\n  endtask\n  \
+             task automatic s(const ref int x);\n  endtask\n  \
+             int a [0:2];\n  initial t(a);\nendmodule\n"
+        ));
+        let expected = refused
+            .then(|| {
+                "top.sv:3:7: the actual of a `ref` argument `x` of the task `r` cannot be `n`, \
+                 a `const ref` argument (IEEE 1800 §13.5.2)"
+                    .to_owned()
+            })
+            .into_iter()
+            .collect::<Vec<_>>();
+        assert_eq!(errors_of(&found), expected, "{callee}: {}", found.render());
+    }
+}
+
 /// A name of a body declaration inherits `const` with the direction of the
 /// name before it (IEEE 1800 §13.5.2).
 #[test]

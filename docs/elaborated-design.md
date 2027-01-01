@@ -766,7 +766,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   default, as Icarus Verilog 13.0 refuses it where Verilator reads the
   declaration and takes no default from it. An actual of an output or an
   inout argument shall
-  be an lvalue, of a `ref` argument a variable, for a task and for a
+  be an lvalue, of a `ref` argument a variable, or an element of an
+  unpacked array one of a type equivalent to the argument's (IEEE 1800
+  §13.5.2), for a task and for a
   function alike, where Icarus Verilog 13.0 refuses an output, an inout
   or a `ref` argument of a function and Verilator 5.054 reads it. The
   call writes the actual of an output or an inout, so a parameter, a
