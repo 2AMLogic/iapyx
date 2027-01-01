@@ -102,9 +102,7 @@ fn clocking_blocks_are_run_by_verilator_and_refused_by_icarus() {
     fs::write(&source, RUN).expect("the source");
     for (index, (simulator, _, version)) in references.iter().enumerate() {
         if *simulator == "iverilog" {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let model = work.path().join(format!("case{index}.vvp"));
-            let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &source);
             assert!(!accepted, "Icarus Verilog {version} reads a clocking block");
             assert!(
                 stderr.contains("syntax error"),
@@ -359,9 +357,7 @@ fn the_rules_of_a_clocking_block_are_refused_as_verilator_refuses_them() {
         let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, refused.program).expect("the source");
         for (simulator, _, version) in references.iter() {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let model = work.path().join(format!("case{index}-{simulator}.vvp"));
-            let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &source);
             assert!(!accepted, "{simulator} {version} reads case {index}");
             let expected = if *simulator == "verilator" {
                 refused.verilator
@@ -415,10 +411,8 @@ fn a_default_clocking_declared_after_its_cycle_delay_is_read_where_verilator_ref
     let work = Scratch::new("iapyx-elab", "clocking-order");
     let source = work.path().join("top.sv");
     fs::write(&source, PROGRAM).expect("the source");
-    for (index, (simulator, _, version)) in references.iter().enumerate() {
-        let flags = reference_flags(simulator, Language::SystemVerilog);
-        let model = work.path().join(format!("case{index}.vvp"));
-        let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+    for (simulator, _, version) in references.iter() {
+        let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &source);
         assert!(!accepted, "{simulator} {version} reads it");
         let expected = if *simulator == "verilator" {
             "Usage of cycle delays requires default clocking"
@@ -467,10 +461,8 @@ fn an_edge_skew_is_held_where_verilator_refuses_it() {
     let work = Scratch::new("iapyx-elab", "clocking-edge-skew");
     let source = work.path().join("top.sv");
     fs::write(&source, PROGRAM).expect("the source");
-    for (index, (simulator, _, version)) in references.iter().enumerate() {
-        let flags = reference_flags(simulator, Language::SystemVerilog);
-        let model = work.path().join(format!("case{index}.vvp"));
-        let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+    for (simulator, _, version) in references.iter() {
+        let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &source);
         assert!(!accepted, "{simulator} {version} reads an edge in a skew");
         let expected = if *simulator == "verilator" {
             "Unsupported: clocking event edge override"
@@ -537,9 +529,7 @@ fn a_skew_belongs_to_the_keyword_it_follows_and_is_written_back() {
         let source = work.path().join(format!("case{case}.sv"));
         fs::write(&source, program).expect("the source");
         for (simulator, _, version) in references.iter() {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let model = work.path().join(format!("case{case}-{simulator}.vvp"));
-            let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &source);
             assert_eq!(
                 accepted,
                 *simulator == "verilator",
@@ -566,10 +556,8 @@ fn a_clocking_block_requires_systemverilog_as_the_references_do() {
     let work = Scratch::new("iapyx-elab", "clocking-1364");
     let source = work.path().join("top.v");
     fs::write(&source, PROGRAM).expect("the source");
-    for (index, (simulator, _, version)) in references.iter().enumerate() {
-        let flags = reference_flags(simulator, Language::Verilog2005);
-        let model = work.path().join(format!("case{index}.vvp"));
-        let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+    for (simulator, _, version) in references.iter() {
+        let (accepted, stderr) = read_by(simulator, Language::Verilog2005, &source);
         assert!(!accepted, "{simulator} {version} reads it as 1364-2005");
         assert!(
             stderr.contains("syntax error"),

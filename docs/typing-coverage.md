@@ -72,7 +72,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 | 1800-2017 | §6.20.2 | done |
 | 1800-2017 | §6.24 | done |
 | 1800-2017 | §7.2 | done |
-| 1800-2017 | §7.3 | partial |
+| 1800-2017 | §7.3 | done |
 | 1800-2017 | §7.4 | done |
 | 1800-2017 | §6.7 | done |
 | 1800-2017 | §7.5, §7.8, §7.10 | done |
@@ -1009,10 +1009,13 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - For a packed tagged union, wildcard equality and relational comparisons can also supply the type. In `inside` (§11.4.13) and a constant function's `case`, `casez`, `casex` or `case ... inside` (§12.5), the selector supplies its packed union to each `tagged` item and each finite range bound. The comparison includes the tag and payload. A case checks all items for type errors and stops evaluating their values at the first match.
 - A member of a tagged union is read and written only while the union holds it. Another member or an unknown tag is an error at the select, and a `void` member is never read. A packed variable whose members are all two-state starts with every bit `0`, which is the tag of the first member.
 - In a pattern-matching case (§12.6, §12.6.1), `tagged Member` matches by the tag, and `tagged Member pattern` matches the member's value too. A union with an unknown tag matches no `tagged` pattern. Neither reference reads tagged unions (Icarus Verilog 13.0 reports a syntax error; Verilator 5.054 reports them unsupported), so the standard alone decides these rules.
-
-**What is not done**
-
-- a `tagged union expression` without a type from its context, including a selector on its own, two operands that both need a type, an operand of an arithmetic operator, or the operand of a signing or constant cast
+- An assignment-like context reaches a tagged union expression through parentheses, through each branch of a conditional and through each expression of a `min:typ:max` (§10.8), one beside an expression that has a type of its own too: `u_t x = (W : tagged Word 2 : W)` is read. The corner the scope selects gives the value, and the other corners are checked against the union all the same.
+- A corner of a `min:typ:max` is an alternative to the others and takes no type from them, so one with a corner that needs a type takes the union of the other operand of a comparison and gives none to it. A branch of a conditional takes the union of the other branch, each read in its own scope: the variables of a pattern are the first branch's alone (§12.6.3).
+- The type of a tagged union expression shall be known from its context (§11.9), so one that nothing gives a union is an error of the language at the expression, and no construct left unread. That is an operand of an arithmetic, a logical, a shift or a reduction operator, of a concatenation, a replication or a stream, of a system function, of a select or of `type`, and two operands of a comparison that each need a type.
+- The selector of a `case`, which is evaluated once and before its items (§12.5), and the left-hand operand of `inside` give the items and the members their union and take none from them. A condition, of `?:`, of an `if` or of a loop, is given none either.
+- A signing cast, a size cast and a `const` cast write no type (§6.24.1) and are no assignment-like context (§10.8: a static cast is none), so the target around one does not reach a tagged union expression that is its operand, which is the same error.
+- When the operand that would give the type fails, that operand is the one error, reported once, and the tagged union expression beside it reports nothing of its own.
+- The value after the member name is the whole expression that follows (Annex A.8.3): `tagged Word 1 + 1` holds `1 + 1`, and `tagged Word 5 == W` holds `5 == W`.
 
 **Implemented by**
 
@@ -1024,6 +1027,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `check_tags`
 - `tagged_against`
 - `untyped_tagged`
+- `give_context_type`
 - `type_tagged_pair`
 - `inside_members`
 - `check_statement_types`
@@ -1052,6 +1056,15 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_differential.rs::tagged_comparisons_match_the_packed_layout`
 - `tests/elaboration.rs::tagged_case_items_select_a_parameter_and_a_generate_branch`
 - `tests/typing_sv.rs::a_tagged_union_expression_without_a_tagged_union_around_it_is_reported`
+- `tests/typing_sv.rs::a_tagged_union_expression_with_no_type_from_its_context_is_an_error`
+- `tests/typing_sv.rs::a_statement_of_a_constant_function_gives_a_tagged_selector_no_type`
+- `tests/typing_sv.rs::a_failed_operand_is_the_one_error_beside_a_tagged_union_expression`
+- `tests/typing_sv.rs::a_min_typ_max_gives_each_tagged_corner_the_type_of_its_context`
+- `tests/typing_sv.rs::a_tagged_corner_beside_a_typed_one_takes_the_type_of_the_context`
+- `tests/typing_sv.rs::a_pattern_variable_gives_no_type_from_the_second_branch`
+- `tests/typing_sv.rs::a_target_of_one_query_gives_no_type_to_the_next`
+- `tests/elaboration.rs::tagged_values_beside_typed_ones_select_a_parameter_and_a_generate_branch`
+- `tests/elaboration.rs::a_tagged_union_expression_with_no_union_from_its_context_is_an_error_of_the_design`
 - `tests/typing_sv.rs::case_matches_selects_a_tagged_member_and_binds_its_value`
 - `tests/typing_sv.rs::a_constant_function_builds_and_writes_a_tagged_union`
 - `tests/typing_sv.rs::misuses_of_a_tagged_union_are_reported_where_they_are_written`
@@ -2127,7 +2140,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 ## Totals
 
-59 rows: 51 done, 5 partial, 3 not started.
+59 rows: 52 done, 4 partial, 3 not started.
 
 ## Reference disagreements
 
@@ -2890,6 +2903,49 @@ therefore gives the references a separate integer discriminator, string
 and byte. All six calls agree on the branch result, including the signed
 byte conversion of 255 to −1. The typing tests check the union operations
 themselves against IEEE 1800-2017 §7.3.2, §11.9 and §12.6.
+
+### A tagged union expression with no type from its context
+
+IEEE 1800-2017 §11.9 says the type of a tagged union expression shall be
+known from its context, and names an assignment to a variable whose type
+is known, a cast, and another expression its type is known from. §10.8
+lists the assignment-like contexts and what one reaches through:
+parentheses, the expressions of a `min:typ:max` and the second and third
+operands of a conditional. It says a static cast is none.
+
+This crate reads an expression that nothing gives a union as an error of
+the language, at the expression:
+`` `tagged` makes a value of a tagged union, and nothing around it gives the type of the union: write it in a cast ``.
+Three readings are its own, as the standard gives no more than the
+examples of §11.9:
+
+- A `const` cast passes the type of its operand through unchanged
+  (§6.24.1), so it has the type its operand has and gives its operand
+  none: `u_t x = const'(tagged Word 1)` is the error, and
+  `const'(u_t'(tagged Word 1))` is read.
+- The selector of a `case` is evaluated once and before its items
+  (§12.5), and the left-hand operand of `inside` is compared with each
+  member in turn (§11.4.13), each of which may be of another type. Each
+  gives the items and the members its union and takes none from them:
+  `case (tagged Word 1)` and `(tagged Word 1) inside {W}` are the error.
+- An arithmetic or a bitwise operator does not require its operands to be
+  of one type, so `W + tagged Word 1` is the error beside a union as
+  beside a number, where `W == tagged Word 1` is read.
+
+Neither reference decides any of them. Measured on 2027-01-01 with
+`iverilog -g2012 -tnull` and `verilator --lint-only -Wno-fatal` on six
+modules, a typed parameter, a signing cast, a `const` cast under a typed
+parameter, two tagged operands of `==`, an operand of `+` and a
+`min:typ:max`: Icarus Verilog 13.0 reports a syntax error in the typedef
+of each, and Verilator 5.054 reports `Unsupported: void (for tagged
+unions)` and `Unsupported: tagged union` for each.
+
+Elaboration reads the initializer of an integral parameter in the width
+of its type and not in the type, so `localparam int Q = tagged Valid 1;`
+is reported there in the words above, where this layer, given the
+target, reports
+`` `tagged` makes a value of a tagged union, and the target has type `int` ``.
+Both are errors of the design, and `int` names no union.
 
 ### Equality of unpacked values
 

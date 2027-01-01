@@ -161,10 +161,8 @@ fn a_cycle_delay_in_any_other_assignment_is_refused_as_the_references_refuse_it(
 
         let source = work.path().join(format!("case{case}.sv"));
         fs::write(&source, program).expect("the source");
-        for (index, (simulator, _, version)) in references.iter().enumerate() {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let model = work.path().join(format!("case{case}-{index}.vvp"));
-            let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+        for (simulator, _, version) in references.iter() {
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &source);
             assert!(!accepted, "{simulator} {version} reads it");
             let refused = if *simulator == "verilator" {
                 *verilator_refusal
@@ -203,10 +201,8 @@ fn a_cycle_delayed_drive_in_a_final_procedure_is_refused_as_the_references_refus
         assert_eq!(found.diagnostics[0].code, Code::Timing);
 
         fs::write(&source, program).expect("the source");
-        for (index, (simulator, _, version)) in references.iter().enumerate() {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let model = work.path().join(format!("final-{index}.vvp"));
-            let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+        for (simulator, _, version) in references.iter() {
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &source);
             assert!(!accepted, "{simulator} {version} accepted {body}");
             let refused = if *simulator == "verilator" {
                 "Delays are not legal in final blocks"
@@ -295,10 +291,8 @@ fn a_cycle_delay_in_an_assignment_requires_systemverilog_as_the_references_do() 
     let work = Scratch::new("iapyx-elab", "cycle-delay-in-assignment-1364");
     let source = work.path().join("top.v");
     fs::write(&source, PROGRAM).expect("the source");
-    for (index, (simulator, _, version)) in references.iter().enumerate() {
-        let flags = reference_flags(simulator, Language::Verilog2005);
-        let model = work.path().join(format!("case{index}.vvp"));
-        let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+    for (simulator, _, version) in references.iter() {
+        let (accepted, stderr) = read_by(simulator, Language::Verilog2005, &source);
         assert!(!accepted, "{simulator} {version} reads it as 1364-2005");
         assert!(
             stderr.contains("syntax error"),

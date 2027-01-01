@@ -28,7 +28,6 @@ const fn read(signal: &'static str, object: &'static str, statement: &'static st
 fn a_clocking_signal_bound_to_an_expression_needs_no_object_of_its_name() {
     let work = Scratch::new("iapyx-elab", "clocking-bindings");
     let source = work.path().join("top.sv");
-    let model = work.path().join("top.vvp");
     let references = references();
     let cases = [
         read("input tap = bus", "", "x = cb.tap[2];"),
@@ -95,8 +94,7 @@ fn a_clocking_signal_bound_to_an_expression_needs_no_object_of_its_name() {
             }
             fs::write(&source, &program).unwrap();
             for (simulator, _, version) in &references {
-                let flags = reference_flags(simulator, Language::SystemVerilog);
-                let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+                let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &source);
                 if *simulator == "iverilog" {
                     assert!(
                         !accepted && stderr.contains("syntax error"),

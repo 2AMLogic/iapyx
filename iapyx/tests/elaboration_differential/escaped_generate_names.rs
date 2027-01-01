@@ -49,12 +49,7 @@ endmodule
                     "{version}"
                 );
             } else {
-                let (ok, diagnostic) = reference_stderr(
-                    simulator,
-                    &reference_flags(simulator, language),
-                    &path,
-                    &work.path().join("top.vvp"),
-                );
+                let (ok, diagnostic) = read_by(simulator, language, &path);
                 assert!(
                     !ok && diagnostic.contains("same name as generate block: 'genblk1'")
                         && diagnostic.contains("same name as generate block: 'genblk2'"),

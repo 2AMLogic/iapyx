@@ -25,6 +25,23 @@ A directive may appear anywhere a token can, including inside a line, as
 line structure of the input, so a diagnostic on an untouched line still
 names the line the user wrote.
 
+For a directive passed through with a fixed number of operands, scanning
+resumes as soon as those operands are complete (IEEE 1364-2005 §19, IEEE
+1800-2017 §22). For example, `` `default_nettype none `resetall `` restores
+implicit wires. A macro call, conditional, definition or module can start
+there too. An invalid operand such as `` `unconnected_drive pull2 `` is a
+preprocessing error. In `` `nounconnected_drive pull0 `` the parser sees
+`pull0` as the next token and reports it if it is out of place.
+
+| Directive passed through | Last part of the directive |
+|---|---|
+| `` `resetall ``, `` `celldefine ``, `` `endcelldefine ``, `` `nounconnected_drive ``, `` `end_keywords ``, all four `` `delay_mode_* `` forms | the directive name |
+| `` `default_nettype ``, `` `unconnected_drive `` | the net type or `none`, or the drive value |
+| `` `begin_keywords `` | the closing quote of the version |
+| `` `timescale `` | the precision unit |
+| `` `default_decay_time ``, `` `default_trireg_strength `` | the integer, or `infinite` for decay time |
+| `` `pragma `` | the end of the line |
+
 A block comment on a directive's line that closes on that line is part of
 the line. One that runs past the line ends the directive at its first line
 break, as both references read it (IEEE 1364-2005 §19): the comment is still
@@ -105,6 +122,11 @@ A `` `line `` directive changes what the lines after it report themselves
 as, in diagnostics and in `` `__LINE__ `` and `` `__FILE__ ``, while the
 span still points at the text that was read.
 
+[`Preprocessed::malformed_directives`] records the byte offset in the output
+of each directive passed through with a syntax error. Later stages can
+match a diagnostic to one expansion even when several expansions point
+back to the same macro definition.
+
 ## Command line
 
 ```sh
@@ -124,11 +146,13 @@ the map and the diagnostics. Its filesystem tests also check which files an
 `` `include `` can read. `tests/differential.rs` preprocesses thirty-three
 programs this crate, `iverilog -E` and `verilator -E` all accept (thirty-two
 on non-Unix hosts), and compares the token sequences. The last program
-includes `/dev/null` and runs only on Unix. Seven more both references
-refuse to compile, and this crate reports each one: five with a block
-comment that never closes, on a directive line or in skipped conditional
-text, and two with a `` `resetall `` inside a design element after an escaped
-identifier. The original twenty-two programs were run on 2026-12-15 against
+includes `/dev/null` and runs only on Unix. Both references refuse to
+compile eight more programs, and this crate reports each one. Five have a
+block comment that never closes. Three have a `` `resetall `` inside a module,
+twice after an escaped identifier and once after the module opens on a
+`` `default_nettype `` line.
+
+The original twenty-two programs were run on 2026-12-15 against
 Icarus Verilog 13.0 (stable) and Verilator 5.054 and match both references
 except where recorded below. The two programs added on 2026-12-21 cover a
 design-element keyword in a comment and in a string literal; the five added
@@ -139,12 +163,29 @@ The `pinned-oracles` CI job runs every program against the pinned versions.
 
 The conformance suite's tests tagged `preprocessing` (100 of them at the
 pinned revision) pass 100 for 100 through `iapyx-preproc`, where the same
-selection gives Icarus Verilog 98 and Verilator 96: both accept a
+selection gives Icarus Verilog 98 and Verilator 96. With `-E` both accept a
 `` `resetall `` inside a module and an unterminated string in macro text,
 and Verilator accepts `` `pragma `` without a name. The command is in
 [`tools/conformance/README.md`](../tools/conformance/README.md).
 
-Recorded disagreements with the references:
+The [directive boundary tests](../iapyx/tests/elaboration_differential/directive_boundaries.rs)
+also compile the original file in both references and run it through
+preprocessing, parsing and elaboration here. The tests compare the text
+after a directive on the same line and on the next line.
+
+### Recorded disagreements with the references
+
+- Given `` `timescale 1ns/1ps `` followed on the same line by a module or
+  `` `default_nettype none ``, Icarus Verilog and iapyx read both. Verilator
+  reports a precision syntax error. We end the directive at the precision
+  (IEEE 1364-2005 §19, IEEE 1800-2017 §22).
+- We apply the same operand rule to the legacy directives in the table.
+  Both references lose the following text after `` `default_decay_time 50 ``
+  or `` `default_decay_time infinite ``. Icarus Verilog does so after
+  `` `default_trireg_strength 36 `` and all four delay modes too. Verilator
+  reports the strength directive as unsupported and reads the next token
+  after a delay mode. The [comparison](../docs/elaboration-coverage/disagreements/1460-directive-boundaries.md)
+  records how each choice affects the module and its implicit net.
 
 - Icarus Verilog substitutes a formal argument inside an ordinary string
   literal. The `` `" `` macro string is the standard's way to allow that;

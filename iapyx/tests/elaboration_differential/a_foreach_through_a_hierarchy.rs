@@ -255,15 +255,13 @@ fn the_header_of_a_foreach_through_a_hierarchy_is_checked_as_the_standard_gives_
             .collect();
         assert_eq!(errors, *reported, "{name}: {}", elaborated.render());
         let source = work.path().join(format!("case{index}.sv"));
-        let model = work.path().join(format!("case{index}.vvp"));
         fs::write(&source, program).expect("the source");
         for (simulator, _, version) in &references {
             let expected = match *simulator {
                 "iverilog" => icarus,
                 _ => verilator,
             };
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            let (accepted, printed) = read_by(simulator, Language::SystemVerilog, &source);
             let as_recorded = match expected {
                 Ok(()) => accepted,
                 Err(message) => !accepted && printed.contains(message),

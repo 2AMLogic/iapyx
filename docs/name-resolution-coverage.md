@@ -231,11 +231,13 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - The search continues past later enclosing declarations. Given `localparam x = 0;` in `$unit` and `if (1) begin : g leaf u(x); end localparam x = 1;` in `top`, the argument binds to `$unit::x`. A leaf displaying its input prints `0` in Icarus Verilog 13.0 and `1` in Verilator 5.054. When the search finds no previous declaration, a later enclosing name cannot override `default_nettype none` or suppress an error for a later import.
 - An explicit import that follows the use in the same scope would bring in a name the net has taken, which is illegal (§26.3): `leaf u(x); import p::x;` declares no net, and the use is reported. One that follows in an enclosing scope is no previous declaration, and the block declares its own net.
 - An identifier that a declaration before it names already, in the scope or in an enclosing one, or that an import brings in, names that declaration and declares no net, and a name two wildcard imports export stays ambiguous (§26.3); an implicit net does not hide a module of the same name (§3.13).
-- While `default_nettype none` is in effect, from the directive to the next `default_nettype` or `resetall` (IEEE 1364-2005 clause 19), no net is declared, and the identifier is reported where it stands. The files read together are one compilation unit, so a directive reaches the files after its own, in the order they are given. A comment in the directive is white space, and the directive ends with its net type, so another directive after it on the line is read as well. One that names no net type changes nothing.
+- An implicit net keeps the default net type in effect where it is declared (§6.10, §22.8). `Symbol::net_type` records that type and the built-in net type written in a net or port declaration. A compilation unit starts with `wire`, and `resetall` restores it. While `default_nettype none` is in effect, no net is declared and the identifier is reported where it stands.
+- The files read together are one compilation unit, so a directive reaches the files after its own, in the order they are given. A comment in the directive is white space, and the directive ends with its net type, so another directive after it on the line is read as well. A missing or unknown operand, or a net type that cannot be a default (`supply0`, `supply1` or `interconnect`), is reported at the directive and leaves the previous default in effect.
+- `default_nettype_operands_against_the_references` in `tests/name_resolution_differential.rs` checks §22.8. Icarus Verilog 13.0 and the resolver accept `tri`, `tri0`, `tri1`, `wand`, `triand`, `wor` and `trior` as defaults. Verilator 5.054 supports only `wire` and `none`. Both references refuse `trireg` and `uwire`, which the resolver accepts like the preprocessor. Both refuse `supply0`, an unknown word and a missing operand. For the missing operand Icarus reports the next line's `module`, while Verilator and the resolver report the directive.
 
 **What is not resolved**
 
-- The net type `default_nettype` names is not kept: an implicit net is a net of no recorded type, as a declared one is here, and a `default_nettype` naming no net type is not reported.
+- The resolver checks the operand of `default_nettype` but still applies the directive inside a module (§22.8, IEEE 1364-2005 clause 19). For `default_nettype wire` between `module top;` and `assign x = 1;`, Icarus Verilog 13.0 requires the directive outside the module. Verilator 5.054 accepts it.
 - The instantiation of a `bind` directive declares no implicit net in its target (§23.11); Verilator 5.054 declares it in the scope the directive is written in, which §23.11 does not read, so that form has no agreeing reference.
 - The index of a name that the scopes do not find, before the last name of a hierarchical name in a connection, `.p(a.b[x].c)`, is read as that of an instance array, and declares no net.
 - A name other than that of a net or a variable that the scope of the use itself declares later is read there and declares no net: a parameter, an enumeration name or an event, `leaf u(x); localparam x = 1;`, which Icarus Verilog 13.0 and Verilator 5.054 accept; a genvar, which is then reported as one outside its loop (§27.4), as Verilator 5.054 reports it; and an instance, a generate block, a named block, a task, a function or a type, `assign x = 1; leaf x(a);`, which Icarus Verilog 13.0 accepts and Verilator 5.054 refuses, except for the instance of a gate.
@@ -261,7 +263,6 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `lookup_with_net_scope`
 - `lookup_at`
 - `implicit_net`
-- `implicit_nets_permitted`
 - `declared_before`
 - `miss`
 
@@ -280,6 +281,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::an_interface_instance_declared_later_connects_to_an_instance_of_a_block`
 - `tests/name_resolution.rs::an_implicit_net_is_declared_where_nothing_declares_the_name`
 - `tests/name_resolution.rs::default_nettype_none_forbids_an_implicit_net`
+- `tests/name_resolution.rs::an_implicit_net_keeps_the_default_at_its_declaration`
+- `tests/name_resolution.rs::default_nettype_records_each_builtin_default_in_both_languages`
+- `tests/name_resolution.rs::default_nettype_carries_the_type_across_files_and_errors`
+- `tests/name_resolution.rs::invalid_default_nettypes_do_not_enable_implicit_nets`
 - `tests/name_resolution.rs::default_nettype_is_read_past_its_comments`
 - `tests/name_resolution.rs::default_nettype_reaches_the_files_after_it`
 - `tests/name_resolution.rs::a_procedural_checker_instance_declares_no_implicit_net`
@@ -2415,11 +2420,11 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - Verilog-2005 input uses Verilog-2005 keywords.
 - A non-ANSI output direction declaration and a separate net or variable declaration bind to the same port.
-- An undeclared identifier in a port connection, in a primitive terminal or on the left of a continuous assignment declares an implicit net, and `default_nettype none` forbids one (IEEE 1364-2005 §4.5, clause 19), as in IEEE 1800 (the §6.10 row).
+- An undeclared identifier in a port connection, in a primitive terminal or on the left of a continuous assignment declares an implicit net of the current default type. The initial default is `wire`, and `default_nettype none` forbids an implicit net (IEEE 1364-2005 §4.5, clause 19). The §6.10 row details the shared lookup rules and their limits.
 
 **What is not resolved**
 
-- The net type an implicit net takes from `default_nettype` is not kept (§6.10).
+- A `default_nettype` directive inside a module definition is still applied (clause 19). The §6.10 row records the reference disagreement.
 
 **Read by**
 
@@ -2432,6 +2437,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::verilog_2005_is_read_with_its_own_keywords`
 - `tests/name_resolution.rs::a_non_ansi_output_can_have_a_separate_net_or_variable_declaration`
 - `tests/name_resolution.rs::an_implicit_net_in_verilog_2005_declares_a_net`
+- `tests/name_resolution.rs::default_nettype_records_each_builtin_default_in_both_languages`
 
 ## Totals
 

@@ -7,7 +7,6 @@ use super::*;
 fn a_one_dropped_from_a_based_digit_is_reported_by_icarus() {
     let work = Scratch::new("iapyx-elab", "one-dropped-from-a-based-digit");
     let source = work.path().join("top.v");
-    let model = work.path().join("top.vvp");
     let simulators = references();
     for (literal, value, lost) in [("3'h3", "3", false), ("3'hF", "7", true)] {
         let program = format!(
@@ -26,12 +25,7 @@ fn a_one_dropped_from_a_based_digit_is_reported_by_icarus() {
         assert_eq!(!found.diagnostics.is_empty(), lost, "{}", found.render());
         for (simulator, _, version) in &simulators {
             let icarus = *simulator == "iverilog";
-            let (accepted, stderr) = reference_stderr(
-                simulator,
-                &reference_flags(simulator, Language::Verilog2005),
-                &source,
-                &model,
-            );
+            let (accepted, stderr) = read_by(simulator, Language::Verilog2005, &source);
             assert!(accepted, "{version}, {literal}: {stderr}");
             assert_eq!(
                 stderr.contains("truncated"),

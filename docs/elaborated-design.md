@@ -468,6 +468,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   A range after the name of a typedef or of a type parameter makes a packed
   array of the type (§7.4.1), held as the dimensions of one vector with the
   range first: `word_t [1:0] y;` declares `y` as `logic [1:0][W-1:0]`.
+  A dimension after the name of a typedef makes an unpacked array type
+  (§7.4.2), held as the unpacked dimensions of each declaration that names
+  it, after the dimensions the declaration writes itself (§7.4.5):
+  `typedef logic [3:0] mem_t [0:1]; mem_t ba [7:4];` declares `ba` as
+  `logic [3:0]` with the unpacked dimensions `[7:4][0:1]`.
   A typedef is no parameter, so an override or a defparam that names it
   names no parameter; its name is declared once in its scope (§3.13) and
   names the type only after the declaration.
@@ -1838,7 +1843,7 @@ section of the language it belongs to. It renders as a compiler prints
 it, with a note per macro expansion:
 
 ```
-defs.vh:1:30: error: a tagged union expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet
+defs.vh:1:30: error: a `matches` expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet
 top.v:3:3: note: in this expansion of macro `LIMIT`
 defs.vh:1:9: note: macro `LIMIT` defined here
 ```

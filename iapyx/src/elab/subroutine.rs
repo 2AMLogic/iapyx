@@ -1032,28 +1032,18 @@ impl Elaborator<'_> {
     /// of selects are read from its name outwards, without a frame per
     /// index.
     fn checked_slice_type(&self, expr: ExprId) -> Option<DataType> {
-        let mut indices = 0;
-        let mut base = expr;
-        let mut ty = loop {
-            match &self.design().expr(base).kind {
-                ExprKind::Select {
-                    base: inner,
-                    select: Select::Bit(_),
-                } => {
-                    indices += 1;
-                    base = *inner;
-                }
-                ExprKind::Select { .. } => {
-                    let end = self.design().expr(base).loc.end;
-                    break self
-                        .fixed_slices
-                        .iter()
-                        .rev()
-                        .find(|(select, _)| select.text_range().end.as_u32() == end)
-                        .map(|(_, ty)| ty.clone());
-                }
-                _ => break self.stored_type(base),
+        let (base, indices) = self.trailing_indices(expr);
+        let sliced = self.design().expr(base);
+        let mut ty = match sliced.kind {
+            ExprKind::Select { .. } => {
+                let end = sliced.loc.end;
+                self.fixed_slices
+                    .iter()
+                    .rev()
+                    .find(|(select, _)| select.text_range().end.as_u32() == end)
+                    .map(|(_, ty)| ty.clone())
             }
+            _ => self.stored_type(base),
         };
         for _ in 0..indices {
             ty = Some(ty?.array()?.element_type());
@@ -2227,28 +2217,29 @@ impl Elaborator<'_> {
                 );
                 false
             }
-            // The actual of a `ref` is a variable, or an element of an
-            // unpacked array one; a select of bits of one is no whole object.
-            Direction::Ref if !self.names_object(expr) && self.array_element(expr).is_none() => {
-                let clause = if written {
-                    "IEEE 1800 §13.5.2"
-                } else {
-                    "IEEE 1800 §13.5.2, §13.5.3"
-                };
-                self.actual_error(
-                    expr,
-                    Code::Call,
-                    format!("{of} shall be a variable ({clause})"),
-                );
-                false
-            }
             Direction::Ref => {
+                // The actual of a `ref` is a variable, or an element of an
+                // unpacked array one; a select of bits of one is no whole object.
+                let element = self.array_element(expr);
+                if element.is_none() && !self.names_object(expr) {
+                    let clause = if written {
+                        "IEEE 1800 §13.5.2"
+                    } else {
+                        "IEEE 1800 §13.5.2, §13.5.3"
+                    };
+                    self.actual_error(
+                        expr,
+                        Code::Call,
+                        format!("{of} shall be a variable ({clause})"),
+                    );
+                    return false;
+                }
                 if !self.const_ref_formals.contains(&argument.object) {
                     self.pass_by_ref(expr);
                 }
                 // The object of a hierarchical name is known later, the
                 // element of an array named through one with it.
-                let base = self.array_element(expr).map_or(expr, |(base, _)| base);
+                let base = element.map_or(expr, |(base, _)| base);
                 if self.is_name_reference(base) {
                     self.check_ref_object_later(ctx, expr, argument.object, of);
                     return true;
@@ -2342,16 +2333,7 @@ impl Elaborator<'_> {
     /// A chain of bit selects, `a[1][2]`, and what it selects: the
     /// expression the first index is written after, and how many follow.
     fn selects_of_name(&self, expr: ExprId) -> Option<(ExprId, usize)> {
-        let mut indices = 0;
-        let mut base = expr;
-        while let ExprKind::Select {
-            base: inner,
-            select: Select::Bit(_),
-        } = &self.design().expr(base).kind
-        {
-            indices += 1;
-            base = *inner;
-        }
+        let (base, indices) = self.trailing_indices(expr);
         (indices > 0).then_some((base, indices))
     }
 

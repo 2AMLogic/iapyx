@@ -72,9 +72,7 @@ fn a_string_assigned_to_a_packed_net_is_refused() {
         let path = work.path().join(format!("refused{index}.sv"));
         fs::write(&path, &source).expect("the source");
         for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let (accepted, stderr) =
-                reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
             if *simulator == "iverilog" {
                 assert!(
                     !accepted && stderr.contains("cannot be implicitly cast"),
@@ -132,9 +130,7 @@ fn a_string_assigned_to_braces_around_a_packed_and_a_string_part_is_refused() {
         let path = work.path().join(format!("refused{index}.sv"));
         fs::write(&path, &source).expect("the source");
         for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let (accepted, stderr) =
-                reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
             if *simulator == "verilator" {
                 assert!(accepted, "{version}: {statement}: {stderr}");
             } else if statement == "assign {q, dst} = s;" {
@@ -227,9 +223,7 @@ fn braces_around_an_unpacked_destination_keep_the_errors_of_the_value() {
         let path = work.path().join(format!("refused{index}.sv"));
         fs::write(&path, &source).expect("the source");
         for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let (accepted, stderr) =
-                reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
             assert!(!accepted, "{simulator} {version}: {assignment}: {stderr}");
         }
     }
@@ -291,9 +285,7 @@ fn assert_accepted(tag: &str, packed_kind: &str, statements: &[&str]) {
         let path = work.path().join(format!("accepted{index}.sv"));
         fs::write(&path, &source).expect("the source");
         for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let (accepted, stderr) =
-                reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
             assert!(
                 accepted,
                 "{simulator} {version} refused {statement}: {stderr}"

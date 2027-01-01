@@ -579,6 +579,21 @@ fn begin_keywords_switches_the_keyword_set() {
         .map(|description| description.name().unwrap().to_string())
         .collect();
     assert_eq!(modules, ["b_kw", "m"]);
+    let parsed = ok(concat!(
+        "`begin_keywords \"1364-2005\" module top; reg logic; endmodule\n",
+        "`end_keywords module next; logic a; endmodule\n",
+    ));
+    let logic: Vec<_> = parsed
+        .syntax()
+        .descendant_tokens()
+        .filter(|token| token.text() == "logic")
+        .map(|token| token.kind())
+        .collect();
+    assert_eq!(logic, [IDENT, KW_logic]);
+    assert_eq!(
+        sv_kinds("`begin_keywords /* \"1800-2012\" */ \"1364-2005\" logic `end_keywords logic"),
+        [IDENT, KW_logic]
+    );
     // A directive is trivia, which `kinds` leaves out.
     assert_eq!(
         sv_kinds("`begin_keywords \"1364-2001\"\nlogic `end_keywords\nlogic"),
