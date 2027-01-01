@@ -15672,6 +15672,8 @@ fn an_event_in_a_condition_of_a_timing_check_is_used_as_an_event_can_be() {
         ("@a[0]", "`a` is a named event"),
         ("number(@a)", "`a` is a named event"),
         ("number(.x(@a))", "`a` is a named event"),
+        ("$ln(@a)", "`a` is a named event"),
+        ("$hypot(1, @a)", "`a` is a named event"),
         ("$countones(@a)", "`a` is a named event"),
         ("$past(@a)", "`a` is a named event"),
         ("$size(l, @a)", "`a` is a named event"),
