@@ -51,9 +51,19 @@ impl Ctx {
     }
 
     /// The operand of a part-select or of a replication that shall be a
-    /// constant expression.
+    /// constant expression, which an implicit net is not.
     pub(super) fn constant_operand(self) -> Ctx {
-        self.with_names(HierarchicalNames::Refused(Code::Range))
+        self.declaring_nothing()
+            .with_names(HierarchicalNames::Refused(Code::Range))
+    }
+
+    /// The same place, where a name nothing declares is an error and no
+    /// implicit net (IEEE 1800 §6.10).
+    pub(super) fn declaring_nothing(self) -> Ctx {
+        Ctx {
+            implicit_nets: false,
+            ..self
+        }
     }
 
     /// An expression of a specify block that is no constant: the condition

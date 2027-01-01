@@ -380,6 +380,15 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_coverage.rs::implicit_nets`
 - `tests/elaboration.rs::implicit_nets_are_declared_where_a_connection_or_an_assignment_needs_one`
 - `tests/elaboration.rs::timescale_and_default_nettype_apply_from_where_they_stand`
+- `tests/elaboration.rs::an_operand_of_a_connection_or_of_a_driven_concatenation_declares_an_implicit_net`
+- `tests/elaboration.rs::every_use_of_an_implicit_net_names_the_one_net_of_the_default_type`
+- `tests/elaboration.rs::implicit_nets_are_declared_for_operands_and_not_for_selects_or_constants`
+- `tests/elaboration.rs::a_later_declaration_of_an_enclosing_scope_leaves_the_name_to_an_implicit_net`
+- `tests/elaboration.rs::default_nettype_none_refuses_each_operand_at_its_name_and_declares_nothing`
+- `tests/elaboration.rs::an_undeclared_name_outside_a_connection_or_a_whole_target_declares_no_net`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::an_operand_of_a_connection_or_of_a_driven_concatenation_is_an_implicit_net_as_the_references_read_it`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_later_declaration_around_a_generate_block_leaves_its_name_to_an_implicit_net_as_icarus_reads_it`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_name_in_the_index_of_a_select_in_a_connection_is_an_implicit_net_as_verilator_reads_it`
 
 ### Modules, instances and the top-level modules
 

@@ -1,0 +1,341 @@
+//! Implicit nets for the operands of a connection and of a concatenation a
+//! continuous assignment drives, and for a name a later declaration of an
+//! enclosing scope spells (#1458).
+
+use super::*;
+
+use iapyx::design::NetType;
+
+const LANGUAGES: [Language; 2] = [Language::Verilog2005, Language::SystemVerilog];
+
+/// A module `top` around `body`, beside a `leaf` with a one-bit and a
+/// `pair` with a two-bit input, under `directive`.
+fn program(directive: &str, body: &str) -> String {
+    format!(
+        "{directive}module leaf(input wire p); endmodule\n\
+         module pair(input wire [1:0] p); endmodule\n\
+         module top; {body} endmodule\n"
+    )
+}
+
+/// `source` written under `name` in the scratch directory. The extension is
+/// `.v`, which leaves the language to the flags of each reference.
+fn written(work: &Scratch, name: &str, source: &str) -> PathBuf {
+    let path = work.path().join(format!("{name}.v"));
+    fs::write(&path, source).expect("the source");
+    path
+}
+
+/// What iapyx elaborates `source` to, read as `language`.
+fn elaborated(source: &str, language: Language) -> Elaborated {
+    elaborate(vec![SourceFile::new("top.v", language.parse(source))], None)
+}
+
+/// The object `path` names.
+fn object(found: &Elaborated, path: &str) -> ObjectId {
+    match found.design.find(path) {
+        Some(Found::Object(object)) => object,
+        other => panic!("`{path}` is {other:?}, not an object"),
+    }
+}
+
+/// Whether the object `path` names is an implicit scalar `wire`.
+fn is_implicit_wire(found: &Elaborated, path: &str) -> bool {
+    let net = found.design.object(object(found, path));
+    net.implicit
+        && net.kind == ObjKind::Net(NetType::Wire)
+        && found.design.r#type(net.ty).width() == Some(1)
+}
+
+/// The target of the one continuous assignment of the design.
+fn driven(found: &Elaborated) -> ExprKind {
+    let mut targets = found
+        .design
+        .processes()
+        .iter()
+        .filter_map(|process| match &process.kind {
+            ProcessKind::Continuous { assigns, .. } => Some(assigns),
+            _ => None,
+        })
+        .flat_map(|assigns| assigns.iter().map(|assign| assign.lhs));
+    let target = targets.next().expect("a continuous assignment");
+    assert_eq!(targets.next(), None, "one continuous assignment");
+    found.design.expr(target).kind.clone()
+}
+
+/// An identifier used in the port connection list of a module instance, in
+/// the terminal list of a primitive instance or on the left of a continuous
+/// assignment is an implicit scalar net of the default net type when
+/// nothing declares it (IEEE 1364-2005 §4.5; IEEE 1800-2017 §6.10), as an
+/// operand of an operator or of a concatenation as well as alone. Both
+/// references read each program, in either language, and so does
+/// elaboration, which declares one net for each name. Under
+/// `` `default_nettype none `` (IEEE 1364-2005 §19.2; IEEE 1800-2017 §22.8)
+/// both refuse each program at each name, and elaboration reports each name
+/// where it is written and declares nothing for it.
+#[test]
+fn an_operand_of_a_connection_or_of_a_driven_concatenation_is_an_implicit_net_as_the_references_read_it(
+) {
+    // The body of `top` and the names it leaves undeclared.
+    const ROWS: [(&str, &[&str]); 4] = [
+        ("leaf u(.p(~x));", &["x"]),
+        ("pair u(.p({x, y}));", &["x", "y"]),
+        ("wire y; and g(y, ~a, b);", &["a", "b"]),
+        ("assign {x, y} = 2;", &["x", "y"]),
+    ];
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "implicit-nets-of-operands");
+    let mut failures = Vec::new();
+    for (index, (body, undeclared)) in ROWS.into_iter().enumerate() {
+        let declared = program("", body);
+        let forbidden = program("`default_nettype none\n", body);
+        let declared_path = written(&work, &format!("declared{index}"), &declared);
+        let forbidden_path = written(&work, &format!("forbidden{index}"), &forbidden);
+        for language in LANGUAGES {
+            let at = format!("`{body}` read as {language:?}");
+            let found = elaborated(&declared, language);
+            if !found.diagnostics.is_empty() {
+                failures.push(format!("{at}: iapyx reports {}", found.render()));
+            } else {
+                for name in undeclared {
+                    if !is_implicit_wire(&found, &format!("top.{name}")) {
+                        failures.push(format!("{at}: `{name}` is no implicit scalar wire"));
+                    }
+                }
+            }
+            // One error at each name, in the order they are written, and no
+            // object for it.
+            let found = elaborated(&forbidden, language);
+            let reported: Vec<(usize, String)> = found
+                .diagnostics
+                .iter()
+                .map(|diagnostic| {
+                    let loc = diagnostic.loc.expect("a location");
+                    (loc.start as usize, diagnostic.message.clone())
+                })
+                .collect();
+            let top = forbidden.find("module top;").expect("the module");
+            let mut from = top + forbidden[top..].find(body).expect("the body");
+            if let Some(after) = body.find("and g(y,") {
+                from += after + "and g(y,".len();
+            }
+            let wanted: Vec<(usize, String)> = undeclared
+                .iter()
+                .map(|name| {
+                    let start = from + forbidden[from..].find(name).expect("the name");
+                    from = start + name.len();
+                    (
+                        start,
+                        format!(
+                            "`{name}` is not declared, and `default_nettype none` forbids an \
+                             implicit net"
+                        ),
+                    )
+                })
+                .collect();
+            if reported != wanted {
+                failures.push(format!(
+                    "{at}, under `default_nettype none`: wanted {wanted:?}, iapyx: {reported:?}"
+                ));
+            }
+            for name in undeclared {
+                if found.design.find(&format!("top.{name}")).is_some() {
+                    failures.push(format!(
+                        "{at}, under `default_nettype none`: `{name}` is declared"
+                    ));
+                }
+            }
+            for (simulator, _, version) in &references {
+                let flags = reference_flags(simulator, language);
+                let model = work.path().join("case.vvp");
+                let (accepted, printed) =
+                    reference_stderr(simulator, &flags, &declared_path, &model);
+                if !accepted {
+                    failures.push(format!("{at}: {simulator} {version} refused it: {printed}"));
+                }
+                let (accepted, printed) =
+                    reference_stderr(simulator, &flags, &forbidden_path, &model);
+                for name in undeclared {
+                    // Icarus Verilog names what it cannot bind in a
+                    // connection and the net a target lacks; Verilator
+                    // names the directive.
+                    let named = if *simulator == "iverilog" {
+                        printed.contains(&format!("Unable to bind wire/reg/memory `{name}'"))
+                            || printed.contains(&format!("Net {name} is not defined"))
+                    } else {
+                        printed.contains(&format!(
+                            "implicit disabled with `default_nettype: '{name}'"
+                        ))
+                    };
+                    if accepted || !named {
+                        failures.push(format!(
+                            "{at}, under `default_nettype none`: {simulator} {version} accepted \
+                             {accepted} and does not refuse `{name}`: {printed}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// An implicit net is assumed for an identifier that "has not been declared
+/// previously in the scope" it is used in "or in any scope whose
+/// declarations can be directly referenced from" that scope (IEEE 1364-2005
+/// §4.5; IEEE 1800-2017 §6.10). A net the module declares after a generate
+/// block is therefore not the one the block's assignment drives: the block
+/// takes an implicit net of its own, which `g.x` names, and the net of the
+/// module stays undriven. Icarus Verilog 13.0 reads it so and prints
+/// `g.x=1 top.x=z`; Verilator 5.054 binds the assignment to the later net
+/// and refuses `g.x`. Elaboration follows the standard and Icarus Verilog.
+/// With the net declared before the block, the three bind the assignment to
+/// it.
+#[test]
+fn a_later_declaration_around_a_generate_block_leaves_its_name_to_an_implicit_net_as_icarus_reads_it(
+) {
+    const LATER: &str = "module top;\n  if (1) begin : g assign x = 1; end\n  wire x;\n  \
+                         initial #1 $display(\"g.x=%b top.x=%b\", g.x, top.x);\nendmodule\n";
+    const EARLIER: &str = "module top;\n  wire x;\n  if (1) begin : g assign x = 1; end\n  \
+                           initial #1 $display(\"top.x=%b\", top.x);\nendmodule\n";
+    const VERILATOR: &str = "Can't find definition of 'x' in dotted variable/method: 'g.x'";
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "implicit-net-before-a-later-declaration");
+    let later = written(&work, "later", LATER);
+    let earlier = written(&work, "earlier", EARLIER);
+    let mut failures = Vec::new();
+    for (index, language) in LANGUAGES.into_iter().enumerate() {
+        let generation = match language {
+            Language::Verilog2005 => "-g2005",
+            Language::SystemVerilog => "-g2012",
+        };
+        // The block drives a net of its own, which the hierarchical name
+        // reads beside the net of the module.
+        let found = elaborated(LATER, language);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{language:?}: {}",
+            found.render()
+        );
+        let (local, outer) = (object(&found, "top.g.x"), object(&found, "top.x"));
+        assert!(is_implicit_wire(&found, "top.g.x"), "{language:?}");
+        assert!(!found.design.object(outer).implicit, "{language:?}");
+        assert_eq!(driven(&found), ExprKind::Ref(local), "{language:?}");
+        // The assignment and `g.x` name the net of the block, and `top.x`
+        // alone the net of the module.
+        let named = |object: ObjectId| {
+            let design = &found.design;
+            let names = |expr: &&iapyx::design::Expr| expr.kind == ExprKind::Ref(object);
+            design.exprs().iter().filter(names).count()
+        };
+        assert_eq!((named(local), named(outer)), (2, 1), "{language:?}");
+
+        // The net declared before the block is the one the block drives.
+        let found = elaborated(EARLIER, language);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{language:?}: {}",
+            found.render()
+        );
+        assert_eq!(
+            driven(&found),
+            ExprKind::Ref(object(&found, "top.x")),
+            "{language:?}"
+        );
+        assert_eq!(found.design.find("top.g.x"), None, "{language:?}");
+
+        for (simulator, _, version) in &references {
+            if *simulator == "iverilog" {
+                for (source, printed) in [(&later, "g.x=1 top.x=z\n"), (&earlier, "top.x=1\n")] {
+                    match run_iverilog_as(generation, source, work.path(), index) {
+                        Ok(output) if output == printed => {}
+                        other => failures.push(format!(
+                            "{language:?}: {simulator} {version}: wanted {printed:?}, got \
+                             {other:?}"
+                        )),
+                    }
+                }
+                continue;
+            }
+            let flags = reference_flags(simulator, language);
+            let model = work.path().join("case.vvp");
+            let (accepted, printed) = reference_stderr(simulator, &flags, &later, &model);
+            if accepted || !printed.contains(VERILATOR) {
+                failures.push(format!(
+                    "{language:?}: {simulator} {version} accepted {accepted}, printed \
+                     {printed:?}, wanted `{VERILATOR}`"
+                ));
+            }
+            let (accepted, printed) = reference_stderr(simulator, &flags, &earlier, &model);
+            if !accepted {
+                failures.push(format!(
+                    "{language:?}: {simulator} {version} refused the net declared first: \
+                     {printed}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A name in the index of a select in a port connection is an identifier
+/// "used in ... the port connection list" (IEEE 1800-2017 §6.10; IEEE
+/// 1364-2005 §4.5), and nothing declaring it, an implicit scalar net is
+/// assumed for it. Verilator 5.054 reads it so; Icarus Verilog 13.0
+/// declares a net for an operand alone and refuses the index. Elaboration
+/// follows the standard and Verilator. A name with a select of its own is
+/// refused by the three: the net assumed would be a scalar, which has no
+/// bit to select.
+#[test]
+fn a_name_in_the_index_of_a_select_in_a_connection_is_an_implicit_net_as_verilator_reads_it() {
+    const INDEX: &str = "wire [3:0] w; leaf u(.p(w[i]));";
+    const BASE: &str = "leaf u(.p(s[0]));";
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "implicit-net-in-an-index");
+    let index = written(&work, "index", &program("", INDEX));
+    let base = written(&work, "base", &program("", BASE));
+    let mut failures = Vec::new();
+    for language in LANGUAGES {
+        let found = elaborated(&program("", INDEX), language);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{language:?}: {}",
+            found.render()
+        );
+        assert!(is_implicit_wire(&found, "top.i"), "{language:?}");
+
+        let found = elaborated(&program("", BASE), language);
+        let reported: Vec<&str> = found
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert_eq!(reported, ["nothing declares `s`"], "{language:?}");
+        assert_eq!(found.design.find("top.s"), None, "{language:?}");
+
+        for (simulator, _, version) in &references {
+            let flags = reference_flags(simulator, language);
+            let model = work.path().join("case.vvp");
+            let (accepted, printed) = reference_stderr(simulator, &flags, &index, &model);
+            let icarus = *simulator == "iverilog";
+            let refused = printed.contains("Unable to bind wire/reg/memory `i' in `top'");
+            if icarus && (accepted || !refused) {
+                failures.push(format!(
+                    "{language:?}: {simulator} {version} accepted {accepted} the index: \
+                     {printed}"
+                ));
+            } else if !icarus && !accepted {
+                failures.push(format!(
+                    "{language:?}: {simulator} {version} refused the index: {printed}"
+                ));
+            }
+            let (accepted, printed) = reference_stderr(simulator, &flags, &base, &model);
+            if accepted {
+                failures.push(format!(
+                    "{language:?}: {simulator} {version} accepted the select of `s`: {printed}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

@@ -175,8 +175,12 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "implicit_nets",
+            // A name alone and an operand of an expression alike, in a
+            // connection, in a terminal and in a driven concatenation.
             VERILOG(concat!(
-                "module top; sub u (o, x); assign x = 1; and g (z, x); endmodule\n",
+                "module top; sub u (o, x); assign x = 1; and g (z, x, ~y);\n",
+                "  sub v (~p | q, r); assign {s, t} = 2;\n",
+                "endmodule\n",
                 "module sub(input a, output b); endmodule\n",
             )),
         ),

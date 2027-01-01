@@ -268,10 +268,35 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   to an `output` or `inout` port are reported, as both references report
   them. Which port a connection reaches, and each of these refusals, are
   read once for elaboration and for name resolution.
-- **Implicit nets.** A name nothing declares in a port expression or on
-  the left of a continuous assignment is declared a scalar net of the
-  `` `default_nettype `` in force there (IEEE 1364-2005 clause 3; IEEE
-  1800 §6.10); after `` `default_nettype none `` it is an error.
+- **Implicit nets.** An identifier nothing declares that is used in a
+  port connection of an instance, in a terminal of a gate or of a
+  user-defined primitive, or on the left of a continuous assignment is
+  declared a scalar net of the `` `default_nettype `` in force where the
+  identifier is written (IEEE 1364-2005 §4.5; IEEE 1800 §6.10); after
+  `` `default_nettype none `` it is one error at the identifier, which
+  names the directive, and no net is declared. In a connection the
+  identifier is the expression itself or an operand within it, of an
+  operator, a concatenation, a replication or a call, or of the index of a
+  select: `leaf u(.p(~x));`, `leaf u(.p({x, y}));`, `and g(y, ~a, b);` and
+  `leaf u(.p(w[i]));` declare `x`, `y`, `a`, `b` and `i`. On the left of a
+  continuous assignment it is the target itself or an operand of the
+  concatenation that is the target, as in `assign {x, y} = 2;`; the index
+  of a select there shall be a constant, which a net is not. Every use of
+  the name in the scope is the one net. A name with a select of its own, a
+  bound of a part-select, the count of a replication, a delay and a
+  hierarchical name declare nothing, and a name nothing declares is an
+  error there as it is on the right of an assignment and in a procedural
+  one. The net is assumed when the identifier "has not been declared
+  previously in the scope" it is used in or in a scope around it, so a
+  declaration of an enclosing scope written after the identifier is
+  another object: a generate block that assigns to `x` above the
+  `wire x;` of its module drives an implicit net of its own, which `g.x`
+  names, and leaves the net of the module undriven. A declaration of the
+  scope itself is read wherever it stands, and a port is a name of its
+  module from the header on, wherever the body declares its direction.
+  The references part on the later declaration and on the index
+  ([one](elaboration-coverage/disagreements/1458-a-later-declaration-around-a-generate-block.md),
+  [two](elaboration-coverage/disagreements/1458-a-name-in-the-index-of-a-select-in-a-connection.md)).
 - **Literals.** An integer literal's bits, width and signedness are read
   from its size, base and digits (IEEE 1364-2005 §2.5): a sized literal is
   extended with zeros, or with `x` or `z` when its leftmost digit is one

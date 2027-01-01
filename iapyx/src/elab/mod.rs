@@ -148,6 +148,12 @@ pub(crate) struct Ctx {
     array_actual: bool,
     /// Keep the values of the constant select operands of a port connection.
     port_actual: bool,
+    /// Declare an implicit net for an operand that is a simple name nothing
+    /// declares yet: the expression is a connection of an instance or the
+    /// target of a continuous assignment (IEEE 1364-2005 §4.5; IEEE 1800
+    /// §6.10). A constant operand clears it, and so does the index of a
+    /// select outside a connection.
+    implicit_nets: bool,
     /// The enclosing subroutine while lowering a declaration initializer.
     initializer: Option<SubroutineId>,
     /// What a hierarchical name of the expression being lowered stands for.
@@ -1391,6 +1397,7 @@ impl Elaborator<'_> {
                         in_process: false,
                         array_actual: false,
                         port_actual: false,
+                        implicit_nets: false,
                         initializer: None,
                         names: HierarchicalNames::Read,
                         body: crate::body_rules::Body::Process,
@@ -1485,6 +1492,7 @@ impl Elaborator<'_> {
                     in_process: false,
                     array_actual: false,
                     port_actual: false,
+                    implicit_nets: false,
                     initializer: None,
                     names: HierarchicalNames::Read,
                     body: crate::body_rules::Body::Process,
@@ -2027,10 +2035,37 @@ impl Elaborator<'_> {
         );
     }
 
+    /// Whether a simple name written at `loc` stands for an implicit net:
+    /// it is an operand of a connection of an instance or of the target of
+    /// a continuous assignment, and nothing has declared it "previously in
+    /// the scope" it stands in "or in any scope whose declarations can be
+    /// directly referenced from" that scope (IEEE 1364-2005 §4.5; IEEE 1800
+    /// §6.10). A declaration of an enclosing scope written after the name
+    /// is therefore another object, and the name takes a net of its own
+    /// scope. A declaration of the scope itself is read wherever it stands,
+    /// and so is a name that is no object; a port of a header of names
+    /// stands where the header lists it.
+    pub(super) fn names_implicit_net(&self, ctx: Ctx, name: &str, loc: Loc) -> bool {
+        ctx.implicit_nets
+            && !ctx.in_process
+            && !self
+                .declarations_named(ctx, name)
+                .any(|declaration| match declaration {
+                    LexicalDeclaration::Object(id) => {
+                        let object = self.design().object(id);
+                        object.scope == ctx.scope
+                            || object.loc.unit != loc.unit
+                            || object.loc.start < loc.start
+                    }
+                    LexicalDeclaration::NonValue(_) => true,
+                })
+    }
+
     /// The object an undeclared name stands for in a port connection or
     /// on the left of a continuous assignment: an implicit net (IEEE
-    /// 1364-2005 clause 3; IEEE 1800 §6.10).
-    fn implicit_net(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
+    /// 1364-2005 §4.5; IEEE 1800 §6.10), of the default net type in force
+    /// where the name is written.
+    pub(super) fn implicit_net(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
         let Some(net) = self.default_nettype_at(loc.start) else {
             self.error(
                 Code::Undeclared,
@@ -2061,25 +2096,19 @@ impl Elaborator<'_> {
     }
 
     /// The expression on the left of an assignment or in a port
-    /// connection. A simple name nothing declares there is an implicit
-    /// net, but for the name of a system task or function, which is a call.
+    /// connection. Where `implicit` says so, a simple name nothing declares
+    /// is an implicit net ([`Self::names_implicit_net`]): the expression
+    /// itself, or an operand of an operator, a concatenation, a replication
+    /// or a call within it, and in a connection the index of a select. The
+    /// name of a system task or function is a call, a name with a select is
+    /// a select of an object that has to be declared, and a constant
+    /// operand, a bound of a part-select or the count of a replication, is
+    /// read as anywhere else.
     pub(crate) fn lvalue(&mut self, ctx: Ctx, node: &SyntaxNode, implicit: bool) -> ExprId {
-        let loc = self.loc(node);
-        let simple = expr::simple_name(node);
-        if implicit
-            && simple.is_some_and(|name| {
-                !name.starts_with('$') && self.declarations_named(ctx, name).next().is_none()
-            })
-        {
-            let name = simple.unwrap_or_default();
-            return match self.implicit_net(ctx, name, loc) {
-                Some(object) => self.builder.add_expr(crate::design::Expr {
-                    kind: ExprKind::Ref(object),
-                    loc,
-                }),
-                None => self.unread_expr(loc),
-            };
-        }
+        let ctx = Ctx {
+            implicit_nets: implicit,
+            ..ctx
+        };
         self.lower_expr(ctx, node)
     }
 

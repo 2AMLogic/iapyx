@@ -2877,6 +2877,440 @@ fn an_implicit_net_connects_to_the_port_it_was_declared_for() {
     assert!(!design.object(object(&found, "top.i")).implicit);
 }
 
+/// Elaborates `text` as Verilog-2005 and as IEEE 1800, each with the name
+/// of its language.
+fn both_languages(text: &str) -> [(&'static str, Elaborated); 2] {
+    [
+        ("Verilog-2005", plain(text)),
+        ("SystemVerilog", systemverilog(text)),
+    ]
+}
+
+/// The objects an expression names, in the order it writes them.
+fn operands(found: &Elaborated, id: ExprId) -> Vec<iapyx::design::ObjectId> {
+    let mut out = Vec::new();
+    expression(found, id, &mut out);
+    out
+}
+
+/// A module `top` around `body`, beside a `leaf` with a one-bit and a
+/// `pair` with a two-bit input, under `directive`.
+fn implicit_net_program(directive: &str, body: &str) -> String {
+    format!(
+        "{directive}module leaf(input wire p); endmodule\n\
+         module pair(input wire [1:0] p); endmodule\n\
+         module top; {body} endmodule\n"
+    )
+}
+
+/// The four places #1458 names: an operand of an operator and of a
+/// concatenation in a port connection, a terminal of a gate, and an operand
+/// of a concatenation a continuous assignment drives. Each body is followed
+/// by the names it leaves undeclared, in the order it writes them, each with
+/// its column in the line of `top`.
+const IMPLICIT_NET_ROWS: [(&str, &[(&str, usize)]); 4] = [
+    ("leaf u(.p(~x));", &[("x", 24)]),
+    ("pair u(.p({x, y}));", &[("x", 24), ("y", 27)]),
+    ("wire y; and g(y, ~a, b);", &[("a", 31), ("b", 34)]),
+    ("assign {x, y} = 2;", &[("x", 21), ("y", 24)]),
+];
+
+/// What a row connects or drives: the expressions of its instance, or the
+/// target of its assignment.
+fn implicit_net_row_exprs(found: &Elaborated, body: &str) -> Vec<ExprId> {
+    let instance_path = if body.contains(" u(") {
+        "top.u"
+    } else if body.contains(" g(") {
+        "top.g"
+    } else {
+        return assigns(found, "top").iter().map(|(lhs, _)| *lhs).collect();
+    };
+    found
+        .design
+        .instance(instance(found, instance_path))
+        .connections
+        .iter()
+        .filter_map(|connection| connection.expr)
+        .collect()
+}
+
+/// An identifier used in the port connection list of an instance, in the
+/// terminal list of a primitive or on the left of a continuous assignment
+/// is an implicit scalar net when nothing declares it (IEEE 1364-2005 §4.5;
+/// IEEE 1800 §6.10), as an operand of the expression as well as alone.
+#[test]
+fn an_operand_of_a_connection_or_of_a_driven_concatenation_declares_an_implicit_net() {
+    for (body, undeclared) in IMPLICIT_NET_ROWS {
+        for (language, found) in both_languages(&implicit_net_program("", body)) {
+            assert!(
+                found.diagnostics.is_empty(),
+                "{language}: {body}: {}",
+                found.render()
+            );
+            let design = &found.design;
+            let declared = names(&found, "top");
+            let written: Vec<_> = implicit_net_row_exprs(&found, body)
+                .into_iter()
+                .flat_map(|expr| operands(&found, expr))
+                .collect();
+            for (name, _) in undeclared {
+                // One object of the name, which each use of it refers to.
+                assert_eq!(
+                    declared.iter().filter(|held| held == name).count(),
+                    1,
+                    "{language}: {body}: {declared:?}"
+                );
+                let id = object(&found, &format!("top.{name}"));
+                let net = design.object(id);
+                assert!(net.implicit, "{language}: {body}: {name}");
+                assert_eq!(net.kind, ObjKind::Net(NetType::Wire), "{language}: {body}");
+                assert_eq!(design.r#type(net.ty).width(), Some(1), "{language}: {body}");
+                assert_eq!(net.port, None, "{language}: {body}");
+                assert_eq!(
+                    written.iter().filter(|held| **held == id).count(),
+                    1,
+                    "{language}: {body}: {name}"
+                );
+            }
+            // Nothing else is declared for the row, and nothing else is
+            // named by it but what the body declares.
+            let explicit = usize::from(body.starts_with("wire y;"));
+            assert_eq!(
+                declared.len(),
+                undeclared.len() + explicit,
+                "{language}: {body}: {declared:?}"
+            );
+            assert_eq!(
+                written.len(),
+                undeclared.len() + explicit,
+                "{language}: {body}"
+            );
+        }
+    }
+}
+
+/// Each use of an undeclared name in one scope is the one net, of the
+/// default net type in force where the first use is written: both operands
+/// of a connection and the target of an assignment after it.
+#[test]
+fn every_use_of_an_implicit_net_names_the_one_net_of_the_default_type() {
+    let text = implicit_net_program(
+        "`default_nettype tri\n",
+        "pair u(.p({~x, x})); assign x = 1;",
+    );
+    for (language, found) in both_languages(&text) {
+        assert!(
+            found.diagnostics.is_empty(),
+            "{language}: {}",
+            found.render()
+        );
+        let design = &found.design;
+        assert_eq!(names(&found, "top"), ["x"], "{language}");
+        let x = object(&found, "top.x");
+        let net = design.object(x);
+        assert_eq!(
+            (&net.kind, net.implicit),
+            (&ObjKind::Net(NetType::Tri), true),
+            "{language}"
+        );
+        assert_eq!(design.r#type(net.ty).width(), Some(1), "{language}");
+        // The net is declared where it is first used, the operand of `~`.
+        assert_eq!(
+            design
+                .position(net.loc)
+                .map(|position| position.to_string()),
+            Some(format!(
+                "{}:4:25",
+                if language == "Verilog-2005" {
+                    "top.v"
+                } else {
+                    "top.sv"
+                }
+            )),
+            "{language}"
+        );
+        let [actual] = implicit_net_row_exprs(&found, " u(")[..] else {
+            panic!("{language}: one connection");
+        };
+        assert_eq!(operands(&found, actual), [x, x], "{language}");
+        let [(target, _)] = assigns(&found, "top")[..] else {
+            panic!("{language}: one assignment");
+        };
+        assert_eq!(expr(&found, target).kind, Ref(x), "{language}");
+    }
+}
+
+/// The operands of an operator, of a replication and of a call in a
+/// connection declare implicit nets as those of a concatenation do, and so
+/// does a name in the index of a select there, an identifier "used in" the
+/// connection (IEEE 1800 §6.10); a net an earlier item declared is the one
+/// a later item names. A name with a select, a bound of a part-select, a
+/// count of a replication, a delay, a hierarchical name and the index of a
+/// select a continuous assignment drives declare none: each is an error at
+/// the name, and no object is left behind.
+#[test]
+fn implicit_nets_are_declared_for_operands_and_not_for_selects_or_constants() {
+    let text = implicit_net_program(
+        "",
+        concat!(
+            "wire [3:0] w; wire y;\n",
+            "  function f(input i); f = i; endfunction\n",
+            "  leaf u1(.p(a & b)); leaf u2(.p(c ? a : d)); leaf u3(.p(f(e)));\n",
+            "  pair u4(.p({2{g}})); and g1(y, (h), a | b);\n",
+            "  leaf u5(.p(w[i])); leaf u6(.p(w[j +: 1]));",
+        ),
+    );
+    for (language, found) in both_languages(&text) {
+        assert!(
+            found.diagnostics.is_empty(),
+            "{language}: {}",
+            found.render()
+        );
+        assert_eq!(
+            names(&found, "top"),
+            ["w", "y", "a", "b", "c", "d", "e", "g", "h", "i", "j"],
+            "{language}"
+        );
+        for name in ["a", "b", "c", "d", "e", "g", "h", "i", "j"] {
+            let net = found.design.object(object(&found, &format!("top.{name}")));
+            assert!(net.implicit, "{language}: {name}");
+            assert_eq!(net.kind, ObjKind::Net(NetType::Wire), "{language}: {name}");
+        }
+    }
+    let refused = implicit_net_program(
+        "",
+        concat!(
+            "wire [3:0] w; wire y;\n",
+            "  leaf u1(.p(s[0])); leaf u2(.p(w[hi:0])); leaf u3(.p(w[0 +: wd]));\n",
+            "  pair u4(.p({n{y}})); bufif1 #(d) g1(y, y, y); leaf u5(.p(m.k));\n",
+            "  assign w[t] = 1;",
+        ),
+    );
+    for (language, found) in both_languages(&refused) {
+        let errors = problems(&found, Severity::Error);
+        for (at, message) in [
+            ("4:14", "nothing declares `s`"),
+            ("4:35", "nothing declares `hi`"),
+            ("4:62", "nothing declares `wd`"),
+            ("5:15", "nothing declares `n`"),
+            ("5:33", "nothing declares `d`"),
+            (
+                "5:60",
+                "no scope `m` is found from here (IEEE 1800 §23.6, §23.8)",
+            ),
+            ("6:12", "nothing declares `t`"),
+        ] {
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.ends_with(message) && error.contains(&format!(":{at}: "))),
+                "{language}: wanted {message:?} at {at} in {errors:#?}"
+            );
+        }
+        assert_eq!(errors.len(), 7, "{language}: {errors:#?}");
+        assert_eq!(names(&found, "top"), ["w", "y"], "{language}");
+    }
+}
+
+/// A name is an implicit net of its scope when nothing has declared it
+/// "previously" there or in a scope around it (IEEE 1364-2005 §4.5; IEEE
+/// 1800 §6.10), so a declaration of an enclosing scope written after the
+/// name is another object: the generate block drives a net of its own, a
+/// hierarchical name finds that net, and the later net of the module is
+/// left undriven. A declaration written before the name is the one named.
+#[test]
+fn a_later_declaration_of_an_enclosing_scope_leaves_the_name_to_an_implicit_net() {
+    let later = concat!(
+        "module top;\n",
+        "  if (1) begin : g assign x = 1; end\n",
+        "  wire x;\n",
+        "  initial #1 $display(\"g.x=%b top.x=%b\", g.x, top.x);\n",
+        "endmodule\n",
+    );
+    for (language, found) in both_languages(later) {
+        assert!(
+            found.diagnostics.is_empty(),
+            "{language}: {}",
+            found.render()
+        );
+        let design = &found.design;
+        let (local, outer) = (object(&found, "top.g.x"), object(&found, "top.x"));
+        assert_ne!(local, outer, "{language}");
+        let net = design.object(local);
+        assert_eq!(
+            (&net.kind, net.implicit),
+            (&ObjKind::Net(NetType::Wire), true),
+            "{language}"
+        );
+        assert_eq!(design.r#type(net.ty).width(), Some(1), "{language}");
+        assert!(!design.object(outer).implicit, "{language}");
+        assert_eq!(names(&found, "top"), ["x"], "{language}");
+        // The one assignment of the design drives the net of the block, so
+        // nothing drives the net of the module.
+        let [(target, _)] = assigns(&found, "top")[..] else {
+            panic!("{language}: one assignment");
+        };
+        assert_eq!(expr(&found, target).kind, Ref(local), "{language}");
+        assert_eq!(
+            design
+                .processes()
+                .iter()
+                .filter(|process| matches!(process.kind, ProcessKind::Continuous { .. }))
+                .count(),
+            1,
+            "{language}"
+        );
+        // `g.x` is the net of the block and `top.x` the net of the module.
+        let (_, body) = procedural(&found, "top", 0);
+        let mut read = Vec::new();
+        references(&found, body, &mut read);
+        assert_eq!(read, [local, outer], "{language}");
+    }
+
+    let earlier = concat!(
+        "module top;\n",
+        "  wire x;\n",
+        "  if (1) begin : g assign x = 1; end\n",
+        "endmodule\n",
+    );
+    for (language, found) in both_languages(earlier) {
+        assert!(
+            found.diagnostics.is_empty(),
+            "{language}: {}",
+            found.render()
+        );
+        let outer = object(&found, "top.x");
+        let [(target, _)] = assigns(&found, "top")[..] else {
+            panic!("{language}: one assignment");
+        };
+        assert_eq!(expr(&found, target).kind, Ref(outer), "{language}");
+        assert!(!found.design.object(outer).implicit, "{language}");
+        assert_eq!(found.design.find("top.g.x"), None, "{language}");
+        assert_eq!(found.design.objects().len(), 1, "{language}");
+    }
+
+    // Every scope between is read the same way, for an operand of a
+    // connection as for a target, and whatever the later declaration is: a
+    // net of the block around, and a parameter and a variable of the module.
+    let nested = concat!(
+        "module pair(input wire [1:0] p); endmodule\n",
+        "module top;\n",
+        "  if (1) begin : g\n",
+        "    if (1) begin : h assign {x, y} = 3; pair u(.p({~v, n})); end\n",
+        "    wire y;\n",
+        "  end\n",
+        "  wire x; reg v; localparam n = 1;\n",
+        "endmodule\n",
+    );
+    for (language, found) in both_languages(nested) {
+        assert!(
+            found.diagnostics.is_empty(),
+            "{language}: {}",
+            found.render()
+        );
+        let design = &found.design;
+        let [x, y, v, n] =
+            ["x", "y", "v", "n"].map(|name| object(&found, &format!("top.g.h.{name}")));
+        for id in [x, y, v, n] {
+            let net = design.object(id);
+            assert_eq!(
+                (&net.kind, net.implicit),
+                (&ObjKind::Net(NetType::Wire), true),
+                "{language}: {}",
+                net.name
+            );
+        }
+        let [(target, _)] = assigns(&found, "top")[..] else {
+            panic!("{language}: one assignment");
+        };
+        assert_eq!(operands(&found, target), [x, y], "{language}");
+        let [actual] = &design.instance(instance(&found, "top.g.h.u")).connections[..] else {
+            panic!("{language}: one connection");
+        };
+        assert_eq!(
+            operands(&found, actual.expr.expect("the connection")),
+            [v, n],
+            "{language}"
+        );
+        for path in ["top.x", "top.v", "top.n", "top.g.y"] {
+            assert!(!design.object(object(&found, path)).implicit, "{language}");
+        }
+    }
+}
+
+/// Under `` `default_nettype none `` an undeclared operand is one error at
+/// the name, which says what forbids the net, and no net is declared for it
+/// (IEEE 1364-2005 §19.2; IEEE 1800 §22.8).
+#[test]
+fn default_nettype_none_refuses_each_operand_at_its_name_and_declares_nothing() {
+    for (body, undeclared) in IMPLICIT_NET_ROWS {
+        let text = implicit_net_program("`default_nettype none\n", body);
+        for (language, found) in both_languages(&text) {
+            let file = if language == "Verilog-2005" {
+                "top.v"
+            } else {
+                "top.sv"
+            };
+            let wanted: Vec<String> = undeclared
+                .iter()
+                .map(|(name, column)| {
+                    format!(
+                        "{file}:4:{column}: `{name}` is not declared, and `default_nettype \
+                         none` forbids an implicit net"
+                    )
+                })
+                .collect();
+            assert_eq!(
+                problems(&found, Severity::Error),
+                wanted,
+                "{language}: {body}"
+            );
+            let declared = names(&found, "top");
+            assert_eq!(
+                declared,
+                if body.starts_with("wire y;") {
+                    vec!["y"]
+                } else {
+                    Vec::new()
+                },
+                "{language}: {body}"
+            );
+        }
+    }
+}
+
+/// A name nothing declares is still an error where no implicit net is
+/// assumed (IEEE 1800 §6.10): on the right of a continuous assignment, as
+/// the base of a select on its left, and in a procedural assignment.
+#[test]
+fn an_undeclared_name_outside_a_connection_or_a_whole_target_declares_no_net() {
+    for (language, found) in both_languages(concat!(
+        "module top;\n",
+        "  wire y;\n",
+        "  assign y = ~x;\n",
+        "  assign q[3] = 1;\n",
+        "  initial r = 1;\n",
+        "endmodule\n",
+    )) {
+        let file = if language == "Verilog-2005" {
+            "top.v"
+        } else {
+            "top.sv"
+        };
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [
+                format!("{file}:3:15: nothing declares `x`"),
+                format!("{file}:4:10: nothing declares `q`"),
+                format!("{file}:5:11: nothing declares `r`"),
+            ],
+            "{language}"
+        );
+        assert_eq!(names(&found, "top"), ["y"], "{language}");
+        assert_eq!(found.design.objects().len(), 1, "{language}");
+    }
+}
+
 // ---- gates, parameters and the instance tree -------------------------------
 
 #[test]

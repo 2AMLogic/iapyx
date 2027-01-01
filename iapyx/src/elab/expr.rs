@@ -478,7 +478,12 @@ impl Elaborator<'_> {
             self.unsupported(Section::Expressions, loc, "an empty name");
             return self.unread_expr(loc);
         };
-        let Some(object) = self.expression_object(ctx, name, loc) else {
+        let object = if simple_name(node).is_some() && self.names_implicit_net(ctx, name, loc) {
+            self.implicit_net(ctx, name, loc)
+        } else {
+            self.expression_object(ctx, name, loc)
+        };
+        let Some(object) = object else {
             return self.unread_expr(loc);
         };
         let base = self.builder.add_expr(Expr {
@@ -606,6 +611,17 @@ impl Elaborator<'_> {
     /// specparam can supply a constant part-select operand or width, or the
     /// index or base (IEEE 1800 §11.5.1 and A.8.4).
     fn select(&mut self, ctx: Ctx, node: &SyntaxNode, base: ExprId) -> Option<Select> {
+        // A name in the index of a select in a connection is an identifier
+        // "used in" that connection (IEEE 1800 §6.10) and declares an
+        // implicit net as any operand of it does. On the left of a
+        // continuous assignment the index is no net the assignment drives:
+        // it shall be a constant expression (IEEE 1364-2005 §6.1; IEEE 1800
+        // A.8.5), which an implicit net is not, and the name stays an error.
+        let ctx = if ctx.port_actual {
+            ctx
+        } else {
+            ctx.declaring_nothing()
+        };
         let written: Vec<SyntaxNode> = ast::exprs(node).collect();
         let token = node
             .children_with_tokens()
