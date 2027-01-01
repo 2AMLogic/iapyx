@@ -444,13 +444,7 @@ fn calls_and_disables_through_a_hierarchy_are_refused_as_the_references_refuse_t
                 } else {
                     verilator
                 };
-                let flags = reference_flags(simulator, language);
-                let (accepted, printed) = reference_stderr(
-                    simulator,
-                    &flags,
-                    &path,
-                    &work.path().join(format!("case{index}.vvp")),
-                );
+                let (accepted, printed) = read_by(simulator, language, &path);
                 if accepted || !printed.contains(wanted) {
                     failures.push(format!(
                         "{simulator} {version}, read as {language:?}, reads `{item}` otherwise \
@@ -535,13 +529,7 @@ fn disables_through_a_hierarchy_the_references_read_apart_are_recorded() {
             } else {
                 verilator
             };
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let (accepted, printed) = reference_stderr(
-                simulator,
-                &flags,
-                &path,
-                &work.path().join(format!("case{index}.vvp")),
-            );
+            let (accepted, printed) = read_by(simulator, Language::SystemVerilog, &path);
             let as_recorded = match expected {
                 Ok(()) => accepted,
                 Err(message) => !accepted && printed.contains(message),
@@ -878,13 +866,7 @@ fn a_disable_of_a_task_in_a_function_is_read_by_icarus_and_refused_by_verilator(
                         ));
                     }
                 } else {
-                    let flags = reference_flags(simulator, language);
-                    let (accepted, printed) = reference_stderr(
-                        simulator,
-                        &flags,
-                        &path,
-                        &work.path().join(format!("form{index}{form}.vvp")),
-                    );
+                    let (accepted, printed) = read_by(simulator, language, &path);
                     if accepted || !printed.contains("Functions cannot invoke tasks") {
                         failures.push(format!(
                             "{simulator} {version}, read as {language:?}, reads the form {form} \
@@ -1178,13 +1160,7 @@ fn a_disable_by_name_of_what_is_no_block_or_task_is_refused_as_the_references_re
                 } else {
                     verilator
                 };
-                let flags = reference_flags(simulator, language);
-                let (accepted, printed) = reference_stderr(
-                    simulator,
-                    &flags,
-                    &path,
-                    &work.path().join(format!("case{index}.vvp")),
-                );
+                let (accepted, printed) = read_by(simulator, language, &path);
                 if accepted || !printed.contains(wanted) {
                     failures.push(format!(
                         "{simulator} {version}, read as {language:?}, reads `{item}` otherwise \
@@ -1294,13 +1270,7 @@ fn a_disable_by_name_of_an_instance_or_a_generate_block_is_read_apart_by_the_ref
                         )),
                     }
                 } else {
-                    let flags = reference_flags(simulator, language);
-                    let (accepted, printed) = reference_stderr(
-                        simulator,
-                        &flags,
-                        &path,
-                        &work.path().join(format!("case{index}.vvp")),
-                    );
+                    let (accepted, printed) = read_by(simulator, language, &path);
                     if accepted || !printed.contains(text.expect("a refusal has its text")) {
                         failures.push(format!(
                             "{simulator} {version}, read as {language:?}, reads `{item}` \
@@ -1392,13 +1362,7 @@ fn a_disable_of_a_block_in_a_function_is_read_by_icarus_and_refused_by_verilator
                     ));
                 }
             } else {
-                let flags = reference_flags(simulator, language);
-                let (accepted, printed) = reference_stderr(
-                    simulator,
-                    &flags,
-                    &path,
-                    &work.path().join(format!("form{index}.vvp")),
-                );
+                let (accepted, printed) = read_by(simulator, language, &path);
                 if accepted || !printed.contains("Functions cannot invoke tasks") {
                     failures.push(format!(
                         "{simulator} {version}, read as {language:?}, reads the program \

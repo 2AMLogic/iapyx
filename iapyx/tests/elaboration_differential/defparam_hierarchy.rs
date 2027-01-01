@@ -61,12 +61,7 @@ fn check_case(
                 let output = run_iverilog_as(generation, &file, work, 0).unwrap();
                 assert_eq!(lines(&output), icarus, "{version}: {source}");
             } else {
-                let (ok, message) = reference_stderr(
-                    simulator,
-                    &reference_flags(simulator, language),
-                    &file,
-                    &work.join("top.vvp"),
-                );
+                let (ok, message) = read_by(simulator, language, &file);
                 if let Some(reason) = verilator_error {
                     assert!(!ok && message.contains(reason), "{version}: {message}");
                 } else {

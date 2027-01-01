@@ -406,10 +406,8 @@ fn an_immediate_assertion_requires_systemverilog_as_the_references_do() {
     let work = Scratch::new("iapyx-elab", "immediate-assertion-1364");
     let source = work.path().join("top.v");
     fs::write(&source, PROGRAM).expect("the source");
-    for (index, (simulator, _, _)) in references.iter().enumerate() {
-        let flags = reference_flags(simulator, Language::Verilog2005);
-        let model = work.path().join(format!("case{index}.vvp"));
-        let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+    for (simulator, _, _) in references.iter() {
+        let (accepted, stderr) = read_by(simulator, Language::Verilog2005, &source);
         assert!(!accepted, "{simulator} reads it as 1364-2005");
         assert!(stderr.contains("syntax error"), "{simulator}: {stderr}");
     }
@@ -457,10 +455,8 @@ fn an_immediate_assertion_among_the_items_of_a_module_is_refused_as_the_referenc
     let work = Scratch::new("iapyx-elab", "immediate-assertion-module-item");
     let source = work.path().join("top.sv");
     fs::write(&source, PROGRAM).expect("the source");
-    for (index, (simulator, _, _)) in references.iter().enumerate() {
-        let flags = reference_flags(simulator, Language::SystemVerilog);
-        let model = work.path().join(format!("case{index}.vvp"));
-        let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+    for (simulator, _, _) in references.iter() {
+        let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &source);
         assert!(!accepted, "{simulator} reads it");
         assert!(stderr.contains("syntax error"), "{simulator}: {stderr}");
         if *simulator == "iverilog" {

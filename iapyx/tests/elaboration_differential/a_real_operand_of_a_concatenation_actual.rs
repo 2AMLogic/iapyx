@@ -80,9 +80,7 @@ fn a_real_operand_of_a_concatenation_actual_is_refused_at_the_operand() {
         let path = work.path().join(format!("refused{tag}.sv"));
         fs::write(&path, &source).expect("the source");
         for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let (accepted, stderr) =
-                reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
             let message = if *simulator == "iverilog" {
                 "be real"
             } else {
@@ -119,9 +117,7 @@ fn a_packed_concatenation_actual_and_a_real_alone_are_accepted() {
         let path = work.path().join(format!("accepted{tag}.sv"));
         fs::write(&path, &source).expect("the source");
         for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let (accepted, stderr) =
-                reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
             assert!(accepted, "{version} refused {item}: {stderr}");
         }
     }

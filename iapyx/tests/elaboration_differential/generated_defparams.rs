@@ -94,12 +94,7 @@ module top; stage s(); defparam s.SELECT=1; endmodule
                 let output = run_iverilog_as(generation, &file, work.path(), 0).unwrap();
                 assert_eq!(lines(&output), expected, "{version}");
             } else {
-                let (accepted, message) = reference_stderr(
-                    simulator,
-                    &reference_flags(simulator, language),
-                    &file,
-                    &work.path().join("top.vvp"),
-                );
+                let (accepted, message) = read_by(simulator, language, &file);
                 assert!(
                     !accepted && message.contains("Unsupported: defparam with arrayed instance"),
                     "{version}: {message}"
@@ -196,12 +191,7 @@ module top; stage s(); defparam s.N=2; endmodule
                     "{version}"
                 );
             } else {
-                let (accepted, message) = reference_stderr(
-                    simulator,
-                    &reference_flags(simulator, language),
-                    &file,
-                    &work.path().join("top.vvp"),
-                );
+                let (accepted, message) = read_by(simulator, language, &file);
                 assert!(
                     !accepted && message.contains("Unsupported: defparam with arrayed instance"),
                     "{version}: {message}"

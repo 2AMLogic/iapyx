@@ -545,9 +545,7 @@ fn an_actual_of_an_instance_array_the_references_refuse_is_refused_as_elaboratio
                 let Err(message) = expected else {
                     panic!("{simulator} {version} reads {name}; make the record again");
                 };
-                let flags = reference_flags(simulator, language);
-                let model = work.path().join(format!("case{index}.vvp"));
-                let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+                let (accepted, printed) = read_by(simulator, language, &source);
                 assert!(
                     !accepted && printed.contains(message),
                     "{simulator} {version}, {language:?}: reads {name} otherwise than \
@@ -597,9 +595,7 @@ fn a_driven_word_and_a_call_of_a_real_follow_the_recorded_references() {
         let source = work.path().join("driven.v");
         fs::write(&source, program).expect("the source");
         for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, language);
-            let (accepted, printed) =
-                reference_stderr(simulator, &flags, &source, &work.path().join("driven.vvp"));
+            let (accepted, printed) = read_by(simulator, language, &source);
             if *simulator == "iverilog" {
                 assert!(
                     !accepted
@@ -644,9 +640,7 @@ fn a_driven_word_and_a_call_of_a_real_follow_the_recorded_references() {
         fs::write(&source, program).expect("the source");
         for (simulator, _, version) in &references {
             if *simulator == "verilator" {
-                let flags = reference_flags(simulator, language);
-                let (accepted, printed) =
-                    reference_stderr(simulator, &flags, &source, &work.path().join("real.vvp"));
+                let (accepted, printed) = read_by(simulator, language, &source);
                 assert!(
                     !accepted
                         && printed.contains(

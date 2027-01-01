@@ -177,13 +177,7 @@ fn a_chain_inside_a_scope_settles_as_icarus_verilog_reads_it() {
                 assert_eq!(lines(&reference), ours, "{simulator} {version}");
                 continue;
             }
-            let model = work.path().join(format!("case{index}.vvp"));
-            let (accepted, printed) = reference_stderr(
-                simulator,
-                &reference_flags(simulator, language),
-                &source,
-                &model,
-            );
+            let (accepted, printed) = read_by(simulator, language, &source);
             assert!(
                 !accepted && printed.contains("Unsupported: defparam with no dot"),
                 "{simulator} {version} reads the program otherwise than \
@@ -246,13 +240,7 @@ fn a_cycle_of_defparams_is_refused_as_icarus_verilog_refuses_it() {
                 .collect();
             assert_eq!(reported, expected, "{language:?}");
             for (simulator, _, version) in &references {
-                let model = work.path().join(format!("cycle{index}.vvp"));
-                let (accepted, printed) = reference_stderr(
-                    simulator,
-                    &reference_flags(simulator, language),
-                    &file,
-                    &model,
-                );
+                let (accepted, printed) = read_by(simulator, language, &file);
                 let wanted = match *simulator {
                     "iverilog" => "Recursive parameter reference found involving P",
                     _ => "Unsupported: defparam with no dot",

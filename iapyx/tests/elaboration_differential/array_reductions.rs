@@ -106,12 +106,7 @@ fn reductions_verilator_does_not_fold_give_the_width_here() {
         );
         fs::write(&source, &program).unwrap();
         for (simulator, _, version) in &references() {
-            let (accepted, stderr) = reference_stderr(
-                simulator,
-                &reference_flags(simulator, Language::SystemVerilog),
-                &source,
-                &work.path().join("folded.vvp"),
-            );
+            let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &source);
             assert!(!accepted, "{version} reads {declarations}");
             if *simulator == "verilator" {
                 assert!(stderr.contains(said), "{declarations}: {version}: {stderr}");

@@ -70,10 +70,8 @@ fn a_mismatched_unpacked_connection_is_refused_as_the_references_refuse_it() {
         assert_eq!(errors[0].0, place(&program, ".a(d)"), "{program}");
         let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, &program).expect("the source");
-        let model = work.path().join(format!("case{index}.vvp"));
         for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, Language::SystemVerilog);
-            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            let (accepted, printed) = read_by(simulator, Language::SystemVerilog, &source);
             assert!(!accepted, "{simulator} {version}: {program}{printed}");
         }
     }

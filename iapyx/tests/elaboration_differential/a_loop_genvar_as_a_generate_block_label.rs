@@ -122,13 +122,7 @@ fn a_loop_genvar_as_a_generate_block_label_is_refused_as_verilator_refuses_it_wh
                     index += 1;
                     fs::write(&path, &source).expect("the source");
                     for (simulator, _, version) in &references {
-                        let flags = reference_flags(simulator, *language);
-                        let (accepted, printed) = reference_stderr(
-                            simulator,
-                            &flags,
-                            &path,
-                            &work.path().join(format!("loop{index}.vvp")),
-                        );
+                        let (accepted, printed) = read_by(simulator, *language, &path);
                         // Icarus Verilog 13.0 reads each program; Verilator
                         // 5.054 refuses the ones whose label spells the
                         // genvar.
@@ -175,9 +169,7 @@ fn a_loop_genvar_as_a_generate_block_label_in_a_loop_of_no_iteration_is_read_as_
             )),
         }
         for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, *language);
-            let (accepted, printed) =
-                reference_stderr(simulator, &flags, &path, &work.path().join("none.vvp"));
+            let (accepted, printed) = read_by(simulator, *language, &path);
             let read = *simulator == "iverilog";
             if read && !accepted {
                 failures.push(format!("{simulator} {version} refused it: {printed:?}"));
@@ -265,13 +257,7 @@ fn a_generate_block_label_that_spells_a_declaration_of_its_scope_is_refused_as_t
             index += 1;
             fs::write(&path, &source).expect("the source");
             for (simulator, _, version) in &references {
-                let flags = reference_flags(simulator, *language);
-                let (accepted, printed) = reference_stderr(
-                    simulator,
-                    &flags,
-                    &path,
-                    &work.path().join(format!("declared{index}.vvp")),
-                );
+                let (accepted, printed) = read_by(simulator, *language, &path);
                 let refused = match *simulator {
                     "iverilog" => ICARUS,
                     _ => VERILATOR,
@@ -363,13 +349,7 @@ fn a_generate_block_label_that_spells_no_name_of_its_scope_is_read_as_the_refere
             index += 1;
             fs::write(&path, source).expect("the source");
             for (simulator, _, version) in &references {
-                let flags = reference_flags(simulator, *language);
-                let (accepted, printed) = reference_stderr(
-                    simulator,
-                    &flags,
-                    &path,
-                    &work.path().join(format!("read{index}.vvp")),
-                );
+                let (accepted, printed) = read_by(simulator, *language, &path);
                 if !accepted {
                     failures.push(format!(
                         "{at}: {simulator} {version} refused it: {printed:?}\n{source}"
