@@ -1608,19 +1608,20 @@ impl Elaborator<'_> {
     }
 
     /// The target type used for assignment compatibility. A concatenation of
-    /// integral operands is packed, and a string operand makes it a string
-    /// (IEEE 1800 §6.16, §11.4.12). A hierarchical operand can decide which
-    /// rule applies only after its name resolves.
+    /// integral operands is packed, one of string operands is a string, and
+    /// one of both asks of a value what each asks (IEEE 1800 §6.16, §11.4.12).
+    /// A hierarchical operand can decide which rule applies only after its
+    /// name resolves.
     pub(super) fn assignment_target_type(&self, expr: ExprId) -> Option<Typed> {
         let (base, selects) = self.base_and_selects(expr);
         let mut target = match &self.design().expr(base).kind {
             ExprKind::Concat(parts) => {
-                let mut joined = Typed::Packed;
+                let (mut packed, mut string) = (false, false);
                 for &part in parts.iter() {
                     match self.assignment_target_type(part) {
-                        Some(Typed::Known(DataType::String)) => {
-                            joined = Typed::Known(DataType::String);
-                        }
+                        Some(Typed::Known(DataType::String)) => string = true,
+                        Some(Typed::Packed) => packed = true,
+                        Some(Typed::Mixed) => (packed, string) = (true, true),
                         Some(Typed::Awaited(_)) => return Some(Typed::Awaited(expr)),
                         // Nothing says what a name that leads nowhere would
                         // have made the braces.
@@ -1630,10 +1631,15 @@ impl Elaborator<'_> {
                         Some(Typed::Known(ty)) if ty.is_aggregate() => {
                             return Some(Typed::Packed);
                         }
-                        _ => {}
+                        Some(Typed::Known(ty)) => packed |= ty.is_integral(),
+                        Some(Typed::Operator) => {}
                     }
                 }
-                joined
+                match (packed, string) {
+                    (true, true) => Typed::Mixed,
+                    (false, true) => Typed::Known(DataType::String),
+                    _ => Typed::Packed,
+                }
             }
             _ if self.is_reference(base) => return Some(Typed::Awaited(expr)),
             _ => Typed::Known(self.stored_type(base)?),
@@ -1672,6 +1678,14 @@ impl Elaborator<'_> {
                     loc,
                     format!("`{value}` is a value of type `{source}`, and the target is packed"),
                 );
+            }
+            // The packed parts refuse a string (§6.16), and the string
+            // parts refuse what a string does.
+            (Typed::Mixed, Typed::Known(DataType::String)) => {
+                self.compare_assigned(&Typed::Packed, source, loc, value);
+            }
+            (Typed::Mixed, Typed::Known(source)) => {
+                self.compare_assignment_types(&DataType::String, source, loc, value);
             }
             (Typed::Known(target), Typed::Operator)
                 if target.is_aggregate() && !self.reported_in_apart_from_selects(loc) =>

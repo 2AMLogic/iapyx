@@ -230,6 +230,8 @@ pub(super) enum Typed {
     Awaited(ExprId),
     /// A target with no stored type that is known to be packed.
     Packed,
+    /// A target of braces around both packed and `string` parts.
+    Mixed,
     /// A value an operator gives, of a type that is not known.
     Operator,
     /// Braces around a part of no known type: nothing is compared with it.
