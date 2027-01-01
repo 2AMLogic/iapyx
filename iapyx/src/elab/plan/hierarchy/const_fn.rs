@@ -32,6 +32,7 @@ use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::string::Undefined;
 use iapyx_syntax::SyntaxKind::{
     self, ATTRIBUTE, CONCAT, EXPR, PAREN_EXPR, PATH_EXPR, PATH_NAME, REPLICATION, SELECT,
+    STREAM_CONCAT,
 };
 use iapyx_syntax::{SyntaxElement, SyntaxNode, SyntaxToken, TextRange};
 use iapyx_value::Sign;
@@ -1609,10 +1610,9 @@ pub(in crate::elab) fn expression_resolved(
     plan: &Plan,
     scope: ScopeId,
     node: &SyntaxNode,
-    target: Option<&DataType>,
     site: Site<'_>,
 ) -> ExpressionResult {
-    expression_at_corner(plan, scope, node, target, site, DelayCorner::Typ)
+    expression_at_corner(plan, scope, node, None, site, DelayCorner::Typ)
 }
 
 /// Read the complete expression at one delay corner, including nested triples.
@@ -1658,7 +1658,21 @@ pub(in crate::elab) fn expression_annotated(
     result
 }
 
-/// The value of the specparam `index` of `scope` under the same reading.
+/// The value of the specparam `index` of `scope` at one delay corner, in the
+/// type of its declaration, as a path delay that names it reads it there.
+/// The value is [`Value::Error`] when it has none.
+pub(in crate::elab) fn specparam_at_corner(
+    plan: &Plan,
+    scope: ScopeId,
+    index: usize,
+    corner: DelayCorner,
+) -> (Value, Vec<Diagnostic>) {
+    let delay = PathDelay::new(corner);
+    let value = specparam_read(plan, scope, index, &delay).unwrap_or(Value::Error);
+    (value, delay.diagnostics.into_inner())
+}
+
+/// The value of the specparam `index` of `scope` with the annotated values.
 pub(in crate::elab) fn specparam_annotated(
     plan: &Plan,
     scope: ScopeId,
@@ -1666,14 +1680,24 @@ pub(in crate::elab) fn specparam_annotated(
     annotated: &HashMap<(ScopeId, usize), Value>,
     corner: DelayCorner,
 ) -> Option<Value> {
-    let delay = PathDelay::annotated(corner, annotated);
+    specparam_read(plan, scope, index, &PathDelay::annotated(corner, annotated))
+}
+
+/// The value `delay` gives the specparam `index` of `scope`; `None` when a
+/// diagnostic was reported.
+fn specparam_read(
+    plan: &Plan,
+    scope: ScopeId,
+    index: usize,
+    delay: &PathDelay<'_>,
+) -> Option<Value> {
     let site = Site {
         reference: None,
         in_specparam: true,
         declaration: &|_| None,
     };
     let mut scopes = Scopes::resolved(plan, &site);
-    scopes.path_delay = Some(&delay);
+    scopes.path_delay = Some(delay);
     let binding = delay.specparam(scopes, scope, index)?;
     if !delay.diagnostics.borrow().is_empty() {
         return None;
@@ -1825,7 +1849,8 @@ fn dispatch(
 /// concatenation or a replication at the top of the expression is read in
 /// the type of that width, as the typing layer converts an assignment to
 /// it (§6.20.2), so a string it cannot take is an error; any other
-/// expression is read on its own and widened.
+/// expression is read on its own and widened. Without a width, a streaming
+/// concatenation is read whole: its value gives its type (§11.4.14).
 fn in_width(
     scopes: Scopes<'_, '_>,
     id: ScopeId,
@@ -1833,13 +1858,14 @@ fn in_width(
     width: Option<u32>,
 ) -> ExpressionResult {
     let mut result = dispatch(scopes, id, node, |top| match width {
-        Some(width) if matches!(top.kind(), CONCAT | REPLICATION) => read_typed(
+        Some(width) if matches!(top.kind(), CONCAT | REPLICATION | STREAM_CONCAT) => read_typed(
             scopes,
             id,
             &top,
             Some(&DataType::vector(width, Sign::Unsigned)),
             SELF,
         ),
+        None if top.kind() == STREAM_CONCAT => read_untyped_stream(scopes, id, &top),
         _ => read_typed(
             scopes,
             id,
@@ -1870,7 +1896,6 @@ fn read_typed(
     target: Option<&DataType>,
     context: EvaluationContext,
 ) -> ExpressionResult {
-    let file = scopes.with_scope(id, |scope| scope.file);
     let evaluation = Evaluation::default();
     let evaluate = |diagnostics: &mut Diagnostics| {
         scopes.with_evaluator(id, &evaluation, diagnostics, |evaluator| {
@@ -1906,17 +1931,50 @@ fn read_typed(
             (ty, evaluate(&mut diagnostics))
         }
     };
+    reported(scopes, id, node, ty, value, &evaluation, &mut diagnostics)
+}
+
+/// The streaming concatenation `node` that initializes a parameter whose
+/// declaration gives no width. Its type is that of its value (IEEE 1800-2017
+/// §6.20.2, §11.4.14), so the two come from one reading.
+fn read_untyped_stream(scopes: Scopes<'_, '_>, id: ScopeId, node: &SyntaxNode) -> ExpressionResult {
+    let evaluation = Evaluation::default();
+    let mut diagnostics = Diagnostics::new();
+    let (ty, value) = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
+        let Some(read) =
+            evaluator.with_elaboration_constant(|evaluator| evaluator.untyped_stream(node))
+        else {
+            return (DataType::Error, None);
+        };
+        let value = read
+            .value
+            .filter(|_| evaluator.check_constant_expression(node));
+        (read.ty, value)
+    });
+    reported(scopes, id, node, ty, value, &evaluation, &mut diagnostics)
+}
+
+/// What the evaluator read of `node` as [`finish`] gives it. A read that
+/// gives no value and reports nothing reports it, unless the value it could
+/// not read is a parameter's own, whose report stands.
+fn reported(
+    scopes: Scopes<'_, '_>,
+    id: ScopeId,
+    node: &SyntaxNode,
+    ty: DataType,
+    value: Option<crate::typing::Value>,
+    evaluation: &Evaluation<'_>,
+    diagnostics: &mut Diagnostics,
+) -> ExpressionResult {
     let mut read = finish(
         scopes,
         id,
         node.text_range(),
         ty,
         value,
-        &evaluation,
-        &mut diagnostics,
+        evaluation,
+        diagnostics,
     );
-    // A read that gives no value and reports nothing reports it, unless the
-    // value it could not read is a parameter's own, whose report stands.
     if matches!(read.value, Value::Error)
         && read.diagnostics.is_empty()
         && !evaluation.unnamed_value.get()
@@ -1924,7 +1982,7 @@ fn read_typed(
     {
         read.diagnostics.push(Diagnostic::error(
             Code::Parameter,
-            loc(file, node.text_range()),
+            loc(scopes.with_scope(id, |scope| scope.file), node.text_range()),
             format!("`{}` gave no value", node.text()),
         ));
     }

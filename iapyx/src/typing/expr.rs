@@ -1272,7 +1272,7 @@ impl Evaluator<'_> {
                 return None;
             }
         }
-        let receiver = self.path_before(path, SELF, false, Some(name));
+        let receiver = self.path_before(path, false, Some(name));
         if receiver.ty == DataType::Error {
             return Some(receiver);
         }
@@ -1297,7 +1297,7 @@ impl Evaluator<'_> {
             Some(expr) if expr.is_system() && expr.name() != Some("$unit") => {
                 self.system_function(&expr, None, true)
             }
-            Some(expr) => self.path_before(&expr, SELF, true, None),
+            Some(expr) => self.path_before(&expr, true, None),
             None => self.error(path.text_range(), "this expression is not a name"),
         }
     }
@@ -1308,11 +1308,10 @@ impl Evaluator<'_> {
     pub(super) fn path_before(
         &mut self,
         path: &ast::PathExpr,
-        ctx: Context,
         want: bool,
         before: Option<&SyntaxNode>,
     ) -> Evaluated {
-        self.resolve_path(path, ctx, want, before, None, false)
+        self.resolve_path(path, SELF, want, before, None, false)
     }
 
     /// The declared type of an assignment target, checked without reading

@@ -3688,7 +3688,7 @@ fn expressions_of_ieee_1800() {
         "    s = '{ x: 1, y: 2 };\n",
         "    s = '{ default: 0, int: 1 };\n",
         "    s = '{ 3{1} };\n",
-        "    d = {>> 8 {a, b}};\n",
+        "    d = {>> 8 {a, b ? c : a, b -> c}};\n",
         "    {<< byte {a, b}} = d;\n",
         "    a = int'(2.1 * 3.7);\n",
         "    a = 16'(b);\n",
@@ -3747,10 +3747,16 @@ fn expressions_of_ieee_1800() {
     assert_eq!(elements[1].value().unwrap().text(), "1");
     assert_eq!(expr("'{ 3{1} }").kind(), ASSIGN_PATTERN);
     assert_eq!(expr("3{1}").kind(), REPLICATION);
-    let stream = ast::StreamConcat::cast(expr("{>> 8 {a, b}}")).unwrap();
+    let stream = ast::StreamConcat::cast(expr("{>> 8 {a, b ? c : a, b -> c}}")).unwrap();
     assert_eq!(stream.operator(), Some(">>"));
     assert_eq!(stream.slice_size().unwrap().text(), "8");
-    assert_eq!(stream.expressions().count(), 2);
+    assert_eq!(
+        stream
+            .expressions()
+            .map(|node| node.text().to_owned())
+            .collect::<Vec<_>>(),
+        ["a", "b ? c : a", "b -> c"]
+    );
     let bytes = ast::StreamConcat::cast(expr("{<< byte {a, b}}")).unwrap();
     assert_eq!(bytes.slice_size().unwrap().text(), "byte");
     assert_eq!(bytes.syntax().text_range().len(), "{<< byte {a, b}}".len());

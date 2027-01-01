@@ -522,6 +522,16 @@ impl ArrayType {
             })
         }
     }
+
+    /// The signedness the integral keys of an associative array are ordered
+    /// with: that of the index type, and unsigned for the wildcard index,
+    /// whatever the keys written to it (IEEE 1800-2017 §7.8.1, §7.8.4).
+    pub(crate) fn key_sign(&self) -> Sign {
+        match self.dims.first() {
+            Some(ArrayDimension::Associative(index)) => index.sign().unwrap_or(Sign::Unsigned),
+            _ => Sign::Unsigned,
+        }
+    }
 }
 
 /// A packed array that retains its element type, including the declaration

@@ -1344,6 +1344,29 @@ impl Elaborator<'_> {
         constants.expression(expr, None).value
     }
 
+    /// The value of the specparam `index` of the scope at one delay corner,
+    /// converted to the type of its declaration. `decl` is the declaration.
+    pub(super) fn specparam_constant(
+        &mut self,
+        ctx: Ctx,
+        decl: &SyntaxNode,
+        index: usize,
+        corner: DelayCorner,
+    ) -> Value {
+        let (value, diagnostics) =
+            super::plan::specparam_at_corner(self.hierarchy, ctx.plan_scope, index, corner);
+        let at = self.loc(decl);
+        RangeConstants {
+            elaborator: self,
+            ctx,
+            at,
+            site: ConstantSite::PathDelay(corner),
+            defining: None,
+        }
+        .record_diagnostics(&diagnostics);
+        value
+    }
+
     /// The range a `specparam` declaration writes before its names, read in
     /// the scope of the instance as the range of a specparam's type is
     /// (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5): a bound is a constant

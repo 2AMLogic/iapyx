@@ -585,7 +585,7 @@ impl Elaborator<'_> {
             )
         {
             let value = self.with_array_operand_site(ctx, |site| {
-                plan::expression_resolved(self.hierarchy, ctx.plan_scope, node, None, site)
+                plan::expression_resolved(self.hierarchy, ctx.plan_scope, node, site)
                     .value
                     .to_i128()
             });
@@ -747,7 +747,7 @@ impl Elaborator<'_> {
         }
         let loc = self.loc(node);
         self.with_procedural_site(ctx, loc, |site| {
-            plan::expression_resolved(self.hierarchy, ctx.plan_scope, node, None, site)
+            plan::expression_resolved(self.hierarchy, ctx.plan_scope, node, site)
         })
         .value
         .to_i128()
