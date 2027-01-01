@@ -2,6 +2,7 @@
 //! `inside` operator, the streaming concatenation and the assignment
 //! patterns, and how each reports what iapyx does not read yet.
 
+use std::borrow::Cow;
 use std::collections::{btree_map::Entry, BTreeMap};
 
 use iapyx_syntax::ast::{self, all_exprs, AstNode};
@@ -11,8 +12,8 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, ArrayType, DataType, Range, StructType};
 use crate::typing::evaluator::{
-    checked_total, checked_width, stream_at, Context, Evaluated, Evaluator, OperandState,
-    PatternOrigin, Unwrapped, SELF,
+    checked_width, stream_at, Context, Evaluated, Evaluator, OperandState, PatternOrigin,
+    Unwrapped, SELF,
 };
 use crate::typing::expr::operands;
 use crate::typing::expr::{
@@ -24,7 +25,7 @@ use crate::typing::operators::{
     can_order_strings, compare_strings, is_unbounded_endpoint, operands_of, string_of,
 };
 use crate::typing::scope::Binding;
-use crate::typing::value::Value;
+use crate::typing::value::{AggregateSize, Value};
 
 /// A one-bit result: the type of a comparison, a reduction or a logical
 /// operator, unsigned. It is `bit` when each operand gives a two-state type
@@ -327,6 +328,11 @@ impl Evaluator<'_> {
         }
         if let Some(message) = cast_type.cast_operand_error(&operand_type) {
             return self.error(inner.text_range(), message);
+        }
+        if matches!(&cast_type, DataType::Struct(record) if record.tagged && !record.packed)
+            && cast_type.matches_type(&operand_type)
+        {
+            return read(self, SELF);
         }
         if operand_type.is_aggregate() {
             // Streaming an aggregate into an integral type is not read yet;
@@ -1153,7 +1159,7 @@ impl Evaluator<'_> {
             );
         }
         // The value in parentheses gives the elements their values (§7.5.1).
-        let mut source = None;
+        let mut source = Vec::new();
         if let Some(list) = node.args() {
             let trailing = list.has_trailing_comma();
             let args: Vec<ast::Arg> = list.args().collect();
@@ -1184,7 +1190,7 @@ impl Evaluator<'_> {
                 self.cannot_take(at, &text, &evaluated.ty, ty);
                 return Self::poison();
             }
-            if let Some(value) = &evaluated.value {
+            if let Some(value) = evaluated.value {
                 if !value.fits(ty) {
                     self.cannot_take(at, &text, &evaluated.ty, ty);
                     return Self::poison();
@@ -1192,12 +1198,7 @@ impl Evaluator<'_> {
                 let Value::Array(copied) = value else {
                     return Self::poison();
                 };
-                source = Some(
-                    copied
-                        .iter()
-                        .map(|value| value.convert_to(&element))
-                        .collect::<Vec<_>>(),
-                );
+                source = copied;
             }
         }
         // A declaration at run time reads the type alone: its elements are
@@ -1208,24 +1209,27 @@ impl Evaluator<'_> {
         if size > i128::from(MAX_WIDTH) {
             return self.error(range, "the new array would have too many elements");
         }
-        let Some(default) = Value::initial(&element) else {
-            return self.error(
-                range,
-                format!("`new` gives no value to an element of type `{element}`"),
-            );
-        };
-        let mut bits = 0u128;
+        let size = size as usize;
+        let mut budget = AggregateSize::default();
         let mut values = Vec::new();
-        for position in 0..size {
-            let value = source
-                .as_ref()
-                .and_then(|copied| copied.get(position as usize).cloned())
-                .unwrap_or_else(|| default.clone());
-            bits = bits.saturating_add(value.unaccounted_bits_of(&element, false));
-            if let Err(message) = checked_total(bits, "the constant") {
+        for copied in source.into_iter().take(size) {
+            let value = copied.convert_to(&element);
+            if let Err(message) = budget.charge_slot(&element, &value, 1) {
                 return self.error(range, message);
             }
             values.push(value);
+        }
+        if values.len() < size {
+            let Some(default) = Value::initial(&element) else {
+                return self.error(
+                    range,
+                    format!("`new` gives no value to an element of type `{element}`"),
+                );
+            };
+            if let Err(message) = budget.charge_slot(&element, &default, size - values.len()) {
+                return self.error(range, message);
+            }
+            values.resize(size, default);
         }
         Evaluated::new(ty.clone(), Some(Value::Array(values)))
     }
@@ -1306,9 +1310,8 @@ impl Evaluator<'_> {
     }
 
     /// A tagged union expression, `tagged Member value`, in the tagged union
-    /// its context gives it (IEEE 1800-2017 §7.3.2, §11.9): the tag in the
-    /// most significant bits, the value of the member in the least, and `0`
-    /// in the bits between, which the standard leaves undefined.
+    /// its context gives it (IEEE 1800-2017 §7.3.2, §11.9). Keep the active
+    /// member as a typed value unless the union has a packed representation.
     pub(super) fn tagged_value(
         &mut self,
         tagged: &ast::TaggedExpr,
@@ -1370,7 +1373,16 @@ impl Evaluator<'_> {
                 held.value
             }
         };
+        if want && !record.packed {
+            let value = Value::Tagged(index, held.map(Box::new));
+            if let Err(message) = AggregateSize::of(target, &value).check() {
+                return self.error(node.text_range(), message);
+            }
+            return Evaluated::new(target.clone(), Some(value));
+        }
         let value = want.then(|| {
+            // In a packed union the tag is above the payload. Fill the
+            // undefined bits between them with zero.
             let mut bits = Vec4::filled(record.width(), Bit::Zero);
             if let Some(Value::Int(held, _)) = &held {
                 for bit in 0..held.width().min(bits.width()) {
@@ -1687,7 +1699,7 @@ impl Evaluator<'_> {
                     return self.error(node.text_range(), message);
                 }
                 for position in missing {
-                    values[position] = Some(value.clone());
+                    values[position] = Some(value.as_ref().clone());
                 }
             }
         } else if !missing.is_empty() {
@@ -1718,9 +1730,8 @@ impl Evaluator<'_> {
         let capacity = pattern_capacity(target) as u128;
         let mut entries = BTreeMap::new();
         let mut default = None;
-        let mut bits = 0;
+        let mut budget = AggregateSize::default();
         let mut retained_entries = 0;
-        let mut parts = 0;
         for item in items {
             if item.is_default() {
                 if default.replace(item).is_some() {
@@ -1768,13 +1779,7 @@ impl Evaluator<'_> {
             if index < capacity {
                 retained_entries += 1;
                 if let Some(value) = &evaluated.value {
-                    // Empty aggregate elements still occupy slots in the result.
-                    parts += value.allocated_parts();
-                    if parts > u128::from(MAX_WIDTH) {
-                        return self.error(node.text_range(), "the array has too many elements");
-                    }
-                    bits += value.unaccounted_bits_of(element, false);
-                    if let Err(message) = checked_total(bits, "the constant") {
+                    if let Err(message) = budget.charge_slot(element, value, 1) {
                         return self.error(node.text_range(), message);
                     }
                 }
@@ -1790,12 +1795,11 @@ impl Evaluator<'_> {
         }
         let holes = size - entries.len() as u128;
         let fallback = if let Some(item) = default {
-            let mut element_bits = 0;
             let value = match self.array_pattern_default(
                 node,
                 item,
                 element,
-                &mut element_bits,
+                &mut AggregateSize::default(),
                 want && holes != 0,
             ) {
                 Ok(value) => value,
@@ -1803,14 +1807,9 @@ impl Evaluator<'_> {
             };
             let copies = retained - retained_entries;
             if let Some(value) = &value {
-                parts += value.allocated_parts() * copies;
-                if parts > u128::from(MAX_WIDTH) {
-                    return self.error(node.text_range(), "the array has too many elements");
+                if let Err(message) = budget.charge_slot(element, value, copies as usize) {
+                    return self.error(node.text_range(), message);
                 }
-            }
-            bits += element_bits * copies;
-            if let Err(message) = checked_total(bits, "the constant") {
-                return self.error(node.text_range(), message);
             }
             value
         } else if holes != 0 {
@@ -1874,28 +1873,20 @@ impl Evaluator<'_> {
         node: &SyntaxNode,
         item: &ast::PatternItem,
         element: &DataType,
-        bits: &mut u128,
+        budget: &mut AggregateSize,
         want: bool,
     ) -> Result<Option<Value>, Evaluated> {
         let default = self.pattern_fallback(item, element.has_pattern_subparts())?;
-        let mut budget = PatternBudget {
-            bits: *bits,
-            declared: false,
-            parts: 0,
-        };
         let mut keys = Keys {
             typed: &[],
             default,
-            budget: &mut budget,
+            budget,
             cache: &mut EntryCache::default(),
-            count_parts: element.has_variable_size_array(),
+            count_parts: true,
             defaulted: false,
         };
         match self.filled_from_keys(node, element, &mut keys, accepts_array_default, want)? {
-            Filled::Given(value) => {
-                *bits = budget.bits;
-                Ok(value)
-            }
+            Filled::Given(value) => Ok(value),
             Filled::Missing => Err(self.error(
                 item.syntax().text_range(),
                 format!("the default gives no value to an element of type `{element}`"),
@@ -1931,7 +1922,7 @@ impl Evaluator<'_> {
         let node = pattern.syntax();
         let mut entries = Vec::new();
         let mut default = None;
-        let mut bits: u128 = 0;
+        let mut budget = AggregateSize::default();
         for item in items {
             if item.is_default() {
                 if default.is_some() {
@@ -1940,7 +1931,7 @@ impl Evaluator<'_> {
                         "the assignment pattern has a `default` entry already",
                     );
                 }
-                match self.array_pattern_default(node, item, element, &mut bits, want) {
+                match self.array_pattern_default(node, item, element, &mut budget, want) {
                     Ok(value) => default = Some(value),
                     Err(reported) => return reported,
                 }
@@ -1984,8 +1975,8 @@ impl Evaluator<'_> {
                 return evaluated;
             }
             if let Some(value) = &evaluated.value {
-                bits += Value::entry_bits(&stored, value, element);
-                if let Err(message) = checked_total(bits, "the constant") {
+                budget.add_entry(&stored, value, element);
+                if let Err(message) = budget.check() {
                     return self.error(node.text_range(), message);
                 }
             }
@@ -2085,7 +2076,7 @@ impl Evaluator<'_> {
                         if let Err(message) = keyed.budget.charge_slot(ty, &value, indices.len()) {
                             return self.error(node.text_range(), message);
                         }
-                        given.push((indices, value));
+                        given.push((indices, value.into_owned()));
                     }
                     Ok(None) => {}
                     Err(reported) => return reported,
@@ -2125,9 +2116,8 @@ impl Evaluator<'_> {
         mut resolve: impl FnMut(&mut Self, &SyntaxNode, &[bool]) -> Result<ResolvedKey<'t>, Evaluated>,
     ) -> Result<Keyed<'i>, Evaluated> {
         let node = pattern.syntax();
-        let declared_bits = self.pattern_origin.declared_bits(target);
-        let bits = declared_bits.unwrap_or(0);
-        if let Err(message) = checked_total(bits, "the constant") {
+        let budget = AggregateSize::new(self.pattern_origin.declared_bits(target));
+        if let Err(message) = budget.check() {
             return Err(self.error(node.text_range(), message));
         }
         let mut keyed = Keyed {
@@ -2138,11 +2128,7 @@ impl Evaluator<'_> {
             typed: Vec::new(),
             cache: EntryCache::default(),
             target: target.clone(),
-            budget: PatternBudget {
-                bits,
-                declared: declared_bits.is_some(),
-                parts: 0,
-            },
+            budget,
         };
         for item in items {
             match key_of(item) {
@@ -2242,7 +2228,6 @@ impl Evaluator<'_> {
             if of_type.is_empty() {
                 continue;
             }
-            keyed.cache.read(self, item, ty, ty, want)?;
             for slot in of_type {
                 keyed.named[slot] = true;
                 let destination = slot_type(slot);
@@ -2253,7 +2238,7 @@ impl Evaluator<'_> {
                     .budget
                     .charge_slot(destination, &value, 1)
                     .map_err(|message| self.error(node.text_range(), message))?;
-                keyed.values[slot] = Some(value);
+                keyed.values[slot] = Some(value.into_owned());
             }
         }
         Ok(())
@@ -2315,9 +2300,9 @@ impl Evaluator<'_> {
         let mut keys = Keys {
             typed: &keyed.typed,
             default,
+            count_parts: !keyed.budget.declared,
             budget: &mut keyed.budget,
             cache: &mut keyed.cache,
-            count_parts: false,
             defaulted: false,
         };
         let mut rest = Vec::new();
@@ -2329,7 +2314,6 @@ impl Evaluator<'_> {
                 rest.push(slot);
                 continue;
             }
-            keys.count_parts = ty.has_variable_size_array();
             match self.filled_from_keys(node, ty, &mut keys, accepts_default, want) {
                 Err(reported) => return Err(reported),
                 Ok(Filled::Missing) => {
@@ -2557,7 +2541,7 @@ impl Evaluator<'_> {
                 .charge(destination, value, 1, keys.count_parts)
                 .map_err(|message| self.error(node.text_range(), message))?;
         }
-        Ok(value)
+        Ok(value.map(Cow::into_owned))
     }
 
     /// The error of a pattern without a `default` for the slot `slot`, of
@@ -2628,39 +2612,34 @@ impl Evaluator<'_> {
             Ok(None) => return Evaluated::new(target.clone(), None),
             Err(reported) => return reported,
         };
-        let declared_bits = self.pattern_origin.declared_bits(target);
-        // A variable-size aggregate has no declared width: what it stores is
-        // counted instead.
-        let mut bits = declared_bits.unwrap_or(0);
-        if let Err(message) = checked_total(bits, "the constant") {
+        let mut budget = AggregateSize::new(self.pattern_origin.declared_bits(target));
+        if let Err(message) = budget.check() {
             return self.error(node.text_range(), message);
         }
-        // The declared width already reserves one byte for each string.
-        let declared = declared_bits.is_some();
         let mut copies = EntryCache::default();
         let mut values = Vec::new();
         let capacity = pattern_capacity(target);
         for (placed, part) in placed.iter().zip(parts) {
             let value = match placed {
-                Placed::Entry(item) => self.pattern_value(item, part, want),
+                Placed::Entry(item) => {
+                    let evaluated = self.pattern_value(item, part, want);
+                    if evaluated.ty == DataType::Error {
+                        return evaluated;
+                    }
+                    evaluated.value.map(Cow::Owned)
+                }
                 Placed::Copy(value) => match copies.copy(self, value, part, want) {
                     Ok(value) => value,
                     Err(reported) => return reported,
                 },
             };
-            if value.ty == DataType::Error {
-                return value;
-            }
-            if let Some(value) = value.value {
-                // Every value is checked above, but a bounded queue keeps,
-                // and so charges, only the first `bound + 1` of them.
-                if values.len() < capacity {
-                    bits = bits.saturating_add(value.unaccounted_bits_of(part, declared));
-                    if let Err(message) = checked_total(bits, "the constant") {
-                        return self.error(node.text_range(), message);
-                    }
-                    values.push(value);
+            // Check every entry, but charge and copy only the values kept
+            // by a bounded queue (§7.10.3).
+            if let Some(value) = value.filter(|_| values.len() < capacity) {
+                if let Err(message) = budget.charge_slot(part, &value, 1) {
+                    return self.error(node.text_range(), message);
                 }
+                values.push(value.into_owned());
             }
         }
         let values = want.then_some(values);
@@ -2982,6 +2961,16 @@ struct EntryCache<'i> {
 }
 
 impl<'i> EntryCache<'i> {
+    /// Borrow a cached entry until the budget admits its copy. A bounded
+    /// destination needs the converted value to count only what it keeps.
+    fn for_slot<'a>(value: &'a Value, destination: &DataType) -> Cow<'a, Value> {
+        if destination.without_queue_bounds().is_some() {
+            Cow::Owned(value.convert_to(destination))
+        } else {
+            Cow::Borrowed(value)
+        }
+    }
+
     /// The value of `value`, of the list of a replication, read in the
     /// type `ty` of the element or member its copy gives a value to: once
     /// for each such type, and shared by every copy of that type. `Err` is
@@ -2992,7 +2981,7 @@ impl<'i> EntryCache<'i> {
         value: &ast::Expr,
         ty: &DataType,
         want: bool,
-    ) -> Result<Evaluated, Evaluated> {
+    ) -> Result<Option<Cow<'_, Value>>, Evaluated> {
         let at = value.text_range();
         let index = self
             .copies
@@ -3011,11 +3000,11 @@ impl<'i> EntryCache<'i> {
                 index
             }
         };
-        let mut evaluated = self.copies[index].1.clone();
-        if ty.without_queue_bounds().is_some() {
-            evaluated.value = evaluated.value.map(|value| value.convert_to(ty));
-        }
-        Ok(evaluated)
+        Ok(self.copies[index]
+            .1
+            .value
+            .as_ref()
+            .map(|value| Self::for_slot(value, ty)))
     }
 
     /// The value of the entry `item`, read in the type `ty` once for all
@@ -3027,7 +3016,7 @@ impl<'i> EntryCache<'i> {
         ty: &DataType,
         destination: &DataType,
         want: bool,
-    ) -> Result<Option<Value>, Evaluated> {
+    ) -> Result<Option<Cow<'_, Value>>, Evaluated> {
         // A converted value also proves the entry type-checks. A type check
         // alone cannot supply a value when a later slot needs one.
         let index = self.entries.iter().position(|(entry, evaluated)| {
@@ -3050,53 +3039,7 @@ impl<'i> EntryCache<'i> {
             }
         };
         let value = self.entries[index].1.value.as_ref().filter(|_| want);
-        Ok(value.map(|value| {
-            if destination.without_queue_bounds().is_some() {
-                value.convert_to(destination)
-            } else {
-                value.clone()
-            }
-        }))
-    }
-}
-
-/// One budget for all the slots of a keyed pattern, including those filled
-/// recursively. Empty variable-size arrays occupy slots even at zero width.
-struct PatternBudget {
-    /// The width reserved so far, including each entry's unaccounted bits.
-    bits: u128,
-    /// Whether the declared width was reserved before reading the entries.
-    declared: bool,
-    /// The values held by slots containing variable-size arrays.
-    parts: u128,
-}
-
-impl PatternBudget {
-    fn charge_slot(&mut self, ty: &DataType, value: &Value, copies: usize) -> Result<(), String> {
-        self.charge(ty, value, copies, ty.has_variable_size_array())
-    }
-
-    fn charge(
-        &mut self,
-        ty: &DataType,
-        value: &Value,
-        copies: usize,
-        count_parts: bool,
-    ) -> Result<(), String> {
-        self.bits += value.unaccounted_bits_of(ty, self.declared) * copies as u128;
-        checked_total(self.bits, "the constant")?;
-        if count_parts {
-            self.retain(value.allocated_parts() * copies as u128)?;
-        }
-        Ok(())
-    }
-
-    fn retain(&mut self, parts: u128) -> Result<(), String> {
-        self.parts += parts;
-        if self.parts > u128::from(MAX_WIDTH) {
-            return Err("the array has too many elements".into());
-        }
-        Ok(())
+        Ok(value.map(|value| Self::for_slot(value, destination)))
     }
 }
 
@@ -3114,7 +3057,7 @@ struct Keyed<'a> {
     cache: EntryCache<'a>,
     /// The type the pattern gives a value to.
     target: DataType,
-    budget: PatternBudget,
+    budget: AggregateSize,
 }
 
 impl Keyed<'_> {
@@ -3244,9 +3187,9 @@ struct Keys<'k, 'i> {
     /// Type keys in source order.
     typed: &'k [(DataType, &'i ast::PatternItem)],
     default: Fallback<'i>,
-    budget: &'k mut PatternBudget,
+    budget: &'k mut AggregateSize,
     cache: &'k mut EntryCache<'i>,
-    /// Whether the slot being filled can hold a variable-size array.
+    /// Whether the slot is retained separately in a variable-size value.
     count_parts: bool,
     /// Whether the `default` has given a part its value.
     defaulted: bool,

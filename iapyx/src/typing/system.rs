@@ -27,32 +27,6 @@ fn int(number: i128) -> Evaluated {
     Evaluated::new(DataType::int(), Some(Value::int(number, 32, Sign::Signed)))
 }
 
-/// The type a system function gives its result in a constant expression,
-/// which elaboration reads beside the value: `int` for `$bits`, `$clog2`,
-/// the array query functions, `$countones` and `$countbits` (IEEE
-/// 1800-2017 §20.6, §20.7, §20.8, §20.9; IEEE 1364-2005 §17.11), one
-/// `bit` for `$onehot`, `$onehot0` and `$isunknown` (§20.9), an
-/// `integer` for `$rtoi` and a `time` for `$realtobits` (IEEE 1364-2005
-/// §17.4; IEEE 1800-2017 §20.4). `name` is the function's without its `$`.
-/// `None` for a function the typing layer types another way or not at all.
-pub(crate) fn constant_result_type(name: &str) -> Option<DataType> {
-    Some(match name {
-        "bits" | "clog2" | "countones" | "countbits" => DataType::int(),
-        "onehot" | "onehot0" | "isunknown" => DataType::bit(),
-        "size"
-        | "left"
-        | "right"
-        | "high"
-        | "low"
-        | "increment"
-        | "dimensions"
-        | "unpacked_dimensions" => DataType::int(),
-        "rtoi" => DataType::integer(),
-        "realtobits" => DataType::time(),
-        _ => return None,
-    })
-}
-
 /// The mathematical functions (IEEE 1364-2005 §17.11; IEEE 1800-2017
 /// §20.8), of which [`TWO_ARGUMENTS`] take two arguments.
 const MATHEMATICAL: [&str; 21] = [
@@ -538,9 +512,11 @@ pub(crate) fn bits_of(ty: &DataType) -> Option<u32> {
             let element = bits_of(&array.element)?;
             u32::try_from(count).ok()?.checked_mul(element)
         }
-        DataType::Struct(record) => record.members.iter().try_fold(0u32, |sum, member| {
-            bits_of(&member.ty).map(|bits| sum + bits)
-        }),
+        DataType::Struct(record) if !record.tagged => {
+            record.members.iter().try_fold(0u32, |sum, member| {
+                bits_of(&member.ty).map(|bits| sum + bits)
+            })
+        }
         DataType::String => None,
         _ => None,
     }
@@ -724,7 +700,7 @@ fn query_parts(value: &Value) -> Option<Vec<Vec4>> {
                     collect(value, parts)?;
                 }
             }
-            Value::Real(_) => return None,
+            Value::Real(_) | Value::Tagged(..) => return None,
         }
         Some(())
     }
@@ -765,7 +741,7 @@ pub(super) fn stream_parts(value: &Value, ty: &DataType) -> Option<Vec<Vec4>> {
                     collect(value, &element, parts)?;
                 }
             }
-            Value::Real(_) => return None,
+            Value::Real(_) | Value::Tagged(..) => return None,
         }
         Some(())
     }
@@ -1161,7 +1137,7 @@ impl Evaluator<'_> {
                 }),
                 Some(Value::Real(value)) => arguments.push(Argument::Real(value)),
                 Some(Value::Str(bytes)) => arguments.push(Argument::Str(bytes)),
-                Some(aggregate @ (Value::Array(_) | Value::Struct(_) | Value::Assoc(..))) => {
+                Some(aggregate) => {
                     arguments.push(Argument::Aggregate(aggregate, evaluated.ty));
                 }
                 // The evaluation that found no value has said why.
@@ -1323,33 +1299,50 @@ impl Evaluator<'_> {
                 Some(ast::Expr::Node(ast::ExprKind::Path(path)))
                     if path.selects().next().is_some() =>
                 {
-                    let node = path.syntax();
-                    let mut evaluated = self.type_query_operand(node);
-                    if evaluated.is_type && !self.in_type_reference {
-                        // The ordinary path reader resolves the name and checks
-                        // hierarchy first. Additional dimensions belong after
-                        // the complete, scope-qualified type name.
-                        if node
-                            .children_with_tokens()
-                            .any(|child| child.kind() == SyntaxKind::DOT)
-                            || node
-                                .children_with_tokens()
-                                .skip_while(|child| child.kind() != SyntaxKind::SELECT)
-                                .any(|child| child.kind() == SyntaxKind::PATH_NAME)
-                        {
-                            return self.error(
-                                node.text_range(),
-                                "a packed dimension must follow the complete type name qualified with `::`",
-                            );
-                        }
-                        evaluated.ty = self.referenced_named_type(evaluated.ty, &path);
-                    }
-                    evaluated
+                    self.ranged_type_name(&path)
                 }
                 Some(ast::Expr::Node(kind)) => self.type_query_operand(kind.syntax()),
                 _ => self.argument(arg, false),
             },
         }
+    }
+
+    /// A path with selects where a type may stand, read for its type: a
+    /// name of a type takes its selects as the packed dimensions of an
+    /// array of the type (IEEE 1800-2017 A.2.2.1, §7.4.1), and any other
+    /// path is the expression it writes.
+    fn ranged_type_name(&mut self, path: &ast::PathExpr) -> Evaluated {
+        let node = path.syntax();
+        let mut evaluated = self.type_query_operand(node);
+        if evaluated.is_type && !self.in_type_reference {
+            // The ordinary path reader resolves the name and checks
+            // hierarchy first. Additional dimensions belong after
+            // the complete, scope-qualified type name.
+            if node
+                .children_with_tokens()
+                .any(|child| child.kind() == SyntaxKind::DOT)
+                || node
+                    .children_with_tokens()
+                    .skip_while(|child| child.kind() != SyntaxKind::SELECT)
+                    .any(|child| child.kind() == SyntaxKind::PATH_NAME)
+            {
+                return self.error(
+                    node.text_range(),
+                    "a packed dimension must follow the complete type name qualified with `::`",
+                );
+            }
+            evaluated.ty = self.referenced_named_type(evaluated.ty, path);
+        }
+        evaluated
+    }
+
+    /// The packed array a type named with a range after it is, where the
+    /// syntax reads a select of a name: the value an instance gives a type
+    /// parameter, `#(.T(word_t [1:0]))` (IEEE 1800-2017 §6.20.3, §7.4.1).
+    /// `None` for a path that names no type.
+    pub(crate) fn type_named_with_range(&mut self, path: &ast::PathExpr) -> Option<DataType> {
+        let evaluated = self.ranged_type_name(path);
+        evaluated.is_type.then_some(evaluated.ty)
     }
 
     /// Whether an argument holds a call of a function the scope declares, at
@@ -2010,7 +2003,10 @@ impl Evaluator<'_> {
         let Some(parts) = self.bit_stream_parts(name, arg, &evaluated) else {
             return Evaluated::error();
         };
-        let result_type = constant_result_type(name).expect("the type of a bit-vector query");
+        let result_type = match query {
+            BitQuery::CountOnes => DataType::int(),
+            BitQuery::OneHot | BitQuery::OneHot0 | BitQuery::IsUnknown => DataType::bit(),
+        };
         Evaluated::new(
             result_type,
             parts.map(|parts| {

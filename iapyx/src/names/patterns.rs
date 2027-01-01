@@ -14,6 +14,9 @@ type ScopedNode = (ScopeId, SyntaxNode);
 /// One step of a match, in the order the walks take them.
 pub(super) enum Step {
     Read(ScopedNode),
+    /// A pattern constant is read in the incoming scope (§12.6). Its
+    /// names cannot declare implicit nets in a connection (§6.10).
+    Constant(ScopedNode),
     /// Read the selector once and keep its receivers for the following patterns.
     Selector(ScopedNode),
     /// Give the variables of a pattern the types of the parts of the matched
@@ -137,7 +140,7 @@ impl Builder {
     ) -> ScopeId {
         let key = (source_loc(file, &pattern), scope);
         let names = self.pattern_bindings(pattern.clone(), None, scope, |expr| {
-            reads.push(Step::Read((scope, expr)));
+            reads.push(Step::Constant((scope, expr)));
         });
         let inner = match self.pattern_scopes.get(&key) {
             Some(&inner) => inner,

@@ -703,6 +703,9 @@ pub struct Evaluator<'a> {
     /// assignment or case selector (IEEE 1800-2017 §11.9). The declaration
     /// and value passes share these types by expression node.
     pub(super) tagged_targets: Rc<RefCell<Vec<(SyntaxNode, DataType)>>>,
+    /// A record or enum declaration has one identity across the scopes
+    /// used to check and execute a function (§6.22.1).
+    pub(super) nominal_types: Rc<RefCell<Vec<(SyntaxNode, DataType)>>>,
     /// Defaults validated for a supplied argument in this evaluator's instance.
     /// An optional constant fold can skip checks required by a constant expression.
     pub(super) checked_unused_defaults: Rc<RefCell<Vec<(SyntaxNode, bool)>>>,
@@ -799,6 +802,7 @@ impl<'a> Evaluator<'a> {
             folding_value: false,
             checked_operands: Rc::default(),
             tagged_targets: Rc::default(),
+            nominal_types: Rc::default(),
             checked_unused_defaults: Rc::default(),
             in_elaboration_constant: false,
             pattern_origin: PatternOrigin::Expression,
@@ -1153,6 +1157,7 @@ impl<'a> Evaluator<'a> {
             folding_value: self.folding_value,
             checked_operands: Rc::clone(&self.checked_operands),
             tagged_targets: Rc::clone(&self.tagged_targets),
+            nominal_types: Rc::clone(&self.nominal_types),
             checked_unused_defaults: Rc::clone(&self.checked_unused_defaults),
             in_elaboration_constant: false,
             pattern_origin: PatternOrigin::Expression,

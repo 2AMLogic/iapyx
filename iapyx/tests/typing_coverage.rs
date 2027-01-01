@@ -113,11 +113,6 @@ const PROBES: &[Probe] = &[
     },
     Probe {
         section: "§7.3",
-        construct: "tagged union that is not packed",
-        source: "typedef union tagged { int a; bit b; } u_t;",
-    },
-    Probe {
-        section: "§7.3",
         construct: "tagged union expression",
         source: "localparam P = signed'(tagged a 1);",
     },
@@ -146,7 +141,7 @@ const PROBES: &[Probe] = &[
     Probe {
         section: "§7.5, §7.8, §7.10",
         construct: "a $ as an operand",
-        source: "function automatic int f(); int q[$] = '{3, 7, 9}; q[$-1] = q.pop_back(); return 1; \
+        source: "function automatic int f(); int q[$] = '{3, 7, 9}; q[$-q.pop_back()]++; return 1; \
                  endfunction localparam P = f();",
     },
     Probe {

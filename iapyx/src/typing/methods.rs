@@ -26,7 +26,7 @@ use crate::typing::evaluator::{Context, Evaluated, Evaluator, SELF};
 use crate::typing::expr::{contains_call, value_selections, whole_expression, ReadPath};
 use crate::typing::reductions::Reduction;
 use crate::typing::scope::{identifier_key, Binding};
-use crate::typing::value::Value;
+use crate::typing::value::{AggregateSize, Value};
 
 /// A method of a string value (IEEE 1800-2017 §6.16.1 to §6.16.15).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1815,74 +1815,64 @@ pub(crate) fn gives_no_value(method: ArrayMethod, receiver: &DataType) -> String
 /// §7.5, §7.10.2): `push_back`, `push_front` and `insert` add the item at
 /// the end, at the front and at the index, `delete` removes every element
 /// or the one at its index, and a pop removes the first or the last one
-/// and gives it, `default` when the queue holds no element. An index that
+/// and gives it, or the element type's default on an empty queue. An index that
 /// is not known, is negative, or past the end leaves the elements as they
 /// are, and an `insert` at the end appends. A bounded queue keeps its first
-/// `capacity` elements after an insertion (§7.10.3). With the element go
-/// the bits the write adds to what the array stores, `bits` of each element
-/// it adds less `bits` of each it removes. `Ok(None, _)` when the method
-/// gives no element, and `Err` when a pop finds no element and no default.
-pub(crate) fn array_written(
+/// `capacity` elements after an insertion (§7.10.3). Charge only retained
+/// elements, accounting for an eviction before copying the new value.
+pub(super) fn array_written(
     method: ArrayMethod,
     elements: &mut Vec<Value>,
     args: &[Option<Value>],
     capacity: Option<usize>,
-    default: Option<Value>,
-    bits: impl Fn(&Value) -> u128,
-) -> Result<(Option<Value>, i128), ()> {
+    element: &DataType,
+    size: &mut AggregateSize,
+) -> Result<Option<Value>, String> {
     let argument = |position: usize| args.get(position).and_then(Option::as_ref);
-    let index = || argument(0).and_then(Value::to_i128);
-    let len = elements.len() as i128;
-    let mut added = 0i128;
+    let index = || {
+        argument(0)
+            .and_then(Value::to_i128)
+            .and_then(|at| usize::try_from(at).ok())
+    };
+    let len = elements.len();
     let popped = match method {
-        ArrayMethod::PushBack => {
-            if let Some(value) = argument(0) {
-                added += bits(value) as i128;
-                elements.push(value.clone());
-            }
-            None
-        }
-        ArrayMethod::PushFront => {
-            if let Some(value) = argument(0) {
-                added += bits(value) as i128;
-                elements.insert(0, value.clone());
-            }
-            None
-        }
-        ArrayMethod::Insert => {
-            if let Some(at) = index().filter(|at| (0..=len).contains(at)) {
-                if let Some(value) = argument(1) {
-                    added += bits(value) as i128;
-                    elements.insert(at as usize, value.clone());
+        ArrayMethod::PushBack | ArrayMethod::PushFront | ArrayMethod::Insert => {
+            let (at, value) = match method {
+                ArrayMethod::PushBack => (Some(len), argument(0)),
+                ArrayMethod::PushFront => (Some(0), argument(0)),
+                _ => (index(), argument(1)),
+            };
+            let capacity = capacity.unwrap_or(usize::MAX);
+            if let (Some(at), Some(value)) = (at.filter(|&at| at <= len && at < capacity), value) {
+                if len == capacity {
+                    size.remove(element, &elements.pop().expect("a full queue"));
                 }
+                size.charge_slot(element, value, 1)?;
+                elements.insert(at, value.clone());
             }
             None
         }
-        ArrayMethod::Delete => match index().filter(|at| (0..len).contains(at)) {
-            Some(at) => {
-                added -= bits(&elements.remove(at as usize)) as i128;
-                None
-            }
-            None => {
-                if argument(0).is_none() {
-                    added -= elements.iter().map(&bits).sum::<u128>() as i128;
-                    elements.clear();
+        ArrayMethod::Delete => {
+            if argument(0).is_none() {
+                for value in elements.drain(..) {
+                    size.remove(element, &value);
                 }
-                None
+            } else if let Some(at) = index().filter(|&at| at < len) {
+                size.remove(element, &elements.remove(at));
             }
-        },
-        ArrayMethod::PopFront => Some(if elements.is_empty() {
-            default.ok_or(())?
+            None
+        }
+        ArrayMethod::PopFront | ArrayMethod::PopBack => Some(if elements.is_empty() {
+            Value::initial(element)
+                .ok_or_else(|| "the array element has no default constant value".to_owned())?
         } else {
-            let removed = elements.remove(0);
-            added -= bits(&removed) as i128;
-            removed
-        }),
-        ArrayMethod::PopBack => Some(if elements.is_empty() {
-            default.ok_or(())?
-        } else {
-            let removed = elements.pop().ok_or(())?;
-            added -= bits(&removed) as i128;
+            let at = if method == ArrayMethod::PopFront {
+                0
+            } else {
+                len - 1
+            };
+            let removed = elements.remove(at);
+            size.remove(element, &removed);
             removed
         }),
         ArrayMethod::Size
@@ -1893,13 +1883,7 @@ pub(crate) fn array_written(
         | ArrayMethod::Next
         | ArrayMethod::Prev => None,
     };
-    // The capacity bounds the number of elements, whatever the bits they
-    // store: an element of no bits still takes a place in the queue.
-    if let Some(capacity) = capacity.filter(|capacity| elements.len() > *capacity) {
-        let cut = elements.split_off(capacity);
-        added -= cut.iter().map(&bits).sum::<u128>() as i128;
-    }
-    Ok((popped, added))
+    Ok(popped)
 }
 
 /// The name `pop_front` or `pop_back` a path ends in, when it ends in one:

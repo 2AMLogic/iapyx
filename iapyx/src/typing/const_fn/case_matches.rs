@@ -44,7 +44,8 @@ pub(super) type Written = Pattern<SyntaxNode, Option<SyntaxNode>>;
 pub(super) struct Field {
     index: usize,
     member: Member,
-    /// The tag a tagged union holds for the member.
+    /// The tag bits of a packed tagged union. An unpacked union stores
+    /// the member index directly.
     tag: Option<Rc<Tag>>,
 }
 
@@ -347,7 +348,7 @@ impl Written {
         let field = Field {
             index,
             member,
-            tag: Some(Rc::new(Tag::of(record, index))),
+            tag: record.packed.then(|| Rc::new(Tag::of(record, index))),
         };
         Ok(Pattern::Tagged(range, field, held))
     }
@@ -407,6 +408,20 @@ impl Resolved {
                 }
             }
             Self::Tagged(_, field, held) => {
+                if let Value::Tagged(index, payload) = value {
+                    if field.index != *index {
+                        return Some(false);
+                    }
+                    return match held {
+                        Some(pattern) => pattern.matches(
+                            payload.as_deref()?,
+                            &field.member.ty,
+                            dont_cares,
+                            bound,
+                        ),
+                        None => Some(true),
+                    };
+                }
                 let Value::Int(bits, _) = value else {
                     return None;
                 };

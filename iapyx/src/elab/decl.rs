@@ -1048,7 +1048,8 @@ impl Elaborator<'_> {
 
     /// The type of the type parameter or of the typedef a declaration's
     /// data type names, when it names one (IEEE 1800-2017 §6.18, §6.20.3).
-    /// A range or a signing written after the name is not read.
+    /// A range written after the name makes a packed array of the type
+    /// (§7.4.1); a signing written around it is not read.
     fn named_type(
         &mut self,
         ctx: Ctx,
@@ -1082,15 +1083,37 @@ impl Elaborator<'_> {
             }) => self.typedef_type(name, binding, at),
             _ => return None,
         };
-        if named.child_nodes(DIMENSION).next().is_some() || signing.is_some() {
+        if signing.is_some() {
             self.unsupported(
                 Section::AggregateTypes,
                 loc,
-                "a range or a signing after a type named by an identifier",
+                "a signing written with a type named by an identifier",
             );
             return Some(self.builder.add_type(Type::ERROR));
         }
-        Some(ty)
+        if named.child_node(DIMENSION).is_none() {
+            return Some(ty);
+        }
+        // The name was reported where it names no type that was read.
+        if self.design().r#type(ty).is_error() {
+            return Some(ty);
+        }
+        let mut constants = RangeConstants {
+            elaborator: self,
+            ctx,
+            at,
+            site: ConstantSite::Range,
+            defining: None,
+        };
+        let array = match param::packed_array_of_named(&mut constants, named) {
+            Ok(Some(array)) => array,
+            Ok(None) => {
+                self.unsupported(Section::AggregateTypes, loc, param::SIGNED_ELEMENTS);
+                Type::ERROR
+            }
+            Err(()) => Type::ERROR,
+        };
+        Some(self.builder.add_type(array))
     }
 
     /// The view with the unpacked dimensions a name of the declaration
@@ -1443,6 +1466,11 @@ impl Elaborator<'_> {
         packed: Vec<Dim>,
         loc: Loc,
     ) -> TypeId {
+        // A type that was not read was reported where it is written, and a
+        // range after it says nothing more.
+        if element == Element::Error {
+            return self.builder.add_type(Type::ERROR);
+        }
         if !packed.is_empty() && !matches!(element, Element::Logic | Element::Bit) {
             self.error(
                 Code::Range,

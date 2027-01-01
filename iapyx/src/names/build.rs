@@ -639,6 +639,9 @@ pub(crate) struct Builder {
     /// The prototypes a class declares with `extern`, whose body a
     /// declaration outside the class gives (IEEE 1800 §8.24).
     pub(super) extern_methods: BTreeSet<SymbolId>,
+    /// For a use that needs the source-order rule of §6.10, the scope
+    /// that would own the implicit net, or why the use cannot bind.
+    pub(super) implicit_net_uses: BTreeMap<resolve::Use, Result<ScopeId, resolve::Miss>>,
     /// The `bind` directives of the files (IEEE 1800 §23.11), in order.
     pub(super) binds: Vec<PendingBind>,
     /// Per-instance declarations for each bound name, keyed by the symbol
@@ -814,6 +817,7 @@ impl Builder {
             out_of_block_constraints: BTreeMap::new(),
             refused_outside: BTreeSet::new(),
             extern_methods: BTreeSet::new(),
+            implicit_net_uses: BTreeMap::new(),
             binds: Vec::new(),
             bound: BTreeMap::new(),
             in_bind: InBind::None,
@@ -1360,10 +1364,8 @@ impl Builder {
                         .iter()
                         .any(|pending| pending.symbols.contains(&symbol))
                 };
-                let port = (matches!(
-                    self.symbols[symbol].kind,
-                    SymbolKind::Port { .. } | SymbolKind::InterfacePort { .. }
-                ) || (self.symbols[symbol].kind == SymbolKind::Var && named_type()))
+                let port = (self.symbols[symbol].kind.is_port_declaration()
+                    || (self.symbols[symbol].kind == SymbolKind::Var && named_type()))
                 .then_some(symbol);
                 if let Some(port) = port {
                     self.elements[element].ports.insert(name, port);
@@ -3442,7 +3444,10 @@ impl Builder {
                 levels.pop();
                 continue;
             };
-            let (Step::Read((scope, child)) | Step::Selector((scope, child))) = step else {
+            let (Step::Read((scope, child))
+            | Step::Constant((scope, child))
+            | Step::Selector((scope, child))) = step
+            else {
                 continue;
             };
             // The scope the children of `child` are read in, with `child`.
@@ -3793,7 +3798,7 @@ mod tests {
             "module m; int w; function int f(int x); return x; endfunction\n",
             "initial w = f(f(f(1)));\n",
             "endmodule\n",
-            "module n; int q; assign r = q; endmodule\n",
+            "module n; int q; assign q = r; endmodule\n",
         );
         let mut builder = Builder::collect(vec![SourceFile::systemverilog("t.sv", source)]);
         builder.walk_depth_limit = 2;
@@ -3831,7 +3836,7 @@ mod tests {
         // operators long resolves whole in each, and every name in it.
         let chain = format!("w{}", " + w".repeat(2_000));
         let source = format!(
-            "module m; int w; int q = {chain}; initial w = {chain}; assign r = {chain}; endmodule\n"
+            "module m; int w; int q = {chain}; initial w = {chain}; assign q = {chain}; initial q = r; endmodule\n"
         );
         let mut builder = Builder::collect(vec![SourceFile::systemverilog("t.sv", &source)]);
         builder.walk_depth_limit = 2;

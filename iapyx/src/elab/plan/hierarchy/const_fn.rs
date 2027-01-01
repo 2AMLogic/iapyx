@@ -1003,6 +1003,9 @@ pub(in crate::elab) fn data_type(ty: &Type) -> DataType {
 
 /// The data type `node` writes, read whole by the typing layer: the bounds
 /// of its packed dimensions are constant expressions (IEEE 1800-2017 §7.4.1).
+/// A `PATH_EXPR` is a type named where an expression may stand, the value an
+/// instance gives a type parameter, and its selects are the dimensions of a
+/// packed array of the type.
 pub(in crate::elab) fn written_type(
     evaluator: &mut Evaluator<'_>,
     node: &SyntaxNode,
@@ -1013,9 +1016,16 @@ pub(in crate::elab) fn written_type(
             dimensions(&inner, found);
         }
     }
+    let path = ast::PathExpr::cast(node.clone());
     let mut written = Vec::new();
-    dimensions(node, &mut written);
-    let ty = evaluator.with_elaboration_constant(|evaluator| evaluator.type_in(node));
+    match &path {
+        Some(_) => written.extend(node.child_nodes(SyntaxKind::SELECT)),
+        None => dimensions(node, &mut written),
+    }
+    let ty = evaluator.with_elaboration_constant(|evaluator| match &path {
+        Some(path) => evaluator.type_named_with_range(path),
+        None => evaluator.type_in(node),
+    });
     match ty {
         Some(ty) if ty != DataType::Error => constant_bounds(evaluator, &written)
             .then_some(ty)
@@ -1339,6 +1349,7 @@ pub(in crate::elab::plan) fn value_of(ty: &DataType, value: Typed) -> Result<Val
             })
         }
         Typed::Struct(_) => Err("a struct a constant function gave"),
+        Typed::Tagged(..) => Err("an unpacked tagged union a constant function gave"),
         Typed::Assoc(..) => Err("an associative array a constant function gave"),
     }
 }

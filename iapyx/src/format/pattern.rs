@@ -69,6 +69,15 @@ fn write_value(out: &mut String, value: &Value, ty: Option<&DataType>) -> Result
             }
             out.push('}');
         }
+        (Value::Tagged(index, held), Some(DataType::Struct(record))) if record.tagged => {
+            let member = record.members.get(*index).ok_or(Problem::Incompatible)?;
+            out.push_str("tagged ");
+            Design::write_identifier(out, &member.name);
+            if let Some(value) = held {
+                out.push(' ');
+                write_value(out, value, Some(&member.ty))?;
+            }
+        }
         (Value::Struct(values), Some(DataType::Struct(record)))
             if !record.union && values.len() == record.members.len() =>
         {
