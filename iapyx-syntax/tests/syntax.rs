@@ -334,6 +334,52 @@ fn comments_strings_and_directives_are_trivia() {
             DIRECTIVE, NEWLINE, DIRECTIVE, NEWLINE
         ]
     );
+    // A comment before the net type is within the directive, and one after
+    // it, or one that spans lines, is not.
+    assert_eq!(
+        trivia_kinds("`default_nettype /* a *//**/ none // b\n"),
+        vec![DIRECTIVE, WHITESPACE, COMMENT, NEWLINE]
+    );
+    assert_eq!(
+        trivia_kinds("`default_nettype none/* a */\n"),
+        vec![DIRECTIVE, COMMENT, NEWLINE]
+    );
+    assert_eq!(
+        trivia_kinds("`default_nettype /* a\n */\n"),
+        vec![DIRECTIVE, WHITESPACE, COMMENT, NEWLINE]
+    );
+    // The directive ends with its net type: a `/*` within a line comment
+    // after it opens no block comment that hides the next line, and another
+    // directive on the line is one of its own.
+    let directives = |source: &str| {
+        lex(source)
+            .tokens
+            .iter()
+            .filter(|token| token.kind == DIRECTIVE)
+            .map(|token| {
+                source[token.range.start.as_usize()..token.range.end.as_usize()].to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        directives("`default_nettype /*a*/ wire // /*\n`default_nettype none\n// */\n"),
+        ["`default_nettype /*a*/ wire", "`default_nettype none"]
+    );
+    assert_eq!(
+        directives(
+            "`default_nettype /*a*/ none `resetall\n`default_nettype tri `default_nettype none\n"
+        ),
+        [
+            "`default_nettype /*a*/ none",
+            "`resetall",
+            "`default_nettype tri",
+            "`default_nettype none"
+        ]
+    );
+    assert_eq!(
+        directives("`default_nettype /*a*/ // none\n`default_nettype `resetall\n"),
+        ["`default_nettype", "`default_nettype", "`resetall"]
+    );
     // A `define` body keeps its line continuations.
     assert_eq!(
         lex("`define M(x) \\\n  (x + 1)\nmodule")

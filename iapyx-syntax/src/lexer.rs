@@ -65,7 +65,8 @@ pub fn lex_in(source: &str, language: Language) -> Lexed {
 }
 
 /// The compiler directives of §19 that take no argument; the others take
-/// the rest of their line.
+/// the rest of their line, but for `` `default_nettype ``, which takes one
+/// word.
 const NO_ARGUMENT: [&str; 12] = [
     "resetall",
     "celldefine",
@@ -336,6 +337,9 @@ impl<'a> Lexer<'a> {
             if name == "end_keywords" {
                 self.keywords.pop();
             }
+        } else if name == "default_nettype" {
+            self.net_type_operand();
+            self.push(DIRECTIVE, start);
         } else if is_directive(name) {
             self.directive_line(name == "define");
             self.push(DIRECTIVE, start);
@@ -408,6 +412,36 @@ impl<'a> Lexer<'a> {
                 }
                 _ => self.pos += 1,
             }
+        }
+    }
+
+    /// The net type of a `` `default_nettype ``, with the white space and the
+    /// block comments before it on the line, which are white space within the
+    /// directive (§3.2). The token ends with that word, so a comment or
+    /// another directive after it is read on its own. Where the line has no
+    /// word, the token is the name of the directive alone.
+    fn net_type_operand(&mut self) {
+        let name = self.pos;
+        loop {
+            match self.bytes.get(self.pos) {
+                Some(b'\n') | None => break,
+                Some(byte) if byte.is_ascii_whitespace() => self.pos += 1,
+                Some(b'/') if self.peek_at(1) == Some(b'*') => {
+                    let comment = &self.source[self.pos + 2..];
+                    match comment.find("*/") {
+                        Some(len) if !comment[..len].contains('\n') => self.pos += len + 4,
+                        _ => break,
+                    }
+                }
+                Some(_) => break,
+            }
+        }
+        let word = self.pos;
+        while matches!(self.bytes.get(self.pos), Some(&byte) if is_ident_char(byte)) {
+            self.pos += 1;
+        }
+        if self.pos == word {
+            self.pos = name;
         }
     }
 
@@ -636,7 +670,6 @@ fn is_directive(name: &str) -> bool {
             | "elsif"
             | "undef"
             | "timescale"
-            | "default_nettype"
             | "line"
             | "pragma"
             | "begin_keywords"

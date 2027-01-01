@@ -38,6 +38,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §6.5, §13.7, §23.8.1, §23.3.2 | done |
 | §3.12.1 | done |
 | §6.6.7 | partial |
+| §6.10 | partial |
 | §6.18, §8.27 | done |
 | §23.7, §6.20.5 | not started |
 | §26.3–§26.6 | done |
@@ -214,6 +215,77 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_net_of_a_nettype_takes_one_delay_and_no_packed_dimension`
 - `tests/name_resolution.rs::the_resolution_function_of_a_nettype_is_a_declared_function`
 - `tests/name_resolution.rs::a_component_of_a_virtual_interface_does_not_drive_a_nettype_net`
+
+### §6.10
+
+**Rules**
+
+- An identifier used in the port connections of an instance, in the terminals of a primitive instance or on the left of a continuous assignment, which nothing declares before it in the scope or in an enclosing one, declares an implicit net of that name (IEEE 1800 §6.10; IEEE 1364-2005 §4.5): in a connection by position and by name, to an input, an output or an `inout` port, in a terminal of a gate or of a primitive, and on the left of a continuous assignment, a simple name within a concatenation or a streaming concatenation (§11.4.14.3) included.
+- A connection and a terminal declare a net for each simple name their expression uses: an operand, an argument of a function, an element of a concatenation, of a replication, of a stream or of an assignment pattern, the operand of a cast and the index of a select of a value, and for each name of an event or a sequence that a static checker instance connects. A variable a pattern binds (§12.6) is none of them, and neither is an argument a call binds: the iterator of an array method with a `with` clause (§7.12) and the variables `randomize` names (§18.11, §18.12).
+- Names in pattern constants (§12.6) and the bounds of a cycle delay or a sequence repetition (§16.9) declare no implicit nets. In `x [*n]` only the operand `x` can declare a net.
+- The implicit net is a scalar, so a name that is selected declares none, and neither does a name within a constant: a repeat count, the bounds or the width of a part-select, a size of a cast or of a stream, the index of an instance array, of a loop generate or of an array of interfaces (§23.6, §27.4), and an index on the left of a continuous assignment (§10.3.1). A `with` range of a stream selects too (§11.4.14.4). Icarus Verilog 13.0 and Verilator 5.054 refuse `x[0]`, `y[x:0]` and `{x{1'b1}}` in a connection, and the resolver reports `x`.
+- A hierarchical name, a system name, a `.name` connection, a `.*`, a procedural assignment, a procedural continuous assignment, a checker instance in procedural code (§17.3) and an instantiation of a `bind` directive (§23.11) declare none.
+- The net is declared in the scope the identifier is written in, a generate block, a single item of a conditional or of a loop, the body of a loop generate and the body of a checker included, where a hierarchical name reaches it (§23.6); from outside that scope the name declares nothing there, and a block and the module around it each declare their own net of one name.
+- The net is declared where its identifier stands, in source order: a use in one of the three positions before another makes the two one net, and a use elsewhere before the position that declares it is a use before its declaration (§6.5). A declaration of the name written later in the same scope does not stand in the way of the report of the earlier use; one written later in an enclosing scope is no previous declaration, so the block declares its own net: `if (1) begin : g assign x = 1; end wire x;` has `g.x` and `x`, and so it has where the later declaration is one that a use otherwise finds before it: a parameter, an enumeration name, an event, a genvar, an instance, a generate block, a named block, a task, a function or a type.
+- An interface port connects to an instance of its interface and to no net (§25.3), so a connection in a block names an interface instance that an enclosing scope declares later: `if (1) begin : g leaf u(i); end ibus i();` connects `i`, as Verilator 5.054 reads it.
+- The search continues past later enclosing declarations. Given `localparam x = 0;` in `$unit` and `if (1) begin : g leaf u(x); end localparam x = 1;` in `top`, the argument binds to `$unit::x`. A leaf displaying its input prints `0` in Icarus Verilog 13.0 and `1` in Verilator 5.054. When the search finds no previous declaration, a later enclosing name cannot override `default_nettype none` or suppress an error for a later import.
+- An explicit import that follows the use in the same scope would bring in a name the net has taken, which is illegal (§26.3): `leaf u(x); import p::x;` declares no net, and the use is reported. One that follows in an enclosing scope is no previous declaration, and the block declares its own net.
+- An identifier that a declaration before it names already, in the scope or in an enclosing one, or that an import brings in, names that declaration and declares no net, and a name two wildcard imports export stays ambiguous (§26.3); an implicit net does not hide a module of the same name (§3.13).
+- While `default_nettype none` is in effect, from the directive to the next `default_nettype` or `resetall` (IEEE 1364-2005 clause 19), no net is declared, and the identifier is reported where it stands. The files read together are one compilation unit, so a directive reaches the files after its own, in the order they are given. A comment in the directive is white space, and the directive ends with its net type, so another directive after it on the line is read as well. One that names no net type changes nothing.
+
+**What is not resolved**
+
+- The net type `default_nettype` names is not kept: an implicit net is a net of no recorded type, as a declared one is here, and a `default_nettype` naming no net type is not reported.
+- The instantiation of a `bind` directive declares no implicit net in its target (§23.11); Verilator 5.054 declares it in the scope the directive is written in, which §23.11 does not read, so that form has no agreeing reference.
+- The index of a name that the scopes do not find, before the last name of a hierarchical name in a connection, `.p(a.b[x].c)`, is read as that of an instance array, and declares no net.
+- A name other than that of a net or a variable that the scope of the use itself declares later is read there and declares no net: a parameter, an enumeration name or an event, `leaf u(x); localparam x = 1;`, which Icarus Verilog 13.0 and Verilator 5.054 accept; a genvar, which is then reported as one outside its loop (§27.4), as Verilator 5.054 reports it; and an instance, a generate block, a named block, a task, a function or a type, `assign x = 1; leaf x(a);`, which Icarus Verilog 13.0 accepts and Verilator 5.054 refuses, except for the instance of a gate.
+- An interface instance that an enclosing scope declares later is read in a connection to a port that is no interface port as well, `if (1) begin : g leaf u(i); end ibus i();` with `input p` for the port, where Icarus Verilog 13.0 declares a net and Verilator 5.054 refuses the connection.
+- An `alias` statement declares no implicit net: an undeclared name in one, `alias a = x;`, is reported, where §10.11 declares a net by the rules of a connection. Verilator 5.054 refuses it and Icarus Verilog 13.0 reads no `alias`.
+- No reference supports a checker declared in a package or an event that a checker instance connects, so those rest on the standard alone, with no differential test. Icarus Verilog 13.0 stops with a failed assertion on an index that is not declared, `.p(h[x].y)`, which has no differential test either; Verilator 5.054 refuses it.
+- A name in the `with` clause of an array method within a connection, `.p(q.sum with (item + x))`, declares no net and is reported.
+- Icarus Verilog 13.0 and Verilator 5.054 disagree on where the net stands: Verilator 5.054 declares it in the module, reads it from outside the generate block that writes it and refuses `g.x` and `g[0].x`, where Icarus Verilog 13.0 reads `g.x` and refuses the name from outside the block. `implicit_nets_where_the_references_disagree_follow_the_standard` in `tests/name_resolution_differential.rs` holds each to its verdict, as it does the uses before the declaring position, which Verilator 5.054 accepts, and the index of a select and the operand of a cast in a connection, for which Verilator 5.054 declares a net and Icarus Verilog 13.0 none. It holds a name the module declares after the block too, which Verilator 5.054 reads in the block, and an explicit import after the use in the same scope, which both accept and the resolver reports.
+- Icarus Verilog 13.0 and Verilator 5.054 disagree on the files `default_nettype` reaches: Icarus Verilog 13.0 carries it to the files after its own, as the resolver does, and Verilator 5.054 starts each file with `wire`. `default_nettype_none_reaches_the_files_after_it_as_icarus_reads_it` holds each to its verdict.
+- Elaboration declares an implicit net only for a name that is the whole connection, terminal or left side, and reports one within a concatenation or any other expression. It reads a name of a generate block that the module declares later as that declaration.
+
+**Read by**
+
+- `declare_implicit_nets`
+- `implicit_net_rules`
+- `names_used_in`
+- `named_by_scopes`
+- `names_interface`
+- `assigned_net_names`
+- `scalars_streamed`
+- `value_selects`
+- `arguments_are_bound`
+- `lookup_with_net_scope`
+- `lookup_at`
+- `implicit_net`
+- `implicit_nets_permitted`
+- `declared_before`
+- `miss`
+
+**Tests**
+
+- `tests/name_resolution.rs::an_undeclared_name_in_an_implicit_net_position_declares_a_net`
+- `tests/name_resolution.rs::an_undeclared_name_within_an_expression_of_a_connection_declares_a_net`
+- `tests/name_resolution.rs::a_name_in_a_connection_that_no_scalar_net_can_be_declares_none`
+- `tests/name_resolution.rs::constants_in_a_connection_declare_no_implicit_net`
+- `tests/name_resolution.rs::an_argument_a_call_binds_declares_no_implicit_net`
+- `tests/name_resolution.rs::a_hierarchy_index_in_a_connection_declares_no_implicit_net`
+- `tests/name_resolution.rs::an_implicit_net_is_declared_in_the_scope_it_is_written_in`
+- `tests/name_resolution.rs::an_implicit_net_is_declared_where_its_name_stands`
+- `tests/name_resolution.rs::an_import_after_an_implicit_net_position_is_reported_once`
+- `tests/name_resolution.rs::an_implicit_net_hides_a_later_declaration_of_an_enclosing_scope`
+- `tests/name_resolution.rs::an_interface_instance_declared_later_connects_to_an_instance_of_a_block`
+- `tests/name_resolution.rs::an_implicit_net_is_declared_where_nothing_declares_the_name`
+- `tests/name_resolution.rs::default_nettype_none_forbids_an_implicit_net`
+- `tests/name_resolution.rs::default_nettype_is_read_past_its_comments`
+- `tests/name_resolution.rs::default_nettype_reaches_the_files_after_it`
+- `tests/name_resolution.rs::a_procedural_checker_instance_declares_no_implicit_net`
+- `tests/name_resolution.rs::an_implicit_net_is_declared_in_the_body_of_a_checker`
+- `tests/name_resolution.rs::no_implicit_net_is_declared_outside_the_three_positions`
+- `tests/name_resolution.rs::an_implicit_net_in_verilog_2005_declares_a_net`
 
 ### §6.18, §8.27
 
@@ -639,8 +711,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - For each remaining named port, `.*` looks up its external name in the caller, where an input with a default keeps its default if the caller has no name of it (§23.3.2.4).
 - Named parameter overrides bind to the declared parameter.
 - A named override of a type parameter checks the type name and resolves its dimension expressions in the caller.
-- A non-ANSI header name backed by a variable with an ordinary named type requires a direction declaration.
+- Each non-ANSI port reference must name a port declared in the body (§23.2.2.1), including a selected port and each port in a concatenation or renamed port. Select indices use ordinary lookup. An internal variable or net, including an implicit net (§6.10), leaves the header reference unresolved. A body declaration of an interface port supplies the port without a direction.
 - A parameter port list makes body parameters local (§6.20.4).
+- A simple name nothing declares that the expression of a port connection uses declares an implicit net in the instantiating scope, by position and by name (§6.10); the name of a `.name` connection or of a `.*` that nothing declares is reported.
 
 **What is not resolved**
 
@@ -653,11 +726,12 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - The resolver follows the standard and reports nothing, where it reports a port with no default and a `.name` connection whose name is missing, the default written or not.
 - Only a declaration in the port list gives a default: an initializer on a non-ANSI port declaration in the body is not one (A.2.1.2), and the `.*` miss on that port is reported.
 - A third that differs, a repeated `.*`, is settled by the standard and recorded with the wildcard connection probes below.
-- A header name with no port declaration in the body is not a port.
 
 **Read by**
 
 - `index_ports`
+- `walk_non_ansi_port`
+- `is_port_declaration`
 - `check_connections`
 - `matched`
 - `no_port`
@@ -678,6 +752,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_repeated_port_connection_is_reported_at_the_second_name_in_each_instance`
 - `tests/name_resolution.rs::a_wildcard_port_connection_is_written_at_most_once_in_each_instance`
 - `tests/name_resolution.rs::a_header_name_needs_a_port_declaration`
+- `tests/name_resolution.rs::a_body_net_cannot_supply_a_non_ansi_port_direction`
 - `tests/name_resolution.rs::a_non_ansi_interface_port_is_an_interface_port_not_an_instance`
 - `tests/name_resolution.rs::a_value_is_not_a_type_parameter_actual`
 - `tests/name_resolution.rs::names_in_type_parameter_dimensions_are_value_references`
@@ -2340,27 +2415,27 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - Verilog-2005 input uses Verilog-2005 keywords.
 - A non-ANSI output direction declaration and a separate net or variable declaration bind to the same port.
+- An undeclared identifier in a port connection, in a primitive terminal or on the left of a continuous assignment declares an implicit net, and `default_nettype none` forbids one (IEEE 1364-2005 §4.5, clause 19), as in IEEE 1800 (the §6.10 row).
 
 **What is not resolved**
 
-- Implicit net declarations and `default_nettype` are not applied.
-- An undeclared simple left-hand name in a continuous assignment reports the implicit-net limitation at that name.
+- The net type an implicit net takes from `default_nettype` is not kept (§6.10).
 
 **Read by**
 
 - `resolve`
 - `declare_port`
-- `walk_net_assignment`
+- `declare_implicit_nets`
 
 **Tests**
 
 - `tests/name_resolution.rs::verilog_2005_is_read_with_its_own_keywords`
 - `tests/name_resolution.rs::a_non_ansi_output_can_have_a_separate_net_or_variable_declaration`
-- `tests/name_resolution.rs::an_implicit_net_in_a_continuous_assignment_reports_the_limitation_at_the_lvalue`
+- `tests/name_resolution.rs::an_implicit_net_in_verilog_2005_declares_a_net`
 
 ## Totals
 
-36 rows: 16 done, 19 partial, 1 not started.
+37 rows: 16 done, 20 partial, 1 not started.
 
 ## Pattern variable probes against the pinned simulators
 

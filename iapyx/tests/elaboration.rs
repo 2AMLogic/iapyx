@@ -2045,6 +2045,46 @@ fn timescale_and_default_nettype_apply_from_where_they_stand() {
 }
 
 #[test]
+fn a_comment_before_the_net_type_is_within_the_directive() {
+    let found = plain(concat!(
+        "`default_nettype /* strict */ none\n",
+        "module a; assign x = 1; endmodule\n",
+        "`default_nettype/**/tri// back\n",
+        "module b; assign y = 1; endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:2:18: `x` is not declared, and `default_nettype none` forbids an implicit net"]
+    );
+    assert_eq!(
+        found.design.object(object(&found, "b.y")).kind,
+        ObjKind::Net(NetType::Tri)
+    );
+}
+
+/// The directive ends with its net type, so a line comment after it that
+/// holds a `/*` hides no directive of the next line, and another directive
+/// on its own line is read as well.
+#[test]
+fn a_directive_after_the_net_type_is_read() {
+    let found = plain(concat!(
+        "`default_nettype /*a*/ wire // /*\n",
+        "`default_nettype none\n",
+        "// */\n",
+        "module top; assign x = 1; endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:4:20: `x` is not declared, and `default_nettype none` forbids an implicit net"]
+    );
+    let found = plain(concat!(
+        "`default_nettype /*a*/ none `resetall\n",
+        "module top; assign x = 1; endmodule\n",
+    ));
+    assert_eq!(problems(&found, Severity::Error), [""; 0]);
+}
+
+#[test]
 fn default_nettype_starts_at_wire_in_each_compilation_unit() {
     let found = elaborate(
         vec![

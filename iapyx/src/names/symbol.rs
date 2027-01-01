@@ -373,6 +373,12 @@ pub enum SymbolKind {
 }
 
 impl SymbolKind {
+    /// A declaration that can supply the internal name of a non-ANSI
+    /// header port (IEEE 1800 §23.2.2.1).
+    pub(super) fn is_port_declaration(&self) -> bool {
+        matches!(self, Self::Port { .. } | Self::InterfacePort { .. })
+    }
+
     /// Whether the symbol is a value: a net, a variable, a port or a
     /// parameter, which a `.` takes into its type's members.
     pub fn is_value(&self) -> bool {
