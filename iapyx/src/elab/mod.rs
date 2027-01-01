@@ -2468,10 +2468,6 @@ impl Elaborator<'_> {
             Item::Typedef(decl) if decl.is_forward() => {
                 (Section::AggregateTypes, "a forward typedef")
             }
-            Item::Typedef(decl) if decl.dimensions().next().is_some() => (
-                Section::AggregateTypes,
-                "a typedef of an unpacked array type",
-            ),
             Item::Typedef(_) => (Section::AggregateTypes, "a typedef"),
             Item::Import(_) => (Section::Packages, "an import declaration"),
             Item::Export(_) => (Section::Packages, "an export declaration"),
