@@ -2083,9 +2083,10 @@ fn import_parts(item: &SyntaxNode) -> (Option<String>, Option<String>, bool) {
 }
 
 /// The simple names the left of a continuous assignment assigns to: the
-/// name `written` is, and each one among the operands of a concatenation
-/// (IEEE 1800 §6.10). The index of a select is a constant there (§10.3.1),
-/// which no net is.
+/// name `written` is, and each one among the operands of a concatenation or
+/// of a streaming concatenation (IEEE 1800 §6.10, §11.4.14.3). The index of a
+/// select and the slice size of a stream are constants there (§10.3.1,
+/// §11.4.14.2), which no net is.
 fn assigned_net_names(written: &SyntaxNode, names: &mut Vec<SyntaxNode>) {
     match ast::expr_kind(written.clone()) {
         Some(ast::ExprKind::Path(path)) => names.push(path.syntax().clone()),
@@ -2094,8 +2095,27 @@ fn assigned_net_names(written: &SyntaxNode, names: &mut Vec<SyntaxNode>) {
                 assigned_net_names(&operand, names);
             }
         }
+        Some(ast::ExprKind::Streaming(stream)) => {
+            for streamed in scalars_streamed(&stream) {
+                assigned_net_names(&streamed, names);
+            }
+        }
         _ => {}
     }
+}
+
+/// The expressions of `stream` that a scalar may be: a `with` range selects
+/// from an array (IEEE 1800 §11.4.14.4), which no implicit net is.
+fn scalars_streamed(stream: &ast::StreamConcat) -> Vec<SyntaxNode> {
+    let mut streamed: Vec<SyntaxNode> = Vec::new();
+    for node in stream.expressions() {
+        if node.kind() == WITH_CLAUSE {
+            streamed.pop();
+        } else {
+            streamed.push(node);
+        }
+    }
+    streamed
 }
 
 /// Where a file starts to permit or to forbid an implicit net (IEEE 1800
@@ -13835,7 +13855,9 @@ impl Builder {
                             .flat_map(|connection| connected(&connection))
                         {
                             for (read_in, name) in self.names_used_in(scope, file, written, rules) {
-                                self.implicit_net(scope, read_in, file, name, &permitted[file]);
+                                if !self.names_interface(read_in, file, &name, rules) {
+                                    self.implicit_net(scope, read_in, file, name, &permitted[file]);
+                                }
                             }
                         }
                         continue;
@@ -13975,6 +13997,23 @@ impl Builder {
             });
         }
         named
+    }
+
+    /// Whether `path` names an instance of an interface or an interface port.
+    /// An interface port connects to one and to no net (§25.3), so a
+    /// connection names the instance though an enclosing scope declares it
+    /// later.
+    fn names_interface(
+        &self,
+        scope: ScopeId,
+        file: FileId,
+        path: &SyntaxNode,
+        rules: &ImplicitNetRules,
+    ) -> bool {
+        self.named_by_scopes(scope, file, &path::parse(path), rules)
+            .last()
+            .and_then(|symbol| rules.bodies.get(symbol))
+            .is_some_and(|&body| self.scopes[body].kind == ScopeKind::Interface)
     }
 
     /// The selects of `path` that index a value, whose index an implicit net
@@ -14124,6 +14163,7 @@ impl Builder {
                 ),
                 ASSIGN_PATTERN => same(ast::AssignPattern::from_syntax(node).values().collect()),
                 TAGGED_EXPR => same(node.children().skip(1).collect()),
+                STREAM_CONCAT => same(scalars_streamed(&ast::StreamConcat::from_syntax(node))),
                 CONDITIONAL_EXPR | MATCHES_EXPR | COND_PREDICATE => self
                     .scoped_children(scope, file, &node)
                     .filter_map(|step| match step {
@@ -14131,7 +14171,7 @@ impl Builder {
                         Step::Bind(..) => None,
                     })
                     .collect(),
-                DATA_TYPE | SLICE_SIZE | WITH_CLAUSE | ATTRIBUTE | CYCLE_DELAY => Vec::new(),
+                DATA_TYPE | WITH_CLAUSE | ATTRIBUTE | CYCLE_DELAY => Vec::new(),
                 _ => same(node.children().collect()),
             };
             pending.extend(parts.into_iter().rev());
@@ -14140,10 +14180,11 @@ impl Builder {
     }
 
     /// Whether nothing declares `name` before `used`, read in `read_in`, as
-    /// an implicit net of `scope` needs (§6.10). The forward lookup of a
-    /// parameter, of an enumeration name, of an event or of a genvar finds
-    /// one that an enclosing scope declares later, which is no previous
-    /// declaration, so the search goes on outside that scope.
+    /// an implicit net of `scope` needs (§6.10). The lookup finds a name other
+    /// than that of a net or a variable before it is declared, an instance, a
+    /// block, a subroutine, a type and a parameter among them. One that an
+    /// enclosing scope declares later is no previous declaration, so the
+    /// search goes on outside that scope.
     fn undeclared_before(
         &self,
         scope: ScopeId,
@@ -14154,21 +14195,13 @@ impl Builder {
         let mut from = Some(read_in);
         while let Some(start) = from {
             let symbol = match lookup(&self.tables(), start, name, used) {
-                Err(Miss::NotFound) => return true,
-                Err(Miss::DeclaredLater(symbol)) => return self.symbols[symbol].scope != scope,
+                Err(Miss::NotFound | Miss::DeclaredLater(_)) => return true,
                 Err(Miss::Ambiguous(_)) => return false,
                 Ok((symbol, _)) => symbol,
             };
             let found = &self.symbols[symbol];
             let (file, declaration) = found.declared_from();
-            let later = matches!(
-                found.kind,
-                SymbolKind::Param { .. }
-                    | SymbolKind::Specparam
-                    | SymbolKind::EnumLiteral
-                    | SymbolKind::Event
-                    | SymbolKind::Genvar
-            ) && used.is_some_and(|used| !used.follows(file, declaration));
+            let later = used.is_some_and(|used| !used.follows(file, declaration));
             let encloses =
                 std::iter::successors(self.scopes[scope].parent, |&id| self.scopes[id].parent)
                     .any(|id| id == found.scope);
@@ -14184,8 +14217,10 @@ impl Builder {
     /// net of `scope` where nothing declares it before its use and
     /// `permitted`, the `default_nettype` history of the file, lets one be.
     /// A declaration that follows in an enclosing scope is not a previous
-    /// one, so the net hides it in `scope`; one that follows in `scope`
-    /// itself is the name used before its declaration (§6.5).
+    /// one, so the net hides it in `scope`. One that follows in `scope`
+    /// itself is the name used before its declaration (§6.5), and an import
+    /// that does is one the net makes illegal (§26.3): no net is declared and
+    /// the walk of the references reports the use, once.
     fn implicit_net(
         &mut self,
         scope: ScopeId,
@@ -14202,8 +14237,19 @@ impl Builder {
             return;
         }
         let used = self.used(file, &path);
-        let undeclared = self.undeclared_before(scope, read_in, &name.text, used);
-        if !undeclared {
+        if !self.undeclared_before(scope, read_in, &name.text, used) {
+            return;
+        }
+        if let Some(&follows) = self.scopes[scope].symbols.get(&name.text) {
+            // That walk reads a later declaration of an enclosing scope, such
+            // as a parameter, past the one of `scope`, and reports nothing.
+            let imported = self.scopes[scope]
+                .explicit_import_sites
+                .contains_key(&name.text);
+            if !imported && lookup(&self.tables(), read_in, &name.text, used).is_ok() {
+                let message = self.used_before(follows, file);
+                self.error(file, path.text_range(), message);
+            }
             return;
         }
         let at = path.text_range().start;

@@ -16677,6 +16677,34 @@ fn an_undeclared_name_in_an_implicit_net_position_declares_a_net() {
         ["u", "x", "y"]
     );
 
+    // So is one within a streaming concatenation on the left (§11.4.14.3),
+    // nested or not; a selected one is not, nor is its slice size.
+    for (left, nets, reported) in [
+        ("{<<{x, y}}", &["x", "y"][..], &[][..]),
+        ("{<<2{x, y}}", &["x", "y"], &[]),
+        ("{<<{{x, y}, z}}", &["x", "y", "z"], &[]),
+        ("{<<{{>>{x, y}}, z}}", &["x", "y", "z"], &[]),
+        ("{<<{x[0], y}}", &["y"], &["`x` is not declared"]),
+        ("{<<{x with [0], y}}", &["y"], &["`x` is not declared"]),
+        ("{<<x{y}}", &["y"], &["`x` is not declared"]),
+    ] {
+        let design = resolve(&format!(
+            "module top; wire [3:0] a; assign {left} = a; endmodule\n"
+        ));
+        if reported.is_empty() {
+            clean(&design);
+        } else {
+            one_error(&design, reported);
+        }
+        let declared = design
+            .symbols_of(body(&design, "top"))
+            .keys()
+            .map(String::as_str)
+            .filter(|&name| name != "a")
+            .collect::<Vec<_>>();
+        assert_eq!(declared, nets, "{left}");
+    }
+
     // Two assignments to one undeclared name declare one net, and a module
     // of the same name does not stand in the way (§3.13).
     let design = resolve(concat!(
@@ -16785,6 +16813,8 @@ fn a_name_in_a_connection_that_no_scalar_net_can_be_declares_none() {
         ("{x{1'b1}}", 14),
         ("a[x:0]", 15),
         ("a[0 +: x]", 20),
+        ("{<<{x with [0]}}", 17),
+        ("{<<x{a}}", 16),
         ("x(a)", 13),
         ("x.y", 13),
     ] {
@@ -17068,13 +17098,72 @@ fn an_implicit_net_is_declared_where_its_name_stands() {
             .collect::<Vec<_>>(),
         ["x"]
     );
+    // So it does where the module declares the name later as well.
+    let design = resolve(concat!(
+        "module leaf(input p); endmodule\n",
+        "module top;\n",
+        "  if (1) begin : g leaf u(x); wire x; end\n",
+        "  localparam x = 1;\n",
+        "endmodule\n",
+    ));
+    reports(
+        &design,
+        &["t.sv:3:27: error: `x` is used before its declaration: the net is declared at 3:36"],
+    );
+}
+
+/// An explicit import that follows the use in the same scope would bring
+/// in a name the net has taken, which is illegal (§26.3): the use is
+/// reported, once, and no net is declared. An import that follows in an
+/// enclosing scope is no previous declaration, so the block has its net.
+#[test]
+fn an_import_after_an_implicit_net_position_is_reported_once() {
+    for item in ["leaf u(x);", "leaf u(.p(~x));", "assign x = 1;"] {
+        let column = item.find('x').unwrap() + 1;
+        for (program, line) in [
+            (format!("{item} import pk::x;"), 4),
+            (format!("if (1) begin : g\n{item} import pk::x; end"), 5),
+        ] {
+            let design = resolve(&format!(
+                concat!(
+                    "package pk; logic x; endpackage\n",
+                    "module leaf(input p); endmodule\n",
+                    "module top;\n{}\nendmodule\n",
+                ),
+                program
+            ));
+            one_error(
+                &design,
+                &[&format!("t.sv:{line}:{column}: error: `x` is not declared")],
+            );
+        }
+        let design = resolve(&format!(
+            concat!(
+                "package pk; logic x; endpackage\n",
+                "module leaf(input p); endmodule\n",
+                "module top; if (1) begin : g {} end import pk::x;",
+                " initial $display(x, g.x); endmodule\n",
+            ),
+            item
+        ));
+        clean(&design);
+        let Target::Symbol(of_block) = target(&design, "g.x") else {
+            panic!("`g.x` names the net of the block");
+        };
+        assert_eq!(design.symbol(of_block).kind, SymbolKind::Net);
+        assert_ne!(
+            Some(of_block),
+            design.lookup(body(&design, "top"), "x"),
+            "{item}"
+        );
+    }
 }
 
 /// A declaration that follows in an enclosing scope is not a previous one,
 /// so the use in a generate block declares a net of the block (§6.10),
-/// which hides the later declaration there. That holds for a parameter and
-/// an enumeration name too, which a use otherwise finds before they are
-/// declared.
+/// which hides the later declaration there. That holds for each kind of
+/// name a use otherwise finds before it is declared too: a parameter, an
+/// enumeration name, an instance, a block, a subroutine and a type.
 #[test]
 fn an_implicit_net_hides_a_later_declaration_of_an_enclosing_scope() {
     for (block, declaration) in [
@@ -17120,6 +17209,50 @@ fn an_implicit_net_hides_a_later_declaration_of_an_enclosing_scope() {
         assert_eq!(target(&design, "g.x"), Target::Symbol(of_block));
     }
 
+    for declaration in [
+        "leaf x(1'b1);",
+        "buf x(w, 1'b1);",
+        "if (1) begin : x end",
+        "for (genvar i = 0; i < 2; i = i + 1) begin : x end",
+        "initial begin : x end",
+        "function x(input a); return a; endfunction",
+        "task x; endtask",
+        "typedef logic x;",
+        "class x; endclass",
+        "covergroup x; endgroup",
+        "let x = 1;",
+        "event x;",
+        "genvar x;",
+        "ibus x();",
+    ] {
+        let design = resolve(&format!(
+            concat!(
+                "interface ibus; endinterface\n",
+                "module leaf(input p); endmodule\n",
+                "module top;\n",
+                "  if (1) begin : g assign x = 1; initial $display(x); end\n",
+                "  {}\n",
+                "  initial $display(g.x);\n",
+                "endmodule\n",
+            ),
+            declaration
+        ));
+        clean(&design);
+        let Target::Symbol(of_block) = target(&design, "g.x") else {
+            panic!("{declaration}: `g.x` names the net of the block");
+        };
+        assert_eq!(design.symbol(of_block).kind, SymbolKind::Net);
+        let of_module = design.symbols_of(body(&design, "top"))["x"];
+        assert_ne!(of_block, of_module, "{declaration}");
+        let uses: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == "x")
+            .map(|reference| reference.target)
+            .collect();
+        assert_eq!(uses, [Some(Target::Symbol(of_block)); 2], "{declaration}");
+    }
+
     // A previous declaration further out is one the scope can reference, so
     // the block declares no net.
     let design = resolve(concat!(
@@ -17133,6 +17266,33 @@ fn an_implicit_net_hides_a_later_declaration_of_an_enclosing_scope() {
         .iter()
         .filter(|scope| scope.name.as_deref() == Some("g"))
         .all(|scope| !scope.symbols.contains_key("x")));
+}
+
+/// An interface port connects to an instance of its interface and to no net
+/// (§25.3), so a connection in a generate block names an instance, or an
+/// element of an array of them, that the module declares later.
+#[test]
+fn an_interface_instance_declared_later_connects_to_an_instance_of_a_block() {
+    for (connection, instance) in [
+        ("i", "ibus i();"),
+        (".b(i)", "ibus i();"),
+        ("i[0]", "ibus i[2]();"),
+    ] {
+        let design = resolve(&format!(
+            concat!(
+                "interface ibus; logic d; endinterface\n",
+                "module leaf(ibus b); endmodule\n",
+                "module top; if (1) begin : g leaf u({}); end {} endmodule\n",
+            ),
+            connection, instance
+        ));
+        clean(&design);
+        assert!(design
+            .scopes()
+            .iter()
+            .filter(|scope| scope.name.as_deref() == Some("g"))
+            .all(|scope| !scope.symbols.contains_key("i")));
+    }
 }
 
 /// An implicit net is declared where nothing declares the name: a net or
