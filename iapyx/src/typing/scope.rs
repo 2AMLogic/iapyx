@@ -113,6 +113,18 @@ impl Binding {
     }
 }
 
+/// What `index` of the iterator of an array method gives (IEEE 1800-2017
+/// §7.12.4).
+#[derive(Clone, Debug, PartialEq)]
+pub struct IteratorIndex {
+    /// The index of the element in the first dimension of the array, in the
+    /// type that dimension is indexed by. `None` for the wildcard index type
+    /// `*`, whose keys have no one type.
+    pub binding: Option<Binding>,
+    /// How many unpacked dimensions the array has.
+    pub dimensions: usize,
+}
+
 /// How a name in the declaring scope may be used by a constant function.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ConstantName {
@@ -295,6 +307,13 @@ pub trait Resolver {
         false
     }
 
+    /// The index of the element `name` stands for, where it is the iterator
+    /// of an array method whose `with` clause is being read (IEEE 1800-2017
+    /// §7.12.4). `None` for every other name.
+    fn iterator_index(&self, _name: &str) -> Option<&IteratorIndex> {
+        None
+    }
+
     /// Whether the local name is declared as a net, which no procedural
     /// write or iterator argument can drive.
     fn is_net(&self, _name: &str) -> bool {
@@ -433,6 +452,161 @@ impl Resolver for FunctionBindings<'_> {
             self.module
                 .declaring_scope_of(function)
                 .unwrap_or(self.module),
+        )
+    }
+}
+
+/// Names an expression declares for a part of itself, in the order bound: the
+/// variables of the patterns of a predicate (IEEE 1800-2017 §12.6.3), each
+/// with its value where its pattern matched a constant, or the iterator of an
+/// array method (§7.12).
+#[derive(Default)]
+pub(super) struct LocalNames(Vec<LocalName>);
+
+struct LocalName {
+    name: String,
+    binding: Binding,
+    /// What `index` of the name gives, for an iterator alone.
+    index: Option<IteratorIndex>,
+}
+
+impl LocalNames {
+    /// The iterator `name` of an array method, which stands for an element.
+    pub(super) fn iterator(name: &str, element: Binding, index: IteratorIndex) -> Self {
+        Self(vec![LocalName {
+            name: identifier_key(name).to_owned(),
+            binding: element,
+            index: Some(index),
+        }])
+    }
+
+    pub(super) fn bind(&mut self, name: &str, ty: DataType, value: Option<Value>) {
+        self.0.push(LocalName {
+            name: identifier_key(name).to_owned(),
+            binding: Binding::Value { ty, value },
+            index: None,
+        });
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// [`LocalNames`] above the scope of the expression they stand in.
+pub(super) struct LocalScope<'a> {
+    pub(super) parent: &'a dyn Resolver,
+    pub(super) names: &'a LocalNames,
+    /// A constant expression sees the names and their types, and no value.
+    pub(super) values: bool,
+}
+
+impl LocalScope<'_> {
+    /// The latest binding of a name: a later one shadows an earlier one.
+    fn local(&self, name: &str) -> Option<&LocalName> {
+        let key = identifier_key(name);
+        self.names.0.iter().rev().find(|local| local.name == key)
+    }
+}
+
+impl Resolver for LocalScope<'_> {
+    fn lookup(&self, path: &[&str]) -> Option<Binding> {
+        let (name, rest) = path.split_first()?;
+        let Some(local) = self.local(name) else {
+            return self.parent.lookup(path);
+        };
+        if !rest.is_empty() {
+            return None;
+        }
+        if self.values {
+            Some(local.binding.clone())
+        } else {
+            local.binding.ty().cloned().map(Binding::variable)
+        }
+    }
+
+    fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
+        match path.first().and_then(|name| self.local(name)) {
+            Some(_) => self.lookup(path),
+            None => self.parent.lookup_type(path),
+        }
+    }
+
+    fn enclosing(&self) -> Option<&dyn Resolver> {
+        Some(self.parent)
+    }
+
+    fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
+        match self.local(name) {
+            Some(_) => None,
+            None => self.parent.reference_error(name, at),
+        }
+    }
+
+    fn constant_name(&self, name: &str) -> ConstantName {
+        match self.local(name) {
+            // A skipped operand is checked from inside the projection,
+            // after the reduction has bound the current element.
+            Some(local)
+                if self.values && local.index.is_some() && local.binding.value().is_some() =>
+            {
+                ConstantName::ConstantOrType
+            }
+            Some(_) => ConstantName::Variable,
+            None => self.parent.constant_name(name),
+        }
+    }
+
+    fn non_value_error(&self, name: &str) -> Option<String> {
+        match self.local(name) {
+            Some(_) => None,
+            None => self.parent.non_value_error(name),
+        }
+    }
+
+    fn is_hierarchical_receiver(&self, name: &str) -> bool {
+        self.local(name).is_none() && self.parent.is_hierarchical_receiver(name)
+    }
+
+    fn function(&self, path: &[&str]) -> Option<FunctionDecl> {
+        match path.first().and_then(|name| self.local(name)) {
+            Some(_) => None,
+            None => self.parent.function(path),
+        }
+    }
+
+    fn is_const_variable(&self, name: &str) -> bool {
+        self.local(name).is_none() && self.parent.is_const_variable(name)
+    }
+
+    fn is_unvalued_local(&self, name: &str) -> bool {
+        match self.local(name) {
+            Some(local) => !self.values || local.binding.value().is_none(),
+            None => self.parent.is_unvalued_local(name),
+        }
+    }
+
+    fn iterator_index(&self, name: &str) -> Option<&IteratorIndex> {
+        match self.local(name) {
+            Some(local) => local.index.as_ref(),
+            None => self.parent.iterator_index(name),
+        }
+    }
+
+    fn is_net(&self, name: &str) -> bool {
+        self.local(name).is_none() && self.parent.is_net(name)
+    }
+
+    fn declaring_scope(&self) -> Option<&dyn Resolver> {
+        self.parent.declaring_scope()
+    }
+
+    /// A function the expression calls sees none of the names.
+    fn declaring_scope_of(&self, function: &FunctionDecl) -> Option<&dyn Resolver> {
+        Some(
+            self.parent
+                .declaring_scope_of(function)
+                .unwrap_or(self.parent),
         )
     }
 }

@@ -78,6 +78,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 | 1800-2017 | §7.5, §7.8, §7.10 | done |
 | 1800-2017 | §7.5, §7.8, §7.10 | partial |
 | 1800-2017 | §7.8, §7.9 | done |
+| 1800-2017 | §7.12.3, §7.12.4 | partial |
 | 1800-2017 | §10.9 | partial |
 | 1800-2017 | §20.7 | done |
 | 1800-2017 | §21.3.3 | done |
@@ -664,7 +665,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `select_of_value`
 - `check_expression_method`
 - `check_method_arguments`
-- `bare_method_statement`
+- `value_method_statement`
 - `no_such_method`
 - `string_result`
 - `string_written`
@@ -780,7 +781,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `incompatible_assignment`
 - `method_call`
 - `member_of_value`
-- `bare_method_statement`
+- `value_method_statement`
 - `enum_result`
 - `enum_member_names`
 - `enum_name_number`
@@ -1149,7 +1150,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `write_array`
 - `pop_operand`
 - `bare_array_write`
-- `bare_method_statement`
+- `value_method_statement`
 - `bare_write_target`
 - `no_arguments`
 
@@ -1258,7 +1259,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `wildcard_index`
 - `narrower_than_index`
 - `bare_array_write`
-- `bare_method_statement`
+- `value_method_statement`
 
 **Tests**
 
@@ -1294,6 +1295,60 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::methods_that_write_an_array_are_read_without_parentheses`
 - `tests/typing_differential.rs::methods_that_write_an_array_without_parentheses_match_verilator_at_runtime`
 - `tests/typing_sv.rs::a_method_that_gives_a_value_is_called_as_a_statement_without_its_parentheses`
+
+### 1800-2017 §7.12.3, §7.12.4
+
+**Rules**
+
+- The reduction methods `sum`, `product`, `and`, `or` and `xor` combine the elements of a fixed-size array, a dynamic array, a queue and an associative array into one value, with the operator each is named after, in a parameter initializer, a declaration range and a constant function;
+- each is called by its bare name, with empty parentheses, on a receiver in parentheses and with a `with` clause (Annex A.8.2);
+- the result has the type of the element, or, with a clause, the type of its expression, which is self-determined, so a sum of four-bit elements wraps at four bits and `a.sum with (int'(item))` keeps the carries;
+- an associative array gives each entry it stores once, in the order of the keys, and never the value of its `default`;
+- the iterator, `item` or the one identifier that is the argument, is a name of the `with` clause alone, hides a name of the scope there, and is an element of the first dimension, so a clause inside a clause reduces an array of arrays (§7.12);
+- `index` and `index(1)` of the iterator is the declared index of the element of a fixed-size array, the position in a dynamic array or a queue, each an `int`, and the key of an entry in the index type (§7.12.4), and the iterator of an array with the wildcard index type `*` has none, an error at `index` (§7.8.1);
+- the operation shall be defined for what it combines: an integral value for each, a real for `sum` and `product` alone (§11.4.8), and another type is an error at the method name, or at the expression of the clause;
+- an array that holds no element gives 0 in the type of the result, which the standard does not say and Verilator 5.054 gives too;
+- more arguments than the one iterator, an iterator that is no identifier and an argument without a `with` clause are errors where they are written, in a statement that runs and in one that does not;
+- the value may be done without in a constant function, `a.sum();` and `void'(a.sum());` (§13.4.1).
+
+**What is not done**
+
+- an iterator index in `a dimension after the first` of an array of several unpacked dimensions, `a pop of an element` through the iterator and `a key iterator that writes the iterator` ([#1439](https://github.com/2AMLogic/iapyx/issues/1439))
+
+**Implemented by**
+
+- `reduce`
+- `reduction_clause`
+- `projected`
+- `index_of_iterator`
+- `iterator_dimension`
+- `children_in_scope`
+- `visit_iterator`
+- `value_method_statement`
+
+**Tests**
+
+- `tests/typing_sv.rs::reductions_combine_the_elements_of_every_unpacked_array`
+- `tests/typing_sv.rs::a_reduction_has_the_type_of_the_element_or_of_its_with_clause`
+- `tests/typing_sv.rs::a_reduction_gives_the_width_of_a_declaration_of_an_elaborated_design`
+- `tests/typing_sv.rs::the_iterator_of_a_reduction_is_local_to_its_with_clause`
+- `tests/typing_sv.rs::a_mixed_inside_selector_evaluates_a_reduction_once`
+- `tests/typing_sv.rs::a_bare_reduction_before_a_select_is_checked_in_an_untaken_statement`
+- `tests/typing_sv.rs::a_with_clause_on_a_function_does_not_hide_argument_reads`
+- `tests/typing_sv.rs::a_reduction_can_project_a_conditional`
+- `tests/typing_sv.rs::a_reduction_in_a_later_enum_initializer_opens_its_own_scope`
+- `tests/typing_sv.rs::an_empty_reduction_checks_calls_without_running_the_projection`
+- `tests/typing_sv.rs::a_reduction_reads_a_dynamically_sized_stream_where_a_cast_gives_its_width`
+- `tests/typing_sv.rs::a_reduction_requires_a_dot_before_the_iterator_index`
+- `tests/typing_sv.rs::a_reduction_keeps_its_iterator_in_a_skipped_operand`
+- `tests/typing_sv.rs::a_reduction_reads_the_index_type_in_a_type_reference`
+- `tests/typing_sv.rs::reductions_of_unknown_bits_of_reals_of_structs_and_of_no_element`
+- `tests/typing_sv.rs::a_reduction_reports_what_breaks_a_rule_where_it_is_written`
+- `tests/typing_differential.rs::reductions_of_unpacked_arrays_match_verilator_at_runtime`
+- `tests/typing_differential.rs::verilator_parts_from_the_standard_on_a_reduction`
+- `tests/typing_differential.rs::verilator_refuses_a_malformed_reduction_in_a_statement_that_does_not_run`
+- `tests/typing_differential.rs::iverilog_has_no_reduction_method`
+- `tests/elaboration_differential/array_reductions.rs::reductions_give_the_widths_of_a_design_as_verilator_does`
 
 ### 1800-2017 §10.9
 
@@ -1869,7 +1924,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `call_at`
 - `called_function`
 - `function_called_by_name`
-- `bare_method_statement`
+- `value_method_statement`
 - `name_alone`
 - `value_alone`
 
@@ -2015,7 +2070,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 ## Totals
 
-58 rows: 50 done, 5 partial, 3 not started.
+59 rows: 50 done, 6 partial, 3 not started.
 
 ## Reference disagreements
 
@@ -4791,7 +4846,7 @@ IEEE 1800-2017 in review; §7.9.2 gives `map.delete;` as its example.
 The row of a method that gives a value, called without parentheses as a
 statement, was measured on 2026-12-28 the same way. A method call takes its
 argument list optionally (Annex A.8.2) and a statement may be a call (A.6.10;
-§13.4), so `Frame::bare_method_statement` in `iapyx/src/typing/const_fn.rs`
+§13.4), so `Frame::value_method_statement` in `iapyx/src/typing/const_fn.rs`
 reads the path as the expression it stands in is and does without the value.
 Before, the statement was refused as a call of the name the path starts with.
 
@@ -4842,7 +4897,7 @@ path in an expression and a path that is a statement of its own on another
 value than an array were refused as a value that has no method. Name
 resolution (`validate.rs`) reports invalid names before the declaration pass,
 which types the receiver and reports its own errors once. The evaluator
-handles unsupported methods such as `q.sum()`, types used as receivers and
+handles unsupported methods such as `q.min()`, types used as receivers and
 other receiver types when their statements are typed. The declaration pass
 checks methods on the result of a call, a cast or a parenthesized expression
 in `check_expression_method`. Verilator 5.054
@@ -5107,6 +5162,68 @@ four-state default, a key that is not known, the width limit and the
 errors are checked against the standard by the rule tests in
 `tests/typing_sv.rs`.
 
+### The reduction methods of an unpacked array
+
+`sum`, `product`, `and`, `or` and `xor` of a fixed-size array, a dynamic
+array, a queue and an associative array are read in a constant expression
+and in a constant function (IEEE 1800-2017 §7.12.3), by
+[`iapyx/src/typing/reductions.rs`](../iapyx/src/typing/reductions.rs). The
+`byte` elements 2, 3 and 5 give 10, 30, 0, 7 and 4 in that order. The other
+array methods of §7.12, `min`, `sort` and `find` among them, are reported as
+unsupported.
+
+The iterator is in scope in both arms of a conditional projection and in
+the right operand of `&&` or `||`, even when the left operand decides the
+result (§11.4.7, §11.4.11). In `type(A.sum with (item.index))`, the result
+has the index type of `A` (§6.23, §7.12.4). A constant function can also
+use the iterator to select a queue to update. In
+`a.sum with (q[item].pop_front())` the pop changes `q[item]`.
+
+An iterator declared in an enum initializer has its own scope, even when
+the enum has already declared other members (§6.19). The iterator is a
+value, so `item.index()` reads its index and `item::index()` is an error
+at `::` (§7.12.4). An empty array gives zero in the projected type.
+The evaluator checks the functions called by the clause without running
+the clause (§13.4.3).
+
+When an `inside` set contains both integers and strings, its comparisons
+share the result of a projected reduction (§11.4.13). For both `a.sum`
+and `(a).sum`, the projection runs once per element. The declaration pass
+checks the operand of a bare reduction even if a select follows it in an
+untaken statement, as in `if (0) return a.sum[0];`. As for other methods,
+this pass skips type-query operands. In `return $bits(a.sum(1, 2));` the
+argument count is checked only if the statement runs.
+
+Only array manipulation methods bind an iterator (§7.12). A `with` clause
+on an ordinary function call leaves its arguments subject to the usual
+constant-expression checks.
+
+The rows were measured on 2027-01-01 with the pinned Icarus Verilog 13.0
+(`iverilog -g2012`) and Verilator 5.054 (`verilator --binary -Wno-fatal`).
+Icarus Verilog has none of the methods: `a.sum()` is `has no method
+"sum(...)"`, `a.sum` is `does not have a field named: sum`, and `a.and()`,
+`a.or()`, `a.xor()` and a `with` clause are syntax errors
+(`tests/typing_differential.rs::iverilog_has_no_reduction_method`).
+`reductions_of_unpacked_arrays_match_verilator_at_runtime` compares 189
+calls with Verilator at run time and finds no mismatch.
+
+| Construct | Verilator 5.054 | This crate | Clause |
+|---|---|---|---|
+| `a.sum(v) with (v * v.index)` of `int a[5:3] = '{10, 20, 30}` | 0 | 220, as a `foreach` over the declared indices sums it | §7.12.4: `index` gives the index of the element |
+| `r = a.sum` for `bit [3:0] a[2] = '{15, 2}` and `logic [15:0] r` | 17; 1 for a queue of the same elements, and for `a.sum with (item)` | 1 | §7.12.3: the result has the type of the element |
+| `$display("%0d %0d", q.sum, q.sum)` of `int q[$] = '{-5, 2}` | `-3 4294967293` | each is an `int`, -3 | §7.12.3: the result has the type of the element |
+| `a.and` of `real a[2] = '{1.5, 2.25}` | 2 | an error at `and` | §7.12.3, §11.4.8: a bitwise operator takes no real |
+| `a.sum(v) with (v.index)` of `int a[*]` | builds, and the model aborts when it runs | an error at `index` | §7.8.1: the keys have no one type |
+| `a.sum(v)` without a `with` clause, `v` a declared variable | `The 1 arguments passed to .sum method does not match its requiring 0 arguments` | an error at `v` | §7.12: the argument names the iterator of a clause |
+| `a.sum(1, 2)`; `a.sum(2) with (item)`; `a.sum()` of an array of unpacked structs | refuses each | an error at the call, at `2` and at `sum` | §7.12, §7.12.3 |
+| `a.sum(v) with (v.index(1))` | unsupported | the index | §7.12.4: the dimension is 1 where none is written |
+| The five of an array that holds no element | 0 | 0 in the type of the result | none: the standard names no value |
+| `localparam W = A.sum with (int'(item));` | refuses it as no constant, and evaluates it at run time | 17 for `bit [3:0] A[2] = '{4'd15, 4'd2}` | §11.2.1, §13.4.3 |
+
+Verilator has two states alone here, so the bits of a reduction of unknown
+bits are checked against the standard: `4'b10xz` and `4'b0101` give `xxxx`,
+`xxxx`, `000x`, `11x1` and `11xx` (§11.4.3, §11.4.8).
+
 ### A call as a statement and a pattern as an argument of a call
 
 In SystemVerilog a constant function can call a function as a statement,
@@ -5145,7 +5262,7 @@ Icarus Verilog 13.0 refuses it.
 
 A method that gives a value may be written as a statement without its
 parentheses (Annex A.8.2), `s.len;`, `e.next;`, `q.size;` and `P.len;`, and
-under a cast to `void`, `void'(s.len);`. `Frame::bare_method_statement` reads
+under a cast to `void`, `void'(s.len);`. `Frame::value_method_statement` reads
 the path as the expression it stands in is and does without the value, on a
 variable of the function, an argument, a member or an element of one, a
 `const` variable and a constant of the scope; a method that writes an array

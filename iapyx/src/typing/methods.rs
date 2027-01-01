@@ -2,7 +2,9 @@
 //! constant expression (IEEE 1800-2017 §6.16.1 to §6.16.15, §6.19.5), the
 //! methods of a dynamic array and of a queue (§7.5.3, §7.10.2), and the
 //! methods of an associative array (§7.9): `num` and `size`, `exists`,
-//! `delete`, and `first`, `last`, `next` and `prev`, which find a key.
+//! `delete`, and `first`, `last`, `next` and `prev`, which find a key. The
+//! methods that reduce an array of any kind to one value (§7.12.3) are in
+//! `reductions.rs`.
 //!
 //! A method is called on a value: `s.len()`, `s.compare(t)`, `e.next`,
 //! `e.next(2)`. Each argument is read in the type of the method's formal
@@ -16,12 +18,13 @@
 //! same way (`Frame::array_call` there, and `array_written` here).
 
 use iapyx_syntax::ast::{self, AstNode};
-use iapyx_syntax::{SyntaxKind, SyntaxNode};
+use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, EnumType, VectorType};
 use crate::typing::evaluator::{Context, Evaluated, Evaluator, SELF};
 use crate::typing::expr::{contains_call, value_selections, whole_expression, ReadPath};
+use crate::typing::reductions::Reduction;
 use crate::typing::scope::{identifier_key, Binding};
 use crate::typing::value::Value;
 
@@ -192,11 +195,12 @@ pub(crate) fn wildcard_index(ty: &DataType) -> bool {
 }
 
 /// What a method of an array is called on, for the diagnostics: an
-/// associative array, or a dynamic array or a queue, which share their
-/// methods' diagnostics.
+/// associative array, a fixed-size array, or a dynamic array or a queue,
+/// which share their methods' diagnostics.
 pub(crate) fn array_receiver(receiver: &DataType) -> &'static str {
     match receiver.array().and_then(|array| array.dims.first()) {
         Some(ArrayDimension::Any | ArrayDimension::Associative(_)) => "an associative array",
+        Some(ArrayDimension::Fixed(_)) => "a fixed-size array",
         _ => "a dynamic array or a queue",
     }
 }
@@ -207,6 +211,8 @@ pub(crate) enum Method {
     String(StringMethod),
     Enum(EnumMethod),
     Array(ArrayMethod),
+    /// A reduction of an array of any kind (§7.12.3).
+    Reduction(Reduction),
 }
 
 /// A call suffix and its optional argument list (IEEE 1800-2017 Annex A.8.2),
@@ -254,7 +260,7 @@ impl<'a> MethodCall<'a> {
             )
     }
 
-    fn with_clause(&self) -> Option<SyntaxNode> {
+    pub(super) fn with_clause(&self) -> Option<SyntaxNode> {
         self.node.child_node(SyntaxKind::WITH_CLAUSE)
     }
 
@@ -399,11 +405,12 @@ pub(crate) fn method_of(ty: &DataType, name: &str) -> Option<Method> {
     match ty {
         DataType::String => StringMethod::from_name(name).map(Method::String),
         DataType::Enum(_) => EnumMethod::from_name(name).map(Method::Enum),
-        DataType::Array(array) => array
-            .dims
-            .first()
-            .and_then(|dimension| ArrayMethod::of(dimension, name))
-            .map(Method::Array),
+        DataType::Array(array) => Reduction::from_name(name)
+            .map(Method::Reduction)
+            .or_else(|| {
+                let found = ArrayMethod::of(array.dims.first()?, name)?;
+                Some(Method::Array(found))
+            }),
         _ => None,
     }
 }
@@ -464,6 +471,7 @@ impl Method {
             Method::Array(ArrayMethod::Last) => "last",
             Method::Array(ArrayMethod::Next) => "next",
             Method::Array(ArrayMethod::Prev) => "prev",
+            Method::Reduction(reduction) => reduction.name(),
         }
     }
 
@@ -505,7 +513,7 @@ impl Method {
         match self {
             Method::String(_) => "a string",
             Method::Enum(_) => "an enum",
-            Method::Array(_) => array_receiver(receiver),
+            Method::Array(_) | Method::Reduction(_) => array_receiver(receiver),
         }
     }
 
@@ -573,19 +581,17 @@ impl Method {
     /// §7.8, §7.10.2). `first`, `last`, `next` and `prev` return the receiver's
     /// enum type, `pop_front` and `pop_back` the element type of their
     /// queue, and a method that writes its string or its array returns
-    /// `void`.
+    /// `void`. A reduction gives the element type where no `with` clause
+    /// gives another (§7.12.3).
     fn result_type(self, receiver: &DataType) -> DataType {
         match self {
             Method::String(method) if method.writes() => DataType::Void,
-            Method::Array(method) if method.writes() => {
-                if method.pops() {
-                    receiver
-                        .array()
-                        .map(|array| array.element_type())
-                        .unwrap_or(DataType::Error)
-                } else {
-                    DataType::Void
-                }
+            Method::Array(method) if method.writes() && !method.pops() => DataType::Void,
+            Method::Array(ArrayMethod::PopFront | ArrayMethod::PopBack) | Method::Reduction(_) => {
+                receiver
+                    .array()
+                    .map(|array| array.element_type())
+                    .unwrap_or(DataType::Error)
             }
             Method::String(StringMethod::Getc) => {
                 DataType::Vector(VectorType::scalar(ElementType::Byte))
@@ -622,6 +628,9 @@ impl Evaluator<'_> {
         want: bool,
         receiver_path: Option<&ReadPath<'_>>,
     ) -> Evaluated {
+        if let Method::Reduction(reduction) = method {
+            return self.reduce(receiver, reduction, name, &call, want);
+        }
         let ty = method.result_type(&receiver.ty);
         if let Err(reported) = self.check_method_clause(method, &call) {
             return reported;
@@ -725,12 +734,14 @@ impl Evaluator<'_> {
                 enum_result(enumeration, method, receiver.value.as_ref(), &values)
             }
             Method::Array(method) => array_result(method, receiver.value.as_ref(), &values),
+            Method::Reduction(_) => unreachable!("a reduction is read above"),
         };
         Evaluated::new(ty, result)
     }
 
-    /// None of the implemented methods accepts a `with` clause (IEEE
-    /// 1800-2017 Annex A.8.2, §7.12).
+    /// Of the implemented methods, the reductions of an array alone accept a
+    /// `with` clause, which they read themselves (IEEE 1800-2017 Annex
+    /// A.8.2, §7.12).
     pub(super) fn check_method_clause(
         &mut self,
         method: Method,
@@ -919,6 +930,16 @@ impl Evaluator<'_> {
             );
             return Err(());
         };
+        if self.writes_iterator(&path) {
+            self.diags.unsupported(
+                argument.syntax().text_range(),
+                format!(
+                    "the iterator of an array method in the argument of `{}`, which writes it",
+                    Method::Array(method).name()
+                ),
+            );
+            return Err(());
+        }
         if !self.check_writable(&path) {
             return Err(());
         }
@@ -1489,7 +1510,8 @@ impl Evaluator<'_> {
     /// A `pop_front` or `pop_back` of a queue a variable of the constant
     /// function holds, written as an operand of a larger expression: the
     /// element the method removes, in its type (`Frame::pop_operand` in
-    /// `const_fn.rs`). `None` when the call is no such pop; a value with no
+    /// `const_fn.rs`). `None` when the call is no such pop, as one of a
+    /// queue the iterator of an array method reaches is not; a value with no
     /// diagnostic of its own after the pop reported one.
     fn pop_from_frame(
         &mut self,
@@ -1498,6 +1520,9 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Option<Evaluated> {
         let pops = self.pops?;
+        if self.writes_iterator(callee) {
+            return None;
+        }
         match pops(self, callee, call, want) {
             Ok(popped) => popped,
             Err(()) => Some(Self::poison()),
@@ -1538,6 +1563,9 @@ impl Evaluator<'_> {
         };
         let call = MethodCall::from(member);
         let text = identifier_key(name.first_token_text().unwrap_or_default());
+        if let Some(index) = self.iterator_index_member(&expression, &name, &call, want) {
+            return self.leaf(index.ty, index.value, ctx);
+        }
 
         // Enum first, last and num need only the receiver's type. In
         // particular, typing a queue pop here must not remove an element.
@@ -1670,15 +1698,31 @@ pub(super) fn deferred_array_method(ty: &DataType, name: &str) -> Option<String>
         {
             true
         }
-        "sum" | "product" | "and" | "or" | "xor" | "find" | "find_index" | "find_first"
-        | "find_first_index" | "find_last" | "find_last_index" | "min" | "max" | "unique"
-        | "unique_index" => false,
+        "min" | "max" | "unique" | "unique_index" => false,
+        _ if predicate_locator(name) => false,
         _ => return None,
     };
     let action = if writes { ", which writes it," } else { "" };
     Some(format!(
         "the `{name}` method of {receiver}{action} in a constant function"
     ))
+}
+
+/// Array manipulation methods callable with or without an iterator expression (§7.12).
+pub(crate) fn optional_predicate_method(name: &str) -> bool {
+    Reduction::from_name(name).is_some()
+        || matches!(
+            name,
+            "sort" | "rsort" | "unique" | "unique_index" | "min" | "max"
+        )
+}
+
+/// Array locators that require an iterator expression (§7.12.1).
+pub(crate) fn predicate_locator(name: &str) -> bool {
+    matches!(
+        name,
+        "find" | "find_index" | "find_first" | "find_first_index" | "find_last" | "find_last_index"
+    )
 }
 
 /// The order of the keys of an associative array (IEEE 1800-2017 §7.8):
@@ -1875,9 +1919,21 @@ pub(super) fn bare_write_name(path: &ast::PathExpr) -> Option<SyntaxNode> {
 
 /// The final dot name of a path, if it can name a method.
 pub(super) fn dotted_method_name(path: &ast::PathExpr) -> Option<SyntaxNode> {
-    let (separator, name) = path
-        .syntax()
-        .children_with_tokens()
+    last_dotted_name(path.syntax().children_with_tokens())
+}
+
+/// In a path with no argument list, trailing selects apply to the result
+/// of a bare method, as in `a.sum[0]` (IEEE 1800-2017 Annex A.8.2).
+pub(super) fn bare_method_name(path: &ast::PathExpr) -> Option<SyntaxNode> {
+    last_dotted_name(
+        path.syntax()
+            .children_with_tokens()
+            .filter(|part| part.kind() != SyntaxKind::SELECT),
+    )
+}
+
+fn last_dotted_name(parts: impl Iterator<Item = SyntaxElement>) -> Option<SyntaxNode> {
+    let (separator, name) = parts
         .filter(|element| !element.is_trivia())
         .fold((None, None), |(_, last), element| (last, Some(element)));
     let name = name?.into_node()?;

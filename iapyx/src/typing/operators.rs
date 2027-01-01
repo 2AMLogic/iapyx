@@ -8,7 +8,6 @@ use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::case::{CaseComparison, DontCares};
-use crate::typing::const_fn::PatternNames;
 use crate::typing::constructs::flag;
 use crate::typing::data_type::{DataType, ElementType, RealType, VectorType};
 use crate::typing::diagnostics::Diagnostics;
@@ -18,6 +17,7 @@ use crate::typing::evaluator::{
 use crate::typing::expr::{class_of, integral_bits, signs_together, wildcard_eq, Class, Index};
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::compare;
+use crate::typing::scope::LocalNames;
 use crate::typing::value::Value;
 
 /// The type of `i ? j : k`: a real when a branch is one, a string when a
@@ -411,7 +411,7 @@ impl Evaluator<'_> {
     /// each operand is of a two-state type, and it gives a two-state type to
     /// the expression it stands in when each operand gives it one and the
     /// value holds no unknown bit.
-    fn arithmetic(
+    pub(super) fn arithmetic(
         &mut self,
         kind: SyntaxKind,
         lhs: Operand<'_>,
@@ -989,11 +989,11 @@ impl Evaluator<'_> {
         // A branch that is a tagged union expression takes the type of the
         // other (IEEE 1800-2017 §11.9). Either may read the variables of a
         // pattern, as the first does below.
-        self.with_pattern_names(&names, |inner| {
+        self.with_local_names(&names, |inner| {
             inner.type_tagged_pair(if_true, if_false);
         });
         let true_operand =
-            self.with_pattern_names(&names, |inner| inner.value_of_element(if_true, SELF, false));
+            self.with_local_names(&names, |inner| inner.value_of_element(if_true, SELF, false));
         let false_operand = self.value_of_element(if_false, SELF, false);
         let typed_two_state = condition_operand.operand_two_state()
             && true_operand.operand_two_state()
@@ -1072,7 +1072,7 @@ impl Evaluator<'_> {
             let checked = if take_true {
                 self.check_untaken_expression(skipped)
             } else {
-                self.with_pattern_names(&names, |inner| inner.check_untaken_expression(skipped))
+                self.with_local_names(&names, |inner| inner.check_untaken_expression(skipped))
             };
             if !checked {
                 return Self::poison();
@@ -1237,13 +1237,13 @@ impl Evaluator<'_> {
     /// The first branch, which reads the variables `names` of the condition.
     fn first_branch(
         &mut self,
-        names: &PatternNames,
+        names: &LocalNames,
         node: &SyntaxElement,
         ctx: Context,
         want: bool,
         run: bool,
     ) -> Evaluated {
-        self.with_pattern_names(names, |inner| inner.branch(node, ctx, want, run))
+        self.with_local_names(names, |inner| inner.branch(node, ctx, want, run))
     }
 
     /// The arms of a conditional over unpacked values under an ambiguous
@@ -1258,7 +1258,7 @@ impl Evaluator<'_> {
         &mut self,
         node: &SyntaxNode,
         condition: &Option<Value>,
-        (if_true, names): (&SyntaxElement, &PatternNames),
+        (if_true, names): (&SyntaxElement, &LocalNames),
         if_false: &SyntaxElement,
         ty: &DataType,
     ) -> Evaluated {

@@ -106,13 +106,20 @@ failed build prints their last lines.
 [`.github/workflows/oracles.yml`](../../.github/workflows/oracles.yml) runs on
 every pull request and on `main`. It restores `~/.cache/iapyx/oracle` with
 `actions/cache` under the key `tools/oracle/oracle cache-key` prints, which is
-a digest of `pins.toml` and the build recipe, so a new pin is the only thing
-that makes CI build again. It then runs the tests, `ensure`, the two version
-commands and `smoke`.
+a digest of `pins.toml` and the build recipe. The `pinned-oracles` job then
+runs the helper tests and `tools/oracle/oracle ensure`.
 
-The `pinned-oracles` job then puts this directory on `PATH`, so `iverilog`,
-`vvp` and `verilator` resolve to the wrappers, sets `IAPYX_REQUIRE_ORACLES=1`
-and runs `cargo test -p iapyx-value --test differential -- --nocapture`,
+Immediately after `ensure`, the job installs ccache and sets `OBJCACHE=ccache`
+so Verilator can reuse compiled runtime objects across models. The job does
+not save the ccache directory between runs. Installing ccache before `ensure`
+would let Verilator pick it as the default at configure time, but
+[`corpus.yml`](../../.github/workflows/corpus.yml) restores the same Verilator
+build without installing ccache.
+
+After the two version commands and `smoke`, the job puts this directory on
+`PATH` so `iverilog`, `vvp` and `verilator` resolve to the wrappers. It sets
+`IAPYX_REQUIRE_ORACLES=1` and runs
+`cargo test -p iapyx-value --test differential -- --nocapture`,
 `cargo test -p iapyx-preproc --test differential -- --nocapture`,
 `cargo test -p iapyx --test elaboration_differential -- --nocapture`,
 `cargo test -p iapyx --test typing_differential -- --nocapture`,

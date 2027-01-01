@@ -77,6 +77,9 @@ impl Evaluator<'_> {
         if callee.is_system() {
             return self.system_function(&callee, Some(call), want);
         }
+        if let Some(index) = self.iterator_index_call(call, &callee, want) {
+            return index;
+        }
         if let Some(error) = self.hierarchical_constant_reference(callee.syntax()) {
             return error;
         }
