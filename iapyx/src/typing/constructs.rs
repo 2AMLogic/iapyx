@@ -1262,6 +1262,8 @@ impl Evaluator<'_> {
     }
 
     fn untyped_within(operand: &SyntaxElement, depth: u32) -> Vec<SyntaxNode> {
+        #[cfg(test)]
+        tests::UNTYPED_STEPS.with(|steps| steps.set(steps.get() + 1));
         let (SyntaxElement::Node(node), Some(depth)) = (operand, depth.checked_sub(1)) else {
             return Vec::new();
         };
@@ -1271,14 +1273,19 @@ impl Evaluator<'_> {
         if node.kind() == SyntaxKind::TAGGED_EXPR {
             return vec![node];
         }
-        let parts: Vec<_> = Self::context_parts(&node)
-            .iter()
-            .map(|part| Self::untyped_within(part, depth))
-            .collect();
-        if node.kind() == SyntaxKind::CONDITIONAL_EXPR && parts.iter().any(Vec::is_empty) {
-            return Vec::new();
+        // One branch that has a type settles a conditional, and the other is
+        // not walked: `conditional` asks this of both branches at each level
+        // of a nest, so a chain of `?:` would be walked whole from every arm.
+        let conditional = node.kind() == SyntaxKind::CONDITIONAL_EXPR;
+        let mut found = Vec::new();
+        for part in Self::context_parts(&node) {
+            let untyped = Self::untyped_within(&part, depth);
+            if conditional && untyped.is_empty() {
+                return Vec::new();
+            }
+            found.extend(untyped);
         }
-        parts.concat()
+        found
     }
 
     /// Every tagged union expression a type given to `operand` reaches,
@@ -3508,4 +3515,57 @@ fn operand_cast(node: &SyntaxNode) -> Option<WrittenCast> {
                 _ => None,
             }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use iapyx_syntax::Language;
+
+    use super::*;
+    use crate::typing::diagnostics::Diagnostics;
+    use crate::typing::scope::MapScope;
+
+    thread_local! {
+        /// The operands `untyped_within` has looked at on this thread.
+        pub(super) static UNTYPED_STEPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The operands looked at for a tagged union expression while a chain of
+    /// `arms` conditionals with no such expression is typed and evaluated.
+    fn untyped_steps_of_a_chain(arms: usize) -> usize {
+        let chain: String = (0..arms)
+            .map(|arm| format!("7 == {arm} ? {arm} : "))
+            .collect();
+        let parse = Language::SystemVerilog
+            .parse(&format!("module m;\nlocalparam P = {chain}0;\nendmodule\n"));
+        assert!(parse.is_ok());
+        let conditional = parse
+            .syntax()
+            .descendants()
+            .find(|node| node.kind() == SyntaxKind::CONDITIONAL_EXPR)
+            .unwrap();
+        let mut diagnostics = Diagnostics::new();
+        let scope = MapScope::new();
+        UNTYPED_STEPS.set(0);
+        let evaluated = Evaluator::new(&scope, &mut diagnostics).evaluate(&conditional, None);
+        assert!(evaluated.is_some());
+        assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+        UNTYPED_STEPS.get()
+    }
+
+    /// Each arm added to a chain of conditionals adds the same number of steps
+    /// to the search for tagged union expressions, however long the chain is:
+    /// plain Verilog pays for the search too.
+    #[test]
+    fn a_chain_of_conditionals_is_not_searched_again_from_every_arm() {
+        let [short, middle, long] = [20, 40, 60].map(untyped_steps_of_a_chain);
+        assert!(short < middle);
+        assert_eq!(
+            long - middle,
+            middle - short,
+            "{short} steps for 20 arms, {middle} for 40, {long} for 60"
+        );
+    }
 }
