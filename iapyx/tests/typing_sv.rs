@@ -11998,6 +11998,10 @@ fn unpacked_concatenations_take_their_assignment_context() {
            q = n ? ({1, 2}) : {3};
            return read_row(u.row)*100 + q.size()*10 + q[0];
          endfunction
+         function automatic int cast_row(input bit n);
+           u_t u = u_t'({n} ? (tagged row {1, 2}) : (tagged row {3, 4}));
+           return read_row(u.row);
+         endfunction
          localparam int C[2] = ({1, 2}:{3, 4}:{5, 6});
          localparam int D[2] = 1 ? {7, 8} : {1, 2};
          localparam row_t Rows[2] = {row_t'{1, 2}, row_t'{3, 4}};
@@ -12015,6 +12019,8 @@ fn unpacked_concatenations_take_their_assignment_context() {
         ("ByDefault[1][1]", 0x12),
         ("choose(1)", 7821),
         ("choose(0)", 7813),
+        ("cast_row(1)", 12),
+        ("cast_row(0)", 34),
     ] {
         assert_eq!(
             eval_sv(&scope, expression).to_i128(),
@@ -13479,6 +13485,7 @@ fn constant_system_functions_typing_match_the_name_as_written() {
         ("$LN(1)", "$LN", "$ln"),
         ("$CountOnes(v)", "$CountOnes", "$countones"),
         ("$$clog2(8)", "$$clog2", "$clog2"),
+        ("$$atan2(1, 1)", "$$atan2", "$atan2"),
         ("$$$BiTs(v)", "$$$BiTs", "$bits"),
     ] {
         let mut diagnostics = Diagnostics::new();

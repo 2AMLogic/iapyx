@@ -878,10 +878,15 @@ fn evaluate_value(
     let inner = const_fn::through_paren(node);
     let form = inner.kind();
     match ty {
-        // Still check the initializer, but a failed declared type cannot
-        // take the initializer's self-determined width and value.
+        // Still check the initializer. Where the declaration would give a
+        // tagged expression its type (§10.8, §11.9), preserve the failed
+        // target so it cannot be mistaken for an absent one.
         ResolvedType::Error => {
-            cx.expression_in_width(node, None);
+            if Evaluator::reaches_tagged(node) {
+                cx.expression(node, Some(&DataType::Error));
+            } else {
+                cx.expression_in_width(node, None);
+            }
             plain(Value::Error)
         }
         ResolvedType::Type => match form {

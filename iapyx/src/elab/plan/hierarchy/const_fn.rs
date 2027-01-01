@@ -1994,6 +1994,13 @@ fn read_typed(
     };
     let mut diagnostics = Diagnostics::new();
     let (ty, value) = match target {
+        // A failed parameter type accounts for the missing value. Keep
+        // independent diagnostics from the initializer without adding a
+        // second error that it gave no value.
+        Some(DataType::Error) => {
+            evaluation.unnamed_value.set(true);
+            (DataType::Error, evaluate(&mut diagnostics))
+        }
         // The value stands in the type of the target.
         Some(target) => (target.clone(), evaluate(&mut diagnostics)),
         None => {
