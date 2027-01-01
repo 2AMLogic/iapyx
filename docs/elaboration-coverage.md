@@ -1384,6 +1384,8 @@ table, under a heading that names the row: `What is not elaborated` and
 
 - `tests/elaboration_coverage.rs::gates`
 - `tests/elaboration.rs::gates_check_their_terminals_and_keep_their_delay_and_strength`
+- `tests/elaboration_coverage.rs::the_gates_probe_holds_every_gate_under_the_definition_of_its_keyword`
+- `tests/elaboration_coverage.rs::a_gate_type_is_named_by_its_keyword_in_lower_case_alone`
 
 ### User-defined primitives
 
