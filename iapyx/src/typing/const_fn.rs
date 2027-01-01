@@ -3236,7 +3236,8 @@ impl Frame<'_> {
     fn check_bare_writes(&self, evaluator: &mut Evaluator<'_>, expression: &SyntaxNode) {
         for path in bare_writes(expression) {
             if path.name().is_some_and(|base| !self.writable(base)) {
-                let _ = self.bare_write_target(evaluator, &path);
+                let _ =
+                    self.read_declarations(evaluator, |inner| self.bare_write_target(inner, &path));
             }
         }
     }
@@ -4431,7 +4432,9 @@ impl Frame<'_> {
             .children_with_tokens()
             .filter_map(|element| element.into_token())
             .find_map(|token| token.kind().compound_assignment_operator());
-        let (ty, mut path) = self.selection_path(evaluator, &name, &steps, operator.is_none())?;
+        let (ty, mut path) = self.read(evaluator, |inner| {
+            self.selection_path(inner, &name, &steps, operator.is_none())
+        })?;
         let new = if let Some(operator) = operator {
             // The left-hand side is read before a pop that is the whole
             // right-hand side removes its element (§7.10.2), as the two
@@ -4523,7 +4526,9 @@ impl Frame<'_> {
         // What stands before the method's own name names the string.
         let (name, mut steps) = self.variable_of(evaluator, &callee)?;
         steps.pop();
-        let (ty, path) = self.selection_path(evaluator, &name, &steps, false)?;
+        let (ty, path) = self.read(evaluator, |inner| {
+            self.selection_path(inner, &name, &steps, false)
+        })?;
         if ty != DataType::String {
             return report(
                 evaluator,
@@ -4713,7 +4718,9 @@ impl Frame<'_> {
         let steps = value_selections(callee.syntax(), 1)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|(range, message)| evaluator.diags.error(range, message))?;
-        let (ty, _) = self.selection_path(evaluator, base, &steps[..steps.len() - 1], false)?;
+        let (ty, _) = self.read(evaluator, |inner| {
+            self.selection_path(inner, base, &steps[..steps.len() - 1], false)
+        })?;
         let text = identifier_key(method.first_token_text().unwrap_or_default());
         if ty.array().is_none() {
             return Ok(false);
@@ -4761,7 +4768,10 @@ impl Frame<'_> {
         let Some(callee) = call.callee() else {
             return Ok(None);
         };
-        let Some(writing) = self.array_call(evaluator, &callee, Some(call))? else {
+        let Some(writing) = self.read(evaluator, |inner| {
+            self.array_call(inner, &callee, Some(call))
+        })?
+        else {
             return Ok(None);
         };
         self.write_array(evaluator, &writing, call.syntax().text_range())?;
@@ -4778,7 +4788,8 @@ impl Frame<'_> {
         evaluator: &mut Evaluator<'_>,
         callee: &ast::PathExpr,
     ) -> Result<Option<Flow>, ()> {
-        let Some(writing) = self.array_call(evaluator, callee, None)? else {
+        let Some(writing) = self.read(evaluator, |inner| self.array_call(inner, callee, None))?
+        else {
             return Ok(None);
         };
         self.write_array(evaluator, &writing, callee.syntax().text_range())?;
@@ -4936,7 +4947,10 @@ impl Frame<'_> {
         let Some(callee) = call.callee() else {
             return Ok(None);
         };
-        let Some(writing) = self.array_call(evaluator, &callee, Some(call))? else {
+        let Some(writing) = self.read(evaluator, |inner| {
+            self.array_call(inner, &callee, Some(call))
+        })?
+        else {
             return Ok(None);
         };
         // The other methods are called as statements (`array_write`).
@@ -5063,8 +5077,7 @@ impl Frame<'_> {
         let at = path.syntax().text_range();
         let (variable, steps) = self.variable_of(evaluator, &path)?;
         if !want {
-            let declared =
-                self.read_declarations(evaluator, |inner| inner.type_of_write_target(&path));
+            let declared = evaluator.in_constant_scope().type_of_write_target(&path);
             if !evaluator.check_iterator_assignment(method, &path, &declared, &index) {
                 return Err(());
             }
@@ -5226,9 +5239,7 @@ impl Frame<'_> {
         let Some(method) = bare_write_name(callee) else {
             return Ok(None);
         };
-        let receiver = self.read_declarations(evaluator, |inner| {
-            inner.path_before(callee, SELF, false, Some(&method))
-        });
+        let receiver = evaluator.path_before(callee, SELF, false, Some(&method));
         if receiver.ty == DataType::Error {
             return Err(());
         }
@@ -5273,7 +5284,7 @@ impl Frame<'_> {
         if self.mode != FrameMode::CheckRuntime {
             return report(evaluator, at, invalid_target(&base));
         }
-        if self.read_declarations(evaluator, |inner| inner.check_writable(callee)) {
+        if evaluator.check_writable(callee) {
             Ok(Some(written))
         } else {
             Err(())
@@ -5332,17 +5343,16 @@ impl Frame<'_> {
             );
             return Err(());
         }
-        let args = self
-            .read(evaluator, |inner| match call {
-                Some(call) => inner.method_arguments(
-                    Method::Array(method),
-                    &ty,
-                    &MethodCall::from(call),
-                    true,
-                ),
-                None => inner.no_arguments(Method::Array(method), &ty, &name_of_method),
-            })
-            .map_err(|_| ())?;
+        let args = match call {
+            Some(call) => evaluator.method_arguments(
+                Method::Array(method),
+                &ty,
+                &MethodCall::from(call),
+                true,
+            ),
+            None => evaluator.no_arguments(Method::Array(method), &ty, &name_of_method),
+        }
+        .map_err(|_| ())?;
         // A supplied argument that gives no value was reported where it was
         // read; the method is not applied as if it had none.
         if args.iter().any(Option::is_none) {
@@ -5546,6 +5556,10 @@ impl Frame<'_> {
     /// as the last select is what the assignment writes (IEEE 1800-2017
     /// §7.10.1). The right-hand side is read in the type of an unbounded
     /// queue of the same elements so its length is preserved.
+    ///
+    /// The caller supplies the scope of the write. A statement enters the
+    /// frame with `read`, while a method inside an expression already sees
+    /// its locals, including any iterator used in a selector.
     fn selection_path(
         &self,
         evaluator: &mut Evaluator<'_>,
@@ -5577,15 +5591,12 @@ impl Frame<'_> {
             if let Some(len) = held.filter(|_| counts_from_last(step)) {
                 path.counted.push((path.parts.len(), len));
             }
-            let selected = self
-                .read(evaluator, |inner| {
-                    if member {
-                        inner.member_selection(&ty, step)
-                    } else {
-                        inner.selection(&ty, step, true, held, false)
-                    }
-                })
-                .map_err(|_| ())?;
+            let selected = if member {
+                evaluator.member_selection(&ty, step)
+            } else {
+                evaluator.selection(&ty, step, true, held, false)
+            }
+            .map_err(|_| ())?;
             match selected {
                 Selected::Bits(selection, selected_type) => {
                     bit = packed
@@ -5895,7 +5906,9 @@ impl Frame<'_> {
         range: TextRange,
     ) -> Ran {
         let (name, steps) = self.target(evaluator, lvalue)?;
-        let (ty, path) = self.selection_path(evaluator, &name, &steps, false)?;
+        let (ty, path) = self.read(evaluator, |inner| {
+            self.selection_path(inner, &name, &steps, false)
+        })?;
         let reaches = path.reaches();
         // A missing element still has a type for the operator to check.
         let selected = reaches

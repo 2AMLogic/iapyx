@@ -8314,6 +8314,15 @@ fn reductions_of_unpacked_arrays_match_verilator_at_runtime() {
            function automatic int red_carry();
              bit [3:0] a[2]; a = '{15, 2}; return a.sum with (int'(item));
            endfunction
+           function automatic int red_conditional();
+             int a[2]; a = '{4, 6}; return a.sum(v) with (v == 4 ? v : 0);
+           endfunction
+           function automatic int red_logical_and();
+             int a[3]; a = '{0, 4, 9}; return a.sum with (int'(item > 0 && item < 8));
+           endfunction
+           function automatic int red_logical_or();
+             int a[3]; a = '{0, 4, 9}; return a.sum(v) with (int'(v == 0 || v > 8));
+           endfunction
 "#,
     );
     calls.extend(
@@ -8329,6 +8338,9 @@ fn reductions_of_unpacked_arrays_match_verilator_at_runtime() {
             "red_discarded()",
             "red_bits()",
             "red_carry()",
+            "red_conditional()",
+            "red_logical_and()",
+            "red_logical_or()",
         ]
         .map(str::to_owned),
     );
@@ -8339,7 +8351,7 @@ fn reductions_of_unpacked_arrays_match_verilator_at_runtime() {
     };
     let calls: Vec<&str> = calls.iter().map(String::as_str).collect();
     let cases = cases_of(&calls);
-    assert_eq!(cases.len(), 7 * 5 * 5 + 11);
+    assert_eq!(cases.len(), 7 * 5 * 5 + 14);
     compare_at_runtime(
         &["verilator"],
         "reductions",

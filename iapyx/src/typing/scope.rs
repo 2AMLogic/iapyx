@@ -515,19 +515,13 @@ impl Resolver for LocalScope<'_> {
         let Some(local) = self.local(name) else {
             return self.parent.lookup(path);
         };
-        let binding = match rest {
-            [] => &local.binding,
-            // `index` right after an iterator is the query of §7.12.4, also
-            // where the element has a member of that name.
-            [member] if identifier_key(member) == "index" => {
-                local.index.as_ref()?.binding.as_ref()?
-            }
-            _ => return None,
-        };
+        if !rest.is_empty() {
+            return None;
+        }
         if self.values {
-            Some(binding.clone())
+            Some(local.binding.clone())
         } else {
-            binding.ty().cloned().map(Binding::variable)
+            local.binding.ty().cloned().map(Binding::variable)
         }
     }
 
@@ -551,6 +545,13 @@ impl Resolver for LocalScope<'_> {
 
     fn constant_name(&self, name: &str) -> ConstantName {
         match self.local(name) {
+            // A skipped operand is checked from inside the projection,
+            // after the reduction has bound the current element.
+            Some(local)
+                if self.values && local.index.is_some() && local.binding.value().is_some() =>
+            {
+                ConstantName::ConstantOrType
+            }
             Some(_) => ConstantName::Variable,
             None => self.parent.constant_name(name),
         }

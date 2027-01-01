@@ -34128,10 +34128,16 @@ fn a_reduction_gives_the_width_of_a_declaration_of_an_elaborated_design() {
          localparam W = A.sum with (int'(item));
          localparam V = A.sum(v) with (int'(v));
          localparam N = A.sum();
+         localparam K = type(A.sum with (item.index)) == type(int);
+         localparam C = A.sum with (int'(item < 8 && item > 0));
+         function automatic int pick();
+           return A.sum(x) with (x < 8 ? x : 0);
+         endfunction
          function automatic int f(); int q[$] = '{1, 2, 3};
            q.sum(); void'(q.sum()); return q.sum(v) with (v * v.index); endfunction
          logic [W-1:0] w; logic [V-1:0] v; logic [A.sum with (int'(item))-1:0] direct;
          logic [f()-1:0] called;
+         if (K && C == 1) begin : matched logic [pick()-1:0] picked; end
          if (N == 1) begin : one logic [A.xor-1:0] z; end
          endmodule\n";
     let parse = Language::SystemVerilog.parse(text);
@@ -34144,6 +34150,7 @@ fn a_reduction_gives_the_width_of_a_declaration_of_an_elaborated_design() {
         ("v", 17),
         ("direct", 17),
         ("called", 8),
+        ("picked", 2),
         ("z", 13),
     ] {
         let object = found
@@ -34221,6 +34228,24 @@ fn the_iterator_of_a_reduction_is_local_to_its_with_clause() {
              return q.sum with (p.pop_front() * item) * 10 + p.size();",
             1400,
         ),
+        // The iterator selects the variable the method writes (§7.10.2,
+        // §7.9.4). The same-named local stays hidden while selecting it.
+        (
+            "int a[2] = '{0, 1}; int q[2][$] = '{'{8}, '{9}}; int item = 1;
+             return a.sum with (q[item].pop_front()) + 100 * q[0].size();",
+            17,
+        ),
+        (
+            "int a[2] = '{1, 0}; int q[2][$] = '{'{1, 8}, '{2, 9}};
+             return a.sum(v) with (q[v].pop_back) + 100 * q[1].size();",
+            117,
+        ),
+        (
+            "int a[2] = '{0, 1}; int keys[2] = '{0, 0}; int m[int] = '{7: 4};
+             int hits = a.sum with (m.first(keys[item]));
+             return 100 * hits + keys[0] + keys[1];",
+            214,
+        ),
         // The value may be done without (§13.4.1).
         (
             "int a[2] = '{1, 2}; a.sum(); a.sum; void'(a.sum()); return 4;",
@@ -34245,6 +34270,78 @@ fn the_iterator_of_a_reduction_is_local_to_its_with_clause() {
     );
     assert!(diagnostics.all().is_empty(), "{diagnostics:?}");
     assert_eq!(eval_sv(&scope, "R").to_i128(), Some(3));
+}
+
+/// A conditional can be the whole projection (§7.12.3, §11.4.11). Both arms
+/// see the iterator, including when the function body is checked before use.
+#[test]
+fn a_reduction_can_project_a_conditional() {
+    let scope = scope_of_sv(
+        "localparam int A[2] = '{4, 6};
+         localparam R = A.sum(v) with (v == 4 ? v : 0);
+         function automatic int f();
+           return (A).sum with (item == 4 ? 0 : item);
+         endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "R").to_i128(), Some(4));
+    assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(6));
+}
+
+/// For each operator the first element skips the right operand and the
+/// other two read it. Only the iterator is bound by the clause (§11.4.7).
+#[test]
+fn a_reduction_keeps_its_iterator_in_a_skipped_operand() {
+    let scope = scope_of_sv(
+        "int signal;
+         localparam int A[3] = '{0, 4, 9};
+         localparam R = A.sum with (int'(item > 0 && item < 8));
+         localparam S = A.sum(v) with (int'(v == 0 || v > 8));",
+    );
+    assert_eq!(eval_sv(&scope, "R").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "S").to_i128(), Some(2));
+    for expression in [
+        "A.sum with (int'(item > 0 && item < signal))",
+        "A.sum(v) with (int'(v == 0 || v > signal))",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {diagnostics:?}");
+        };
+        assert_eq!(reported_text(expression, error.range), "signal");
+        assert!(error.message.contains("`signal` is a variable"));
+    }
+}
+
+/// An iterator's index in a type reference is a query on the element's
+/// position or key (§6.23, §7.12.4). The wildcard index has no type.
+#[test]
+fn a_reduction_reads_the_index_type_in_a_type_reference() {
+    let scope = scope_of_sv(
+        "localparam byte A[2] = '{4, 6};
+         byte keys[shortint]; byte wild[*];
+         localparam R = type(A.sum with (item.index)) == type(int);",
+    );
+    assert_eq!(eval_sv(&scope, "R").to_i128(), Some(1));
+    for index in ["v.index", "v.index()", "(v).index"] {
+        let query = format!("type(keys.sum(v) with ({index})) == type(shortint)");
+        assert_eq!(eval_sv(&scope, &query).to_i128(), Some(1), "{query}");
+    }
+    for (path, message) in [
+        ("item.index", "wildcard index type"),
+        (
+            "u.index",
+            "a type reference shall not contain a hierarchical name",
+        ),
+    ] {
+        let query = format!("type(wild.sum with ({path})) == type(int)");
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, &query, &mut diagnostics), None);
+        let [error] = diagnostics.errors() else {
+            panic!("{query}: {diagnostics:?}");
+        };
+        assert!(error.message.contains(message), "{query}: {error:?}");
+    }
 }
 
 /// The bits of a four-state reduction are those of the operator the method

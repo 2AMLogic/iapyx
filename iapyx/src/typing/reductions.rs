@@ -95,12 +95,18 @@ pub(crate) struct IteratorClause {
     pub(crate) expression: SyntaxNode,
 }
 
+/// A conditional at the top level of a projection has its own expression
+/// kind. A constraint block has no expression among its direct children.
+fn clause_expression(clause: &SyntaxNode) -> Option<SyntaxNode> {
+    ast::exprs(clause).next()
+}
+
 impl IteratorClause {
     /// `None` when the clause holds no expression, as the constraint block
     /// of a `randomize` does (§18.7), or when the arguments are anything but
     /// one identifier.
     pub(crate) fn of(clause: &SyntaxNode, arguments: Option<&ast::ArgList>) -> Option<Self> {
-        let expression = clause.child_node(SyntaxKind::EXPR)?;
+        let expression = clause_expression(clause)?;
         let written: Vec<_> = arguments.iter().flat_map(|list| list.args()).collect();
         let (name, declared) = match written.as_slice() {
             _ if arguments.is_some_and(ast::ArgList::has_trailing_comma) => return None,
@@ -136,7 +142,7 @@ impl IteratorClause {
 /// iterator and read nothing, well formed or not (IEEE 1800-2017 §7.12).
 pub(crate) fn iterates(call: &SyntaxNode) -> bool {
     call.child_node(SyntaxKind::WITH_CLAUSE)
-        .is_some_and(|clause| clause.child_node(SyntaxKind::EXPR).is_some())
+        .is_some_and(|clause| clause_expression(&clause).is_some())
 }
 
 /// The children of `node` that read names of the scope it is written in. The
@@ -329,7 +335,7 @@ impl Evaluator<'_> {
         if let Some(found) = IteratorClause::of(&clause, call.args.as_ref()) {
             return Ok(Some(found));
         }
-        if clause.child_node(SyntaxKind::EXPR).is_none() {
+        if clause_expression(&clause).is_none() {
             return Err(self.error(
                 clause.text_range(),
                 format!("the `with` clause of `{name}` holds an expression in parentheses"),
@@ -383,38 +389,12 @@ impl Evaluator<'_> {
         })
     }
 
-    /// Whether `node` holds a path that starts at an iterator in scope. A
-    /// method that writes a variable of a constant function reads its path
-    /// among those variables, where no iterator is declared.
-    pub(super) fn names_iterator(&self, node: &SyntaxNode) -> bool {
-        std::iter::once(node.clone())
-            .chain(node.descendants())
-            .filter(|node| node.kind() == SyntaxKind::PATH_EXPR)
-            .any(|path| {
-                path.child_text(SyntaxKind::PATH_NAME)
-                    .is_some_and(|name| self.scope.iterator_index(name).is_some())
-            })
-    }
-
-    /// The iterator whose `index` the names of a path start with, where its
-    /// keys have no type to read one in: the error at `index` (IEEE 1800-2017
-    /// §7.8.1, §7.12.4). `None` for every other path.
-    pub(super) fn untyped_iterator_index(
-        &mut self,
-        path: &SyntaxNode,
-        names: &[&str],
-    ) -> Option<Evaluated> {
-        let [name, member, ..] = names else {
-            return None;
-        };
-        if identifier_key(member) != "index" || self.scope.iterator_index(name)?.binding.is_some() {
-            return None;
-        }
-        let at = path
-            .child_nodes(SyntaxKind::PATH_NAME)
-            .nth(1)
-            .map_or_else(|| path.text_range(), |member| member.text_range());
-        Some(self.no_iterator_index(at))
+    /// A method writes through the first name of its target path. An
+    /// iterator in a selector, as in `q[item].pop_front()`, is only read.
+    pub(super) fn writes_iterator(&self, target: &ast::PathExpr) -> bool {
+        target
+            .name()
+            .is_some_and(|name| self.scope.iterator_index(name).is_some())
     }
 
     fn no_iterator_index(&mut self, at: TextRange) -> Evaluated {
@@ -426,7 +406,8 @@ impl Evaluator<'_> {
     }
 
     /// `v.index()` and `v.index(1)` of an iterator `v`, `None` for any other
-    /// callee (IEEE 1800-2017 §7.12.4). `v.index` is a path, read as a name.
+    /// callee (IEEE 1800-2017 §7.12.4). A bare `v.index` is read as the
+    /// first member selection in `resolve_path`.
     pub(super) fn iterator_index_call(
         &mut self,
         call: &ast::Call,
@@ -471,7 +452,7 @@ impl Evaluator<'_> {
     /// 1800-2017 §7.12.4). The iterator stands for an element of the first
     /// dimension, as the nested `m.sum with (item.sum with (item))` of
     /// §7.12.3 reads it, so a later one has no index to give.
-    fn index_of_iterator(
+    pub(super) fn index_of_iterator(
         &mut self,
         name: &str,
         member: &SyntaxNode,

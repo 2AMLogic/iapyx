@@ -1311,7 +1311,6 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `reduce`
 - `reduction_clause`
 - `projected`
-- `untyped_iterator_index`
 - `index_of_iterator`
 - `iterator_dimension`
 - `children_in_scope`
@@ -1324,6 +1323,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::a_reduction_has_the_type_of_the_element_or_of_its_with_clause`
 - `tests/typing_sv.rs::a_reduction_gives_the_width_of_a_declaration_of_an_elaborated_design`
 - `tests/typing_sv.rs::the_iterator_of_a_reduction_is_local_to_its_with_clause`
+- `tests/typing_sv.rs::a_reduction_can_project_a_conditional`
+- `tests/typing_sv.rs::a_reduction_keeps_its_iterator_in_a_skipped_operand`
+- `tests/typing_sv.rs::a_reduction_reads_the_index_type_in_a_type_reference`
 - `tests/typing_sv.rs::reductions_of_unknown_bits_of_reals_of_structs_and_of_no_element`
 - `tests/typing_sv.rs::a_reduction_reports_what_breaks_a_rule_where_it_is_written`
 - `tests/typing_differential.rs::reductions_of_unpacked_arrays_match_verilator_at_runtime`
@@ -5135,13 +5137,20 @@ and in a constant function (IEEE 1800-2017 §7.12.3), by
 array methods of §7.12, `min`, `sort` and `find` among them, are reported as
 unsupported.
 
+The iterator is in scope in both arms of a conditional projection and in
+the right operand of `&&` or `||`, even when the left operand decides the
+result (§11.4.7, §11.4.11). In `type(A.sum with (item.index))`, the result
+has the index type of `A` (§6.23, §7.12.4). A constant function can also
+use the iterator to select a queue to update. In
+`a.sum with (q[item].pop_front())` the pop changes `q[item]`.
+
 The rows were measured on 2027-01-01 with the pinned Icarus Verilog 13.0
 (`iverilog -g2012`) and Verilator 5.054 (`verilator --binary -Wno-fatal`).
 Icarus Verilog has none of the methods: `a.sum()` is `has no method
 "sum(...)"`, `a.sum` is `does not have a field named: sum`, and `a.and()`,
 `a.or()`, `a.xor()` and a `with` clause are syntax errors
 (`tests/typing_differential.rs::iverilog_has_no_reduction_method`).
-`reductions_of_unpacked_arrays_match_verilator_at_runtime` compares 186
+`reductions_of_unpacked_arrays_match_verilator_at_runtime` compares 189
 calls with Verilator at run time and finds no mismatch.
 
 | Construct | Verilator 5.054 | This crate | Clause |

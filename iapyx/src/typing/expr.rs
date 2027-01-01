@@ -1376,9 +1376,6 @@ impl Evaluator<'_> {
         } else {
             Vec::new()
         };
-        if let Some(error) = self.untyped_iterator_index(node, &names) {
-            return error;
-        }
         if let Some((name, message)) = names.first().and_then(|name| {
             let message = self.scope.reference_error(name, node.text_range())?;
             Some((*name, message))
@@ -1560,13 +1557,35 @@ impl Evaluator<'_> {
                 names: key.to_vec(),
                 steps: Vec::new(),
             });
-        for step in value_selections(node, rest) {
+        for (position, step) in value_selections(node, rest).enumerate() {
             let child = match step {
                 Ok(child) => child,
                 Err((range, message)) => return self.error(range, message),
             };
             if before == Some(&child) {
                 break;
+            }
+            // Only a direct `v.index` queries the iterator (§7.12.4). Read
+            // it as a member even in type references, where a dot cannot
+            // extend the name of a binding (§6.23).
+            if let (0, Some([name]), SyntaxKind::PATH_NAME) = (position, scope_key, child.kind()) {
+                if let Some(index) =
+                    self.index_of_iterator(name, &child, &MethodCall::bare(&child), want)
+                {
+                    if index.ty == DataType::Error {
+                        return index;
+                    }
+                    if write_target {
+                        return self.error(
+                            node.text_range(),
+                            "the assignment target shall be a variable",
+                        );
+                    }
+                    holder = None;
+                    ty = index.ty;
+                    value = index.value;
+                    continue;
+                }
             }
             if bit && child.kind() == SyntaxKind::SELECT {
                 return self.repeated_bit_select(&child);

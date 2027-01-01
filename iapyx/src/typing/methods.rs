@@ -866,19 +866,6 @@ impl Evaluator<'_> {
         receiver_path: Option<&ReadPath<'_>>,
         want: bool,
     ) -> Evaluated {
-        if let Some(argument) = call
-            .arguments()
-            .iter()
-            .find(|argument| self.names_iterator(argument.syntax()))
-        {
-            return self.unsupported(
-                argument.syntax().text_range(),
-                format!(
-                    "the iterator of an array method in the argument of `{}`, which writes it",
-                    Method::Array(method).name()
-                ),
-            );
-        }
         match self.iterator {
             Some(iterate) => iterate(self, method, call, name, receiver, receiver_path, want),
             None if !want => {
@@ -943,6 +930,16 @@ impl Evaluator<'_> {
             );
             return Err(());
         };
+        if self.writes_iterator(&path) {
+            self.diags.unsupported(
+                argument.syntax().text_range(),
+                format!(
+                    "the iterator of an array method in the argument of `{}`, which writes it",
+                    Method::Array(method).name()
+                ),
+            );
+            return Err(());
+        }
         if !self.check_writable(&path) {
             return Err(());
         }
@@ -1523,7 +1520,7 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Option<Evaluated> {
         let pops = self.pops?;
-        if self.names_iterator(callee.syntax()) {
+        if self.writes_iterator(callee) {
             return None;
         }
         match pops(self, callee, call, want) {
