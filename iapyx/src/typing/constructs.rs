@@ -22,7 +22,7 @@ use crate::typing::expr::{
 };
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::operators::{
-    can_order_strings, compare_strings, is_unbounded_endpoint, operands_of, string_of,
+    can_order_strings, compare_strings, is_unbounded_endpoint, operands_of, string_of, TakenBraces,
 };
 use crate::typing::scope::Binding;
 use crate::typing::value::{AggregateSize, Value};
@@ -178,25 +178,23 @@ impl Evaluator<'_> {
     pub(crate) fn argument(&mut self, argument: &ast::Arg, want: bool) -> Evaluated {
         match argument.expr() {
             Some(ast::Expr::Node(kind)) => self.eval(kind.syntax(), SELF, want),
-            _ => self.argument_in(argument, SELF, want),
+            _ => self.token_argument(argument, SELF),
         }
     }
 
-    /// Reads one argument of a call as the source of an assignment to a
-    /// formal argument that gives `ctx` (IEEE 1800-2017 §10.8).
-    fn argument_in(&mut self, argument: &ast::Arg, ctx: Context, want: bool) -> Evaluated {
+    /// Reads an argument of a call that is a token of its own, in `ctx`.
+    fn token_argument(&mut self, argument: &ast::Arg, ctx: Context) -> Evaluated {
         match argument.expr() {
-            Some(ast::Expr::Node(kind)) => self.assignment_source(kind.syntax(), ctx, want),
             Some(ast::Expr::Str(token)) => self.string_literal(&token, ctx),
             Some(ast::Expr::Token(token)) => self.token(&token, ctx),
-            None => self.unsupported(argument.syntax().text_range(), "an empty argument"),
+            _ => self.unsupported(argument.syntax().text_range(), "an empty argument"),
         }
     }
 
-    /// [`Self::argument`] for a formal argument of type `target`: an
+    /// [`Self::argument`] for a formal argument of type `target`, which the
+    /// argument is the source of an assignment to (IEEE 1800-2017 §10.8): an
     /// assignment pattern at the top of the argument takes that type, as an
-    /// initializer takes the type of what it initializes (IEEE 1800-2017
-    /// §10.9).
+    /// initializer takes the type of what it initializes (§10.9).
     pub(crate) fn argument_typed(
         &mut self,
         argument: &ast::Arg,
@@ -207,8 +205,9 @@ impl Evaluator<'_> {
             if let Some(evaluated) = self.assignment_pattern(kind.syntax(), Some(target), want) {
                 return evaluated;
             }
+            return self.assignment_source(kind.syntax(), target, want);
         }
-        self.argument_in(argument, Context::of_target(target), want)
+        self.token_argument(argument, Context::of_target(target))
     }
 
     /// An explicitly typed pattern is a self-determined expression (§10.9).
@@ -1179,10 +1178,15 @@ impl Evaluator<'_> {
             let text = arg.syntax().text().to_owned();
             // The array the value gives is the target's (§7.5.1): braces
             // with no element are its, and no vector without an operand.
-            if let Some(ast::Expr::Node(kind)) = arg.expr() {
-                self.give_array_braces(kind.syntax(), ty);
-            }
-            let evaluated = self.argument(arg, want);
+            let evaluated = match arg.expr() {
+                Some(ast::Expr::Node(kind)) => {
+                    let value = kind.syntax();
+                    self.with_taken_braces(TakenBraces::by(value, ty), |this| {
+                        this.eval(value, SELF, want)
+                    })
+                }
+                _ => self.argument(arg, want),
+            };
             if evaluated.ty == DataType::Error {
                 return Self::poison();
             }
@@ -2265,7 +2269,7 @@ impl Evaluator<'_> {
         if !has_subparts || entry_kind(&value) == Some(SyntaxKind::ASSIGN_PATTERN) {
             return Ok(Fallback::Whole(item));
         }
-        let ty = self.pattern_expr(&value, SELF, false).ty;
+        let ty = self.pattern_expr(&value, None, false).ty;
         if ty == DataType::Error {
             return Err(Self::poison());
         }
@@ -2840,7 +2844,7 @@ impl Evaluator<'_> {
             ast::Expr::Node(kind) => (kind.syntax().text_range(), kind.syntax().text()),
             ast::Expr::Str(token) | ast::Expr::Token(token) => (token.text_range(), token.text()),
         };
-        let evaluated = self.pattern_expr(value, Context::of_target(ty), want);
+        let evaluated = self.pattern_expr(value, Some(ty), want);
         if evaluated.ty == DataType::Error {
             return Self::poison();
         }
@@ -2886,11 +2890,23 @@ impl Evaluator<'_> {
         Evaluated::new(ty.clone(), Some(converted))
     }
 
-    fn pattern_expr(&mut self, value: &ast::Expr, ctx: Context, want: bool) -> Evaluated {
+    /// A value of an assignment pattern that is no pattern itself, as the
+    /// source of an assignment to `target`, or on its own without one.
+    fn pattern_expr(
+        &mut self,
+        value: &ast::Expr,
+        target: Option<&DataType>,
+        want: bool,
+    ) -> Evaluated {
+        let ctx = target.map_or(SELF, Context::of_target);
         match value {
             ast::Expr::Node(kind) => {
-                let evaluated = self.assignment_source(kind.syntax(), ctx, want);
-                self.only_value(evaluated, kind.syntax().text_range())
+                let node = kind.syntax();
+                let evaluated = match target {
+                    Some(target) => self.assignment_source(node, target, want),
+                    None => self.with_stream_source(node, |this| this.eval(node, ctx, want)),
+                };
+                self.only_value(evaluated, node.text_range())
             }
             ast::Expr::Str(token) => self.string_literal(token, ctx),
             ast::Expr::Token(token) => self.token(token, ctx),

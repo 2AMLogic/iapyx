@@ -31,6 +31,7 @@ use crate::design::{
 };
 use crate::typing::data_type::DataType;
 use crate::typing::scope::{hierarchical_name_error, identifier_key};
+use crate::typing::EMPTY_BRACES;
 
 /// What lowering makes of a hierarchical name where an expression stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,15 +249,25 @@ pub(super) struct Retype {
     references: Vec<usize>,
 }
 
+/// What a value written in braces leaves to report until its target is
+/// known.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Braces {
+    /// The value is written as a concatenation, which gives an unpacked
+    /// array its elements (IEEE 1800 §10.10).
+    pub concatenation: bool,
+    /// Its empty braces `{}` the target takes, which are in error unless
+    /// the target is an unpacked array.
+    pub empty: Vec<Loc>,
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum Check {
-    /// The value is assignment-compatible with the target. `braces` says it
-    /// is written as a concatenation, which gives an unpacked array its
-    /// elements (IEEE 1800 §10.10).
+    /// The value is assignment-compatible with the target.
     Assignment {
         target: Typed,
         source: Option<Typed>,
-        braces: bool,
+        braces: Braces,
         loc: Loc,
         value: String,
         /// Reads the type of the value again, where `source` has none.
@@ -551,7 +562,7 @@ impl Elaborator<'_> {
         ctx: Ctx,
         target: Typed,
         source: Option<Typed>,
-        braces: bool,
+        braces: Braces,
         value: &SyntaxNode,
         retype: Option<Retype>,
     ) {
@@ -2151,12 +2162,22 @@ impl Elaborator<'_> {
                     }
                     target => target,
                 };
-                if matches!(target, Typed::Known(DataType::Array(_))) && braces {
+                if matches!(target, Typed::Known(DataType::Array(_))) && braces.concatenation {
                     self.unsupported(
                         Section::SvAssignments,
                         loc,
                         "an unpacked array concatenation",
                     );
+                    return;
+                }
+                // No array takes the empty braces, and a path that leads
+                // nowhere is the one error of its assignment.
+                if !braces.empty.is_empty() {
+                    if !matches!(target, Typed::Unknown) {
+                        for at in braces.empty {
+                            self.error(Code::Assignment, at, EMPTY_BRACES.to_owned());
+                        }
+                    }
                     return;
                 }
                 let source = match source {

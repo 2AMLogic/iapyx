@@ -3156,6 +3156,57 @@ fn empty_braces_an_unpacked_array_takes_are_not_reported_as_empty() {
     }
 }
 
+/// The target of one assignment says what its empty braces are (IEEE
+/// 1800-2017 §10.8, §10.10), and nothing of another: one evaluator that
+/// read the braces for an unpacked array, or for a target whose type
+/// failed, reports the same braces as a fresh one does when an integral, a
+/// real or a string target takes them next, or when they stand on their
+/// own.
+#[test]
+fn the_target_of_one_assignment_does_not_excuse_the_empty_braces_of_another() {
+    let scope = scope_of_sv("int q[$]; int d[]; int a[2]; string s; real r;");
+    let of = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    let arrays = [of("q"), of("d"), of("a"), DataType::Error];
+    // The next target, or none where the braces are read on their own.
+    let next = [Some(of("s")), Some(of("r")), Some(DataType::int()), None];
+    for text in ["{}", "({})", "1 ? {} : {}", "({} : {} : {})"] {
+        let node = expr_sv(text);
+        for target in &next {
+            // What is reported of the braces, after `first` took them.
+            let reported = |first: Option<&DataType>, want: bool| {
+                let mut diagnostics = Diagnostics::new();
+                let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
+                if let Some(first) = first {
+                    evaluator.check_assignment(&node, first);
+                    evaluator.evaluate(&node, Some(first));
+                }
+                match target {
+                    _ if want => assert_eq!(evaluator.evaluate(&node, target.as_ref()), None),
+                    Some(target) => evaluator.check_assignment(&node, target),
+                    None => assert_eq!(evaluator.type_of(&node), DataType::Error),
+                }
+                diagnostics
+                    .all()
+                    .iter()
+                    .filter(|diagnostic| diagnostic.message == EMPTY_BRACES)
+                    .map(|diagnostic| diagnostic.range)
+                    .collect::<Vec<_>>()
+            };
+            for want in [false, true] {
+                let alone = reported(None, want);
+                assert!(!alone.is_empty(), "{text} for {target:?}");
+                for array in &arrays {
+                    assert_eq!(
+                        reported(Some(array), want),
+                        alone,
+                        "{text} for {target:?} after {array}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn concatenation_selects_preserve_the_state_type_of_the_operands() {
     let scope =

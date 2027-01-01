@@ -28,9 +28,7 @@ use crate::typing::case::{CaseComparison, DontCares};
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, VectorType};
 use crate::typing::declaration::{bind_enum_names, bind_typedef, declares_enum, signing_only};
 use crate::typing::diagnostics::Diagnostics;
-use crate::typing::evaluator::{
-    Context, Evaluated, Evaluator, Options, Spendings, ValueProbe, SELF,
-};
+use crate::typing::evaluator::{Evaluated, Evaluator, Options, Spendings, ValueProbe, SELF};
 use crate::typing::expr::{
     contains_call_or, counts_from_last, part_select_operator, position_counts_from_last,
     value_selections, variable_read, whole_expression, Bound, ReadPath, Selected, Selection,
@@ -1794,7 +1792,7 @@ impl<'a> Evaluator<'a> {
         let evaluated = self
             .assignment_pattern(node, Some(ty), want)
             .unwrap_or_else(|| {
-                let evaluated = self.assignment_source(node, Context::of_target(ty), want);
+                let evaluated = self.assignment_source(node, ty, want);
                 self.only_value(evaluated, node.text_range())
             });
         // A pattern can produce a value without reading every entry (§10.9).

@@ -10,7 +10,7 @@ use iapyx_syntax::SyntaxKind::{self, *};
 use iapyx_syntax::{SyntaxNode, SyntaxToken};
 use iapyx_value::{Bit, Sign, Vec4};
 
-use super::hierarchical::{Check, HierarchicalNames, Typed};
+use super::hierarchical::{Braces, Check, HierarchicalNames, Typed};
 use super::subroutine::CallSite;
 use super::{plan, Ctx, Elaborator};
 use crate::design::{
@@ -24,7 +24,7 @@ use crate::typing::system::{
     dynamic_bit_stream_operand, is_standard_function, is_system_task, queries_type,
     written_argument_positions, BitQuery,
 };
-use crate::typing::WrittenCast;
+use crate::typing::{empty_braces_of, TakenBraces, WrittenCast};
 
 /// The assignment rules to apply now or once a hierarchical name resolves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1379,13 +1379,17 @@ impl Elaborator<'_> {
         Some(DataType::Array(array))
     }
 
-    /// Whether the expression is written in braces, or a branch of it is.
+    /// Whether the expression is written in braces, or a branch or a corner
+    /// of it is, which takes the target the whole does (IEEE 1800 §10.8).
     pub(super) fn is_concatenation(&self, expr: ExprId) -> bool {
         match &self.design().expr(expr).kind {
             ExprKind::Concat(_) | ExprKind::Replicate { .. } => true,
             ExprKind::Conditional {
                 then, otherwise, ..
             } => self.is_concatenation(*then) || self.is_concatenation(*otherwise),
+            ExprKind::MinTypMax { min, typ, max } => [min, typ, max]
+                .into_iter()
+                .any(|corner| self.is_concatenation(*corner)),
             _ => false,
         }
     }
@@ -1450,7 +1454,8 @@ impl Elaborator<'_> {
         let loc = self.loc(value);
         // The braces give the elements of an unpacked array (§10.10), which
         // the lowered concatenation of bits does not hold.
-        if matches!(target, Typed::Known(DataType::Array(_))) && self.is_concatenation(rhs) {
+        let concatenation = self.is_concatenation(rhs);
+        if matches!(target, Typed::Known(DataType::Array(_))) && concatenation {
             self.unsupported(
                 Section::SvAssignments,
                 loc,
@@ -1458,6 +1463,23 @@ impl Elaborator<'_> {
             );
             return;
         }
+        // A target named through a hierarchy is known once its path
+        // resolves. Until then nothing says whether an array takes the empty
+        // braces of the value, so the check that waits decides it.
+        let (mut taken, mut empty) = (TakenBraces::default(), Vec::new());
+        if matches!(target, Typed::Awaited(_)) {
+            taken = TakenBraces::undecided(value);
+            // What lowering reported of the value stands alone, as it does
+            // where the evaluator reports the braces
+            // ([`Self::forward_value_errors`]).
+            if !self.reported_in_apart_from_selects(loc) {
+                empty.extend(empty_braces_of(value).iter().map(|node| self.loc(node)));
+            }
+        }
+        let braces = Braces {
+            concatenation,
+            empty,
+        };
         let lowered = self.lowered();
         let mut depth_limited = false;
         let queried = self.with_procedural_site(ctx, loc, |site| {
@@ -1467,7 +1489,8 @@ impl Elaborator<'_> {
                 site,
                 lowered,
                 |evaluator| {
-                    let ty = evaluator.type_of(value);
+                    let ty =
+                        evaluator.with_taken_braces(taken, |evaluator| evaluator.type_of(value));
                     depth_limited = evaluator.depth_limited();
                     ty
                 },
@@ -1500,7 +1523,6 @@ impl Elaborator<'_> {
             || matches!(source, Some(Typed::Awaited(_)))
             || retype.is_some()
         {
-            let braces = self.is_concatenation(rhs);
             self.check_assignment_later(ctx, target, source, braces, value, retype);
         } else if let Some(source) = source {
             self.compare_assigned(&target, &source, loc, value.text());

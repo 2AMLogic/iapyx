@@ -12,7 +12,7 @@ use super::hierarchy::MAX_ELEMENTS;
 use super::value::Value;
 use crate::design::{Code, Diagnostic, Element, Loc, Section};
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, RealType};
-use crate::typing::{empty_braces_of, signing_only, writes_type};
+use crate::typing::{signing_only, writes_type};
 
 /// The scope a parameter's type and value are read in. A constant
 /// expression of it is read whole by the typing layer's evaluator over the
@@ -39,6 +39,11 @@ pub(crate) trait Expressions {
     /// It is the source of an assignment, which [`Self::expression`] with no
     /// target is not (IEEE 1800-2017 §11.4.14).
     fn expression_in_width(&mut self, node: &SyntaxNode, width: Option<u32>) -> Read;
+
+    /// Reads the initializer of an array parameter on its own. The array
+    /// takes its empty braces `{}` as an unpacked array concatenation of no
+    /// elements (IEEE 1800-2017 §10.10), so they are no error of their own.
+    fn array_source(&mut self, node: &SyntaxNode) -> Read;
 
     /// Resolve a name in a written type at its source position. A failed
     /// lookup with a diagnostic gives `Some(Value::Error)`.
@@ -818,16 +823,9 @@ fn evaluate_value(
             plain(cx.expression(node, target.as_ref()).value)
         }
         ResolvedType::Array { .. } => {
-            // The array takes empty braces as an unpacked array
-            // concatenation of no elements (§10.10), which is not read
-            // here: they are no vector to evaluate, and no array.
-            let value = empty_braces_of(node)
-                .is_empty()
-                .then(|| cx.expression_in_width(node, None).value);
+            let value = cx.array_source(node).value;
             match value {
-                Some(value @ (Value::Array { .. } | Value::Error)) => {
-                    plain(convert(cx, value, ty, node))
-                }
+                Value::Array { .. } | Value::Error => plain(convert(cx, value, ty, node)),
                 _ => {
                     let report = format!(
                         "the array parameter `{name}` of `{module}` takes an array, not `{}`",

@@ -791,6 +791,11 @@ impl Expressions for Context<'_> {
         self.record(read)
     }
 
+    fn array_source(&mut self, node: &SyntaxNode) -> Read {
+        let read = const_fn::array_source(self, node);
+        self.record(read)
+    }
+
     fn lookup_at(&mut self, name: &str, at: &SyntaxNode) -> Option<Value> {
         const_fn::lookup_at(self, name, at).unwrap_or_else(|diagnostic| {
             self.builder.diagnostics.push(diagnostic);

@@ -1875,6 +1875,18 @@ impl Expressions for RangeConstants<'_, '_> {
         self.record(result)
     }
 
+    fn array_source(&mut self, node: &SyntaxNode) -> Read {
+        let result = self.typed(|site| {
+            super::plan::array_source_resolved(
+                self.elaborator.hierarchy,
+                self.ctx.plan_scope,
+                node,
+                site,
+            )
+        });
+        self.record(result)
+    }
+
     fn lookup_at(&mut self, name: &str, at: &SyntaxNode) -> Option<Value> {
         self.typed(|site| {
             super::plan::lookup_resolved(

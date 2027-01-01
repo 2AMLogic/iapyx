@@ -9,7 +9,7 @@ use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxNode};
 
 use super::decl::{Scan, View};
-use super::hierarchical::Typed;
+use super::hierarchical::{Braces, Typed};
 use super::{direction_of, plan, Ctx, Elaborator, NonValueName};
 use crate::body_rules::{self, Body, Rule};
 use crate::design::{
@@ -824,7 +824,7 @@ impl Elaborator<'_> {
         };
         if self.awaits_type(value) {
             let (target, source) = (Typed::Known(target), Typed::Awaited(value));
-            self.check_assignment_later(ctx, target, Some(source), false, node, None);
+            self.check_assignment_later(ctx, target, Some(source), Braces::default(), node, None);
             return;
         }
         // A resolved object or function has a declared type even if typing

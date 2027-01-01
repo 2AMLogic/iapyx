@@ -46,6 +46,7 @@ use crate::typing::diagnostics::Diagnostics;
 use crate::typing::expr::ReadPath;
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{ArrayMethod, MethodCall};
+use crate::typing::operators::TakenBraces;
 use crate::typing::scope::{FunctionReturnTypes, LocalNames, LocalScope, Resolver};
 use crate::typing::value::Value;
 
@@ -703,11 +704,11 @@ pub struct Evaluator<'a> {
     /// assignment or case selector (IEEE 1800-2017 §11.9). The declaration
     /// and value passes share these types by expression node.
     pub(super) tagged_targets: Rc<RefCell<Vec<(SyntaxNode, DataType)>>>,
-    /// The empty braces `{}` that stand as the source of an assignment-like
-    /// context whose target is an unpacked array (IEEE 1800-2017 §10.8,
-    /// §10.10). The declaration and value passes share them by node; any
-    /// other empty braces are an error where they are read.
-    pub(super) array_braces: Rc<RefCell<Vec<SyntaxNode>>>,
+    /// The empty braces `{}` the target of the assignment being read takes
+    /// (IEEE 1800-2017 §10.8, §10.10), set for that read alone
+    /// ([`Self::with_taken_braces`]). Any other empty braces are an error
+    /// where they are read.
+    pub(super) taken_braces: TakenBraces,
     /// A record or enum declaration has one identity across the scopes
     /// used to check and execute a function (§6.22.1).
     pub(super) nominal_types: Rc<RefCell<Vec<(SyntaxNode, DataType)>>>,
@@ -807,7 +808,7 @@ impl<'a> Evaluator<'a> {
             folding_value: false,
             checked_operands: Rc::default(),
             tagged_targets: Rc::default(),
-            array_braces: Rc::default(),
+            taken_braces: TakenBraces::default(),
             nominal_types: Rc::default(),
             checked_unused_defaults: Rc::default(),
             in_elaboration_constant: false,
@@ -928,7 +929,7 @@ impl<'a> Evaluator<'a> {
         let Some(target) = target else {
             return self.eval(expr, SELF, true).value;
         };
-        let result = self.assignment_source(expr, Context::of_target(target), true);
+        let result = self.assignment_source(expr, target, true);
         if result.incompatible_assignment(target, true) {
             self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
             return None;
@@ -937,18 +938,22 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Read the source of an assignment or of an assignment-like context
-    /// (IEEE 1800-2017 §10.8) whose target gives `ctx`. A streaming
-    /// concatenation at the top of `expr`, through any parentheses, does not
-    /// extend as an integral value does: in a wider target it is
-    /// left-justified and filled with zeros on the right (§11.4.14). Any
-    /// other expression is read by [`Self::eval`].
+    /// (IEEE 1800-2017 §10.8) to `target`. A streaming concatenation at the
+    /// top of `expr`, through any parentheses, does not extend as an
+    /// integral value does: in a wider target it is left-justified and
+    /// filled with zeros on the right (§11.4.14). Empty braces are read for
+    /// `target` ([`Self::with_taken_braces`]). Any other expression is read
+    /// by [`Self::eval`].
     pub(crate) fn assignment_source(
         &mut self,
         expr: &SyntaxNode,
-        ctx: Context,
+        target: &DataType,
         want: bool,
     ) -> Evaluated {
-        let mut evaluated = self.with_stream_source(expr, |this| this.eval(expr, ctx, want));
+        let ctx = Context::of_target(target);
+        let mut evaluated = self.with_taken_braces(TakenBraces::by(expr, target), |this| {
+            this.with_stream_source(expr, |this| this.eval(expr, ctx, want))
+        });
         let Some(target) = ctx.width else {
             return evaluated;
         };
@@ -1023,7 +1028,7 @@ impl<'a> Evaluator<'a> {
         if self.pattern_or_new(expr, Some(target), false).is_some() {
             return;
         }
-        let result = self.assignment_source(expr, Context::of_target(target), false);
+        let result = self.assignment_source(expr, target, false);
         if result.incompatible_assignment(target, false) {
             self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
         }
@@ -1079,9 +1084,7 @@ impl<'a> Evaluator<'a> {
     /// Read a target-typed pattern or allocation. Only a pattern can be
     /// enclosed in parentheses. Each pair of parentheses and the construct
     /// itself consume one level of the depth budget. Ordinary evaluation
-    /// reports any depth error if this walk reaches the limit. Empty braces
-    /// a target of an unpacked array type takes are recorded first, for
-    /// the ordinary evaluation that reads them ([`Self::give_array_braces`]).
+    /// reports any depth error if this walk reaches the limit.
     fn recognized(
         &mut self,
         expr: &SyntaxNode,
@@ -1092,9 +1095,6 @@ impl<'a> Evaluator<'a> {
     ) -> Option<Evaluated> {
         if let Some(error) = self.recovered_expression(expr) {
             return Some(error);
-        }
-        if let Some(target) = target {
-            self.give_array_braces(expr, target);
         }
         let mut expr = expr.clone();
         let start_depth = self.spendings.depth.get();
@@ -1168,7 +1168,7 @@ impl<'a> Evaluator<'a> {
             folding_value: self.folding_value,
             checked_operands: Rc::clone(&self.checked_operands),
             tagged_targets: Rc::clone(&self.tagged_targets),
-            array_braces: Rc::clone(&self.array_braces),
+            taken_braces: self.taken_braces.clone(),
             nominal_types: Rc::clone(&self.nominal_types),
             checked_unused_defaults: Rc::clone(&self.checked_unused_defaults),
             in_elaboration_constant: false,

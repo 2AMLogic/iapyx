@@ -51,7 +51,7 @@ use crate::typing::data_type::{
 };
 use crate::typing::scope::{identifier_key, Binding, ConstantName, DelayCorner, Resolver};
 use crate::typing::{
-    Diagnostics, EvaluationContext, Evaluator, Index, LookupSite, Value as Typed, SELF,
+    Diagnostics, EvaluationContext, Evaluator, Index, LookupSite, TakenBraces, Value as Typed, SELF,
 };
 
 const GENERATED_FUNCTION: &str =
@@ -1676,6 +1676,13 @@ pub(super) fn expression_in_width(
     in_width(scopes, cx.scope, node, width)
 }
 
+/// [`array_source_in`] in the scopes being built.
+pub(super) fn array_source(cx: &mut Context<'_>, node: &SyntaxNode) -> ExpressionResult {
+    let builder = RefCell::new(&mut *cx.builder);
+    let scopes = Scopes::building(cx.design, &builder, cx.in_specparam);
+    array_source_in(scopes, cx.scope, node)
+}
+
 /// [`expression`] in a finished plan, where the expression stands in
 /// `site`: a specparam gives its value only where `in_specparam` is set.
 pub(in crate::elab) fn expression_resolved(
@@ -1786,6 +1793,17 @@ pub(in crate::elab) fn in_width_resolved(
     site: Site<'_>,
 ) -> ExpressionResult {
     in_width(Scopes::resolved(plan, &site), scope, node, width)
+}
+
+/// [`array_source_in`] in a finished plan, where the expression stands in
+/// `site`.
+pub(in crate::elab) fn array_source_resolved(
+    plan: &Plan,
+    scope: ScopeId,
+    node: &SyntaxNode,
+    site: Site<'_>,
+) -> ExpressionResult {
+    array_source_in(Scopes::resolved(plan, &site), scope, node)
 }
 
 /// The self-determined type of a process expression in the finished plan,
@@ -1959,6 +1977,19 @@ fn in_width(
     result
 }
 
+/// [`in_width`] without a width for the initializer of an array parameter.
+/// The array takes the empty braces of it (IEEE 1800-2017 §10.10), so the
+/// evaluator does not report those and still checks what is around them.
+fn array_source_in(scopes: Scopes<'_, '_>, id: ScopeId, node: &SyntaxNode) -> ExpressionResult {
+    dispatch(scopes, id, node, NameUse::Value, |top| {
+        if top.kind() == STREAM_CONCAT {
+            read_untyped_stream(scopes, id, &top)
+        } else {
+            read_alone(scopes, id, node, SELF, TakenBraces::by_array(node))
+        }
+    })
+}
+
 /// [`read`] where the evaluator reads `node` whole: in the type of
 /// `target`, as an assignment to it converts the value (IEEE 1800-2017
 /// §6.20.2), or in the width and the signedness `context` gives it.
@@ -1969,41 +2000,59 @@ fn read_typed(
     target: Option<&DataType>,
     context: EvaluationContext,
 ) -> ExpressionResult {
+    let Some(target) = target else {
+        return read_alone(scopes, id, node, context, TakenBraces::default());
+    };
     let evaluation = Evaluation::default();
-    let evaluate = |diagnostics: &mut Diagnostics| {
-        scopes.with_evaluator(id, &evaluation, diagnostics, |evaluator| {
-            // A read in the type of the target is a constant expression of
-            // elaboration too: it records the functions its type queries name.
-            let value = match target {
-                Some(target) => evaluator.evaluate_parameter(node, target),
-                None => {
-                    evaluator
-                        .with_elaboration_constant(|evaluator| {
-                            evaluator
-                                .pattern_or_new(node, None, true)
-                                .unwrap_or_else(|| evaluator.eval(node, context, true))
-                        })
-                        .value
-                }
-            };
-            if value.is_some() && !evaluator.check_constant_expression(node) {
-                return None;
-            }
-            value
-        })
-    };
     let mut diagnostics = Diagnostics::new();
-    let (ty, value) = match target {
-        // The value stands in the type of the target.
-        Some(target) => (target.clone(), evaluate(&mut diagnostics)),
-        None => {
-            // Parameter inference in typing uses this type-only reading.
-            let ty = scopes.with_evaluator(id, &evaluation, &mut Diagnostics::new(), |evaluator| {
-                evaluator.eval(node, SELF, false).ty
-            });
-            (ty, evaluate(&mut diagnostics))
-        }
-    };
+    let value = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
+        // A read in the type of the target is a constant expression of
+        // elaboration too: it records the functions its type queries name.
+        evaluator
+            .evaluate_parameter(node, target)
+            .filter(|_| evaluator.check_constant_expression(node))
+    });
+    // The value stands in the type of the target.
+    reported(
+        scopes,
+        id,
+        node,
+        target.clone(),
+        value,
+        &evaluation,
+        &mut diagnostics,
+    )
+}
+
+/// [`read_typed`] without the type of a target, which takes the empty
+/// braces `taken` of `node`.
+fn read_alone(
+    scopes: Scopes<'_, '_>,
+    id: ScopeId,
+    node: &SyntaxNode,
+    context: EvaluationContext,
+    taken: TakenBraces,
+) -> ExpressionResult {
+    let evaluation = Evaluation::default();
+    // Parameter inference in typing uses this type-only reading.
+    let ty = scopes.with_evaluator(id, &evaluation, &mut Diagnostics::new(), |evaluator| {
+        evaluator.with_taken_braces(taken.clone(), |evaluator| {
+            evaluator.eval(node, SELF, false).ty
+        })
+    });
+    let mut diagnostics = Diagnostics::new();
+    let value = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
+        evaluator
+            .with_taken_braces(taken, |evaluator| {
+                evaluator.with_elaboration_constant(|evaluator| {
+                    evaluator
+                        .pattern_or_new(node, None, true)
+                        .unwrap_or_else(|| evaluator.eval(node, context, true))
+                })
+            })
+            .value
+            .filter(|_| evaluator.check_constant_expression(node))
+    });
     reported(scopes, id, node, ty, value, &evaluation, &mut diagnostics)
 }
 

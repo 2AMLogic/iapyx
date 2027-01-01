@@ -1829,7 +1829,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - and an operand whose value holds an unknown bit never, even when a later operator masks it.
 - The type of an operator's result has a two-state element when each operand's type has one.
 - Braces with no operand, `{}`, are the unpacked array concatenation of no elements and no vector or string concatenation (§10.10, §10.10.2; footnote 35 of Annex A.8.1), which has at least one operand: they are an error at the braces wherever no unpacked array takes them as the source of an assignment-like context (§10.8), as the value of an integral, a real or a string target, as an operand of an operator, of a concatenation or of a replication, as the argument of a query such as `$bits`, and as the `default` value of a pattern;
-- the braces a target of an unpacked array type takes, through parentheses, the expressions of a `min:typ:max` and the second and third operands of a conditional, are not that error, and what they are read as is not part of this row
+- the braces a target of an unpacked array type takes, through parentheses, the expressions of a `min:typ:max` and the second and third operands of a conditional, are not that error in that assignment, and what they are read as is not part of this row;
+- a target whose type is not known decides nothing of its braces: one whose type failed reports that alone, and one named through a hierarchy decides once its path resolves (§23.6)
 
 **Implemented by**
 
@@ -1841,7 +1842,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `result_vector`
 - `flag`
 - `empty_braces_of`
-- `give_array_braces`
+- `with_taken_braces`
 
 **Tests**
 
@@ -1851,6 +1852,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::computed_operands_without_a_value_take_their_state_from_their_types`
 - `tests/typing_sv.rs::empty_braces_are_an_error_where_no_unpacked_array_takes_them`
 - `tests/typing_sv.rs::empty_braces_an_unpacked_array_takes_are_not_reported_as_empty`
+- `tests/typing_sv.rs::the_target_of_one_assignment_does_not_excuse_the_empty_braces_of_another`
 - `tests/typing_differential.rs::known_expressions_match_both_references`
 - `tests/typing_differential.rs::empty_braces_no_unpacked_array_takes_are_refused_as_the_references_refuse_them`
 
@@ -2593,10 +2595,16 @@ parentheses of `new`, and an array parameter keep the diagnostic they had,
 and what they are read as is the work of #1472. A `default` entry of a
 pattern is no assignment-like context (§10.8), so `'{default: {}}` is the
 error whatever the pattern is for, as Verilator refuses it for an
-`int q[2][$]`. The regressions are
+`int q[2][$]`. What an array takes is decided for one assignment at a
+time, and the condition of a conditional and the operands beside the braces
+are read as anywhere else. A target named through a hierarchy, as the `u.a`
+of `u.a = {};`, decides once its path resolves. The regressions are
 `tests/typing_sv.rs::empty_braces_are_an_error_where_no_unpacked_array_takes_them`,
 `tests/typing_sv.rs::empty_braces_an_unpacked_array_takes_are_not_reported_as_empty`,
-`tests/elaboration.rs::empty_braces_that_no_unpacked_array_takes_are_one_error_at_the_braces`
+`tests/typing_sv.rs::the_target_of_one_assignment_does_not_excuse_the_empty_braces_of_another`,
+`tests/elaboration.rs::empty_braces_that_no_unpacked_array_takes_are_one_error_at_the_braces`,
+`tests/elaboration.rs::what_stands_beside_the_empty_braces_of_an_array_parameter_is_still_read`,
+`tests/elaboration.rs::a_hierarchical_target_decides_what_its_empty_braces_are_once_it_resolves`
 and `tests/cli.rs::empty_braces_that_no_unpacked_array_takes_are_rejected_at_the_braces`,
 and `tests/typing_differential.rs::empty_braces_no_unpacked_array_takes_are_refused_as_the_references_refuse_them`
 runs five of the forms in both references.

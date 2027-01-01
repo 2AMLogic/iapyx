@@ -1309,8 +1309,13 @@ impl Evaluator<'_> {
     pub(crate) fn concat(&mut self, concat: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         let node = concat;
         let operands = operands_of(node);
-        if operands.is_empty() && !self.array_braces.borrow().contains(node) {
-            return self.error(node.text_range(), EMPTY_BRACES);
+        if operands.is_empty() {
+            if !self.taken_braces.nodes.contains(node) {
+                return self.error(node.text_range(), EMPTY_BRACES);
+            }
+            if self.taken_braces.undecided {
+                return Self::poison();
+            }
         }
         let at = Context {
             zero_replication: true,
@@ -1372,22 +1377,20 @@ impl Evaluator<'_> {
         self.selected(packed, node, ctx, want)
     }
 
-    /// Records the empty braces `{}` that `expr` gives to `target`, an
-    /// unpacked array ([`empty_braces_of`]). There the braces are an
-    /// unpacked array concatenation of no elements (IEEE 1800-2017 §10.10),
-    /// and [`Self::concat`] reports them nowhere else. A target whose type
-    /// failed, as an array with a dimension in error, decides nothing: its
-    /// braces are recorded as well, and the error of the type stands alone.
-    pub(super) fn give_array_braces(&mut self, expr: &SyntaxNode, target: &DataType) {
-        if !matches!(target, DataType::Array(_) | DataType::Error) {
-            return;
-        }
-        let mut taken = self.array_braces.borrow_mut();
-        for braces in empty_braces_of(expr) {
-            if !taken.contains(&braces) {
-                taken.push(braces);
-            }
-        }
+    /// Runs `read`, the reading of the source of one assignment-like
+    /// context whose target takes the empty braces `taken`, which
+    /// [`Self::concat`] does not report. They are that for this reading
+    /// alone: the same braces read for another target, or on their own, are
+    /// what that reading makes them.
+    pub(crate) fn with_taken_braces<T>(
+        &mut self,
+        taken: TakenBraces,
+        read: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let outer = std::mem::replace(&mut self.taken_braces, taken);
+        let result = read(self);
+        self.taken_braces = outer;
+        result
     }
 
     fn concat_operand(&mut self, operand: &SyntaxElement, at: Context, want: bool) -> Evaluated {
@@ -1892,7 +1895,8 @@ pub(crate) fn is_unsized_literal(node: &SyntaxNode) -> bool {
 /// The empty braces `{}` that take the target of the assignment-like
 /// context `expr` is the source of (IEEE 1800-2017 §10.8): `expr` itself,
 /// through any parentheses, each of the three expressions of a
-/// `min:typ:max`, and the second and the third operand of a conditional.
+/// `min:typ:max`, and the second and the third operand of a conditional, in
+/// the order of the source.
 pub(crate) fn empty_braces_of(expr: &SyntaxNode) -> Vec<SyntaxNode> {
     let mut found = Vec::new();
     let mut pending = vec![expr.clone()];
@@ -1917,7 +1921,50 @@ pub(crate) fn empty_braces_of(expr: &SyntaxNode) -> Vec<SyntaxNode> {
             _ => (),
         }
     }
+    // The walk takes the last operand first.
+    found.reverse();
     found
+}
+
+/// The empty braces `{}` of the source of one assignment-like context that
+/// are no error of it. The default is none: any braces without an operand
+/// are then an error where they are read.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TakenBraces {
+    nodes: Vec<SyntaxNode>,
+    /// The type of the target is not known, so nothing says what the braces
+    /// are: they have no type, and nothing is reported of them.
+    undecided: bool,
+}
+
+impl TakenBraces {
+    /// The braces of `expr` for a target that is an unpacked array: the
+    /// array of no elements (IEEE 1800-2017 §10.10).
+    pub(crate) fn by_array(expr: &SyntaxNode) -> TakenBraces {
+        TakenBraces {
+            nodes: empty_braces_of(expr),
+            undecided: false,
+        }
+    }
+
+    /// The braces of `expr` for a target of no known type.
+    pub(crate) fn undecided(expr: &SyntaxNode) -> TakenBraces {
+        TakenBraces {
+            nodes: empty_braces_of(expr),
+            undecided: true,
+        }
+    }
+
+    /// The braces of `expr` that `target` takes. A target whose type
+    /// failed, as an array with a dimension in error, decides nothing, and
+    /// the error of the type stands alone.
+    pub(super) fn by(expr: &SyntaxNode, target: &DataType) -> TakenBraces {
+        match target {
+            DataType::Array(_) => TakenBraces::by_array(expr),
+            DataType::Error => TakenBraces::undecided(expr),
+            _ => TakenBraces::default(),
+        }
+    }
 }
 
 /// The operands of a concatenation, of a replication or of `inside`: its

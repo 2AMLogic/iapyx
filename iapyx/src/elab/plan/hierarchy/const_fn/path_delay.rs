@@ -4,8 +4,8 @@
 //! values.
 
 use super::{
-    binding, definition, in_width, loc, read, type_read, written_dimension, written_type,
-    ExpressionResult, Scopes,
+    array_source_in, binding, definition, in_width, loc, read, type_read, written_dimension,
+    written_type, ExpressionResult, Scopes,
 };
 use crate::design::{Code, Diagnostic, Section};
 use crate::elab::plan::param::{self, Expressions, Read};
@@ -194,6 +194,10 @@ impl Expressions for Initializer<'_, '_> {
 
     fn expression_in_width(&mut self, node: &SyntaxNode, width: Option<u32>) -> Read {
         self.record(in_width(self.scopes, self.id, node, width))
+    }
+
+    fn array_source(&mut self, node: &SyntaxNode) -> Read {
+        self.record(array_source_in(self.scopes, self.id, node))
     }
 
     fn lookup_at(&mut self, name: &str, at: &SyntaxNode) -> Option<Value> {

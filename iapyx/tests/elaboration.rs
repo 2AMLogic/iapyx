@@ -8634,8 +8634,7 @@ fn empty_braces_that_no_unpacked_array_takes_are_one_error_at_the_braces() {
         ),
         (
             "  localparam int B[2] = '{1, 2};\n  localparam int A[2] = 1 ? {} : B;\n",
-            "top.sv:3:25: the array parameter `A` of `top` takes an array, not `1 ? {} : B`"
-                .to_owned(),
+            "top.sv:3:25: the branches of `?:` are `bit` and `int $ [0:1]`".to_owned(),
         ),
         (
             "  function automatic int f();\n    int q[$];\n    q = {};\n    return q.size();\n  \
@@ -8666,6 +8665,183 @@ fn empty_braces_that_no_unpacked_array_takes_are_one_error_at_the_braces() {
             _ => None,
         }),
         Some(8)
+    );
+}
+
+/// An array parameter takes the empty braces of its value (IEEE 1800-2017
+/// §10.10), and what stands around them is read as it is beside any other
+/// value: a name that is not declared, in an operand, a corner or the
+/// condition, is the one error, at the name, and the braces of an operand
+/// the array does not take, the condition or an element of a concatenation,
+/// are an error of their own. Each `@` marks where the one error stands.
+#[test]
+fn what_stands_beside_the_empty_braces_of_an_array_parameter_is_still_read() {
+    const UNKNOWN: &str = "`missing` is not a name this scope knows";
+    const EMPTY: &str = "`{}` is an empty unpacked array concatenation, which only an \
+                         assignment to an unpacked array takes: a vector or a string \
+                         concatenation has at least one operand";
+    for (value, expected) in [
+        ("1 ? {} : @missing", UNKNOWN),
+        ("0 ? @missing : {}", UNKNOWN),
+        ("@missing ? {} : {}", UNKNOWN),
+        ("({} : @missing : {})", UNKNOWN),
+        ("$bits(@{}) ? {} : {}", EMPTY),
+        ("1 ? {} : {1'b1, @{}}", EMPTY),
+        ("{1'b1, @{}}", EMPTY),
+    ] {
+        for (before, after) in [
+            ("module top;\n  localparam int A[2] = ", ";\nendmodule\n"),
+            (
+                "module top;\n  if (1) begin : g\n    localparam int A[2] = ",
+                ";\n  end\nendmodule\n",
+            ),
+            (
+                "module top;\n  task t;\n    localparam int A[2] = ",
+                ";\n  endtask\n  initial t;\nendmodule\n",
+            ),
+            (
+                "module leaf #(parameter int A[2] = '{1, 2}) ();\nendmodule\n\
+                 module top;\n  leaf #(.A(",
+                ")) u();\nendmodule\n",
+            ),
+            (
+                "module leaf #(parameter int A[2] = '{1, 2}) ();\nendmodule\n\
+                 module top;\n  leaf u();\n  defparam u.A = ",
+                ";\nendmodule\n",
+            ),
+        ] {
+            let marked = format!("{before}{value}{after}");
+            let at = marked.find('@').expect("a mark");
+            let text = marked.replacen('@', "", 1);
+            let line = text[..at].matches('\n').count() + 1;
+            let column = at - text[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
+            assert_eq!(
+                problems(&systemverilog(&text), Severity::Error),
+                [format!("top.sv:{line}:{column}: {expected}")],
+                "{text}"
+            );
+        }
+    }
+}
+
+/// A target named through a hierarchy is known once its path resolves (IEEE
+/// 1800-2017 §23.6), and says only then whether an unpacked array takes the
+/// empty braces of the value (§10.8, §10.10). An array takes them, in a
+/// branch of a conditional and in each corner of a `min:typ:max` too, and
+/// reports what the same assignment to an array of the module reports. Any
+/// other target gives one error for each pair of braces, at the braces, as
+/// a target of the module gives. A path that leads nowhere says nothing of
+/// the braces. Braces the target does not take are in error whatever it is.
+#[test]
+fn a_hierarchical_target_decides_what_its_empty_braces_are_once_it_resolves() {
+    const EMPTY: &str = "`{}` is an empty unpacked array concatenation, which only an \
+                         assignment to an unpacked array takes: a vector or a string \
+                         concatenation has at least one operand";
+    const NOT_ELABORATED: &str = "an unpacked array concatenation (IEEE 1800 clause 10, §11.4.1) \
+                                  is not elaborated yet";
+    let read = |statement: &str| {
+        let text = format!(
+            "module leaf;\n  int a[2];\n  int x;\n  string s;\nendmodule\nmodule top;\n  \
+             leaf u();\n  int a[2];\n  int x;\n  string s;\n  logic c;\n{statement}\nendmodule\n"
+        );
+        problems(&systemverilog(&text), Severity::Error)
+    };
+    // Each value, with the columns in it of the braces the target takes.
+    let values: [(&str, &[usize]); 9] = [
+        ("{}", &[0]),
+        ("({})", &[1]),
+        ("c ? {} : {}", &[4, 9]),
+        ("c ? {} : a", &[4]),
+        ("({} : a : a)", &[1]),
+        ("(a : {} : a)", &[5]),
+        ("(a : a : {})", &[9]),
+        ("(1 : {} : 1)", &[5]),
+        ("c ? ({} : a : a) : a", &[5]),
+    ];
+    for (value, braces) in values {
+        for operator in ["=", "<="] {
+            let error = |statement: &str, at: usize, message: &str| {
+                let column = statement.find(operator).unwrap() + operator.len() + 2 + at;
+                format!("top.sv:12:{column}: {message}")
+            };
+            for target in ["a", "u.a"] {
+                let statement = format!("  initial {target} {operator} {value};");
+                assert_eq!(
+                    read(&statement),
+                    [error(&statement, 0, NOT_ELABORATED)],
+                    "{statement}"
+                );
+            }
+            for target in ["x", "u.x", "u.s", "u.a[1]", "{u.x, x}"] {
+                let statement = format!("  initial {target} {operator} {value};");
+                let expected: Vec<_> = braces
+                    .iter()
+                    .map(|at| error(&statement, *at, EMPTY))
+                    .collect();
+                assert_eq!(read(&statement), expected, "{statement}");
+            }
+            for target in ["u.nosuch", "{u.nosuch, x}"] {
+                let statement = format!("  initial {target} {operator} {value};");
+                let column = statement.find("u.").unwrap() + 3;
+                assert_eq!(
+                    read(&statement),
+                    [format!(
+                        "top.sv:12:{column}: the module `leaf` declares no `nosuch`"
+                    )],
+                    "{statement}"
+                );
+            }
+        }
+    }
+
+    // The condition is an operand of its own, and a name that is not
+    // declared is the one error of its value.
+    assert_eq!(
+        read("  initial u.a = $bits({}) ? {} : {};"),
+        [
+            format!("top.sv:12:23: {EMPTY}"),
+            format!("top.sv:12:17: {NOT_ELABORATED}"),
+        ]
+    );
+    for target in ["x", "u.x"] {
+        let statement = format!("  initial {target} = c ? missing : {{}};");
+        let column = statement.find("missing").unwrap() + 1;
+        assert_eq!(
+            read(&statement),
+            [format!("top.sv:12:{column}: nothing declares `missing`")],
+            "{statement}"
+        );
+    }
+
+    // A net, and a declaration whose value is a `min:typ:max`.
+    assert_eq!(
+        read("  int b[2] = (a : {} : a);"),
+        [format!("top.sv:12:14: {NOT_ELABORATED}")]
+    );
+    assert_eq!(
+        read("  int b = (1 : {} : 1);"),
+        [format!("top.sv:12:16: {EMPTY}")]
+    );
+    assert_eq!(
+        read("  assign u.x = {};"),
+        [format!("top.sv:12:16: {EMPTY}")]
+    );
+    assert_eq!(
+        read("  assign u.a = {};"),
+        [format!("top.sv:12:16: {NOT_ELABORATED}")]
+    );
+
+    // The statement of a module two instances hold, and of a task two
+    // statements call, reports its braces once.
+    let twice = "module leaf;\n  int x;\nendmodule\nmodule mid;\n  leaf u();\n  task t;\n    \
+                 u.x = {};\n  endtask\n  initial begin\n    t;\n    t;\n    u.x = {};\n  end\n\
+                 endmodule\nmodule top;\n  mid a();\n  mid b();\nendmodule\n";
+    assert_eq!(
+        problems(&systemverilog(twice), Severity::Error),
+        [
+            format!("top.sv:12:11: {EMPTY}"),
+            format!("top.sv:7:11: {EMPTY}"),
+        ]
     );
 }
 
