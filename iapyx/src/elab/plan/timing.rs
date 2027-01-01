@@ -7,6 +7,7 @@ use iapyx_syntax::SyntaxNode;
 
 use super::{loc, Code, Diagnostic};
 use crate::design::{Scale, TimeScale};
+use crate::directives::strip_comments;
 use crate::time_rules;
 
 pub(super) struct UnitTiming {
@@ -27,7 +28,7 @@ impl UnitTiming {
             .descendant_tokens()
             .filter(|token| token.kind() == DIRECTIVE)
         {
-            let text = super::super::strip_comments(token.text());
+            let text = strip_comments(token.text());
             let mut words = text.split_whitespace();
             let range = token.text_range();
             match words.next() {

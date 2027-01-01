@@ -50,6 +50,7 @@ use crate::design::{
     ParameterOrigin, Port, Scope, ScopeId, ScopeKind, Section, Select, Severity, SourceUnit,
     Sources, StmtId, SubroutineId, Type, TypeId,
 };
+use crate::directives::{default_nettypes, DefaultNettype};
 use crate::typing::scope::{identifier_key, DelayCorner};
 use clocking::DefaultClaim;
 use hierarchical::{HierarchicalNames, References};
@@ -713,29 +714,20 @@ impl Elaborator<'_> {
     /// Records `` `default_nettype `` and `` `resetall `` by position (IEEE 1364-2005 clause 19).
     fn collect_default_nettypes(&mut self, root: &SyntaxNode) -> NetTypeHistory {
         let mut changes = Vec::new();
-        for token in root
-            .descendant_tokens()
-            .filter(|token| token.kind() == DIRECTIVE)
-        {
-            // A comment after the operands is not part of the directive.
-            let text = strip_comments(token.text());
-            let mut words = text.split_whitespace();
+        for (token, read) in default_nettypes(root) {
             let loc = self.token_loc(&token);
-            let net = match (words.next(), words.next()) {
-                (Some("`resetall"), _) => Some(NetType::Wire),
-                (Some("`default_nettype"), Some("none")) => None,
-                (Some("`default_nettype"), Some(name)) => {
-                    let Some(kind) = net_type(name) else {
-                        self.error(
-                            Code::TimeScale,
-                            loc,
-                            format!("`default_nettype {name}` names no net type"),
-                        );
-                        continue;
-                    };
-                    Some(kind)
+            let net = match read {
+                DefaultNettype::Net(net) => Some(net),
+                DefaultNettype::Forbidden => None,
+                DefaultNettype::Unknown(name) => {
+                    self.error(
+                        Code::TimeScale,
+                        loc,
+                        format!("`default_nettype {name}` names no net type"),
+                    );
+                    continue;
                 }
-                (Some("`default_nettype"), None) => {
+                DefaultNettype::Missing => {
                     self.error(
                         Code::TimeScale,
                         loc,
@@ -743,7 +735,6 @@ impl Elaborator<'_> {
                     );
                     continue;
                 }
-                _ => continue,
             };
             changes.push((loc.start, net));
         }
@@ -2859,27 +2850,4 @@ pub(crate) fn element_of(kind: SyntaxKind) -> Option<Element> {
         KW_string => Element::String,
         _ => return None,
     })
-}
-
-/// The directive text without its `//` and `/* */` comments, each of which
-/// reads as a space (IEEE 1364-2005 §3.2).
-fn strip_comments(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find('/') {
-        let after = &rest[at + 1..];
-        if after.starts_with('/') {
-            out.push_str(&rest[..at]);
-            rest = after.find('\n').map_or("", |end| &after[end..]);
-        } else if let Some(body) = after.strip_prefix('*') {
-            out.push_str(&rest[..at]);
-            out.push(' ');
-            rest = body.find("*/").map_or("", |end| &body[end + 2..]);
-        } else {
-            out.push_str(&rest[..=at]);
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    out
 }

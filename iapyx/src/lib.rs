@@ -34,6 +34,7 @@ mod body_rules;
 mod connections;
 
 pub mod design;
+mod directives;
 pub mod elab;
 pub mod evcd;
 pub mod files;

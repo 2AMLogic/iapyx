@@ -338,6 +338,9 @@ impl<'a> Lexer<'a> {
             }
         } else if is_directive(name) {
             self.directive_line(name == "define");
+            if name == "default_nettype" {
+                self.comments_before_the_net_type(start + 1 + name.len());
+            }
             self.push(DIRECTIVE, start);
             if name == "begin_keywords" && self.language.is_systemverilog() {
                 self.begin_keywords(start);
@@ -408,6 +411,26 @@ impl<'a> Lexer<'a> {
                 }
                 _ => self.pos += 1,
             }
+        }
+    }
+
+    /// The block comments between `` `default_nettype `` and the net type
+    /// it takes, which are white space within the directive (§3.2): the
+    /// token goes on past each to the word, from `operand`, where the name
+    /// of the directive ends. A comment after the word ends the directive,
+    /// and so does one that spans lines, as the directive ends with its line.
+    fn comments_before_the_net_type(&mut self, mut operand: usize) {
+        while self.starts_with(b"/*") && self.source[operand..self.pos].trim().is_empty() {
+            let comment = &self.source[self.pos + 2..];
+            let Some(len) = comment.find("*/") else {
+                return;
+            };
+            if comment[..len].contains('\n') {
+                return;
+            }
+            self.pos += len + 4;
+            operand = self.pos;
+            self.directive_line(false);
         }
     }
 

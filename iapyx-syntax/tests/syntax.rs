@@ -334,6 +334,20 @@ fn comments_strings_and_directives_are_trivia() {
             DIRECTIVE, NEWLINE, DIRECTIVE, NEWLINE
         ]
     );
+    // A comment before the net type is within the directive, and one after
+    // it, or one that spans lines, is not.
+    assert_eq!(
+        trivia_kinds("`default_nettype /* a *//**/ none // b\n"),
+        vec![DIRECTIVE, NEWLINE]
+    );
+    assert_eq!(
+        trivia_kinds("`default_nettype none/* a */\n"),
+        vec![DIRECTIVE, COMMENT, NEWLINE]
+    );
+    assert_eq!(
+        trivia_kinds("`default_nettype /* a\n */\n"),
+        vec![DIRECTIVE, COMMENT, NEWLINE]
+    );
     // A `define` body keeps its line continuations.
     assert_eq!(
         lex("`define M(x) \\\n  (x + 1)\nmodule")
