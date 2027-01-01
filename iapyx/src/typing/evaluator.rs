@@ -713,6 +713,8 @@ pub struct Evaluator<'a> {
     pub(super) skipped_reads: Option<Rc<RefCell<SkippedReads>>>,
     /// The streaming concatenation whose width may come from its value;
     /// see [`Self::with_stream_source`].
+    /// A range names a node only within one tree: an evaluator that reads
+    /// another tree, as for a function body, starts without one.
     pub(super) stream_source: Option<TextRange>,
     /// Private control-flow probe for a skipped call that may need a query's value.
     pub(super) skipped_call_probe: Option<&'a super::const_fn::SkippedCallProbe>,
