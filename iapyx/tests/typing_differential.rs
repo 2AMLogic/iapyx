@@ -1086,12 +1086,7 @@ fn expected(
     let narrow = evaluator.evaluate(expression, Some(&DataType::vector(12, Sign::Unsigned)))?;
     let wide = evaluator.evaluate(expression, Some(&DataType::vector(20, Sign::Signed)))?;
     let _ = &mut diagnostics;
-    let bits = |value: &Value| match value {
-        Value::Int(bits, _) => Some(bits.to_string()),
-        Value::Real(_) | Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => {
-            None
-        }
-    };
+    let bits = |value: &Value| value.bits().map(ToString::to_string);
     // `< 0` on an unknown value is x, whatever the signedness.
     let sign = match &own {
         Value::Int(bits, own_sign) if bits.is_two_state() && *own_sign == Sign::Signed => {
@@ -6001,6 +5996,53 @@ fn cases_inside_match_verilator() {
         mismatches.is_empty(),
         "{} mismatches against Verilator",
         mismatches.len()
+    );
+}
+
+/// Neither reference accepts a tagged union (§7.3.2). Run the same
+/// computation with separate variables for the discriminator and payloads.
+#[test]
+fn unpacked_tagged_choices_match_explicit_branches() {
+    let cases = cases_of(&["f(0)", "f(1)", "f(2)", "f(-1)", "f(255)", "f(257)"]);
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: r#"function automatic int f(input int n);
+            typedef union tagged { void Empty; string Text; byte Num; } choice_t;
+            choice_t u;
+            if (n == 0) u = tagged Empty;
+            else if (n == 1) u = tagged Text "abc";
+            else u = tagged Num n;
+            case (u) matches
+              tagged Empty: return 42;
+              tagged Text .s: return s.len();
+              tagged Num .b: return b;
+            endcase
+          endfunction"#,
+    };
+    let explicit = Fixture {
+        functions: r#"function automatic int f(input int n);
+            int kind;
+            string s;
+            byte b;
+            if (n == 0) kind = 0;
+            else if (n == 1) begin kind = 1; s = "abc"; end
+            else begin kind = 2; b = n; end
+            case (kind)
+              0: return 42;
+              1: return s.len();
+              default: return b;
+            endcase
+          endfunction"#,
+        ..fixture
+    };
+    compare_twin(
+        &["iverilog", "verilator"],
+        "unpacked-tagged",
+        "unpacked tagged choices",
+        &fixture,
+        &cases,
+        &runtime_module(&explicit, &cases),
     );
 }
 

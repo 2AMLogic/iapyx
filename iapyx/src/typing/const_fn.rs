@@ -5452,7 +5452,11 @@ impl Frame<'_> {
             let next = match (part, current) {
                 (Part::Element(position), Value::Array(elements)) => elements.get_mut(*position),
                 (Part::Last { .. }, Value::Array(elements)) => elements.last_mut(),
-                (Part::Member(index), Value::Struct(members)) => members.get_mut(*index),
+                (Part::Member(index, tag), value) => Some(
+                    value
+                        .member_mut(*index)
+                        .map_err(|message| evaluator.diags.error(tag.unwrap_or(range), message))?,
+                ),
                 (Part::Key(Some(key), ty), Value::Assoc(entries, default)) => {
                     Some(match Value::entry_position(entries, key) {
                         Some(position) => &mut entries[position].1,
@@ -5558,7 +5562,7 @@ impl Frame<'_> {
                     Value::entry_or_default(entries, default, key.as_ref())
                 }
                 (Part::Append(..) | Part::Missing(_), _) => None,
-                (Part::Member(index), Value::Struct(members)) => members.get(*index),
+                (Part::Member(index, _), value) => Some(value.member(*index).ok()?),
                 _ => return None,
             };
             // Below a select that reads its element's default, all queues
@@ -5671,7 +5675,9 @@ impl Frame<'_> {
                     ty = element;
                 }
                 Selected::Member(index, member_type) => {
-                    path.parts.push(Part::Member(index));
+                    let tag = matches!(ty, DataType::Struct(ref record) if record.tagged)
+                        .then(|| step.text_range());
+                    path.parts.push(Part::Member(index, tag));
                     ty = member_type;
                 }
                 Selected::StringByte(index) => {
@@ -5790,7 +5796,7 @@ impl Frame<'_> {
                     reached = Value::entry_or_default(entries, default, key.as_ref());
                     ty = element;
                 }
-                Part::Member(index) => {
+                Part::Member(index, _) => {
                     let DataType::Struct(record) = &ty else {
                         return;
                     };
@@ -5798,10 +5804,7 @@ impl Frame<'_> {
                         return;
                     };
                     let member_ty = member.ty.clone();
-                    reached = match reached {
-                        Some(Value::Struct(members)) => members.get(*index),
-                        _ => None,
-                    };
+                    reached = reached.and_then(|value| value.member(*index).ok());
                     ty = member_ty;
                 }
                 _ => return,
@@ -5878,7 +5881,9 @@ impl Frame<'_> {
                         &initial
                     }
                 },
-                (Part::Member(index), Value::Struct(members)) => members.get(*index).ok_or(())?,
+                (Part::Member(index, tag), value) => value
+                    .member(*index)
+                    .map_err(|message| evaluator.diags.error(tag.unwrap_or(range), message))?,
                 // A key no write has given an element reads the value the
                 // `default` of an assignment pattern gave the array, and
                 // without one the default value of the element type (IEEE
@@ -6021,11 +6026,7 @@ impl Frame<'_> {
         // one grows it. Count the enclosing array once, then charge each
         // changed element.
         if size.is_none()
-            && (ty.value_bits().is_none()
-                || matches!(
-                    value,
-                    Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(..)
-                ))
+            && (ty.value_bits().is_none() || matches!(value, Value::Str(_)) || value.is_aggregate())
         {
             *size = Some(AggregateSize::of(ty, current));
         }
@@ -6056,7 +6057,7 @@ impl Frame<'_> {
                 Part::Element(_) | Part::Last { .. } | Part::Slice(_) => {
                     reached_ty.array().map(|array| array.element_type())
                 }
-                Part::Member(index) => match &reached_ty {
+                Part::Member(index, _) => match &reached_ty {
                     DataType::Struct(record) => record.members.get(*index).map(|m| m.ty.clone()),
                     _ => None,
                 },
@@ -6094,9 +6095,9 @@ impl Frame<'_> {
                     Some(last) => last,
                     None => break,
                 },
-                (Part::Member(index), Value::Struct(members)) => {
-                    members.get_mut(*index).ok_or(())?
-                }
+                (Part::Member(index, tag), value) => value
+                    .member_mut(*index)
+                    .map_err(|message| evaluator.diags.error(tag.unwrap_or(range), message))?,
                 // A whole-entry write supplies its own initial value. A
                 // partial write starts from what a read would see (§7.8.7).
                 (Part::Key(key, ty), Value::Assoc(entries, default)) => {
@@ -6415,9 +6416,8 @@ enum Part {
     Append(usize, DataType),
     /// An invalid index reads the element type's default and ignores writes.
     Missing(DataType),
-    /// A member of an unpacked struct at its index among the declared
-    /// members.
-    Member(usize),
+    /// An unpacked member, with the select to diagnose if a tag is required.
+    Member(usize, Option<TextRange>),
     /// The entry of an associative array a key names (IEEE 1800-2017 §7.8),
     /// in the type of its element. A read takes the element the key names,
     /// or the default value where no write gave it one; a write gives the
@@ -6468,12 +6468,12 @@ impl Target {
         Ok(value)
     }
 
-    /// An append or a known key can create an element even if a later
-    /// select is out of range. A missing element before it ignores the write.
+    /// Even if a later select is out of range, an append or a known key
+    /// can create an element and a tagged member must check its tag.
     fn reaches(&self) -> bool {
         for part in &self.parts {
             match part {
-                Part::Append(..) | Part::Key(Some(_), _) => return true,
+                Part::Append(..) | Part::Key(Some(_), _) | Part::Member(_, Some(_)) => return true,
                 part if part.missing() => return false,
                 _ => {}
             }

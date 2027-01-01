@@ -90,7 +90,11 @@ pub(crate) fn integral_bits(value: &Value) -> Option<Vec4> {
     match value {
         Value::Int(bits, _) => Some(bits.clone()),
         Value::Str(bytes) => Some(Value::byte_string_bits(bytes)),
-        Value::Real(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => None,
+        Value::Real(_)
+        | Value::Array(_)
+        | Value::Struct(_)
+        | Value::Tagged(..)
+        | Value::Assoc(..) => None,
     }
 }
 
@@ -190,7 +194,7 @@ pub(crate) enum Selected {
     /// The last element a queue holds, the one its `$` names (IEEE 1800-2017
     /// §7.10.1); a queue that holds none has no element for it.
     Last,
-    /// A member of an unpacked struct, at its index among the declared
+    /// A member of an unpacked struct or union, at its index among the declared
     /// members.
     Member(usize, DataType),
     /// A byte of a string at its index, as `getc` reads it (IEEE 1800-2017
@@ -297,14 +301,17 @@ impl Selected {
                     Err(_) => Evaluated::new(element, None),
                 }
             }
-            // A member of an unpacked struct is a value of its own.
-            Self::Member(index, ty) => Evaluated::new(
-                ty.clone(),
-                match value {
+            Self::Member(index, ty) => {
+                let selected = match value {
                     Some(Value::Struct(members)) => members.into_iter().nth(*index),
+                    Some(Value::Tagged(active, held)) if active == *index => held.map(|v| *v),
+                    Some(Value::Tagged(..)) if want => {
+                        return evaluator.error(range, "the tagged union holds another member");
+                    }
                     _ => None,
-                },
-            ),
+                };
+                Evaluated::new(ty.clone(), selected)
+            }
             // An index of a string reads a byte, the ASCII code at the index,
             // as `getc` does (IEEE 1800-2017 §6.16, Table 6-9): an index
             // outside the string or one that is not known reads 0.
@@ -1712,7 +1719,7 @@ impl Evaluator<'_> {
                 ctx,
             ),
             Value::Real(_) | Value::Str(_) => value,
-            Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => value,
+            Value::Array(_) | Value::Struct(_) | Value::Tagged(..) | Value::Assoc(..) => value,
             Value::Int(_, _) => value,
         });
         Evaluated::new(ty, value)

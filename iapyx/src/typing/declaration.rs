@@ -1113,9 +1113,9 @@ impl Evaluator<'_> {
             || keywords.contains(&SyntaxKind::KW_signed);
         let sign = if signed { Sign::Signed } else { Sign::Unsigned };
         let tagged = keywords.contains(&SyntaxKind::KW_tagged);
-        if tagged && !(union && packed) {
+        if tagged && !union {
             return self
-                .unsupported(node.text_range(), "a tagged union that is not packed")
+                .unsupported(node.text_range(), "a tagged union declared as a struct")
                 .ty;
         }
         let mut members = Vec::new();
@@ -1207,7 +1207,7 @@ impl Evaluator<'_> {
             members: members.into(),
         };
         // The tag of a tagged union widens its widest member.
-        if tagged && checked_total(u128::from(record.width()), "the type").is_err() {
+        if packed && tagged && checked_total(u128::from(record.width()), "the type").is_err() {
             return self.error(node.text_range(), "the type is too wide").ty;
         }
         DataType::Struct(record)

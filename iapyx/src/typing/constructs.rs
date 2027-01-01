@@ -328,6 +328,11 @@ impl Evaluator<'_> {
         if let Some(message) = cast_type.cast_operand_error(&operand_type) {
             return self.error(inner.text_range(), message);
         }
+        if matches!(&cast_type, DataType::Struct(record) if record.tagged && !record.packed)
+            && cast_type.matches_type(&operand_type)
+        {
+            return read(self, SELF);
+        }
         if operand_type.is_aggregate() {
             // Streaming an aggregate into an integral type is not read yet;
             // it would otherwise keep its aggregate value under the scalar
@@ -1306,9 +1311,8 @@ impl Evaluator<'_> {
     }
 
     /// A tagged union expression, `tagged Member value`, in the tagged union
-    /// its context gives it (IEEE 1800-2017 §7.3.2, §11.9): the tag in the
-    /// most significant bits, the value of the member in the least, and `0`
-    /// in the bits between, which the standard leaves undefined.
+    /// its context gives it (IEEE 1800-2017 §7.3.2, §11.9). Keep the active
+    /// member as a typed value unless the union has a packed representation.
     pub(super) fn tagged_value(
         &mut self,
         tagged: &ast::TaggedExpr,
@@ -1370,7 +1374,18 @@ impl Evaluator<'_> {
                 held.value
             }
         };
+        if want && !record.packed {
+            let value = Value::Tagged(index, held.map(Box::new));
+            if let Err(message) =
+                checked_total(value.unaccounted_bits_of(target, false), "the constant")
+            {
+                return self.error(node.text_range(), message);
+            }
+            return Evaluated::new(target.clone(), Some(value));
+        }
         let value = want.then(|| {
+            // In a packed union the tag is above the payload. Fill the
+            // undefined bits between them with zero.
             let mut bits = Vec4::filled(record.width(), Bit::Zero);
             if let Some(Value::Int(held, _)) = &held {
                 for bit in 0..held.width().min(bits.width()) {

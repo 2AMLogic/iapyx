@@ -19433,6 +19433,30 @@ fn tagged_case_items_select_a_parameter_and_a_generate_branch() {
 }
 
 #[test]
+fn unpacked_tagged_values_select_a_parameter_and_a_generate_branch() {
+    let found = systemverilog(
+        "module top;
+           function automatic int classify(input int n);
+             typedef union tagged { void Empty; int Values[$]; } u_t;
+             u_t v;
+             if (n == 0) v = tagged Empty;
+             else v = tagged Values '{n, n + 3};
+             case (v) matches
+               tagged Empty: return -1;
+               tagged Values .q: return q[1];
+             endcase
+           endfunction
+           localparam int P = classify(4);
+           if (classify(0) != -1 || classify(2) != 5) begin : wrong
+             missing_module u();
+           end
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "P"), Some(Const::int(7, 32, true)));
+}
+
+#[test]
 fn wide_decimal_selects_use_the_declared_range_in_generate_conditions() {
     let found = systemverilog(
         "module top;

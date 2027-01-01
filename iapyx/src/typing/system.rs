@@ -538,9 +538,11 @@ pub(crate) fn bits_of(ty: &DataType) -> Option<u32> {
             let element = bits_of(&array.element)?;
             u32::try_from(count).ok()?.checked_mul(element)
         }
-        DataType::Struct(record) => record.members.iter().try_fold(0u32, |sum, member| {
-            bits_of(&member.ty).map(|bits| sum + bits)
-        }),
+        DataType::Struct(record) if !record.tagged => {
+            record.members.iter().try_fold(0u32, |sum, member| {
+                bits_of(&member.ty).map(|bits| sum + bits)
+            })
+        }
         DataType::String => None,
         _ => None,
     }
@@ -724,7 +726,7 @@ fn query_parts(value: &Value) -> Option<Vec<Vec4>> {
                     collect(value, parts)?;
                 }
             }
-            Value::Real(_) => return None,
+            Value::Real(_) | Value::Tagged(..) => return None,
         }
         Some(())
     }
@@ -765,7 +767,7 @@ pub(super) fn stream_parts(value: &Value, ty: &DataType) -> Option<Vec<Vec4>> {
                     collect(value, &element, parts)?;
                 }
             }
-            Value::Real(_) => return None,
+            Value::Real(_) | Value::Tagged(..) => return None,
         }
         Some(())
     }
@@ -1159,7 +1161,7 @@ impl Evaluator<'_> {
                 }),
                 Some(Value::Real(value)) => arguments.push(Argument::Real(value)),
                 Some(Value::Str(bytes)) => arguments.push(Argument::Str(bytes)),
-                Some(aggregate @ (Value::Array(_) | Value::Struct(_) | Value::Assoc(..))) => {
+                Some(aggregate) => {
                     arguments.push(Argument::Aggregate(aggregate, evaluated.ty));
                 }
                 // The evaluation that found no value has said why.

@@ -803,7 +803,7 @@ impl DataType {
                 dims.any(|dim| !matches!(dim, ArrayDimension::Fixed(_)))
                     || base.has_variable_size_array()
             }
-            Self::Struct(record) if !record.packed && !record.union => record
+            Self::Struct(record) if !record.packed && (!record.union || record.tagged) => record
                 .members
                 .iter()
                 .any(|member| member.ty.has_variable_size_array()),
@@ -952,6 +952,9 @@ impl DataType {
                     .checked_len()?
                     .checked_mul(array.element_type().value_bits()?)
             }
+            // An unpacked tagged union stores only its active member.
+            // Charge that member when the value is known.
+            Self::Struct(record) if !record.packed && record.tagged => None,
             Self::Struct(StructType {
                 packed: false,
                 members,
