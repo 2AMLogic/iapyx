@@ -1155,19 +1155,7 @@ pub(in crate::elab) fn type_resolved<T>(
 /// initializer has a value (IEEE 1800-2017 §6.20.2, §10.9).
 pub(in crate::elab) fn declared_parameter_type(ty: &ResolvedType) -> Option<DataType> {
     Some(match ty {
-        ResolvedType::Integral {
-            sign,
-            dims,
-            element,
-            ..
-        } => DataType::Vector(VectorType {
-            element: element_of(*element),
-            sign: *sign,
-            dims: dims
-                .iter()
-                .map(|&(left, right)| Range::new(left, right))
-                .collect(),
-        }),
+        ResolvedType::Integral { vector, .. } => DataType::Vector(vector.clone()),
         ResolvedType::Real(element) => data_type(&Type::of(*element)),
         ResolvedType::String => DataType::String,
         ResolvedType::Array {
