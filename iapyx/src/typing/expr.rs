@@ -8,7 +8,7 @@ use iapyx_value::width::expression_sign;
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::design::TimeUnit;
-use crate::typing::constructs::MISPLACED_NEW;
+use crate::typing::constructs::{MISPLACED_NEW, UNTYPED_TAGGED};
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, PackedArrayType, Range, StructType,
     VectorType,
@@ -790,12 +790,18 @@ impl Evaluator<'_> {
             Some(ExprKind::MinTypMax(min_typ_max)) => self.min_typ_max(min_typ_max, ctx, want),
             Some(ExprKind::Cast(cast)) => self.cast(cast, want),
             Some(ExprKind::TypedPattern(typed)) => self.typed_pattern(typed, want),
-            Some(ExprKind::Tagged(tagged)) if self.tagged_type(tagged.syntax()).is_some() => {
-                let target = self.tagged_type(tagged.syntax());
-                let evaluated =
-                    self.tagged_value(tagged, target.as_ref(), want, PatternOrigin::Expression);
-                self.leaf(evaluated.ty, evaluated.value, ctx)
-            }
+            // The type of a tagged union expression shall be known from its
+            // context (IEEE 1800-2017 §11.9). One that reaches here with
+            // none stands where nothing gives it: the design breaks the
+            // rule, which is an error and no gap of this crate.
+            Some(ExprKind::Tagged(tagged)) => match self.tagged_type(tagged.syntax()) {
+                Some(target) => {
+                    let evaluated =
+                        self.tagged_value(tagged, Some(&target), want, PatternOrigin::Expression);
+                    self.leaf(evaluated.ty, evaluated.value, ctx)
+                }
+                None => self.error(tagged.syntax().text_range(), UNTYPED_TAGGED),
+            },
             Some(ExprKind::Type(reference)) if self.in_type_reference => Evaluated {
                 is_type: true,
                 ..Evaluated::new(self.type_reference(reference.syntax()), None)
@@ -818,7 +824,6 @@ impl Evaluator<'_> {
                     ExprKind::Pattern(_) => "an assignment pattern",
                     ExprKind::Matches(_) => "a `matches` expression",
                     ExprKind::New(_) => "`new`",
-                    ExprKind::Tagged(_) => "a tagged union expression",
                     ExprKind::Postfix(_) => "an increment or a decrement in an expression",
                     ExprKind::Dist(_) => "a `dist` expression",
                     ExprKind::Cycle(_) | ExprKind::FirstMatch(_) | ExprKind::Sequence(_) => {

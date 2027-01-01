@@ -1973,10 +1973,10 @@ fn a_location_resolves_through_an_include_and_a_macro_expansion() {
 
 #[test]
 fn a_diagnostic_inside_a_macro_expansion_names_the_use_and_the_definition() {
-    // `tagged` is IEEE 1800 alone.
+    // `matches` is IEEE 1800 alone.
     let found = preprocessed_systemverilog(
         &[
-            ("defs.vh", "`define LIMIT localparam L = tagged Valid 2;\n"),
+            ("defs.vh", "`define LIMIT localparam L = 1 matches 2;\n"),
             (
                 "top.v",
                 "`include \"defs.vh\"\nmodule top;\n  `LIMIT\nendmodule\n",
@@ -1986,8 +1986,11 @@ fn a_diagnostic_inside_a_macro_expansion_names_the_use_and_the_definition() {
     );
     let diagnostics = lines(&found);
     assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
-    assert!(diagnostics[0].starts_with("defs.vh:1:"));
-    assert!(diagnostics[0].contains("a tagged union expression"));
+    assert_eq!(
+        diagnostics[0],
+        "defs.vh:1:30: error: a `matches` expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) \
+         is not elaborated yet"
+    );
     assert_eq!(
         diagnostics[1],
         "top.v:3:3: note: in this expansion of macro `LIMIT`"
@@ -11647,7 +11650,7 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "  covergroup cg; endgroup\n",
         "  import \"DPI-C\" function void f();\n",
         "  constraint other::c { x > 0; }\n",
-        "  wire [3:0] r [0:tagged Valid 4];\n",
+        "  wire [3:0] r [0:'{4}];\n",
         "  specify $setup(u.a, posedge u.b, 1); endspecify\n",
         "  parameter struct packed { logic a; } S = 1;\n",
         "  function fnc; input a; fnc = a; endfunction\n",
@@ -19432,6 +19435,38 @@ fn tagged_case_items_select_a_parameter_and_a_generate_branch() {
     );
     assert!(found.diagnostics.is_empty(), "{}", found.render());
     assert_eq!(top_parameter(&found, "P"), Some(Const::int(1, 32, true)));
+}
+
+/// A tagged union expression that no context gives a union is an error of
+/// the design (IEEE 1800-2017 §11.9), reported once where it stands, and no
+/// construct elaboration does not read: as the value of a parameter written
+/// without a type, under a cast that writes none, in a range bound, in a
+/// generate condition and in an override. Elaboration reads the initializer
+/// of an integral parameter in the width of its type, so the `int` of `Q`
+/// is reported in the same words: it names no union either.
+#[test]
+fn a_tagged_union_expression_with_no_union_from_its_context_is_an_error_of_the_design() {
+    let found = systemverilog(concat!(
+        "module child #(parameter int P = 1) (); endmodule\n",
+        "module top;\n",
+        "  localparam L = tagged Valid 2;\n",
+        "  localparam M = signed'(tagged Valid 2);\n",
+        "  localparam int Q = tagged Valid 1;\n",
+        "  wire [3:0] r [0:tagged Valid 4];\n",
+        "  if (tagged Valid 1) begin : g wire w; end\n",
+        "  child #(.P(tagged Valid 2)) c();\n",
+        "endmodule\n",
+    ));
+    const UNTYPED: &str = "`tagged` makes a value of a tagged union, and nothing around it \
+                           gives the type of the union: write it in a cast";
+    let mut errors = problems(&found, Severity::Error);
+    errors.sort();
+    assert_eq!(
+        errors,
+        ["3:18", "4:26", "5:22", "6:19", "7:7", "8:14"]
+            .map(|position| format!("top.sv:{position}: {UNTYPED}"))
+    );
+    assert_eq!(found.unsupported().count(), 0, "{}", found.render());
 }
 
 #[test]

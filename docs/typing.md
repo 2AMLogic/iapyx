@@ -757,7 +757,7 @@ compound assignment or increment, a select after the slice on the
 left-hand side or a slice on which a writing method is called, a
 `foreach` over a dynamic array, a queue or an associative array in a
 dimension that follows an empty loop variable,
-classes, interfaces, tagged expressions without a type from context, randomize,
+classes, interfaces, randomize,
 and any name or type in another scope. A packed struct can be returned and
 selected from directly, as in `mk(7).a`, and so can a string, an unpacked
 struct or an array.
@@ -769,6 +769,10 @@ The member may hold a string, a structure, an array or another union.
 A `void` member has only the tag.
 `tagged Member value` takes its type from an assignment, a type cast, the
 other operand of a comparison or the other branch of `?:` (§11.9).
+An assignment reaches it through parentheses, the branches of `?:` and the
+expressions of a `min:typ:max` (§10.8). One that nothing gives a union, as
+an operand of `+` or under a signing, a size or a `const` cast, is an
+error of the language at the expression.
 In `inside` and a constant function's `case`, a packed selector gives its type
 to tagged items and range bounds. These comparisons use the whole packed
 value, including the tag. For either kind of union, a pattern in

@@ -1102,10 +1102,11 @@ impl<'a> Evaluator<'a> {
                 SyntaxKind::TAGGED_EXPR if target.is_some() => {
                     ast::TaggedExpr::cast(node).map(Top::Tagged)
                 }
-                // The branches of a conditional that are all tagged union
-                // expressions take the target. It is read as any other
-                // conditional is.
-                SyntaxKind::CONDITIONAL_EXPR => {
+                // The branches of a conditional, or the corners of a
+                // `min:typ:max`, that are all tagged union expressions take
+                // the target (IEEE 1800-2017 §10.8). It is read as any other
+                // conditional or `min:typ:max` is.
+                SyntaxKind::CONDITIONAL_EXPR | SyntaxKind::MIN_TYP_MAX => {
                     if let Some(target) = target {
                         self.give_tagged_type(
                             &Self::untyped_tagged(&SyntaxElement::Node(node)),

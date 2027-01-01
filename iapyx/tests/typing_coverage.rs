@@ -112,11 +112,6 @@ const PROBES: &[Probe] = &[
         source: "specparam PATHPULSE$ = (1, 2);",
     },
     Probe {
-        section: "§7.3",
-        construct: "tagged union expression",
-        source: "localparam P = signed'(tagged a 1);",
-    },
-    Probe {
         section: "§10.9",
         construct: "union",
         source: "typedef union { int a; bit b; } u_t; localparam u_t U = '{1, 0};",

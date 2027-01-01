@@ -1235,8 +1235,10 @@ impl Evaluator<'_> {
     }
 
     /// The tagged union expressions `operand` needs a type for: itself,
-    /// through any parentheses, or every branch of a conditional. Empty when
-    /// any part of it has a type of its own.
+    /// through any parentheses, every branch of a conditional or every
+    /// corner of a `min:typ:max`, the three forms an assignment-like
+    /// context reaches through (IEEE 1800-2017 §10.8). Empty when any part
+    /// of it has a type of its own.
     pub(super) fn untyped_tagged(operand: &SyntaxElement) -> Vec<SyntaxNode> {
         let mut found = Vec::new();
         let mut pending = vec![operand.clone()];
@@ -1259,6 +1261,7 @@ impl Evaluator<'_> {
                     }
                     _ => return Vec::new(),
                 },
+                SyntaxKind::MIN_TYP_MAX => pending.extend(operands(&node).into_iter().rev()),
                 _ => return Vec::new(),
             }
         }
@@ -1291,22 +1294,31 @@ impl Evaluator<'_> {
 
     /// Gives the tagged union expressions of one operand of a pair the type
     /// of the other (IEEE 1800-2017 §11.9). An operand that has a type of its
-    /// own is typed; when neither has, neither is given one.
-    pub(super) fn type_tagged_pair(&mut self, first: &SyntaxElement, second: &SyntaxElement) {
+    /// own is typed; when neither has, neither is given one, and each is
+    /// reported where it is read. `false` when the operand that has a type
+    /// failed: it has reported why, and the pair is read no further, so the
+    /// expressions it left without a type report nothing of their own.
+    #[must_use]
+    pub(super) fn type_tagged_pair(
+        &mut self,
+        first: &SyntaxElement,
+        second: &SyntaxElement,
+    ) -> bool {
         let (untyped_first, untyped_second) =
             (Self::untyped_tagged(first), Self::untyped_tagged(second));
         let (needs, other) = match (untyped_first.is_empty(), untyped_second.is_empty()) {
             (false, true) => (untyped_first, second),
             (true, false) => (untyped_second, first),
-            _ => return,
+            _ => return true,
         };
         // A branch of a conditional may already hold the type of what is
         // around it.
         if needs.iter().all(|node| self.tagged_type(node).is_some()) {
-            return;
+            return true;
         }
         let ty = self.value_of_element(other, SELF, false).ty;
         self.give_tagged_type(&needs, &ty);
+        ty != DataType::Error
     }
 
     /// A tagged union expression, `tagged Member value`, in the tagged union
@@ -2909,6 +2921,15 @@ impl Evaluator<'_> {
         )
     }
 }
+
+/// A tagged union expression that nothing gives a union: its type shall be
+/// known from its context (IEEE 1800-2017 §11.9), which is an assignment-like
+/// context (§10.8), a cast that writes the type or another expression its
+/// type is known from. The words hold where a reader passes no target too,
+/// as elaboration reads the initializer of an integral parameter in its
+/// width alone: a target of another type names no union either.
+pub(super) const UNTYPED_TAGGED: &str = "`tagged` makes a value of a tagged union, and nothing \
+     around it gives the type of the union: write it in a cast";
 
 /// The one place the grammar gives `new[...]` (IEEE 1800-2017 §7.5.1).
 pub(super) const MISPLACED_NEW: &str = "`new[...]` stands only as the whole right-hand side of a \
