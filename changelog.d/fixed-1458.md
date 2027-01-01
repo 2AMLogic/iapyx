@@ -4,7 +4,8 @@
   declares `x`, and `assign {a, b} = 2;` declares `a` and `b`. Under
   `` `default_nettype none `` each undeclared operand gets an error at its
   name. An input can introduce a net for a select index. A driven net
-  select cannot. A call or replication is rejected as a continuous
+  select cannot, and neither can the index of an instance in `u[i].w`.
+  A call or replication is rejected as a continuous
   assignment target. A generate block that assigns to `x` before the
   module declares `wire x;` drives its own implicit net. Earlier reads,
   selects and constant operands can no longer bind to the later declaration.

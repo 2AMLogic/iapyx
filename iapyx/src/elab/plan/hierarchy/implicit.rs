@@ -48,11 +48,8 @@ impl Context<'_> {
             return;
         }
         if let Some(parent) = state.scope.lexical_parent() {
-            if self
-                .builder
-                .declaration(self.design, parent, key, Some(at))
-                .is_some()
-            {
+            let (visible, _) = self.builder.declaration(self.design, parent, key, Some(at));
+            if visible.is_some() {
                 return;
             }
         }
@@ -114,7 +111,7 @@ impl Context<'_> {
                 _ => {}
             }
             if context == ImplicitNets::Input {
-                for select in node.child_nodes(SELECT) {
+                for select in expr::value_selects(&node) {
                     let mut bounds = ast::exprs(&select);
                     let indexed = select
                         .children_with_tokens()

@@ -345,12 +345,23 @@ fn a_name_in_the_index_of_a_select_in_a_connection_is_an_implicit_net_as_verilat
 /// Cases where iapyx follows Icarus. Pin each reference's verdict
 /// and, where relevant, the diagnostic from Verilator.
 fn as_icarus(tag: &str, bodies: &[&str], accepts: fn(&str) -> bool, diagnostic: Option<&str>) {
+    as_icarus_in(&LANGUAGES, tag, bodies, accepts, diagnostic);
+}
+
+/// [`as_icarus`] for bodies that only some of the languages have.
+fn as_icarus_in(
+    languages: &[Language],
+    tag: &str,
+    bodies: &[&str],
+    accepts: fn(&str) -> bool,
+    diagnostic: Option<&str>,
+) {
     let references = references();
     let work = Scratch::new("iapyx-elab", tag);
     for (index, body) in bodies.iter().enumerate() {
         let source = program("", body);
         let path = written(&work, &format!("case{index}"), &source);
-        for language in LANGUAGES {
+        for &language in languages {
             let found = elaborated(&source, language);
             assert_eq!(
                 !found.has_errors(),
@@ -617,6 +628,118 @@ fn a_driven_select_cannot_read_the_value_of_an_implicit_net() {
         |simulator| simulator == "verilator",
         None,
     );
+}
+
+/// The instance index is a constant that can declare nothing (IEEE 1800
+/// §23.6). Icarus reads the undeclared name there as an empty type.
+#[test]
+fn an_instance_index_declares_no_net_as_verilator_reports() {
+    let work = Scratch::new("iapyx-elab", "instance-index");
+    for (name, declaration) in [("undeclared", ""), ("declared", "wire x;")] {
+        let source = program(
+            "",
+            &format!(
+                r#"{declaration} outl u[1:0](); leaf d(.p(u[$bits(x)].p));
+                localparam N = $bits(x); initial $display("N=%0d", N);"#
+            ),
+        );
+        let path = written(&work, name, &source);
+        let found = elaborated(&source, Language::SystemVerilog);
+        let accepted = !declaration.is_empty();
+        assert_eq!(!found.has_errors(), accepted, "{}", found.render());
+        assert_eq!(found.design.find("top.x").is_some(), accepted);
+        for (simulator, _, version) in references() {
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (read, printed) =
+                reference_stderr(simulator, &flags, &path, &work.path().join("index.vvp"));
+            assert_eq!(
+                read,
+                accepted || simulator == "iverilog",
+                "{name}: {simulator} {version}: {printed}"
+            );
+            if simulator == "iverilog" {
+                assert_eq!(
+                    lines(&run_iverilog(&path, work.path(), 0).unwrap()),
+                    [if accepted { "N=1" } else { "N=0" }]
+                );
+            }
+        }
+    }
+}
+
+/// An event or a specparam the module declares later leaves the name to
+/// the block, as a later wire does.
+#[test]
+fn a_later_event_or_specparam_leaves_the_name_to_the_block() {
+    let work = Scratch::new("iapyx-elab", "later-event");
+    for (name, later) in [
+        ("event", "event x;"),
+        ("specparam", "specparam [3:0] x = 3;"),
+    ] {
+        let source = program(
+            "",
+            &format!(
+                r#"if (1) begin : g
+                    leaf d(.p(~x));
+                    localparam N = $bits(x);
+                    if (N == 1) begin : one wire a; end
+                    initial $display("N=%0d", N);
+                end
+                {later}"#
+            ),
+        );
+        let path = written(&work, name, &source);
+        let found = elaborated(&source, Language::SystemVerilog);
+        assert!(found.diagnostics.is_empty(), "{later}: {}", found.render());
+        assert!(is_implicit_wire(&found, "top.g.x"), "{later}");
+        assert!(found.design.find("top.g.one.a").is_some(), "{later}");
+        for (simulator, _, version) in references() {
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (read, printed) =
+                reference_stderr(simulator, &flags, &path, &work.path().join("later.vvp"));
+            assert!(read, "{later}: {simulator} {version}: {printed}");
+            if simulator == "iverilog" {
+                assert_eq!(
+                    lines(&run_iverilog(&path, work.path(), 0).unwrap()),
+                    ["N=1"],
+                    "{later}"
+                );
+            }
+        }
+    }
+}
+
+/// A hierarchical type query and a constant function beside it leave a
+/// bound or a packed count that reads a net or a variable nonconstant.
+#[test]
+fn a_bound_and_a_count_stay_nonconstant_beside_a_constant_operand() {
+    let function = "function integer f(input integer a); reg [1:0] r, q; \
+                    begin {r, q} = a; f = q; end endfunction";
+    let bound = |bound: &str| format!("wire [3:0] w; assign {{n, w[{bound}]}} = 3'b100;");
+    let count = |count: &str| {
+        format!("outl child(); wire m; {function} leaf u(.p({{({count}){{1'b1}}}}));")
+    };
+    let refused = [
+        bound("n + $bits(top.n):0"),
+        bound("0 +: n + $bits(top.n)"),
+        count("child.p + f(1)"),
+        count("m + f(1)"),
+        count("child.p + 1"),
+    ];
+    let accepted = [
+        bound("$bits(top.n):0"),
+        bound("0 +: $bits(top.n)"),
+        count("f(1)"),
+    ];
+    for (tag, bodies, accepts) in [
+        ("constant-refused", &refused[..], false),
+        ("constant-accepted", &accepted[..], true),
+    ] {
+        let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
+        let verdict: fn(&str) -> bool = if accepts { |_| true } else { |_| false };
+        // Verilog-2005 has no `$bits`.
+        as_icarus_in(&[Language::SystemVerilog], tag, &bodies, verdict, None);
+    }
 }
 
 #[test]

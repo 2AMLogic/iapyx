@@ -55,6 +55,16 @@ impl ImplicitNets {
     }
 }
 
+/// The selects of the value a node gives. A select before the last name of
+/// a path chooses an instance: its index is a constant (IEEE 1800 §23.6),
+/// which declares no net.
+pub(super) fn value_selects(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + '_ {
+    let last = node.child_nodes(PATH_NAME).last();
+    let named = last.map(|name| name.text_range().start);
+    node.child_nodes(SELECT)
+        .filter(move |select| named.is_none_or(|name| select.text_range().start > name))
+}
+
 impl Elaborator<'_> {
     /// Lowers an expression node to an expression of the design.
     pub(crate) fn lower_expr(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
@@ -710,6 +720,18 @@ impl Elaborator<'_> {
         evaluated.needs_runtime_value
     }
 
+    /// Reports an operand that shall be constant and reads a runtime value.
+    /// A hierarchical name has no type in the first fold, which can then
+    /// stop before such a read: `n` in `n + $bits(top.m)`. The operand is
+    /// read again once its names resolve.
+    fn require_constant(&mut self, ctx: Ctx, node: &SyntaxNode, expr: ExprId, runtime: bool) {
+        if runtime {
+            self.nonconstant_operand(self.loc(node));
+        } else if let Some(operand) = self.retype_later(ctx, expr, node) {
+            self.check_later(ctx, Check::ConstantOperand(operand));
+        }
+    }
+
     pub(super) fn nonconstant_operand(&mut self, loc: Loc) {
         if !self.reported_in_apart_from_selects(loc) {
             self.error(
@@ -767,8 +789,9 @@ impl Elaborator<'_> {
                             },
                             &bound,
                         );
-                        if self.fold_operand(ctx, &bound, expr) && constant {
-                            self.nonconstant_operand(self.loc(&bound));
+                        let runtime = self.fold_operand(ctx, &bound, expr);
+                        if constant && ctx.fold_selects {
+                            self.require_constant(ctx, &bound, expr, runtime);
                         }
                         expr
                     }

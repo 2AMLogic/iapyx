@@ -92,7 +92,7 @@ pub(in crate::elab) enum Declaration {
         value: Value,
     },
     /// A named event, which names no value a constant expression reads.
-    Event,
+    Event(ast::DeclItem),
     /// A genvar outside its loop iteration (IEEE 1800-2017 §27.4), which
     /// names no value either.
     Genvar,
@@ -151,7 +151,7 @@ fn item_declaration(item: &Item, name: &str, in_generate: bool) -> Option<Declar
                 base: node.clone(),
                 declarator,
             },
-            Item::Event(_) => Declaration::Event,
+            Item::Event(_) => Declaration::Event(declarator),
             Item::Genvar(_) => Declaration::Genvar,
             _ => Declaration::Other,
         });
@@ -233,36 +233,60 @@ pub(super) fn named_constant<'a>(
     })
 }
 
+/// A declaration and the scope that holds it.
+pub(super) type Located = (ScopeId, Declaration);
+
 /// Finds the nearest declaration before deciding how a name can be used.
 /// An instance is a lexical boundary even when it is inside a generate block.
+///
+/// A declaration after the reference is skipped, as lowering skips it in
+/// `visible_declaration`. The nearest event or specparam skipped comes
+/// second: it declares nothing at the reference, and says what is wrong
+/// there when no scope around it does.
 pub(super) fn find_declaration<'a>(
     plan: &Plan,
     mut id: ScopeId,
     name: &str,
     reference: Option<Loc>,
     scope_and_constant: impl Fn(ScopeId) -> (&'a Scope, Option<Declaration>),
-) -> Option<(ScopeId, Declaration)> {
+) -> (Option<Located>, Option<Located>) {
+    let mut later = None;
     loop {
         let (scope, constant) = scope_and_constant(id);
-        let visible = |declaration: &Declaration| match (declaration, reference) {
-            (Declaration::Object { declarator, .. }, Some(at)) => {
-                at.unit != scope.file as u32
-                    || declarator.syntax().text_range().start.as_usize() <= at.start as usize
+        let mut visible = |declaration: Declaration| {
+            let declared = match &declaration {
+                Declaration::Object { declarator, .. } | Declaration::Event(declarator) => {
+                    Some(loc(scope.file, declarator.syntax().text_range()))
+                }
+                Declaration::Specparam { declared, .. } => *declared,
+                _ => None,
+            };
+            let follows = reference.zip(declared).is_some_and(|(at, declared)| {
+                at.unit == declared.unit && at.start < declared.start
+            });
+            if !follows {
+                return Some(declaration);
             }
-            _ => true,
+            if !matches!(declaration, Declaration::Object { .. }) {
+                later.get_or_insert((id, declaration));
+            }
+            None
         };
         if let Some(declared) = scope.implicit_nets.get(name) {
             if reference.is_none_or(|at| at.unit != declared.unit || declared.start <= at.start) {
-                return Some((id, Declaration::LoweredVariable(DataType::logic())));
+                let net = Declaration::LoweredVariable(DataType::logic());
+                return (Some((id, net)), later);
             }
         }
         if let Some(index) = scope.loop_index(name) {
-            return Some((id, Declaration::Index(index)));
+            return (Some((id, Declaration::Index(index))), later);
         }
         if let Some(constant) = constant {
-            return Some((id, constant));
-        }
-        if let Some(definition) = definition(plan, scope) {
+            // The items of the scope hold this declaration as well.
+            if let Some(constant) = visible(constant) {
+                return (Some((id, constant)), later);
+            }
+        } else if let Some(definition) = definition(plan, scope) {
             let definition = &plan.definitions[definition];
             let mut items = super::super::body_items(&definition.items);
             let declared = items.find_map(|item| generate_item_declaration(&item, name, false));
@@ -286,21 +310,29 @@ pub(super) fn find_declaration<'a>(
             // A non-ANSI port is visible from the header, even when a later
             // body declaration supplies its type.
             let port = definition.port_names.iter().any(|port| port == name);
-            return data
+            let declared = data
                 .or(declared)
-                .filter(|declaration| port || visible(declaration))
+                .and_then(|declared| {
+                    if port {
+                        Some(declared)
+                    } else {
+                        visible(declared)
+                    }
+                })
                 .or(header)
-                .or_else(|| port.then_some(Declaration::Other))
-                .map(|declared| (id, declared));
-        }
-        if let Some(declared) = scope
+                .or_else(|| port.then_some(Declaration::Other));
+            return (declared.map(|declared| (id, declared)), later);
+        } else if let Some(declared) = scope
             .items
             .iter()
-            .find_map(|item| generate_item_declaration(item, name, true).filter(visible))
+            .find_map(|item| generate_item_declaration(item, name, true).and_then(&mut visible))
         {
-            return Some((id, declared));
+            return (Some((id, declared)), later);
         }
-        id = scope.lexical_parent()?;
+        let Some(parent) = scope.lexical_parent() else {
+            return (None, later);
+        };
+        id = parent;
     }
 }
 
@@ -311,7 +343,7 @@ impl Plan {
         name: &str,
         reference: Option<Loc>,
     ) -> Option<(ScopeId, Declaration)> {
-        find_declaration(self, id, name, reference, |id| {
+        let (visible, later) = find_declaration(self, id, name, reference, |id| {
             let scope = &self.scopes[id];
             let constant = named_constant(
                 name,
@@ -331,7 +363,8 @@ impl Plan {
                 .then_some(Declaration::Other)
             };
             (scope, constant.or_else(implicit_block))
-        })
+        });
+        visible.or(later)
     }
 }
 
@@ -460,9 +493,11 @@ impl Scopes<'_, '_> {
             return Some((id, declaration));
         }
         if let Some(builder) = self.building {
-            builder
-                .borrow()
-                .declaration(self.plan, id, name, self.reference)
+            let (visible, later) =
+                builder
+                    .borrow()
+                    .declaration(self.plan, id, name, self.reference);
+            visible.or(later)
         } else {
             self.plan.declaration_at(id, name, self.reference)
         }
@@ -686,6 +721,58 @@ pub(in crate::elab::plan) fn probe_variable_type(
     )
 }
 
+impl ScopeView<'_, '_> {
+    /// The declaration a name read at `reference` denotes.
+    fn declaration_read_at(
+        &self,
+        name: &str,
+        reference: Option<Loc>,
+    ) -> Option<(ScopeId, Declaration)> {
+        let scopes = Scopes {
+            reference,
+            ..self.scopes
+        };
+        scopes.declaration(self.id, name).or_else(|| {
+            // Declaration bounds and parameter queries can refer forward
+            // to an explicit type. Never look ahead for an implicit net.
+            if self.scopes.reference.is_some() || reference.is_none() {
+                return None;
+            }
+            self.scopes
+                .declaration(self.id, name)
+                .filter(|(_, declaration)| {
+                    matches!(
+                        declaration,
+                        Declaration::Object { .. } | Declaration::Parameter { .. }
+                    )
+                })
+        })
+    }
+
+    fn name_class(&self, declared: Option<(ScopeId, Declaration)>) -> ConstantName {
+        match declared {
+            Some((
+                _,
+                Declaration::Parameter { .. }
+                | Declaration::DefiningParameter
+                | Declaration::Index(_)
+                | Declaration::LoweredConstant { .. },
+            )) => ConstantName::ConstantOrType,
+            Some((_, Declaration::Specparam { .. })) if self.scopes.allow_specparam_values => {
+                ConstantName::ConstantOrType
+            }
+            Some((_, Declaration::Specparam { .. })) => ConstantName::Specparam,
+            Some((
+                _,
+                Declaration::Object { .. }
+                | Declaration::LoweredVariable(_)
+                | Declaration::FunctionResult(_),
+            )) => ConstantName::Variable,
+            _ => ConstantName::Other,
+        }
+    }
+}
+
 impl Resolver for ScopeView<'_, '_> {
     fn scope_name(&self) -> Option<String> {
         Some(match self.scopes.building {
@@ -736,26 +823,11 @@ impl Resolver for ScopeView<'_, '_> {
     }
 
     fn constant_name(&self, name: &str) -> ConstantName {
-        match self.scopes.declaration(self.id, identifier_key(name)) {
-            Some((
-                _,
-                Declaration::Parameter { .. }
-                | Declaration::DefiningParameter
-                | Declaration::Index(_)
-                | Declaration::LoweredConstant { .. },
-            )) => ConstantName::ConstantOrType,
-            Some((_, Declaration::Specparam { .. })) if self.scopes.allow_specparam_values => {
-                ConstantName::ConstantOrType
-            }
-            Some((_, Declaration::Specparam { .. })) => ConstantName::Specparam,
-            Some((
-                _,
-                Declaration::Object { .. }
-                | Declaration::LoweredVariable(_)
-                | Declaration::FunctionResult(_),
-            )) => ConstantName::Variable,
-            _ => ConstantName::Other,
-        }
+        self.name_class(self.scopes.declaration(self.id, identifier_key(name)))
+    }
+
+    fn constant_name_at(&self, name: &str, at: TextRange) -> ConstantName {
+        self.name_class(self.declaration_read_at(identifier_key(name), Some(loc(self.file, at))))
     }
 
     /// Whether the site or a scope around it declares `name`, whatever the
@@ -809,22 +881,7 @@ impl Resolver for ScopeView<'_, '_> {
             read_at: site.as_ref().or(self.scopes.read_at),
             ..self.scopes
         };
-        let (id, declared) = scopes.declaration(self.id, name).or_else(|| {
-            // Declaration bounds and parameter queries can refer forward
-            // to an explicit type. Never look ahead for an implicit net.
-            if self.scopes.reference.is_none() && scopes.reference.is_some() {
-                self.scopes
-                    .declaration(self.id, name)
-                    .filter(|(_, declaration)| {
-                        matches!(
-                            declaration,
-                            Declaration::Object { .. } | Declaration::Parameter { .. }
-                        )
-                    })
-            } else {
-                None
-            }
-        })?;
+        let (id, declared) = self.declaration_read_at(name, scopes.reference)?;
         let binding = match declared {
             Declaration::Index(value) => index_binding(value),
             Declaration::Parameter { index, .. } => scopes.parameter(id, index),
@@ -848,7 +905,7 @@ impl Resolver for ScopeView<'_, '_> {
             // A declaration outside the value/type namespace has no binding.
             // No diagnostic has been reported for this use yet, so leave the
             // lookup site undiagnosed even when only its type is needed.
-            Declaration::Event | Declaration::Genvar | Declaration::Other => return None,
+            Declaration::Event(_) | Declaration::Genvar | Declaration::Other => return None,
         };
         if binding.is_none() {
             self.evaluation.unnamed_value.set(true);
@@ -1527,7 +1584,9 @@ fn read_name(
             .unwrap_or(Value::Error)
     };
     if matches!(value, Value::Error) && !evaluated.is_type {
-        if let Some((_, Declaration::Event | Declaration::Genvar | Declaration::Other)) = declared {
+        if let Some((_, Declaration::Event(_) | Declaration::Genvar | Declaration::Other)) =
+            declared
+        {
             // An instance, a generate block, an event or a genvar outside
             // its loop is no value to read at all. The resolver leaves it
             // without a binding; report what a read of its value requires.

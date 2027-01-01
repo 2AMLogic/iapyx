@@ -873,7 +873,7 @@ impl Builder {
         scope: ScopeId,
         name: &str,
         reference: Option<Loc>,
-    ) -> Option<(ScopeId, const_fn::Declaration)> {
+    ) -> (Option<const_fn::Located>, Option<const_fn::Located>) {
         const_fn::find_declaration(design, scope, name, reference, |id| {
             let state = &self.scopes[id];
             let constant = const_fn::named_constant(

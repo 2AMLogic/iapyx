@@ -273,6 +273,9 @@ pub(super) enum Check {
     },
     /// An operand of a concatenation target is no `real`.
     TargetOperand(ExprId),
+    /// A bound, a width or the index of a driven select reads no runtime
+    /// value (IEEE 1800 §11.5.1, A.8.5).
+    ConstantOperand(Retype),
     /// A runtime count requires a string operand (IEEE 1800 §6.16).
     ReplicationCount {
         replication: Retype,
@@ -2206,24 +2209,15 @@ impl Elaborator<'_> {
                 };
                 let loc = self.loc(&count);
                 let string = self.string_count_type(ctx, &count, inner.syntax(), &hierarchical);
-                // A hierarchical read is not available during the first fold.
-                // Probe again with the resolved types so $bits(child.x) stays constant.
                 let runtime = needs_runtime
-                    || (string.is_none()
-                        && self.with_expression_site(ctx, loc, |site| {
-                            plan::inspect_expression_resolved(
-                                self.hierarchy,
-                                ctx.plan_scope,
-                                site,
-                                plan::Lowered {
-                                    hierarchical: &hierarchical,
-                                    ..self.lowered()
-                                },
-                                |evaluator| evaluator.reads_runtime_value(&count),
-                            )
-                            .0
-                        }));
+                    || (string.is_none() && self.reads_runtime_value(ctx, &count, &hierarchical));
                 self.check_replication_count(loc, string, runtime);
+            }
+            Check::ConstantOperand(operand) => {
+                let hierarchical = self.reference_types(&operand, met);
+                if self.reads_runtime_value(operand.ctx, &operand.value, &hierarchical) {
+                    self.nonconstant_operand(self.loc(&operand.value));
+                }
             }
             Check::Cast {
                 target,
@@ -2271,6 +2265,30 @@ impl Elaborator<'_> {
                 waiting,
             } => self.check_foreach(stmt, array, array_loc, &path, &waiting),
         }
+    }
+
+    /// A hierarchical read is not available during the first fold. Probe
+    /// again with the resolved types, so `$bits(child.x)` stays constant.
+    fn reads_runtime_value(
+        &self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        hierarchical: &[(SyntaxNode, DataType)],
+    ) -> bool {
+        let lowered = plan::Lowered {
+            hierarchical,
+            ..self.lowered()
+        };
+        self.with_expression_site(ctx, self.loc(node), |site| {
+            plan::inspect_expression_resolved(
+                self.hierarchy,
+                ctx.plan_scope,
+                site,
+                lowered,
+                |evaluator| evaluator.reads_runtime_value(node),
+            )
+            .0
+        })
     }
 
     fn reference_types(&self, retype: &Retype, met: &[Reference]) -> Vec<(SyntaxNode, DataType)> {

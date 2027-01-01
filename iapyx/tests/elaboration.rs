@@ -3310,8 +3310,12 @@ fn planning_and_lowering_see_the_same_implicit_net() {
     for (before, after, width) in [
         ("", "wire [3:0] x;", 1u64),
         ("", "localparam [3:0] x = 0;", 1),
+        ("", "specparam [3:0] x = 3;", 1),
+        ("", "event x;", 1),
         ("", "", 1),
         ("wire [3:0] x;", "", 4),
+        // No order binds a specparam of a specify block (§6.20.5).
+        ("", "specify specparam [3:0] x = 3; endspecify", 4),
     ] {
         let text = implicit_net_program(
             "",
@@ -3343,6 +3347,72 @@ fn planning_and_lowering_see_the_same_implicit_net() {
         }
         assert_eq!(design.find("top.g.one.a").is_some(), width == 1);
         assert_eq!(design.find("top.g.many.b").is_some(), width == 4);
+    }
+}
+
+/// The index before the last name of a path chooses an instance and is a
+/// constant (IEEE 1800 §23.6). It declares no net, for a generate branch
+/// or for the connection. The index after the last name is read as in `w[x]`.
+#[test]
+fn an_instance_index_in_a_connection_declares_no_net() {
+    for (before, actual, selected, implicit) in [
+        ("", "u[$bits(x)].w", None, false),
+        ("", "u[$bits(x)].w & x", None, true),
+        ("wire x;", "u[$bits(x)].w", Some("top.u[1].w"), false),
+        ("", "u[0].b[x]", Some("top.u[0].b"), true),
+    ] {
+        let found = systemverilog(&implicit_net_program(
+            "",
+            &format!(
+                "{before} src u[1:0](); leaf d(.p({actual})); localparam N = $bits(x);
+                 if (N == 1) begin : one wire a; end endmodule
+                 module src; wire w; wire [3:0] b;"
+            ),
+        ));
+        let x = found.design.find("top.x");
+        let declared = implicit || !before.is_empty();
+        assert_eq!(x.is_some(), declared, "{actual}: {}", found.render());
+        assert_eq!(found.design.find("top.one.a").is_some(), declared);
+        let messages: Vec<_> = found.diagnostics.iter().map(|d| &d.message).collect();
+        let errors = usize::from(selected.is_none()) + usize::from(!declared);
+        assert_eq!(
+            messages,
+            vec!["`x` is not a name this scope knows"; errors],
+            "{actual}"
+        );
+        if declared {
+            assert_eq!(
+                found.design.object(object(&found, "top.x")).implicit,
+                implicit
+            );
+        }
+        if let Some(path) = selected {
+            let connection = &found.design.instance(instance(&found, "top.d")).connections[0];
+            let read = operands(&found, connection.expr.unwrap());
+            assert!(read.contains(&object(&found, path)), "{actual}");
+        }
+    }
+}
+
+/// A later declaration in the block leaves the wire around it visible to
+/// the connection, the type query and the branch alike (§23.9).
+#[test]
+fn a_later_event_of_the_block_does_not_hide_the_wire_around_it_from_the_plan() {
+    for later in ["event x;", "wire x;", "localparam x = 1;"] {
+        let found = systemverilog(&implicit_net_program(
+            "",
+            &format!(
+                "wire [3:0] x; if (1) begin : g leaf u(.p(x[0])); localparam N = $bits(x);
+                 if (N == 4) begin : four wire a; end {later} end"
+            ),
+        ));
+        assert!(found.diagnostics.is_empty(), "{later}: {}", found.render());
+        assert!(found.design.find("top.g.four.a").is_some(), "{later}");
+        let actual = &found
+            .design
+            .instance(instance(&found, "top.g.u"))
+            .connections[0];
+        assert!(operands(&found, actual.expr.unwrap()).contains(&object(&found, "top.x")));
     }
 }
 
@@ -3720,6 +3790,86 @@ fn a_driven_part_select_cannot_use_an_implicit_net_as_a_bound_or_width() {
     let found =
         systemverilog("module top; wire [1:0] w; assign {n, w[0 +: $bits(n)]} = 2'b10; endmodule");
     assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+/// A type query through the hierarchy is constant (IEEE 1800 §20.6.2). It
+/// does not make the value read beside it constant, and neither does a
+/// constant function the fold cannot run.
+#[test]
+fn a_hierarchical_type_query_does_not_hide_a_runtime_read_in_a_driven_select() {
+    for (select, constant) in [
+        ("n + $bits(top.n):0", false),
+        ("$bits(top.n) + n:0", false),
+        ("0 +: n + $bits(top.n)", false),
+        ("1 -: $bits(top.n) + n", false),
+        ("$bits(top.n) + n", false),
+        ("f(1) + $bits(top.n) + n:0", false),
+        ("$bits(top.n):0", true),
+        ("0 +: $bits(top.n)", true),
+        ("$bits(top.n)", true),
+        ("f(1) + $bits(top.n):0", true),
+    ] {
+        let text = format!(
+            "module top; wire [3:0] w; {UNREAD_FUNCTION}
+               assign {{n, w[{select}]}} = 3'b100;
+             endmodule"
+        );
+        for (language, found) in both_languages(&text) {
+            assert!(found.design.object(object(&found, "top.n")).implicit);
+            if constant {
+                assert!(
+                    found.diagnostics.is_empty(),
+                    "{language}: {select}: {}",
+                    found.render()
+                );
+                continue;
+            }
+            let [error] = &found.diagnostics[..] else {
+                panic!("{language}: {select}: {}", found.render());
+            };
+            assert_eq!(error.code, Code::Range, "{language}: {select}");
+            assert_eq!(error.message, "a constant expression is required here");
+            let at = found.design.sources().text(error.loc.unwrap()).unwrap();
+            assert!(at.contains("top.n") && select.contains(at), "{at}");
+        }
+    }
+}
+
+/// A constant function the evaluator does not run yet.
+const UNREAD_FUNCTION: &str = "function integer f(input integer a);
+    reg [1:0] r, q; begin {r, q} = a; f = q; end endfunction";
+
+/// The count of a packed replication is constant (IEEE 1800 §11.4.12.1). A
+/// failed fold of one operand says nothing of the runtime read beside it.
+#[test]
+fn an_unread_constant_function_does_not_hide_a_runtime_packed_count() {
+    for (count, constant) in [
+        ("child.n + f(1)", false),
+        ("f(1) + child.n", false),
+        ("f(child.n)", false),
+        ("child.n + 1", false),
+        ("m + f(1)", false),
+        ("f(1) + m", false),
+        ("f(1)", true),
+        ("f(1) + $bits(child.n)", true),
+    ] {
+        let found = systemverilog(&format!(
+            "module src; int n; endmodule
+             module leaf(input wire p); endmodule
+             module top; src child(); int m; {UNREAD_FUNCTION}
+               leaf u(.p({{({count}){{1'b1}}}}));
+             endmodule"
+        ));
+        if constant {
+            assert!(found.diagnostics.is_empty(), "{count}: {}", found.render());
+            continue;
+        }
+        let [error] = &found.diagnostics[..] else {
+            panic!("{count}: {}", found.render());
+        };
+        assert_eq!(error.code, Code::Range, "{count}");
+        assert_eq!(error.message, "a constant expression is required here");
+    }
 }
 
 #[test]

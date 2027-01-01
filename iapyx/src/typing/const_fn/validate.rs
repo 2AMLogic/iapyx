@@ -1781,7 +1781,7 @@ fn check_name(
         }
         message
     } else {
-        match scope.constant_name(name) {
+        match scope.constant_name_at(name, node.text_range()) {
             ConstantName::Variable if access.reads_value() => {
                 if enum_type_query(node, name, scope) {
                     return Ok(());

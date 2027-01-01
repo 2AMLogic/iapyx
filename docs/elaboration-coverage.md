@@ -429,6 +429,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::an_earlier_use_cannot_bind_to_a_later_enclosing_declaration`
 - `tests/elaboration.rs::connections_and_reads_skip_a_later_shadowing_declaration`
 - `tests/elaboration.rs::planning_and_lowering_see_the_same_implicit_net`
+- `tests/elaboration.rs::an_instance_index_in_a_connection_declares_no_net`
 - `tests/elaboration.rs::only_a_prior_implicit_declaration_supplies_a_type_to_the_plan`
 - `tests/elaboration.rs::an_array_actual_keeps_the_binding_of_each_implicit_operand`
 - `tests/elaboration.rs::an_implicit_operand_cannot_hide_a_runtime_packed_replication_count`
@@ -437,6 +438,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_string_replication_can_declare_its_count_before_a_type_query`
 - `tests/elaboration.rs::hierarchical_replication_checks_both_count_and_operand_types`
 - `tests/elaboration.rs::a_driven_part_select_cannot_use_an_implicit_net_as_a_bound_or_width`
+- `tests/elaboration.rs::a_hierarchical_type_query_does_not_hide_a_runtime_read_in_a_driven_select`
+- `tests/elaboration.rs::an_unread_constant_function_does_not_hide_a_runtime_packed_count`
 - `tests/elaboration.rs::a_runtime_count_in_a_connection_can_repeat_strings_but_not_bits`
 - `tests/elaboration.rs::a_scalar_select_is_invalid_in_a_process_or_primitive_terminal`
 - `tests/elaboration.rs::implicit_port_connections_only_bind_previously_declared_objects`
@@ -456,6 +459,9 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::an_implicit_net_is_neither_a_constant_bound_nor_a_vector`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::arrays_and_grouped_destinations_keep_their_implicit_net_operands`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::a_driven_select_cannot_read_the_value_of_an_implicit_net`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::an_instance_index_declares_no_net_as_verilator_reports`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_later_event_or_specparam_leaves_the_name_to_the_block`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_bound_and_a_count_stay_nonconstant_beside_a_constant_operand`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::type_queries_use_the_implicit_net_in_the_generate_block`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::a_string_port_accepts_a_runtime_replication_count`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::implicit_port_connections_require_a_previous_declaration`

@@ -2378,12 +2378,12 @@ impl Evaluator<'_> {
     }
 
     /// Distinguish a runtime read from a failed constant evaluation when
-    /// the types of hierarchical operands have become available.
+    /// the types of hierarchical operands have become available. The read
+    /// counts even where another operand fails for a reason of its own.
     pub(crate) fn reads_runtime_value(&mut self, node: &SyntaxNode) -> bool {
-        matches!(
-            self.probe_constant(|probe| probe.evaluate_whole(node)),
-            Ok(None)
-        )
+        self.probe(|probe| probe.evaluate_whole(node))
+            .1
+            .needs_runtime_value()
     }
 
     /// Try a declaration-time value when the type of an expression depends
@@ -2392,16 +2392,22 @@ impl Evaluator<'_> {
         &mut self,
         read: impl FnOnce(&mut Evaluator<'_>) -> T,
     ) -> Result<Option<T>, Evaluated> {
-        let mut diagnostics = Diagnostics::new();
-        let mut probe = self.in_constant_scope();
-        probe.value_probe = Some(ValueProbe::DeclarationConstant);
-        probe.diags = &mut diagnostics;
-        let result = read(&mut probe);
+        let (result, diagnostics) = self.probe(read);
         if diagnostics.failed_constant_probe() {
             self.diags.extend(diagnostics);
             return Err(Self::poison());
         }
         Ok(diagnostics.is_empty().then_some(result))
+    }
+
+    /// Read a declaration-time value with the diagnostics kept apart.
+    fn probe<T>(&mut self, read: impl FnOnce(&mut Evaluator<'_>) -> T) -> (T, Diagnostics) {
+        let mut diagnostics = Diagnostics::new();
+        let mut probe = self.in_constant_scope();
+        probe.value_probe = Some(ValueProbe::DeclarationConstant);
+        probe.diags = &mut diagnostics;
+        let result = read(&mut probe);
+        (result, diagnostics)
     }
 }
 
