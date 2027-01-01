@@ -112,25 +112,20 @@ fn elements_of_an_unpacked_array_passed_by_reference_run_as_verilator_runs_them(
     let references = references();
     let work = Scratch::new("iapyx-elab", "ref-array-elements");
     let source = work.path().join("run.sv");
-    fs::write(&source, RUN).expect("the source");
-    let printed = run_verilator(&source, work.path(), 0).expect("Verilator reads the program");
-    let printed: String = printed
-        .lines()
-        .filter(|line| !line.is_empty() && !line.starts_with("- "))
-        .map(|line| format!("{line}\n"))
-        .collect();
-    assert_eq!(printed, PRINTED);
-    let flags = reference_flags("iverilog", Language::SystemVerilog);
-    let model = work.path().join("run.vvp");
-    let (accepted, stderr) = reference_stderr("iverilog", &flags, &source, &model);
-    let icarus = references
+    const_ref::check_references(&source, RUN, &references, true);
+    if let Some((_, _, version)) = references
         .iter()
-        .find(|(simulator, _, _)| *simulator == "iverilog")
-        .map(|(_, _, version)| version);
-    assert!(
-        !accepted,
-        "Icarus Verilog {icarus:?} reads a `ref` argument: {stderr}"
-    );
+        .find(|(simulator, _, _)| *simulator == "verilator")
+    {
+        let printed = run_verilator(&source, work.path(), 0)
+            .unwrap_or_else(|error| panic!("verilator {version}: {error}"));
+        let printed: String = printed
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with("- "))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_eq!(printed, PRINTED, "verilator {version}");
+    }
 }
 
 /// An actual of a `ref` argument that is no element of an unpacked array
@@ -144,6 +139,7 @@ fn elements_of_an_unpacked_array_passed_by_reference_run_as_verilator_runs_them(
 /// Verilog 13.0 refuses the declaration.
 #[test]
 fn a_ref_actual_that_is_no_element_of_an_array_is_refused_as_the_references_refuse_it() {
+    let references = references();
     let work = Scratch::new("iapyx-elab", "ref-no-element");
     let not_a_variable = "shall be a variable (IEEE 1800 §13.5.2)";
     let mismatch =
@@ -238,19 +234,56 @@ fn a_ref_actual_that_is_no_element_of_an_array_is_refused_as_the_references_refu
             "{program}: {errors:?}\nexpected: {message}"
         );
         let source = work.path().join(format!("case{index}.sv"));
-        fs::write(&source, &program).expect("the source");
-        let built = build_verilator_as(None, &source, work.path(), index);
-        assert!(
-            built.is_err(),
-            "Verilator reads `{call}` for `{formal}`: {:?}",
-            built.ok()
+        const_ref::check_references(&source, &program, &references, false);
+    }
+}
+
+/// An element of a clockvar is checked as an element of the signal its block
+/// samples is, and Verilator agrees on each. The references part from §13.5.2
+/// on two elements `docs/elaboration-coverage/disagreements/` records:
+/// Verilator writes an element of a net named through a hierarchy, which is
+/// no variable, and refuses an element of an array of strings, which is one
+/// of the type of the argument, where it reads a whole string.
+#[test]
+fn elements_of_clockvars_strings_and_nets_passed_by_reference_are_read_as_recorded() {
+    const CLOCK: &str = "bit clk; logic [7:0] a; int ia [0:2]; byte ba [0:2]; \
+                         clocking cb @(posedge clk); input a, ia, ba; endclocking";
+    const NET: &str = "wire [7:0] w [0:1]; assign w[1] = 0;";
+    const STRINGS: &str = "string s [0:1]; string one;";
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "ref-recorded-elements");
+    for (index, (declarations, formal, actual, stands, verilator)) in [
+        (CLOCK, "const ref logic x", "cb.a[0]", false, false),
+        (CLOCK, "const ref logic x", "u.cb.a[0]", false, false),
+        (CLOCK, "const ref int x", "cb.ba[1]", false, false),
+        (CLOCK, "const ref int x", "cb.ia[1][0]", false, false),
+        (CLOCK, "const ref int x", "cb.ia[1]", true, true),
+        (NET, "ref logic [7:0] x", "u.w[1]", false, true),
+        (STRINGS, "ref string x", "s[0]", true, false),
+        (STRINGS, "ref string x", "one", true, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let program = format!(
+            "module sub;\n  {declarations}\nendmodule\nmodule top;\n  {declarations}\n  \
+             sub u();\n  task automatic t({formal});\n  endtask\n  initial t({actual});\n\
+             endmodule\n"
         );
-        let flags = reference_flags("iverilog", Language::SystemVerilog);
-        let model = work.path().join(format!("case{index}.vvp"));
-        let (accepted, printed) = reference_stderr("iverilog", &flags, &source, &model);
-        assert!(
-            !accepted,
-            "Icarus Verilog reads `{call}` for `{formal}`: {printed}"
+        let errors = errors_without_notes(&program, Language::SystemVerilog)
+            .expect("the parser reads the program");
+        assert_eq!(
+            errors.len(),
+            usize::from(!stands),
+            "{program}: {errors:?}"
         );
+        assert!(
+            errors
+                .iter()
+                .all(|(_, message)| message.contains("§13.5.2")),
+            "{program}: {errors:?}"
+        );
+        let source = work.path().join(format!("case{index}.sv"));
+        const_ref::check_references(&source, &program, &references, verilator);
     }
 }

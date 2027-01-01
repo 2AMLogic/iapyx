@@ -50941,6 +50941,81 @@ fn an_element_of_an_unpacked_array_is_an_actual_of_a_ref_argument() {
     }
 }
 
+/// An element of a clockvar is an actual of a `const ref` argument where an
+/// element of the signal its block samples is one (IEEE 1800 §13.5.2,
+/// §14.3): a bit of a packed value, through an instance too, an element of
+/// another type and an index past the dimensions are refused at the actual,
+/// and a name the block does not declare is reported there alone.
+#[test]
+fn an_element_of_a_clockvar_is_checked_as_an_actual_of_a_const_ref_argument() {
+    let of = "the actual of a `ref` argument `x` of the task `t`";
+    let not_a_variable = format!("{of} shall be a variable (IEEE 1800 §13.5.2)");
+    let inequivalent = |required: &str, name: &str, supplied: &str| {
+        format!(
+            "{of} requires a type equivalent to `{required}`, and `{name}` has type \
+             `{supplied}` (IEEE 1800 §13.5.2, §6.22.2)"
+        )
+    };
+    for (formal, actual, expected) in [
+        ("logic x", "cb.a[0]", Some(not_a_variable.clone())),
+        ("logic x", "u.cb.a[0]", Some(not_a_variable.clone())),
+        (
+            "int x",
+            "cb.ba[1]",
+            Some(inequivalent("int", "cb.ba[1]", "byte")),
+        ),
+        (
+            "int x",
+            "u.cb.ba[1]",
+            Some(inequivalent("int", "u.cb.ba[1]", "byte")),
+        ),
+        ("int x", "cb.ia[1][0]", Some(not_a_variable.clone())),
+        ("int x", "cb.ia[1]", None),
+        ("int x", "u.cb.ia[1]", None),
+        // The sub-array of a two-dimensional array, and a binding that is
+        // itself an element.
+        ("int x [0:1]", "cb.m[1]", None),
+        (
+            "int x [0:2]",
+            "cb.m[1]",
+            Some(inequivalent("int [0:2]", "cb.m[1]", "int [0:1]")),
+        ),
+        ("int x", "cb.row[1]", None),
+        ("int x", "cb.row[1][0]", Some(not_a_variable.clone())),
+    ] {
+        let signals = "bit clk; logic [7:0] a; int ia [0:2]; byte ba [0:2]; int m [0:1][0:1];\n  \
+                       clocking cb @(posedge clk); input a, ia, ba, m, row = m[1]; endclocking";
+        let found = systemverilog(&format!(
+            "module sub;\n  {signals}\nendmodule\nmodule top;\n  {signals}\n  sub u();\n  \
+             task automatic t(const ref {formal}); endtask\n  initial t({actual});\nendmodule\n"
+        ));
+        let expected: Vec<String> = expected
+            .map(|message| format!("top.sv:10:13: {message}"))
+            .into_iter()
+            .collect();
+        assert_eq!(
+            errors_of(&found),
+            expected,
+            "{formal}, {actual}: {}",
+            found.render()
+        );
+    }
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  bit clk; int ia [0:2];\n",
+        "  clocking cb @(posedge clk); input ia; endclocking\n",
+        "  task automatic t(const ref int x); endtask\n",
+        "  initial t(cb.nope[1]);\n",
+        "endmodule\n",
+    ));
+    let errors = errors_of(&found);
+    assert!(
+        matches!(errors.as_slice(), [error] if error.contains("nope") && !error.contains("actual")),
+        "{}",
+        found.render()
+    );
+}
+
 /// A name of a body declaration inherits `const` with the direction of the
 /// name before it (IEEE 1800 §13.5.2).
 #[test]

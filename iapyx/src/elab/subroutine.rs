@@ -2251,104 +2251,58 @@ impl Elaborator<'_> {
     /// one, of the type of the element. `of` names the actual. Says whether
     /// it stands.
     pub(super) fn check_ref_object(&mut self, expr: ExprId, formal: ObjectId, of: &str) -> bool {
-        let expected = self.design().r#type(self.design().object(formal).ty);
-        let not_a_variable = || format!("{of} shall be a variable (IEEE 1800 §13.5.2)");
-        let passed_by_ref = |name: &str| {
-            format!("{of} cannot be `{name}`, a `const ref` argument (IEEE 1800 §13.5.2)")
+        let Some(fault) = self.ref_object_fault(expr, formal) else {
+            return true;
         };
-        let inequivalent = |required: String, supplied: String| {
-            let name = self.design().expr_text(expr);
-            format!(
-                "{of} requires a type equivalent to `{required}`, and `{name}` has type \
-                 `{supplied}` (IEEE 1800 §13.5.2, §6.22.2)"
-            )
-        };
-        let message = match &self.design().expr(expr).kind {
-            ExprKind::Ref(id) if !self.design().object(*id).kind.is_variable() => not_a_variable(),
-            ExprKind::Ref(id)
-                if self.const_ref_formals.contains(id)
-                    && !self.const_ref_formals.contains(&formal) =>
-            {
-                passed_by_ref(&self.design().object(*id).name)
-            }
-            // A select names a variable as an element of an unpacked array
-            // alone, `a[1]`, `a[i]` or `m[1][2]`; a select of bits of a
-            // packed value and a slice name no whole object.
-            ExprKind::Select { .. } => {
-                let message = match self.selects_of_name(expr) {
-                    Some((base, indices)) => match self.design().expr(base).kind {
-                        ExprKind::Ref(object) => self
-                            .check_element(expr, object, indices, expected, formal, of)
-                            .err(),
-                        // A name that led nowhere was reported where it
-                        // stands.
-                        _ => None,
-                    },
-                    None => Some(not_a_variable()),
-                };
-                let Some(message) = message else {
-                    return true;
-                };
-                message
-            }
-            _ => {
-                let Some((required, supplied)) = self.inequivalent_ref_type(expr, expected) else {
-                    return true;
-                };
-                inequivalent(required, supplied)
-            }
-        };
-        self.actual_error(expr, Code::Call, message);
+        self.actual_error(expr, Code::Call, format!("{of} {fault}"));
         false
     }
 
-    /// The checks of an actual of a `ref` argument that is an element of an
-    /// unpacked array, `a[1]`, `a[i]` or `m[1][2]`: `object` is the array,
-    /// selected by `indices` bit selects, and `expected` the type of the
-    /// argument. The element is a variable of the type its indices leave,
-    /// which shall be equivalent to the argument's (IEEE 1800 §13.5.2,
-    /// §6.22.2), and an element of a `const ref` array is not passed by
-    /// `ref`. `Err` gives the message when it does not stand.
-    fn check_element(
-        &self,
-        expr: ExprId,
-        object: ObjectId,
-        indices: usize,
-        expected: &Type,
-        formal: ObjectId,
-        of: &str,
-    ) -> Result<(), String> {
-        let not_a_variable = || format!("{of} shall be a variable (IEEE 1800 §13.5.2)");
-        let ty = self.design().r#type(self.design().object(object).ty);
-        if ty.is_error() {
-            return Ok(());
-        }
-        if indices > ty.unpacked.len() || !self.design().object(object).kind.is_variable() {
-            return Err(not_a_variable());
-        }
-        if self.const_ref_formals.contains(&object) && !self.const_ref_formals.contains(&formal) {
-            return Err(format!(
-                "{of} cannot be `{}`, a `const ref` argument (IEEE 1800 §13.5.2)",
-                self.design().object(object).name
-            ));
-        }
-        let supplied = Type {
-            unpacked: ty.unpacked[indices..].to_vec(),
-            ..ty.clone()
+    /// Why the actual of a `ref` argument does not stand, as the message
+    /// goes on after what names the actual.
+    fn ref_object_fault(&self, expr: ExprId, formal: ObjectId) -> Option<String> {
+        let not_a_variable = || Some("shall be a variable (IEEE 1800 §13.5.2)".to_owned());
+        // A select names a variable as an element of an unpacked array
+        // alone, `a[1]`, `a[i]` or `m[1][2]`; a select of bits of a packed
+        // value and a slice name no whole object.
+        let (base, indices) = match self.design().expr(expr).kind {
+            ExprKind::Select { .. } => match self.selects_of_name(expr) {
+                Some(element) => element,
+                None => return not_a_variable(),
+            },
+            _ => (expr, 0),
         };
-        if expected.is_error() || expected.equivalent(&supplied) {
-            return Ok(());
+        if let ExprKind::Ref(id) = self.design().expr(base).kind {
+            let object = self.design().object(id);
+            if !object.kind.is_variable() {
+                return not_a_variable();
+            }
+            if self.const_ref_formals.contains(&id) && !self.const_ref_formals.contains(&formal) {
+                return Some(format!(
+                    "cannot be `{}`, a `const ref` argument (IEEE 1800 §13.5.2)",
+                    object.name
+                ));
+            }
+            if self.design().r#type(object.ty).is_error() {
+                return None;
+            }
         }
-        // Types can differ only in what their short names leave out.
-        let (required, shown) = (expected.name(), supplied.name());
-        let (required, shown) = if required == shown {
-            (detailed_type(expected), detailed_type(&supplied))
-        } else {
-            (required, shown)
-        };
+        // The type of a variable, or of what the binding of a clockvar
+        // names. A name which failed to resolve has none, and has already
+        // been diagnosed.
+        let mut supplied = self.stored_type(base)?;
+        for _ in 0..indices {
+            supplied = match supplied {
+                DataType::Array(array) => array.element_type(),
+                DataType::Named(_) | DataType::Error => return None,
+                _ => return not_a_variable(),
+            };
+        }
+        let expected = self.design().r#type(self.design().object(formal).ty);
+        let (required, supplied) = inequivalent_types(expected, &supplied)?;
         let name = self.design().expr_text(expr);
-        Err(format!(
-            "{of} requires a type equivalent to `{required}`, and `{name}` has type `{shown}` \
+        Some(format!(
+            "requires a type equivalent to `{required}`, and `{name}` has type `{supplied}` \
              (IEEE 1800 §13.5.2, §6.22.2)"
         ))
     }
@@ -2385,40 +2339,6 @@ impl Elaborator<'_> {
             base = *inner;
         }
         (indices > 0).then_some((base, indices))
-    }
-
-    /// The required and the supplied type to report for a mismatched reference. Clockvars take the
-    /// type of their binding after all hierarchical names have resolved.
-    fn inequivalent_ref_type(&self, expr: ExprId, expected: &Type) -> Option<(String, String)> {
-        if expected.is_error() {
-            return None;
-        }
-        let mismatch = |ty: &Type| {
-            if ty.is_error() || expected.equivalent(ty) {
-                return None;
-            }
-            let (required, supplied) = (expected.to_string(), ty.to_string());
-            // Types can differ only in what their short names leave out.
-            Some(if required == supplied {
-                (detailed_type(expected), detailed_type(ty))
-            } else {
-                (required, supplied)
-            })
-        };
-        match self.design().expr(expr).kind {
-            ExprKind::Ref(id) => mismatch(self.design().r#type(self.design().object(id).ty)),
-            ExprKind::Clockvar(_) => {
-                let bound = self.stored_type(expr)?;
-                match plan::elaborated_type(&bound) {
-                    Some(ty) => mismatch(&ty),
-                    // A binding can have a type only the typing layer represents.
-                    None => (!plan::data_type(expected).equivalent_element(&bound))
-                        .then(|| (expected.to_string(), bound.to_string())),
-                }
-            }
-            // A name which failed to resolve has already been diagnosed.
-            _ => None,
-        }
     }
 
     /// A `return` statement (IEEE 1800 §12.8, §9.3.2): it ends the
@@ -2500,6 +2420,30 @@ fn argument_count(count: usize) -> String {
         1 => "1 argument".to_owned(),
         count => format!("{count} arguments"),
     }
+}
+
+/// The required and the supplied type to report where the object of a `ref`
+/// argument is of no type equivalent to the argument's (IEEE 1800 §6.22.2),
+/// and `None` where it is or where either type is not known.
+fn inequivalent_types(expected: &Type, supplied: &DataType) -> Option<(String, String)> {
+    if expected.is_error() {
+        return None;
+    }
+    let Some(ty) = plan::elaborated_type(supplied) else {
+        // A binding can have a type only the typing layer represents.
+        return (!plan::data_type(expected).equivalent_element(supplied))
+            .then(|| (expected.to_string(), supplied.to_string()));
+    };
+    if expected.equivalent(&ty) {
+        return None;
+    }
+    let (required, shown) = (expected.to_string(), ty.to_string());
+    // Types can differ only in what their short names leave out.
+    Some(if required == shown {
+        (detailed_type(expected), detailed_type(&ty))
+    } else {
+        (required, shown)
+    })
 }
 
 /// A type named with its signedness and with each dimension as packed or
