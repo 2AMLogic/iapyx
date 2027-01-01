@@ -52045,3 +52045,69 @@ fn a_real_operand_of_a_concatenation_driven_by_a_port_or_an_argument_is_refused_
         assert!(found.diagnostics.is_empty(), "{item}: {}", found.render());
     }
 }
+
+#[test]
+fn an_unpacked_actual_splits_dimension_by_dimension_over_an_instance_array() {
+    // Each dimension of the actual is indexed by the element's position in
+    // that dimension of the array, from the left bound of each as written
+    // (IEEE 1800 §23.3.3.5).
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  wire w[2][3]; leaf u[2][3](w);\n",
+        "  wire r[5:4][0:2]; leaf v[0:1][2:0](r);\n",
+        "  wire p[2][3][2]; pair q[2][3](p);\n",
+        "endmodule\n",
+        "module leaf(input wire a); endmodule\n",
+        "module pair(input wire a[2]); endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for i in 0..2 {
+        for j in 0..3 {
+            for (path, actual) in [
+                (format!("top.u[{i}][{j}]"), format!("w[{i}][{j}]")),
+                (
+                    format!("top.v[{i}][{j}]"),
+                    format!("r[{}][{}]", 5 - i, 2 - j),
+                ),
+                (format!("top.q[{i}][{j}]"), format!("p[{i}][{j}]")),
+            ] {
+                assert_eq!(connected(&found, &path), [actual], "{path}");
+            }
+        }
+    }
+
+    // A flat array of as many elements has not the dimensions of the array.
+    let found = systemverilog(concat!(
+        "module top; wire w[6]; leaf u[2][3](w); endmodule\n",
+        "module leaf(input wire a); endmodule\n",
+    ));
+    let report = found.render();
+    assert!(found.has_errors(), "{report}");
+    assert!(report.contains("dimensions of 2 by 3 elements"), "{report}");
+}
+
+#[test]
+fn bounds_defparams_and_hierarchical_names_read_one_wide_index_alike() {
+    // A decimal integer written alone keeps its magnitude in all three, so
+    // each names the same element.
+    for bound in ["4294967298", "64'd4294967298"] {
+        let found = systemverilog(&format!(
+            "module leaf; parameter P = 0; endmodule\n\
+             module top; leaf u[0:0][{bound}:{bound}]();\n\
+               defparam u[0][4294967298].P = 9;\n\
+               initial $display(u[0][4294967298].P);\n\
+             endmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(
+            parameter_value(&found, "top.u[0][4294967298].P"),
+            Const::int(9, 32, true)
+        );
+    }
+    let found = systemverilog(concat!(
+        "module leaf; parameter P = 0; endmodule\n",
+        "module top; leaf u[0:0][4294967298:4294967298](); initial $display(u[0][2].P); endmodule\n",
+    ));
+    assert!(found.has_errors(), "{}", found.render());
+}

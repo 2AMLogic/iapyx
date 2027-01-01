@@ -1408,7 +1408,7 @@ impl Elaborator<'_> {
                         site.expect("gate instance"),
                         &scope.name,
                         kind,
-                        scope.element,
+                        scope.element.clone(),
                     );
                 }
                 return;
@@ -1438,9 +1438,13 @@ impl Elaborator<'_> {
                     }
                 };
                 let (connections, delay) = match (parent, site, &scope.instantiation) {
-                    (Some(parent), Some(node), Some(instantiation)) => {
-                        self.instance_inputs(parent, def, node, instantiation, scope.element)
-                    }
+                    (Some(parent), Some(node), Some(instantiation)) => self.instance_inputs(
+                        parent,
+                        def,
+                        node,
+                        instantiation,
+                        scope.element.clone(),
+                    ),
                     _ => (Vec::new(), None),
                 };
                 let instance = self.builder.add_instance(Instance {

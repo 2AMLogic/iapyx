@@ -155,7 +155,7 @@ pub struct Specparam {
 /// A port or a terminal of each element takes the bits its actual gives it:
 /// all of them when the actual is as wide as the port, else the part that
 /// is the element's share of an actual as wide as the whole array.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArrayElement {
     /// The elements of the array.
     pub count: usize,
@@ -163,6 +163,23 @@ pub struct ArrayElement {
     /// 0 for the element of the left bound, which takes the most
     /// significant bits.
     pub ordinal: usize,
+    /// The elements of each dimension of the array, the leftmost first.
+    pub spans: std::sync::Arc<[usize]>,
+}
+
+impl ArrayElement {
+    /// The element's position in each dimension, from the left bound of
+    /// that dimension as written: [`ArrayElement::ordinal`] with the
+    /// rightmost dimension varying fastest.
+    pub(crate) fn places(&self) -> Vec<usize> {
+        let mut rest = self.ordinal;
+        let mut places = vec![0; self.spans.len()];
+        for (place, &span) in places.iter_mut().zip(self.spans.iter()).rev() {
+            *place = rest % span;
+            rest /= span;
+        }
+        places
+    }
 }
 
 /// One scope of the hierarchy: a root, an instance, a gate or a generate

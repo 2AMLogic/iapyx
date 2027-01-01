@@ -50,7 +50,7 @@ pub(super) enum Share {
 
 /// The bits an actual as wide as the port times the elements of an
 /// instance array holds.
-pub(super) fn whole(width: u64, element: ArrayElement) -> u64 {
+pub(super) fn whole(width: u64, element: &ArrayElement) -> u64 {
     width.saturating_mul(element.count as u64)
 }
 
@@ -61,7 +61,7 @@ impl Elaborator<'_> {
         &mut self,
         actual: ExprId,
         width: u64,
-        element: ArrayElement,
+        element: &ArrayElement,
         loc: Loc,
     ) -> Share {
         if matches!(
@@ -877,11 +877,16 @@ impl Elaborator<'_> {
             PortShape::Packed(_) => &[][..],
             PortShape::Unpacked(array) => array.dims.as_slice(),
         };
-        let split = element.filter(|element| {
-            dims.len() == taken.len() + 1
-                && matches!(dims[0], ArrayDimension::Fixed(range)
-                    if range.checked_len() == Some(element.count as u128))
+        // The dimensions before the port's are those of the instance array,
+        // each of the same length (IEEE 1800 §23.3.3.5).
+        let split = element.as_ref().filter(|element| {
+            dims.len() == taken.len() + element.spans.len()
+                && dims.iter().zip(element.spans.iter()).all(|(dim, &span)| {
+                    matches!(dim, ArrayDimension::Fixed(range)
+                        if range.checked_len() == Some(span as u128))
+                })
         });
+        let dims_of_actual = dims.clone();
         // A single instance takes the whole actual. A dimension that is not
         // fixed has no size to compare before the design runs.
         if element.is_none()
@@ -892,7 +897,7 @@ impl Elaborator<'_> {
         {
             return Share::Whole;
         }
-        let inner = &dims[usize::from(split.is_some())..];
+        let inner = &dims[split.map_or(0, |element| element.spans.len())..];
         if inner.len() != taken.len() || !inner.iter().zip(taken).all(|(a, b)| a.equivalent(b)) {
             let shape: String = dims.iter().map(ArrayDimension::to_string).collect();
             let taken = if taken.is_empty() {
@@ -903,13 +908,22 @@ impl Elaborator<'_> {
             };
             let text = self.design().expr_text(actual);
             let port = port_description(port);
-            let message = match element {
-                Some(element) => format!(
-                    "{port} of an instance array of {0} elements takes an actual with {taken}, \
-                     to each element, or with a dimension of {0} elements before that, split \
-                     between them, and `{text}` has `{shape}` (IEEE 1800 §23.3.3.5)",
-                    element.count,
-                ),
+            let message = match &element {
+                Some(element) => {
+                    let before = match &*element.spans {
+                        [span] => format!("a dimension of {span} elements"),
+                        spans => {
+                            let spans: Vec<String> = spans.iter().map(usize::to_string).collect();
+                            format!("dimensions of {} elements", spans.join(" by "))
+                        }
+                    };
+                    format!(
+                        "{port} of an instance array of {} elements takes an actual with {taken}, \
+                         to each element, or with {before} before that, split between them, and \
+                         `{text}` has `{shape}` (IEEE 1800 §23.3.3.5)",
+                        element.count,
+                    )
+                }
                 None => format!(
                     "{port} takes an actual with {taken}, and `{text}` has `{shape}` \
                      (IEEE 1800 §23.3.3.5)"
@@ -922,11 +936,12 @@ impl Elaborator<'_> {
         // array assignment requires equivalent element types (§6.22, §7.6).
         if let PortShape::Unpacked(array) = formal {
             let target = DataType::Array(array);
-            let received = if split.is_some() {
-                supplied.ty.element_type()
-            } else {
-                DataType::Array(supplied.ty)
-            };
+            let mut received = DataType::Array(supplied.ty);
+            for _ in 0..split.map_or(0, |element| element.spans.len()) {
+                if let DataType::Array(array) = received {
+                    received = array.element_type();
+                }
+            }
             if !target.accepts_aggregate_assignment(&received) {
                 let text = self.design().expr_text(actual);
                 let port = port_description(port);
@@ -953,13 +968,26 @@ impl Elaborator<'_> {
             );
             return Share::Unconnected;
         };
-        let Some(at) = range
-            .index_at(element.ordinal)
-            .and_then(|at| i64::try_from(at).ok())
-        else {
-            return self.unread(actual, loc);
-        };
-        Share::Part(self.connection_slice(base, at, at, loc))
+        // The outer dimension is indexed in the range of the actual, which
+        // can be a slice of the declaration; those inside it are whole.
+        let mut part = base;
+        for (dimension, place) in element.places().into_iter().enumerate() {
+            let range = match dimension {
+                0 => Some(range),
+                _ => match dims_of_actual[dimension] {
+                    ArrayDimension::Fixed(range) => Some(range),
+                    _ => None,
+                },
+            };
+            let Some(at) = range
+                .and_then(|range| range.index_at(place))
+                .and_then(|at| i64::try_from(at).ok())
+            else {
+                return self.unread(actual, loc);
+            };
+            part = self.connection_slice(part, at, at, loc);
+        }
+        Share::Part(part)
     }
 
     /// Checks the actual of each port where it or the port is an unpacked
@@ -968,7 +996,7 @@ impl Elaborator<'_> {
     /// reads its connection.
     pub(super) fn split_array_ports(&mut self, ctx: Ctx, def: DefId, ports: &[Port]) {
         let scope = &self.hierarchy.scopes[ctx.plan_scope];
-        let element = scope.element;
+        let element = scope.element.clone();
         let systemverilog = scope
             .node
             .as_ref()
@@ -998,7 +1026,7 @@ impl Elaborator<'_> {
                 continue;
             }
             let formal = self.port_shape(ctx, def, index, port);
-            let Some(element) = element else {
+            let Some(element) = &element else {
                 let share = match (formal, unpacked) {
                     (Ok(formal), Some(supplied)) => {
                         self.unpacked_share(port, formal, actual, supplied, None, loc)
@@ -1016,7 +1044,7 @@ impl Elaborator<'_> {
             };
             let share = match (formal, unpacked) {
                 (Ok(formal), Some(supplied)) => {
-                    self.unpacked_share(port, formal, actual, supplied, Some(element), loc)
+                    self.unpacked_share(port, formal, actual, supplied, Some(element.clone()), loc)
                 }
                 (Ok(PortShape::Unpacked(_)), None) if self.gives_no_array(actual) => {
                     self.no_array_for_port(port, actual, loc);

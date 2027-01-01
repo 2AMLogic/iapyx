@@ -2482,6 +2482,12 @@ impl Builder {
             );
             return;
         };
+        // No dimension is longer than the count of elements, so each span
+        // fits.
+        let spans: std::sync::Arc<[usize]> = extents
+            .iter()
+            .map(|extent| (extent.high - extent.low) as usize + 1)
+            .collect();
         // The elements in the order of their indices, the rightmost varying
         // fastest.
         let mut indices: Vec<i128> = extents.iter().map(|extent| extent.low).collect();
@@ -2489,25 +2495,28 @@ impl Builder {
             // The left bound as written names the first element, whichever
             // bound is the larger, and the rightmost dimension varies most
             // rapidly (IEEE 1800 §23.3.3.5).
-            let ordinal = extents
-                .iter()
-                .zip(&indices)
-                .fold(0, |ordinal, (extent, &index)| {
-                    let span = (extent.high - extent.low) as usize + 1;
+            let ordinal = extents.iter().zip(spans.iter()).zip(&indices).fold(
+                0,
+                |ordinal, ((extent, &span), &index)| {
                     let place = if extent.left == extent.high {
                         extent.high - index
                     } else {
                         index - extent.low
                     };
                     ordinal * span + place as usize
-                });
+                },
+            );
             self.one_instance(
                 design,
                 scope,
                 ScopeSegment::new(name, indices.iter().copied()),
                 target,
                 instance.syntax().clone(),
-                Some(ArrayElement { count, ordinal }),
+                Some(ArrayElement {
+                    count,
+                    ordinal,
+                    spans: spans.clone(),
+                }),
             );
             // Step the indices on, from the rightmost dimension.
             let Some(at) = indices
@@ -2549,16 +2558,10 @@ impl Builder {
                 return None;
             }
         };
-        let mut cx = Context {
-            builder: self,
-            design,
-            scope,
-            in_specparam: false,
-        };
-        let first = cx.expression(&first, None).value;
-        let second = second.map(|bound| cx.expression(&bound, None).value);
+        let (first, first_index) = self.index_value(design, scope, &first);
+        let second = second.map(|bound| self.index_value(design, scope, &bound));
         let extent = match second {
-            Some(second) => match (first.to_i128(), second.to_i128()) {
+            Some((second, second_index)) => match (first_index, second_index) {
                 (Some(left), Some(right)) => Some(Extent {
                     low: left.min(right),
                     high: left.max(right),
@@ -2569,7 +2572,7 @@ impl Builder {
                 }
                 _ => None,
             },
-            None => match first.to_i128() {
+            None => match first_index {
                 Some(size) if size > 0 => Some(Extent {
                     low: 0,
                     high: size - 1,
@@ -2595,6 +2598,29 @@ impl Builder {
             );
         }
         extent
+    }
+
+    /// The value of a bound of an instance array or of an index of a
+    /// `defparam` target, and the integer it reads as. A decimal integer
+    /// written alone keeps its magnitude, as an index of a hierarchical
+    /// name does, so that all three name the same element.
+    fn index_value(
+        &mut self,
+        design: &super::Plan,
+        scope: ScopeId,
+        expr: &SyntaxNode,
+    ) -> (Value, Option<i128>) {
+        let mut cx = Context {
+            builder: self,
+            design,
+            scope,
+            in_specparam: false,
+        };
+        let value = cx.expression(expr, None).value;
+        let index = crate::typing::literal::decimal_index(expr)
+            .map(i128::from)
+            .or_else(|| value.to_i128());
+        (value, index)
     }
 
     fn one_instance(
@@ -2678,16 +2704,8 @@ impl Builder {
                         );
                         return None;
                     };
-                    let value = {
-                        let mut cx = Context {
-                            builder: self,
-                            design,
-                            scope,
-                            in_specparam: false,
-                        };
-                        cx.expression(index, None).value
-                    };
-                    match value.to_i128() {
+                    let (value, read) = self.index_value(design, scope, index);
+                    match read {
                         Some(value) => current.indices.push(value),
                         None => {
                             if !matches!(value, Value::Error) {
