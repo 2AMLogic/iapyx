@@ -5,7 +5,7 @@
 
 use super::{
     binding, definition, in_width, loc, read, type_read, written_dimension, written_type,
-    Evaluation, ExpressionResult, Scopes,
+    ExpressionResult, Scopes,
 };
 use crate::design::{Code, Diagnostic, Section};
 use crate::elab::plan::param::{self, Expressions, Read};
@@ -196,8 +196,13 @@ impl Expressions for Initializer<'_, '_> {
         self.record(in_width(self.scopes, self.id, node, width))
     }
 
-    fn lookup(&mut self, name: &str) -> Option<Value> {
-        self.scopes.resolve(self.id, name, &Evaluation::default())
+    fn lookup_at(&mut self, name: &str, at: &SyntaxNode) -> Option<Value> {
+        self.scopes
+            .resolve(self.id, name, at)
+            .unwrap_or_else(|diagnostic| {
+                self.diagnostics.borrow_mut().push(diagnostic);
+                Some(Value::Error)
+            })
     }
 
     fn report(&mut self, node: &SyntaxNode, message: String) {
@@ -218,6 +223,18 @@ impl Expressions for Initializer<'_, '_> {
                 format!("not supported yet: {what}"),
             )
             .in_section(Section::Parameters),
+        );
+    }
+
+    fn unsupported_typedef(&mut self, node: &SyntaxNode, what: &str) {
+        let file = self.scopes.plan.scopes[self.id].file;
+        self.diagnostics.borrow_mut().push(
+            Diagnostic::error(
+                Code::Unsupported,
+                loc(file, node.text_range()),
+                format!("not supported yet: {what}"),
+            )
+            .in_section(Section::AggregateTypes),
         );
     }
 }

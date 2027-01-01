@@ -10,7 +10,7 @@ use iapyx_value::{Sign, Vec4};
 use super::hierarchy::const_fn;
 use super::hierarchy::MAX_ELEMENTS;
 use super::value::Value;
-use crate::design::Element;
+use crate::design::{Code, Diagnostic, Element, Loc, Section};
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, RealType};
 use crate::typing::{signing_only, writes_type};
 
@@ -40,17 +40,19 @@ pub(crate) trait Expressions {
     /// target is not (IEEE 1800-2017 §11.4.14).
     fn expression_in_width(&mut self, node: &SyntaxNode, width: Option<u32>) -> Read;
 
-    /// The value a parameter or a loop index of this scope denotes, when the
-    /// name is one. Reports nothing, so a name that is not one may still be
-    /// read another way: as the data type a type parameter names (IEEE 1800
-    /// §6.20.3), or as the size of a size cast (§6.24.1).
-    fn lookup(&mut self, name: &str) -> Option<Value>;
+    /// Resolve a name in a written type at its source position. A failed
+    /// lookup with a diagnostic gives `Some(Value::Error)`.
+    fn lookup_at(&mut self, name: &str, at: &SyntaxNode) -> Option<Value>;
 
     /// Reports an error of the design at `node`.
     fn report(&mut self, node: &SyntaxNode, message: String);
 
     /// Reports a parameter of a type this stage does not read.
     fn unsupported_type(&mut self, node: &SyntaxNode, what: &str);
+
+    /// Reports a typedef of a type this stage does not read, under the row
+    /// of the typedefs and not under the parameters.
+    fn unsupported_typedef(&mut self, node: &SyntaxNode, what: &str);
 }
 
 /// A constant expression's value and the type a parameter can infer from it
@@ -102,6 +104,25 @@ pub struct Declared {
     /// (IEEE 1800-2017 §6.20.5 asks for the declaration first only of one
     /// outside a specify block).
     pub in_specify: bool,
+    /// A typedef (IEEE 1800-2017 §6.18), held as the local type parameter
+    /// it names a type as: `decl` and `default` are its `TYPEDEF_DECL`. It
+    /// is no parameter: no override and no `defparam` names it, and the
+    /// design holds no object for it.
+    pub typedef: bool,
+}
+
+/// The nearest typedef hides outer names throughout its scope, but its type
+/// is available only after its name (IEEE 1800-2017 §6.18). This includes
+/// references in the type being defined, before the name itself.
+pub(in crate::elab) fn typedef_order_error(name: &str, declared: Loc, at: Loc) -> Option<String> {
+    (declared.unit == at.unit && at.start < declared.start)
+        .then(|| format!("the type `{name}` is used before the typedef that declares it"))
+}
+
+/// Keep declaration-order errors distinct from errors in the value of a
+/// parameter. They apply even in a subroutine that is never called.
+pub(in crate::elab) fn early_typedef(at: Loc, message: String) -> Diagnostic {
+    Diagnostic::error(Code::Undeclared, at, message).in_section(Section::AggregateTypes)
 }
 
 pub(in crate::elab) fn recursive_reference(name: &str) -> String {
@@ -161,7 +182,47 @@ fn from_assign(assign: SyntaxNode, local: bool, header: bool, declared: &ParamTy
         decl: assign,
         default: value,
         in_specify: false,
+        typedef: false,
     }
+}
+
+pub(in crate::elab) fn reads_typedef(decl: &ast::TypedefDecl) -> bool {
+    !decl.is_forward() && decl.dimensions().next().is_none() && decl.name().is_some()
+}
+
+/// The name a typedef gives its type, as the local type parameter the plan
+/// reads it as (IEEE 1800-2017 §6.18, §6.20.3): in each instance, and in each
+/// generate block, the type is read where the typedef stands, so a bound
+/// that names a parameter follows its overrides. `None` for a declaration
+/// the plan does not read, which the lowering reports: a forward
+/// declaration, which names a type another declaration completes, and a
+/// typedef with a dimension after its name, an unpacked array type.
+pub fn collect_typedef(decl: &ast::TypedefDecl) -> Option<Declared> {
+    if !reads_typedef(decl) {
+        return None;
+    }
+    let node = decl.syntax();
+    Some(Declared {
+        name: super::simple_name(decl.name()?),
+        local: true,
+        header: false,
+        ty: ParamType::Type,
+        decl: node.clone(),
+        default: Some(node.clone()),
+        in_specify: false,
+        typedef: true,
+    })
+}
+
+/// Where a declaration that repeats a name is reported: at the name a typedef
+/// declares, which it writes after its type, and at the declaration of a
+/// parameter.
+pub fn declared_at(declared: &Declared) -> SyntaxNode {
+    declared
+        .typedef
+        .then(|| declared.decl.child_node(NAME))
+        .flatten()
+        .unwrap_or_else(|| declared.decl.clone())
 }
 
 /// Every specparam of one `specparam` declaration (IEEE 1364-2005 §3.12;
@@ -189,6 +250,7 @@ pub fn collect_specparam(decl: &ast::SpecparamDecl, in_specify: bool) -> Vec<Dec
                 decl: assign.syntax().clone(),
                 default: assign.value(),
                 in_specify,
+                typedef: false,
             })
         })
         .collect()
@@ -353,18 +415,58 @@ fn unsupported_type(cx: &mut impl Expressions, node: &SyntaxNode, what: &str) ->
     Value::Error
 }
 
-/// What a data type that is a name gives: the type the type parameter of
-/// that name holds, or a report. `None` for a data type that is no name.
-/// A report of a name this stage does not resolve stands at `at`.
-fn named_type(cx: &mut impl Expressions, data_type: &SyntaxNode, at: &SyntaxNode) -> Option<Value> {
+/// What names the data type being read: a parameter, or a typedef (IEEE
+/// 1800-2017 §6.18). A type this stage does not read is reported for what
+/// writes it, under its own row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    Parameter,
+    Typedef,
+}
+
+impl Owner {
+    /// Reports a name this stage does not resolve as a type.
+    fn unresolved_name(self, cx: &mut impl Expressions, at: &SyntaxNode) -> Value {
+        match self {
+            Self::Parameter => cx.unsupported_type(at, "a parameter of a named type"),
+            Self::Typedef => cx.unsupported_typedef(
+                at,
+                "a typedef of a named type that is no typedef and no type parameter the scope elaborates",
+            ),
+        }
+        Value::Error
+    }
+
+    /// Reports a name written with a range, a select or a scope.
+    fn qualified_name(self, cx: &mut impl Expressions, at: &SyntaxNode) -> Value {
+        match self {
+            Self::Parameter => cx.unsupported_type(at, "a parameter of a named type"),
+            Self::Typedef => cx.unsupported_typedef(
+                at,
+                "a typedef of a named type with a range or through a scope",
+            ),
+        }
+        Value::Error
+    }
+}
+
+/// What a data type that is a name gives: the type the type parameter or
+/// the typedef of that name holds, or a report. `None` for a data type that
+/// is no name. A report of a name this stage does not resolve stands at `at`.
+fn named_type(
+    cx: &mut impl Expressions,
+    data_type: &SyntaxNode,
+    at: &SyntaxNode,
+    owner: Owner,
+) -> Option<Value> {
     let path = data_type.child_node(PATH_EXPR)?;
-    // A typedef or a class-scoped name is not resolved yet.
+    // A class-scoped or a package-scoped name is not resolved yet.
     let name = path.child_text(PATH_NAME);
     let (Some(name), true) = (name, is_one_name(data_type)) else {
-        return Some(unsupported_type(cx, at, "a parameter of a named type"));
+        return Some(owner.qualified_name(cx, at));
     };
     let name = super::simple_name(name);
-    Some(match cx.lookup(&name) {
+    Some(match cx.lookup_at(&name, &path) {
         Some(value @ Value::Type(_)) => value,
         // Its own diagnostic was reported where it stands.
         Some(Value::Error) => Value::Error,
@@ -375,20 +477,32 @@ fn named_type(cx: &mut impl Expressions, data_type: &SyntaxNode, at: &SyntaxNode
             );
             Value::Error
         }
-        None => unsupported_type(cx, at, "a parameter of a named type"),
+        None => owner.unresolved_name(cx, at),
     })
 }
 
 /// The data type a type parameter names (IEEE 1800 §6.20.3, §23.10.2): an
 /// integer, a real, a string or an event type with its signing and its
-/// packed dimensions, or the type another type parameter names.
+/// packed dimensions, or the type another type parameter or a typedef names.
 pub(crate) fn data_type(cx: &mut impl Expressions, node: &SyntaxNode) -> Value {
+    written_data_type(cx, node, Owner::Parameter)
+}
+
+/// The data type a typedef names (IEEE 1800-2017 §6.18), read from its
+/// `TYPEDEF_DECL` as a type parameter's is from its data type: an integer, a
+/// real, a string or an event type with its signing and its packed
+/// dimensions, or the type another typedef or a type parameter names.
+pub(crate) fn typedef_type(cx: &mut impl Expressions, decl: &SyntaxNode) -> Value {
+    written_data_type(cx, decl, Owner::Typedef)
+}
+
+fn written_data_type(cx: &mut impl Expressions, node: &SyntaxNode, owner: Owner) -> Value {
     // The parser wraps a data type that is a name once more.
     let mut node = node.clone();
     while let Some(inner) = node.child_node(DATA_TYPE) {
         node = inner;
     }
-    if let Some(value) = named_type(cx, &node, &node) {
+    if let Some(value) = named_type(cx, &node, &node, owner) {
         return value;
     }
     // A data type that is missing is a syntax error, already reported.
@@ -412,6 +526,13 @@ pub(crate) fn data_type(cx: &mut impl Expressions, node: &SyntaxNode) -> Value {
             ty
         }
         DataType::Error => return Value::Error,
+        _ if owner == Owner::Typedef => {
+            cx.unsupported_typedef(
+                &node,
+                "a typedef of a struct, a union, an enum, a class or a chandle",
+            );
+            return Value::Error;
+        }
         _ => return unsupported_type(
             cx,
             &node,
@@ -446,7 +567,7 @@ fn resolve_written(
                 cx.unsupported_type(node, "a parameter of a named type with a range");
                 None
             } else {
-                match named_type(cx, &typed, node) {
+                match named_type(cx, &typed, node, Owner::Parameter) {
                     Some(Value::Type(ty)) => Some(const_fn::data_type(&ty)),
                     _ => None,
                 }
@@ -585,7 +706,12 @@ fn evaluate_value(
     let inner = const_fn::through_paren(node);
     let form = inner.kind();
     match ty {
-        ResolvedType::Error => plain(cx.expression_in_width(node, None).value),
+        // Still check the initializer, but a failed declared type cannot
+        // take the initializer's self-determined width and value.
+        ResolvedType::Error => {
+            cx.expression_in_width(node, None);
+            plain(Value::Error)
+        }
         ResolvedType::Type => match form {
             DATA_TYPE => plain(data_type(cx, node)),
             _ => {

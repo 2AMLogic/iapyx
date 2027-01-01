@@ -315,7 +315,10 @@ impl Elaborator<'_> {
                 let (later, first) = later_of(loc, previous);
                 self.duplicate_object(name, later, first);
             }
-            Some(NonValueName::Clocking(previous)) => {
+            Some(NonValueName::Clocking(previous))
+            | Some(NonValueName::Typedef {
+                read: Some((previous, _)),
+            }) => {
                 let (later, first) = later_of(loc, *previous);
                 self.duplicate_object(name, later, first);
             }

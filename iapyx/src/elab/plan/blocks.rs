@@ -31,10 +31,23 @@ impl super::Scope {
     /// A same-scope declaration that is not lowered to a design object.
     /// Explicit generate labels reserve names even in unselected branches.
     pub(in crate::elab) fn other_declaration(&self, name: &str) -> Option<SyntaxNode> {
+        self.other_declaration_than(name, None)
+    }
+
+    /// [`Self::other_declaration`], passing over the declaration whose name
+    /// is written at `own`: the other declaration of a name two items of
+    /// the scope share, whichever of the two is written first.
+    pub(in crate::elab) fn other_declaration_than(
+        &self,
+        name: &str,
+        own: Option<iapyx_syntax::TextRange>,
+    ) -> Option<SyntaxNode> {
         let key = identifier_key(name);
         let named = |node: &SyntaxNode| {
-            node.first_token_text()
-                .is_some_and(|name| identifier_key(name) == key)
+            Some(node.text_range()) != own
+                && node
+                    .first_token_text()
+                    .is_some_and(|name| identifier_key(name) == key)
         };
         for item in &self.items {
             if let Some(node) = super::hierarchy::generate_construct(item) {

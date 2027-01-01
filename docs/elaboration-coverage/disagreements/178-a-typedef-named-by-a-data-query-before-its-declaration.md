@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| A module uses `$bits(t)` before `typedef logic [3:0] t;` in a process, a parameter initializer or a range such as `logic [$bits(t)-1:0] x;` | accepts all three | rejects the operand with `Reference to 't' before declaration (IEEE 1800-2023 6.18)` | reports ``the type `t` is used before the typedef that declares it`` at the operand | The operand names a type. IEEE 1800-2017 §6.18 requires a declaration before use. None of these programs has a forward typedef. See `tests/elaboration_differential/typedefs_of_a_module_and_a_generate_block.rs::a_typedef_named_by_a_data_query_before_its_declaration_is_refused_as_verilator_refuses_it`. |

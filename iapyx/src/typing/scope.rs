@@ -7,6 +7,7 @@
 //! [`MapScope`] answers from a table of names, which the tests use and which
 //! a flat scope, a constant function's locals or a package's items, is.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Mutex;
@@ -123,6 +124,53 @@ pub struct IteratorIndex {
     pub binding: Option<Binding>,
     /// How many unpacked dimensions the array has.
     pub dimensions: usize,
+}
+
+/// The element the iterator of an array method stands for (IEEE 1800-2017
+/// §7.12): a copy of its own, which a method called in the `with` clause
+/// writes, as a pop of a queue and a key iterator do. A later read of the
+/// iterator in the same clause sees the write, and the array does not. The
+/// standard leaves what such a side effect gives open, and the copy is what
+/// the pinned Verilator gives.
+#[derive(Debug)]
+pub struct IteratorElement {
+    binding: RefCell<Binding>,
+    /// Set while the frame of a constant function holds the copy as a
+    /// variable of its own, for a method to write it.
+    lent: Cell<bool>,
+}
+
+impl IteratorElement {
+    fn new(binding: Binding) -> Self {
+        Self {
+            binding: RefCell::new(binding),
+            lent: Cell::new(false),
+        }
+    }
+
+    /// The element as the clause left it so far, with its type.
+    pub(super) fn binding(&self) -> Binding {
+        self.binding.borrow().clone()
+    }
+
+    /// Gives the copy what a method made of it.
+    pub(super) fn set(&self, binding: Binding) {
+        *self.binding.borrow_mut() = binding;
+    }
+
+    /// Marks the copy as held by a frame. `true` when one holds it already:
+    /// a select of the path a method writes through has written it too.
+    pub(super) fn lend(&self) -> bool {
+        self.lent.replace(true)
+    }
+
+    pub(super) fn give_back(&self) {
+        self.lent.set(false);
+    }
+
+    fn has_value(&self) -> bool {
+        self.binding.borrow().value().is_some()
+    }
 }
 
 /// How a name in the declaring scope may be used by a constant function.
@@ -314,6 +362,13 @@ pub trait Resolver {
         None
     }
 
+    /// The copy of an element `name` holds, where it is the iterator of an
+    /// array method whose `with` clause is being read (IEEE 1800-2017
+    /// §7.12). `None` for every other name.
+    fn iterator_element(&self, _name: &str) -> Option<&IteratorElement> {
+        None
+    }
+
     /// Whether the local name is declared as a net, which no procedural
     /// write or iterator argument can drive.
     fn is_net(&self, _name: &str) -> bool {
@@ -465,7 +520,8 @@ pub(super) struct LocalNames(Vec<LocalName>);
 
 struct LocalName {
     name: String,
-    binding: Binding,
+    /// What the name stands for. A method writes the copy of an iterator.
+    element: IteratorElement,
     /// What `index` of the name gives, for an iterator alone.
     index: Option<IteratorIndex>,
 }
@@ -475,7 +531,7 @@ impl LocalNames {
     pub(super) fn iterator(name: &str, element: Binding, index: IteratorIndex) -> Self {
         Self(vec![LocalName {
             name: identifier_key(name).to_owned(),
-            binding: element,
+            element: IteratorElement::new(element),
             index: Some(index),
         }])
     }
@@ -483,7 +539,7 @@ impl LocalNames {
     pub(super) fn bind(&mut self, name: &str, ty: DataType, value: Option<Value>) {
         self.0.push(LocalName {
             name: identifier_key(name).to_owned(),
-            binding: Binding::Value { ty, value },
+            element: IteratorElement::new(Binding::Value { ty, value }),
             index: None,
         });
     }
@@ -518,10 +574,11 @@ impl Resolver for LocalScope<'_> {
         if !rest.is_empty() {
             return None;
         }
+        let binding = local.element.binding();
         if self.values {
-            Some(local.binding.clone())
+            Some(binding)
         } else {
-            local.binding.ty().cloned().map(Binding::variable)
+            binding.ty().cloned().map(Binding::variable)
         }
     }
 
@@ -547,9 +604,7 @@ impl Resolver for LocalScope<'_> {
         match self.local(name) {
             // A skipped operand is checked from inside the projection,
             // after the reduction has bound the current element.
-            Some(local)
-                if self.values && local.index.is_some() && local.binding.value().is_some() =>
-            {
+            Some(local) if self.values && local.index.is_some() && local.element.has_value() => {
                 ConstantName::ConstantOrType
             }
             Some(_) => ConstantName::Variable,
@@ -581,7 +636,7 @@ impl Resolver for LocalScope<'_> {
 
     fn is_unvalued_local(&self, name: &str) -> bool {
         match self.local(name) {
-            Some(local) => !self.values || local.binding.value().is_none(),
+            Some(local) => !self.values || !local.element.has_value(),
             None => self.parent.is_unvalued_local(name),
         }
     }
@@ -590,6 +645,13 @@ impl Resolver for LocalScope<'_> {
         match self.local(name) {
             Some(local) => local.index.as_ref(),
             None => self.parent.iterator_index(name),
+        }
+    }
+
+    fn iterator_element(&self, name: &str) -> Option<&IteratorElement> {
+        match self.local(name) {
+            Some(local) => local.index.as_ref().map(|_| &local.element),
+            None => self.parent.iterator_element(name),
         }
     }
 

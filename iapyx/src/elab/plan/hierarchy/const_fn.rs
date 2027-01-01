@@ -41,7 +41,8 @@ use super::{Builder, Context, GenerateKind, Item, Scope, ScopeId, ScopeKind};
 use crate::design::{Code, Diagnostic, Dim, Element, Loc, Section, TimeScale, Type};
 use crate::elab::interface_port;
 use crate::elab::plan::param::{
-    design_element, real_element, recursive_reference, Declared, ResolvedType,
+    declared_at, design_element, early_typedef, real_element, recursive_reference,
+    typedef_order_error, Declared, ResolvedType,
 };
 use crate::elab::plan::{block_names, loc, Parameter, Plan, Value};
 use crate::typing::const_fn::ArgumentType;
@@ -58,7 +59,11 @@ const GENERATED_FUNCTION: &str =
 
 pub(in crate::elab) enum Declaration {
     Index(i128),
-    Parameter(usize),
+    Parameter {
+        index: usize,
+        /// Where a typedef declares its name, including in a finished plan.
+        typedef: Option<Loc>,
+    },
     /// The block parameter whose type or initializer contains the call site.
     DefiningParameter,
     /// A specparam of the module body (IEEE 1364-2005 §3.12). It gives a
@@ -201,11 +206,16 @@ fn generate_item_declaration(
 pub(super) fn named_constant<'a>(
     name: &str,
     file: usize,
-    mut params: impl Iterator<Item = &'a Declared>,
+    params: impl Iterator<Item = &'a Declared>,
     specparams: impl Iterator<Item = &'a Declared>,
 ) -> Option<Declaration> {
-    if let Some(index) = params.position(|param| param.name == name) {
-        return Some(Declaration::Parameter(index));
+    if let Some((index, param)) = params.enumerate().find(|(_, param)| param.name == name) {
+        return Some(Declaration::Parameter {
+            index,
+            typedef: param
+                .typedef
+                .then(|| loc(file, declared_at(param).text_range())),
+        });
     }
     let (index, param) = specparams
         .enumerate()
@@ -390,31 +400,45 @@ impl Scopes<'_, '_> {
         })
     }
 
-    /// The value a name denotes in the scope `id`, by the resolver alone:
-    /// nothing is evaluated and nothing is reported. A type parameter gives
-    /// its data type as elaboration holds it; a parameter, a loop index or a
-    /// specparam read where its value is given gives its value; and a
-    /// parameter whose value could not be evaluated gives `Value::Error`,
-    /// whose own diagnostic stands. Any other name gives `None`. The
-    /// functions the declared type of a net or a variable calls are recorded
-    /// in `evaluation`.
-    fn resolve(self, id: ScopeId, name: &str, evaluation: &Evaluation) -> Option<Value> {
+    /// Resolve a name in a written data type once. Check the declaration
+    /// before requesting its value, so an early reference cannot recursively
+    /// evaluate a typedef or supply its type to the surrounding expression.
+    fn resolve(
+        self,
+        id: ScopeId,
+        name: &str,
+        at: &SyntaxNode,
+    ) -> Result<Option<Value>, Diagnostic> {
         let name = identifier_key(name);
-        let declared = self.declaration(id, name);
-        let binding = self.alone(id, evaluation).lookup(&[name]);
-        let value = match binding? {
-            Binding::Type(_) => {
-                self.named_type(declared.as_ref().map(|(id, declared)| (*id, declared)))
-            }
-            Binding::Value {
-                ty,
-                value: Some(value),
-            } => value_of(&ty, value).ok(),
-            Binding::Value { value: None, .. } | Binding::Function(_) => None,
+        let Some((owner, declared)) = self.declaration(id, name) else {
+            return Ok(None);
         };
-        value.or_else(|| {
-            self.names_no_value(declared.as_ref().map(|(id, declared)| (*id, declared)))
-                .then_some(Value::Error)
+        Ok(match declared {
+            Declaration::Parameter { index, typedef } => {
+                if let Some(declared) = typedef {
+                    let used = loc(self.with_scope(id, |scope| scope.file), at.text_range());
+                    if let Some(error) = typedef_order_error(name, declared, used) {
+                        return Err(early_typedef(used, error));
+                    }
+                }
+                Scopes {
+                    read_at: Some(at),
+                    ..self
+                }
+                .parameter_value(owner, index)
+            }
+            Declaration::LoweredConstant { value, .. } => Some(value),
+            Declaration::Index(value) => Some(Value::integer(value)),
+            Declaration::Specparam { index, .. } if self.allow_specparam_values => self
+                .specparam(owner, index)
+                .and_then(|binding| match binding {
+                    Binding::Value {
+                        ty,
+                        value: Some(value),
+                    } => value_of(&ty, value).ok(),
+                    _ => None,
+                }),
+            _ => None,
         })
     }
 
@@ -496,9 +520,11 @@ impl Scopes<'_, '_> {
 struct Evaluation<'a> {
     lowered: Lowered<'a>,
     lookup_site: RefCell<Option<LookupSite>>,
-    /// Whether the read met a parameter or a specparam whose value could not
-    /// be evaluated: its own diagnostic stands, and the read gives no value
-    /// without a report of its own.
+    /// A function may be checked by both constant evaluation and lowering.
+    /// Give a premature type reference the same diagnostic in both passes.
+    early_typedefs: RefCell<HashSet<TextRange>>,
+    /// Whether a constant or a type was unavailable and its declaration
+    /// already accounts for the failed read.
     unnamed_value: Cell<bool>,
     ran: RefCell<HashSet<Loc>>,
     typing_declarations: RefCell<Vec<(ScopeId, String)>>,
@@ -663,6 +689,17 @@ impl Resolver for ScopeView<'_, '_> {
         let name = identifier_key(name);
         match self.scopes.declaration(self.id, name)?.1 {
             Declaration::DefiningParameter => Some(recursive_reference(name)),
+            Declaration::Parameter {
+                typedef: Some(declared),
+                ..
+            } => {
+                let message = typedef_order_error(name, declared, loc(self.file, at))?;
+                self.evaluation.early_typedefs.borrow_mut().insert(at);
+                // A query of an object's type can encounter this before
+                // lowering reports it at the object's declaration.
+                self.evaluation.unnamed_value.set(true);
+                Some(message)
+            }
             Declaration::Specparam { declared, .. } => {
                 crate::elab::plan::specparam_order_error(name, declared, loc(self.file, at))
             }
@@ -687,7 +724,7 @@ impl Resolver for ScopeView<'_, '_> {
         match self.scopes.declaration(self.id, identifier_key(name)) {
             Some((
                 _,
-                Declaration::Parameter(_)
+                Declaration::Parameter { .. }
                 | Declaration::DefiningParameter
                 | Declaration::Index(_)
                 | Declaration::LoweredConstant { .. },
@@ -754,7 +791,7 @@ impl Resolver for ScopeView<'_, '_> {
         };
         let binding = match declared {
             Declaration::Index(value) => index_binding(value),
-            Declaration::Parameter(index) => scopes.parameter(id, index),
+            Declaration::Parameter { index, .. } => scopes.parameter(id, index),
             Declaration::Specparam { index, .. } => scopes.specparam(id, index),
             Declaration::Function { function, .. } => Some(Binding::Function(function)),
             Declaration::Typedef => Some(Binding::Type(DataType::Named(vec![name.to_owned()]))),
@@ -1340,32 +1377,13 @@ pub(super) fn case_of_types(
     Some(selected.map_err(|()| selector.text_range()))
 }
 
-impl<'a, 'b> Scopes<'a, 'b> {
-    /// The scope `id` on its own, for a reader that asks what a name
-    /// denotes without evaluating an expression: no function is called from
-    /// it, so no declaring scope and no scale of time are bound.
-    fn alone<'e>(self, id: ScopeId, evaluation: &'e Evaluation<'e>) -> ScopeView<'e, 'b>
-    where
-        'a: 'e,
-    {
-        ScopeView {
-            scopes: self,
-            id,
-            file: self.with_scope(id, |scope| scope.file),
-            time_scale: TimeScale::DEFAULT,
-            evaluation,
-            declared_in: None,
-        }
-    }
-}
-
 impl Scopes<'_, '_> {
     /// The data type a name denotes, as elaboration holds it: what the type
     /// parameter or the lowered constant it names resolved to.
     fn named_type(&self, declared: Option<(ScopeId, &Declaration)>) -> Option<Value> {
         let (id, declared) = declared?;
         match declared {
-            Declaration::Parameter(index) => self.parameter_value(id, *index),
+            Declaration::Parameter { index, .. } => self.parameter_value(id, *index),
             Declaration::LoweredConstant { value, .. } => Some(value.clone()),
             _ => None,
         }
@@ -1377,7 +1395,9 @@ impl Scopes<'_, '_> {
     /// added to it.
     fn names_no_value(&self, declared: Option<(ScopeId, &Declaration)>) -> bool {
         match declared {
-            Some((scope, Declaration::Parameter(index))) => self.parameter(scope, *index).is_none(),
+            Some((scope, Declaration::Parameter { index, .. })) => {
+                self.parameter(scope, *index).is_none()
+            }
             Some((scope, Declaration::Specparam { index, .. })) => {
                 self.allow_specparam_values && self.specparam(scope, *index).is_none()
             }
@@ -1389,11 +1409,24 @@ impl Scopes<'_, '_> {
     }
 }
 
+/// A type can stand alone as a type parameter override. The initializer
+/// of a value parameter always needs a value, even without a target width.
+#[derive(Clone, Copy)]
+enum NameUse {
+    TypeOrValue,
+    Value,
+}
+
 /// Reads a bare name whole through the typing layer's evaluator: the
 /// constant it denotes in the scope `id`, and whether its type is two-state
 /// (IEEE 1800-2017 §6.11.2). A name that denotes no value is of no two-state
 /// type.
-fn read_name(scopes: Scopes<'_, '_>, id: ScopeId, path: &SyntaxNode) -> ExpressionResult {
+fn read_name(
+    scopes: Scopes<'_, '_>,
+    id: ScopeId,
+    path: &SyntaxNode,
+    usage: NameUse,
+) -> ExpressionResult {
     let file = scopes.with_scope(id, |scope| scope.file);
     let name = path.child_text(PATH_NAME).map(identifier_key);
     let declared = name.and_then(|name| scopes.declaration(id, name));
@@ -1403,7 +1436,27 @@ fn read_name(scopes: Scopes<'_, '_>, id: ScopeId, path: &SyntaxNode) -> Expressi
         evaluator.path_name(path)
     });
     let mut reported = reports(file, &evaluation, &diagnostics);
-    let value = if evaluated.is_type {
+    let typedef = matches!(
+        declared,
+        Some((
+            _,
+            Declaration::Parameter {
+                typedef: Some(_),
+                ..
+            }
+        ))
+    );
+    let value = if evaluated.is_type && typedef && matches!(usage, NameUse::Value) {
+        reported.push(Diagnostic::error(
+            Code::Parameter,
+            loc(file, path.text_range()),
+            format!(
+                "`{}` names a type and cannot be used as a value",
+                path.text()
+            ),
+        ));
+        Value::Error
+    } else if evaluated.is_type {
         scopes
             .named_type(declared.as_ref().map(|(id, declared)| (*id, declared)))
             .unwrap_or(Value::Error)
@@ -1442,7 +1495,9 @@ fn read_name(scopes: Scopes<'_, '_>, id: ScopeId, path: &SyntaxNode) -> Expressi
                     ),
                 ));
             }
-        } else if scopes.names_no_value(declared.as_ref().map(|(id, declared)| (*id, declared))) {
+        } else if !typedef
+            && scopes.names_no_value(declared.as_ref().map(|(id, declared)| (*id, declared)))
+        {
             reported.retain(|diagnostic| diagnostic.code == Code::Unsupported);
         }
     }
@@ -1454,26 +1509,25 @@ fn read_name(scopes: Scopes<'_, '_>, id: ScopeId, path: &SyntaxNode) -> Expressi
     }
 }
 
-/// The value a name denotes in the scopes being built, by the resolver
-/// alone ([`Scopes::resolve`]): for the data type a type parameter names
-/// (IEEE 1800 §6.20.3) and for the type a cast names (§6.24.1).
-pub(super) fn lookup(cx: &mut Context<'_>, name: &str) -> Option<Value> {
+/// Resolve a name in a written type while building the hierarchy.
+pub(super) fn lookup_at(
+    cx: &mut Context<'_>,
+    name: &str,
+    at: &SyntaxNode,
+) -> Result<Option<Value>, Diagnostic> {
     let builder = RefCell::new(&mut *cx.builder);
-    let evaluation = Evaluation::default();
-    let value =
-        Scopes::building(cx.design, &builder, cx.in_specparam).resolve(cx.scope, name, &evaluation);
-    builder.into_inner().ran.extend(evaluation.ran.into_inner());
-    value
+    Scopes::building(cx.design, &builder, cx.in_specparam).resolve(cx.scope, name, at)
 }
 
-/// [`lookup`] in a finished plan, where the read stands in `site`.
+/// The same lookup in a finished plan.
 pub(in crate::elab) fn lookup_resolved(
     plan: &Plan,
     scope: ScopeId,
     name: &str,
+    at: &SyntaxNode,
     site: Site<'_>,
-) -> Option<Value> {
-    Scopes::resolved(plan, &site).resolve(scope, name, &Evaluation::default())
+) -> Result<Option<Value>, Diagnostic> {
+    Scopes::resolved(plan, &site).resolve(scope, name, at)
 }
 
 /// The diagnostics of one read through the typing layer, as elaboration
@@ -1488,6 +1542,13 @@ fn reports(file: usize, evaluation: &Evaluation, diagnostics: &Diagnostics) -> V
         .errors()
         .iter()
         .map(|diagnostic| {
+            if evaluation
+                .early_typedefs
+                .borrow()
+                .contains(&diagnostic.range)
+            {
+                return early_typedef(loc(file, diagnostic.range), diagnostic.message.clone());
+            }
             if diagnostics.is_declared_twice(diagnostic) {
                 return Diagnostic::error(
                     Code::Duplicate,
@@ -1588,7 +1649,7 @@ pub(super) fn expression(
 ) -> ExpressionResult {
     let builder = RefCell::new(&mut *cx.builder);
     let scopes = Scopes::building(cx.design, &builder, cx.in_specparam);
-    dispatch(scopes, cx.scope, node, |_| {
+    dispatch(scopes, cx.scope, node, NameUse::TypeOrValue, |_| {
         read_typed(scopes, cx.scope, node, target, context)
     })
 }
@@ -1815,7 +1876,7 @@ fn read(
     node: &SyntaxNode,
     target: Option<&DataType>,
 ) -> ExpressionResult {
-    dispatch(scopes, id, node, |_| {
+    dispatch(scopes, id, node, NameUse::TypeOrValue, |_| {
         read_typed(scopes, id, node, target, SELF)
     })
 }
@@ -1827,6 +1888,7 @@ fn dispatch(
     scopes: Scopes<'_, '_>,
     id: ScopeId,
     node: &SyntaxNode,
+    usage: NameUse,
     typed: impl FnOnce(SyntaxNode) -> ExpressionResult,
 ) -> ExpressionResult {
     let top = through_paren(node);
@@ -1835,7 +1897,7 @@ fn dispatch(
         && top.child_nodes(PATH_NAME).count() == 1
         && top.child_node(SELECT).is_none()
     {
-        read_name(scopes, id, &top)
+        read_name(scopes, id, &top, usage)
     } else {
         typed(top)
     }
@@ -1857,7 +1919,7 @@ fn in_width(
     node: &SyntaxNode,
     width: Option<u32>,
 ) -> ExpressionResult {
-    let mut result = dispatch(scopes, id, node, |top| match width {
+    let mut result = dispatch(scopes, id, node, NameUse::Value, |top| match width {
         Some(width) if matches!(top.kind(), CONCAT | REPLICATION | STREAM_CONCAT) => read_typed(
             scopes,
             id,

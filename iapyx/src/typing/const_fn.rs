@@ -5010,8 +5010,69 @@ impl Frame<'_> {
     /// of the same name otherwise. A method without parentheses is checked
     /// for the array it writes, and where no value is read (`want`)
     /// nothing is removed. `Ok(None)` when the path pops no queue a
-    /// variable of the function holds.
+    /// variable of the function holds. The iterator of an array method is
+    /// one for the pop ([`Frame::through_iterator`]).
     fn pop_operand(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        callee: &ast::PathExpr,
+        call: Option<&ast::Call>,
+        want: bool,
+    ) -> Result<Option<Evaluated>, ()> {
+        self.through_iterator(evaluator, callee, |evaluator| {
+            self.pop_of_variable(evaluator, callee, call, want)
+        })
+    }
+
+    /// Reads `write` with the iterator of an array method that `path`
+    /// starts with held as a variable of the frame, so that a pop or a key
+    /// iterator writes it as it writes any other (IEEE 1800-2017 §7.12). The
+    /// iterator holds a copy of its element, and the copy takes what the
+    /// method made of it: the array keeps the element. The variable hides
+    /// one of the function of the same name, as the iterator does in its
+    /// clause, and only while `write` is read. A path that starts with
+    /// another name is read as it is.
+    fn through_iterator<T>(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        path: &ast::PathExpr,
+        write: impl FnOnce(&mut Evaluator<'_>) -> T,
+    ) -> T {
+        let scope = evaluator.scope;
+        let Some((key, element)) = path
+            .name()
+            .and_then(|name| Some((identifier_key(name), scope.iterator_element(name)?)))
+        else {
+            return write(evaluator);
+        };
+        // A select of the path may write the iterator too, as the pop in
+        // `a.first(item[item.pop_front()])` does. The frame holds the copy
+        // already then, and each write leaves the iterator what it made.
+        let held = element.lend();
+        let hidden = if held {
+            None
+        } else {
+            let variable = Local::Variable(element.binding(), None);
+            self.bindings.borrow_mut().insert(key.to_owned(), variable)
+        };
+        let result = write(evaluator);
+        let mut bindings = self.bindings.borrow_mut();
+        if let Some(variable) = bindings.get(key) {
+            element.set(variable.binding().clone());
+        }
+        if !held {
+            match hidden {
+                Some(local) => bindings.insert(key.to_owned(), local),
+                None => bindings.remove(key),
+            };
+            element.give_back();
+        }
+        result
+    }
+
+    /// [`Frame::pop_operand`] of a path that starts with a variable of the
+    /// frame.
+    fn pop_of_variable(
         &self,
         evaluator: &mut Evaluator<'_>,
         callee: &ast::PathExpr,
@@ -5086,9 +5147,8 @@ impl Frame<'_> {
         let KeyCall {
             method,
             call,
-            name,
             receiver,
-            receiver_path,
+            ..
         } = *found;
         // The wildcard index type is refused where the method is read
         // (`Evaluator::method_call`, §7.8.1): an index type is declared.
@@ -5099,11 +5159,34 @@ impl Frame<'_> {
         };
         let index = (**index).clone();
         let path = evaluator.iterator_target(method, call)?;
+        self.through_iterator(evaluator, &path, |evaluator| {
+            self.key_into_variable(evaluator, found, &path, &index, want)
+        })
+    }
+
+    /// [`Frame::iterator_in_frame`] of the argument `path`, which starts
+    /// with a variable of the frame, for an array whose index type is
+    /// `index`.
+    fn key_into_variable(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        found: &KeyCall<'_>,
+        path: &ast::PathExpr,
+        index: &DataType,
+        want: bool,
+    ) -> Result<Evaluated, ()> {
+        let KeyCall {
+            method,
+            name,
+            receiver,
+            receiver_path,
+            ..
+        } = *found;
         let at = path.syntax().text_range();
-        let (variable, steps) = self.variable_of(evaluator, &path)?;
+        let (variable, steps) = self.variable_of(evaluator, path)?;
         if !want {
-            let declared = evaluator.in_constant_scope().type_of_write_target(&path);
-            if !evaluator.check_iterator_assignment(method, &path, &declared, &index) {
+            let declared = evaluator.in_constant_scope().type_of_write_target(path);
+            if !evaluator.check_iterator_assignment(method, path, &declared, index) {
                 return Err(());
             }
             return Ok(Evaluated::new(DataType::int(), None));
@@ -5122,13 +5205,13 @@ impl Frame<'_> {
         }
         let (ty, mut target) = self.selection_path(evaluator, &variable, &steps, false)?;
         self.refit(&variable, &mut target);
-        if !evaluator.check_iterator_assignment(method, &path, &ty, &index) {
+        if !evaluator.check_iterator_assignment(method, path, &ty, index) {
             return Err(());
         }
         let from = if matches!(method, ArrayMethod::Next | ArrayMethod::Prev) {
             Some(
                 self.selected_value(evaluator, &variable, &target, at)?
-                    .convert_to(&index),
+                    .convert_to(index),
             )
         } else {
             None
@@ -5158,7 +5241,7 @@ impl Frame<'_> {
         // 1 (IEEE 1800-2017 §7.9.8). The two types decide, whether or not
         // the key found fits the argument.
         let status = match found {
-            Some(_) if narrower_than_index(&ty, &index) => -1,
+            Some(_) if narrower_than_index(&ty, index) => -1,
             Some(_) => 1,
             None => 0,
         };

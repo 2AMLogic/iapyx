@@ -930,11 +930,14 @@ impl Evaluator<'_> {
             );
             return Err(());
         };
-        if self.writes_iterator(&path) {
-            self.diags.unsupported(
+        // The iterator of an array method takes the key in its copy of the
+        // element (§7.12). Its `index` is a value, and takes none (§7.12.4).
+        if self.names_iterator_index(&path) {
+            self.diags.error(
                 argument.syntax().text_range(),
                 format!(
-                    "the iterator of an array method in the argument of `{}`, which writes it",
+                    "the argument of `{}` shall be {variable}, which takes the key the method \
+                     finds, and the `index` of an iterator is a value",
                     Method::Array(method).name()
                 ),
             );
@@ -1510,9 +1513,10 @@ impl Evaluator<'_> {
     /// A `pop_front` or `pop_back` of a queue a variable of the constant
     /// function holds, written as an operand of a larger expression: the
     /// element the method removes, in its type (`Frame::pop_operand` in
-    /// `const_fn.rs`). `None` when the call is no such pop, as one of a
-    /// queue the iterator of an array method reaches is not; a value with no
-    /// diagnostic of its own after the pop reported one.
+    /// `const_fn.rs`). A queue the iterator of an array method holds is one
+    /// of them: the pop writes the iterator's copy of the element (§7.12).
+    /// `None` when the call is no such pop; a value with no diagnostic of
+    /// its own after the pop reported one.
     fn pop_from_frame(
         &mut self,
         callee: &ast::PathExpr,
@@ -1520,9 +1524,6 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Option<Evaluated> {
         let pops = self.pops?;
-        if self.writes_iterator(callee) {
-            return None;
-        }
         match pops(self, callee, call, want) {
             Ok(popped) => popped,
             Err(()) => Some(Self::poison()),

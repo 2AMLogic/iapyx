@@ -284,6 +284,73 @@ fn an_unread_construct_is_unsupported_whatever_error_follows_from_it() {
     assert_eq!(lines[1], "top.sv:9:14: error: nothing declares `x`");
 }
 
+/// A method that writes through the iterator of an array reduction is read
+/// in a constant function, where the statement runs and where it does not
+/// (IEEE 1800-2017 §7.12). An `index` of the iterator in a dimension after
+/// the first, and a key iterator given an `index`, break a rule of the
+/// language (§7.12.4): each is a rejected design with one error at the
+/// argument, in a parameter initializer and in either statement, and not a
+/// construct iapyx does not read yet.
+#[test]
+fn a_write_through_an_iterator_is_accepted_and_a_later_index_is_rejected() {
+    let sources = Sources::new("iterator-writes");
+    sources.write(
+        "accepted.sv",
+        "module top;\n  function automatic int f();\n    int q[2][$] = '{'{1, 2}, '{3, 4}};\n    int ks[2] = '{5, 7};\n    int a[int] = '{3: 30, 6: 60, 9: 90};\n    if (0) return q.sum with (item.pop_back()) + ks.sum with (a.last(item));\n    return q.sum with (item.pop_front()) + ks.sum with (a.next(item) * 100 + item);\n  endfunction\n  localparam int P = f();\n  if (P != 219) begin : differs\n    no_such_module u();\n  end\nendmodule\n",
+    );
+    let run = sources.iapyx(&["accepted.sv"]);
+    assert_eq!((run.status, run.stderr.as_str()), (ACCEPTED, ""));
+    assert_eq!(run.stdout, "");
+
+    const LATER: &str = "error: the `index` of an iterator gives the index of its element in \
+                         the first dimension, the one the iterator steps through, and not in \
+                         dimension 2: the iterator of a `with` clause on the element gives that \
+                         one (IEEE 1800-2017 §7.12.4)\n";
+    const VALUE: &str = "shall be a variable of the function, which takes the key the method \
+                         finds, and the `index` of an iterator is a value\n";
+    let in_function = |statement: &str| {
+        format!(
+            "module top;\n  function automatic int f();\n    int A[2][2] = '{{'{{1, 2}}, '{{3, 4}}}};\n    int ks[2] = '{{5, 7}};\n    int a[int] = '{{3: 30, 9: 90}};\n    {statement}\n  endfunction\n  localparam int P = f();\nendmodule\n"
+        )
+    };
+    for (name, text, reported) in [
+        (
+            "initializer.sv",
+            "module top;\n  localparam int A[2][2] = '{'{1, 2}, '{3, 4}};\n  localparam P = A.sum(v) with (v.index(2));\nendmodule\n".to_owned(),
+            format!("initializer.sv:3:41: {LATER}"),
+        ),
+        (
+            "taken.sv",
+            in_function("return A.sum(v) with (v.index(2));"),
+            format!("taken.sv:6:35: {LATER}"),
+        ),
+        (
+            "untaken.sv",
+            in_function("if (0) return A.sum(v) with (v.index(2)); return 55;"),
+            format!("untaken.sv:6:42: {LATER}"),
+        ),
+        (
+            "key_taken.sv",
+            in_function("return ks.sum with (a.first(item.index));"),
+            format!("key_taken.sv:6:33: error: the argument of `first` {VALUE}"),
+        ),
+        (
+            "key_untaken.sv",
+            in_function("if (0) return ks.sum with (a.prev(item.index)); return 55;"),
+            format!("key_untaken.sv:6:39: error: the argument of `prev` {VALUE}"),
+        ),
+    ] {
+        sources.write(name, &text);
+        let run = sources.iapyx(&[name]);
+        assert_eq!(
+            (run.status, run.stderr.as_str()),
+            (REJECTED, reported.as_str()),
+            "{name}"
+        );
+        assert_eq!(run.stdout, "", "{name}");
+    }
+}
+
 /// A `case` generate construct whose selector or one of its items no
 /// comparison reads breaks a rule of the language (IEEE 1800-2017 §12.5): it
 /// is a rejected design, not a construct iapyx does not read yet, and the

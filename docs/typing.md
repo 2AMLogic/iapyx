@@ -397,7 +397,12 @@ iterator is a name above the scope of the call (`LocalNames` in
 [`scope.rs`](../iapyx/src/typing/scope.rs)), so each pass that reads names
 skips the argument that declares it and the clause
 (`reductions::children_in_scope`) and reads the clause with the iterator
-declared.
+declared. The iterator holds a copy of its element (`IteratorElement`), so
+a pop or a key iterator written in the clause of a constant function
+writes the copy and not the array: `Frame::through_iterator` holds the copy
+as a variable of the function for as long as the method writes it, which
+is how a pop and a key reach any other variable, and gives the iterator
+back what the method made of it (§7.12).
 Before a constant function runs, its declaration pass checks method names
 and argument counts in `Frame::check_method_arguments`. It types the
 receiver without reading arguments and skips the operand of a type query.

@@ -35541,6 +35541,50 @@ fn a_reduction_reports_what_breaks_a_rule_where_it_is_written() {
             "2",
             "the array has 1 unpacked dimension, and `index` takes one of them, counted from 1",
         ),
+        // The iterator steps through the first dimension alone, so its
+        // element has no index in a later one (§7.12.4).
+        ("m.sum(v) with (v.index(2))", "2", INDEX_AFTER_THE_FIRST),
+        (
+            "m.sum with (item.index(1 + 1))",
+            "1 + 1",
+            INDEX_AFTER_THE_FIRST,
+        ),
+        (
+            "m.sum(v) with (v.index(3))",
+            "3",
+            "the array has 2 unpacked dimensions, and `index` takes one of them, counted from 1",
+        ),
+        // The index is a value, and takes no key (§7.12.4, §7.9.4 to §7.9.7).
+        (
+            "a.sum with (k.first(item.index))",
+            "item.index",
+            "the argument of `first` shall be a variable of the function, which takes the key \
+             the method finds, and the `index` of an iterator is a value",
+        ),
+        (
+            "a.sum with (k.last(item.index))",
+            "item.index",
+            "the argument of `last` shall be a variable of the function, which takes the key \
+             the method finds, and the `index` of an iterator is a value",
+        ),
+        (
+            "a.sum(v) with (k.next(v.index))",
+            "v.index",
+            "the argument of `next` shall be a variable of the function, which takes the key \
+             the method finds, and the `index` of an iterator is a value",
+        ),
+        (
+            "a.sum with (k.prev(item.index))",
+            "item.index",
+            "the argument of `prev` shall be a variable of the function, which takes the key \
+             the method finds, and the `index` of an iterator is a value",
+        ),
+        // A pop through the iterator takes no argument, as any pop.
+        (
+            "q.sum with (item.pop_front(1))",
+            "item.pop_front(1)",
+            "the `pop_front` method of a dynamic array or a queue takes no arguments, not 1",
+        ),
     ] {
         for statement in [
             format!("return {call};"),
@@ -35553,7 +35597,8 @@ fn a_reduction_reports_what_breaks_a_rule_where_it_is_written() {
             let source = format!(
                 "module m; typedef struct {{ int score; }} s_t;
                  function automatic int f(); int a[2] = '{{1, 2}}; real r[2] = '{{1.5, 2.25}};
-                 s_t s[2]; int w[*]; int n; {statement} endfunction
+                 s_t s[2]; int w[*]; int n; int m[5:4][1:0]; int k[int]; int q[2][$];
+                 {statement} endfunction
                  localparam int R = f(); endmodule"
             );
             let (scope, diagnostics) = module_reporting_sv(&source);
@@ -35582,19 +35627,345 @@ fn a_reduction_reports_what_breaks_a_rule_where_it_is_written() {
         diagnostics.messages(),
         ["`v` is not a name this scope knows"]
     );
-    // The index in a dimension after the first of the array.
-    let (_, diagnostics) = module_reporting_sv(
-        "module m; localparam int C[2][2] = '{'{1, 2}, '{3, 4}};
-         localparam int R = C.sum(v) with (v.index(2)); endmodule",
+    // The index in a dimension after the first, in a parameter initializer.
+    let source = "module m; localparam int C[2][2] = '{'{1, 2}, '{3, 4}};
+         localparam int R = C.sum(v) with (v.index(2)); endmodule";
+    let (scope, diagnostics) = module_reporting_sv(source);
+    assert!(
+        diagnostics.unsupported_constructs().is_empty(),
+        "{diagnostics:?}"
     );
-    assert!(diagnostics.errors().is_empty(), "{diagnostics:?}");
-    let [unsupported] = diagnostics.unsupported_constructs() else {
+    let [error] = diagnostics.errors() else {
         panic!("{diagnostics:?}");
     };
-    assert!(
-        unsupported.message.contains("dimension 2"),
-        "{unsupported:?}"
+    assert_eq!(error.message, INDEX_AFTER_THE_FIRST);
+    let (start, end) = error.range.as_usize();
+    assert_eq!(&source[start..end], "2");
+    assert!(scope.get("R").and_then(Binding::value).is_none());
+}
+
+/// The error of `index(N)` of an iterator for a dimension of the array
+/// after the first (IEEE 1800-2017 §7.12.4).
+const INDEX_AFTER_THE_FIRST: &str =
+    "the `index` of an iterator gives the index of its element in the first dimension, the one \
+     the iterator steps through, and not in dimension 2: the iterator of a `with` clause on the \
+     element gives that one (IEEE 1800-2017 §7.12.4)";
+
+/// The iterator holds a copy of its element (IEEE 1800-2017 §7.12): a pop of
+/// a queue and a key iterator of an associative array written in the `with`
+/// clause write the copy, what the clause reads after it sees the write, the
+/// next element starts with its own value and the array is as it was. §7.12
+/// says that such a side effect may give unpredictable results and names
+/// none. These are the values Verilator 5.054 gives where it reads the call
+/// (`tests/typing_differential.rs::writes_through_the_iterator_of_a_reduction_match_verilator_at_runtime`).
+/// A statement that does not run and an arm that is not taken are checked
+/// and write nothing.
+#[test]
+fn a_method_writes_the_copy_the_iterator_of_a_reduction_holds() {
+    const QUEUES: &str = "int q[2][$] = '{'{1, 2}, '{3, 4}};";
+    const KEYS: &str = "int a[int] = '{3: 30, 6: 60, 9: 90};";
+    const RECORDS: &str = "rec_t s[2]; int a[int] = '{3: 30, 6: 60, 9: 90};
+         s[0].k = 3; s[1].k = 6; s[0].q = '{1, 2}; s[1].q = '{3, 4};";
+    const NESTED: &str = "int m[2][2][$] = '{'{'{1, 2}, '{3}}, '{'{4}, '{5, 6}}};";
+    let kept = "* 100 + q[0].size() * 10 + q[1].size()";
+    let keys = |first: &str| format!("int ks[2] = '{{{first}}}; {KEYS}");
+    for (declarations, expression, expected) in [
+        // A pop gives the element the copy loses, and each queue keeps two.
+        (
+            QUEUES.to_owned(),
+            format!("q.sum with (item.pop_front()) {kept}"),
+            422,
+        ),
+        (
+            QUEUES.to_owned(),
+            format!("q.sum with (item.pop_back()) {kept}"),
+            622,
+        ),
+        (
+            QUEUES.to_owned(),
+            format!("q.sum with (item.pop_front) {kept}"),
+            422,
+        ),
+        (
+            QUEUES.to_owned(),
+            format!("q.sum(v) with (v.pop_back()) {kept}"),
+            622,
+        ),
+        // What the clause reads after the pop sees it.
+        (
+            QUEUES.to_owned(),
+            "q.sum with (item.pop_front() * 10 + item.size())".to_owned(),
+            42,
+        ),
+        (
+            QUEUES.to_owned(),
+            "q.sum with (item.pop_front() * 100 + item.pop_back())".to_owned(),
+            406,
+        ),
+        // A stream reads its range before its operand (§11.4.14.4).
+        // Popping the indices 1 and 0 leaves the copies [2, 3] and [4],
+        // so the stream selects 3 and 4. The original lengths stay 3 and 2.
+        (
+            "int q[2][$] = '{'{1, 2, 3}, '{0, 4}};".to_owned(),
+            format!("q.sum with (int'({{>>{{item with [item.pop_front()]}}}})) {kept}"),
+            732,
+        ),
+        // A queue that is a member of a struct element.
+        (
+            RECORDS.to_owned(),
+            "s.sum with (item.q.pop_front()) * 100 + s[0].q.size() * 10 + s[1].q.size()".to_owned(),
+            422,
+        ),
+        // A queue that holds no element gives the default of its elements.
+        (
+            "int q[2][$];".to_owned(),
+            "q.sum with (item.pop_front()) + q.sum with (item.size()) + 7".to_owned(),
+            7,
+        ),
+        // A key iterator gives the copy the key it finds, and the array
+        // keeps the keys it was given: 5 and 7, 3 and 6, 6 and 9.
+        (
+            keys("5, 7"),
+            "ks.sum with (a.first(item) * 100 + item) * 100 + ks[0] * 10 + ks[1]".to_owned(),
+            20657,
+        ),
+        (
+            keys("5, 7"),
+            "ks.sum with (a.last(item) * 100 + item) * 100 + ks[0] * 10 + ks[1]".to_owned(),
+            21857,
+        ),
+        (
+            keys("3, 6"),
+            "ks.sum with (a.next(item) * 100 + item) * 100 + ks[0] * 10 + ks[1]".to_owned(),
+            21536,
+        ),
+        (
+            keys("6, 9"),
+            "ks.sum with (a.prev(item) * 100 + item) * 100 + ks[0] * 10 + ks[1]".to_owned(),
+            20969,
+        ),
+        (
+            keys("3, 6"),
+            "ks.sum(k) with (a.next(k) * 100 + k)".to_owned(),
+            215,
+        ),
+        // Each element starts with its own value: `next` of 5 is 6 and of 7
+        // is 9, neither a key the array holds (§7.9.6).
+        (
+            keys("5, 7"),
+            "ks.sum with (a.next(item) * 100 + item)".to_owned(),
+            215,
+        ),
+        // A member of a struct element takes the key, and the element keeps
+        // its own.
+        (
+            RECORDS.to_owned(),
+            "s.sum with (a.next(item.k) * 100 + item.k) * 100 + s[0].k * 10 + s[1].k".to_owned(),
+            21536,
+        ),
+        // The elements of a constant of the scope are copied as any other.
+        (
+            KEYS.to_owned(),
+            "KC.sum with (a.next(item) * 100 + item) * 100 + KC[0] * 10 + KC[1]".to_owned(),
+            21536,
+        ),
+        // A key narrower than the index type: 300 is 44 in a `byte`, and the
+        // method gives -1 (§7.9.8).
+        (
+            "byte kb[2]; int w[int] = '{300: 1};".to_owned(),
+            "kb.sum with (w.first(item) * 100 + item)".to_owned(),
+            -112,
+        ),
+        // The iterator selects the variable a pop writes, as before: each
+        // queue loses one element.
+        (
+            QUEUES.to_owned(),
+            format!("q.sum with (q[item.index].pop_front()) {kept}"),
+            411,
+        ),
+        // A variable of the iterator's name is hidden in the clause, and no
+        // method of the clause writes it, whether or not it is `const`.
+        (
+            format!("{QUEUES} int item = 7;"),
+            "q.sum with (item.pop_front()) * 10 + item".to_owned(),
+            47,
+        ),
+        (
+            format!("{QUEUES} const int item = 7;"),
+            "q.sum with (item.pop_back()) * 10 + item".to_owned(),
+            67,
+        ),
+        (
+            format!("{} int item = 1;", keys("5, 7")),
+            "ks.sum with (a.first(item) * 100 + item) * 10 + item".to_owned(),
+            2061,
+        ),
+        (
+            format!("{} const int item = 1;", keys("5, 7")),
+            "ks.sum with (a.last(item) * 100 + item) * 10 + item".to_owned(),
+            2181,
+        ),
+        // The iterator of a clause inside a clause copies an element of the
+        // copy around it: the pops leave the outer one its three elements.
+        (
+            NESTED.to_owned(),
+            "m.sum with (item.sum with (item.pop_front()) * 10 + item[0].size() + item[1].size())"
+                .to_owned(),
+            136,
+        ),
+        // The inner clause writes the iterator around it through its name.
+        (
+            NESTED.to_owned(),
+            "m.sum(r) with (r.sum(c) with (r[c.index].pop_front()) * 10 + r[0].size() \
+             + r[1].size())"
+                .to_owned(),
+            132,
+        ),
+        // A pop in a select of the argument writes the copy before the key
+        // does: one element is left, and it is the key 3.
+        (
+            format!("int ks[2][$] = '{{'{{0, 5}}, '{{0, 7}}}}; {KEYS}"),
+            "ks.sum with (a.first(item[item.pop_front()]) * 1000 + item.size() * 100 \
+             + item[0] * 10)"
+                .to_owned(),
+            2260,
+        ),
+        // Only the arm that is taken writes.
+        (
+            QUEUES.to_owned(),
+            "q.sum with (item.index == 0 ? item.pop_front() : item.pop_back())".to_owned(),
+            5,
+        ),
+        (
+            QUEUES.to_owned(),
+            "q.sum with (int'(item.index == 1 && item.pop_front() == 3) * 10 + item.size())"
+                .to_owned(),
+            13,
+        ),
+    ] {
+        for (statement, value) in [
+            (format!("return {expression};"), expected),
+            (format!("if (0) return {expression}; return 55;"), 55),
+            (format!("begin int t; t = {expression}; end return 56;"), 56),
+            (format!("return 1 ? 57 : {expression};"), 57),
+        ] {
+            let source = format!(
+                "module m; typedef struct {{ int k; int q[$]; }} rec_t;
+                 localparam int KC[2] = '{{3, 6}};
+                 function automatic int f(); {declarations} {statement} endfunction
+                 localparam int R = f(); endmodule"
+            );
+            let (scope, diagnostics) = module_reporting_sv(&source);
+            assert!(diagnostics.all().is_empty(), "{statement}: {diagnostics:?}");
+            assert_eq!(
+                eval_sv(&scope, "R").to_i128(),
+                Some(value),
+                "{declarations} {statement}"
+            );
+        }
+    }
+    // The value may be done without (§13.4.1): the clause runs, and the
+    // arrays are as they were.
+    let (scope, diagnostics) = module_reporting_sv(&format!(
+        "module m; function automatic int f(); {QUEUES} {}
+         q.sum with (item.pop_front()); void'(q.sum(v) with (v.pop_back()));
+         ks.sum with (a.first(item)); void'(ks.sum with (a.last(item)));
+         return q[0].size() * 1000 + q[1].size() * 100 + ks[0] * 10 + ks[1]; endfunction
+         localparam int R = f(); endmodule",
+        keys("5, 7")
+    ));
+    assert!(diagnostics.all().is_empty(), "{diagnostics:?}");
+    assert_eq!(eval_sv(&scope, "R").to_i128(), Some(2257));
+}
+
+/// A design reads a write through the iterator of a reduction where it
+/// needs a constant (IEEE 1800-2017 §7.12, §13.4.3): the width of a
+/// declaration, from a function that runs the clause and from one that
+/// does not. An `index` in a later dimension and a key written into an
+/// `index` are errors of the language there, and nothing is reported as
+/// not elaborated yet.
+#[test]
+fn a_write_through_the_iterator_of_a_reduction_is_read_by_elaboration() {
+    let elaborated = |text: &str| {
+        let parse = Language::SystemVerilog.parse(text);
+        assert!(parse.is_ok(), "{}", parse.render("top.sv"));
+        let unit = SourceUnit::file("top.sv", text.into());
+        elaborate(vec![SourceFile::with_source(parse, unit)], None)
+    };
+    let found = elaborated(
+        "module top;
+         localparam int KC[2] = '{3, 6};
+         function automatic int popped(); int q[2][$] = '{'{1, 2}, '{3, 4}};
+           return q.sum with (item.pop_front() * 10 + item.size()) + q[0].size() + q[1].size();
+         endfunction
+         function automatic int keyed(); int a[int] = '{3: 30, 6: 60, 9: 90};
+           return KC.sum(k) with (a.next(k) * 100 + k) - 200; endfunction
+         function automatic int untaken(); int q[2][$]; int ks[2]; int a[int];
+           if (0) return q.sum with (item.pop_back()) + ks.sum with (a.prev(item));
+           return 55; endfunction
+         function automatic int rows(); int A[5:4][1:0] = '{'{1, 2}, '{3, 4}};
+           return A.sum(v) with (v.index) + A.sum(v) with (v.index(1))
+             + A.sum(r) with (r.sum(c) with (10 * r.index + c.index)); endfunction
+         logic [popped()-1:0] p; logic [keyed()-1:0] k; logic [untaken()-1:0] u;
+         logic [rows()-1:0] r;
+         endmodule\n",
     );
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    // 9 and 9 from the first index, and 51 + 50 + 41 + 40 from both.
+    for (name, width) in [("p", 46), ("k", 15), ("u", 55), ("r", 200)] {
+        let object = found
+            .design
+            .objects()
+            .iter()
+            .find(|object| object.name == name)
+            .unwrap_or_else(|| panic!("the design holds no `{name}`"));
+        assert_eq!(
+            found.design.r#type(object.ty).width(),
+            Some(width),
+            "{name}"
+        );
+    }
+
+    let in_function = |body: &str| {
+        format!(
+            "module top;
+             function automatic int f(); int A[2][2] = '{{'{{1, 2}}, '{{3, 4}}}};
+               int ks[2] = '{{5, 7}}; int a[int] = '{{3: 30, 9: 90}}; {body} endfunction
+             logic [f()-1:0] w;
+             endmodule\n"
+        )
+    };
+    for (text, said) in [
+        (
+            "module top; localparam int A[2][2] = '{'{1, 2}, '{3, 4}};
+             localparam P = A.sum(v) with (v.index(2)); endmodule\n"
+                .to_owned(),
+            "§7.12.4",
+        ),
+        (in_function("return A.sum(v) with (v.index(2));"), "§7.12.4"),
+        (
+            in_function("if (0) return A.sum(v) with (v.index(2)); return 55;"),
+            "§7.12.4",
+        ),
+        (
+            in_function("return ks.sum with (a.first(item.index));"),
+            "the `index` of an iterator is a value",
+        ),
+        (
+            in_function("if (0) return ks.sum with (a.next(item.index)); return 55;"),
+            "the `index` of an iterator is a value",
+        ),
+    ] {
+        let found = elaborated(&text);
+        assert_eq!(found.unsupported().count(), 0, "{text}: {}", found.render());
+        let errors: Vec<_> = found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.message.contains(said))
+            .collect();
+        assert_eq!(errors.len(), 1, "{text}: {}", found.render());
+        assert_eq!(found.diagnostics.len(), 1, "{text}: {}", found.render());
+    }
 }
 
 /// A `with` clause read for an element is one step of the budget of an

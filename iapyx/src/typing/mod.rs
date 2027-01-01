@@ -79,5 +79,5 @@ pub use evaluator::{Evaluator, Options};
 pub(crate) use expr::{index_number, reversed_part_select, Index};
 pub use iapyx_value::Sign;
 pub(crate) use operators::compound_step;
-pub use scope::{Binding, IteratorIndex, MapScope, Resolver};
+pub use scope::{Binding, IteratorElement, IteratorIndex, MapScope, Resolver};
 pub use value::Value;
