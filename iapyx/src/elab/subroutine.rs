@@ -531,6 +531,14 @@ impl Elaborator<'_> {
             }
             // A block label reports the shared name itself.
             Some(NonValueName::Block(_)) => return None,
+            // A typedef the plan reads says where its name is written.
+            Some(NonValueName::Typedef {
+                read: Some(previous),
+            }) => {
+                let (later, first) = later_of(loc, *previous);
+                self.duplicate_object(&name, later, first);
+                return None;
+            }
             Some(_) => {
                 let previous = self.hierarchy.scopes[ctx.plan_scope]
                     .other_declaration(&name)
@@ -1504,7 +1512,7 @@ impl Elaborator<'_> {
                     declarations.extend(self.take_diagnostics_from(held));
                 }
                 TYPEDEF_DECL => {
-                    self.declare_typedef_name(ctx, &ast::TypedefDecl::from_syntax(decl));
+                    self.declare_typedef_name(ctx, &ast::TypedefDecl::from_syntax(decl), false);
                     self.unsupported(
                         Section::AggregateTypes,
                         loc,
@@ -1794,7 +1802,9 @@ impl Elaborator<'_> {
                     NonValueName::Clocking(_) => {
                         format!("`{name}` names a clocking block and cannot be called")
                     }
-                    NonValueName::Typedef => format!("`{name}` names a type and cannot be called"),
+                    NonValueName::Typedef { .. } => {
+                        format!("`{name}` names a type and cannot be called")
+                    }
                     NonValueName::Subroutine(_) => unreachable!(),
                 };
                 return Err(message);

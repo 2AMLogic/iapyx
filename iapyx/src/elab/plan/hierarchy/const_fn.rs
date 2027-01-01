@@ -1458,10 +1458,23 @@ fn read_name(scopes: Scopes<'_, '_>, id: ScopeId, path: &SyntaxNode) -> Expressi
 /// alone ([`Scopes::resolve`]): for the data type a type parameter names
 /// (IEEE 1800 §6.20.3) and for the type a cast names (§6.24.1).
 pub(super) fn lookup(cx: &mut Context<'_>, name: &str) -> Option<Value> {
+    lookup_at(cx, name, None)
+}
+
+/// [`lookup`] of a name written at `at`, where the order of a typedef and
+/// of what names it is checked (IEEE 1800-2017 §6.18).
+pub(super) fn lookup_at(
+    cx: &mut Context<'_>,
+    name: &str,
+    at: Option<&SyntaxNode>,
+) -> Option<Value> {
     let builder = RefCell::new(&mut *cx.builder);
     let evaluation = Evaluation::default();
-    let value =
-        Scopes::building(cx.design, &builder, cx.in_specparam).resolve(cx.scope, name, &evaluation);
+    let scopes = Scopes {
+        read_at: at,
+        ..Scopes::building(cx.design, &builder, cx.in_specparam)
+    };
+    let value = scopes.resolve(cx.scope, name, &evaluation);
     builder.into_inner().ran.extend(evaluation.ran.into_inner());
     value
 }

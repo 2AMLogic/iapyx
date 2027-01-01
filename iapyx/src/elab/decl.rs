@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use iapyx_syntax::ast::{self, AstNode, ModuleDecl, UnpackedDimension};
 use iapyx_syntax::SyntaxElement::{Node, Token};
 use iapyx_syntax::SyntaxKind::*;
-use iapyx_syntax::SyntaxNode;
+use iapyx_syntax::{SyntaxNode, TextRange};
 
 use super::plan::param::{Expressions, Read};
 use super::plan::{param, Value};
@@ -1048,8 +1048,9 @@ impl Elaborator<'_> {
         }
     }
 
-    /// The type of the type parameter a declaration's data type names, when
-    /// it names one. A range or a signing written after the name is not read.
+    /// The type of the type parameter or of the typedef a declaration's
+    /// data type names, when it names one (IEEE 1800-2017 §6.18, §6.20.3).
+    /// A range or a signing written after the name is not read.
     fn type_parameter_type(
         &mut self,
         ctx: Ctx,
@@ -1058,12 +1059,36 @@ impl Elaborator<'_> {
         loc: Loc,
     ) -> Option<TypeId> {
         let path = named.child_node(PATH_EXPR)?;
-        let id = self.lookup(ctx, path.child_text(PATH_NAME)?)?;
-        let ty = match &self.design().object(id).kind {
-            ObjKind::Param {
-                value: Some(Const::Type(ty)),
-                ..
-            } => *ty,
+        let name = path.child_text(PATH_NAME)?;
+        let declaration = self.declarations_named(ctx, name).next();
+        let ty = match declaration {
+            Some(LexicalDeclaration::Object(id)) => match &self.design().object(id).kind {
+                ObjKind::Param {
+                    value: Some(Const::Type(ty)),
+                    ..
+                } => *ty,
+                _ => return None,
+            },
+            Some(LexicalDeclaration::NonValue(super::NonValueName::Typedef {
+                read: Some(declared),
+            })) if declared.unit != loc.unit || declared.start <= loc.start => {
+                // The plan reported a type it does not read, where the
+                // typedef stands.
+                match self.typedef_type(ctx, name, loc) {
+                    Some(ty) => ty,
+                    None => self.builder.add_type(Type::ERROR),
+                }
+            }
+            // A typedef of the scope written after the declaration: its
+            // name is no type here yet, whether this pass has met it or not.
+            Some(LexicalDeclaration::NonValue(super::NonValueName::Typedef { read: Some(_) }))
+            | None
+                if path.child_nodes(PATH_NAME).count() == 1
+                    && self.typedef_type(ctx, name, loc).is_some() =>
+            {
+                self.error(Code::Undeclared, loc, typedef_order_error(name));
+                return Some(self.builder.add_type(Type::ERROR));
+            }
             _ => return None,
         };
         if named.child_nodes(DIMENSION).next().is_some() || signing.is_some() {
@@ -1568,15 +1593,90 @@ fn scalar(value: &Const) -> Value {
     }
 }
 
+pub(super) use super::plan::param::typedef_order_error;
+
 impl Elaborator<'_> {
-    /// Keep the name of an unread typedef in its scope. A cast of the form
-    /// `T'(x)` needs to distinguish a type name from a constant size.
-    pub(super) fn declare_typedef_name(&mut self, ctx: Ctx, decl: &ast::TypedefDecl) {
-        if let Some(name) = decl.name() {
-            self.non_value_names.entry(ctx.scope).or_default().insert(
-                identifier_key(name).to_owned(),
-                super::NonValueName::Typedef,
-            );
+    /// Keep the name of a typedef in its scope. A cast of the form `T'(x)`
+    /// needs to distinguish a type name from a constant size. `read` says
+    /// the plan holds the type the typedef names, a typedef of the body of
+    /// a module or of a generate block that [`param::collect_typedef`]
+    /// reads: a declaration and an expression after it take that type.
+    pub(super) fn declare_typedef_name(&mut self, ctx: Ctx, decl: &ast::TypedefDecl, read: bool) {
+        let Some(name) = decl.name() else {
+            return;
+        };
+        let loc = self.name_loc(decl.syntax());
+        let own = decl
+            .syntax()
+            .child_node(NAME)
+            .map_or_else(|| decl.syntax().text_range(), |name| name.text_range());
+        if read && self.typedef_name_is_taken(ctx, name, loc, own) {
+            return;
+        }
+        self.non_value_names.entry(ctx.scope).or_default().insert(
+            identifier_key(name).to_owned(),
+            super::NonValueName::Typedef {
+                read: read.then_some(loc),
+            },
+        );
+    }
+
+    /// Whether the scope already declares the name of a typedef written at
+    /// `loc`: a typedef shares the names of its scope with the objects, the
+    /// blocks, the instances and the subroutines of it (IEEE 1800-2017
+    /// §3.13). The name is declared twice, at the later of the two with a
+    /// note at the earlier. A parameter and another typedef of the name are
+    /// the plan's to report, where it holds the first of the two.
+    fn typedef_name_is_taken(&mut self, ctx: Ctx, name: &str, loc: Loc, own: TextRange) -> bool {
+        if let Some(previous) = self.design().lookup(ctx.scope, name) {
+            let previous = self.design().object(previous);
+            if !matches!(previous.kind, ObjKind::Param { .. }) {
+                let (later, first) = super::subroutine::later_of(loc, previous.loc);
+                self.duplicate_object(name, later, first);
+            }
+            return true;
+        }
+        let taken = self
+            .non_value_names
+            .get(&ctx.scope)
+            .and_then(|names| names.get(identifier_key(name)))
+            .copied();
+        let previous = match taken {
+            None => return false,
+            Some(super::NonValueName::Typedef { .. }) => return true,
+            Some(
+                super::NonValueName::Block(previous) | super::NonValueName::Clocking(previous),
+            ) => Some(previous),
+            Some(super::NonValueName::Subroutine(previous)) => {
+                Some(self.design().subroutine(previous).loc)
+            }
+            // A generate block, an instance or a genvar the plan names.
+            Some(_) => self.hierarchy.scopes[ctx.plan_scope]
+                .other_declaration_than(name, Some(own))
+                .map(|declared| self.loc(&declared)),
+        };
+        let (later, first) = previous.map_or((loc, loc), |previous| {
+            super::subroutine::later_of(loc, previous)
+        });
+        self.duplicate_object(name, later, first);
+        true
+    }
+
+    /// The type a typedef the plan reads names where `loc` stands (IEEE
+    /// 1800-2017 §6.18): the plan gives it in the instance, or in the
+    /// generate block, the typedef stands in. `None` for a type the plan
+    /// reported, or does not hold.
+    pub(super) fn typedef_type(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<TypeId> {
+        let mut constants = RangeConstants {
+            elaborator: self,
+            ctx,
+            at: loc,
+            site: ConstantSite::Range,
+            defining: None,
+        };
+        match constants.lookup(name)? {
+            Value::Type(ty) => Some(self.builder.add_type(ty)),
+            _ => None,
         }
     }
 
@@ -1629,7 +1729,14 @@ impl Elaborator<'_> {
             }
             // A task or a function is the plan's to declare, with its body.
             LexicalDeclaration::NonValue(super::NonValueName::Subroutine(_)) => None,
-            LexicalDeclaration::NonValue(super::NonValueName::Typedef) => {
+            // A typedef the plan reads is the plan's to declare, with the
+            // type it names; one written after the place that reads it is
+            // no type there yet (IEEE 1800-2017 §6.18).
+            LexicalDeclaration::NonValue(super::NonValueName::Typedef {
+                read: Some(declared),
+            }) => (declared.unit == at.unit && at.start < declared.start)
+                .then(|| super::plan::Declaration::NoValue(typedef_order_error(name))),
+            LexicalDeclaration::NonValue(super::NonValueName::Typedef { read: None }) => {
                 Some(super::plan::Declaration::Typedef)
             }
             LexicalDeclaration::NonValue(kind) => Some(super::plan::Declaration::NoValue(
@@ -1790,5 +1897,10 @@ impl Expressions for RangeConstants<'_, '_> {
         }
         self.elaborator
             .unsupported(Section::Typing, self.elaborator.loc(node), what);
+    }
+
+    fn unsupported_typedef(&mut self, node: &SyntaxNode, what: &str) {
+        self.elaborator
+            .unsupported(Section::AggregateTypes, self.elaborator.loc(node), what);
     }
 }

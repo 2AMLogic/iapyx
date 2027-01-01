@@ -220,4 +220,16 @@ impl Expressions for Initializer<'_, '_> {
             .in_section(Section::Parameters),
         );
     }
+
+    fn unsupported_typedef(&mut self, node: &SyntaxNode, what: &str) {
+        let file = self.scopes.plan.scopes[self.id].file;
+        self.diagnostics.borrow_mut().push(
+            Diagnostic::error(
+                Code::Unsupported,
+                loc(file, node.text_range()),
+                format!("not supported yet: {what}"),
+            )
+            .in_section(Section::AggregateTypes),
+        );
+    }
 }

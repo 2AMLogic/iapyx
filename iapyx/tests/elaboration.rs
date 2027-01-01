@@ -5979,11 +5979,12 @@ fn a_local_assignment_target_cannot_select_past_the_last_dimension() {
 
 #[test]
 fn a_select_of_an_unread_assignment_target_type_reports_only_the_type_errors() {
+    // A typedef of an unpacked array type is one elaboration does not read.
     let found = systemverilog(
         "module top;
-            typedef logic [3:0] t;
+            typedef logic [3:0] t [0:1];
             t v;
-            initial v[1] = 1'b1;
+            initial v[1] = 4'b1;
         endmodule",
     );
     let diagnostics: Vec<_> = found
@@ -10603,7 +10604,8 @@ fn the_data_types_of_ieee_1800_are_read_and_the_rest_is_reported() {
         "  wire w; trireg (small) tr; wire #(1) late; supply0 gnd; wand wd;\n",
         "  uwire uw;\n",
         "  const int ci = 0; int q[$]; int da[]; int aa[int];\n",
-        "  struct packed {logic x;} st; enum {A, B} en; typedef int t;\n",
+        // A typedef of an unpacked array type is the one still reported.
+        "  struct packed {logic x;} st; enum {A, B} en; typedef int u_t [2];\n",
         "endmodule\n",
     ));
     let design = &found.design;
@@ -31247,8 +31249,7 @@ fn a_generate_block_label_shares_the_declaration_namespace_of_its_scope() {
 /// module or of the generate block around it encloses: a typedef, a genvar,
 /// an instance, a generate block or a function of the enclosing scope whose
 /// name the label spells is hidden there and is not declared twice, and the
-/// block is a scope of the subroutine under its label; a typedef is still a
-/// construct not elaborated yet. A label that spells a name of the scope the
+/// block is a scope of the subroutine under its label. A label that spells a name of the scope the
 /// block itself is declared in is declared twice, at the label with a note
 /// at the first declaration: a genvar beside a process of the module or of
 /// a generate block, the genvar of a generate loop, a formal argument or a
@@ -31285,8 +31286,7 @@ fn a_block_label_of_a_subroutine_body_hides_a_name_of_the_scope_around_it() {
     ];
     // What the scope around the subroutine declares as `T`, how it is
     // written inside a generate block where that is otherwise, and the
-    // languages it is written in. `#` marks a typedef, the one of them
-    // elaboration does not read.
+    // languages it is written in.
     const DECLARED: [(&str, &str, Option<&str>, &[Language]); 5] = [
         ("a genvar", "genvar T;\n  ", None, BOTH),
         ("an instance", "sub T();\n  ", None, BOTH),
@@ -31304,7 +31304,7 @@ fn a_block_label_of_a_subroutine_body_hides_a_name_of_the_scope_around_it() {
             None,
             BOTH,
         ),
-        ("a typedef", "#typedef logic [3:0] T;\n  ", None, SV),
+        ("a typedef", "typedef logic [3:0] T;\n  ", None, SV),
     ];
     for (within, prefix, open, close, generate, places) in [
         (
@@ -31327,33 +31327,21 @@ fn a_block_label_of_a_subroutine_body_hides_a_name_of_the_scope_around_it() {
         for (subroutine, call, name) in SUBROUTINES {
             for (what, declaration, nested, written) in DECLARED {
                 let declaration = nested.filter(|_| generate).unwrap_or(declaration);
-                let unread = what == "a typedef";
-                for (read, file, language) in readers {
+                for (read, _, language) in readers {
                     if !places.contains(&language) || !written.contains(&language) {
                         continue;
                     }
-                    let text = format!("{SUB}{open}{declaration}{subroutine}{call}{close}");
-                    let (program, _, typedef) = unmarked(&text, file);
+                    let program = format!("{SUB}{open}{declaration}{subroutine}{call}{close}");
                     let found = read(&program);
                     let at = format!("{what} of {within}, block of {name}, read as {language:?}");
-                    let expected: Vec<String> = unread
-                        .then(|| {
-                            format!(
-                                "{typedef}: a typedef (IEEE 1800 clause 6) is not elaborated yet"
-                            )
-                        })
-                        .into_iter()
-                        .collect();
-                    assert_eq!(errors_of(&found), expected, "{at}:\n{program}");
+                    assert_eq!(errors_of(&found), [""; 0], "{at}:\n{program}");
                     // The label names the block, a scope of the subroutine.
                     let block = format!("{prefix}.{name}.T");
                     assert!(
                         matches!(found.design.find(&block), Some(Found::Scope(_))),
                         "{at}: `{block}` is not a scope:\n{program}"
                     );
-                    if !unread {
-                        assert!(found.design.is_complete(), "{at}");
-                    }
+                    assert!(found.design.is_complete(), "{at}");
                 }
             }
         }
@@ -52329,10 +52317,10 @@ fn a_static_cast_distinguishes_unsupported_targets_from_invalid_ones() {
         .iter()
         .filter(|d| d.section != Some(Section::AggregateTypes))
         .collect();
+    // A cast to a typedef is a cast to the type it names (IEEE 1800-2017
+    // §6.18, §6.24.1): `pa_t` is read, and a typedef of an enum or of a
+    // struct is reported once, where it stands, under the aggregate types.
     let expected = [
-        ("e_t", Code::Unsupported),
-        ("s_t", Code::Unsupported),
-        ("pa_t", Code::Unsupported),
         ("type(enum {C, D})", Code::Unsupported),
         ("void", Code::Assignment),
         ("chandle", Code::Assignment),
@@ -52348,7 +52336,21 @@ fn a_static_cast_distinguishes_unsupported_targets_from_invalid_ones() {
             .unsupported()
             .filter(|&s| s == Section::SvExpressions)
             .count(),
-        4
+        1
+    );
+    let typedefs: Vec<_> = found
+        .diagnostics
+        .iter()
+        .filter(|d| d.section == Some(Section::AggregateTypes))
+        .map(|d| (d.code, d.message.as_str()))
+        .collect();
+    let unread = "a typedef of a struct, a union, an enum, a class or a chandle \
+                  (IEEE 1800 clause 6) is not elaborated yet";
+    assert_eq!(
+        typedefs,
+        [(Code::Unsupported, unread); 2],
+        "{}",
+        found.render()
     );
 }
 
@@ -52664,6 +52666,287 @@ fn an_overflowing_decimal_cannot_create_or_override_element_zero() {
             found.has_errors()
                 && report.contains(&format!("an instance array whose bound {index} is outside")),
             "{report}"
+        );
+    }
+}
+
+/// A typedef of the body of a module (IEEE 1800-2017 §6.18) is resolved into
+/// the type of each declaration that names it: a port declared in the body, a
+/// variable, a net, an array and a parameter. The design holds no object for
+/// the typedef, and a range that names a parameter is read in each instance.
+#[test]
+fn a_typedef_of_a_module_is_resolved_into_each_declaration_and_holds_no_object() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter int W = 4) (a, y);\n",
+        "  typedef logic [W-1:0] word_t;\n",
+        "  typedef logic signed [7:0] sbyte_t;\n",
+        "  typedef word_t alias_t;\n",
+        "  typedef int count_t;\n",
+        "  typedef real r_t;\n",
+        "  input word_t a;\n",
+        "  output alias_t y;\n",
+        "  word_t x;\n",
+        "  sbyte_t s;\n",
+        "  count_t c;\n",
+        "  r_t r;\n",
+        "  wire word_t w;\n",
+        "  alias_t mem [0:1];\n",
+        "  localparam sbyte_t P = 200;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  logic [3:0] a, y;\n",
+        "  logic [7:0] b, z;\n",
+        "  leaf u (a, y);\n",
+        "  leaf #(8) v (b, z);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let ty = |path: &str| {
+        design
+            .r#type(design.object(object(&found, path)).ty)
+            .clone()
+    };
+    for (instance, left) in [("top.u", 3), ("top.v", 7)] {
+        let word = iapyx::design::Type::logic(vec![Dim::new(left, 0)], false);
+        for name in ["a", "y", "x", "w"] {
+            assert_eq!(ty(&format!("{instance}.{name}")), word, "{instance}.{name}");
+        }
+        let mem = ty(&format!("{instance}.mem"));
+        assert_eq!(
+            (mem.element, mem.packed, mem.unpacked, mem.signed),
+            (
+                Element::Logic,
+                vec![Dim::new(left, 0)],
+                vec![Dim::new(0, 1)],
+                false
+            ),
+            "{instance}.mem"
+        );
+        assert_eq!(
+            ty(&format!("{instance}.s")),
+            iapyx::design::Type::logic(vec![Dim::new(7, 0)], true),
+            "{instance}.s"
+        );
+        assert_eq!(
+            ty(&format!("{instance}.c")),
+            iapyx::design::Type::of(Element::Int)
+        );
+        assert_eq!(
+            ty(&format!("{instance}.r")),
+            iapyx::design::Type::of(Element::Real)
+        );
+        assert_eq!(
+            parameter_value(&found, &format!("{instance}.P")),
+            Const::int(200, 8, true),
+            "{instance}.P is -56, the 8 bits of 200 read as signed"
+        );
+        let declared = names(&found, instance);
+        for typedef in ["word_t", "sbyte_t", "alias_t", "count_t", "r_t"] {
+            assert!(
+                !declared.iter().any(|name| name == typedef),
+                "{instance}: {declared:?}"
+            );
+            assert!(design.find(&format!("{instance}.{typedef}")).is_none());
+        }
+    }
+}
+
+/// A typedef of a generate block is read once in each block, with the genvar
+/// of the iteration, and hides the typedef of the module only inside it.
+#[test]
+fn a_typedef_of_a_generate_block_is_read_in_each_block_and_hides_the_one_around_it() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  typedef logic [3:0] t;\n",
+        "  for (genvar i = 0; i < 2; i++) begin : g\n",
+        "    typedef logic signed [i:0] t;\n",
+        "    t x;\n",
+        "  end\n",
+        "  t y;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    for (path, left, signed) in [
+        ("top.g[0].x", 0, true),
+        ("top.g[1].x", 1, true),
+        ("top.y", 3, false),
+    ] {
+        assert_eq!(
+            *design.r#type(design.object(object(&found, path)).ty),
+            iapyx::design::Type::logic(vec![Dim::new(left, 0)], signed),
+            "{path}"
+        );
+    }
+    assert!(design.find("top.g[0].t").is_none() && design.find("top.t").is_none());
+}
+
+/// A typedef shares the names of its scope (IEEE 1800-2017 §3.13): a second
+/// declaration of its name is reported where the later of the two stands,
+/// with a note at the first, whichever of them is the typedef. A second
+/// typedef and a parameter of the name are reported at the name they repeat.
+#[test]
+fn a_name_a_typedef_declares_twice_is_reported_at_the_later_declaration() {
+    let twice = "error: `t` is declared twice in one scope";
+    let note = "note: it was declared here";
+    for (program, later, first) in [
+        ("typedef logic [3:0] t; logic t;", 42, 33),
+        ("logic t; typedef logic [3:0] t;", 42, 19),
+        ("genvar t; typedef logic [3:0] t;", 43, 20),
+        (
+            "typedef logic [3:0] t; function int t(); return 1; endfunction",
+            49,
+            33,
+        ),
+        (
+            "function int t(); return 1; endfunction typedef logic [3:0] t;",
+            73,
+            26,
+        ),
+        ("typedef logic [3:0] t; if (1) begin : t end", 51, 33),
+        ("typedef logic [3:0] t; initial begin : t end", 52, 33),
+    ] {
+        let found = systemverilog(&format!("module top; {program} endmodule\n"));
+        assert_eq!(
+            lines(&found),
+            [
+                format!("top.sv:1:{later}: {twice}"),
+                format!("top.sv:1:{first}: {note}")
+            ],
+            "{program}"
+        );
+    }
+    for (program, column, message) in [
+        (
+            "typedef logic [3:0] t; typedef logic [7:0] t;",
+            56,
+            "the name `t` is declared twice in `top`",
+        ),
+        (
+            "typedef logic [3:0] t; localparam t = 1;",
+            47,
+            "the name `t` is declared twice in `top`",
+        ),
+        (
+            "localparam t = 1; typedef logic [3:0] t;",
+            51,
+            "the name `t` is declared twice in `top`",
+        ),
+        (
+            "if (1) begin : g typedef logic [3:0] t; typedef logic [1:0] t; end",
+            73,
+            "`t` is declared twice in this scope",
+        ),
+    ] {
+        let found = systemverilog(&format!("module top; {program} endmodule\n"));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:1:{column}: {message}")],
+            "{program}"
+        );
+    }
+}
+
+/// A typedef names its type from its declaration on (IEEE 1800-2017 §6.18),
+/// and is no parameter: the name written before the typedef is reported
+/// where it stands, once, and an override or a defparam that names the
+/// typedef finds no parameter.
+#[test]
+fn a_typedef_is_reported_where_it_is_named_too_early_or_as_a_parameter() {
+    let early = "the type `t` is used before the typedef that declares it";
+    for (program, column) in [
+        ("localparam t P = 1; typedef logic [3:0] t;", 24),
+        ("t x; typedef logic [3:0] t;", 13),
+        ("int x; initial x = t'(3); typedef logic [3:0] t;", 32),
+        ("int x; initial x = $bits(t); typedef logic [3:0] t;", 38),
+        ("localparam int B = $bits(t); typedef logic [3:0] t;", 38),
+        ("localparam type U = t; typedef logic [3:0] t;", 33),
+        ("if (1) begin : g t x; end typedef logic [3:0] t;", 30),
+    ] {
+        let found = systemverilog(&format!("module top; {program} endmodule\n"));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:1:{column}: {early}")],
+            "{program}"
+        );
+    }
+    for (instantiation, column) in [
+        ("leaf #(.t(int)) u ();", 20),
+        ("leaf u (); defparam u.t = 3;", 33),
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf; typedef logic [3:0] t; t x; endmodule\n\
+             module top; {instantiation} endmodule\n"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:2:{column}: no parameter named `t` in `leaf`"
+            )],
+            "{instantiation}"
+        );
+    }
+}
+
+/// The typedefs elaboration does not read yet are each reported as not
+/// elaborated, in the words of what the typedef writes, and none of them is
+/// taken for a type it is not: a forward typedef, an unpacked array type, a
+/// struct and an enum, and a named type with a range after it, in a typedef,
+/// in a declaration and in a parameter.
+#[test]
+fn a_typedef_elaboration_does_not_read_is_reported_in_its_own_words() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  typedef fwd_t;\n",
+        "  typedef logic [3:0] arr_t [0:1];\n",
+        "  typedef struct packed { logic a; } s_t;\n",
+        "  typedef enum { A, B } e_t;\n",
+        "  typedef logic [3:0] nib_t;\n",
+        "  typedef nib_t [1:0] two_t;\n",
+        "  nib_t [1:0] x;\n",
+        "  localparam nib_t [1:0] P = 0;\n",
+        "endmodule\n",
+    ));
+    let clause = "(IEEE 1800 clause 6) is not elaborated yet";
+    // The plan reports what it reads first, so the errors are held in the
+    // order of the source here.
+    let mut reported = problems(&found, Severity::Error);
+    reported.sort();
+    assert_eq!(
+        reported,
+        [
+            format!("top.sv:2:3: a forward typedef {clause}"),
+            format!("top.sv:3:3: a typedef of an unpacked array type {clause}"),
+            format!(
+                "top.sv:4:11: a typedef of a struct, a union, an enum, a class or a chandle {clause}"
+            ),
+            format!(
+                "top.sv:5:11: a typedef of a struct, a union, an enum, a class or a chandle {clause}"
+            ),
+            format!(
+                "top.sv:7:11: a typedef of a named type with a range or through a scope {clause}"
+            ),
+            format!(
+                "top.sv:8:3: a range or a signing after a type named by an identifier {clause}"
+            ),
+            "top.sv:9:26: a parameter of a named type (IEEE 1364-2005 §12.2; IEEE 1800 §6.7, \
+             §6.20, §23.10) is not elaborated yet"
+                .to_owned(),
+        ]
+    );
+    let parameters = "a parameter of a named type";
+    for diagnostic in &found.diagnostics {
+        let section = if diagnostic.message.starts_with(parameters) {
+            Section::Parameters
+        } else {
+            Section::AggregateTypes
+        };
+        assert_eq!(
+            (diagnostic.code, diagnostic.section),
+            (Code::Unsupported, Some(section)),
+            "{}",
+            diagnostic.message
         );
     }
 }

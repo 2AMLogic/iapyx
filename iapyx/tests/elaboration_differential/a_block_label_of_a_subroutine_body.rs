@@ -24,8 +24,8 @@ fn label(source: &str, name: &str) -> String {
 /// is hidden there. Verilator 5.054 and Icarus Verilog 13.0 read each such
 /// program, read as Verilog-2005 where it is one, and elaboration reads it.
 /// One whose label spells a typedef Verilator 5.054 reads and Icarus
-/// Verilog 13.0 refuses with a syntax error; elaboration reports the typedef
-/// alone, as a construct not elaborated yet, and the label not at all. A
+/// Verilog 13.0 refuses with a syntax error; elaboration reads it, the
+/// typedef and the label, as Verilator does. A
 /// label that spells a genvar of the scope the block itself is declared in,
 /// beside a process of the module or of a generate block, both references
 /// refuse, and elaboration reports it as declared twice; a formal argument,
@@ -38,7 +38,6 @@ fn a_block_label_of_a_subroutine_body_is_read_as_the_references_read_it() {
     const BOTH: &[Language] = &[Verilog2005, SystemVerilog];
     const SV: &[Language] = &[SystemVerilog];
     const SUB: &str = "module sub; endmodule\n";
-    const TYPEDEF: &str = "a typedef (IEEE 1800 clause 6) is not elaborated yet";
     const TWICE: &str = "`g` is declared twice in one scope";
     const ICARUS: &str = "'g' has already been declared in this scope";
     const VERILATOR: &str = "Block has the same name as variable: 'g'";
@@ -106,10 +105,7 @@ fn a_block_label_of_a_subroutine_body_is_read_as_the_references_read_it() {
                     let source = format!("{SUB}{open}{declaration}{subroutine}{call}{close}");
                     let at = format!("{what} of {within}, block of {kind}, read as {language:?}");
                     let typedef = *what == "a typedef";
-                    let expected: Vec<(String, String)> = typedef
-                        .then(|| (place(&source, "typedef"), TYPEDEF.to_owned()))
-                        .into_iter()
-                        .collect();
+                    let expected: Vec<(String, String)> = Vec::new();
                     match errors_without_notes(&source, *language) {
                         Ok(reported) if reported == expected => {}
                         other => {

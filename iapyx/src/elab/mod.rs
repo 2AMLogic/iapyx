@@ -169,7 +169,12 @@ enum NonValueName {
     GenerateBlock,
     Instance,
     Genvar,
-    Typedef,
+    /// A typedef of the scope (IEEE 1800-2017 §6.18). `read` is where its
+    /// name is written when the plan holds the type it names, as a local
+    /// type parameter of the scope; `None` for one known by name alone.
+    Typedef {
+        read: Option<Loc>,
+    },
     /// A task or a function of the scope.
     Subroutine(SubroutineId),
     /// A clocking block of the scope, where its name is written.
@@ -184,7 +189,7 @@ impl Elaborator<'_> {
             NonValueName::GenerateBlock => "a generate block".to_owned(),
             NonValueName::Instance => "an instance".to_owned(),
             NonValueName::Genvar => return genvar_value_error(name),
-            NonValueName::Typedef => "a type".to_owned(),
+            NonValueName::Typedef { .. } => "a type".to_owned(),
             NonValueName::Clocking(_) => "a clocking block".to_owned(),
             NonValueName::Subroutine(id) => match self.design().subroutine(id).kind {
                 crate::design::SubroutineKind::Task => "a task".to_owned(),
@@ -1578,6 +1583,12 @@ impl Elaborator<'_> {
                 continue;
             }
             let param = &scope.params[index];
+            // A typedef names a type and is no object of the design: each
+            // declaration that names it holds the type (IEEE 1800-2017
+            // §6.18), read from the plan where the declaration stands.
+            if param.declared.typedef {
+                continue;
+            }
             let loc = self.name_loc(&param.declared.decl);
             let default = param.declared.default.as_ref().map(|node| self.loc(node));
             self.declare_parameter(
@@ -2013,6 +2024,17 @@ impl Elaborator<'_> {
             self.duplicate_object(&name, loc, first);
             return None;
         }
+        // A typedef the plan reads shares the names of its scope (IEEE
+        // 1800-2017 §3.13): an object declared after it is declared twice.
+        if let Some(NonValueName::Typedef { read: Some(first) }) = self
+            .non_value_names
+            .get(&scope)
+            .and_then(|names| names.get(identifier_key(&name)))
+            .copied()
+        {
+            self.duplicate_object(&name, loc, first);
+            return None;
+        }
         Some(self.builder.add_object(object))
     }
 
@@ -2250,7 +2272,12 @@ impl Elaborator<'_> {
                 }
             }
             Item::Clocking(decl) => self.declare_clocking_name(ctx, &decl),
-            Item::Typedef(decl) => self.declare_typedef_name(ctx, &decl),
+            // The plan reads a typedef of the body of a module or of a
+            // generate block, where this pass stands.
+            Item::Typedef(decl) => {
+                let read = plan::param::collect_typedef(&decl).is_some();
+                self.declare_typedef_name(ctx, &decl, read);
+            }
             _ => {}
         }
     }
@@ -2282,6 +2309,8 @@ impl Elaborator<'_> {
                 self.unsupported(Section::Macros, loc, "a text macro left unexpanded")
             }
             Item::ExternHeader(_) | Item::Error(_) => {}
+            // The plan read the type a typedef names, in each instance.
+            Item::Typedef(decl) if plan::param::collect_typedef(&decl).is_some() => {}
             _ => self.unread_item(item, loc),
         }
     }
@@ -2464,6 +2493,15 @@ impl Elaborator<'_> {
     /// An item elaboration does not read, under its section.
     fn unread_item(&mut self, item: Item, loc: Loc) {
         let (section, what) = match item {
+            // The forms the plan does not read of a typedef of a body, and
+            // every typedef of the compilation unit.
+            Item::Typedef(decl) if decl.is_forward() => {
+                (Section::AggregateTypes, "a forward typedef")
+            }
+            Item::Typedef(decl) if decl.dimensions().next().is_some() => (
+                Section::AggregateTypes,
+                "a typedef of an unpacked array type",
+            ),
             Item::Typedef(_) => (Section::AggregateTypes, "a typedef"),
             Item::Import(_) => (Section::Packages, "an import declaration"),
             Item::Export(_) => (Section::Packages, "an export declaration"),

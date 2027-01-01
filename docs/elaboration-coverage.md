@@ -44,7 +44,7 @@ table, under a heading that names the row: `What is not elaborated` and
 | Variable declarations and initialization | IEEE 1364-2005 clause 3; IEEE 1800 §6.3 | partial |
 | Packed and unpacked array dimensions | IEEE 1364-2005 clause 3; IEEE 1800 §6.7 | done |
 | Dynamic arrays, queues and associative arrays | IEEE 1800 §6.7 | not started |
-| Structures, unions, enumerations, typedefs, and the `const`, `rand` and lifetime qualifiers | IEEE 1800 clause 6 | not started |
+| Structures, unions, enumerations, typedefs, and the `const`, `rand` and lifetime qualifiers | IEEE 1800 clause 6 | partial |
 | Implicit nets and `default_nettype` | IEEE 1364-2005 clause 3; IEEE 1800 §6.10 | done |
 | Modules, instances and the top-level modules | IEEE 1364-2005 §12.1; IEEE 1800 clause 23 | done |
 | Instance arrays of modules, gates and user-defined primitives | IEEE 1364-2005 clauses 7, 8, §12.1; IEEE 1800 clauses 23, 28, 29 | partial |
@@ -362,12 +362,31 @@ table, under a heading that names the row: `What is not elaborated` and
 
 **What is not elaborated**
 
-- `struct`, `union`, `enum`, `typedef`, a type named by an identifier, `const`, `rand`, `randc`, `static`, `automatic`, `chandle`.
+- `struct`, `union`, `enum`, `const`, `rand`, `randc`, `static`, `automatic`, `chandle`, and a type named by an identifier that is no typedef and no type parameter the scope reads.
+- A `typedef` of the body of a module or of a generate block is read (IEEE 1800-2017 §6.18, #178) where it writes a type a type parameter takes: a vector with its packed dimensions, an integer atom type, a real type or `string`, or the name of a type parameter or of another typedef. It is read once in each instance and once in each generate block, where its declaration stands, so a bound that names a parameter or a genvar follows the instance and the iteration, and a typedef of a generate block hides one of the same name around it.
+- The type a typedef names is the type of a parameter, a variable, a net, a port declared in the body, the result and an argument of a function or a task, the target of a cast, the operand of `$bits` and the value of a type parameter, in its declaration and in the override of an instance.
+- A typedef holds no object of the design and is no parameter: an override of an instance or a defparam that names it names no parameter of the module. Its name is a name of its scope (§3.13), so a second declaration of it, as a typedef, a parameter, a variable, a genvar, an instance, a generate block, a block or a subroutine, is reported at the later of the two.
+- A typedef named before its declaration is reported where the name stands: in a declaration, a cast of a process or of a continuous assignment, a type parameter, an override, another typedef, and the operand of `$bits` in a process or in the value of a parameter, where Icarus Verilog reads the type. [Reference result](elaboration-coverage/disagreements/178-a-typedef-named-by-a-data-query-before-its-declaration.md).
+- Three places still read a typedef written after them, and are not reported: a cast in the constant expression of a parameter (`localparam int C = t'(3);`), `$bits(t)` in the range of a declaration of the module, and a declaration of the body of a function written before the typedef.
+- Not read, and reported where it is written: a forward typedef; a typedef with a dimension after its name, an unpacked array type; a typedef of a `struct`, a `union`, an `enum`, a class or `chandle`; a typedef of a named type with a range after it or through a scope, `typedef nib_t [1:0] two_t;`; a range or a signing after a type named by an identifier in a declaration, `nib_t [1:0] x;`; and a typedef of the compilation unit, of a package, of a block, and of a task or a function whose body is lowered.
 
 **Tests**
 
 - `tests/elaboration_coverage.rs::aggregate_types`
 - `tests/elaboration.rs::the_data_types_of_ieee_1800_are_read_and_the_rest_is_reported`
+- `tests/elaboration.rs::a_typedef_of_a_module_is_resolved_into_each_declaration_and_holds_no_object`
+- `tests/elaboration.rs::a_typedef_of_a_generate_block_is_read_in_each_block_and_hides_the_one_around_it`
+- `tests/elaboration.rs::a_name_a_typedef_declares_twice_is_reported_at_the_later_declaration`
+- `tests/elaboration.rs::a_typedef_is_reported_where_it_is_named_too_early_or_as_a_parameter`
+- `tests/elaboration.rs::a_typedef_elaboration_does_not_read_is_reported_in_its_own_words`
+- `tests/elaboration_differential/typedefs_of_a_module_and_a_generate_block.rs::a_typedef_of_a_module_is_the_type_of_what_the_module_declares_with_it`
+- `tests/elaboration_differential/typedefs_of_a_module_and_a_generate_block.rs::a_typedef_of_a_generate_block_is_a_type_of_each_block`
+- `tests/elaboration_differential/typedefs_of_a_module_and_a_generate_block.rs::a_typedef_and_a_type_parameter_name_each_other`
+- `tests/elaboration_differential/typedefs_of_a_module_and_a_generate_block.rs::a_typedef_is_no_parameter_an_instance_or_a_defparam_overrides`
+- `tests/elaboration_differential/typedefs_of_a_module_and_a_generate_block.rs::a_typedef_is_declared_before_the_type_is_named`
+- `tests/elaboration_differential/typedefs_of_a_module_and_a_generate_block.rs::a_typedef_name_is_declared_once_in_its_scope`
+- `tests/elaboration_differential/typedefs_of_a_module_and_a_generate_block.rs::a_typedef_name_is_no_value_of_an_expression`
+- `tests/elaboration_differential/typedefs_of_a_module_and_a_generate_block.rs::a_typedef_named_by_a_data_query_before_its_declaration_is_refused_as_verilator_refuses_it`
 
 ### Implicit nets and `default_nettype`
 
@@ -608,7 +627,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - A value parameter of several packed dimensions, `parameter logic [1:0][7:0] P`, is one vector as wide as their product, selected dimension by dimension from the outermost (IEEE 1800 §7.4.1, §7.4.5, §11.5.1), where it was reported as not elaborated yet. Icarus Verilog 13.0 does not read one, as [the record](elaboration-coverage/disagreements/178-a-parameter-of-several-packed-dimensions.md) gives. The regressions are `tests/elaboration_differential/multidimensional_packed_parameters.rs::a_parameter_of_several_packed_dimensions_holds_and_selects_what_verilator_does` and `src/elab/plan/tests.rs::multidimensional_packed_parameters_keep_their_dimensions_and_state`.
 - An index of a string parameter in an initializer is the `int` argument of `getc` (IEEE 1800 §6.16, Table 6-9; §6.16.3): cut to 32 signed bits, so a bit at or above the 32nd is dropped, known or not, with an unbased literal as wide as that `int` (§5.7.1) and any other index self-determined (§11.6.1), read through the typing layer's evaluator, so both layers give one value;
 - an index that is not known or outside the string reads 0.
-- A parameter of a named or an aggregate type, and a pattern mixing positional and keyed entries, remain open.
+- A parameter of the type a typedef of its scope names, `typedef logic [W-1:0] word_t; localparam word_t L = -1;`, takes the type the typedef has in its instance or its generate block (IEEE 1800-2017 §6.18, §6.20.2), as one typed by a type parameter does; [the typedef row](#structures-unions-enumerations-typedefs-and-the-const-rand-and-lifetime-qualifiers) says which typedefs are read.
+- A parameter of a named type with a range after it or named through a scope, `localparam word_t [1:0] P`, a parameter of an aggregate type, and a pattern mixing positional and keyed entries, remain open.
 - A `defparam` target can use a declared generate block label. The generated label of an unnamed block is for external interfaces (IEEE 1800 §23.6, §27.6). If the first component matches an external name, lookup continues outward for a declared name. A target that uses the external name reports a parameter error at that component. A `defparam` inside the block can name a child directly.
 - A relative `defparam` target first binds to a locally declared instance when its name matches the enclosing instance's name (IEEE 1800 §23.8). In a chain where each `defparam u.P = P + 1;` stands in an instance also named `u`, each assignment advances one level, as Icarus Verilog 13.0 reads it.
 - The first name in a relative `defparam` target can name an enclosing module by its declaration name (IEEE 1800-2017 §23.8, §23.10.2.1). For example, each `defparam middle.u.N = V;` applies to the `u` in the enclosing instance of `middle`, including when that instance is an array element. A nearer enclosing scope that lacks the remaining instance path does not hide the matching module. A top-level instance can also be named from another root. A local declaration such as `wire \middle ;` hides the enclosing module name `middle` in `defparam middle.u.N = 7;`. An indexed name selects an instance array by its instance name. After the first component, each scope must be a named child of the preceding scope. [Reference results](elaboration-coverage/disagreements/178-upward-defparam-module-names.md), [indexed and downward targets](elaboration-coverage/disagreements/178-defparam-module-name-boundaries.md).
@@ -1709,7 +1729,7 @@ table, under a heading that names the row: `What is not elaborated` and
 
 ## Totals
 
-43 rows: 12 done, 20 partial, 11 not started.
+43 rows: 12 done, 21 partial, 10 not started.
 
 ## How the table is kept true
 

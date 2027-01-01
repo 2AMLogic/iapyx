@@ -87,6 +87,8 @@ impl ParamState {
                     true,
                 )
             }
+            // A typedef writes a data type, which no selection changes.
+            None if self.declared.typedef => return None,
             None => (self.declared.default.as_ref()?, id, false),
         };
         Some(ValueSource {
@@ -797,6 +799,10 @@ impl Expressions for Context<'_> {
         const_fn::lookup(self, name)
     }
 
+    fn lookup_at(&mut self, name: &str, at: &SyntaxNode) -> Option<Value> {
+        const_fn::lookup_at(self, name, Some(at))
+    }
+
     fn report(&mut self, node: &SyntaxNode, message: String) {
         self.report_range(node.text_range(), message);
     }
@@ -807,6 +813,16 @@ impl Expressions for Context<'_> {
             node,
             file,
             Section::Parameters,
+            &format!("not supported yet: {what}"),
+        );
+    }
+
+    fn unsupported_typedef(&mut self, node: &SyntaxNode, what: &str) {
+        let file = self.builder.scopes[self.scope].scope.file;
+        self.builder.unsupported(
+            node,
+            file,
+            Section::AggregateTypes,
             &format!("not supported yet: {what}"),
         );
     }
@@ -984,6 +1000,24 @@ impl Builder {
         (result, std::mem::replace(&mut self.reads, outer))
     }
 
+    /// A typedef names its type from its declaration on (IEEE 1800-2017
+    /// §6.18): a name of it written before the typedef is reported where it
+    /// stands. The two stand in one text: a name reaches a typedef through
+    /// the generate blocks of the definition that declares it, and no
+    /// further. The type is read all the same, so that the one error is
+    /// reported.
+    fn check_typedef_order(&mut self, scope: ScopeId, index: usize, at: Option<&SyntaxNode>) {
+        let declared = &self.scopes[scope].params[index].declared;
+        let Some(at) = at.filter(|_| declared.typedef) else {
+            return;
+        };
+        if at.text_range().start < declared.decl.text_range().start {
+            let message = param::typedef_order_error(&declared.name);
+            let at = at.clone();
+            self.report(&at, self.file(scope), message);
+        }
+    }
+
     fn resolve(
         &mut self,
         design: &super::Plan,
@@ -991,6 +1025,7 @@ impl Builder {
         index: usize,
         at: Option<&SyntaxNode>,
     ) {
+        self.check_typedef_order(scope, index, at);
         if self.scopes[scope].params[index].resolved.is_none() {
             let (_, reads) = self.collect_reads(|builder| {
                 if builder.applying {
@@ -1103,6 +1138,7 @@ impl Builder {
                 };
                 match node.kind() {
                     DATA_TYPE => (param::data_type(&mut cx, &node), None),
+                    TYPEDEF_DECL => (param::typedef_type(&mut cx, &node), None),
                     _ => param::evaluate(&mut cx, &node, &ty, of),
                 }
             }),
@@ -1387,10 +1423,11 @@ impl Builder {
         for override_value in overrides {
             let found = match &override_value.name {
                 None => positional.next(),
+                // A typedef is no parameter (IEEE 1800-2017 §6.18, §23.10).
                 Some(name) => self.scopes[id]
                     .params
                     .iter()
-                    .position(|param| param.declared.name == *name),
+                    .position(|param| !param.declared.typedef && param.declared.name == *name),
             };
             let Some(index) = found else {
                 let message = match &override_value.name {
@@ -1511,6 +1548,25 @@ impl Builder {
                                         "the parameter `{}` is declared twice in this scope",
                                         declared.name,
                                     ),
+                                );
+                            } else {
+                                self.scopes[scope].params.push(ParamState::new(declared));
+                            }
+                        }
+                    }
+                    Item::Typedef(decl)
+                        if matches!(state.scope.kind, ScopeKind::Generate { .. }) =>
+                    {
+                        if let Some(declared) = param::collect_typedef(decl) {
+                            if self.scopes[scope]
+                                .params
+                                .iter()
+                                .any(|param| param.declared.name == declared.name)
+                            {
+                                self.report(
+                                    &param::declared_at(&declared),
+                                    file,
+                                    format!("`{}` is declared twice in this scope", declared.name,),
                                 );
                             } else {
                                 self.scopes[scope].params.push(ParamState::new(declared));
@@ -3063,7 +3119,12 @@ impl Builder {
                 continue;
             };
             let module = &design.definitions[definition];
-            let Some(param) = module.params.iter().find(|param| param.name == *last) else {
+            // A typedef is no parameter a defparam may name.
+            let Some(param) = module
+                .params
+                .iter()
+                .find(|param| !param.typedef && param.name == *last)
+            else {
                 diagnostics.push(Diagnostic::error(
                     Code::Parameter,
                     defparam.name_loc(defparam.names.len() - 1),

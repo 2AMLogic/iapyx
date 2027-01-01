@@ -833,6 +833,12 @@ impl Elaborator<'_> {
             match written {
                 Some(written) => {
                     let position = args.len();
+                    if position == 0 && queries_type(name) {
+                        if let Some(operand) = self.typedef_operand(ctx, &written) {
+                            args.push(operand);
+                            continue;
+                        }
+                    }
                     args.push(self.system_call_argument(ctx, name, &written, position));
                 }
                 None => {
@@ -878,6 +884,46 @@ impl Elaborator<'_> {
             }
         }
         self.unread_expr(loc)
+    }
+
+    /// A typedef named as the operand a data query reads the type of (IEEE
+    /// 1800-2017 §6.18, §20.6, §20.7): the design holds the type it names
+    /// in this instance, as it holds a type written in place. `None` for an
+    /// operand that names no typedef the plan reads.
+    fn typedef_operand(&mut self, ctx: Ctx, written: &Written) -> Option<ExprId> {
+        let node = written.node().filter(|node| node.kind() == PATH_EXPR)?;
+        let path = ast::PathExpr::from_syntax(node.clone());
+        let segments: Vec<String> = path.segments().collect();
+        let [name] = segments.as_slice() else {
+            return None;
+        };
+        if path.is_system() {
+            return None;
+        }
+        let loc = self.loc(node);
+        let (
+            Some(super::LexicalDeclaration::NonValue(super::NonValueName::Typedef {
+                read: Some(declared),
+            })),
+            _,
+        ) = self.visible_declaration(ctx, name, loc)
+        else {
+            return None;
+        };
+        if declared.unit == loc.unit && loc.start < declared.start {
+            self.error(
+                Code::Undeclared,
+                loc,
+                super::decl::typedef_order_error(name),
+            );
+            return Some(self.unread_expr(loc));
+        }
+        // The plan reported a type it does not read, where the typedef stands.
+        let kind = match self.typedef_type(ctx, name, loc) {
+            Some(ty) => ExprKind::Const(Const::Type(ty)),
+            None => ExprKind::Unsupported,
+        };
+        Some(self.builder.add_expr(Expr { kind, loc }))
     }
 
     /// An argument a call of a system task or function leaves out,
@@ -1086,7 +1132,7 @@ impl Elaborator<'_> {
                     }
                     super::NonValueName::Genvar
                     | super::NonValueName::Clocking(_)
-                    | super::NonValueName::Typedef => false,
+                    | super::NonValueName::Typedef { .. } => false,
                 },
                 (None, None) => self.is_module_scope(ctx, name),
                 _ => false,
