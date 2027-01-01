@@ -10,7 +10,7 @@ use iapyx_value::{Sign, Vec4};
 use super::hierarchy::const_fn;
 use super::hierarchy::MAX_ELEMENTS;
 use super::value::Value;
-use crate::design::Element;
+use crate::design::{Element, Loc};
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, RealType};
 use crate::typing::{signing_only, writes_type};
 
@@ -40,21 +40,9 @@ pub(crate) trait Expressions {
     /// target is not (IEEE 1800-2017 §11.4.14).
     fn expression_in_width(&mut self, node: &SyntaxNode, width: Option<u32>) -> Read;
 
-    /// The value a parameter or a loop index of this scope denotes, when the
-    /// name is one. Reports nothing, so a name that is not one may still be
-    /// read another way: as the data type a type parameter names (IEEE 1800
-    /// §6.20.3), or as the size of a size cast (§6.24.1).
-    fn lookup(&mut self, name: &str) -> Option<Value>;
-
-    /// [`Self::lookup`] of the name written at `at`, which names a data
-    /// type. A typedef names its type from its declaration on (IEEE
-    /// 1800-2017 §6.18): where the scopes are being built, one written
-    /// after `at` is reported there. A scope of a finished plan reads the
-    /// name alone, and the lowering checks the order of what it declares.
-    fn lookup_at(&mut self, name: &str, at: &SyntaxNode) -> Option<Value> {
-        let _ = at;
-        self.lookup(name)
-    }
+    /// Resolve the name in a written type at its source position. A
+    /// typedef must precede the use even in a finished plan (§6.18).
+    fn lookup_at(&mut self, name: &str, at: &SyntaxNode) -> Result<Option<Value>, String>;
 
     /// Reports an error of the design at `node`.
     fn report(&mut self, node: &SyntaxNode, message: String);
@@ -123,9 +111,12 @@ pub struct Declared {
     pub typedef: bool,
 }
 
-/// A typedef names its type from its declaration on (IEEE 1800-2017 §6.18).
-pub(in crate::elab) fn typedef_order_error(name: &str) -> String {
-    format!("the type `{name}` is used before the typedef that declares it")
+/// The nearest typedef hides outer names throughout its scope, but its type
+/// is available only after its name (IEEE 1800-2017 §6.18). This includes
+/// references in the type being defined, before the name itself.
+pub(in crate::elab) fn typedef_order_error(name: &str, declared: Loc, at: Loc) -> Option<String> {
+    (declared.unit == at.unit && at.start < declared.start)
+        .then(|| format!("the type `{name}` is used before the typedef that declares it"))
 }
 
 pub(in crate::elab) fn recursive_reference(name: &str) -> String {
@@ -189,6 +180,10 @@ fn from_assign(assign: SyntaxNode, local: bool, header: bool, declared: &ParamTy
     }
 }
 
+pub(in crate::elab) fn reads_typedef(decl: &ast::TypedefDecl) -> bool {
+    !decl.is_forward() && decl.dimensions().next().is_none() && decl.name().is_some()
+}
+
 /// The name a typedef gives its type, as the local type parameter the plan
 /// reads it as (IEEE 1800-2017 §6.18, §6.20.3): in each instance, and in each
 /// generate block, the type is read where the typedef stands, so a bound
@@ -197,7 +192,7 @@ fn from_assign(assign: SyntaxNode, local: bool, header: bool, declared: &ParamTy
 /// declaration, which names a type another declaration completes, and a
 /// typedef with a dimension after its name, an unpacked array type.
 pub fn collect_typedef(decl: &ast::TypedefDecl) -> Option<Declared> {
-    if decl.is_forward() || decl.dimensions().next().is_some() {
+    if !reads_typedef(decl) {
         return None;
     }
     let node = decl.syntax();
@@ -465,7 +460,14 @@ fn named_type(
         return Some(owner.qualified_name(cx, at));
     };
     let name = super::simple_name(name);
-    Some(match cx.lookup_at(&name, &path) {
+    let resolved = match cx.lookup_at(&name, &path) {
+        Ok(value) => value,
+        Err(message) => {
+            cx.report(&path, message);
+            return Some(Value::Error);
+        }
+    };
+    Some(match resolved {
         Some(value @ Value::Type(_)) => value,
         // Its own diagnostic was reported where it stands.
         Some(Value::Error) => Value::Error,

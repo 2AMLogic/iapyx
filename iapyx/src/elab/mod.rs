@@ -169,11 +169,10 @@ enum NonValueName {
     GenerateBlock,
     Instance,
     Genvar,
-    /// A typedef of the scope (IEEE 1800-2017 §6.18). `read` is where its
-    /// name is written when the plan holds the type it names, as a local
-    /// type parameter of the scope; `None` for one known by name alone.
+    /// Keep the location and type of the same declaration together (IEEE
+    /// 1800-2017 §6.18). An unsupported typedef is known by name alone.
     Typedef {
-        read: Option<Loc>,
+        read: Option<(Loc, TypeId)>,
     },
     /// A task or a function of the scope.
     Subroutine(SubroutineId),
@@ -1583,13 +1582,16 @@ impl Elaborator<'_> {
                 continue;
             }
             let param = &scope.params[index];
-            // A typedef names a type and is no object of the design: each
-            // declaration that names it holds the type (IEEE 1800-2017
-            // §6.18), read from the plan where the declaration stands.
+            // Bind the whole scope before reading any use, including the
+            // header. An inner typedef hides an outer name even at a use
+            // that precedes the inner declaration (IEEE 1800-2017 §6.18).
+            let loc = self.name_loc(&param.declared.decl);
             if param.declared.typedef {
+                let (_, ty) = self.constant_object(&param.value, &param.ty, loc);
+                let decl = ast::TypedefDecl::from_syntax(param.declared.decl.clone());
+                self.declare_typedef_name(ctx, &decl, Some(ty));
                 continue;
             }
-            let loc = self.name_loc(&param.declared.decl);
             let default = param.declared.default.as_ref().map(|node| self.loc(node));
             self.declare_parameter(
                 Object {
@@ -2024,15 +2026,17 @@ impl Elaborator<'_> {
             self.duplicate_object(&name, loc, first);
             return None;
         }
-        // A typedef the plan reads shares the names of its scope (IEEE
-        // 1800-2017 §3.13): an object declared after it is declared twice.
-        if let Some(NonValueName::Typedef { read: Some(first) }) = self
+        // Typedefs are lowered before objects in either source order.
+        if let Some(NonValueName::Typedef {
+            read: Some((previous, _)),
+        }) = self
             .non_value_names
             .get(&scope)
             .and_then(|names| names.get(identifier_key(&name)))
             .copied()
         {
-            self.duplicate_object(&name, loc, first);
+            let (later, first) = subroutine::later_of(loc, previous);
+            self.duplicate_object(&name, later, first);
             return None;
         }
         Some(self.builder.add_object(object))
@@ -2272,11 +2276,8 @@ impl Elaborator<'_> {
                 }
             }
             Item::Clocking(decl) => self.declare_clocking_name(ctx, &decl),
-            // The plan reads a typedef of the body of a module or of a
-            // generate block, where this pass stands.
-            Item::Typedef(decl) => {
-                let read = plan::param::collect_typedef(&decl).is_some();
-                self.declare_typedef_name(ctx, &decl, read);
+            Item::Typedef(decl) if !plan::param::reads_typedef(&decl) => {
+                self.declare_typedef_name(ctx, &decl, None);
             }
             _ => {}
         }
@@ -2310,7 +2311,7 @@ impl Elaborator<'_> {
             }
             Item::ExternHeader(_) | Item::Error(_) => {}
             // The plan read the type a typedef names, in each instance.
-            Item::Typedef(decl) if plan::param::collect_typedef(&decl).is_some() => {}
+            Item::Typedef(decl) if plan::param::reads_typedef(&decl) => {}
             _ => self.unread_item(item, loc),
         }
     }

@@ -901,28 +901,17 @@ impl Elaborator<'_> {
             return None;
         }
         let loc = self.loc(node);
-        let (
-            Some(super::LexicalDeclaration::NonValue(super::NonValueName::Typedef {
-                read: Some(declared),
-            })),
-            _,
-        ) = self.visible_declaration(ctx, name, loc)
+        let super::LexicalDeclaration::NonValue(super::NonValueName::Typedef {
+            read: Some(binding),
+        }) = self.visible_declaration(ctx, name, loc).0?
         else {
             return None;
         };
-        if declared.unit == loc.unit && loc.start < declared.start {
-            self.error(
-                Code::Undeclared,
-                loc,
-                super::decl::typedef_order_error(name),
-            );
+        let ty = self.typedef_type(name, binding, loc);
+        if self.design().r#type(ty).is_error() {
             return Some(self.unread_expr(loc));
         }
-        // The plan reported a type it does not read, where the typedef stands.
-        let kind = match self.typedef_type(ctx, name, loc) {
-            Some(ty) => ExprKind::Const(Const::Type(ty)),
-            None => ExprKind::Unsupported,
-        };
+        let kind = ExprKind::Const(Const::Type(ty));
         Some(self.builder.add_expr(Expr { kind, loc }))
     }
 

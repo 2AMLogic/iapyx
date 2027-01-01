@@ -294,10 +294,14 @@ impl Elaborator<'_> {
         self.deferring = Some(Vec::new());
         let declared = self.declare_subroutine_declaration(ctx, node);
         let held = self.deferring.take().expect("deferring");
-        let (twice, waiting): (Vec<_>, Vec<_>) = held
-            .into_iter()
-            .partition(|diagnostic| diagnostic.code == Code::Duplicate);
-        for diagnostic in twice {
+        // Declaration order, like a duplicate name, is independent of
+        // whether a call reaches this subroutine.
+        let (immediate, waiting): (Vec<_>, Vec<_>) = held.into_iter().partition(|diagnostic| {
+            diagnostic.code == Code::Duplicate
+                || (diagnostic.code == Code::Undeclared
+                    && diagnostic.section == Some(Section::AggregateTypes))
+        });
+        for diagnostic in immediate {
             self.report(diagnostic);
         }
         match declared {
@@ -533,7 +537,7 @@ impl Elaborator<'_> {
             Some(NonValueName::Block(_)) => return None,
             // A typedef the plan reads says where its name is written.
             Some(NonValueName::Typedef {
-                read: Some(previous),
+                read: Some((previous, _)),
             }) => {
                 let (later, first) = later_of(loc, *previous);
                 self.duplicate_object(&name, later, first);
@@ -1512,7 +1516,7 @@ impl Elaborator<'_> {
                     declarations.extend(self.take_diagnostics_from(held));
                 }
                 TYPEDEF_DECL => {
-                    self.declare_typedef_name(ctx, &ast::TypedefDecl::from_syntax(decl), false);
+                    self.declare_typedef_name(ctx, &ast::TypedefDecl::from_syntax(decl), None);
                     self.unsupported(
                         Section::AggregateTypes,
                         loc,

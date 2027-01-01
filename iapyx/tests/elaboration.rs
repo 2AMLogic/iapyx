@@ -31249,8 +31249,8 @@ fn a_generate_block_label_shares_the_declaration_namespace_of_its_scope() {
 /// module or of the generate block around it encloses: a typedef, a genvar,
 /// an instance, a generate block or a function of the enclosing scope whose
 /// name the label spells is hidden there and is not declared twice, and the
-/// block is a scope of the subroutine under its label. A label that spells a name of the scope the
-/// block itself is declared in is declared twice, at the label with a note
+/// block is a scope of the subroutine under its label. A label that repeats
+/// a name in its own scope is reported at the label with a note
 /// at the first declaration: a genvar beside a process of the module or of
 /// a generate block, the genvar of a generate loop, a formal argument or a
 /// variable of the function, and the label of a sibling block. What the
@@ -52859,6 +52859,8 @@ fn a_typedef_is_reported_where_it_is_named_too_early_or_as_a_parameter() {
         ("localparam t P = 1; typedef logic [3:0] t;", 24),
         ("t x; typedef logic [3:0] t;", 13),
         ("int x; initial x = t'(3); typedef logic [3:0] t;", 32),
+        ("localparam int C = t'(3); typedef logic [3:0] t;", 32),
+        ("logic [$bits(t)-1:0] x; typedef logic [3:0] t;", 26),
         ("int x; initial x = $bits(t); typedef logic [3:0] t;", 38),
         ("localparam int B = $bits(t); typedef logic [3:0] t;", 38),
         ("localparam type U = t; typedef logic [3:0] t;", 33),
@@ -52887,6 +52889,84 @@ fn a_typedef_is_reported_where_it_is_named_too_early_or_as_a_parameter() {
             "{instantiation}"
         );
     }
+}
+
+/// The nearest declaration determines both the type and where it becomes
+/// usable (IEEE 1800-2017 §6.18). An outer type cannot make an early use
+/// of the inner one valid, even during constant evaluation.
+#[test]
+fn a_later_typedef_hides_an_outer_type_without_giving_its_type_to_earlier_uses() {
+    for outer in ["typedef logic [3:0] t;", "localparam type t = logic [3:0];"] {
+        for body in [
+            "@t x; typedef logic [7:0] t; t y;",
+            "wire @t w; typedef logic [7:0] t;",
+            "@t m [0:1]; typedef logic [7:0] t;",
+            "localparam @t P = -1; typedef logic [7:0] t;",
+            "localparam type U = @t; typedef logic [7:0] t; U x;",
+            "localparam int C = @t'(255); typedef logic [7:0] t;",
+            "localparam int W = $bits(x); @t x; typedef logic [7:0] t;",
+            "if (1) begin : nested @t x; end typedef logic [7:0] t;",
+            "localparam logic [7:0] A[1:0] = '{@t: '1}; typedef logic [7:0] t;",
+            "logic [$bits(@t)-1:0] x; typedef logic [7:0] t;",
+            "int x; initial x = @t'(255); typedef logic [7:0] t;",
+            "int x; initial x = $bits(@t); typedef logic [7:0] t;",
+            "typedef @t t;",
+            "typedef logic [$bits(@t)*2-1:0] t;",
+            "typedef logic [@t'(1):0] t;",
+        ] {
+            let text = format!("module top; {outer} if (1) begin : g {body} end endmodule");
+            let (program, at, _) = unmarked(&text, "top.sv");
+            let found = systemverilog(&program);
+            assert_eq!(
+                errors_of(&found),
+                [format!(
+                    "{at}: the type `t` is used before the typedef that declares it"
+                )],
+                "{program}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_typedef_named_in_a_function_declaration_is_checked_once_even_without_a_call() {
+    for calls in ["", "localparam int P = f(); initial $display(\"%d\", f());"] {
+        let (program, at, _) = unmarked(
+            &format!(
+                "module top; function automatic int f(); @t x; return 1; endfunction \
+                 typedef logic [3:0] t; {calls} endmodule"
+            ),
+            "top.sv",
+        );
+        assert_eq!(
+            errors_of(&systemverilog(&program)),
+            [format!(
+                "{at}: the type `t` is used before the typedef that declares it"
+            )],
+            "{program}"
+        );
+    }
+}
+
+#[test]
+fn an_early_typedef_use_cannot_select_a_generate_branch() {
+    let found = systemverilog(concat!(
+        "module top; typedef logic [3:0] t; if (1) begin : g\n",
+        "  localparam int C = t'(255);\n",
+        "  logic [$bits(t)-1:0] x;\n",
+        "  typedef logic [7:0] t;\n",
+        "  if (C == 255) begin : bad end\n",
+        "end endmodule\n",
+    ));
+    let early = "the type `t` is used before the typedef that declares it";
+    assert_eq!(
+        errors_of(&found),
+        [
+            format!("top.sv:2:22: {early}"),
+            format!("top.sv:3:16: {early}")
+        ]
+    );
+    assert!(found.design.find("top.g.bad").is_none());
 }
 
 /// The typedefs elaboration does not read yet are each reported as not

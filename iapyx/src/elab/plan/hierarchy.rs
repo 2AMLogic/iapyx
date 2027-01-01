@@ -791,16 +791,8 @@ impl Expressions for Context<'_> {
         self.record(read)
     }
 
-    /// The value a parameter or a loop index of this scope denotes, when the
-    /// name is one. Reports nothing, so a name that is not one may still be
-    /// read another way: as the data type a type parameter names (IEEE 1800
-    /// §6.20.3), or as the size of a size cast (§6.24.1).
-    fn lookup(&mut self, name: &str) -> Option<Value> {
-        const_fn::lookup(self, name)
-    }
-
-    fn lookup_at(&mut self, name: &str, at: &SyntaxNode) -> Option<Value> {
-        const_fn::lookup_at(self, name, Some(at))
+    fn lookup_at(&mut self, name: &str, at: &SyntaxNode) -> Result<Option<Value>, String> {
+        const_fn::lookup_at(self, name, at)
     }
 
     fn report(&mut self, node: &SyntaxNode, message: String) {
@@ -1000,24 +992,6 @@ impl Builder {
         (result, std::mem::replace(&mut self.reads, outer))
     }
 
-    /// A typedef names its type from its declaration on (IEEE 1800-2017
-    /// §6.18): a name of it written before the typedef is reported where it
-    /// stands. The two stand in one text: a name reaches a typedef through
-    /// the generate blocks of the definition that declares it, and no
-    /// further. The type is read all the same, so that the one error is
-    /// reported.
-    fn check_typedef_order(&mut self, scope: ScopeId, index: usize, at: Option<&SyntaxNode>) {
-        let declared = &self.scopes[scope].params[index].declared;
-        let Some(at) = at.filter(|_| declared.typedef) else {
-            return;
-        };
-        if at.text_range().start < declared.decl.text_range().start {
-            let message = param::typedef_order_error(&declared.name);
-            let at = at.clone();
-            self.report(&at, self.file(scope), message);
-        }
-    }
-
     fn resolve(
         &mut self,
         design: &super::Plan,
@@ -1025,7 +999,6 @@ impl Builder {
         index: usize,
         at: Option<&SyntaxNode>,
     ) {
-        self.check_typedef_order(scope, index, at);
         if self.scopes[scope].params[index].resolved.is_none() {
             let (_, reads) = self.collect_reads(|builder| {
                 if builder.applying {

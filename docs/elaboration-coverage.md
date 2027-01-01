@@ -366,8 +366,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - A `typedef` of the body of a module or of a generate block is read (IEEE 1800-2017 §6.18, #178) where it writes a type a type parameter takes: a vector with its packed dimensions, an integer atom type, a real type or `string`, or the name of a type parameter or of another typedef. It is read once in each instance and once in each generate block, where its declaration stands, so a bound that names a parameter or a genvar follows the instance and the iteration, and a typedef of a generate block hides one of the same name around it.
 - The type a typedef names is the type of a parameter, a variable, a net, a port declared in the body, the result and an argument of a function or a task, the target of a cast, the operand of `$bits` and the value of a type parameter, in its declaration and in the override of an instance.
 - A typedef holds no object of the design and is no parameter: an override of an instance or a defparam that names it names no parameter of the module. Its name is a name of its scope (§3.13), so a second declaration of it, as a typedef, a parameter, a variable, a genvar, an instance, a generate block, a block or a subroutine, is reported at the later of the two.
-- A typedef named before its declaration is reported where the name stands: in a declaration, a cast of a process or of a continuous assignment, a type parameter, an override, another typedef, and the operand of `$bits` in a process or in the value of a parameter, where Icarus Verilog reads the type. [Reference result](elaboration-coverage/disagreements/178-a-typedef-named-by-a-data-query-before-its-declaration.md).
-- Three places still read a typedef written after them, and are not reported: a cast in the constant expression of a parameter (`localparam int C = t'(3);`), `$bits(t)` in the range of a declaration of the module, and a declaration of the body of a function written before the typedef.
+- A use before the typedef is an error at the type name (IEEE 1800-2017 §6.18). This includes declarations in functions, parameter types and initializers, overrides, casts, assignment pattern keys, and [`$bits` in expressions and ranges](elaboration-coverage/disagreements/178-a-typedef-named-by-a-data-query-before-its-declaration.md).
+- A generate block's typedef hides an outer type of the same name throughout the block. Elaboration follows Verilator in rejecting an early reference, including one in the inner typedef itself. [Icarus Verilog uses the outer type](elaboration-coverage/disagreements/178-a-typedef-hidden-by-a-later-typedef.md).
 - Not read, and reported where it is written: a forward typedef; a typedef with a dimension after its name, an unpacked array type; a typedef of a `struct`, a `union`, an `enum`, a class or `chandle`; a typedef of a named type with a range after it or through a scope, `typedef nib_t [1:0] two_t;`; a range or a signing after a type named by an identifier in a declaration, `nib_t [1:0] x;`; and a typedef of the compilation unit, of a package, of a block, and of a task or a function whose body is lowered.
 
 **Tests**
@@ -378,7 +378,11 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_typedef_of_a_generate_block_is_read_in_each_block_and_hides_the_one_around_it`
 - `tests/elaboration.rs::a_name_a_typedef_declares_twice_is_reported_at_the_later_declaration`
 - `tests/elaboration.rs::a_typedef_is_reported_where_it_is_named_too_early_or_as_a_parameter`
+- `tests/elaboration.rs::a_later_typedef_hides_an_outer_type_without_giving_its_type_to_earlier_uses`
+- `tests/elaboration.rs::a_typedef_named_in_a_function_declaration_is_checked_once_even_without_a_call`
+- `tests/elaboration.rs::an_early_typedef_use_cannot_select_a_generate_branch`
 - `tests/elaboration.rs::a_typedef_elaboration_does_not_read_is_reported_in_its_own_words`
+- `tests/elaboration_differential/typedefs_of_a_module_and_a_generate_block.rs::a_later_typedef_in_a_generate_block_hides_the_outer_type`
 - `tests/elaboration_differential/typedefs_of_a_module_and_a_generate_block.rs::a_typedef_of_a_module_is_the_type_of_what_the_module_declares_with_it`
 - `tests/elaboration_differential/typedefs_of_a_module_and_a_generate_block.rs::a_typedef_of_a_generate_block_is_a_type_of_each_block`
 - `tests/elaboration_differential/typedefs_of_a_module_and_a_generate_block.rs::a_typedef_and_a_type_parameter_name_each_other`

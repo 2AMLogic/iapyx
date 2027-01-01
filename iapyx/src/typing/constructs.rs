@@ -1330,13 +1330,7 @@ impl Evaluator<'_> {
         let mut keyed = match self.keyed_entries(pattern, target, items, count, want, |this, key, named| {
             // A name that names a type here is a type key; every other key
             // is an index.
-            if let Some(Binding::Type(ty)) =
-                member_key(key).and_then(|name| this.scope.lookup(&[name]))
-            {
-                return Ok(ResolvedKey::Type(ty));
-            }
-            // A type name followed by dimensions is a type key too.
-            match this.selected_type_key(key) {
+            match this.named_type_key(key) {
                 Ok(Some(ty)) => return Ok(ResolvedKey::Type(ty)),
                 Ok(None) => {}
                 Err(reported) => return Err(reported),
@@ -1766,13 +1760,7 @@ impl Evaluator<'_> {
                 }
                 return Ok(ResolvedKey::Slot(index, &record.members[index].ty));
             }
-            if let Some(Binding::Type(ty)) =
-                member_key(key).and_then(|name| this.scope.lookup(&[name]))
-            {
-                return Ok(ResolvedKey::Type(ty));
-            }
-            // A type name followed by dimensions is a type key too.
-            match this.selected_type_key(key) {
+            match this.named_type_key(key) {
                 Ok(Some(ty)) => Ok(ResolvedKey::Type(ty)),
                 Ok(None) => Err(this.error(
                     key.text_range(),
@@ -1934,19 +1922,27 @@ impl Evaluator<'_> {
         Ok(keyed)
     }
 
-    /// The data type a key of an assignment pattern names when the key is a
-    /// type identifier followed by dimensions, `T[1:0]`: the data type that
-    /// `type ( T[1:0] )` names (IEEE 1800-2017 §10.9.2, §6.23), which a
-    /// slot takes by §6.22.1. `None` when the key is not of that form. A
-    /// select that is no constant range is an error at the select, and
-    /// `Err` is what was reported.
-    fn selected_type_key(&mut self, key: &SyntaxNode) -> Result<Option<DataType>, Evaluated> {
-        let Some((name, path)) = selected_name(key) else {
+    /// A type key of an assignment pattern (§10.9.2), with or without
+    /// packed dimensions. As in a cast, an identifier can also be a value.
+    fn named_type_key(&mut self, key: &SyntaxNode) -> Result<Option<DataType>, Evaluated> {
+        let Unwrapped::Node(inner) = Self::unwrap(key) else {
             return Ok(None);
         };
-        let Some(Binding::Type(ty)) = self.scope.lookup(&[name]) else {
+        let Some(path) = ast::PathExpr::cast(inner) else {
             return Ok(None);
         };
+        let node = path.syntax();
+        if node.child_nodes(SyntaxKind::PATH_NAME).count() != 1 {
+            return Ok(None);
+        }
+        let ty = match self.type_binding(node) {
+            Ok(Some(Binding::Type(ty))) => ty,
+            Ok(_) => return Ok(None),
+            Err(message) => return Err(self.error(node.text_range(), message)),
+        };
+        if path.selects().next().is_none() {
+            return Ok(Some(ty));
+        }
         let ty = self.referenced_named_type(ty, &path);
         if ty == DataType::Error {
             return Err(Self::poison());
@@ -2937,22 +2933,6 @@ pub(super) fn member_key(key: &SyntaxNode) -> Option<&str> {
         return None;
     }
     Some(key.text_at(name.first_token()?.text_range()))
-}
-
-/// The one name a key of an assignment pattern is written as when it is
-/// that name followed by a select, `T[1:0]`, and the path the key is.
-fn selected_name(key: &SyntaxNode) -> Option<(&str, ast::PathExpr)> {
-    let Unwrapped::Node(inner) = Evaluator::unwrap(key) else {
-        return None;
-    };
-    let path = ast::PathExpr::cast(inner)?;
-    let syntax = path.syntax();
-    let name = syntax.child_node(SyntaxKind::PATH_NAME)?;
-    if syntax.child_nodes(SyntaxKind::PATH_NAME).nth(1).is_some() || path.selects().next().is_none()
-    {
-        return None;
-    }
-    Some((key.text_at(name.first_token()?.text_range()), path))
 }
 
 /// Whether an array element takes a `default` by assignment conversion

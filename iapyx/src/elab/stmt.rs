@@ -687,7 +687,7 @@ impl Elaborator<'_> {
             EVENT_DECL => self.declare_event(ctx, None, &decl, self.automatic_scope(ctx)),
             PARAM_DECL => self.declare_block_parameters(ctx, &decl),
             TYPEDEF_DECL => {
-                self.declare_typedef_name(ctx, &ast::TypedefDecl::from_syntax(decl), false);
+                self.declare_typedef_name(ctx, &ast::TypedefDecl::from_syntax(decl), None);
                 self.unsupported(Section::AggregateTypes, loc, "a typedef in a block");
             }
             IMPORT_DECL => {

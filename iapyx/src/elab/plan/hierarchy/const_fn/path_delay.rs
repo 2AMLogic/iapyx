@@ -5,7 +5,7 @@
 
 use super::{
     binding, definition, in_width, loc, read, type_read, written_dimension, written_type,
-    Evaluation, ExpressionResult, Scopes,
+    ExpressionResult, Scopes,
 };
 use crate::design::{Code, Diagnostic, Section};
 use crate::elab::plan::param::{self, Expressions, Read};
@@ -196,8 +196,8 @@ impl Expressions for Initializer<'_, '_> {
         self.record(in_width(self.scopes, self.id, node, width))
     }
 
-    fn lookup(&mut self, name: &str) -> Option<Value> {
-        self.scopes.resolve(self.id, name, &Evaluation::default())
+    fn lookup_at(&mut self, name: &str, at: &SyntaxNode) -> Result<Option<Value>, String> {
+        self.scopes.resolve(self.id, name, at)
     }
 
     fn report(&mut self, node: &SyntaxNode, message: String) {

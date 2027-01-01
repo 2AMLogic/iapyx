@@ -283,6 +283,21 @@ fn a_typedef_is_declared_before_the_type_is_named() {
                 before,
             ),
             (
+                "module top; localparam int C = t'(3); typedef logic [3:0] t; endmodule\n",
+                "t'(3)",
+                message,
+                "Unable to bind parameter `t'",
+                before,
+            ),
+            (
+                "module top; function automatic int f(); t x; return 1; endfunction \
+                 typedef logic [3:0] t; localparam int P = f(); endmodule\n",
+                "t x",
+                message,
+                "syntax error",
+                before,
+            ),
+            (
                 "module top; logic [3:0] a, y; assign y = t'(a); typedef logic [3:0] t; endmodule\n",
                 "t'(a)",
                 message,
@@ -292,7 +307,7 @@ fn a_typedef_is_declared_before_the_type_is_named() {
             (
                 "module leaf (input t a); typedef logic [3:0] t; endmodule\n\
                  module top; logic [3:0] a; leaf u (a); endmodule\n",
-                "input t a",
+                "t a",
                 message,
                 "syntax error",
                 before,
@@ -461,6 +476,14 @@ fn a_typedef_name_is_no_value_of_an_expression() {
                 icarus,
                 verilator,
             ),
+            (
+                "module leaf #(parameter P = 0) (); endmodule\n\
+                 module top; typedef int t; leaf #(.P(t)) u(); endmodule\n",
+                "t)) u",
+                message,
+                icarus,
+                "Can't convert defparam value to constant",
+            ),
         ],
     );
 }
@@ -480,10 +503,11 @@ fn a_typedef_named_by_a_data_query_before_its_declaration_is_refused_as_verilato
     for program in [
         "module top; int x; initial x = $bits(t); typedef logic [3:0] t; endmodule\n",
         "module top; localparam int B = $bits(t); typedef logic [3:0] t; endmodule\n",
+        "module top; logic [$bits(t)-1:0] x; typedef logic [3:0] t; endmodule\n",
     ] {
         assert_eq!(
             errors_without_notes(program, Language::SystemVerilog).unwrap(),
-            [(place(program, "t); typedef"), message.to_owned())],
+            [(place(program, "t)"), message.to_owned())],
             "{program}"
         );
         fs::write(&path, program).unwrap();
@@ -499,6 +523,68 @@ fn a_typedef_named_by_a_data_query_before_its_declaration_is_refused_as_verilato
             } else {
                 assert!(
                     !accepted && stderr.contains("before declaration"),
+                    "{version}: {program}: {stderr}"
+                );
+            }
+        }
+    }
+}
+
+/// In a generate block Icarus reads the outer type up to the inner
+/// declaration. Verilator and elaboration diagnose the early reference
+/// (IEEE 1800-2017 §6.18), even in the type of the typedef itself.
+#[test]
+fn a_later_typedef_in_a_generate_block_hides_the_outer_type() {
+    let work = Scratch::new("iapyx-elab", "a-later-typedef");
+    let path = work.path().join("top.sv");
+    let references = references();
+    let inner = "typedef logic [7:0] t;";
+    let block = "if (1)";
+    let cases = [
+        (block, "@t x;", "$bits(x)", inner, "4 8"),
+        (block, "wire @t w;", "$bits(w)", inner, "4 8"),
+        (block, "@t m [0:1];", "$bits(m)", inner, "8 8"),
+        (block, "localparam @t P = -1;", "P", inner, "15 8"),
+        (block, "localparam int C = @t'(255);", "C", inner, "15 8"),
+        (block, "logic [$bits(@t)-1:0] x;", "$bits(x)", inner, "4 8"),
+        (block, "typedef @t t;", "$bits(t)", "", "4 4"),
+        (block, "typedef logic [$bits(@t)*2-1:0] t;", "$bits(t)", "", "8 8"),
+        (
+            "for (genvar i = 0; i < 2; i++)",
+            "@t x;",
+            "$bits(x)",
+            "typedef logic signed [i+8:0] t;",
+            "4 10\n4 9",
+        ),
+    ];
+    for (index, (generate, before, query, after, expected)) in cases.iter().enumerate() {
+        let marked = format!(
+            "module top; typedef logic [3:0] t; {generate} begin : g\n\
+             {before} {after} t y; initial $display(\"%0d %0d\", {query}, $bits(y));\n\
+             end endmodule\n"
+        );
+        let program = marked.replace('@', "");
+        let at = line_column(&program, marked.find('@').unwrap());
+        let early = "the type `t` is used before the typedef that declares it";
+        assert_eq!(
+            errors_without_notes(&program, Language::SystemVerilog).unwrap(),
+            [(at, early.to_owned())],
+            "{program}"
+        );
+        fs::write(&path, &program).unwrap();
+        for (simulator, _, version) in &references {
+            if *simulator == "iverilog" {
+                let output = run_iverilog(&path, work.path(), index).unwrap();
+                assert_eq!(lines(&output).join("\n"), *expected, "{version}: {program}");
+            } else {
+                let (accepted, stderr) = reference_stderr(
+                    simulator,
+                    &reference_flags(simulator, Language::SystemVerilog),
+                    &path,
+                    &work.path().join("top.vvp"),
+                );
+                assert!(
+                    !accepted && stderr.contains("Reference to 't' before declaration"),
                     "{version}: {program}: {stderr}"
                 );
             }
