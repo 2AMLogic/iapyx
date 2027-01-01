@@ -4656,11 +4656,14 @@ fn element(value: &Value, index: usize) -> &Value {
 /// IEEE 1800-2017 §11.4.11 reads both arms of a conditional under an
 /// ambiguous condition, `x` or `z`, and compares them for logical equality
 /// (§11.4.5). Two arms of one unpacked type that agree give their common
-/// value; two that differ give what Table 7-1 gives an aggregate, its default
-/// members and elements (Table 6-7): `x` in a four-state part, 0 in a
-/// two-state one, 0.0 in a real, the empty string and the first name of an
-/// enumeration. An arm with an unknown bit compares unknown, which is not
-/// equal, so two arms of one value that holds one give the default.
+/// value. Two arrays of one length that differ are combined element by
+/// element: one that agrees with the element at its position is kept, and
+/// one that does not takes what Table 7-1 gives its type. Two structs that
+/// differ give what Table 7-1 gives the struct, the default of each member:
+/// `x` in a four-state part, 0 in a two-state one, 0.0 in a real, the empty
+/// string and the first name of an enumeration. A part with an unknown bit
+/// compares unknown, which is not equal, so two arms of one value that holds
+/// one differ, and the element that holds it takes its default.
 /// Verilator 5.054 takes the false arm for each ambiguous condition instead,
 /// and Icarus Verilog 13.0 reads no array as an operand of `?:`;
 /// `docs/typing-coverage.md` records the disagreement.
@@ -4703,8 +4706,11 @@ fn an_ambiguous_condition_with_unpacked_branches_gives_the_common_value_or_the_d
         assert_eq!(read("E : D"), ints(0, 0), "{condition}");
         let same = read("M : M");
         assert_eq!(element(&same, 1), &ints(3, 4), "{condition}");
+        // The element of a matrix is a row (§7.4.5): the one that agrees is
+        // kept, and the one that differs takes its default whole, the element
+        // of it that agrees too.
         let other = read("M : N");
-        assert_eq!(element(&other, 0), &ints(0, 0), "{condition}");
+        assert_eq!(element(&other, 0), &ints(1, 2), "{condition}");
         assert_eq!(element(&other, 1), &ints(0, 0), "{condition}");
         assert_eq!(
             read("S : S"),
@@ -4736,7 +4742,8 @@ fn an_ambiguous_condition_with_unpacked_branches_gives_the_common_value_or_the_d
         assert_eq!(members[4], ints(0, 0), "{condition}");
         assert_eq!(members[5], eval_sv(&scope, "ea"), "{condition}");
         // An unknown bit is not equal to itself under `==`, so two arms of
-        // one value that holds one give the default.
+        // one value that holds one differ: the element that holds it takes
+        // the default of its type, `x`, and the known one beside it is kept.
         let bits = |a: u8, b: u8| {
             Value::Array(vec![
                 Value::int(i128::from(a), 1, Sign::Unsigned),
@@ -4744,12 +4751,13 @@ fn an_ambiguous_condition_with_unpacked_branches_gives_the_common_value_or_the_d
             ])
         };
         assert_eq!(read("L : L"), bits(1, 0), "{condition}");
-        let unknown = read("U : U");
-        assert!(
-            [0, 1]
-                .into_iter()
-                .all(|index| element(&unknown, index).is_unknown()),
-            "{condition}: {unknown:?}"
+        assert_eq!(
+            read("U : U"),
+            Value::Array(vec![
+                Value::unknown(1, Sign::Unsigned),
+                Value::int(0, 1, Sign::Unsigned),
+            ]),
+            "{condition}"
         );
         // The conditional has the type of its arms where no value is read.
         assert_eq!(typed_sv(&scope, &format!("{condition} ? D : E")), ty("D"));
@@ -4763,8 +4771,142 @@ fn an_ambiguous_condition_with_unpacked_branches_gives_the_common_value_or_the_d
     assert_eq!(eval_sv(&scope, "CQ.s"), Value::string(""));
     assert_eq!(eval_sv(&scope, "CQ.m[0]").to_i128(), Some(0));
     assert_eq!(eval_sv(&scope, "CU[0]"), Value::unknown(1, Sign::Unsigned));
+    assert_eq!(eval_sv(&scope, "CU[1]"), Value::int(0, 1, Sign::Unsigned));
     assert_eq!(typed_sv(&scope, "runtime_pick ? D : E"), ty("D"));
     assert_eq!(ty("V"), ty("D"));
+}
+
+/// IEEE 1800-2017 §11.4.11 combines two arrays that differ under an
+/// ambiguous condition element by element, where neither is associative and
+/// both hold the same number of elements: an element that matches the one at
+/// its position is returned, and one that does not gives what Table 7-1
+/// gives the type of the element. So `'{1, 2}` and `'{1, 4}` give `'{1, 0}`,
+/// where the default of the whole array, `'{0, 0}`, was given before. A
+/// known condition reads the arm it selects.
+///
+/// The elements correspond by position, whatever bounds each array was
+/// declared with (§6.22.2). The element is what one index reads (§7.4.5): a
+/// vector that differs in one bit is defaulted whole, the bits that agree
+/// too, and so is a struct that differs in one member.
+#[test]
+fn an_ambiguous_condition_combines_arrays_of_one_length_element_by_element() {
+    let scope = scope_of_sv(
+        "typedef struct { int a; byte b; } s_t; \
+         localparam int D[2] = '{1, 2}, E[2] = '{1, 4}, G[2] = '{3, 2}, H[2] = '{3, 4}; \
+         localparam logic [3:0] A[2:1] = '{4'hc, 4'ha}; localparam logic [3:0] B[-1:0] = '{4'hd, 4'ha}; \
+         localparam logic [3:0] W[2] = '{4'b1x00, 4'ha}; \
+         localparam s_t SA[2] = '{'{1, 2}, '{3, 4}}, SB[2] = '{'{1, 2}, '{3, 5}}; \
+         localparam real RA[2] = '{1.5, 2.5}, RB[2] = '{1.5, 3.5}; \
+         localparam string TA[2] = '{\"ab\", \"cd\"}, TB[2] = '{\"ab\", \"ce\"}; \
+         localparam logic X = 1'bx, Z = 1'bz; localparam logic [1:0] X2 = 2'bx0; \
+         localparam int CX[2] = X ? D : E, CZ[2] = Z ? E : D;",
+    );
+    let ints = |a: i128, b: i128| {
+        Value::Array(vec![
+            Value::int(a, 32, Sign::Signed),
+            Value::int(b, 32, Sign::Signed),
+        ])
+    };
+    let record = |a: i128, b: i128| {
+        Value::Struct(vec![
+            Value::int(a, 32, Sign::Signed),
+            Value::int(b, 8, Sign::Signed),
+        ])
+    };
+    let nibbles = Value::Array(vec![
+        Value::unknown(4, Sign::Unsigned),
+        Value::int(0xa, 4, Sign::Unsigned),
+    ]);
+    assert_eq!(eval_sv(&scope, "1 ? D : E"), ints(1, 2));
+    assert_eq!(eval_sv(&scope, "0 ? D : E"), ints(1, 4));
+    for condition in ["X", "Z", "X2", "1'bx", "1'bz"] {
+        let read = |arms: &str| eval_sv(&scope, &format!("{condition} ? {arms}"));
+        // The element that agrees is kept, in either position and whichever
+        // arm is written first; the other takes the default of an `int`.
+        assert_eq!(read("D : E"), ints(1, 0), "{condition}");
+        assert_eq!(read("E : D"), ints(1, 0), "{condition}");
+        assert_eq!(read("D : G"), ints(0, 2), "{condition}");
+        assert_eq!(read("D : H"), ints(0, 0), "{condition}");
+        // `A[2]` stands beside `B[-1]` and `A[1]` beside `B[0]`. The vectors
+        // `4'hc` and `4'hd` differ in one bit and give `4'hx`, not `4'b110x`.
+        assert_eq!(read("A : B"), nibbles, "{condition}");
+        assert_eq!(read("B : A"), nibbles, "{condition}");
+        // An element with an unknown bit is not equal to itself.
+        assert_eq!(read("W : W"), nibbles, "{condition}");
+        // Each element takes the default of its own type.
+        assert_eq!(
+            read("SA : SB"),
+            Value::Array(vec![record(1, 2), record(0, 0)]),
+            "{condition}"
+        );
+        assert_eq!(
+            read("RA : RB"),
+            Value::Array(vec![Value::Real(1.5), Value::Real(0.0)]),
+            "{condition}"
+        );
+        assert_eq!(
+            read("TA : TB"),
+            Value::Array(vec![Value::string("ab"), Value::string("")]),
+            "{condition}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "CX"), ints(1, 0));
+    assert_eq!(eval_sv(&scope, "CZ"), ints(1, 0));
+}
+
+/// The same rule in a constant function, for the function of #1492: a
+/// fixed-size array, and a dynamic array and a queue, which keep their two
+/// elements when the arms hold as many. Two variable-size arms of different
+/// lengths give what Table 7-1 gives the type, an array of no element.
+#[test]
+fn an_ambiguous_condition_combines_the_arrays_of_a_constant_function_element_by_element() {
+    let scope = scope_of_sv(
+        "function automatic int f(); int d[2] = '{1, 2}; int e[2] = '{1, 4}; int g[2]; \
+         g = 1'bx ? d : e; return g[0] * 10 + g[1]; endfunction \
+         function automatic int high(); int d[2] = '{1, 2}; int e[2] = '{1, 4}; int g[2]; \
+         g = 1'bz ? d : e; return g[0] * 10 + g[1]; endfunction \
+         function automatic int fixed(input logic c); int d[2] = '{1, 2}; int e[2] = '{1, 4}; int g[2]; \
+         g = c ? d : e; return g[0] * 10 + g[1]; endfunction \
+         function automatic int dynamic(input logic c, input int first, input int count); \
+         int d[] = '{1, 2}; int e[]; int g[]; \
+         if (count == 2) e = '{first, 4}; else e = '{first}; \
+         g = c ? d : e; if (g.size() != 2) return g.size(); \
+         return 200 + g[0] * 10 + g[1]; endfunction \
+         function automatic int queued(input logic c, input int first, input int count); \
+         int q[$]; int r[$]; int s[$]; q.push_back(1); q.push_back(2); \
+         r.push_back(first); if (count == 2) r.push_back(4); \
+         s = c ? q : r; if (s.size() != 2) return s.size(); \
+         return 200 + s[0] * 10 + s[1]; endfunction \
+         localparam int P = f(), HIGH = high();",
+    );
+    for (call, value) in [
+        ("P", 10),
+        ("HIGH", 10),
+        ("fixed(1'bx)", 10),
+        ("fixed(1'bz)", 10),
+        ("fixed(1'b1)", 12),
+        ("fixed(1'b0)", 14),
+        // Two elements are kept: the one that agrees, and the default of the
+        // one that does not.
+        ("dynamic(1'bx, 1, 2)", 210),
+        ("dynamic(1'bz, 1, 2)", 210),
+        ("dynamic(1'bx, 3, 2)", 200),
+        ("dynamic(1'bx, 1, 1)", 0),
+        ("dynamic(1'bz, 1, 1)", 0),
+        ("dynamic(1'b1, 1, 2)", 212),
+        ("dynamic(1'b0, 1, 2)", 214),
+        ("dynamic(1'b0, 1, 1)", 1),
+        ("queued(1'bx, 1, 2)", 210),
+        ("queued(1'bz, 1, 2)", 210),
+        ("queued(1'bx, 3, 2)", 200),
+        ("queued(1'bx, 1, 1)", 0),
+        ("queued(1'bz, 1, 1)", 0),
+        ("queued(1'b1, 1, 2)", 212),
+        ("queued(1'b0, 1, 2)", 214),
+        ("queued(1'b0, 1, 1)", 1),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(value), "{call}");
+    }
 }
 
 /// The same rule in a constant function: a local of an unpacked type takes
@@ -4829,12 +4971,25 @@ fn an_ambiguous_condition_with_unpacked_branches_reads_both_arms() {
          function automatic int same_pops(); int idx[$]; int a[2][2] = '{'{5, 6}, '{7, 8}}; int f[2]; \
          idx.push_back(0); idx.push_back(0); \
          f = 1'bx ? a[idx.pop_front()] : a[idx.pop_front()]; return idx.size() * 100 + f[0] * 10 + f[1]; endfunction \
+         function automatic int part_pops(input logic c); int idx[$]; int a[2][2] = '{'{5, 6}, '{5, 8}}; \
+         int f[2]; idx.push_back(0); idx.push_back(1); \
+         f = c ? a[idx.pop_front()] : a[idx.pop_front()]; return idx.size() * 100 + f[0] * 10 + f[1]; endfunction \
          localparam int AMBIGUOUS = pops(1'bx), KNOWN = pops(1'b1), BOTH = same_pops(); \
          localparam int D[2] = '{5, 6}; localparam logic X = 1'bx; int RT[2]; logic runtime_pick;",
     );
     assert_eq!(eval_sv(&scope, "AMBIGUOUS").to_i128(), Some(0));
     assert_eq!(eval_sv(&scope, "KNOWN").to_i128(), Some(156));
     assert_eq!(eval_sv(&scope, "BOTH").to_i128(), Some(56));
+    // Each arm pops once and the rows are combined: the first element, which
+    // agrees, is kept. A known condition pops once, for the arm it selects.
+    for (call, value) in [
+        ("part_pops(1'bx)", 50),
+        ("part_pops(1'bz)", 50),
+        ("part_pops(1'b1)", 156),
+        ("part_pops(1'b0)", 156),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(value), "{call}");
+    }
     let mut diagnostics = Diagnostics::new();
     assert_eq!(
         eval_sv_diags(&scope, "1 ? D : RT", &mut diagnostics),
@@ -12285,74 +12440,569 @@ fn a_pattern_for_neither_an_array_nor_a_structure_is_an_error() {
     }
 }
 
-/// The other forms of assignment pattern are not read yet: a pattern for a
-/// union, and a pattern with no type from its context. Each is reported as
-/// unsupported where it is written.
+/// The words of an assignment pattern that nothing gives a type.
+const UNTYPED_PATTERN: &str = "an assignment pattern has no type of its own, and nothing here \
+     gives it one: write the type before it, as in `T'{...}`";
+
+/// The errors the module `items` make reports, in source order, each with
+/// the text it is reported at. Nothing is reported as a construct this
+/// crate does not read.
+fn pattern_errors(items: &str) -> Vec<(String, String)> {
+    let source = format!("module m;\n{items}\nendmodule\n");
+    let (_, diagnostics) = module_reporting_sv(&source);
+    assert!(
+        diagnostics.unsupported_constructs().is_empty(),
+        "{items}: {:?}",
+        diagnostics.messages()
+    );
+    let mut errors = diagnostics.errors().to_vec();
+    errors.sort_by_key(|error| (error.range.start, error.range.end));
+    errors
+        .iter()
+        .map(|error| {
+            let at = &source[error.range.start.as_usize()..error.range.end.as_usize()];
+            (at.to_owned(), error.message.clone())
+        })
+        .collect()
+}
+
+/// The right-hand side of an assignment-like context gives its type to the
+/// expression in its parentheses, to both branches of a conditional and to
+/// each corner of a `min:typ:max` (IEEE 1800-2017 §10.8). An assignment
+/// pattern that stands there is one side of that context, as a pattern at
+/// the top of the right-hand side is, and takes the type of the target
+/// (§10.9): in the value of a typed parameter, in a nested conditional, as
+/// the value of a positional or a keyed entry of another pattern, in the
+/// value of a tagged union expression, and in a constant function in an
+/// assignment, the initializer
+/// of a local, a `return`, an argument and the default of one. A branch
+/// beside a value that has a type of its own takes the target's, not the
+/// other branch's. Only the branch the condition selects gives its value,
+/// and a `min:typ:max` gives its `typ` corner.
 #[test]
-fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
-    for (declarations, construct, message) in [
+fn an_assignment_like_context_reaches_a_pattern_in_a_branch_or_a_corner() {
+    let cases: &[(&str, &[(&str, i128)])] = &[
         (
-            "typedef union { int a; bit b; } u_t; localparam u_t U = '{1, 0};",
-            "'{1, 0}",
-            "an assignment pattern for a union",
+            "localparam int A[2] = 1 ? '{1, 2} : '{3, 4};",
+            &[("A[0]", 1), ("A[1]", 2)],
         ),
         (
-            "localparam P = '{1, 2};",
-            "'{1, 2}",
-            "an assignment pattern is not supported yet",
+            "localparam int A[2] = 0 ? '{1, 2} : '{3, 4};",
+            &[("A[0]", 3), ("A[1]", 4)],
+        ),
+        (
+            "localparam int A[2] = ('{1, 2} : '{3, 4} : '{5, 6});",
+            &[("A[0]", 3), ("A[1]", 4)],
+        ),
+        (
+            "localparam int B[2] = '{7, 8}; localparam int A[2] = 0 ? B : '{3, 4};",
+            &[("A[0]", 3), ("A[1]", 4)],
+        ),
+        (
+            "localparam int B[2] = '{7, 8}; localparam int A[2] = 1 ? B : '{3, 4};",
+            &[("A[0]", 7), ("A[1]", 8)],
+        ),
+        (
+            "localparam int A[2] = 0 ? ('{1, 2}) : (0 ? '{3, 4} : '{5, 6});",
+            &[("A[0]", 5), ("A[1]", 6)],
+        ),
+        (
+            "localparam int A[2] = 1 ? ('{1, 2} : '{3, 4} : '{5, 6}) : '{7, 8};",
+            &[("A[0]", 3), ("A[1]", 4)],
+        ),
+        (
+            "localparam int A[2][2] = '{'{1, 2}, 1 ? '{5, 6} : '{3, 4}};",
+            &[("A[1][0]", 5), ("A[1][1]", 6)],
+        ),
+        (
+            "localparam int A[2][2] = '{0: 0 ? '{5, 6} : '{3, 4}, 1: '{7, 8}};",
+            &[("A[0][0]", 3), ("A[0][1]", 4), ("A[1][1]", 8)],
+        ),
+        // A packed target takes one value for each of its bits or members.
+        (
+            "localparam logic [1:0] Q = 1 ? '{1, 0} : '{0, 1};",
+            &[("Q", 2)],
+        ),
+        (
+            "localparam logic [1:0] Q = 0 ? '{1, 0} : '{0, 1};",
+            &[("Q", 1)],
+        ),
+        (
+            "typedef struct packed { logic [3:0] a; logic [3:0] b; } s_t; \
+             localparam s_t S = 0 ? '{a: 1, b: 2} : '{default: 9};",
+            &[("S", 0x99)],
+        ),
+        (
+            "typedef struct { int a; int b; } s_t; \
+             localparam s_t S = 1 ? '{a: 1, b: 2} : '{default: 0};",
+            &[("S.a", 1), ("S.b", 2)],
+        ),
+        (
+            "typedef struct { int a; int b; } s_t; \
+             localparam s_t S = 0 ? '{a: 1, b: 2} : '{default: 9};",
+            &[("S.a", 9), ("S.b", 9)],
+        ),
+        (
+            "typedef union tagged { void None; int A[2]; } u_t; \
+             localparam u_t U = tagged A (1 ? '{1, 2} : '{3, 4});",
+            &[("U.A[1]", 2)],
+        ),
+        // In a constant function: an assignment, the initializer of a
+        // local, a `return`, an argument and the default of one.
+        (
+            "function automatic int f(input int c); int a[2]; a = c ? '{1, 2} : '{3, 4}; \
+             return a[0] * 10 + a[1]; endfunction \
+             localparam int P = f(1); localparam int Q = f(0);",
+            &[("P", 12), ("Q", 34)],
+        ),
+        (
+            "function automatic int f(input int c); int a[2] = c ? '{1, 2} : '{3, 4}; \
+             return a[0] * 10 + a[1]; endfunction \
+             localparam int P = f(1); localparam int Q = f(0);",
+            &[("P", 12), ("Q", 34)],
+        ),
+        (
+            "typedef int a_t[2]; \
+             function automatic a_t f(input int c); return c ? '{1, 2} : '{3, 4}; endfunction \
+             localparam a_t A = f(0); localparam a_t B = f(1);",
+            &[("A[0]", 3), ("A[1]", 4), ("B[0]", 1), ("B[1]", 2)],
+        ),
+        (
+            "function automatic int g(input int v[2]); return v[0] * 10 + v[1]; endfunction \
+             localparam int P = g(1 ? '{1, 2} : '{3, 4}); \
+             localparam int Q = g(('{1, 2} : '{3, 4} : '{5, 6}));",
+            &[("P", 12), ("Q", 34)],
+        ),
+        (
+            "function automatic int g(input int v[2] = 0 ? '{1, 2} : '{3, 4}); \
+             return v[0] * 10 + v[1]; endfunction localparam int P = g();",
+            &[("P", 34)],
+        ),
+        // A queue and an associative array take their own forms of pattern,
+        // and a pattern given its type again in each turn of a loop is read
+        // in it each time.
+        (
+            "function automatic int f(input int c); int q[$]; q = c ? '{1, 2, 3} : '{}; \
+             return q.size(); endfunction \
+             localparam int P = f(1); localparam int Q = f(0);",
+            &[("P", 3), ("Q", 0)],
+        ),
+        (
+            "function automatic int f(input int c); int aa[string]; \
+             aa = c ? '{\"a\": 1, \"b\": 2} : '{default: 7}; \
+             return aa.num() * 10 + aa[\"zz\"]; endfunction \
+             localparam int P = f(1); localparam int Q = f(0);",
+            &[("P", 20), ("Q", 7)],
+        ),
+        (
+            "function automatic int f(input int c); int a[2]; a = '{default: 0}; \
+             for (int i = 0; i < 3; i++) a = (i == c) ? '{i, 2} : a; \
+             return a[0] * 10 + a[1]; endfunction \
+             localparam int P = f(1); localparam int Q = f(5);",
+            &[("P", 12), ("Q", 0)],
+        ),
+    ];
+    for (items, reads) in cases {
+        let scope = scope_of_sv(items);
+        for (read, expected) in *reads {
+            assert_eq!(
+                eval_sv(&scope, read).to_i128(),
+                Some(*expected),
+                "{items}: {read}"
+            );
+        }
+    }
+    // The elements of another type, converted as an entry at the top is.
+    let scope = scope_of_sv(
+        "localparam string S[2] = 1 ? '{\"a\", \"b\"} : '{\"c\", \"d\"}; \
+         localparam real R[2] = 0 ? '{1, 2} : '{3, 4.5};",
+    );
+    assert_eq!(eval_sv(&scope, "S[1]"), Value::Str(b"b".to_vec()));
+    assert_eq!(eval_sv(&scope, "R[0]"), Value::Real(3.0));
+    assert_eq!(eval_sv(&scope, "R[1]"), Value::Real(4.5));
+    // The initializer of a variable or a net is typed alone: each pattern
+    // of its branches is checked in the type of the target.
+    for items in [
+        "int k; int V[2] = k ? '{1, k} : '{k, 2};",
+        "int k; wire [1:0] W = k ? '{1, 0} : '{0, 1};",
+        "int k; int V[2] = ('{1, k} : '{k, 2} : '{k, k});",
+    ] {
+        assert_eq!(pattern_errors(items), [], "{items}");
+    }
+}
+
+/// A pattern a target reaches through a conditional or a `min:typ:max` is
+/// checked as one at the top of the right-hand side is (IEEE 1800-2017
+/// §10.9.1, §10.9.2): a count of values the target does not have and a
+/// target that is neither an array nor a structure are errors at the
+/// pattern, in the branch the condition does not select as in the one it
+/// does, where a function runs and where a constant condition leaves the
+/// statement. A branch with a type of its own is compared with the type the
+/// other took from the target (§11.4.11).
+#[test]
+fn a_pattern_in_a_branch_or_a_corner_is_checked_in_the_type_of_the_target() {
+    let too_many = "the assignment pattern has 3 values, and `int $ [0:1]` has 2 elements";
+    for (items, reported) in [
+        (
+            "localparam int A[2] = 1 ? '{1, 2, 3} : '{3, 4};",
+            vec![("'{1, 2, 3}", too_many)],
+        ),
+        (
+            "localparam int A[2] = 1 ? '{1, 2} : '{3, 4, 5};",
+            vec![("'{3, 4, 5}", too_many)],
+        ),
+        (
+            "localparam int A[2] = ('{1, 2} : '{3, 4} : '{5, 6, 7});",
+            vec![("'{5, 6, 7}", too_many)],
+        ),
+        (
+            "int k; int V[2] = k ? '{1, k, 3} : '{k, 2};",
+            vec![("'{1, k, 3}", too_many)],
+        ),
+        (
+            "function automatic int f(); int a[2]; if (0) a = 1 ? '{1, 2, 3} : '{4, 5}; \
+             return 1; endfunction localparam int P = f();",
+            vec![("'{1, 2, 3}", too_many)],
+        ),
+        (
+            "localparam real R = 1 ? '{1, 2} : 3.0;",
+            vec![(
+                "'{1, 2}",
+                "an assignment pattern constructs an array or a structure, and `real` is neither",
+            )],
+        ),
+        (
+            "localparam int A[2] = 1 ? '{1, 2} : 5;",
+            vec![(
+                "1 ? '{1, 2} : 5",
+                "the branches of `?:` are `int $ [0:1]` and `logic signed [31:0]`",
+            )],
+        ),
+        (
+            "localparam int B[3] = '{7, 8, 9}; localparam int A[2] = 0 ? B : '{3, 4};",
+            vec![(
+                "0 ? B : '{3, 4}",
+                "the branches of `?:` are `int $ [0:2]` and `int $ [0:1]`",
+            )],
         ),
     ] {
-        let source = format!("module m;\n{declarations}\nendmodule\n");
-        let (_, diagnostics) = module_reporting_sv(&source);
-        assert!(
-            diagnostics.errors().is_empty(),
-            "{declarations}: {:?}",
-            diagnostics.messages()
-        );
-        let unsupported = diagnostics.unsupported_constructs();
-        assert!(!unsupported.is_empty(), "{declarations}: nothing reported");
-        let reported = &unsupported[0];
-        assert!(
-            reported.message.contains(message),
-            "{declarations}: {}",
-            reported.message
-        );
+        let reported: Vec<(String, String)> = reported
+            .into_iter()
+            .map(|(at, message)| (at.to_owned(), message.to_owned()))
+            .collect();
+        assert_eq!(pattern_errors(items), reported, "{items}");
+    }
+}
+
+/// An assignment pattern has no self-determined type, and stands as a side
+/// of an assignment-like context whose other side has one, or after a type
+/// of its own (IEEE 1800-2017 §10.9); §10.8 lists those contexts and admits
+/// no other. A pattern anywhere else breaks that rule: one error of the
+/// language at the pattern, and no construct this crate does not read. That
+/// is so for the value of a parameter written without a type, alone, in
+/// parentheses, in a branch and in a corner; for an operand of an operator,
+/// of a comparison beside a value that has a type, of a concatenation, a
+/// replication or a stream, of `inside`, of a system function, of a select
+/// and of `type`; for a condition; for the operand of a cast, which is no
+/// assignment-like context whatever it writes; for a branch under an
+/// operator, which the target around the conditional does not reach; for a
+/// branch in the value of a `default` entry, which §10.8 names as no
+/// assignment-like context; and in
+/// a constant function for a condition, a `case` selector and item, the
+/// right-hand side of a compound assignment and an operand in a statement
+/// that does not run.
+#[test]
+fn an_assignment_pattern_with_no_type_from_its_context_is_an_error() {
+    let cases: &[(&str, &[&str])] = &[
+        // A parameter written without a type takes its type from its
+        // value, which has none.
+        ("localparam P = '{1, 2};", &["'{1, 2}"]),
+        ("localparam P = ('{1, 2});", &["'{1, 2}"]),
+        ("parameter P = '{1, 2};", &["'{1, 2}"]),
+        ("localparam signed P = '{1, 0};", &["'{1, 0}"]),
+        (
+            "localparam P = 1 ? '{1, 2} : '{3, 4};",
+            &["'{1, 2}", "'{3, 4}"],
+        ),
+        (
+            "localparam P = ('{1, 2} : '{3, 4} : '{5, 6});",
+            &["'{1, 2}"],
+        ),
+        // An operand of an operator, alone and under a target.
+        ("localparam P = '{1, 2} + a;", &["'{1, 2}"]),
+        ("localparam int P = '{1, 2} + a;", &["'{1, 2}"]),
+        ("localparam int A[2] = '{1, 2} + 1;", &["'{1, 2}"]),
+        ("localparam int P = -'{1, 2};", &["'{1, 2}"]),
+        ("localparam int P = !'{1, 2};", &["'{1, 2}"]),
+        ("localparam int P = 1 && '{1, 2};", &["'{1, 2}"]),
+        ("localparam int P = 0 && '{1, 2};", &["'{1, 2}"]),
+        ("localparam int P = {'{1, 2}, 1'b1};", &["'{1, 2}"]),
+        ("localparam int P = {2{'{1, 2}}};", &["'{1, 2}"]),
+        ("localparam int P = {<<{'{1, 2}}};", &["'{1, 2}"]),
+        // A comparison gives neither operand the type of the other.
+        ("localparam bit P = (B == '{1, 2});", &["'{1, 2}"]),
+        ("localparam bit P = (B === '{1, 2});", &["'{1, 2}"]),
+        ("localparam bit P = ('{1, 2} != B);", &["'{1, 2}"]),
+        ("localparam int P = '{1, 2} inside {1};", &["'{1, 2}"]),
+        ("localparam int P = 1 inside {'{1, 2}};", &["'{1, 2}"]),
+        // The operand of a system function, of a select and of `type`.
+        ("localparam int P = $bits('{1, 2});", &["'{1, 2}"]),
+        ("localparam int P = $size('{1, 2});", &["'{1, 2}"]),
+        ("localparam int P = B['{1, 2}];", &["'{1, 2}"]),
+        ("localparam int P = $bits(type('{1, 2}));", &["'{1, 2}"]),
+        // A condition.
+        ("localparam int P = '{1, 2} ? 1 : 0;", &["'{1, 2}"]),
+        // A cast is no assignment-like context, whatever it writes.
+        ("localparam int P = int'('{1, 2});", &["'{1, 2}"]),
+        ("localparam int P = signed'('{1, 2});", &["'{1, 2}"]),
+        ("localparam int P = const'('{1, 2});", &["'{1, 2}"]),
+        ("localparam int P = 8'('{1, 2});", &["'{1, 2}"]),
+        ("localparam a_t A = a_t'('{1, 2});", &["'{1, 2}"]),
+        // The target reaches the branches of a conditional and no operand
+        // under them.
+        (
+            "localparam int A[2] = 1 ? -'{1, 2} : '{3, 4};",
+            &["'{1, 2}"],
+        ),
+        (
+            "localparam int A[2] = 1 ? const'('{1, 2}) : '{3, 4};",
+            &["'{1, 2}"],
+        ),
+        ("localparam int P = 1 ? 4 : -'{1, 2};", &["'{1, 2}"]),
+        // A `default` entry is a default correspondence, which §10.8 names
+        // as no assignment-like context: a pattern that is its whole value
+        // is read part by part (§10.9.1), and the branches of a conditional
+        // there take no type. Verilator 5.054 refuses them too.
+        (
+            "localparam int A[2][2] = '{default: 0 ? '{5, 6} : '{3, 4}};",
+            &["'{5, 6}", "'{3, 4}"],
+        ),
+        // The initializer of a variable and of a net.
+        ("int k; int V = '{1, k} + 1;", &["'{1, k}"]),
+        ("int k; wire W = '{1, k} == k;", &["'{1, k}"]),
+        // In a constant function.
+        (
+            "function automatic int f(); if ('{1, 2}) return 1; return 0; endfunction \
+             localparam int P = f();",
+            &["'{1, 2}"],
+        ),
+        (
+            "function automatic int f(); int x; x = 0; while ('{1}) x++; return x; endfunction \
+             localparam int P = f();",
+            &["'{1}"],
+        ),
+        (
+            "function automatic int f(); case ('{1, 2}) 1: return 1; default: return 0; endcase \
+             endfunction localparam int P = f();",
+            &["'{1, 2}"],
+        ),
+        (
+            "function automatic int f(); int c[2] = '{1, 2}; \
+             case (c) '{1, 2}: return 1; default: return 0; endcase endfunction \
+             localparam int P = f();",
+            &["'{1, 2}"],
+        ),
+        (
+            "function automatic int f(); int c[2]; c = '{1, 2}; c[0] += '{1, 2}; return 0; \
+             endfunction localparam int P = f();",
+            &["'{1, 2}"],
+        ),
+        (
+            "function automatic int f(); int c[2]; if (0) c[0] = '{1, 2} + 1; return 0; \
+             endfunction localparam int P = f();",
+            &["'{1, 2}"],
+        ),
+        (
+            "function automatic int f(input int x = '{1, 2} + 1); return x; endfunction \
+             localparam int P = f(3);",
+            &["'{1, 2}"],
+        ),
+    ];
+    let declarations = "localparam [7:0] a = 1; localparam int B[2] = '{1, 2}; typedef int a_t[2];";
+    for (items, reported) in cases {
+        let reported: Vec<(String, String)> = reported
+            .iter()
+            .map(|at| ((*at).to_owned(), UNTYPED_PATTERN.to_owned()))
+            .collect();
         assert_eq!(
-            &source[reported.range.start.as_usize()..reported.range.end.as_usize()],
-            construct,
-            "{declarations}: the range is not `{construct}`"
+            pattern_errors(&format!("{declarations} {items}")),
+            reported,
+            "{items}"
         );
     }
-    // A pattern that is not the whole right-hand side of an assignment has
-    // no type from its context either.
-    let scope = scope_of_sv(
-        "localparam [7:0] a = 1; function automatic int f(input int x); return x; endfunction",
-    );
+    // An expression read on its own has no target.
+    let scope = scope_of_sv(declarations);
     for (text, construct) in [
+        ("'{1, 2}", "'{1, 2}"),
         ("'{1, 2} == '0", "'{1, 2}"),
         ("'{1, 2} + a", "'{1, 2}"),
         ("a ? '{1} : a", "'{1}"),
     ] {
         let node = expr_sv(text);
         let mut diagnostics = Diagnostics::new();
-        let _ = common::with_scope(&scope, &mut diagnostics, |evaluator| {
+        let ty = common::with_scope(&scope, &mut diagnostics, |evaluator| {
             evaluator.type_of(&node)
         });
-        let unsupported = diagnostics.unsupported_constructs();
-        assert_eq!(unsupported.len(), 1, "{text}: {:?}", diagnostics.messages());
+        assert_eq!(ty, DataType::Error, "{text}");
         assert!(
-            unsupported[0].message.contains("an assignment pattern"),
-            "{text}: {}",
-            unsupported[0].message
+            diagnostics.unsupported_constructs().is_empty(),
+            "{text}: {:?}",
+            diagnostics.messages()
         );
-        let range = unsupported[0].range;
-        let offset = range.start.as_usize() - node.text_range().start.as_usize();
+        let [error] = diagnostics.errors() else {
+            panic!("{text}: {:?}", diagnostics.messages())
+        };
+        assert_eq!(error.message, UNTYPED_PATTERN, "{text}");
+        let offset = error.range.start.as_usize() - node.text_range().start.as_usize();
         assert_eq!(
-            &node.text()[offset..offset + range.len()],
+            &node.text()[offset..offset + error.range.len()],
             construct,
             "{text}"
         );
     }
+    // A pattern with its type written before it has one wherever it stands.
+    assert_eq!(eval_sv(&scope, "a_t'{1, 2} == B").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "$size(a_t'{1, 2})").to_i128(), Some(2));
+}
+
+/// The type a target gives the patterns of a conditional holds for the
+/// reading that gave it and no longer (IEEE 1800-2017 §10.8): the same
+/// expression read again on its own has no target, and each pattern is an
+/// error there.
+#[test]
+fn a_pattern_keeps_the_type_of_its_target_for_one_reading() {
+    let scope = scope_of_sv("localparam int B[2] = '{1, 2};");
+    let node = expr_sv("1 ? '{5, 6} : '{7, 8}");
+    let target = typed_sv(&scope, "B");
+    let mut diagnostics = Diagnostics::new();
+    let (with_target, alone) = common::with_scope(&scope, &mut diagnostics, |evaluator| {
+        let with_target = evaluator.evaluate(&node, Some(&target));
+        (with_target, evaluator.type_of(&node))
+    });
+    assert_eq!(
+        with_target,
+        Some(Value::Array(vec![
+            Value::Int(Vec4::from_u128(32, 5), Sign::Signed),
+            Value::Int(Vec4::from_u128(32, 6), Sign::Signed),
+        ]))
+    );
+    assert_eq!(alone, DataType::Error);
+    assert_eq!(
+        diagnostics.messages(),
+        [UNTYPED_PATTERN.to_owned(), UNTYPED_PATTERN.to_owned()]
+    );
+    assert!(diagnostics.unsupported_constructs().is_empty());
+}
+
+/// An assignment pattern gives values to the elements of an array or to the
+/// members of a structure (IEEE 1800-2017 §10.9.1, §10.9.2), and a union is
+/// neither: a pattern for one, unpacked, packed or tagged, positional,
+/// keyed by a member, by a type or by `default`, or empty, is an error at
+/// the pattern and no construct this crate does not read, at the top of an
+/// initializer, after the name of the union, as the value of an entry, in a
+/// branch of a conditional, and in a constant function in an assignment,
+/// where the statement runs and where it does not, as an argument and in a
+/// `return`. Verilator 5.054 reports the same of each: `Assignment pattern
+/// cannot be used for union`. A `default` that reaches a member that is a
+/// union gives it its value as an assignment does (§10.9.2): a packed union
+/// takes an integral value, and an unpacked one takes none.
+#[test]
+fn an_assignment_pattern_for_a_union_is_an_error() {
+    let unpacked = "an assignment pattern constructs an array or a structure, and \
+                    `union { int a, bit b }` is neither";
+    let packed = "an assignment pattern constructs an array or a structure, and \
+                  `union packed { logic [7:0] x, logic [7:0] y }` is neither";
+    let tagged = "an assignment pattern constructs an array or a structure, and \
+                  `union tagged { int w, void n }` is neither";
+    let declarations = "typedef union { int a; bit b; } u_t; \
+                        typedef union packed { logic [7:0] x; logic [7:0] y; } p_t; \
+                        typedef union tagged { int w; void n; } t_t; \
+                        typedef struct { u_t u; int k; } s_t;";
+    for (items, reported) in [
+        ("localparam u_t U = '{1, 0};", vec![("'{1, 0}", unpacked)]),
+        ("localparam u_t U = '{a: 1};", vec![("'{a: 1}", unpacked)]),
+        (
+            "localparam u_t U = '{default: 1};",
+            vec![("'{default: 1}", unpacked)],
+        ),
+        (
+            "localparam u_t U = '{int: 1};",
+            vec![("'{int: 1}", unpacked)],
+        ),
+        ("localparam u_t U = '{};", vec![("'{}", unpacked)]),
+        (
+            "localparam p_t U = '{x: 8'd3};",
+            vec![("'{x: 8'd3}", packed)],
+        ),
+        (
+            "localparam p_t U = '{default: 8'd3};",
+            vec![("'{default: 8'd3}", packed)],
+        ),
+        (
+            "localparam p_t U = '{8'd3, 8'd4};",
+            vec![("'{8'd3, 8'd4}", packed)],
+        ),
+        ("localparam t_t U = '{w: 3};", vec![("'{w: 3}", tagged)]),
+        ("localparam P = u_t'{a: 5};", vec![("'{a: 5}", unpacked)]),
+        ("u_t v = '{1, 0};", vec![("'{1, 0}", unpacked)]),
+        (
+            "localparam s_t S = '{u: '{a: 1}, k: 2};",
+            vec![("'{a: 1}", unpacked)],
+        ),
+        (
+            "localparam u_t A[2] = '{'{a: 1}, '{b: 1}};",
+            vec![("'{a: 1}", unpacked)],
+        ),
+        (
+            "localparam u_t U = 1 ? '{a: 1} : '{b: 0};",
+            vec![("'{a: 1}", unpacked), ("'{b: 0}", unpacked)],
+        ),
+        (
+            "function automatic int f(); u_t v; v = '{a: 5}; return v.a; endfunction \
+             localparam int P = f();",
+            vec![("'{a: 5}", unpacked)],
+        ),
+        (
+            "function automatic int f(); u_t v; if (0) v = '{a: 5}; return 1; endfunction \
+             localparam int P = f();",
+            vec![("'{a: 5}", unpacked)],
+        ),
+        (
+            "function automatic int f(input u_t v); return v.a; endfunction \
+             localparam int P = f('{a: 5});",
+            vec![("'{a: 5}", unpacked)],
+        ),
+        (
+            "function automatic u_t f(); return '{a: 5}; endfunction localparam u_t P = f();",
+            vec![("'{a: 5}", unpacked)],
+        ),
+        (
+            "localparam s_t S = '{default: 0};",
+            vec![(
+                "0",
+                "`0` is a value of type `logic signed [31:0]`, and this element of the \
+                 assignment pattern has type `union { int a, bit b }`",
+            )],
+        ),
+    ] {
+        let reported: Vec<(String, String)> = reported
+            .into_iter()
+            .map(|(at, message)| (at.to_owned(), message.to_owned()))
+            .collect();
+        assert_eq!(
+            pattern_errors(&format!("{declarations} {items}")),
+            reported,
+            "{items}"
+        );
+    }
+    // A packed union is integral, and takes the value a `default` gives
+    // every member of the structure around it.
+    let scope = scope_of_sv(
+        "typedef union packed { int a; bit [31:0] b; } p_t; \
+         typedef struct { p_t u; int k; } s_t; localparam s_t S = '{default: 3};",
+    );
+    assert_eq!(eval_sv(&scope, "S.u.a").to_i128(), Some(3));
+    assert_eq!(eval_sv(&scope, "S.k").to_i128(), Some(3));
 }
 
 /// The initializer of a variable or a net is typed, not evaluated: a
@@ -17660,8 +18310,7 @@ fn constant_functions_of_ieee_1800() {
 /// language.
 #[test]
 fn unsupported_constructs_report_a_diagnostic_with_their_location() {
-    let cases: [(&str, &str); 4] = [
-        ("'{1, 2}", "an assignment pattern"),
+    let cases: [(&str, &str); 3] = [
         ("new (3)", "`new`"),
         ("a matches 1", "a `matches` expression"),
         ("a++", "an increment or a decrement in an expression"),

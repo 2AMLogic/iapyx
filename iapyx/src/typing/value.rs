@@ -211,12 +211,7 @@ impl Value {
     pub fn bits(&self) -> Option<&Vec4> {
         match self {
             Value::Int(bits, _) => Some(bits),
-            Value::Real(_)
-            | Value::Str(_)
-            | Value::Array(_)
-            | Value::Struct(_)
-            | Value::Tagged(..)
-            | Value::Assoc(..) => None,
+            _ => None,
         }
     }
 
@@ -239,12 +234,7 @@ impl Value {
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             Value::Str(bytes) => Some(bytes),
-            Value::Int(_, _)
-            | Value::Real(_)
-            | Value::Array(_)
-            | Value::Struct(_)
-            | Value::Tagged(..)
-            | Value::Assoc(..) => None,
+            _ => None,
         }
     }
 
@@ -253,36 +243,41 @@ impl Value {
         std::str::from_utf8(self.as_bytes()?).ok()
     }
 
-    /// The part of the value's width not already reserved by a declared
-    /// width. Without one, every stored bit counts; otherwise only the
-    /// string payload beyond the reserved byte per string counts.
-    pub(crate) fn unaccounted_bits(&self, declared: bool) -> u128 {
-        if !declared {
-            return self.stored_bits();
-        }
+    /// Sum a measure over the immediate parts of an aggregate, including
+    /// associative keys and the default. A new scalar has no parts here
+    /// and needs its own width in `stored_bits`.
+    fn sum_parts(&self, measure: impl Fn(&Value) -> u128) -> u128 {
+        // Fold directly to keep the debug stack small for deeply nested values.
         match self {
-            Value::Str(bytes) => bytes.len().saturating_sub(1) as u128 * 8,
+            Value::Int(..) | Value::Real(_) | Value::Str(_) => 0,
             Value::Array(parts) | Value::Struct(parts) => {
-                parts.iter().map(|part| part.unaccounted_bits(true)).sum()
+                parts.iter().fold(0, |sum, part| sum + measure(part))
             }
-            Value::Tagged(_, held) => held
-                .as_deref()
-                .map_or(0, |value| value.unaccounted_bits(true)),
-            Value::Assoc(entries, default) => entries
-                .iter()
-                .map(|(key, value)| key.unaccounted_bits(true) + value.unaccounted_bits(true))
-                .chain(default.iter().map(|value| value.unaccounted_bits(true)))
-                .sum(),
-            Value::Int(_, _) | Value::Real(_) => 0,
+            Value::Tagged(_, Some(held)) => measure(held),
+            Value::Tagged(_, None) => 0,
+            Value::Assoc(entries, default) => {
+                entries
+                    .iter()
+                    .fold(0, |sum, (key, value)| sum + measure(key) + measure(value))
+                    + default.as_deref().map_or(0, measure)
+            }
         }
     }
 
-    /// As `unaccounted_bits`, with each part charged at the width of the
-    /// type `ty` gives it: a `shortreal` stores 32 bits, not 64. A part the
-    /// type does not describe falls back to `unaccounted_bits`.
+    /// String payload beyond the byte reserved per string by a declared width.
+    fn extra_string_bits(&self) -> u128 {
+        match self {
+            Value::Str(bytes) => bytes.len().saturating_sub(1) as u128 * 8,
+            _ => self.sum_parts(Value::extra_string_bits),
+        }
+    }
+
+    /// Bits beyond the declared width, or all stored bits without one.
+    /// Charge each part at the width `ty` gives it (32 bits for a `shortreal`),
+    /// falling back to `stored_bits` for parts the type does not describe.
     pub(crate) fn unaccounted_bits_of(&self, ty: &DataType, declared: bool) -> u128 {
         if declared {
-            return self.unaccounted_bits(true);
+            return self.extra_string_bits();
         }
         match (self, ty) {
             (Value::Real(_), DataType::Real(_)) => ty.value_bits().unwrap_or(64),
@@ -334,18 +329,7 @@ impl Value {
     /// The number of values materialized by a copy, including its nested
     /// elements. Empty aggregates occupy a slot even when they store no bits.
     pub(super) fn allocated_parts(&self) -> u128 {
-        1 + match self {
-            Value::Array(parts) | Value::Struct(parts) => {
-                parts.iter().map(Value::allocated_parts).sum::<u128>()
-            }
-            Value::Tagged(_, held) => held.as_deref().map_or(0, Value::allocated_parts),
-            Value::Assoc(entries, default) => entries
-                .iter()
-                .map(|(key, value)| key.allocated_parts() + value.allocated_parts())
-                .chain(default.iter().map(|value| value.allocated_parts()))
-                .sum(),
-            Value::Int(_, _) | Value::Real(_) | Value::Str(_) => 0,
-        }
+        1 + self.sum_parts(Value::allocated_parts)
     }
 
     /// The bits the value stores: its integral width, 64 for a real, and a
@@ -356,15 +340,7 @@ impl Value {
             Value::Int(bits, _) => u128::from(bits.width()),
             Value::Real(_) => 64,
             Value::Str(bytes) => bytes.len().max(1) as u128 * 8,
-            Value::Array(parts) | Value::Struct(parts) => {
-                parts.iter().map(Value::stored_bits).sum()
-            }
-            Value::Tagged(_, held) => held.as_deref().map_or(0, Value::stored_bits),
-            Value::Assoc(entries, default) => entries
-                .iter()
-                .map(|(key, value)| key.stored_bits() + value.stored_bits())
-                .chain(default.iter().map(|value| value.stored_bits()))
-                .sum(),
+            _ => self.sum_parts(Value::stored_bits),
         }
     }
 
@@ -443,12 +419,7 @@ impl Value {
     pub fn sign(&self) -> Option<Sign> {
         match self {
             Value::Int(_, sign) => Some(*sign),
-            Value::Real(_)
-            | Value::Str(_)
-            | Value::Array(_)
-            | Value::Struct(_)
-            | Value::Tagged(..)
-            | Value::Assoc(..) => None,
+            _ => None,
         }
     }
 
@@ -483,15 +454,7 @@ impl Value {
     /// The bits of an unknown integral value, or `None` when they are all
     /// known: what an operator that an unknown bit makes unknown returns.
     pub fn unknown_bits(&self) -> Option<Vec4> {
-        match self {
-            Value::Int(bits, _) => (!bits.is_two_state()).then(|| bits.clone()),
-            Value::Real(_)
-            | Value::Str(_)
-            | Value::Array(_)
-            | Value::Struct(_)
-            | Value::Tagged(..)
-            | Value::Assoc(..) => None,
-        }
+        self.bits().filter(|bits| !bits.is_two_state()).cloned()
     }
 
     /// The integral value extended or truncated to `width` bits: the sign
@@ -501,12 +464,7 @@ impl Value {
     pub fn resized(&self, width: u32, fill: Sign) -> Value {
         match self {
             Value::Int(bits, sign) => Value::Int(bits.resized(width, fill), *sign),
-            Value::Real(_)
-            | Value::Str(_)
-            | Value::Array(_)
-            | Value::Struct(_)
-            | Value::Tagged(..)
-            | Value::Assoc(..) => self.clone(),
+            _ => self.clone(),
         }
     }
 
@@ -604,12 +562,7 @@ impl Value {
             DataType::Real(_) => Value::Real(self.as_real().unwrap_or(f64::NAN)),
             DataType::String => match self {
                 Value::Int(bits, _) => Value::Str(bytes_of(bits)),
-                Value::Str(_)
-                | Value::Real(_)
-                | Value::Array(_)
-                | Value::Struct(_)
-                | Value::Tagged(..)
-                | Value::Assoc(..) => self.clone(),
+                _ => self.clone(),
             },
             DataType::Chandle
             | DataType::Event
@@ -834,15 +787,8 @@ impl Value {
 
     /// Whether the integral value fills every one of its bits with `bit`.
     pub fn is_filled_with(&self, bit: Bit) -> bool {
-        match self {
-            Value::Int(bits, _) => (0..bits.width()).all(|i| bits.bit(i) == bit),
-            Value::Real(_)
-            | Value::Str(_)
-            | Value::Array(_)
-            | Value::Struct(_)
-            | Value::Tagged(..)
-            | Value::Assoc(..) => false,
-        }
+        self.bits()
+            .is_some_and(|bits| (0..bits.width()).all(|i| bits.bit(i) == bit))
     }
 }
 
@@ -1166,6 +1112,25 @@ mod tests {
         });
         assert_eq!(initial_parts(&matrix, true), Some(1_048_576));
         assert_eq!(initial_parts(&matrix, false), Some(1_048_576 + 1024));
+    }
+
+    #[test]
+    fn size_counts_nested_values_including_keys_and_defaults() {
+        let strings = Value::Assoc(
+            vec![(Value::string("ab"), Value::string(""))],
+            Some(Box::new(Value::string("xyz"))),
+        );
+        let value = Value::Struct(vec![
+            Value::Array(vec![
+                Value::Tagged(0, None),
+                Value::Tagged(1, Some(Box::new(strings))),
+            ]),
+            Value::bit(true),
+            Value::real(1.0),
+        ]);
+        assert_eq!(value.allocated_parts(), 10);
+        assert_eq!(value.stored_bits(), 16 + 8 + 24 + 1 + 64);
+        assert_eq!(value.extra_string_bits(), 8 + 16);
     }
 
     #[test]
@@ -1642,7 +1607,6 @@ mod tests {
         assert!(!Value::Assoc(vec![(Value::string("k"), key(1))], None).fits(&assoc));
         assert!(!Value::Assoc(vec![(Value::string("k"), key(1))], None).fits(&any));
         assert_eq!(entries.convert_to(&assoc), entries);
-        assert_eq!(entries.unaccounted_bits(false), 128);
         assert_eq!(entries.stored_bits(), 128);
         assert!(!entries.is_unknown());
         assert_eq!(entries.width(), None);

@@ -12,7 +12,7 @@ use crate::typing::constructs::flag;
 use crate::typing::data_type::{DataType, ElementType, RealType, VectorType};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
-    checked_total, checked_width, Context, Evaluated, Evaluator, OperandState, Unwrapped, SELF,
+    checked_total, checked_width, Context, Evaluated, Evaluator, OperandState, SELF,
 };
 use crate::typing::expr::{class_of, integral_bits, signs_together, wildcard_eq, Class, Index};
 use crate::typing::literal::MAX_WIDTH;
@@ -958,8 +958,9 @@ impl Evaluator<'_> {
     /// are of two-state types, and gives a two-state type to the expression
     /// it stands in when each of the three gives it one. Under an ambiguous
     /// condition, arms of an unpacked type give their common value when they
-    /// agree and the default of the type otherwise (IEEE 1800-2017 §11.4.11,
-    /// Table 7-1).
+    /// agree. Arms that differ are combined element by element when they are
+    /// arrays of one length, and give the default of the type otherwise
+    /// (IEEE 1800-2017 §11.4.11, Table 7-1).
     pub(crate) fn conditional(
         &mut self,
         conditional: &ast::ConditionalExpr,
@@ -1257,10 +1258,8 @@ impl Evaluator<'_> {
     /// condition (IEEE 1800-2017 §11.4.11): both are read, as the arms of a
     /// real or a string conditional are, and compared for logical equality
     /// (§11.4.5). Arms that agree give their common value; arms that differ
-    /// give what Table 7-1 gives an aggregate, the default of each of its
-    /// members and elements (Table 6-7), a variable-size dimension holding
-    /// none. A condition that is no constant, or an arm that is one, gives
-    /// no value.
+    /// give what [`differing_arms`] combines them to. A condition that is no
+    /// constant, or an arm that is one, gives no value.
     fn ambiguous_branches(
         &mut self,
         node: &SyntaxNode,
@@ -1286,8 +1285,8 @@ impl Evaluator<'_> {
         if condition.is_none() {
             return Evaluated::new(ty.clone(), None);
         }
-        match Value::checked_initial(ty) {
-            Ok(default) => Evaluated::new(ty.clone(), Some(default)),
+        match differing_arms(ty, left, right) {
+            Ok(combined) => Evaluated::new(ty.clone(), Some(combined)),
             Err(message) => self.error(node.text_range(), message),
         }
     }
@@ -1846,6 +1845,37 @@ fn arms_agree(left: &Value, right: &Value) -> bool {
     logical_equality(left, right) == Bit::One
 }
 
+/// What two arms of the type `ty` that differ give under an ambiguous
+/// condition (IEEE 1800-2017 §11.4.11). Two arrays that are not associative
+/// and hold the same number of elements are combined element by element, in
+/// order, whatever bounds each was declared with (§6.22.2): an element that
+/// agrees with the one at its position is kept, and one that does not takes
+/// what Table 7-1 gives the type of the element. The element is what one
+/// index of the array reads (§7.4.5), so a row of a matrix is kept or
+/// defaulted as a whole, and a vector that differs in one bit loses the bits
+/// that agree with it. Every other pair gives what Table 7-1 gives the type
+/// itself: the default of each member of a struct, and no element for an
+/// associative array and for two variable-size arrays of different lengths.
+/// The message of an error is that of a default that is not constructed.
+fn differing_arms(ty: &DataType, left: Value, right: Value) -> Result<Value, String> {
+    match (ty, left, right) {
+        (DataType::Array(array), Value::Array(left), Value::Array(right))
+            if left.len() == right.len() =>
+        {
+            let absent = Value::checked_initial(&array.element_type())?;
+            let combined = left.into_iter().zip(right).map(|(left, right)| {
+                if arms_agree(&left, &right) {
+                    left
+                } else {
+                    absent.clone()
+                }
+            });
+            Ok(Value::Array(combined.collect()))
+        }
+        _ => Value::checked_initial(ty),
+    }
+}
+
 /// String ordering permits a string on both sides, or a string and a string literal.
 pub(super) fn can_order_strings(
     lhs: &SyntaxElement,
@@ -1907,32 +1937,7 @@ pub(crate) fn is_unsized_literal(node: &SyntaxNode) -> bool {
 /// `min:typ:max`, and the second and the third operand of a conditional, in
 /// the order of the source.
 pub(crate) fn concatenations_of(expr: &SyntaxNode) -> Vec<SyntaxNode> {
-    let mut found = Vec::new();
-    let mut pending = vec![expr.clone()];
-    while let Some(expr) = pending.pop() {
-        let Unwrapped::Node(node) = Evaluator::unwrap(&expr) else {
-            continue;
-        };
-        match node.kind() {
-            SyntaxKind::CONCAT => found.push(node),
-            SyntaxKind::PAREN_EXPR => pending.extend(ast::ParenExpr::from_syntax(node).inner()),
-            SyntaxKind::MIN_TYP_MAX => pending.extend(
-                operands(&node)
-                    .into_iter()
-                    .filter_map(SyntaxElement::into_node),
-            ),
-            SyntaxKind::CONDITIONAL_EXPR => pending.extend(
-                operands(&node)
-                    .into_iter()
-                    .skip(1)
-                    .filter_map(SyntaxElement::into_node),
-            ),
-            _ => (),
-        }
-    }
-    // The walk takes the last operand first.
-    found.reverse();
-    found
+    Evaluator::reached(expr, SyntaxKind::CONCAT)
 }
 
 /// The empty braces that take the target of the whole expression.

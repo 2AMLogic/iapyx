@@ -711,6 +711,12 @@ pub struct Evaluator<'a> {
     /// ([`Self::with_taken_braces`]). Any other empty braces are an error
     /// where they are read.
     pub(super) taken_braces: TakenBraces,
+    /// The type each assignment pattern takes from the assignment-like
+    /// context that reaches it through a conditional or a `min:typ:max`
+    /// (IEEE 1800-2017 §10.8, §10.9), with the conversion rules of that
+    /// context, the latest last. [`Self::query`] drops them as it drops
+    /// the types of the tagged union expressions.
+    pub(super) pattern_targets: Rc<RefCell<Vec<(SyntaxNode, DataType, PatternOrigin)>>>,
     /// A record or enum declaration has one identity across the scopes
     /// used to check and execute a function (§6.22.1).
     pub(super) nominal_types: Rc<RefCell<Vec<(SyntaxNode, DataType)>>>,
@@ -811,6 +817,7 @@ impl<'a> Evaluator<'a> {
             checked_operands: Rc::default(),
             tagged_targets: Rc::default(),
             taken_braces: TakenBraces::default(),
+            pattern_targets: Rc::default(),
             nominal_types: Rc::default(),
             checked_unused_defaults: Rc::default(),
             in_elaboration_constant: false,
@@ -1132,12 +1139,14 @@ impl<'a> Evaluator<'a> {
                     ast::TaggedExpr::cast(node).map(Top::Tagged)
                 }
                 // The branches of a conditional, or the corners of a
-                // `min:typ:max`, that are tagged union expressions take the
-                // target (IEEE 1800-2017 §10.8). It is read as any other
-                // conditional or `min:typ:max` is.
+                // `min:typ:max`, that are tagged union expressions or
+                // assignment patterns take the target (IEEE 1800-2017
+                // §10.8). It is read as any other conditional or
+                // `min:typ:max` is.
                 SyntaxKind::CONDITIONAL_EXPR | SyntaxKind::MIN_TYP_MAX => {
                     if let Some(target) = target {
                         self.give_context_type(&node, target);
+                        self.give_pattern_type(&node, target, origin);
                     }
                     None
                 }
@@ -1185,6 +1194,7 @@ impl<'a> Evaluator<'a> {
             checked_operands: Rc::clone(&self.checked_operands),
             tagged_targets: Rc::clone(&self.tagged_targets),
             taken_braces: self.taken_braces.clone(),
+            pattern_targets: Rc::clone(&self.pattern_targets),
             nominal_types: Rc::clone(&self.nominal_types),
             checked_unused_defaults: Rc::clone(&self.checked_unused_defaults),
             in_elaboration_constant: false,

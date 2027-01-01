@@ -3611,6 +3611,346 @@ fn explicitly_typed_assignment_patterns_against_verilator() {
     );
 }
 
+/// A pattern in a branch of a conditional and in a corner of a
+/// `min:typ:max` (IEEE 1800-2017 §10.8, §10.9), which the target of the
+/// assignment-like context around it gives its type: in the value of a typed
+/// constant, beside a branch that has a type of its own, in a nested
+/// conditional, as the value of an entry of another pattern, for a struct
+/// and for a vector, and in a function in an assignment, the initializer of
+/// a local, an argument, a `return` and for a queue.
+const BRANCH_PATTERNS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam int bp_w = 0; \
+        localparam int bp_a[2] = 1 ? '{1, 2} : '{3, 4}; \
+        localparam int bp_b[2] = bp_w ? '{1, 2} : '{3, 4}; \
+        localparam int bp_c[2] = bp_w ? bp_a : '{5, 6}; \
+        localparam int bp_d[2] = 1 ? ('{1, 2}) : (bp_w ? '{3, 4} : '{5, 6}); \
+        localparam int bp_e[2][2] = '{'{1, 2}, 1 ? '{5, 6} : '{3, 4}}; \
+        localparam int bp_m[2] = ('{1, 2} : '{3, 4} : '{5, 6}); \
+        typedef struct { int a; int b; } bp_s_t; \
+        localparam bp_s_t bp_s = bp_w ? '{a: 1, b: 2} : '{default: 9}; \
+        localparam logic [1:0] bp_q = bp_w ? '{1'b1, 1'b0} : '{1'b0, 1'b1}; \
+        typedef int bp_a_t[2];",
+    functions: "function automatic int bp_assigned(input int c); int a[2]; \
+        a = c ? '{1, 2} : '{3, 4}; return a[0] * 10 + a[1]; endfunction \
+        function automatic int bp_initialized(input int c); int a[2] = c ? '{1, 2} : '{3, 4}; \
+        return a[0] * 10 + a[1]; endfunction \
+        function automatic int bp_sum(input int v[2]); return v[0] * 10 + v[1]; endfunction \
+        function automatic bp_a_t bp_made(input int c); return c ? '{1, 2} : '{3, 4}; endfunction \
+        function automatic int bp_returned(input int c); bp_a_t r = bp_made(c); \
+        return r[0] * 10 + r[1]; endfunction \
+        function automatic int bp_queue(input int c); int q[$]; q = c ? '{1, 2, 3} : '{7}; \
+        return q.size() * 10 + q[0]; endfunction",
+};
+
+/// A pattern in a branch of a conditional or in a corner of a `min:typ:max`
+/// takes the type of the target around it (IEEE 1800-2017 §10.8, §10.9),
+/// and Verilator 5.054 reads each of [`BRANCH_PATTERNS`] as this crate
+/// does, the constants where they are declared and the function bodies at
+/// run time. Of a `min:typ:max` it reads the `typ` corner, as this crate
+/// does by default. Icarus Verilog 13.0 reads no unpacked array parameter
+/// (`sorry: unpacked array parameters are not supported yet`) and no
+/// pattern in a branch (`sorry: I do not know how to elaborate assignment
+/// patterns using old method`), so it is not asked. Every result has the
+/// type `int` on its own.
+#[test]
+fn patterns_in_a_branch_or_a_corner_match_verilator_at_runtime() {
+    if !have_reference(
+        "verilator",
+        "compare patterns in a branch of a conditional or a corner of a min:typ:max",
+    ) {
+        return;
+    }
+    let cases = cases_of(&[
+        "bp_a[0] * 10 + bp_a[1]",
+        "bp_b[0] * 10 + bp_b[1]",
+        "bp_c[0] * 10 + bp_c[1]",
+        "bp_d[0] * 10 + bp_d[1]",
+        "bp_e[1][0] * 10 + bp_e[1][1]",
+        "bp_m[0] * 10 + bp_m[1]",
+        "bp_s.a * 10 + bp_s.b",
+        "int'(bp_q)",
+        "bp_assigned(1)",
+        "bp_assigned(0)",
+        "bp_initialized(1)",
+        "bp_initialized(0)",
+        "bp_sum(1 ? '{1, 2} : '{3, 4})",
+        "bp_sum(bp_w ? '{1, 2} : '{3, 4})",
+        "bp_returned(1)",
+        "bp_returned(0)",
+        "bp_queue(1)",
+        "bp_queue(0)",
+    ]);
+    compare_at_runtime(
+        &["verilator"],
+        "branch-patterns",
+        "values of patterns in a branch or a corner",
+        &BRANCH_PATTERNS,
+        &cases,
+    );
+    // The values themselves, so that an agreement on a wrong one would show.
+    let scope = typing_common::scope_of_sv(&format!(
+        "{} {}",
+        BRANCH_PATTERNS.declarations, BRANCH_PATTERNS.functions
+    ));
+    let read: Vec<Option<i128>> = cases
+        .iter()
+        .map(|case| typing_common::eval_sv(&scope, &case.text).to_i128())
+        .collect();
+    let expected = [
+        12, 34, 56, 12, 56, 34, 99, 1, 12, 34, 12, 34, 12, 34, 12, 34, 31, 17,
+    ];
+    assert_eq!(read, expected.map(Some));
+}
+
+/// Where Verilator 5.054 and the standard part on an assignment pattern.
+/// A pattern has no self-determined type and stands as a side of an
+/// assignment-like context (IEEE 1800-2017 §10.9), and §10.8 lists those
+/// contexts and admits no other: an operand of `==` is none. This crate
+/// reports the pattern there, one error of the language at the pattern;
+/// Verilator gives it the type of the other operand and prints `1`. Icarus
+/// Verilog 13.0 reads no unpacked array parameter, and is not asked.
+#[test]
+fn verilator_gives_a_pattern_beside_an_equality_the_type_of_the_other_operand() {
+    if !have_reference("verilator", "pin what it makes of a pattern beside `==`") {
+        return;
+    }
+    let items = "localparam int B[2] = '{1, 2};\nlocalparam bit P = (B == '{1, 2});";
+    let dir = Scratch::new("iapyx-typing-differential", "pattern-equality");
+    let output = run_verilator(
+        &dir,
+        "pattern_equality",
+        &format!(
+            "module m;\n{items}\ninitial begin $display(\"%0d\", P); $finish; end\nendmodule\n"
+        ),
+    );
+    assert_eq!(output.lines().next().map(str::trim), Some("1"), "{output}");
+    let source = format!("module m;\n{items}\nendmodule\n");
+    let (_, diagnostics) = typing_common::module_reporting_sv(&source);
+    assert!(
+        diagnostics.unsupported_constructs().is_empty(),
+        "{diagnostics:?}"
+    );
+    let [error] = diagnostics.errors() else {
+        panic!("{diagnostics:?}");
+    };
+    assert!(
+        error.message.contains("has no type of its own"),
+        "{}",
+        error.message
+    );
+    let (start, end) = error.range.as_usize();
+    assert_eq!(&source[start..end], "'{1, 2}");
+}
+
+/// What Verilator 5.054 says of the text `items` make the body of a
+/// module, read with `--lint-only`: `None` when it reads the module.
+fn verilator_refusal(dir: &Scratch, name: &str, items: &str) -> Option<String> {
+    let file = dir.path().join(format!("{name}.sv"));
+    std::fs::write(&file, format!("module m;\n{items}\nendmodule\n")).unwrap();
+    let out = std::process::Command::new("verilator")
+        .args([
+            "--lint-only",
+            "-Wno-fatal",
+            "-Wno-lint",
+            "-Wno-style",
+            "--Mdir",
+        ])
+        .arg(dir.path().join(format!("{name}_obj")))
+        .arg(&file)
+        .current_dir(dir.path())
+        .output()
+        .expect("run verilator");
+    (!out.status.success()).then(|| String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// The one error this crate reports of the module `items` make the body
+/// of, which reports nothing as unsupported: its words and the text it is
+/// reported at.
+fn one_pattern_error(name: &str, items: &str) -> (String, String) {
+    let source = format!("module m;\n{items}\nendmodule\n");
+    let (_, diagnostics) = typing_common::module_reporting_sv(&source);
+    assert!(
+        diagnostics.unsupported_constructs().is_empty(),
+        "{name}: {diagnostics:?}"
+    );
+    let [error] = diagnostics.errors() else {
+        panic!("{name}: {diagnostics:?}");
+    };
+    let (start, end) = error.range.as_usize();
+    (error.message.clone(), source[start..end].to_owned())
+}
+
+/// An assignment pattern gives values to the elements of an array or to the
+/// members of a structure (IEEE 1800-2017 §10.9.1, §10.9.2), and a union is
+/// neither. Verilator 5.054 refuses a pattern for one, unpacked or packed,
+/// positional, keyed by a member or by `default`, in a constant and in a
+/// procedural assignment (`Assignment pattern cannot be used for union`),
+/// and this crate reports each as one error of the language at the pattern,
+/// and nothing as unsupported. What the reference says is matched by the
+/// word `union` alone, its wording being its own. Icarus Verilog 13.0 reads
+/// no unpacked union (`sorry: Unpacked structs not supported`) and no keyed
+/// pattern, so it is not asked.
+#[test]
+fn verilator_refuses_an_assignment_pattern_for_a_union() {
+    if !have_reference(
+        "verilator",
+        "compare what a pattern for a union is refused as",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "union-patterns");
+    let unpacked = "typedef union { int a; bit b; } u_t;";
+    let packed = "typedef union packed { logic [7:0] a; logic [7:0] b; } u_t;";
+    let mut refused = 0;
+    for (name, items, at) in [
+        (
+            "positional",
+            format!("{unpacked} localparam u_t U = '{{1, 0}};"),
+            "'{1, 0}",
+        ),
+        (
+            "member",
+            format!("{unpacked} localparam u_t U = '{{a: 5}};"),
+            "'{a: 5}",
+        ),
+        (
+            "packed_member",
+            format!("{packed} localparam u_t U = '{{a: 8'd3}};"),
+            "'{a: 8'd3}",
+        ),
+        (
+            "packed_default",
+            format!("{packed} localparam u_t U = '{{default: 8'd3}};"),
+            "'{default: 8'd3}",
+        ),
+        (
+            "packed_positional",
+            format!("{packed} localparam u_t U = '{{8'd3, 8'd4}};"),
+            "'{8'd3, 8'd4}",
+        ),
+        (
+            "assigned",
+            format!(
+                "{unpacked} function automatic int f(); u_t v; v = '{{a: 5}}; return v.a; \
+                 endfunction localparam int P = f();"
+            ),
+            "'{a: 5}",
+        ),
+    ] {
+        let (message, reported) = one_pattern_error(name, &items);
+        assert!(
+            message.contains("constructs an array or a structure") && message.contains("union"),
+            "{name}: {message}"
+        );
+        assert_eq!(reported, at, "{name}: {message}");
+        let Some(said) = verilator_refusal(&dir, &format!("union_{name}"), &items) else {
+            panic!("{name}: Verilator reads the pattern");
+        };
+        assert!(
+            said.to_ascii_lowercase().contains("union"),
+            "{name}: Verilator refuses the pattern for another reason:\n{said}"
+        );
+        refused += 1;
+    }
+    eprintln!("{refused} patterns for a union refused by Verilator and reported as errors here");
+    assert_eq!(refused, 6);
+}
+
+/// Icarus Verilog 13.0 reads a positional assignment pattern for a packed
+/// union as one for a structure of its members, and keeps the low bits of
+/// what that makes: `'{8'd3, 8'd4}` for a union of two bytes is `4`, in 8
+/// bits. IEEE 1800-2017 §10.9.1 and §10.9.2 give a pattern to an array and
+/// to a structure alone, so this crate reports the pattern as an error, as
+/// Verilator 5.054 does
+/// (`verilator_refuses_an_assignment_pattern_for_a_union`).
+#[test]
+fn iverilog_reads_a_positional_pattern_for_a_packed_union_as_one_for_a_structure() {
+    if !have_reference(
+        "iverilog",
+        "pin how it reads a positional pattern for a packed union",
+    ) {
+        return;
+    }
+    let items = "typedef union packed { logic [7:0] a; logic [7:0] b; } u_t; \
+                 localparam u_t U = '{8'd3, 8'd4};";
+    let (message, reported) = one_pattern_error("packed_positional", items);
+    assert!(
+        message.contains("constructs an array or a structure") && message.contains("union"),
+        "{message}"
+    );
+    assert_eq!(reported, "'{8'd3, 8'd4}");
+    let dir = Scratch::new("iapyx-typing-differential", "union-pattern-iverilog");
+    let source = format!(
+        "module top; {items} initial begin $display(\"%0d %0d\", $bits(U), U); $finish; end endmodule\n"
+    );
+    let output = run_iverilog(&dir, "packed_positional", &source);
+    assert_eq!(output.lines().next(), Some("8 4"), "{output}");
+}
+
+/// An assignment pattern that no assignment-like context gives a type has
+/// none (IEEE 1800-2017 §10.9, §10.8). Verilator 5.054 refuses one as the
+/// value of a parameter written without a type, as an operand of `+`, as
+/// the argument of `$bits`, as the operand of a cast and as the condition
+/// of an `if`, each in its own words about an assignment pattern, and this
+/// crate reports each as one error of the language at the pattern, and
+/// nothing as unsupported. Where Verilator reads one, beside `==`, is in
+/// `verilator_gives_a_pattern_beside_an_equality_the_type_of_the_other_operand`.
+/// Icarus Verilog 13.0 stops on each with an internal fault (`sorry: I do
+/// not know how to elaborate assignment patterns using old method`), or
+/// reads `$bits` of one as 1, and is not asked.
+#[test]
+fn verilator_refuses_an_assignment_pattern_that_nothing_gives_a_type() {
+    if !have_reference(
+        "verilator",
+        "compare what a pattern with no type from its context is refused as",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "untyped-patterns");
+    let mut refused = 0;
+    for (name, items, at) in [
+        ("untyped", "localparam P = '{1, 2};", "'{1, 2}"),
+        (
+            "operand",
+            "localparam [7:0] a = 1; localparam P = '{1, 2} + a;",
+            "'{1, 2}",
+        ),
+        ("bits", "localparam int P = $bits('{1, 2});", "'{1, 2}"),
+        (
+            "cast",
+            "typedef int a_t[2]; localparam a_t A = a_t'('{1, 2});",
+            "'{1, 2}",
+        ),
+        (
+            "condition",
+            "function automatic int f(); if ('{1, 2}) return 1; return 0; endfunction \
+             localparam int P = f();",
+            "'{1, 2}",
+        ),
+    ] {
+        let (message, reported) = one_pattern_error(name, items);
+        assert!(
+            message.contains("has no type of its own"),
+            "{name}: {message}"
+        );
+        assert_eq!(reported, at, "{name}: {message}");
+        let Some(said) = verilator_refusal(&dir, &format!("untyped_{name}"), items) else {
+            panic!("{name}: Verilator reads the pattern");
+        };
+        assert!(
+            said.to_ascii_lowercase().contains("assignment pattern"),
+            "{name}: Verilator refuses the pattern for another reason:\n{said}"
+        );
+        refused += 1;
+    }
+    eprintln!(
+        "{refused} patterns with no type from their context refused by Verilator and reported \
+         as errors here"
+    );
+    assert_eq!(refused, 5);
+}
+
 /// The assignment patterns for a packed value that Verilator 5.054 alone
 /// reads (IEEE 1800-2017 §10.9): a replication, a name key, a `default` and
 /// an index key, a packed array, an integer atom type, and a pattern for a
