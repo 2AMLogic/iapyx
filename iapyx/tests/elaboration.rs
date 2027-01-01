@@ -6083,10 +6083,10 @@ fn a_local_assignment_target_cannot_select_past_the_last_dimension() {
 
 #[test]
 fn a_select_of_an_unread_assignment_target_type_reports_only_the_type_errors() {
-    // A typedef of an unpacked array type is one elaboration does not read.
+    // A forward typedef is one elaboration does not read.
     let found = systemverilog(
         "module top;
-            typedef logic [3:0] t [0:1];
+            typedef t;
             t v;
             initial v[1] = 4'b1;
         endmodule",
@@ -10708,8 +10708,8 @@ fn the_data_types_of_ieee_1800_are_read_and_the_rest_is_reported() {
         "  wire w; trireg (small) tr; wire #(1) late; supply0 gnd; wand wd;\n",
         "  uwire uw;\n",
         "  const int ci = 0; int q[$]; int da[]; int aa[int];\n",
-        // A typedef of an unpacked array type is the one still reported.
-        "  struct packed {logic x;} st; enum {A, B} en; typedef int u_t [2];\n",
+        // A forward typedef is one still reported.
+        "  struct packed {logic x;} st; enum {A, B} en; typedef u_t;\n",
         "endmodule\n",
     ));
     let design = &found.design;
@@ -10774,7 +10774,7 @@ fn the_data_types_of_ieee_1800_are_read_and_the_rest_is_reported() {
         "top.sv:8:47: an associative array",
         "top.sv:9:3: a struct, an enum",
         "top.sv:9:32: a struct, an enum",
-        "top.sv:9:48: a typedef",
+        "top.sv:9:48: a forward typedef",
     ] {
         assert!(has(&errors, wanted), "wanted {wanted:?} in {errors:#?}");
     }
@@ -24555,7 +24555,7 @@ fn assigning_an_array_with_too_few_dimensions_reports_the_initializer() {
     ));
     assert_eq!(
         problems(&found, Severity::Error),
-        ["top.sv:3:28: incompatible unpacked array dimensions: expected an array, found an integer"]
+        ["top.sv:3:28: an array of type `int $ [0:1]` cannot be assigned to an array parameter of type `int $ [0:1] [0:2]`"]
     );
 }
 
@@ -53479,7 +53479,7 @@ fn a_typedef_elaboration_does_not_read_is_reported_in_its_own_words() {
     let found = systemverilog(concat!(
         "module top;\n",
         "  typedef fwd_t;\n",
-        "  typedef logic [3:0] arr_t [0:1];\n",
+        "  typedef logic [3:0] dyn_t [];\n",
         "  typedef struct packed { logic a; } s_t;\n",
         "  typedef enum { A, B } e_t;\n",
         "  typedef logic signed [3:0] snib_t;\n",
@@ -53502,7 +53502,9 @@ fn a_typedef_elaboration_does_not_read_is_reported_in_its_own_words() {
     reported.sort();
     let mut expected = [
         format!("top.sv:2:3: a forward typedef {clause}"),
-        format!("top.sv:3:3: a typedef of an unpacked array type {clause}"),
+        format!(
+            "top.sv:3:29: a typedef of a dynamic array, a queue or an associative array {clause}"
+        ),
         format!(
             "top.sv:4:11: a typedef of a struct, a union, an enum, a class or a chandle {clause}"
         ),
@@ -53651,4 +53653,548 @@ fn a_range_after_a_type_name_stands_before_the_dimensions_of_the_type() {
         );
         assert_eq!(ty(&format!("{instance}.P")), pair, "{instance}.P");
     }
+}
+
+/// A dimension written after the name of a typedef makes the type an unpacked
+/// array (IEEE 1800-2017 §6.18, §7.4.2): the design holds the dimensions of
+/// the typedef after the packed dimensions of the type it writes, in a port
+/// declared in the body, a variable and a net, with the bounds of each
+/// instance. A dimension a declaration or another typedef writes stands
+/// before the dimensions of the type named (§7.4.5): `mem_t ba [2:0];` is an
+/// array of three `mem_t`. The design holds no object for the typedef.
+#[test]
+fn a_typedef_of_an_unpacked_array_type_gives_its_dimensions_to_each_declaration() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter int W = 4, parameter int D = 2) (a, y);\n",
+        "  typedef logic [W-1:0] mem_t [0:D-1];\n",
+        "  typedef mem_t two_t [1:0];\n",
+        "  typedef mem_t same_t;\n",
+        "  typedef int pair_t [2];\n",
+        "  typedef real grid_t [2][3:1];\n",
+        "  input mem_t a;\n",
+        "  output mem_t y;\n",
+        "  mem_t m;\n",
+        "  two_t t;\n",
+        "  same_t s;\n",
+        "  mem_t ba [2:0];\n",
+        "  two_t tt [4];\n",
+        "  wire mem_t w;\n",
+        "  pair_t p;\n",
+        "  grid_t g;\n",
+        "  assign y = a;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  logic [3:0] a [0:1], y [0:1];\n",
+        "  logic [7:0] b [0:2], z [0:2];\n",
+        "  leaf u (a, y);\n",
+        "  leaf #(8, 3) v (b, z);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let ty = |path: &str| {
+        design
+            .r#type(design.object(object(&found, path)).ty)
+            .clone()
+    };
+    let dims = |dims: &[(i64, i64)]| -> Vec<Dim> {
+        dims.iter()
+            .map(|&(left, right)| Dim::new(left, right))
+            .collect()
+    };
+    for (instance, left, last) in [("top.u", 3, 1), ("top.v", 7, 2)] {
+        let array = |unpacked: &[(i64, i64)]| iapyx::design::Type {
+            unpacked: dims(unpacked),
+            ..iapyx::design::Type::logic(dims(&[(left, 0)]), false)
+        };
+        for name in ["a", "y", "m", "s", "w"] {
+            assert_eq!(
+                ty(&format!("{instance}.{name}")),
+                array(&[(0, last)]),
+                "{instance}.{name}"
+            );
+        }
+        for (name, unpacked) in [
+            ("t", &[(1, 0), (0, last)][..]),
+            ("ba", &[(2, 0), (0, last)]),
+            ("tt", &[(0, 3), (1, 0), (0, last)]),
+        ] {
+            assert_eq!(
+                ty(&format!("{instance}.{name}")),
+                array(unpacked),
+                "{instance}.{name}"
+            );
+        }
+        assert_eq!(
+            ty(&format!("{instance}.p")),
+            iapyx::design::Type {
+                unpacked: dims(&[(0, 1)]),
+                ..iapyx::design::Type::of(Element::Int)
+            },
+            "{instance}.p"
+        );
+        assert_eq!(
+            ty(&format!("{instance}.g")),
+            iapyx::design::Type {
+                unpacked: dims(&[(0, 1), (3, 1)]),
+                ..iapyx::design::Type::of(Element::Real)
+            },
+            "{instance}.g"
+        );
+        let declared = names(&found, instance);
+        for typedef in ["mem_t", "two_t", "same_t", "pair_t", "grid_t"] {
+            assert!(
+                !declared.iter().any(|name| name == typedef),
+                "{instance}: {declared:?}"
+            );
+            assert!(design.find(&format!("{instance}.{typedef}")).is_none());
+        }
+    }
+}
+
+/// The type operator preserves the array whether its operand names a type
+/// or an object. A new dimension still comes first (§6.23, §7.4.5).
+#[test]
+fn the_type_operator_preserves_unpacked_dimensions_in_a_typedef() {
+    let found = systemverilog(
+        "module top;
+           typedef logic signed [3:0] row_t [7:6];
+           logic signed [3:0] a [7:6];
+           typedef row_t direct_t [4:6];
+           typedef type(row_t) by_name_t [4:6];
+           typedef type(a) by_object_t [4:6];
+           direct_t d;
+           by_name_t n;
+           by_object_t v;
+           localparam type T = type(n);
+           T t;
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let grid = iapyx::design::Type {
+        unpacked: vec![Dim::new(4, 6), Dim::new(7, 6)],
+        ..iapyx::design::Type::logic(vec![Dim::new(3, 0)], true)
+    };
+    for path in ["top.d", "top.n", "top.v", "top.T", "top.t"] {
+        let ty = design.object(object(&found, path)).ty;
+        assert_eq!(design.r#type(ty), &grid, "{path}");
+    }
+}
+
+#[test]
+fn an_unsupported_type_reference_identifies_the_unpacked_array() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int a [];\n",
+        "  typedef type(a) table_t [3];\n",
+        "  localparam type T = type(a);\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    // One report for the dynamic array itself and one for each reference.
+    assert_eq!(errors.len(), 3, "{errors:#?}");
+    for at in ["3:11", "4:23"] {
+        let wanted = format!("top.sv:{at}: the unpacked array type `int $ []`");
+        assert!(has(&errors, &wanted), "{errors:#?}");
+    }
+}
+
+/// An unpacked array type a typedef names is the type of a parameter, which
+/// is an array parameter of its dimensions (IEEE 1800-2017 §6.20.2), with the
+/// dimensions written after the name of the parameter before them, and the
+/// value of a type parameter, in its declaration and in the override of an
+/// instance (§6.20.3). A typedef of a type parameter takes the dimensions of
+/// the type each instance gives.
+#[test]
+fn an_unpacked_array_typedef_is_the_type_of_a_parameter_and_of_a_type_parameter() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter type T = logic [3:0], parameter int N = 2) ();\n",
+        "  typedef T row_t [N];\n",
+        "  typedef int pair_t [2];\n",
+        "  localparam type U = row_t;\n",
+        "  localparam pair_t P = '{7, 9};\n",
+        "  localparam pair_t Q [1:0] = '{'{1, 2}, '{3, 4}};\n",
+        "  U u;\n",
+        "  T xs [1:0];\n",
+        "endmodule\n",
+        "module holder ();\n",
+        "  typedef int pair_t [2];\n",
+        "  parameter pair_t S = '{default: 5};\n",
+        "endmodule\n",
+        "module top;\n",
+        "  typedef logic [3:0] mem_t [0:1];\n",
+        "  leaf a ();\n",
+        "  leaf #(.T(mem_t), .N(3)) b ();\n",
+        "  leaf #(mem_t) c ();\n",
+        "  holder h0 ();\n",
+        "  holder #(.S('{1, 2})) h1 ();\n",
+        "  holder h2 ();\n",
+        "  defparam h2.S = '{3, 4};\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let ty = |path: &str| {
+        design
+            .r#type(design.object(object(&found, path)).ty)
+            .clone()
+    };
+    let nibbles = |unpacked: &[(i64, i64)]| iapyx::design::Type {
+        unpacked: unpacked
+            .iter()
+            .map(|&(left, right)| Dim::new(left, right))
+            .collect(),
+        ..iapyx::design::Type::logic(vec![Dim::new(3, 0)], false)
+    };
+    let ints = |values: &[u64]| {
+        Const::Array(
+            values
+                .iter()
+                .map(|&value| Const::int(value, 32, true))
+                .collect(),
+        )
+    };
+    for instance in ["top.a", "top.b", "top.c"] {
+        assert_eq!(
+            parameter_value(&found, &format!("{instance}.P")),
+            ints(&[7, 9]),
+            "{instance}.P"
+        );
+        assert_eq!(
+            parameter_value(&found, &format!("{instance}.Q")),
+            Const::Array(vec![ints(&[1, 2]), ints(&[3, 4])]),
+            "{instance}.Q"
+        );
+        let q = ty(&format!("{instance}.Q"));
+        assert_eq!(
+            (q.element, q.unpacked),
+            (Element::Int, vec![Dim::new(1, 0), Dim::new(0, 1)]),
+            "{instance}.Q"
+        );
+    }
+    // An instance and a defparam override an array parameter of the type.
+    for (instance, values) in [("top.h0", [5, 5]), ("top.h1", [1, 2]), ("top.h2", [3, 4])] {
+        assert_eq!(
+            parameter_value(&found, &format!("{instance}.S")),
+            ints(&values),
+            "{instance}.S"
+        );
+    }
+    // The type an instance gives `T` holds its unpacked dimensions, and the
+    // dimensions written after a name stand before them.
+    for (instance, t, u, xs) in [
+        ("top.a", &[][..], &[(0, 1)][..], &[(1, 0)][..]),
+        ("top.b", &[(0, 1)], &[(0, 2), (0, 1)], &[(1, 0), (0, 1)]),
+        ("top.c", &[(0, 1)], &[(0, 1), (0, 1)], &[(1, 0), (0, 1)]),
+    ] {
+        assert_eq!(ty(&format!("{instance}.T")), nibbles(t), "{instance}.T");
+        assert_eq!(ty(&format!("{instance}.U")), nibbles(u), "{instance}.U");
+        assert_eq!(ty(&format!("{instance}.u")), nibbles(u), "{instance}.u");
+        assert_eq!(ty(&format!("{instance}.xs")), nibbles(xs), "{instance}.xs");
+    }
+}
+
+/// A whole array needs equivalent elements (§6.22, §7.6), including when
+/// an instance or a defparam supplies it. Its elements cannot be narrowed
+/// individually as the entries of an untyped assignment pattern can.
+#[test]
+fn an_array_parameter_rejects_incompatible_elements_before_conversion() {
+    let found = systemverilog(concat!(
+        "module leaf;\n",
+        "  typedef logic [3:0] narrow_t [2];\n",
+        "  parameter narrow_t Q = '{default: 0};\n",
+        "endmodule\n",
+        "module top;\n",
+        "  typedef logic [7:0] wide_t [2];\n",
+        "  typedef logic [3:0] narrow_t [2];\n",
+        "  localparam wide_t P = '{8'h4f, 8'h3a};\n",
+        "  localparam narrow_t Q = P;\n",
+        "  leaf #(.Q(P)) u ();\n",
+        "  leaf v ();\n",
+        "  defparam v.Q = P;\n",
+        "  localparam narrow_t R = wide_t'{1, 2};\n",
+        "endmodule\n",
+    ));
+    let mismatch = "an array of type `logic [7:0] $ [0:1]` cannot be assigned to an array \
+                    parameter of type `logic [3:0] $ [0:1]`";
+    let mut errors = problems(&found, Severity::Error);
+    let mut expected =
+        ["9:27", "10:13", "12:18", "13:27"].map(|at| format!("top.sv:{at}: {mismatch}"));
+    errors.sort();
+    expected.sort();
+    assert_eq!(errors, expected);
+}
+
+#[test]
+fn an_array_parameter_maps_equivalent_elements_by_position() {
+    let found = systemverilog(
+        "module leaf;
+           typedef logic [3:0] dst_t [4:5];
+           parameter dst_t Q = '{default: 0};
+           localparam int V = {Q[4], Q[5]};
+         endmodule
+         module top;
+           typedef logic [3:0] src_t [1:0];
+           typedef logic [3:0] dst_t [4:5];
+           localparam src_t P = '{8'h4f, 8'h3a};
+           localparam dst_t Q = P;
+           localparam int V = {Q[4], Q[5]};
+           leaf #(.Q(P)) u ();
+           leaf v ();
+           defparam v.Q = P;
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for path in ["top.V", "top.u.V", "top.v.V"] {
+        assert_eq!(
+            parameter_value(&found, path),
+            Const::int(0xfa, 32, true),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn an_inferred_array_parameter_obeys_the_element_limit_across_dimensions() {
+    let found = systemverilog(
+        "module top;
+           typedef bit table_t [100000];
+           localparam X = table_t'{default: 0};
+           localparam int N = $size(X);
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        top_parameter(&found, "N"),
+        Some(Const::int(100000, 32, true))
+    );
+
+    // The largest pattern also exceeds the evaluator's allocation limit.
+    // Reject the inferred parameter before trying to construct its value.
+    for dims in ["[100001]", "[400][300]", "[2000000]"] {
+        let found = systemverilog(&format!(
+            "module top;\n  typedef bit table_t {dims};\n  table_t v;\n  \
+             localparam X = table_t'{{default: 0}};\nendmodule"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            ["top.sv:4:18: an array parameter with more than 100000 elements"],
+            "{dims}"
+        );
+        assert_eq!(top_parameter(&found, "X"), None);
+    }
+
+    // Both overrides infer the array in the parent scope. The dimensions
+    // span two typedefs and the variable itself is legal.
+    let found = systemverilog(concat!(
+        "module leaf #(parameter P = 0) (); endmodule\n",
+        "module top;\n",
+        "  typedef bit row_t [300];\n",
+        "  typedef row_t table_t [400];\n",
+        "  table_t t;\n",
+        "  leaf #(.P((table_t'{default: 0}))) u ();\n",
+        "  leaf v ();\n",
+        "  defparam v.P = type(t)'{default: 0};\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:6:14: an array parameter with more than 100000 elements",
+            "top.sv:8:18: an array parameter with more than 100000 elements",
+        ]
+    );
+}
+
+/// An unpacked array typedef of a generate block is read once in each block:
+/// a dimension that names the genvar follows the iteration, and the typedef
+/// hides the one of the module inside the block alone.
+#[test]
+fn an_unpacked_array_typedef_of_a_generate_block_follows_the_genvar() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  typedef logic [3:0] t [2];\n",
+        "  for (genvar i = 1; i < 3; i++) begin : g\n",
+        "    typedef logic [i:0] t [i:0];\n",
+        "    t x;\n",
+        "  end\n",
+        "  t y;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let ty = |path: &str| {
+        design
+            .r#type(design.object(object(&found, path)).ty)
+            .clone()
+    };
+    for (path, packed, unpacked) in [
+        ("top.g[1].x", (1, 0), (1, 0)),
+        ("top.g[2].x", (2, 0), (2, 0)),
+        ("top.y", (3, 0), (0, 1)),
+    ] {
+        assert_eq!(
+            ty(path),
+            iapyx::design::Type {
+                unpacked: vec![Dim::new(unpacked.0, unpacked.1)],
+                ..iapyx::design::Type::logic(vec![Dim::new(packed.0, packed.1)], false)
+            },
+            "{path}"
+        );
+    }
+}
+
+/// What is wrong with an unpacked array typedef is reported once, where it
+/// is written. A range after the name of an unpacked array type makes no
+/// packed array (IEEE 1800-2017 §7.4.1), in a declaration, a typedef, a
+/// parameter and the value of a type parameter. A dimension is a positive
+/// constant size or a constant range (§7.4.2), each one of a typedef read
+/// for itself. A parameter of the type holds no more elements than an array
+/// parameter may, whichever of the typedef and the parameter writes the
+/// dimensions. A typedef of a dynamic array, a queue or an associative array
+/// is reported as not elaborated yet, and a dimension that reads the type
+/// being defined is a use of the type in its own definition.
+#[test]
+fn an_unpacked_array_typedef_reports_what_is_wrong_where_it_is_written() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter type T = int) (); T x; endmodule\n",
+        "module top;\n",
+        "  int v;\n",
+        "  typedef logic [3:0] mem_t [0:1];\n",
+        "  typedef int pair_t [2];\n",
+        "  mem_t [1:0] a;\n",
+        "  typedef mem_t [1:0] bad_t;\n",
+        "  localparam pair_t [1:0] P = 0;\n",
+        "  leaf #(.T(mem_t [1:0])) u ();\n",
+        "  typedef logic [3:0] zero_t [0];\n",
+        "  typedef logic [3:0] neg_t [-1];\n",
+        "  typedef logic [3:0] var_t [v];\n",
+        "  typedef logic [3:0] real_t [0:1.5];\n",
+        "  typedef logic [3:0] x_t [1'bx:0];\n",
+        "  typedef int wide_t [(72'd1 << 70):0];\n",
+        "  typedef int big_t [200000];\n",
+        "  localparam big_t B = '{default: 0};\n",
+        "  early_t e;\n",
+        "  typedef logic early_t [2];\n",
+        "  typedef nothing_t n_t [2];\n",
+        "  typedef struct packed { logic a; } st_t [2];\n",
+        "  typedef int two_bad_t [0][v];\n",
+        "  typedef logic [3:0] q_t [$];\n",
+        "  typedef int a_t [string];\n",
+        "  typedef int w_t [*];\n",
+        "  typedef int mix_t [2][];\n",
+        "  typedef real grid_t [400][400];\n",
+        "  localparam grid_t G = '{default: 0.0};\n",
+        "  localparam pair_t H [60000] = '{default: 0};\n",
+        "  localparam pair_t S = 5;\n",
+        "  typedef logic [3:0] self_t [$bits(self_t)];\n",
+        "endmodule\n",
+    ));
+    let no_bits = "has no bits to sign or to repeat in a dimension";
+    let size = "the size of an array shall be a positive constant";
+    let variable = "`v` is a variable: a constant expression may only read parameters, \
+                    localparams, specparams, genvars and the members of enums";
+    let unread = "(IEEE 1800 clause 6) is not elaborated yet";
+    let dynamic = "a typedef of a dynamic array, a queue or an associative array";
+    let elements = "an array parameter with more than 100000 elements";
+    let mut reported = problems(&found, Severity::Error);
+    reported.sort();
+    let mut expected = [
+        format!("top.sv:6:3: `logic [3:0] $ [0:1]` {no_bits}"),
+        format!("top.sv:7:11: `logic [3:0] $ [0:1]` {no_bits}"),
+        format!("top.sv:8:14: `int $ [0:1]` {no_bits}"),
+        format!("top.sv:9:13: `logic [3:0] $ [0:1]` {no_bits}"),
+        format!("top.sv:10:30: {size}"),
+        format!("top.sv:11:29: {size}"),
+        format!("top.sv:12:30: {variable}"),
+        "top.sv:13:33: `real` is not an integer".to_owned(),
+        "top.sv:14:27: the bounds of a range shall be constant".to_owned(),
+        "top.sv:15:22: an unpacked dimension whose bounds are not 64-bit integers".to_owned(),
+        format!("top.sv:17:20: {elements}"),
+        "top.sv:18:3: the type `early_t` is used before the typedef that declares it".to_owned(),
+        format!(
+            "top.sv:20:11: a typedef of a named type that is no typedef and no type parameter \
+             the scope elaborates {unread}"
+        ),
+        format!(
+            "top.sv:21:11: a typedef of a struct, a union, an enum, a class or a chandle {unread}"
+        ),
+        format!("top.sv:22:25: {size}"),
+        format!("top.sv:22:29: {variable}"),
+        format!("top.sv:23:27: {dynamic} {unread}"),
+        format!("top.sv:24:19: {dynamic} {unread}"),
+        format!("top.sv:25:19: {dynamic} {unread}"),
+        format!("top.sv:26:24: {dynamic} {unread}"),
+        format!("top.sv:28:21: {elements}"),
+        format!("top.sv:29:23: {elements}"),
+        "top.sv:30:25: the array parameter `S` of `top` takes an array, not `5`".to_owned(),
+        "top.sv:31:37: `self_t` is used in its own definition".to_owned(),
+    ];
+    expected.sort();
+    assert_eq!(reported, expected);
+    for diagnostic in &found.diagnostics {
+        let unsupported = diagnostic.message.ends_with(unread);
+        assert_eq!(
+            diagnostic.code == Code::Unsupported,
+            unsupported,
+            "{}",
+            diagnostic.message
+        );
+        assert_eq!(
+            diagnostic.section,
+            (unsupported || diagnostic.message.contains("early_t"))
+                .then_some(Section::AggregateTypes),
+            "{}",
+            diagnostic.message
+        );
+    }
+}
+
+/// A typedef of the compilation unit is not read yet, whatever type it
+/// writes: one of an unpacked array type is reported as a typedef, as any
+/// other of the compilation unit is.
+#[test]
+fn an_unpacked_array_typedef_of_the_compilation_unit_is_reported_as_a_typedef() {
+    let found = systemverilog(concat!(
+        "typedef logic [3:0] unit_t [2];\n",
+        "typedef logic [3:0] word_t;\n",
+        "module top;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:1:1: a typedef (IEEE 1800 clause 6) is not elaborated yet",
+            "top.sv:2:1: a typedef (IEEE 1800 clause 6) is not elaborated yet",
+        ]
+    );
+}
+
+/// A parameter typed by the type of an unpacked array, `type(arr)`, is an
+/// array parameter of the dimensions of that type (IEEE 1800-2017 §6.20.2,
+/// §6.23), as one typed by an unpacked array typedef is.
+#[test]
+fn a_parameter_typed_by_the_type_of_an_unpacked_array_is_an_array_parameter() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int arr [2];\n",
+        "  localparam type(arr) P = '{4, 5};\n",
+        "  localparam type(arr) Q [1:0] = '{'{1, 2}, '{3, 4}};\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let ints = |values: &[u64]| {
+        Const::Array(
+            values
+                .iter()
+                .map(|&value| Const::int(value, 32, true))
+                .collect(),
+        )
+    };
+    assert_eq!(parameter_value(&found, "top.P"), ints(&[4, 5]));
+    assert_eq!(
+        parameter_value(&found, "top.Q"),
+        Const::Array(vec![ints(&[1, 2]), ints(&[3, 4])])
+    );
 }
