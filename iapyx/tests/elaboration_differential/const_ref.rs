@@ -160,7 +160,7 @@ fn a_reference_in_a_detached_fork_is_recorded_against_both_references() {
 
 /// Icarus 13.0 rejects these reference declarations. Each case records
 /// whether Verilator accepts the program.
-fn check_references(
+pub(super) fn check_references(
     source: &Path,
     program: &str,
     references: &[(&str, PathBuf, String)],
