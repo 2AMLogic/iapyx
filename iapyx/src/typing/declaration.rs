@@ -24,7 +24,6 @@ use crate::typing::evaluator::{
 };
 use crate::typing::expr::{index_number, undetermined_parameter_read, Index};
 use crate::typing::literal::{self, MAX_WIDTH};
-use crate::typing::operators::operator_name;
 use crate::typing::scope::{identifier_key, Binding, FunctionReturnTypes, MapScope, Resolver};
 use crate::typing::value::Value;
 
@@ -664,8 +663,8 @@ impl Evaluator<'_> {
             return Some(self.error(
                 range,
                 format!(
-                    "a type reference is compared with another by {TYPE_COMPARISONS}, not with `{}`",
-                    operator_name(kind)
+                    "a type reference is compared with another by {TYPE_COMPARISONS}, not with {}",
+                    kind.name()
                 ),
             ));
         };
