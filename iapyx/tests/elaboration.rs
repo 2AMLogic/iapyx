@@ -24303,7 +24303,7 @@ fn assigning_an_array_with_too_few_dimensions_reports_the_initializer() {
     ));
     assert_eq!(
         problems(&found, Severity::Error),
-        ["top.sv:3:28: incompatible unpacked array dimensions: expected an array, found an integer"]
+        ["top.sv:3:28: an array of type `int $ [0:1]` cannot be assigned to an array parameter of type `int $ [0:1] [0:2]`"]
     );
 }
 
@@ -53593,6 +53593,118 @@ fn an_unpacked_array_typedef_is_the_type_of_a_parameter_and_of_a_type_parameter(
         assert_eq!(ty(&format!("{instance}.u")), nibbles(u), "{instance}.u");
         assert_eq!(ty(&format!("{instance}.xs")), nibbles(xs), "{instance}.xs");
     }
+}
+
+/// A whole array needs equivalent elements (§6.22, §7.6), including when
+/// an instance or a defparam supplies it. Its elements cannot be narrowed
+/// individually as the entries of an untyped assignment pattern can.
+#[test]
+fn an_array_parameter_rejects_incompatible_elements_before_conversion() {
+    let found = systemverilog(concat!(
+        "module leaf;\n",
+        "  typedef logic [3:0] narrow_t [2];\n",
+        "  parameter narrow_t Q = '{default: 0};\n",
+        "endmodule\n",
+        "module top;\n",
+        "  typedef logic [7:0] wide_t [2];\n",
+        "  typedef logic [3:0] narrow_t [2];\n",
+        "  localparam wide_t P = '{8'h4f, 8'h3a};\n",
+        "  localparam narrow_t Q = P;\n",
+        "  leaf #(.Q(P)) u ();\n",
+        "  leaf v ();\n",
+        "  defparam v.Q = P;\n",
+        "  localparam narrow_t R = wide_t'{1, 2};\n",
+        "endmodule\n",
+    ));
+    let mismatch = "an array of type `logic [7:0] $ [0:1]` cannot be assigned to an array \
+                    parameter of type `logic [3:0] $ [0:1]`";
+    let mut errors = problems(&found, Severity::Error);
+    let mut expected =
+        ["9:27", "10:13", "12:18", "13:27"].map(|at| format!("top.sv:{at}: {mismatch}"));
+    errors.sort();
+    expected.sort();
+    assert_eq!(errors, expected);
+}
+
+#[test]
+fn an_array_parameter_maps_equivalent_elements_by_position() {
+    let found = systemverilog(
+        "module leaf;
+           typedef logic [3:0] dst_t [4:5];
+           parameter dst_t Q = '{default: 0};
+           localparam int V = {Q[4], Q[5]};
+         endmodule
+         module top;
+           typedef logic [3:0] src_t [1:0];
+           typedef logic [3:0] dst_t [4:5];
+           localparam src_t P = '{8'h4f, 8'h3a};
+           localparam dst_t Q = P;
+           localparam int V = {Q[4], Q[5]};
+           leaf #(.Q(P)) u ();
+           leaf v ();
+           defparam v.Q = P;
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for path in ["top.V", "top.u.V", "top.v.V"] {
+        assert_eq!(
+            parameter_value(&found, path),
+            Const::int(0xfa, 32, true),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn an_inferred_array_parameter_obeys_the_element_limit_across_dimensions() {
+    let found = systemverilog(
+        "module top;
+           typedef bit table_t [100000];
+           localparam X = table_t'{default: 0};
+           localparam int N = $size(X);
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        top_parameter(&found, "N"),
+        Some(Const::int(100000, 32, true))
+    );
+
+    // The largest pattern also exceeds the evaluator's allocation limit.
+    // Reject the inferred parameter before trying to construct its value.
+    for dims in ["[100001]", "[400][300]", "[2000000]"] {
+        let found = systemverilog(&format!(
+            "module top;\n  typedef bit table_t {dims};\n  table_t v;\n  \
+             localparam X = table_t'{{default: 0}};\nendmodule"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            ["top.sv:4:18: an array parameter with more than 100000 elements"],
+            "{dims}"
+        );
+        assert_eq!(top_parameter(&found, "X"), None);
+    }
+
+    // Both overrides infer the array in the parent scope. The dimensions
+    // span two typedefs and the variable itself is legal.
+    let found = systemverilog(concat!(
+        "module leaf #(parameter P = 0) (); endmodule\n",
+        "module top;\n",
+        "  typedef bit row_t [300];\n",
+        "  typedef row_t table_t [400];\n",
+        "  table_t t;\n",
+        "  leaf #(.P((table_t'{default: 0}))) u ();\n",
+        "  leaf v ();\n",
+        "  defparam v.P = type(t)'{default: 0};\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:6:14: an array parameter with more than 100000 elements",
+            "top.sv:8:18: an array parameter with more than 100000 elements",
+        ]
+    );
 }
 
 /// An unpacked array typedef of a generate block is read once in each block:

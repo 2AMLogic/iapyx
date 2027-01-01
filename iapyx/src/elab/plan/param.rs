@@ -11,7 +11,7 @@ use super::hierarchy::const_fn;
 use super::hierarchy::MAX_ELEMENTS;
 use super::value::Value;
 use crate::design::{Code, Diagnostic, Dim, Element, Loc, Section};
-use crate::typing::data_type::{ArrayDimension, DataType, ElementType, RealType};
+use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, RealType};
 use crate::typing::{signing_only, writes_type};
 
 /// The scope a parameter's type and value are read in. A constant
@@ -338,7 +338,7 @@ impl ResolvedType {
     }
 
     /// The parameter type a written data type makes: an integral type with
-    /// its range, a real or a string.
+    /// its range, a real, a string or an unpacked array of these.
     fn of_data_type(cx: &mut impl Expressions, node: &SyntaxNode, ty: &DataType) -> Self {
         let what = match ty {
             DataType::Vector(vector) => {
@@ -362,17 +362,14 @@ impl ResolvedType {
             // first, as one written with them after its name is.
             DataType::Array(array) => {
                 let mut ty = Self::of_data_type(cx, node, &array.element);
+                if matches!(ty, Self::Error) {
+                    return Self::Error;
+                }
+                let mut elements = ty.elements();
                 for dim in array.dims.iter().rev() {
-                    if matches!(ty, Self::Error) {
-                        return Self::Error;
-                    }
-                    let ArrayDimension::Fixed(range) = dim else {
-                        cx.unsupported_type(node, DYNAMIC_ARRAY_PARAMETER);
+                    let Some(range) = parameter_dimension(cx, node, dim, &mut elements) else {
                         return Self::Error;
                     };
-                    if !holds_elements(cx, node, (range.left, range.right), ty.elements()) {
-                        return Self::Error;
-                    }
                     ty = Self::Array {
                         left: range.left,
                         right: range.right,
@@ -738,41 +735,47 @@ fn resolve_written(
     })
 }
 
-/// One unpacked dimension of an array parameter: `[msb:lsb]` or `[size]`
-/// (IEEE 1800 §6.7). An array parameter holds at most [`MAX_ELEMENTS`]
-/// elements in all; `inner` is how many the dimensions written after this
-/// one hold.
-fn array_bounds(cx: &mut impl Expressions, dim: &SyntaxNode, inner: usize) -> Option<(i128, i128)> {
-    let ArrayDimension::Fixed(range) = cx.unpacked_dimension(dim)? else {
-        cx.unsupported_type(dim, DYNAMIC_ARRAY_PARAMETER);
-        return None;
-    };
-    let bounds = (range.left, range.right);
-    holds_elements(cx, dim, bounds, inner).then_some(bounds)
-}
-
-/// What an array parameter with a dimension of no fixed size is reported as.
-const DYNAMIC_ARRAY_PARAMETER: &str =
-    "an array parameter of a dynamic, a queue or an associative dimension";
-
-/// Whether an array parameter of one more dimension, `bounds`, over `inner`
-/// elements holds no more than [`MAX_ELEMENTS`]; reported at `at` when it
-/// holds more.
-fn holds_elements(
+/// Count one unpacked dimension toward the limit on the whole parameter,
+/// whether the dimension is written on the parameter, named or inferred.
+fn parameter_dimension(
     cx: &mut impl Expressions,
     at: &SyntaxNode,
-    (left, right): (i128, i128),
-    inner: usize,
-) -> bool {
-    let count = left.abs_diff(right).saturating_add(1);
-    let fits = count.saturating_mul(inner as u128) <= MAX_ELEMENTS as u128;
-    if !fits {
+    dim: &ArrayDimension,
+    elements: &mut usize,
+) -> Option<Range> {
+    let ArrayDimension::Fixed(range) = dim else {
+        cx.unsupported_type(
+            at,
+            "an array parameter of a dynamic, a queue or an associative dimension",
+        );
+        return None;
+    };
+    let count = range
+        .checked_len()
+        .and_then(|len| usize::try_from(len).ok())
+        .and_then(|len| elements.checked_mul(len));
+    let Some(count) = count.filter(|&n| n <= MAX_ELEMENTS) else {
         cx.report(
             at,
             format!("an array parameter with more than {MAX_ELEMENTS} elements"),
         );
+        return None;
+    };
+    *elements = count;
+    Some(*range)
+}
+
+/// A typed pattern supplies the inferred parameter's dimensions (§10.9).
+/// Check its prefix in the source scope before allocating the pattern.
+fn check_inferred_pattern(cx: &mut impl Expressions, pattern: &SyntaxNode) -> Option<()> {
+    let prefix = cx.written_type(&pattern.child_node(DATA_TYPE)?)?;
+    if let DataType::Array(array) = prefix {
+        let mut elements = 1;
+        for dim in array.shape().0 {
+            parameter_dimension(cx, pattern, dim, &mut elements)?;
+        }
     }
-    fits
+    Some(())
 }
 
 /// Resolve packed bounds in the declaring scope before evaluating the value.
@@ -803,15 +806,17 @@ pub(crate) fn resolve_param_type(
                 return ResolvedType::Error;
             }
             // The element is an array itself when a typedef names one.
-            let mut inner = ty.elements();
+            let mut elements = ty.elements();
             for dim in dims.iter().rev() {
-                let Some((left, right)) = array_bounds(cx, dim, inner) else {
+                let Some(dimension) = cx.unpacked_dimension(dim) else {
                     return ResolvedType::Error;
                 };
-                inner = inner.saturating_mul((left.abs_diff(right).saturating_add(1)) as usize);
+                let Some(range) = parameter_dimension(cx, dim, &dimension, &mut elements) else {
+                    return ResolvedType::Error;
+                };
                 ty = ResolvedType::Array {
-                    left,
-                    right,
+                    left: range.left,
+                    right: range.right,
                     element: Box::new(ty),
                 };
             }
@@ -919,9 +924,26 @@ fn evaluate_value(
             plain(cx.expression(node, target.as_ref()).value)
         }
         ResolvedType::Array { .. } => {
-            let value = cx.expression_in_width(node, None).value;
+            let Read { value, ty: source } = cx.expression_in_width(node, None);
             match value {
-                Value::Array { .. } | Value::Error => plain(convert(cx, value, ty, node)),
+                Value::Array { .. } => {
+                    // A whole array needs equivalent element types before
+                    // conversion maps its bounds by position (§6.22, §7.6).
+                    let target = const_fn::declared_parameter_type(ty)
+                        .expect("an array parameter has a declared element type");
+                    if !target.accepts_aggregate_assignment(&source) {
+                        cx.report(
+                            node,
+                            format!(
+                                "an array of type `{source}` cannot be assigned to an array \
+                                 parameter of type `{target}`"
+                            ),
+                        );
+                        return plain(Value::Error);
+                    }
+                    plain(convert(cx, value, ty, node))
+                }
+                Value::Error => plain(Value::Error),
                 _ => {
                     let report = format!(
                         "the array parameter `{name}` of `{module}` takes an array, not `{}`",
@@ -941,13 +963,14 @@ fn evaluate_value(
                 cx.report(node, report);
                 return (Value::Error, None);
             }
+            let infer = matches!(ty, ResolvedType::Inferred(_));
+            if infer && form == TYPED_ASSIGN_PATTERN && check_inferred_pattern(cx, &inner).is_none()
+            {
+                return plain(Value::Error);
+            }
             let width = ty.width();
-            let (value, inferred) = if matches!(ty, ResolvedType::Inferred(_)) {
-                let read = cx.expression_in_width(node, None);
-                (read.value, Some(read.ty))
-            } else {
-                (cx.expression_in_width(node, width).value, None)
-            };
+            let Read { value, ty: source } = cx.expression_in_width(node, width);
+            let inferred = infer.then_some(source);
             let value = match value {
                 Value::Type(_) => {
                     let report = if is_a_name(node) {

@@ -292,12 +292,13 @@ endmodule
 /// value an instance gives a type parameter; a size after the name of a
 /// typedef is a positive constant (§7.4.2) that does not read the type being
 /// defined; and the typedef is declared before the type is named (§6.18).
-/// Both references refuse each.
+/// Verilator also rejects a whole array with narrower destination elements
+/// (§7.6). Icarus Verilog stops at the array parameter supplying the value.
 #[test]
 fn an_unpacked_array_typedef_is_refused_where_the_references_refuse_it() {
     let no_bits = "`logic [3:0] $ [0:1]` has no bits to sign or to repeat in a dimension";
     let size = "the size of an array shall be a positive constant";
-    let cases: [Refused; 9] = [
+    let cases: [Refused; 10] = [
         (
             "module top;\n  typedef logic [3:0] mem_t [0:1];\n  mem_t [1:0] x;\nendmodule\n",
             "mem_t [1:0] x",
@@ -363,6 +364,15 @@ fn an_unpacked_array_typedef_is_refused_where_the_references_refuse_it() {
             "`self_t` is used in its own definition",
             "Dimension size must be greater than zero",
             "Typedef has self-reference",
+        ),
+        (
+            "module top;\n  typedef logic [7:0] wide_t [2];\n  typedef logic [3:0] narrow_t [2];\n  \
+             localparam wide_t P = '{8'h4f, 8'h3a};\n  localparam narrow_t Q = P;\n  \
+             initial $display(\"%m Q=%0d %0d\", Q[0], Q[1]);\nendmodule\n",
+            "P;",
+            "an array of type `logic [7:0] $ [0:1]` cannot be assigned to an array parameter of type `logic [3:0] $ [0:1]`",
+            "Unable to evaluate parameter P value",
+            "logic[7:0]$[0:1]",
         ),
     ];
     all_three_refuse("typedefs-of-unpacked-array-types-refused", &cases);
