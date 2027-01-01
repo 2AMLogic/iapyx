@@ -40355,6 +40355,71 @@ fn a_bound_name_resolution_cannot_read_is_not_compared() {
         "class B #(parameter N = 2); virtual function void f(int a[N]); endfunction endclass\n\
          class D extends B#(3); function void f(int a[3]); endfunction endclass\nmodule top; D d; endmodule\n",
     ));
+    // A base that a type parameter gives can hold a constant that hides the
+    // one declared further out (§8.15, §8.25): `W` is 4 in `Mix#(Base)`.
+    let mixed = |class: &str, rest: &str| {
+        format!(
+            "package q; localparam W = 8; endpackage\n\
+             package p; localparam W = 8;\n\
+             class Base; localparam W = 4; class q; localparam W = 4; endclass\n\
+             virtual function void f(int a[4]); endfunction endclass\n\
+             class Mix #(type T = Base) extends T; {class} endclass\n\
+             {rest}\nendpackage\nmodule top; endmodule\n"
+        )
+    };
+    let method = "virtual function void f(int a[W]); endfunction";
+    let prototype = "extern virtual function void f(int a[W]);";
+    for (class, rest) in [
+        // An override, of a method of the class and in a class derived
+        // from it.
+        (
+            method,
+            "class E extends Mix#(Base); virtual function void f(int a[4]); endfunction endclass",
+        ),
+        (
+            "",
+            "class E extends Mix#(Base); virtual function void f(int a[W]); endfunction endclass\n\
+             class F extends E; virtual function void f(int a[4]); endfunction endclass",
+        ),
+        // A prototype, and a constant initialized in the class.
+        (prototype, "function void Mix::f(int a[4]); endfunction"),
+        (
+            "localparam V = W; extern virtual function void f(int a[V]);",
+            "function void Mix::f(int a[4]); endfunction",
+        ),
+        // A class nested in the class, and a package the base can hide.
+        (
+            "class N; virtual function void g(int a[W]); endfunction endclass\n\
+             class O extends N; virtual function void g(int a[4]); endfunction endclass",
+            "",
+        ),
+        (
+            "extern virtual function void f(int a[q::W]);",
+            "function void Mix::f(int a[4]); endfunction",
+        ),
+    ] {
+        clean(&resolve(&mixed(class, rest)));
+    }
+    // A constant the search finds before it reaches that base is compared.
+    for (class, rest) in [
+        (
+            "localparam W = 5; extern function void g(int a[W]);",
+            "function void Mix::g(int a[4]); endfunction",
+        ),
+        (
+            "localparam W = 5;",
+            "class E extends Mix#(Base); extern function void g(int a[W]); endclass\n\
+             function void E::g(int a[4]); endfunction",
+        ),
+    ] {
+        let design = resolve(&mixed(class, rest));
+        assert_eq!(design.diagnostics().len(), 1, "{}", design.render());
+        assert!(
+            design.render().contains("(read as `int[0:4]`)"),
+            "{}",
+            design.render()
+        );
+    }
     // What the body of the method declares or imports is read after the
     // header is compared.
     for body in [

@@ -114,6 +114,25 @@ impl SyntaxNode {
         self.children().filter(move |node| node.kind() == kind)
     }
 
+    /// The child node whose text holds the byte at `offset` of the source;
+    /// `None` when a token holds it or it is outside this node. It does not
+    /// scan the children, as a search of [`Self::children`] does.
+    pub fn child_at(&self, offset: TextSize) -> Option<SyntaxNode> {
+        if offset < self.offset {
+            return None;
+        }
+        let index = self.green.child_index_at(offset - self.offset)?;
+        let GreenElement::Node(node) = &self.green.children()[index] else {
+            return None;
+        };
+        Some(SyntaxNode {
+            green: node.clone(),
+            offset: self.offset + self.green.child_offset(index),
+            source: self.source.clone(),
+            language: self.language,
+        })
+    }
+
     /// The first child node that is not an attribute instance: what an
     /// item holds after the attribute instances that precede it (IEEE
     /// 1364-2005 §5.1; IEEE 1800 §5.12).
