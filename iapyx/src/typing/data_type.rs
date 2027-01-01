@@ -498,6 +498,11 @@ impl ArrayType {
         self.shape().1
     }
 
+    /// How many unpacked dimensions the array has, through typedef layers.
+    pub(super) fn dimension_count(&self) -> usize {
+        self.shape().0.count()
+    }
+
     /// The number of elements of a fixed-size array; `None` when any
     /// dimension is not fixed.
     pub fn element_count(&self) -> Option<u128> {

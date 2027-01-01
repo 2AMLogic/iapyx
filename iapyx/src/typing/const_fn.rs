@@ -9,7 +9,6 @@
 //! of a budget, so a loop that never ends is reported, not waited for.
 
 mod case_matches;
-pub(super) use case_matches::PatternNames;
 mod formals;
 mod validate;
 
@@ -38,12 +37,13 @@ use crate::typing::expr::{
 };
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{
-    array_receiver, array_written, bare_write_name, deferred_array_method, dotted_method_name,
-    gives_no_value, has_no_methods, iterated_key, method_of, no_such_method, putc, sorted_keys,
-    string_byte, string_written, wildcard_index, writing_method, ArrayMethod, EnumMethod, Method,
-    MethodCall,
+    array_receiver, array_written, bare_method_name, bare_write_name, deferred_array_method,
+    dotted_method_name, gives_no_value, has_no_methods, iterated_key, method_of, no_such_method,
+    putc, sorted_keys, string_byte, string_written, wildcard_index, writing_method, ArrayMethod,
+    EnumMethod, Method, MethodCall,
 };
 use crate::typing::operators::Operand;
+use crate::typing::reductions::{children_in_scope, Reduction};
 use crate::typing::scope::{identifier_key, Binding, ConstantName, FunctionScope, Resolver};
 use crate::typing::system::{constant_function, queries_type};
 use crate::typing::value::Value;
@@ -1030,7 +1030,7 @@ impl<'a> Evaluator<'a> {
                 }
                 _ => {}
             }
-            let children: Vec<_> = node.children().collect();
+            let children: Vec<_> = children_in_scope(&node).collect();
             for child in children.into_iter().rev() {
                 if Some(child.text_range()) != callee {
                     pending.push((child, follows));
@@ -1516,8 +1516,7 @@ impl<'a> Evaluator<'a> {
                     | SyntaxKind::ASSIGN_PATTERN
                     | SyntaxKind::TAGGED_EXPR
                     | SyntaxKind::MEMBER_EXPR
-            ) || bare_write(&node).is_some()
-                || dotted_name(&node).is_some()
+            ) || dotted_method(&node).is_some()
                 || predicate_of(&node).is_some()
                 || ast::CaseStmt::cast(node).is_some_and(|case| case.is_matches())
         }) {
@@ -2614,25 +2613,10 @@ impl Frame<'_> {
 
     /// Spends one step of the budget of the call.
     fn step(&self, evaluator: &mut Evaluator<'_>, range: TextRange) -> Ran {
-        let spent = if evaluator.checking_body_declarations {
-            &evaluator.spendings.declaration_steps
-        } else {
-            &evaluator.spendings.steps
-        };
-        let steps = spent.get() + 1;
-        spent.set(steps);
-        if steps > evaluator.options.max_steps {
-            evaluator.diags.evaluation_limited = true;
-            report(
-                evaluator,
-                range,
-                format!(
-                    "the constant function did not finish within {} statements",
-                    evaluator.options.max_steps
-                ),
-            )
-        } else {
+        if evaluator.spend_step(range, "the constant function") {
             Ok(Flow::Next)
+        } else {
+            Err(())
         }
     }
 
@@ -2951,7 +2935,7 @@ impl Frame<'_> {
                 // reading the active tag, which depends on execution.
                 LVALUE if mode == FrameMode::CheckDeclarations => {
                     if let Some(target) = ast::Lvalue::from_syntax(node.clone()).expr() {
-                        if target.kind() == MEMBER_EXPR || dotted_name(&target).is_some() {
+                        if target.kind() == MEMBER_EXPR || dotted_method(&target).is_some() {
                             self.read_declarations(evaluator, |inner| inner.type_of(&target));
                             continue;
                         }
@@ -3048,7 +3032,7 @@ impl Frame<'_> {
                 node.kind(),
                 ASSIGN_PATTERN | TYPE_EXPR | PATTERN_ITEM | NEW_EXPR
             );
-            pending.extend(node.children());
+            pending.extend(children_in_scope(&node));
         }
         if check_calls_only {
             // Calls within an argument are checked by the outer call.
@@ -3067,7 +3051,9 @@ impl Frame<'_> {
     /// including standalone paths and statements that never run
     /// (IEEE 1800-2017 §6.16, §6.19.5, §7.5, §7.9, §7.10.2).
     /// For a named receiver, type the path and report its errors without
-    /// reading arguments. Name resolution has already checked the body.
+    /// reading arguments. Name resolution has already checked the body. A
+    /// reduction of an array is typed whole, as its `with` clause gives the
+    /// type it combines (§7.12.3).
     /// For an expression receiver, use [`Self::check_expression_method`].
     /// `statement` means the expression stands on its own as a subroutine
     /// call. Returns `false` after reporting an error.
@@ -3096,11 +3082,13 @@ impl Frame<'_> {
             if let Some(member) = ast::MemberExpr::cast(node.clone()) {
                 // Checking the receiver also checks its descendants. Walk
                 // only the arguments, under the usual type-query exclusions.
-                if let Some(args) = member.args() {
-                    let start = pending.len();
-                    pending.extend(args.args().map(|arg| arg.syntax().clone()));
-                    pending[start..].reverse();
-                }
+                let args = children_in_scope(&node).filter_map(ast::ArgList::cast);
+                let start = pending.len();
+                pending.extend(args.flat_map(|list| {
+                    let args = list.args().map(|arg| arg.syntax().clone());
+                    args.collect::<Vec<_>>()
+                }));
+                pending[start..].reverse();
                 valid &= self.check_expression_method(
                     evaluator,
                     &member,
@@ -3117,26 +3105,27 @@ impl Frame<'_> {
                         .skip(1)
                         .map(|argument| argument.syntax().clone()),
                 ),
-                None => pending.extend(node.children()),
+                None => pending.extend(children_in_scope(&node)),
             }
             pending[start..].reverse();
-            let (callee, call) = match ast::Call::cast(node.clone()) {
-                Some(call) => (call.callee(), Some(call)),
-                None if callees.contains(&node) => continue,
-                None => (ast::PathExpr::cast(node.clone()), None),
+            if callees.contains(&node) {
+                continue;
+            }
+            let Some((callee, name, call)) = dotted_method(&node) else {
+                continue;
             };
-            let Some(callee) = callee else { continue };
             if call.is_some() {
                 callees.push(callee.syntax().clone());
             }
             let at = callee.syntax().text_range();
-            // A `with` clause is reported where the call is typed.
-            if node.child_node(SyntaxKind::WITH_CLAUSE).is_some() {
+            let text = identifier_key(name.first_token_text().unwrap_or_default());
+            // The `with` clause of any other method is reported where the
+            // call is typed.
+            if node.child_node(SyntaxKind::WITH_CLAUSE).is_some()
+                && Reduction::from_name(text).is_none()
+            {
                 continue;
             }
-            let Some(name) = dotted_method_name(&callee) else {
-                continue;
-            };
             if !self.method_receiver_named(&callee) {
                 continue;
             }
@@ -3160,7 +3149,6 @@ impl Frame<'_> {
                         && (call.is_some() || (statement && node == *expression)) => {}
                 _ => continue,
             }
-            let text = identifier_key(name.first_token_text().unwrap_or_default());
             let Some(method) = method_of(&receiver.ty, text) else {
                 // A method this crate does not read yet is reported where
                 // its statement is typed, as every construct is.
@@ -3179,6 +3167,13 @@ impl Frame<'_> {
                 continue;
             }
             let counted = self.read_declarations(evaluator, |inner| match &call {
+                _ if matches!(method, Method::Reduction(_)) => {
+                    let call = call
+                        .as_ref()
+                        .map_or_else(|| MethodCall::bare(&name), MethodCall::from);
+                    let reduced = inner.method_call(receiver, method, &name, call, false, None);
+                    reduced.ty != DataType::Error
+                }
                 Some(call) => inner
                     .method_argument_count(method, &receiver.ty, &MethodCall::from(call))
                     .is_ok(),
@@ -3225,6 +3220,11 @@ impl Frame<'_> {
                     .error(name.text_range(), no_such_method(text, &ty));
                 return false;
             };
+            if matches!(method, Method::Reduction(_)) {
+                let receiver = Evaluated::new(ty, None);
+                let reduced = inner.method_call(receiver, method, &name, call, false, None);
+                return reduced.ty != DataType::Error;
+            }
             if inner.check_method_clause(method, &call).is_err() {
                 return false;
             }
@@ -3262,7 +3262,8 @@ impl Frame<'_> {
     fn check_bare_writes(&self, evaluator: &mut Evaluator<'_>, expression: &SyntaxNode) {
         for path in bare_writes(expression) {
             if path.name().is_some_and(|base| !self.writable(base)) {
-                let _ = self.bare_write_target(evaluator, &path);
+                let _ =
+                    self.read_declarations(evaluator, |inner| self.bare_write_target(inner, &path));
             }
         }
     }
@@ -3549,7 +3550,7 @@ impl Frame<'_> {
                     // A method that gives a value, written without its
                     // parentheses, is read as a statement and its value is
                     // done without (Annex A.8.2, §13.4).
-                    if let Some(flow) = self.bare_method_statement(evaluator, &callee)? {
+                    if let Some(flow) = self.value_method_statement(evaluator, &callee, None)? {
                         return Ok(flow);
                     }
                     if self.array_method(evaluator, &callee)? {
@@ -3603,7 +3604,7 @@ impl Frame<'_> {
                         if let Some(flow) = self.bare_array_write(evaluator, &callee)? {
                             return Ok(flow);
                         }
-                        if let Some(flow) = self.bare_method_statement(evaluator, &callee)? {
+                        if let Some(flow) = self.value_method_statement(evaluator, &callee, None)? {
                             return Ok(flow);
                         }
                         if self.call_statement(
@@ -4457,7 +4458,9 @@ impl Frame<'_> {
             .children_with_tokens()
             .filter_map(|element| element.into_token())
             .find_map(|token| token.kind().compound_assignment_operator());
-        let (ty, mut path) = self.selection_path(evaluator, &name, &steps, operator.is_none())?;
+        let (ty, mut path) = self.read(evaluator, |inner| {
+            self.selection_path(inner, &name, &steps, operator.is_none())
+        })?;
         let new = if let Some(operator) = operator {
             // The left-hand side is read before a pop that is the whole
             // right-hand side removes its element (§7.10.2), as the two
@@ -4549,7 +4552,9 @@ impl Frame<'_> {
         // What stands before the method's own name names the string.
         let (name, mut steps) = self.variable_of(evaluator, &callee)?;
         steps.pop();
-        let (ty, path) = self.selection_path(evaluator, &name, &steps, false)?;
+        let (ty, path) = self.read(evaluator, |inner| {
+            self.selection_path(inner, &name, &steps, false)
+        })?;
         if ty != DataType::String {
             return report(
                 evaluator,
@@ -4583,9 +4588,10 @@ impl Frame<'_> {
     /// A call a statement of a constant function makes and does without the
     /// value of (IEEE 1800-2017 §13.4, A.6.10), written `f(x);` or
     /// `void'(f(x));`. A method that updates the frame is tried first, then
-    /// a function the scope knows, and a method of a local array that is
-    /// neither is reported where it stands. `Ok(None)` when the call is none
-    /// of these: the statement reports it in its own words.
+    /// a function the scope knows, then a method that gives a value, and a
+    /// method of a local array that is none of these is reported where it
+    /// stands. `Ok(None)` when the call is no such call: the statement reports
+    /// it in its own words.
     fn discarded_call(
         &mut self,
         evaluator: &mut Evaluator<'_>,
@@ -4614,10 +4620,15 @@ impl Frame<'_> {
             self.value_of(evaluator, call.syntax(), None)?;
             return Ok(Some(Flow::Next));
         }
-        if let Some(callee) = callee {
-            if self.array_method(evaluator, &callee)? {
-                return Err(());
-            }
+        let Some(callee) = callee else {
+            return Ok(None);
+        };
+        // The value of a method is done without in the same way.
+        if let Some(flow) = self.value_method_statement(evaluator, &callee, Some(call))? {
+            return Ok(Some(flow));
+        }
+        if self.array_method(evaluator, &callee)? {
+            return Err(());
         }
         Ok(None)
     }
@@ -4733,7 +4744,9 @@ impl Frame<'_> {
         let steps = value_selections(callee.syntax(), 1)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|(range, message)| evaluator.diags.error(range, message))?;
-        let (ty, _) = self.selection_path(evaluator, base, &steps[..steps.len() - 1], false)?;
+        let (ty, _) = self.read(evaluator, |inner| {
+            self.selection_path(inner, base, &steps[..steps.len() - 1], false)
+        })?;
         let text = identifier_key(method.first_token_text().unwrap_or_default());
         if ty.array().is_none() {
             return Ok(false);
@@ -4781,7 +4794,10 @@ impl Frame<'_> {
         let Some(callee) = call.callee() else {
             return Ok(None);
         };
-        let Some(writing) = self.array_call(evaluator, &callee, Some(call))? else {
+        let Some(writing) = self.read(evaluator, |inner| {
+            self.array_call(inner, &callee, Some(call))
+        })?
+        else {
             return Ok(None);
         };
         self.write_array(evaluator, &writing, call.syntax().text_range())?;
@@ -4798,7 +4814,8 @@ impl Frame<'_> {
         evaluator: &mut Evaluator<'_>,
         callee: &ast::PathExpr,
     ) -> Result<Option<Flow>, ()> {
-        let Some(writing) = self.array_call(evaluator, callee, None)? else {
+        let Some(writing) = self.read(evaluator, |inner| self.array_call(inner, callee, None))?
+        else {
             return Ok(None);
         };
         self.write_array(evaluator, &writing, callee.syntax().text_range())?;
@@ -4806,19 +4823,21 @@ impl Frame<'_> {
     }
 
     /// A method that gives a value, written as a statement of a constant
-    /// function without its parentheses (IEEE 1800-2017 Annex A.8.2, §13.4):
-    /// `s.len;`, `e.next;`, `q.size;`, `a.num;` and `P.len;`, as a statement
+    /// function (IEEE 1800-2017 Annex A.8.2, §13.4, §13.4.1): `a.sum();`, or
+    /// without its parentheses, where `call` is `None`, `s.len;`, `e.next;`,
+    /// `q.size;`, `a.num;` and `P.len;`, as a statement
     /// of its own or under `void'`. The method is read as the expression it
     /// stands in is, on a variable of the function, an argument, a member or
     /// an element of one, or a constant of the scope, and the value it gives
     /// is done without, as the value of a function called as a statement is.
     /// A method that writes an array is read before this, by
-    /// [`Self::bare_array_write`]. `Ok(None)` when the path names no method
-    /// of what precedes its last name.
-    fn bare_method_statement(
+    /// [`Self::array_write`] or [`Self::bare_array_write`]. `Ok(None)` when
+    /// the path names no method of what precedes its last name.
+    fn value_method_statement(
         &mut self,
         evaluator: &mut Evaluator<'_>,
         callee: &ast::PathExpr,
+        call: Option<&ast::Call>,
     ) -> Result<Option<Flow>, ()> {
         if !callee.syntax().language().is_systemverilog() {
             return Ok(None);
@@ -4848,7 +4867,8 @@ impl Frame<'_> {
         {
             return Ok(None);
         }
-        let read = self.read(evaluator, |inner| inner.evaluate_whole(callee.syntax()));
+        let whole = call.map_or_else(|| callee.syntax(), |call| call.syntax());
+        let read = self.read(evaluator, |inner| inner.evaluate_whole(whole));
         if read.ty == DataType::Error {
             return Err(());
         }
@@ -4953,7 +4973,10 @@ impl Frame<'_> {
         let Some(callee) = call.callee() else {
             return Ok(None);
         };
-        let Some(writing) = self.array_call(evaluator, &callee, Some(call))? else {
+        let Some(writing) = self.read(evaluator, |inner| {
+            self.array_call(inner, &callee, Some(call))
+        })?
+        else {
             return Ok(None);
         };
         // The other methods are called as statements (`array_write`).
@@ -5080,8 +5103,7 @@ impl Frame<'_> {
         let at = path.syntax().text_range();
         let (variable, steps) = self.variable_of(evaluator, &path)?;
         if !want {
-            let declared =
-                self.read_declarations(evaluator, |inner| inner.type_of_write_target(&path));
+            let declared = evaluator.in_constant_scope().type_of_write_target(&path);
             if !evaluator.check_iterator_assignment(method, &path, &declared, &index) {
                 return Err(());
             }
@@ -5243,9 +5265,7 @@ impl Frame<'_> {
         let Some(method) = bare_write_name(callee) else {
             return Ok(None);
         };
-        let receiver = self.read_declarations(evaluator, |inner| {
-            inner.path_before(callee, false, Some(&method))
-        });
+        let receiver = evaluator.path_before(callee, false, Some(&method));
         if receiver.ty == DataType::Error {
             return Err(());
         }
@@ -5290,7 +5310,7 @@ impl Frame<'_> {
         if self.mode != FrameMode::CheckRuntime {
             return report(evaluator, at, invalid_target(&base));
         }
-        if self.read_declarations(evaluator, |inner| inner.check_writable(callee)) {
+        if evaluator.check_writable(callee) {
             Ok(Some(written))
         } else {
             Err(())
@@ -5349,17 +5369,16 @@ impl Frame<'_> {
             );
             return Err(());
         }
-        let args = self
-            .read(evaluator, |inner| match call {
-                Some(call) => inner.method_arguments(
-                    Method::Array(method),
-                    &ty,
-                    &MethodCall::from(call),
-                    true,
-                ),
-                None => inner.no_arguments(Method::Array(method), &ty, &name_of_method),
-            })
-            .map_err(|_| ())?;
+        let args = match call {
+            Some(call) => evaluator.method_arguments(
+                Method::Array(method),
+                &ty,
+                &MethodCall::from(call),
+                true,
+            ),
+            None => evaluator.no_arguments(Method::Array(method), &ty, &name_of_method),
+        }
+        .map_err(|_| ())?;
         // A supplied argument that gives no value was reported where it was
         // read; the method is not applied as if it had none.
         if args.iter().any(Option::is_none) {
@@ -5563,6 +5582,10 @@ impl Frame<'_> {
     /// as the last select is what the assignment writes (IEEE 1800-2017
     /// §7.10.1). The right-hand side is read in the type of an unbounded
     /// queue of the same elements so its length is preserved.
+    ///
+    /// The caller supplies the scope of the write. A statement enters the
+    /// frame with `read`, while a method inside an expression already sees
+    /// its locals, including any iterator used in a selector.
     fn selection_path(
         &self,
         evaluator: &mut Evaluator<'_>,
@@ -5594,15 +5617,12 @@ impl Frame<'_> {
             if let Some(len) = held.filter(|_| counts_from_last(step)) {
                 path.counted.push((path.parts.len(), len));
             }
-            let selected = self
-                .read(evaluator, |inner| {
-                    if member {
-                        inner.member_selection(&ty, step)
-                    } else {
-                        inner.selection(&ty, step, true, held, false)
-                    }
-                })
-                .map_err(|_| ())?;
+            let selected = if member {
+                evaluator.member_selection(&ty, step)
+            } else {
+                evaluator.selection(&ty, step, true, held, false)
+            }
+            .map_err(|_| ())?;
             match selected {
                 Selected::Bits(selection, selected_type) => {
                     bit = packed
@@ -5912,7 +5932,9 @@ impl Frame<'_> {
         range: TextRange,
     ) -> Ran {
         let (name, steps) = self.target(evaluator, lvalue)?;
-        let (ty, path) = self.selection_path(evaluator, &name, &steps, false)?;
+        let (ty, path) = self.read(evaluator, |inner| {
+            self.selection_path(inner, &name, &steps, false)
+        })?;
         let reaches = path.reaches();
         // A missing element still has a type for the operator to check.
         let selected = reaches
@@ -6499,16 +6521,19 @@ fn bare_write(node: &SyntaxNode) -> Option<ast::PathExpr> {
     ast::PathExpr::cast(node.clone()).filter(|path| bare_write_name(path).is_some())
 }
 
-/// The name a dot of `node` precedes, when `node` is a call whose callee
-/// ends in one, as `q.size()` does, or a path that ends in one, as `s.a`
-/// does (IEEE 1800-2017 Annex A.8.2): where a method is written, whatever
-/// its name. A member of a struct can have the same one.
-fn dotted_name(node: &SyntaxNode) -> Option<SyntaxNode> {
-    let callee = match ast::Call::cast(node.clone()) {
-        Some(call) => call.callee(),
-        None => ast::PathExpr::cast(node.clone()),
-    };
-    dotted_method_name(&callee?)
+/// A possible method on a named receiver (IEEE 1800-2017 Annex A.8.2).
+/// A bare method can have selects on its result, as in `a.sum[0]`. The
+/// receiver's type distinguishes a method from a struct member.
+fn dotted_method(node: &SyntaxNode) -> Option<(ast::PathExpr, SyntaxNode, Option<ast::Call>)> {
+    if let Some(call) = ast::Call::cast(node.clone()) {
+        let path = call.callee()?;
+        let name = dotted_method_name(&path)?;
+        Some((path, name, Some(call)))
+    } else {
+        let path = ast::PathExpr::cast(node.clone())?;
+        let name = bare_method_name(&path)?;
+        Some((path, name, None))
+    }
 }
 
 /// Every path of `expression` that ends in the name of a method that writes
@@ -6533,7 +6558,7 @@ fn bare_writes(expression: &SyntaxNode) -> Vec<ast::PathExpr> {
             continue;
         }
         found.extend(bare_write(&node));
-        pending.extend(node.children());
+        pending.extend(children_in_scope(&node));
     }
     found
 }

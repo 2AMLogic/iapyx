@@ -672,6 +672,15 @@ impl Evaluator<'_> {
             | SyntaxKind::TYPED_ASSIGN_PATTERN
             | SyntaxKind::INSIDE_EXPR
             | SyntaxKind::STREAM_CONCAT => SELF,
+            // A method on an expression, such as `(a).sum with (item)`,
+            // has the same self-determined result as a call on a path.
+            SyntaxKind::MEMBER_EXPR
+                if node.children().any(|child| {
+                    matches!(child.kind(), SyntaxKind::ARG_LIST | SyntaxKind::WITH_CLAUSE)
+                }) =>
+            {
+                SELF
+            }
             _ => ctx,
         };
         let key = SelectorRead {
@@ -1560,13 +1569,35 @@ impl Evaluator<'_> {
                 names: key.to_vec(),
                 steps: Vec::new(),
             });
-        for step in value_selections(node, rest) {
+        for (position, step) in value_selections(node, rest).enumerate() {
             let child = match step {
                 Ok(child) => child,
                 Err((range, message)) => return self.error(range, message),
             };
             if before == Some(&child) {
                 break;
+            }
+            // Only a direct `v.index` queries the iterator (§7.12.4). Read
+            // it as a member even in type references, where a dot cannot
+            // extend the name of a binding (§6.23).
+            if let (0, Some([name]), SyntaxKind::PATH_NAME) = (position, scope_key, child.kind()) {
+                if let Some(index) =
+                    self.index_of_iterator(name, &child, &MethodCall::bare(&child), want)
+                {
+                    if index.ty == DataType::Error {
+                        return index;
+                    }
+                    if write_target {
+                        return self.error(
+                            node.text_range(),
+                            "the assignment target shall be a variable",
+                        );
+                    }
+                    holder = None;
+                    ty = index.ty;
+                    value = index.value;
+                    continue;
+                }
             }
             if bit && child.kind() == SyntaxKind::SELECT {
                 return self.repeated_bit_select(&child);

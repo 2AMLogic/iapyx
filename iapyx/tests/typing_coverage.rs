@@ -105,7 +105,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 16] = [
+const PROBES: &[Probe] = &[
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
@@ -148,6 +148,24 @@ const PROBES: [Probe; 16] = [
         construct: "a $ as an operand",
         source: "function automatic int f(); int q[$] = '{3, 7, 9}; q[$-1] = q.pop_back(); return 1; \
                  endfunction localparam P = f();",
+    },
+    Probe {
+        section: "§7.12.3, §7.12.4",
+        construct: "a dimension after the first",
+        source: "localparam int A[2][2] = '{'{1, 2}, '{3, 4}}; \
+                 localparam P = A.sum(v) with (v.index(2));",
+    },
+    Probe {
+        section: "§7.12.3, §7.12.4",
+        construct: "a pop of an element",
+        source: "function automatic int f(); int q[2][$]; \
+                 return q.sum with (item.pop_front()); endfunction localparam P = f();",
+    },
+    Probe {
+        section: "§7.12.3, §7.12.4",
+        construct: "a key iterator that writes the iterator",
+        source: "function automatic int f(); int ks[2]; int a[int]; \
+                 return ks.sum with (a.first(item)); endfunction localparam P = f();",
     },
     Probe {
         section: "§11.4.14",
@@ -199,7 +217,7 @@ const PROBES: [Probe; 16] = [
 /// module (IEEE 1364-2005 §12.2.1; IEEE 1800-2017 §A.1.3.1): `source` is
 /// the `#( ... )` and the `( ... )` of a module whose body is empty. No row
 /// lists one at present.
-const HEADER_PROBES: [Probe; 0] = [];
+const HEADER_PROBES: &[Probe] = &[];
 
 #[test]
 fn every_row_of_the_coverage_table_names_what_reads_it_and_a_test_that_shows_it() {

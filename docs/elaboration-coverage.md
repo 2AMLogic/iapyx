@@ -163,6 +163,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - A directly written wide plain decimal retains its signed 64-bit design index in a fixed array bound, a select of that array, or an assignment pattern keyed by its indices. An expression such as `4294967298 + 0` uses ordinary expression sizing.
 - A parameter with no written type takes the state of its type from the operands as that layer reads them.
 - The step of a loop generate construct, a compound assignment over the loop index (§27.4, §10.7), is the same operation read over two values.
+- The reduction methods `sum`, `product`, `and`, `or` and `xor` of an unpacked array, with and without a `with` clause (IEEE 1800-2017 §7.12.3), are read by the typing layer's evaluator in a parameter initializer, a range bound and a generate condition, and in a constant function one of these calls: `localparam W = A.sum with (int'(item));` of `localparam bit [3:0] A[2] = '{4'd15, 4'd2};` is 17.
 - An `inside` expression (§11.4.13) and a streaming concatenation (§11.4.14) are read by the typing layer's evaluator wherever elaboration reads a constant, in a parameter initializer, a range bound, a generate condition, a case selector, a loop limit and a defparam value alike (#526): the left operand is compared with each candidate by `==`, a string among them, and the bits are taken in the order the slice size names.
 - A `matches` expression (§11.4.13), an assignment pattern (§10.9) and `type(...)` as a value (§6.23) are refused in that layer's words, in each of those places; `type(...)` is read there as an operand of `==`, `!=`, `===` and `!==` beside another, and as the selector and the items of a `case` that holds nothing else.
 - `new`, a tagged union expression, an increment and a decrement, and an assertion or a constraint expression are reported by elaboration where they stand.
@@ -226,6 +227,9 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_failed_conditional_does_not_supply_a_real_zero_to_generate`
 - `tests/elaboration.rs::literal_bounds_keep_their_value_and_dimension_order`
 - `tests/elaboration.rs::inside_and_streaming_concatenation_are_read_where_a_constant_is_read`
+- `tests/typing_sv.rs::a_reduction_gives_the_width_of_a_declaration_of_an_elaborated_design`
+- `tests/elaboration_differential/array_reductions.rs::reductions_give_the_widths_of_a_design_as_verilator_does`
+- `tests/elaboration_differential/array_reductions.rs::reductions_verilator_does_not_fold_give_the_width_here`
 - `tests/elaboration.rs::matches_patterns_and_a_type_as_a_value_are_refused_in_the_typing_layers_words`
 - `tests/elaboration.rs::a_string_in_bits_inside_and_case_is_read_in_an_initializer_and_in_a_constant_function`
 - `tests/elaboration_differential.rs::rtoi_beyond_32_bits_wraps_as_icarus_wraps_it`
