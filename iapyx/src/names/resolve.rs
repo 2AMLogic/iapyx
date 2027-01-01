@@ -6632,39 +6632,13 @@ impl Builder {
         } else {
             selected.cell
         };
-        let body = target.map(|cell| self.elements[cell].scope);
-        let cell = target.map(|cell| self.elements[cell].name.clone());
         for param in ast::ConfigParam::from_list(&list) {
             let node = param.syntax();
             let value = param.value();
             if let Some(name) = node.child_node(NAME) {
                 let text = path::identifier(&name).unwrap_or_default();
-                let declared = body.and_then(|body| self.scopes[body].symbols.get(&text).copied());
-                let symbol = match declared.map(|id| &self.symbols[id].kind) {
-                    Some(SymbolKind::Param { local } | SymbolKind::TypeParam { local }) => {
-                        if *local {
-                            self.error(
-                                file,
-                                name.text_range(),
-                                format!(
-                                    "local parameter `{text}` of `{}` cannot be overridden",
-                                    cell.as_deref().unwrap_or_default()
-                                ),
-                            );
-                        }
-                        declared
-                    }
-                    _ => {
-                        if let Some(cell) = &cell {
-                            self.error(
-                                file,
-                                name.text_range(),
-                                format!("parameter `{text}` is not declared by `{cell}`"),
-                            );
-                        }
-                        None
-                    }
-                };
+                let symbol =
+                    target.and_then(|cell| self.overridden_parameter(file, cell, &text, &name));
                 // `.T()` gives a type parameter its declared default
                 // (§33.4.3): only an actual is a type to check.
                 if let Some(argument) = param.argument().filter(|_| value.is_some()) {
@@ -12401,17 +12375,20 @@ impl Builder {
         }
     }
 
-    fn named_instance_parameter(
+    /// The parameter of `element` that a named override written at `name`
+    /// names, `text` being its identifier. A name that is no value or type
+    /// parameter of the element is an error; so is a local parameter, which
+    /// is still returned for the reference and the checks of its actual.
+    fn overridden_parameter(
         &mut self,
-        scope: ScopeId,
         file: FileId,
         element: ElementId,
-        name: SyntaxNode,
+        text: &str,
+        name: &SyntaxNode,
     ) -> Option<SymbolId> {
-        let text = path::identifier(&name)?;
         let target = &self.elements[element];
-        let declared = self.scopes[target.scope].symbols.get(&text).copied();
-        let symbol = match declared.map(|id| &self.symbols[id].kind) {
+        let declared = self.scopes[target.scope].symbols.get(text).copied();
+        match declared.map(|id| &self.symbols[id].kind) {
             Some(SymbolKind::Param { local } | SymbolKind::TypeParam { local }) => {
                 if *local {
                     self.error(
@@ -12433,7 +12410,18 @@ impl Builder {
                 );
                 None
             }
-        };
+        }
+    }
+
+    fn named_instance_parameter(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        element: ElementId,
+        name: SyntaxNode,
+    ) -> Option<SymbolId> {
+        let text = path::identifier(&name)?;
+        let symbol = self.overridden_parameter(file, element, &text, &name);
         self.connection_reference(scope, file, name, symbol);
         symbol
     }

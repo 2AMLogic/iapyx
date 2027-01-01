@@ -1484,7 +1484,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A concrete class must implement each pure virtual function or task from its abstract bases (§8.21). An override can inherit the `virtual` qualifier (§8.20). A pure prototype in the concrete class is reported at the method name, and an inherited prototype at the concrete class name. An interface implementation diagnostic for the same prototype covers both rules.
 - Verilator 5.054 accepts a virtual method override or an interface class implementation that differs from §8.20 in these ways, and Icarus Verilog 13.0 reads no class, so the standard decides: see `virtual_method_overrides_follow_the_standard_where_verilator_differs` in `tests/name_resolution_differential.rs`.
 - A method that overrides a virtual method is a function where that is a function and a task where it is a task, has as many arguments, names them the same, gives them the same directions, `const ref` apart from `ref`, and gives a default to the same ones; the defaults themselves may differ (§8.20). A method that overrides an override inherits the rule, and a `local` method, a constructor and a method that is not virtual are not held to it. The method an interface class is implemented by, one a base class provides included, and a method that overrides a prototype in an interface class that extends it, are held to the prototype (§8.26). The report is at the method, and for an inherited implementation at the `implements` clause.
-- The built-in argument and return types of a method shall match those of the method it overrides or implements (§8.20), and those of the `extern` prototype that a declaration outside the class completes (§8.24), as §6.22.1 matches types: `reg` is `logic`, `realtime` is `real`, and `int` is `bit signed [31:0]`. Unpacked dimensions are of the same kind, and fixed ones have the same bounds, which may be written as plain or based literals; the bound of a queue is no part of its type (§7.10). Verilator 5.054 compares the types outside the class and not those of an override, and holds `int` and `bit signed [31:0]` to differ there; see `built_in_method_types_are_matched_as_the_standard_matches_types` in `tests/name_resolution_differential.rs`.
+- The built-in argument and return types of a method shall match those of the method it overrides or implements (§8.20) and those of the `extern` prototype that a declaration outside the class completes (§8.24). Under §6.22.1, `reg` matches `logic`, `realtime` matches `real`, and `int` matches `bit signed [31:0]`. Verilator 5.054 checks the types outside the class, rejects the last pair there and accepts overrides with mismatching types. See `built_in_method_types_are_matched_as_the_standard_matches_types` in `tests/name_resolution_differential.rs`.
+- Fixed dimensions match by their evaluated bounds and direction. The unpacked size `[3+1]` matches `[0:3]` (§7.4.2). Associative dimensions match when both use `[*]` or their index types match (§6.22.1, §7.8). A queue bound does not affect the match (§7.10).
 - An object of a `virtual` class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21);
 - an object of an interface class shall not be constructed (§8.26.5).
 - A `new` or `new(...)` without a class name and a typed constructor call `C::new`, which constructs an object of the class its scope names (§8.8), are each reported at `new` where they construct one, wherever the class is named, by its name, through a typedef, a package, a nested class and a parameter assignment, and wherever the `new` is written;
@@ -1520,7 +1521,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 **What is not resolved**
 
-- A method type that is not spelled with built-in types and integer literal bounds is not compared with its prototype's: a type named by a typedef, a type parameter or a class, a `struct`, an `enum`, a bound written as an expression, an associative dimension, and a port the body declares with no type keyword (§8.20, §8.24).
+- Comparing method types still requires further work for typedefs, type parameters, classes, inline aggregates and enums, and ports whose type is completed in the body. Dimension comparisons cover constant expressions independent of the declaring scope, including the length of `$sformatf("%0d", 12)`. Formatting a time with `%t` requires the declaring time scale. Bounds that need a declared name or time unit and associative indexes named by a typedef remain open (§8.20, §8.24).
 - Neither reference reads a method declared outside its class named through `$unit`, so that form has no agreeing reference and the standard decides.
 - A method built into every object is not read after the name of the class, `C::randomize()` written in a method of `C`, which Verilator 5.054 accepts and Icarus Verilog 13.0 refuses at syntax;
 - whether the standard reads it is not checked.
@@ -3469,6 +3470,16 @@ change a default from `1` to `2`, or add a default absent from the prototype.
 The resolver diagnoses each mismatch under §8.24. Both accept a definition
 that omits a prototype default. Icarus reports unsupported external methods
 on all four programs.
+
+The test `array_dimensions_in_external_method_prototypes` checks seven
+external definitions against both references. Verilator 5.054 agrees with
+the resolver on different packed or unpacked bounds, identical string indexes, a string
+index paired with an integer index, and a wildcard paired with an integer
+index. It reports a prototype mismatch for `[3+1]` paired with `[0:3]` and
+for associative indexes `[int]` and `[bit signed [31:0]]`. The resolver
+accepts both pairs under §6.22.1, §7.4.2 and §8.24. Icarus Verilog 13.0
+rejects the wildcard syntax and reports unsupported external methods on
+the other six programs.
 
 Verilator 5.054 and the resolver accept equivalent escaped and plain formal
 names. With the same default `V` written in a prototype and its definition,

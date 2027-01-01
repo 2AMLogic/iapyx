@@ -19369,6 +19369,55 @@ fn literal_bounds_keep_their_value_and_dimension_order() {
 }
 
 #[test]
+fn wide_decimal_selects_use_the_declared_range_in_generate_conditions() {
+    let found = systemverilog(
+        "module top;
+           localparam logic [4294967298:4294967297] P = 2'b10;
+           if (P[4294967298] !== 1'b1 || P[64'd4294967297] !== 1'b0 ||
+               P[(4294967298):4294967297] !== 2'b10 ||
+               P[4294967297 +: 2] !== 2'b10 ||
+               P[4294967298 + 0] !== 1'bx) begin : wrong
+             missing_module u();
+           end
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+#[test]
+fn a_select_target_past_the_signed_32_bit_range_keeps_its_position() {
+    let found = systemverilog(
+        "module top;
+           wire [(2147483648):2147483647] a;
+           assign a[2147483648:2147483647] = 2'b10;
+           wire [2147483648:2147483647] b;
+           assign b[2147483648] = 1'b1;
+           assign b[(2147483647)] = 1'b0;
+           wire [-2147483648:-2147483649] c;
+           assign c[-2147483648:-2147483649] = 2'b10;
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+#[test]
+fn unpacked_array_keys_and_selects_use_the_same_wide_decimal_positions() {
+    let found = systemverilog(
+        "module top;
+           localparam int A[-4294967297:-4294967298] =
+               '{-4294967298: 3, -4294967297: 7};
+           localparam int FIRST = A[(-4294967297)], LAST = A[-4294967298];
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        top_parameter(&found, "FIRST"),
+        Some(Const::int(7, 32, true))
+    );
+    assert_eq!(top_parameter(&found, "LAST"), Some(Const::int(3, 32, true)));
+}
+
+#[test]
 fn event_operands_repeat_counts_and_nested_selects_remain_distinct() {
     let found = plain(concat!(
         "module m; reg a, b, clk, x, y; reg [7:0] bus; localparam [7:0] idx = 2;\n",
@@ -51940,4 +51989,59 @@ fn a_static_cast_reports_what_it_cannot_convert() {
         ["6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19"],
         "{errors:#?}"
     );
+}
+
+#[test]
+fn a_real_operand_of_a_concatenation_driven_by_a_port_or_an_argument_is_refused_once() {
+    const DECLARATIONS: &str = concat!(
+        "module sub(output logic [15:0] o); endmodule\n",
+        "module child; real r; task t(output logic [15:0] o); o = 0; endtask endmodule\n",
+        "module top;\n",
+        "  child u(); real r, s; real a [2]; logic [7:0] q, p;\n",
+        "  task t(output logic [15:0] o); o = 0; endtask\n",
+        "  task io(inout logic [15:0] o); o = 0; endtask\n",
+    );
+    let design = |item: &str| format!("{DECLARATIONS}  {item}\nendmodule\n");
+    // The item and the columns of the refused operands.
+    for (item, columns) in [
+        ("sub m({r, q});", &[10][..]),
+        ("sub m(.o({r, q}));", &[13]),
+        ("sub m({{r, p}, q});", &[11]),
+        ("sub m({u.r, q});", &[10]),
+        ("sub m({r, {q, s}});", &[10, 17]),
+        ("sub m({a[0], q});", &[10]),
+        ("initial t({r, q});", &[14]),
+        ("initial io({u.r, q});", &[15]),
+        ("initial u.t({u.r, q});", &[16]),
+        ("initial begin t({r, q}); end", &[20]),
+    ] {
+        let found = systemverilog(&design(item));
+        let errors = problems(&found, Severity::Error);
+        let expected: Vec<String> = columns
+            .iter()
+            .map(|column| format!("top.sv:7:{column}: an operand of a concatenation"))
+            .collect();
+        assert_eq!(errors.len(), expected.len(), "{item}: {}", found.render());
+        for (error, expected) in errors.iter().zip(&expected) {
+            assert!(error.starts_with(expected), "{item}: {}", found.render());
+        }
+    }
+    // A default the call passes is checked where it stands, once.
+    let found = systemverilog(&design(
+        "task d(output logic [15:0] o = {r, q}); o = 0; endtask\n  initial begin d(); d(); end",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error).len(),
+        1,
+        "{}",
+        found.render()
+    );
+    for item in [
+        "sub m({p, q});",
+        "initial t({p, q});",
+        "initial u.t({p, q});",
+    ] {
+        let found = systemverilog(&design(item));
+        assert!(found.diagnostics.is_empty(), "{item}: {}", found.render());
+    }
 }

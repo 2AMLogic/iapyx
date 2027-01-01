@@ -119,16 +119,18 @@ pub fn based(
     })
 }
 
-/// A wide plain decimal range bound may use the full signed 64-bit index
+/// A wide plain decimal bound or select may use the full signed 64-bit index
 /// range of an elaborated design. Read its directly written sign and
 /// magnitude here before the expression evaluator's 32-bit decimal rule.
-/// Ordinary literal operators use the expression evaluator.
+/// Ordinary literal operators use the expression evaluator. Parentheses
+/// around the bound or the number change neither.
 pub(crate) fn decimal_index(expr: &SyntaxNode) -> Option<i64> {
+    let expr = &ungrouped(expr)?;
     let (number, negative) = match expr.kind() {
         SyntaxKind::UNARY_EXPR => {
             let unary = ast::UnaryExpr::from_syntax(expr.clone());
             match (unary.op(), unary.operand()) {
-                (Some(op @ ("+" | "-")), Some(number)) => (number, op == "-"),
+                (Some(op @ ("+" | "-")), Some(number)) => (ungrouped(&number)?, op == "-"),
                 _ => return None,
             }
         }
@@ -151,6 +153,20 @@ pub(crate) fn decimal_index(expr: &SyntaxNode) -> Option<i64> {
         magnitude
     })
     .ok()
+}
+
+/// The node inside any parentheses and the `EXPR` wrappers around them.
+fn ungrouped(expr: &SyntaxNode) -> Option<SyntaxNode> {
+    let mut node = expr.clone();
+    loop {
+        node = match node.kind() {
+            SyntaxKind::PAREN_EXPR => ast::ParenExpr::from_syntax(node).inner()?,
+            SyntaxKind::EXPR => node
+                .children()
+                .find(|c| c.kind() != SyntaxKind::ATTRIBUTE)?,
+            _ => return Some(node),
+        };
+    }
 }
 
 /// A decimal integer such as `5` or `1_000`: 32 bits and signed, whatever
