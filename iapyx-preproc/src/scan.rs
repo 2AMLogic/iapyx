@@ -100,10 +100,9 @@ pub fn comment_len(text: &str) -> Option<(usize, bool)> {
 
 /// The block comment at the start of `text` when it is not closed on its own
 /// line: `None` for no block comment or for one that closes before the line
-/// ends, otherwise its length and whether it closes at all. A directive is
-/// read to the end of its line (IEEE 1364-2005 §19), so its arguments end at
-/// the first line break inside such a comment, while the comment is still a
-/// comment up to its `*/`.
+/// ends, otherwise its length and whether it closes at all. When scanning
+/// for a directive operand, the first line break inside such a comment
+/// ends the search. The comment itself still runs up to its `*/`.
 pub fn block_comment_past_line(text: &str) -> Option<(usize, bool)> {
     if !text.starts_with("/*") {
         return None;

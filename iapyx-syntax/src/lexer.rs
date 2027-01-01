@@ -64,24 +64,6 @@ pub fn lex_in(source: &str, language: Language) -> Lexed {
     }
 }
 
-/// The compiler directives of §19 that take no argument; the others take
-/// the rest of their line, but for `` `default_nettype ``, which takes one
-/// word.
-const NO_ARGUMENT: [&str; 12] = [
-    "resetall",
-    "celldefine",
-    "endcelldefine",
-    "nounconnected_drive",
-    "end_keywords",
-    "delay_mode_path",
-    "delay_mode_unit",
-    "delay_mode_zero",
-    "delay_mode_distributed",
-    "else",
-    "endif",
-    "undefineall",
-];
-
 struct Lexer<'a> {
     source: &'a str,
     bytes: &'a [u8],
@@ -332,43 +314,70 @@ impl<'a> Lexer<'a> {
             self.pos += 1;
         }
         let name = &self.source[start + 1..self.pos];
-        if NO_ARGUMENT.contains(&name) {
-            self.push(DIRECTIVE, start);
-            if name == "end_keywords" {
+        // A fixed number of operands ends the directive even when another
+        // token follows on the same line (IEEE 1364 §19, IEEE 1800 §22).
+        match name {
+            "resetall"
+            | "celldefine"
+            | "endcelldefine"
+            | "nounconnected_drive"
+            | "delay_mode_path"
+            | "delay_mode_unit"
+            | "delay_mode_zero"
+            | "delay_mode_distributed"
+            | "else"
+            | "endif"
+            | "undefineall" => {}
+            "end_keywords" => {
                 self.keywords.pop();
             }
-        } else if name == "default_nettype" {
-            self.net_type_operand();
-            self.push(DIRECTIVE, start);
-        } else if is_directive(name) {
-            self.directive_line(name == "define");
-            self.push(DIRECTIVE, start);
-            if name == "begin_keywords" && self.language.is_systemverilog() {
-                self.begin_keywords(start);
+            "begin_keywords" => self.begin_keywords(),
+            "default_nettype" | "unconnected_drive" => self.directive_word(),
+            "default_decay_time" => {
+                if !self.directive_number() {
+                    self.directive_word();
+                }
             }
-        } else {
-            self.push(MACRO_CALL, start);
+            "default_trireg_strength" => {
+                self.directive_number();
+            }
+            "timescale" => self.timescale(),
+            "define" | "include" | "ifdef" | "ifndef" | "elsif" | "undef" | "line" | "pragma" => {
+                self.directive_line(name == "define");
+            }
+            _ => {
+                self.push(MACRO_CALL, start);
+                return;
+            }
         }
+        self.push(DIRECTIVE, start);
     }
 
     /// The keyword set a `` `begin_keywords "standard" `` directive opens
     /// (§22.14): the keywords of IEEE 1364 for a 1364 standard, of IEEE
     /// 1800 for any other. The keywords of 1364-2005 stand for every
     /// generation of 1364 the directive may name.
-    fn begin_keywords(&mut self, start: usize) {
-        let directive = &self.source[start..self.pos];
-        let standard = directive
-            .split('"')
-            .nth(1)
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let keywords = if standard.starts_with("1364") {
-            Language::Verilog2005
-        } else {
-            Language::SystemVerilog
+    fn begin_keywords(&mut self) {
+        let Some(quote) = self.operand_start() else {
+            return;
         };
-        self.keywords.push(keywords);
+        let Some(version) = self.source[quote..].strip_prefix('"') else {
+            return;
+        };
+        let Some((standard, _)) = version.split_once('"') else {
+            return;
+        };
+        if standard.contains('\n') {
+            return;
+        }
+        self.pos = quote + standard.len() + 2;
+        if self.language.is_systemverilog() {
+            self.keywords.push(if standard.trim().starts_with("1364") {
+                Language::Verilog2005
+            } else {
+                Language::SystemVerilog
+            });
+        }
     }
 
     /// The keyword set in effect: the language of the text, or the one the
@@ -415,33 +424,67 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// The net type of a `` `default_nettype ``, with the white space and the
-    /// block comments before it on the line, which are white space within the
-    /// directive (§3.2). The token ends with that word, so a comment or
-    /// another directive after it is read on its own. Where the line has no
-    /// word, the token is the name of the directive alone.
-    fn net_type_operand(&mut self) {
-        let name = self.pos;
+    /// White space and single-line block comments before an operand belong
+    /// to the directive (§3.2) only if the operand follows. Leave a trailing
+    /// comment to the ordinary lexer, including an unterminated one.
+    fn operand_start(&self) -> Option<usize> {
+        let mut pos = self.pos;
         loop {
-            match self.bytes.get(self.pos) {
-                Some(b'\n') | None => break,
-                Some(byte) if byte.is_ascii_whitespace() => self.pos += 1,
-                Some(b'/') if self.peek_at(1) == Some(b'*') => {
-                    let comment = &self.source[self.pos + 2..];
-                    match comment.find("*/") {
-                        Some(len) if !comment[..len].contains('\n') => self.pos += len + 4,
-                        _ => break,
+            match self.bytes.get(pos)? {
+                b'\n' => return None,
+                byte if byte.is_ascii_whitespace() || *byte == 0x0b => pos += 1,
+                b'/' if self.bytes.get(pos + 1) == Some(&b'/') => return None,
+                b'/' if self.bytes.get(pos + 1) == Some(&b'*') => {
+                    let (comment, _) = self.source[pos + 2..].split_once("*/")?;
+                    if comment.contains('\n') {
+                        return None;
                     }
+                    pos += comment.len() + 4;
                 }
-                Some(_) => break,
+                _ => return Some(pos),
             }
         }
-        let word = self.pos;
+    }
+
+    fn directive_word(&mut self) {
+        let Some(start) = self.operand_start() else {
+            return;
+        };
+        if !is_ident_start(self.bytes[start]) {
+            return;
+        }
+        self.pos = start + 1;
         while matches!(self.bytes.get(self.pos), Some(&byte) if is_ident_char(byte)) {
             self.pos += 1;
         }
-        if self.pos == word {
-            self.pos = name;
+    }
+
+    fn directive_number(&mut self) -> bool {
+        let Some(start) = self.operand_start() else {
+            return false;
+        };
+        if !is_digit(self.bytes[start]) {
+            return false;
+        }
+        self.pos = start + 1;
+        while matches!(self.bytes.get(self.pos), Some(&byte) if is_digit(byte) || byte == b'_') {
+            self.pos += 1;
+        }
+        true
+    }
+
+    /// Magnitude and unit, slash, magnitude and precision unit. The
+    /// preprocessor checks the values and their relative precision.
+    fn timescale(&mut self) {
+        if !self.directive_number() {
+            return;
+        }
+        self.directive_word();
+        if let Some(slash) = self.operand_start().filter(|&at| self.bytes[at] == b'/') {
+            self.pos = slash + 1;
+            if self.directive_number() {
+                self.directive_word();
+            }
         }
     }
 
@@ -657,24 +700,4 @@ impl<'a> Lexer<'a> {
 /// The length in bytes of the character at `pos`, at least one.
 fn char_len(source: &str, pos: usize) -> usize {
     source[pos..].chars().next().map_or(1, char::len_utf8)
-}
-
-/// Whether a backtick identifier is a compiler directive of §19.
-fn is_directive(name: &str) -> bool {
-    matches!(
-        name,
-        "define"
-            | "include"
-            | "ifdef"
-            | "ifndef"
-            | "elsif"
-            | "undef"
-            | "timescale"
-            | "line"
-            | "pragma"
-            | "begin_keywords"
-            | "default_decay_time"
-            | "default_trireg_strength"
-            | "unconnected_drive"
-    )
 }

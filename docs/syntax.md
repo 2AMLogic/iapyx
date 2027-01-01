@@ -125,8 +125,16 @@ The parser's input is preprocessed text (the preprocessor is the stage
 before it). A file that has not been preprocessed still parses, so the
 crate is useful on its own:
 
-- A compiler directive (§19) is trivia. `` `define `` keeps the rest of
-  its line, with the line continuations its body may carry.
+- A compiler directive (IEEE 1364-2005 §19, IEEE 1800-2017 §22) is one
+  `DIRECTIVE` trivia token. For directives the preprocessor passes through
+  with a [fixed number of operands](../iapyx-preproc/README.md#what-it-does)
+  the token ends at the last operand, or at the name for a directive such
+  as `` `resetall ``. Thus `` `begin_keywords "1364-2005" module m; `` switches
+  the keyword set at the closing quote, before the lexer reads `module`.
+  In `` `timescale 1ns/1ps `default_nettype none `` the two directives have
+  separate tokens. Elaboration reads the timing and the net restriction
+  in source order. `` `define `` keeps the rest of its line, including the
+  line continuations its body may carry.
 - A text macro substitution is a token, and an opaque item: as a primary
   in an expression, as a statement, or with a parenthesised argument list
   kept as `MACRO_ARGS`.
@@ -343,18 +351,17 @@ the file still parses.
   Icarus Verilog 13.0 reports a syntax error at the declaration under
   `-g2012`, and Verilator 5.054 reads it. This parser reads it, as the
   grammar does, and records the disagreement here.
-- A block comment on a compiler-directive line ends the directive's
-  arguments for `` `timescale ``, `` `include ``, `` `ifdef `` and the rest
-  (§19.3.1). The comment is its own trivia token, so it may span lines, an
-  unterminated one is reported like any other, and the text after its `*/`
-  is source. Both references accept a multi-line comment there and find
-  the module that follows it. For a single-line comment before code on the
-  same line, `` `timescale 1ns/1ps /* a */ module m; endmodule ``, they
-  disagree: Icarus Verilog 13.0 accepts it and Verilator rejects it
-  ("`timescale timeprecision syntax error"). This parser accepts it, as
-  Icarus does, rather than swallow the module silently; the standard does
-  not settle it. A comment between a directive's own arguments
-  (`` `timescale 1ns/*c*/1ps ``) is therefore reported, not accepted.
+- A single-line block comment before an operand, as in
+  `` `default_nettype /* strict */ none ``, is white space inside the
+  directive (§3.2). A comment after the last operand is a separate trivia
+  token. A `//` comment hides the rest of its line. A block comment may span
+  lines and source resumes after `*/`. An unterminated comment is reported
+  where it opens. In `` `timescale 1ns/1ps /* a */ module m; endmodule ``,
+  Icarus Verilog 13.0 and iapyx read the module. Verilator 5.054 reports a
+  precision syntax error, as it does without the comment. The
+  [directive comparison](elaboration-coverage/disagreements/1460-directive-boundaries.md)
+  also covers the legacy decay time, strength and delay mode directives.
+  A comment cannot supply the slash missing in `` `timescale 1ns/*c*/1ps ``.
 - A `` `define `` body is the exception: a comment in it is replaced by a
   space and the body continues, so the token covers the whole comment, even
   across lines. Icarus Verilog 13.0 rejects a macro body whose comment
