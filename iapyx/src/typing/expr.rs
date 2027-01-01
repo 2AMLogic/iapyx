@@ -130,6 +130,17 @@ pub(crate) enum Index {
 }
 
 impl Index {
+    /// A directly written decimal position uses the full design index after
+    /// the expression has been checked. Operators keep their ordinary sizing.
+    fn into_position(self, expr: &SyntaxNode) -> Self {
+        match self {
+            Self::Known { number } => Self::Known {
+                number: literal::decimal_index(expr).map_or(number, i128::from),
+            },
+            other => other,
+        }
+    }
+
     /// The position used by a single index. When only the element type is
     /// needed, an operand error leaves the position unknown (§7.4.6).
     fn position(self, recover_type: bool) -> Result<Option<i128>, Evaluated> {
@@ -698,7 +709,7 @@ impl Evaluator<'_> {
     fn eval_node(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         let kind = ast::expr_kind(node.clone());
         match &kind {
-            Some(ExprKind::Number(number)) => self.number(number, ctx),
+            Some(ExprKind::Number(number)) => self.number(number, ctx, want),
             // `$root.top.a` is a name, not a call of a system function.
             Some(ExprKind::Path(path))
                 if path.is_system()
@@ -837,6 +848,11 @@ impl Evaluator<'_> {
         Evaluated::error()
     }
 
+    /// A constant bound in a range declaration or select.
+    pub(super) fn range_bound(&mut self, node: &SyntaxNode) -> Index {
+        self.index(node).into_position(node)
+    }
+
     /// Reads a constant index expression on its own.
     pub(crate) fn index(&mut self, node: &SyntaxNode) -> Index {
         let value_probe = std::mem::take(&mut self.value_probe);
@@ -860,6 +876,7 @@ impl Evaluator<'_> {
         // An index outside i128 is outside every representable declared range.
         self.index_element_for(&SyntaxElement::Node(node.clone()), want)
             .unwrap_or(Index::Unknown)
+            .into_position(node)
     }
 
     /// Whether `node` is an unbased literal reached through grouping
@@ -979,6 +996,7 @@ impl Evaluator<'_> {
                     .error(node.text_range(), "the number is too large for an index");
                 Index::Broken
             })
+            .into_position(node)
     }
 
     /// Reads a constant index expression from an operand: an index to
@@ -1054,7 +1072,7 @@ impl Evaluator<'_> {
         )
     }
 
-    fn number(&mut self, number: &ast::Number, ctx: Context) -> Evaluated {
+    fn number(&mut self, number: &ast::Number, ctx: Context, want: bool) -> Evaluated {
         let node = number.syntax();
         let unbased = node
             .first_token()
@@ -1063,7 +1081,7 @@ impl Evaluator<'_> {
             return self.unbased(node, ctx);
         }
         if number.is_time_literal() {
-            return self.time_literal(number);
+            return self.time_literal(number, want);
         }
         if number.is_real() {
             let text = node.first_token_text().unwrap_or_default();
@@ -1109,7 +1127,7 @@ impl Evaluator<'_> {
 
     /// A time literal `10ns`: a realtime, in the unit of the scope's scale of
     /// time and rounded to its precision (IEEE 1800-2017 §5.8).
-    fn time_literal(&mut self, number: &ast::Number) -> Evaluated {
+    fn time_literal(&mut self, number: &ast::Number, want: bool) -> Evaluated {
         let node = number.syntax();
         let Some(unit_text) = number.time_unit() else {
             return self.error(node.text_range(), "the time literal has no unit");
@@ -1127,8 +1145,9 @@ impl Evaluator<'_> {
         // A time literal is a realtime value in the unit of the scope, rounded
         // to its precision (IEEE 1800-2017 §5.8): `time` and integer targets
         // round it again when they take it.
-        let value = self.time_scale().in_unit(amount, unit);
-        Evaluated::new(DataType::realtime(), Some(Value::Real(value)))
+        // Typing the literal alone does not depend on the scale.
+        let value = want.then(|| Value::Real(self.time_scale().in_unit(amount, unit)));
+        Evaluated::new(DataType::realtime(), value)
     }
 
     /// A string literal: an unsigned constant of eight bits a character,
@@ -1816,7 +1835,10 @@ impl Evaluator<'_> {
         if last_index(expr).is_some() {
             return Ok(Bound::Last);
         }
-        match self.index_element_for(&SyntaxElement::Node(expr.clone()), want) {
+        match self
+            .index_element_for(&SyntaxElement::Node(expr.clone()), want)
+            .map(|index| index.into_position(expr))
+        {
             Ok(Index::Known { number }) | Err(number) => Ok(Bound::Known(number)),
             Ok(Index::Unknown) if !want => Ok(Bound::Unknown),
             Ok(Index::Unknown) => Err(self.error(
@@ -1987,7 +2009,7 @@ impl Evaluator<'_> {
                 let index = self.index_for(index, want).position(recover_index)?;
                 (index.map(|number| layout.offset(number)), None)
             }
-            ([msb, lsb], None) => match (self.index(msb), self.index(lsb)) {
+            ([msb, lsb], None) => match (self.range_bound(msb), self.range_bound(lsb)) {
                 (Index::Known { number: msb, .. }, Index::Known { number: lsb, .. }) => {
                     // The bounds run in the direction the dimension was declared.
                     // The standard gives no exception for a statement that
@@ -2014,7 +2036,7 @@ impl Evaluator<'_> {
                 }
             },
             ([base, len], Some(kind)) => {
-                let width = match self.index(len) {
+                let width = match self.range_bound(len) {
                     Index::Known { number } if number > 0 => number,
                     Index::Known { .. } => {
                         return Err(self.error(
@@ -2133,7 +2155,7 @@ impl Evaluator<'_> {
     }
 
     fn fixed_slice_bound(&mut self, bound: &SyntaxNode) -> Result<i128, Evaluated> {
-        match self.index(bound) {
+        match self.range_bound(bound) {
             Index::Known { number } => Ok(number),
             Index::Broken => Err(Self::poison()),
             Index::Unknown => Err(self.error(

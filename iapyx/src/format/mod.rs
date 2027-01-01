@@ -131,6 +131,33 @@ pub struct Context<'a> {
     pub time_format: Option<&'a TimeFormat>,
 }
 
+/// Settings shared by every conversion. Constant evaluation can supply the
+/// declaring scope's time scale on demand.
+#[derive(Clone, Copy)]
+struct RenderContext<'a> {
+    fields: &'a Context<'a>,
+    time_scale: Option<&'a dyn Fn() -> (i8, i8)>,
+}
+
+impl<'a> RenderContext<'a> {
+    fn time(self) -> Context<'a> {
+        let mut fields = *self.fields;
+        if let Some(scale) = self.time_scale {
+            (fields.time_unit, fields.time_precision) = scale();
+        }
+        fields
+    }
+}
+
+impl Context<'_> {
+    fn render(&self) -> RenderContext<'_> {
+        RenderContext {
+            fields: self,
+            time_scale: None,
+        }
+    }
+}
+
 /// What a diagnostic reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Problem {
@@ -187,7 +214,7 @@ pub struct Formatted {
 #[must_use]
 pub fn display(arguments: &[Argument], context: &Context<'_>) -> Formatted {
     let mut out = Formatted::default();
-    list(&mut arguments.iter(), context, &mut out);
+    list(&mut arguments.iter(), context.render(), &mut out);
     out
 }
 
@@ -198,6 +225,7 @@ pub fn display(arguments: &[Argument], context: &Context<'_>) -> Formatted {
 pub fn format(format: &[u8], arguments: &[Argument], context: &Context<'_>) -> Formatted {
     let mut out = Formatted::default();
     let mut rest = arguments.iter();
+    let context = context.render();
     expand(format, &mut rest, context, &mut out);
     list(&mut rest, context, &mut out);
     out
@@ -214,6 +242,20 @@ pub fn format(format: &[u8], arguments: &[Argument], context: &Context<'_>) -> F
 /// A real, a net or an empty format argument gives no text and a diagnostic.
 #[must_use]
 pub fn sformat(arguments: &[Argument], context: &Context<'_>) -> Formatted {
+    sformat_with_time_scale(arguments, context, None)
+}
+
+/// Constant evaluation may lack the declaring scope's time scale. Request
+/// its time context only for a conversion or argument that renders time.
+pub(crate) fn sformat_with_time_scale(
+    arguments: &[Argument],
+    context: &Context<'_>,
+    time_scale: Option<&dyn Fn() -> (i8, i8)>,
+) -> Formatted {
+    let context = RenderContext {
+        fields: context,
+        time_scale,
+    };
     let mut out = Formatted::default();
     let mut rest = arguments.iter();
     let format = match rest.next() {
@@ -256,7 +298,7 @@ pub fn packed_value(text: &[u8], width: u32) -> Vec4 {
 /// An argument list, from where `arguments` stands.
 fn list(
     arguments: &mut std::slice::Iter<'_, Argument>,
-    context: &Context<'_>,
+    context: RenderContext<'_>,
     out: &mut Formatted,
 ) {
     while let Some(argument) = arguments.next() {
@@ -301,7 +343,8 @@ impl Spec {
 }
 
 /// An argument no conversion consumes.
-fn unformatted(argument: &Argument, context: &Context<'_>, out: &mut Formatted) {
+fn unformatted(argument: &Argument, context: RenderContext<'_>, out: &mut Formatted) {
+    let base = context.fields.base;
     let spec = Spec::default();
     match argument {
         Argument::Empty => out.text.push(b' '),
@@ -313,25 +356,26 @@ fn unformatted(argument: &Argument, context: &Context<'_>, out: &mut Formatted) 
                 .extend_from_slice(real::general(*value, 6, true).as_bytes());
         }
         Argument::Realtime(value) => {
+            let context = context.time();
             let digits = i16::from(context.time_unit) - i16::from(context.time_precision);
             let digits = usize::try_from(digits).unwrap_or(0);
             out.text
                 .extend_from_slice(real::fixed(*value, digits).as_bytes());
         }
-        Argument::Enum(bits, ty) => based(spec, context.base, bits, ty.sign(), &mut out.text),
+        Argument::Enum(bits, ty) => based(spec, base, bits, ty.sign(), &mut out.text),
         Argument::Aggregate(..) => {
             if let Err(problem) = convert(b'p', spec, argument, context, &mut out.text) {
                 refuse(out, problem, b"%p");
             }
         }
-        Argument::Vector(bits, sign) => based(spec, context.base, bits, *sign, &mut out.text),
+        Argument::Vector(bits, sign) => based(spec, base, bits, *sign, &mut out.text),
         Argument::Time(time) => {
             let bits = Vec4::from_u64(64, *time);
-            based(spec, context.base, &bits, Sign::Unsigned, &mut out.text);
+            based(spec, base, &bits, Sign::Unsigned, &mut out.text);
         }
         Argument::Net { value, .. } => {
             let bits = Vec4::filled(1, *value);
-            based(spec, context.base, &bits, Sign::Unsigned, &mut out.text);
+            based(spec, base, &bits, Sign::Unsigned, &mut out.text);
         }
     }
 }
@@ -358,7 +402,7 @@ pub(crate) fn digits(base: Base, bits: &Vec4) -> String {
 fn expand(
     format: &[u8],
     arguments: &mut std::slice::Iter<'_, Argument>,
-    context: &Context<'_>,
+    context: RenderContext<'_>,
     out: &mut Formatted,
 ) {
     let mut at = 0;
@@ -437,9 +481,9 @@ fn expand(
             Some(argument) => convert(letter, spec, argument, context, &mut out.text),
             None => {
                 let name = if letter == b'm' {
-                    context.scope
+                    context.fields.scope
                 } else {
-                    context.library
+                    context.fields.library
                 };
                 match name {
                     Some(name) => {
@@ -509,7 +553,7 @@ fn convert(
     letter: u8,
     spec: Spec,
     argument: &Argument,
-    context: &Context<'_>,
+    context: RenderContext<'_>,
     out: &mut Vec<u8>,
 ) -> Result<(), Problem> {
     let literal;
@@ -581,7 +625,13 @@ fn convert(
             };
             real::write(spec, letter, value, out);
         }
-        b't' => time::write(spec, argument, bits.map(|bits| (bits, sign)), context, out)?,
+        b't' => time::write(
+            spec,
+            argument,
+            bits.map(|bits| (bits, sign)),
+            &context.time(),
+            out,
+        )?,
         b'v' => strength(spec, argument, bits, out)?,
         b'u' | b'z' => {
             let bits = bits.ok_or(Problem::Incompatible)?;
