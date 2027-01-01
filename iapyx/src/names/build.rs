@@ -29,6 +29,7 @@ use super::{
     Reference, ScopeId, SourceFile, SymbolId, TextRange,
 };
 use crate::connections::Matches;
+use crate::design::NetType;
 use crate::elab::plan;
 use crate::typing::scope::identifier_key;
 use crate::typing::{enum_member_names, ArrayDimension, Range};
@@ -1039,6 +1040,7 @@ impl Builder {
         self.symbols.push(Symbol {
             name: name.to_owned(),
             kind,
+            net_type: None,
             scope,
             file,
             node,
@@ -1558,6 +1560,9 @@ impl Builder {
                 }
                 symbol
             };
+            if let Some(net) = port.net_type().and_then(NetType::parse) {
+                self.symbols[symbol].net_type = Some(net);
+            }
             self.symbols[symbol].array |= item.dimensions().next().is_some();
             if let Some(ty) = &data_type {
                 self.symbols[symbol].members = *members
@@ -1694,11 +1699,13 @@ impl Builder {
             }
             Item::Net(net) => {
                 let mut symbols = Vec::new();
+                let net_type = net.net_type().and_then(NetType::parse);
                 for item in net.names() {
                     let name = item.name().unwrap_or_default();
                     if let Some(symbol) =
                         self.declare(scope, name, SymbolKind::Net, item.syntax().clone(), file)
                     {
+                        self.symbols[symbol].net_type = net_type;
                         self.symbols[symbol].array |= item.dimensions().next().is_some();
                         symbols.push(symbol);
                     }
@@ -2204,6 +2211,7 @@ impl Builder {
         self.symbols.push(Symbol {
             name: name.unwrap_or_default().to_owned(),
             kind,
+            net_type: None,
             scope: group,
             file,
             node,

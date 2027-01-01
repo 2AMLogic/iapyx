@@ -54,7 +54,7 @@ use super::{
     SymbolId, Target, TextRange, ROOT,
 };
 use crate::connections::{match_connections, Matches, Reached, Wildcard};
-use crate::directives::{default_nettypes, DefaultNettype};
+use crate::directives::NetTypeHistory;
 use crate::elab::plan::IndexRead;
 use crate::typing::data_type::Range;
 use crate::typing::methods::{
@@ -2120,22 +2120,6 @@ fn scalars_streamed(stream: &ast::StreamConcat) -> Vec<SyntaxNode> {
     streamed
 }
 
-/// Where a file starts to permit or to forbid an implicit net (IEEE 1800
-/// §6.10), in order; `permitted` is what the files before it leave in
-/// effect. A directive that names no net type changes nothing.
-fn implicit_nets_permitted(root: &SyntaxNode, permitted: bool) -> Vec<(TextSize, bool)> {
-    let mut changes = vec![(root.text_range().start, permitted)];
-    changes.extend(default_nettypes(root).filter_map(|(token, read)| {
-        let permitted = match read {
-            DefaultNettype::Net(_) => true,
-            DefaultNettype::Forbidden => false,
-            DefaultNettype::Unknown(_) | DefaultNettype::Missing => return None,
-        };
-        Some((token.text_range().start, permitted))
-    }));
-    changes
-}
-
 /// What a port connection connects: the nodes of its expression, or of the
 /// event or the sequence a checker instance may connect to a formal (IEEE
 /// 1800 §17.3).
@@ -2153,7 +2137,7 @@ fn connected(connection: &ast::PortConnection) -> impl Iterator<Item = SyntaxNod
 /// declared.
 struct ImplicitNetRules {
     /// The `default_nettype` history of each file.
-    permitted: Vec<Vec<(TextSize, bool)>>,
+    defaults: Vec<NetTypeHistory>,
     /// The scope each construct is the scope of.
     owners: HashMap<(FileId, TextRange), ScopeId>,
     /// The body of the module or the interface each instance and each
@@ -5526,6 +5510,7 @@ impl Builder {
         self.symbols.push(Symbol {
             name: name.to_owned(),
             scope: body,
+            net_type: None,
             node: node.clone(),
             file,
             kind: SymbolKind::Instance {
@@ -13832,7 +13817,7 @@ impl Builder {
     /// (§23.11) and declares nothing here.
     fn declare_implicit_nets(&mut self, scopes: &[ScopeId], rules: &ImplicitNetRules) {
         let ImplicitNetRules {
-            permitted, owners, ..
+            defaults, owners, ..
         } = rules;
         // Read in source order, the walk enters a generate scope when it
         // reaches its construct and passes over what belongs to any other
@@ -13860,7 +13845,7 @@ impl Builder {
                             }
                         }
                         for name in names {
-                            self.implicit_net(scope, scope, file, name, &permitted[file]);
+                            self.implicit_net(scope, scope, file, name, &defaults[file]);
                         }
                         continue;
                     }
@@ -13875,7 +13860,7 @@ impl Builder {
                         {
                             for (read_in, name) in self.names_used_in(scope, file, written, rules) {
                                 if !self.names_interface(read_in, file, &name, rules) {
-                                    self.implicit_net(scope, read_in, file, name, &permitted[file]);
+                                    self.implicit_net(scope, read_in, file, name, &defaults[file]);
                                 }
                             }
                         }
@@ -13905,17 +13890,15 @@ impl Builder {
 
     /// The rules [`Self::declare_implicit_nets`] reads, of every file: a
     /// directive carries into the files after its own.
-    fn implicit_net_rules(&self) -> ImplicitNetRules {
-        let mut in_effect = true;
-        let permitted = self
-            .files
-            .iter()
-            .map(|file| {
-                let changes = implicit_nets_permitted(&file.parse.syntax(), in_effect);
-                in_effect = changes.last().is_none_or(|&(_, permitted)| permitted);
-                changes
-            })
-            .collect();
+    fn implicit_net_rules(&mut self) -> ImplicitNetRules {
+        let mut defaults = Vec::with_capacity(self.files.len());
+        for file in 0..self.files.len() {
+            let root = self.files[file].parse.syntax();
+            let history = NetTypeHistory::read(&root, defaults.last(), |token, message| {
+                self.error(file, token.text_range(), message);
+            });
+            defaults.push(history);
+        }
         let owners = self
             .scopes
             .iter()
@@ -13927,13 +13910,14 @@ impl Builder {
             .collect();
         // A port is one of an interface where its type name is no type of the
         // scope (§25.3).
+        let tables = &self.tables();
         let ports = self.types.iter().enumerate().flat_map(|(scope, types)| {
             types
                 .iter()
                 .filter(|pending| pending.interface_candidate)
                 .filter(move |pending| {
                     let name = path::parse(&pending.node).text();
-                    lookup(&self.tables(), scope, &name, None).is_err()
+                    lookup(tables, scope, &name, None).is_err()
                 })
                 .flat_map(|pending| pending.symbols.iter().map(|&port| (port, &pending.node)))
         });
@@ -13948,7 +13932,7 @@ impl Builder {
             })
             .collect();
         ImplicitNetRules {
-            permitted,
+            defaults,
             owners,
             bodies,
         }
@@ -14200,8 +14184,8 @@ impl Builder {
     }
 
     /// The name `path`, read in the scope `read_in`, declared as an implicit
-    /// net of `scope` where nothing declares it before its use and
-    /// `permitted`, the `default_nettype` history of the file, lets one be.
+    /// net of `scope` with the default net type at the first use that
+    /// declares it (IEEE 1800 §6.10, §22.8).
     /// A declaration that follows in an enclosing scope is not a previous
     /// one, so the net hides it in `scope`. One that follows in `scope`
     /// itself is the name used before its declaration (§6.5), and an import
@@ -14213,7 +14197,7 @@ impl Builder {
         read_in: ScopeId,
         file: FileId,
         path: SyntaxNode,
-        permitted: &[(TextSize, bool)],
+        defaults: &NetTypeHistory,
     ) {
         let parsed = path::parse(&path);
         let [name] = parsed.segments.as_slice() else {
@@ -14237,13 +14221,10 @@ impl Builder {
                 return;
             }
         }
-        let permitted = permitted
-            .iter()
-            .rev()
-            .find(|&&(start, _)| start <= used.start)
-            .is_none_or(|&(_, permitted)| permitted);
-        if permitted {
-            self.declare(scope, &name.text, SymbolKind::Net, path, file);
+        if let Some(net) = defaults.at(used.start.as_u32()) {
+            if let Some(symbol) = self.declare(scope, &name.text, SymbolKind::Net, path, file) {
+                self.symbols[symbol].net_type = Some(net);
+            }
         } else {
             self.implicit_net_uses.insert(used, Err(Miss::ForbiddenNet));
         }

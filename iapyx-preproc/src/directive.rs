@@ -48,7 +48,8 @@ const KEYWORD_VERSIONS: &[&str] = &[
     "1800-2017",
 ];
 
-const NET_TYPES: &[&str] = &[
+/// Operands of `` `default_nettype `` (IEEE 1800 §22.8), including `none`.
+pub const DEFAULT_NET_TYPES: &[&str] = &[
     "wire", "tri", "tri0", "tri1", "wand", "triand", "wor", "trior", "trireg", "uwire", "none",
 ];
 
@@ -257,7 +258,7 @@ fn default_trireg_strength(cursor: &mut Cursor) -> Result<Option<String>, String
 }
 
 fn default_nettype(cursor: &mut Cursor) -> Result<Option<String>, String> {
-    word(cursor, NET_TYPES, "a net type")?;
+    word(cursor, DEFAULT_NET_TYPES, "a net type")?;
     nothing(cursor)
 }
 

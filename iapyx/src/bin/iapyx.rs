@@ -4,11 +4,12 @@
 //! design that is accepted from one that is rejected and from one that
 //! waits on a construct iapyx does not read yet.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use iapyx::design::{Code, Diagnostic, Severity, SourceUnit, Sources};
+use iapyx::design::{Code, Diagnostic, Section, Severity, SourceUnit, Sources};
 use iapyx::elab::{elaborate, SourceFile};
 use iapyx_preproc::{preprocess, Options};
 use iapyx_syntax::Language;
@@ -178,10 +179,8 @@ fn run(arguments: Arguments) -> u8 {
         Language::SystemVerilog
     };
     let parse = language.parse(&preprocessed.text);
-    let unit = SourceUnit::preprocessed(
-        Arc::from(preprocessed.text.as_str()),
-        Arc::new(preprocessed.map),
-    );
+    let map = Arc::new(preprocessed.map);
+    let unit = SourceUnit::preprocessed(Arc::from(preprocessed.text.as_str()), map.clone());
     let found = if arguments.stop_after == Stage::Parsing {
         let mut sources = Sources::new();
         let unit = sources.add(unit);
@@ -192,10 +191,29 @@ fn run(arguments: Arguments) -> u8 {
             .collect();
         report(&diagnostics, &sources)
     } else {
-        let elaborated = elaborate(
+        let mut elaborated = elaborate(
             vec![SourceFile::with_source(parse, unit)],
             arguments.top.as_deref(),
         );
+        // The preprocessor passes even malformed directives through. Keep
+        // its diagnostic when elaboration diagnoses the same directive
+        // again, matching original bytes even inside an included file.
+        if preprocessing_errors {
+            let reported: BTreeSet<_> = preprocessed
+                .diagnostics
+                .iter()
+                .filter(|d| d.is_error())
+                .filter_map(|d| d.primary.span)
+                .map(|span| (span.file, span.start))
+                .collect();
+            elaborated.diagnostics.retain(|d| {
+                d.code != Code::Syntax
+                    || d.section != Some(Section::ImplicitNets)
+                    || d.loc
+                        .and_then(|loc| map.byte_span(loc.start as usize))
+                        .is_none_or(|(_, span)| !reported.contains(&(span.file, span.start)))
+            });
+        }
         report(&elaborated.diagnostics, &elaborated.design.sources)
     };
     if found.unread {

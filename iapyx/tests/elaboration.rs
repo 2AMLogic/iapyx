@@ -2108,15 +2108,26 @@ fn invalid_default_nettypes_leave_the_previous_type_in_force() {
         "module a; assign x = 1; endmodule\n",
         "`default_nettype // missing operand\n",
         "module b; assign y = 1; endmodule\n",
+        "`default_nettype supply0\n",
+        "module c; supply0 gnd; assign z = gnd; endmodule\n",
     ));
     assert_eq!(
         problems(&found, Severity::Error),
         [
             "top.v:2:1: `default_nettype bogus` names no net type",
             "top.v:4:1: `default_nettype` names no net type",
+            "top.v:6:1: `supply0` is not a valid default net type",
         ]
     );
-    for path in ["a.x", "b.y"] {
+    assert!(found
+        .diagnostics
+        .iter()
+        .all(|d| d.code == Code::Syntax && d.section == Some(Section::ImplicitNets)));
+    assert_eq!(
+        found.design.object(object(&found, "c.gnd")).kind,
+        ObjKind::Net(NetType::Supply0)
+    );
+    for path in ["a.x", "b.y", "c.z"] {
         assert_eq!(
             found.design.object(object(&found, path)).kind,
             ObjKind::Net(NetType::Tri)

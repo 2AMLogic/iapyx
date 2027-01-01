@@ -554,6 +554,39 @@ fn a_run_stopped_after_parsing_does_not_elaborate() {
 }
 
 #[test]
+fn a_bad_default_nettype_is_reported_once_and_keeps_the_previous_default() {
+    let sources = Sources::new("default-nettype");
+    sources
+        .write(
+            "top.sv",
+            "`default_nettype none\n`include \"bad.svh\"\nmodule top; assign x = 1; endmodule\n",
+        )
+        .write(
+            "bad.svh",
+            "  `default_nettype bogus\n`default_nettype // missing\n`default_nettype supply0\n",
+        );
+    let parsed = sources.iapyx(&["--stop-after", "parsing", "top.sv"]);
+    assert_eq!(parsed.status, REJECTED);
+    let errors = parsed.lines();
+    assert_eq!(errors.len(), 3, "{}", parsed.stderr);
+    for (line, at) in errors.iter().zip(["1:3", "2:1", "3:1"]) {
+        assert!(
+            line.contains(&format!("bad.svh:{at}: error: malformed `default_nettype`")),
+            "{line}"
+        );
+    }
+    let elaborated = sources.iapyx(&["top.sv"]);
+    assert_eq!(elaborated.status, REJECTED);
+    let lines = elaborated.lines();
+    assert_eq!(lines.len(), 4, "{}", elaborated.stderr);
+    assert_eq!(lines[..3], errors);
+    assert_eq!(
+        lines[3],
+        "top.sv:3:20: error: `x` is not declared, and `default_nettype none` forbids an implicit net"
+    );
+}
+
+#[test]
 fn a_run_stopped_after_parsing_rejects_what_does_not_preprocess_or_parse() {
     let sources = Sources::new("parsing-errors");
     sources

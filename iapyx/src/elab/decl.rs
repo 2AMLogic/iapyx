@@ -18,8 +18,8 @@ use super::plan::param::{Expressions, Read};
 use super::plan::{param, Value};
 use super::select::SelectSite;
 use super::{
-    concatenation_called, direction_of, element_of, header_port, interface_port, net_type, Ctx,
-    DefId, Elaborator, HeaderPort, LexicalDeclaration, PortExpression, PortReference,
+    concatenation_called, direction_of, element_of, header_port, interface_port, Ctx, DefId,
+    Elaborator, HeaderPort, LexicalDeclaration, PortExpression, PortReference,
 };
 use crate::design::{
     Code, Const, Design, Diagnostic, Dim, Direction, Element, Expr, ExprId, ExprKind, Loc,
@@ -234,7 +234,7 @@ impl Elaborator<'_> {
     /// Declares the nets of a net declaration.
     pub(crate) fn declare_net(&mut self, ctx: Ctx, def: Option<DefId>, node: &SyntaxNode) {
         let decl = ast::NetDecl::from_syntax(node.clone());
-        let Some(net) = decl.net_type().and_then(net_type) else {
+        let Some(net) = decl.net_type().and_then(NetType::parse) else {
             return;
         };
         let scan = self.scan(node);
@@ -1156,7 +1156,7 @@ impl Elaborator<'_> {
                                 scan.variable = true;
                                 scan.reg = true;
                             }
-                            Some(kind) => scan.net = net_type(kind.name()),
+                            Some(kind) => scan.net = NetType::parse(kind.name()),
                             None => {}
                         },
                         SIGNING => read(scan, &node),
@@ -1193,7 +1193,7 @@ impl Elaborator<'_> {
                         KW_static | KW_automatic => scan.qualifiers.push("static"),
                         KW_event => scan.element = Some(Element::Event),
                         KW_chandle => scan.complex = true,
-                        kind if kind.is_net_type() => scan.net = net_type(kind.name()),
+                        kind if kind.is_net_type() => scan.net = NetType::parse(kind.name()),
                         kind => scan.element = scan.element.or_else(|| element_of(kind)),
                     },
                 }
