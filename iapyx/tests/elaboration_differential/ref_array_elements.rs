@@ -272,11 +272,7 @@ fn elements_of_clockvars_strings_and_nets_passed_by_reference_are_read_as_record
         );
         let errors = errors_without_notes(&program, Language::SystemVerilog)
             .expect("the parser reads the program");
-        assert_eq!(
-            errors.len(),
-            usize::from(!stands),
-            "{program}: {errors:?}"
-        );
+        assert_eq!(errors.len(), usize::from(!stands), "{program}: {errors:?}");
         assert!(
             errors
                 .iter()
