@@ -449,12 +449,16 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::an_earlier_use_cannot_bind_to_a_later_enclosing_declaration`
 - `tests/elaboration.rs::connections_and_reads_skip_a_later_shadowing_declaration`
 - `tests/elaboration.rs::planning_and_lowering_see_the_same_implicit_net`
+- `tests/elaboration.rs::a_port_type_query_uses_only_a_preceding_enclosing_typedef`
 - `tests/elaboration.rs::an_instance_index_in_a_connection_declares_no_net`
 - `tests/elaboration.rs::a_later_name_of_an_enclosing_scope_that_is_no_object_leaves_the_block_its_net`
 - `tests/elaboration.rs::a_connection_reads_a_later_parameter_of_its_own_scope`
 - `tests/elaboration.rs::an_unnamed_generate_block_does_not_take_the_name_of_an_implicit_net`
 - `tests/elaboration.rs::the_index_of_a_named_primitive_output_declares_no_net`
 - `tests/elaboration.rs::a_constant_count_or_width_in_a_connection_has_a_valid_value`
+- `tests/elaboration.rs::a_selected_replication_in_a_connection_needs_a_positive_count`
+- `tests/elaboration.rs::connection_counts_indices_and_bounds_require_integers`
+- `tests/elaboration.rs::a_function_returning_the_time_cannot_supply_a_packed_count`
 - `tests/elaboration.rs::only_a_prior_implicit_declaration_supplies_a_type_to_the_plan`
 - `tests/elaboration.rs::an_array_actual_keeps_the_binding_of_each_implicit_operand`
 - `tests/elaboration.rs::an_implicit_operand_cannot_hide_a_runtime_packed_replication_count`

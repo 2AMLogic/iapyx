@@ -25,7 +25,8 @@ use crate::typing::system::{
     written_argument_positions, BitQuery,
 };
 use crate::typing::{
-    indexed_width_error, replication_count_error, Index, WrittenCast, NO_POSITIVE_OPERAND,
+    indexed_width_error, replication_count_error, zero_count_select, Index, WrittenCast,
+    NO_POSITIVE_OPERAND,
 };
 
 /// The assignment rules to apply now or once a hierarchical name resolves.
@@ -35,6 +36,19 @@ pub(super) enum AssignmentKind {
     Procedural,
     /// A continuous assignment, explicit or in a net declaration (§10.3).
     Net,
+}
+
+/// The constraints on a positional select in a connection or a driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SelectOperand {
+    /// A bit index or indexed base on a read may vary at runtime.
+    Index,
+    /// A range bound or a driven position must be constant.
+    Constant,
+    /// An indexed width must also be positive.
+    Width,
+    /// A driven associative array key is fixed but need not be integral.
+    DrivenKey,
 }
 
 impl ImplicitNets {
@@ -585,10 +599,16 @@ impl Elaborator<'_> {
         let read = self.inspect_operand(ctx, &count, hierarchical, |evaluator| {
             evaluator.packed_count(&count, inner.syntax())
         });
-        let Some(read) = read else { return };
+        let read = match read {
+            Ok(Some(read)) => read,
+            Ok(None) => return,
+            Err(message) => return self.invalid_constant(self.loc(&count), &message),
+        };
         let in_concatenation = self.concatenated.contains(&self.loc(node));
         if let Some(message) = replication_count_error(&read, in_concatenation) {
             self.invalid_constant(self.loc(&count), message);
+        } else if let Some(message) = zero_count_select(&read, node) {
+            self.unsupported(Section::Expressions, self.loc(node), message);
         } else if read == (Index::Known { number: 0 }) {
             self.zero_replications.insert(replication);
             // A count read through the hierarchy is known after the
@@ -635,19 +655,35 @@ impl Elaborator<'_> {
         }
     }
 
-    /// The width of an indexed part-select is a positive constant (IEEE
-    /// 1800 §11.5.1).
-    pub(super) fn check_indexed_width(
+    /// All positions are integral. An indexed width must also be positive
+    /// (IEEE 1800 §11.5.1). An associative key follows its declared type,
+    /// and an instance array checks index types before splitting the actual.
+    pub(super) fn check_select_operand(
         &mut self,
         ctx: Ctx,
-        width: &SyntaxNode,
+        node: &SyntaxNode,
+        kind: SelectOperand,
         hierarchical: &[(SyntaxNode, DataType)],
     ) {
-        let read = self.inspect_operand(ctx, width, hierarchical, |evaluator| {
-            evaluator.constant_position(width)
+        if kind == SelectOperand::DrivenKey || (ctx.array_actual && kind != SelectOperand::Width) {
+            return;
+        }
+        let position = self.inspect_operand(ctx, node, hierarchical, |evaluator| {
+            if kind == SelectOperand::Width {
+                evaluator.constant_position(node)
+            } else {
+                evaluator.check_index_type(node).map(|()| None)
+            }
         });
-        if let Some(message) = read.as_ref().and_then(indexed_width_error) {
-            self.invalid_constant(self.loc(width), message);
+        match position {
+            Ok(Some(width)) => {
+                if let Some(message) = indexed_width_error(&width) {
+                    self.invalid_constant(self.loc(node), message);
+                }
+            }
+            // Arrays report a bad type once, before splitting the actual.
+            Err(message) if !ctx.array_actual => self.invalid_constant(self.loc(node), &message),
+            _ => {}
         }
     }
 
@@ -816,25 +852,22 @@ impl Elaborator<'_> {
         evaluated.needs_runtime_value
     }
 
-    /// Reports an operand that shall be constant and reads a runtime value.
-    /// A hierarchical name has no type in the first fold, which can then
-    /// stop before such a read: `n` in `n + $bits(top.m)`. The operand is
-    /// read again once its names resolve.
-    /// The `width` of an indexed part-select is positive as well.
-    fn require_constant(
+    /// A hierarchical name has no type in the first fold, which can also
+    /// stop before a runtime read such as `n` in `n + $bits(top.m)`.
+    fn validate_position(
         &mut self,
         ctx: Ctx,
         node: &SyntaxNode,
         expr: ExprId,
         runtime: bool,
-        width: bool,
+        kind: SelectOperand,
     ) {
-        if runtime {
+        if kind != SelectOperand::Index && runtime {
             self.nonconstant_operand(self.loc(node));
         } else if let Some(operand) = self.retype_later(ctx, expr, node) {
-            self.check_later(ctx, Check::ConstantOperand { operand, width });
-        } else if width {
-            self.check_indexed_width(ctx, node, &[]);
+            self.check_later(ctx, Check::SelectOperand { operand, kind });
+        } else {
+            self.check_select_operand(ctx, node, kind, &[]);
         }
     }
 
@@ -872,39 +905,47 @@ impl Elaborator<'_> {
             .map(|token| token.kind());
         // Even on a read, both bounds of a part-select and the width
         // of an indexed one must be constant (§11.5.1).
-        let constants_from = match written.len() {
-            2 => usize::from(token.is_some()),
-            _ => written.len(),
-        };
+        let range = written.len() == 2 && token.is_none();
+        let single = written.len() == 1;
         let bounds: Vec<_> = written
             .into_iter()
             .enumerate()
             .map(|(position, bound)| {
-                let width = position == 1 && token.is_some();
+                let decimal = literal::decimal_index(&bound);
+                let keyed =
+                    single && (ctx.fold_selects || decimal.is_some()) && self.keyed_by_value(base);
+                let kind = if position == 1 && token.is_some() {
+                    SelectOperand::Width
+                } else if driven && keyed {
+                    SelectOperand::DrivenKey
+                } else if driven || range {
+                    SelectOperand::Constant
+                } else {
+                    SelectOperand::Index
+                };
                 // A directly written wide position keeps all its bits, as the
                 // constant evaluator reads it. A key of an associative array
                 // is a value and takes the ordinary rule.
-                let operand = match literal::decimal_index(&bound) {
-                    Some(value) if !self.keyed_by_value(base) => {
+                let operand = match decimal {
+                    Some(value) if !keyed => {
                         let loc = self.loc(&bound);
-                        if width && ctx.fold_selects {
-                            self.check_indexed_width(ctx, &bound, &[]);
+                        if kind == SelectOperand::Width && ctx.fold_selects {
+                            self.check_select_operand(ctx, &bound, kind, &[]);
                         }
                         self.index_expr(value, loc)
                     }
                     _ => {
-                        let constant = driven || position >= constants_from;
                         let expr = self.lower_expr(
-                            if constant {
-                                ctx.constant_operand()
-                            } else {
+                            if kind == SelectOperand::Index {
                                 ctx
+                            } else {
+                                ctx.constant_operand()
                             },
                             &bound,
                         );
                         let runtime = self.fold_operand(ctx, &bound, expr);
-                        if constant && ctx.fold_selects {
-                            self.require_constant(ctx, &bound, expr, runtime, width);
+                        if ctx.fold_selects && (!keyed || driven) {
+                            self.validate_position(ctx, &bound, expr, runtime, kind);
                         }
                         expr
                     }
@@ -1127,6 +1168,8 @@ impl Elaborator<'_> {
 
     /// A path such as `t[2:0]` can select a value or add a packed dimension
     /// to a typedef. Only the latter is a type operand (§6.18, §7.4.1).
+    /// Apply the same source order as an ordinary value operand so a later
+    /// enclosing typedef cannot mask a net introduced by the query itself.
     fn names_typedef(&self, ctx: Ctx, written: Option<&Written>) -> bool {
         let Some(Written::Node(ast::ExprKind::Path(path))) = written else {
             return false;
@@ -1137,7 +1180,7 @@ impl Elaborator<'_> {
         }
         path.name().is_some_and(|name| {
             matches!(
-                self.visible_declaration(ctx, name, self.loc(node)).0,
+                self.visible_value(ctx, name, self.loc(node)).0,
                 Some(super::LexicalDeclaration::NonValue(
                     super::NonValueName::Typedef { read: Some(_) }
                 ))

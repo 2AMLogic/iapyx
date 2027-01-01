@@ -3414,6 +3414,59 @@ fn planning_and_lowering_see_the_same_implicit_net() {
     }
 }
 
+/// A type query in a connection can itself introduce the net that the
+/// parameter and the generate condition read (IEEE 1800 §6.10, §20.6.2).
+#[test]
+fn a_port_type_query_uses_only_a_preceding_enclosing_typedef() {
+    let typedef = "typedef logic [7:0] x;";
+    for (before, after, width) in [("", typedef, 1), ("", "", 1), (typedef, "", 8)] {
+        let read = if width == 1 {
+            "wire b; assign b = g.x;"
+        } else {
+            ""
+        };
+        let text = format!(
+            "module leaf(input wire [31:0] p); endmodule
+             module top; {before}
+               if (1) begin : g
+                 leaf u(.p($bits(x)));
+                 localparam N = $bits(x);
+                 if (N == 1) begin : one wire a; end
+                 {read}
+               end
+               {after}
+             endmodule"
+        );
+        let found = systemverilog(&text);
+        assert!(found.diagnostics.is_empty(), "{text}: {}", found.render());
+        let design = &found.design;
+        let actual = design.instance(instance(&found, "top.g.u")).connections[0]
+            .expr
+            .unwrap();
+        let Const::Int { value, .. } = parameter_value(&found, "top.g.N") else {
+            panic!("expected an integral parameter");
+        };
+        assert_eq!(value.to_u128(), Some(width));
+        assert_eq!(design.find("top.g.one.a").is_some(), width == 1);
+        if width == 1 {
+            let x = object(&found, "top.g.x");
+            assert!(design.object(x).implicit);
+            assert_eq!(design.r#type(design.object(x).ty).width(), Some(1));
+            assert_eq!(operands(&found, actual), [x]);
+            assert_eq!(expr(&found, assigns(&found, "top")[0].1).kind, Ref(x));
+        } else {
+            assert!(design.find("top.g.x").is_none());
+            let Call { args, .. } = &expr(&found, actual).kind else {
+                panic!("expected a type query");
+            };
+            let Const(Const::Type(ty)) = expr(&found, args[0]).kind else {
+                panic!("expected the declared type");
+            };
+            assert_eq!(design.r#type(ty).width(), Some(8));
+        }
+    }
+}
+
 /// The index before the last name of a path chooses an instance and is a
 /// constant (IEEE 1800 §23.6). It declares no net, for a generate branch
 /// or for the connection. The index after the last name is read as in `w[x]`.
@@ -3719,6 +3772,131 @@ fn a_constant_count_or_width_in_a_connection_has_a_valid_value() {
          wire [3:0] w; leaf u(.p({f(1){1'b1}})); leaf v(.p(w[0 +: f(1)]));",
     ));
     assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+/// A select consumes the replication before the concatenation can ignore
+/// a zero-width operand (IEEE 1800 §11.4.12.1).
+#[test]
+fn a_selected_replication_in_a_connection_needs_a_positive_count() {
+    for bits in ["$bits(x)", "$bits(top.x)"] {
+        for (body, valid) in [
+            ("leaf u(.p({x, {(BITS-1){x}}[0]}));", false),
+            ("leaf u(.p({x, {(BITS-1){x}}}));", true),
+            ("pair u(.p({x, {BITS{x}}[0]}));", true),
+        ] {
+            let body = body.replace("BITS", bits);
+            let found = systemverilog(&implicit_net_program("", &body));
+            if valid {
+                assert!(found.diagnostics.is_empty(), "{body}: {}", found.render());
+            } else {
+                let [error] = &found.diagnostics[..] else {
+                    panic!("{body}: {}", found.render());
+                };
+                assert!(error
+                    .message
+                    .contains("a select of a replication with a zero count"));
+            }
+        }
+    }
+}
+
+/// Counts and select positions must be integral, even when a type query
+/// through the hierarchy postpones the check.
+#[test]
+fn connection_counts_indices_and_bounds_require_integers() {
+    for body in [
+        "leaf u(.p({E{x}}));",
+        "assign {x, w[0 +: E]} = 2'b10;",
+        "assign {x, w[E]} = 2'b10;",
+        "assign {x, w[E:0]} = 3'b100;",
+        "assign {x, w[2:E]} = 3'b100;",
+        "assign {x, w[E -: 1]} = 2'b10;",
+        "leaf u(.p(w[E]));",
+        "leaf u(.p(w[E +: 1]));",
+        "leaf u(.p(w[0 +: E]));",
+    ] {
+        for (operand, integral) in [
+            ("1.5", false),
+            ("1", true),
+            ("0.5 + $bits(top.y)", false),
+            ("$bits(top.y)", true),
+        ] {
+            let body = format!("wire y; wire [3:0] w; {}", body.replace('E', operand));
+            for (language, found) in both_languages(&implicit_net_program("", &body)) {
+                if !integral {
+                    let [error] = &found.diagnostics[..] else {
+                        panic!("{language}: {body}: {}", found.render());
+                    };
+                    assert_eq!(error.code, Code::Range, "{language}: {body}");
+                    assert_eq!(
+                        error.message, "`real` is not an integer",
+                        "{language}: {body}"
+                    );
+                    assert_eq!(
+                        found.design.sources().text(error.loc.unwrap()),
+                        Some(operand)
+                    );
+                } else {
+                    assert!(
+                        found.diagnostics.is_empty(),
+                        "{language}: {body}: {}",
+                        found.render()
+                    );
+                }
+            }
+        }
+    }
+    // The evaluator cannot run this function's assignment yet, but its
+    // return type still rules out the call as a packed count.
+    let function = UNREAD_FUNCTION.replace("function integer", "function real");
+    let body = format!("{function} leaf u(.p({{f(1){{x}}}}));");
+    for (language, found) in both_languages(&implicit_net_program("", &body)) {
+        let [error] = &found.diagnostics[..] else {
+            panic!("{language}: {body}: {}", found.render());
+        };
+        assert_eq!(error.message, "`real` is not an integer");
+    }
+}
+
+#[test]
+fn a_function_returning_the_time_cannot_supply_a_packed_count() {
+    for (result, constant) in [
+        ("$time", false),
+        ("$time()", false),
+        ("a", true),
+        ("$bits($time)", true),
+    ] {
+        let function = format!("function integer f(input integer a); f = {result}; endfunction");
+        let body = format!("{function} leaf u(.p({{f(1){{x}}}}));");
+        for (language, found) in both_languages(&implicit_net_program("", &body)) {
+            if constant {
+                assert!(
+                    found.diagnostics.is_empty(),
+                    "{language}: {}",
+                    found.render()
+                );
+            } else {
+                let [error] = &found.diagnostics[..] else {
+                    panic!("{language}: {body}: {}", found.render());
+                };
+                assert_eq!(error.code, Code::Range);
+                assert_eq!(error.message, "a constant expression is required here");
+                assert_eq!(
+                    found.design.sources().text(error.loc.unwrap()),
+                    Some("f(1)")
+                );
+            }
+        }
+        if !constant {
+            let body = format!("{function} localparam N = f(1);");
+            for (language, found) in both_languages(&implicit_net_program("", &body)) {
+                let [error] = &found.diagnostics[..] else {
+                    panic!("{language}: {body}: {}", found.render());
+                };
+                assert_eq!(error.message, "`$time` is not a constant system function");
+            }
+        }
+    }
 }
 
 #[test]
@@ -6231,6 +6409,7 @@ fn instance_arrays_require_integral_input_selectors() {
         "  leaf variable[1:0](a[r]);\n",
         "  leaf arithmetic[1:0](a[k + R]);\n",
         "  leaf nested[1:0](a[k[r]]);\n",
+        "  leaf width[1:0](a[0 +: 1.5]);\n",
         "  buf up[1:0](y, a[1.5 +: 2]);\n",
         "  buf down[1:0](z, a[r -: 2]);\n",
         "  leaf integral[1:0](a[k]);\n",
@@ -6238,7 +6417,7 @@ fn instance_arrays_require_integral_input_selectors() {
         "  buf good[1:0](w, a[k +: 2]);\n",
         "endmodule\n",
     ));
-    let expected = ["1.5", "r", "k + R", "r", "1.5", "r"];
+    let expected = ["1.5", "r", "k + R", "r", "1.5", "1.5", "r"];
     assert_eq!(
         found.diagnostics.len(),
         expected.len(),
@@ -6262,7 +6441,7 @@ fn instance_arrays_require_integral_input_selectors() {
         );
     }
     for i in 0..2 {
-        for module in ["literal", "variable", "arithmetic", "nested"] {
+        for module in ["literal", "variable", "arithmetic", "nested", "width"] {
             assert_eq!(
                 connected(&found, &format!("top.{module}[{i}]")),
                 ["<unconnected>"]

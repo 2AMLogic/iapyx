@@ -62,7 +62,9 @@ mod expr;
 pub(crate) mod literal;
 pub(crate) mod methods;
 mod operators;
-pub(crate) use operators::{is_unsized_literal, replication_count_error, NO_POSITIVE_OPERAND};
+pub(crate) use operators::{
+    is_unsized_literal, replication_count_error, zero_count_select, NO_POSITIVE_OPERAND,
+};
 pub(crate) mod reductions;
 pub mod scope;
 pub(crate) mod system;

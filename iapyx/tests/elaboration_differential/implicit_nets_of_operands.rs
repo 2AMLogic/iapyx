@@ -878,6 +878,17 @@ fn a_later_enclosing_block_or_subroutine_leaves_the_name_to_the_block_as_icarus_
         |simulator| simulator == "iverilog",
         None,
     );
+    as_icarus_in(
+        &[Language::SystemVerilog],
+        "later-typedef",
+        &[
+            "if (1) begin : g leaf u(.p($bits(x))); localparam N = $bits(x);
+               if (N == 1) begin : one wire a; end wire b; assign b = g.x;
+             end typedef logic [7:0] x;",
+        ],
+        |simulator| simulator == "iverilog",
+        Some("Reference to 'x' before declaration"),
+    );
 }
 
 /// Both references accept a connection to a parameter its own scope
@@ -920,11 +931,34 @@ fn both_references_refuse_an_invalid_constant_count_or_width() {
         "wire [3:0] w; leaf u(.p(w[0 +: 0]));",
     ];
     as_icarus_in(&language, "invalid-constants", &refused, |_| false, None);
+    as_icarus_in(
+        &language,
+        "selected-zero-count",
+        &["leaf u(.p({x, {($bits(x)-1){x}}[0]}));"],
+        |_| false,
+        Some("ZEROREPL"),
+    );
     let accepted = [
         "pair u(.p({~x, {($bits(x)-1){x}}}));",
         "wire [3:0] w; assign {x, w[0 +: $bits(x)]} = 2'b10;",
+        "leaf u(.p({x, {($bits(x)-1){x}}}));",
     ];
     as_icarus_in(&language, "valid-constants", &accepted, |_| true, None);
+
+    let real = [
+        "leaf u(.p({1.5{x}}));",
+        "wire [3:0] w; assign {x, w[0 +: 1.5]} = 2'b10;",
+        "wire [3:0] w; assign {x, w[1.5]} = 2'b10;",
+        "wire [3:0] w; assign {x, w[1.5:0]} = 3'b100;",
+    ];
+    as_icarus("real-positions", &real, |_| false, None);
+    let integral = real.map(|body| body.replace("1.5", "1"));
+    as_icarus(
+        "integral-positions",
+        &integral.each_ref().map(String::as_str),
+        |_| true,
+        None,
+    );
 }
 
 /// The output of a primitive connected by name needs a constant index, as

@@ -20,5 +20,8 @@
   in a port can use an integral runtime count, including a hierarchical one.
   A gate, block or subroutine the module declares later does not claim the
   name either, and a connection still reads a parameter its own scope
-  declares later. Negative or misplaced zero replication counts and widths
-  that are not positive are now errors in connections and driven targets.
+  declares later. A port query such as `$bits(x)` can declare a local net
+  before an enclosing typedef of the same name. Connections and driven
+  targets reject nonintegral counts and select positions, nonpositive
+  indexed widths, negative replication counts and misplaced zero counts,
+  including a select on an empty replication.

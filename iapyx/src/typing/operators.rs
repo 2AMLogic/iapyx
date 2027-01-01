@@ -204,6 +204,13 @@ pub(crate) fn replication_count_error(count: &Index, zero: bool) -> Option<&'sta
     }
 }
 
+/// A select reads the replication before its enclosing concatenation can
+/// ignore a zero-width operand (IEEE 1800-2017 §11.4.12.1).
+pub(crate) fn zero_count_select(count: &Index, node: &SyntaxNode) -> Option<&'static str> {
+    (matches!(count, Index::Known { number: 0 }) && node.child_node(SyntaxKind::SELECT).is_some())
+        .then_some("a select of a replication with a zero count")
+}
+
 impl Evaluator<'_> {
     // ---- unary (IEEE 1364-2005 §5.1.1, §5.1.6, §5.1.7; IEEE 1800-2017 §11.4.2, §11.4.6, §11.4.8) ----
 
@@ -1562,13 +1569,17 @@ impl Evaluator<'_> {
     /// The constant count of a packed replication, as
     /// [`Self::constant_position`] reads it. A string repeats by a rule of
     /// its own (§6.16) and gives `None`.
-    pub(crate) fn packed_count(&mut self, count: &SyntaxNode, inner: &SyntaxNode) -> Option<Index> {
+    pub(crate) fn packed_count(
+        &mut self,
+        count: &SyntaxNode,
+        inner: &SyntaxNode,
+    ) -> Result<Option<Index>, String> {
         let operands = operands_of(inner);
         if operands
             .iter()
             .any(|part| self.element_type(part) == DataType::String)
         {
-            return None;
+            return Ok(None);
         }
         self.constant_position(count)
     }
@@ -1633,17 +1644,12 @@ impl Evaluator<'_> {
             };
             return self.error(at, message);
         }
+        if let Some(message) = zero_count_select(&count_index, node) {
+            return self.unsupported(node.text_range(), message);
+        }
         let Index::Known { number: count } = count_index else {
             return Self::poison();
         };
-        // A replication of zero width is ignored in its concatenation and
-        // names no bit a select could read (IEEE 1800-2017 §11.4.12.1).
-        if count == 0 && node.child_node(SyntaxKind::SELECT).is_some() {
-            return self.unsupported(
-                node.text_range(),
-                "a select of a replication with a zero count",
-            );
-        }
         let DataType::Vector(unit) = inner.ty else {
             return Self::poison();
         };

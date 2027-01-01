@@ -133,6 +133,15 @@ pub(crate) enum Index {
     Broken,
 }
 
+/// A missing type already has its own diagnostic. A known nonintegral
+/// type is invalid even if the value of the index cannot be evaluated.
+fn index_type(ty: &DataType) -> Result<(), String> {
+    if *ty != DataType::Error && !ty.is_integral() {
+        return Err(format!("`{ty}` is not an integer"));
+    }
+    Ok(())
+}
+
 impl Index {
     /// A directly written decimal position uses the full design index after
     /// the expression has been checked. Operators keep their ordinary sizing.
@@ -1072,11 +1081,8 @@ impl Evaluator<'_> {
         if evaluated.ty == DataType::Error {
             return Ok(Index::Broken);
         }
-        if !evaluated.ty.is_integral() {
-            self.diags.error(
-                node.text_range(),
-                format!("`{}` is not an integer", evaluated.ty),
-            );
+        if let Err(message) = index_type(&evaluated.ty) {
+            self.diags.error(node.text_range(), message);
             return Ok(Index::Broken);
         }
         let Some(value) = evaluated.value else {
@@ -2382,16 +2388,23 @@ impl Evaluator<'_> {
             .needs_runtime_value()
     }
 
-    /// The position a constant operand gives, where the evaluator reads
-    /// one. A runtime value and a construct it cannot fold give `None`: the
-    /// first has a diagnostic of its own, and the second is no error of the
-    /// source.
-    pub(crate) fn constant_position(&mut self, node: &SyntaxNode) -> Option<Index> {
+    /// An index or bound has an integral type even on a runtime read.
+    pub(crate) fn check_index_type(&mut self, node: &SyntaxNode) -> Result<(), String> {
+        index_type(&self.type_of(node))
+    }
+
+    /// A failed fold alone says nothing about the validity of the source.
+    /// Recover the type independently in that case so that a nonintegral
+    /// operand cannot pass as an unavailable constant.
+    pub(crate) fn constant_position(&mut self, node: &SyntaxNode) -> Result<Option<Index>, String> {
         let element = SyntaxElement::Node(node.clone());
         let (index, diagnostics) = self.probe(|probe| probe.index_element(&element));
-        (diagnostics.is_empty() && !diagnostics.needs_runtime_value())
-            .then(|| index.into_position(node))
-            .filter(|index| *index != Index::Broken)
+        if diagnostics.is_empty() && !diagnostics.needs_runtime_value() && index != Index::Broken {
+            Ok(Some(index.into_position(node)))
+        } else {
+            self.check_index_type(node)?;
+            Ok(None)
+        }
     }
 
     /// Try a declaration-time value when the type of an expression depends

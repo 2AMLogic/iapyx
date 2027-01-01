@@ -18,6 +18,7 @@ use iapyx_syntax::SyntaxNode;
 
 use super::clocking::Binding;
 use super::decl::ConstantSite;
+use super::expr::SelectOperand;
 use super::stmt::{
     foreach_dimensions, foreach_no_dimension, foreach_past_dimensions, EventOperand,
 };
@@ -275,10 +276,12 @@ pub(super) enum Check {
     },
     /// An operand of a concatenation target is no `real`.
     TargetOperand(ExprId),
-    /// A bound, a width or the index of a driven select reads no runtime
-    /// value (IEEE 1800-2017 §11.5.1, §10.2 Table 10-1, A.8.5), and a
-    /// width is positive.
-    ConstantOperand { operand: Retype, width: bool },
+    /// Check a select's type and any constant requirement after its
+    /// hierarchical names resolve (IEEE 1800-2017 §11.5.1, §10.2).
+    SelectOperand {
+        operand: Retype,
+        kind: SelectOperand,
+    },
     /// A runtime count requires a string operand (IEEE 1800 §6.16).
     ReplicationCount {
         replication: Retype,
@@ -2222,12 +2225,14 @@ impl Elaborator<'_> {
                     self.check_packed_count(ctx, &node, expr, &hierarchical);
                 }
             }
-            Check::ConstantOperand { operand, width } => {
+            Check::SelectOperand { operand, kind } => {
                 let hierarchical = self.reference_types(&operand, met);
-                if self.reads_runtime_value(operand.ctx, &operand.value, &hierarchical) {
+                if kind != SelectOperand::Index
+                    && self.reads_runtime_value(operand.ctx, &operand.value, &hierarchical)
+                {
                     self.nonconstant_operand(self.loc(&operand.value));
-                } else if width {
-                    self.check_indexed_width(operand.ctx, &operand.value, &hierarchical);
+                } else {
+                    self.check_select_operand(operand.ctx, &operand.value, kind, &hierarchical);
                 }
             }
             Check::Cast {

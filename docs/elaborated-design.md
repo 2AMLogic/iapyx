@@ -306,9 +306,13 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   in `u[i].w`, which is a constant (IEEE 1800 §23.6). A net cannot
   supply a [constant index or base](elaboration-coverage/disagreements/1458-implicit-net-index-on-a-driven-wire.md), bound or width, even when an
   earlier operand of the same concatenation declares it. A type query
-  such as `$bits(n)` or `$bits(top.n)` can supply the index without reading the net's value. The value itself is checked: a
-  negative replication count, a count of zero outside a concatenation with
-  an operand of a positive size, and a width that is not positive are errors
+  such as `$bits(n)` or `$bits(top.n)` can supply the index without reading
+  the net's value. Select positions and packed replication counts must be
+  integral. A function that returns `$time` or `$time()` cannot supply a
+  constant. Indexed widths must be positive. A packed replication count
+  may be zero only when the concatenation can ignore that operand beside
+  one of positive size. A select on the replication itself needs a bit to
+  read, so `{x, {0{x}}[0]}` fails even though `{x, {0{x}}}` is legal
   (IEEE 1800 §11.4.12.1, §11.5.1). A [string replication](elaboration-coverage/disagreements/1458-string-replication-in-a-port.md)
   can use an integral runtime count (IEEE 1800 §6.16). If either the
   count or the operand names an object through the hierarchy, elaboration
@@ -331,7 +335,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   and declares no net. An unnamed generate block takes `genblk01` where
   `genblk1` is an implicit net (IEEE 1800 §27.6). A later [`$bits(x)`](elaboration-coverage/disagreements/1458-implicit-net-width-in-a-generate-block.md) in that block reads the
   same one-bit net in a parameter, a declaration bound or a generate
-  condition. Each operand of an instance array connection is typed at
+  condition. The query in `leaf u(.p($bits(x)));` can itself declare
+  that net before a [later enclosing typedef](elaboration-coverage/disagreements/1458-type-query-before-a-typedef.md).
+  Each operand of an instance array connection is typed at
   its own position, so `{~x, x}` and `{x, ~x}` both use that one net.
 
   In `{x[0], x}` above a later module declaration
