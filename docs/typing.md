@@ -162,7 +162,15 @@ A pattern without a type prefix takes its type from its target.
 [`Evaluator::evaluate`] and [`Evaluator::check_assignment`] use the
 initializer's destination type. For a function or method argument,
 `Evaluator::argument_typed` uses the formal's type. The formal also supplies
-the type for a pattern in a default argument. A positional
+the type for a pattern in a default argument. The target reaches a pattern
+in parentheses, in a branch of a conditional and in a corner of a
+`min:typ:max` too (§10.8): `localparam int A[2] = W ? '{1, 2} : '{3, 4};`
+reads each pattern as an `int` array of two. `Evaluator::give_pattern_type`
+records the type for the reading that gave it, and the walk reads the
+pattern in it where it meets it. A pattern that no such context reaches has
+no type (§10.9): `B == '{1, 2}`, `$bits('{1, 2})` and the value of a
+parameter written without a type are errors at the pattern, which the type
+written before it, `T'{1, 2}`, makes good. A positional
 pattern gives a fixed-size unpacked array or an unpacked struct one value
 per element or member, with a replication `N { value, ... }` giving the
 values of its list `N` times over where it is written. A packed struct
@@ -199,9 +207,9 @@ a replicated concatenation is (§11.4.12), and a count of zero gives no value
 where another entry gives one. A value of its list is read once for each
 type its copies give a value to, and each copy is charged. A pattern for a
 value that is neither an array nor a structure, a `real`, a `string`, an
-enum or a scalar, is an error at the pattern (§10.9). The other forms of
-pattern, and a pattern for a value of another type, are reported as
-unsupported at the element that has the form.
+enum, a scalar or a union, is an error at the pattern (§10.9). A pattern
+for a value of a type another scope names is reported as unsupported at
+the pattern.
 
 In a keyed pattern for an unpacked struct, an explicit member name wins.
 Each remaining member takes the value of the last matching type key, or

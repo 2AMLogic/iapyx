@@ -1476,16 +1476,17 @@ impl Evaluator<'_> {
         })
     }
 
-    /// Every tagged union expression a type given to `operand` reaches,
-    /// whatever stands beside it.
-    fn reached_tagged(operand: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
-        Self::context_leaves(operand).filter(|node| node.kind() == SyntaxKind::TAGGED_EXPR)
+    /// Every expression of `kind` reached by the assignment context (§10.8).
+    fn reached(operand: &SyntaxNode, kind: SyntaxKind) -> impl Iterator<Item = SyntaxNode> {
+        Self::context_leaves(operand).filter(move |node| node.kind() == kind)
     }
 
     /// Whether the type of an assignment or cast reaches a tagged union
     /// expression in its operand (IEEE 1800-2017 §10.8, §11.9).
     pub(crate) fn reaches_tagged(operand: &SyntaxNode) -> bool {
-        Self::reached_tagged(operand).next().is_some()
+        Self::reached(operand, SyntaxKind::TAGGED_EXPR)
+            .next()
+            .is_some()
     }
 
     /// A select after the closing brace selects from a vector or string,
@@ -1502,6 +1503,77 @@ impl Evaluator<'_> {
         Self::context_leaves(operand).any(|node| Self::array_braces(&node))
     }
 
+    /// Whether an assignment-like context `expr` is the right-hand side of
+    /// reaches an assignment pattern (IEEE 1800-2017 §10.8): at its top,
+    /// in its parentheses, in a branch of a conditional or in a corner of a
+    /// `min:typ:max`. Such an expression is read in the type of its target,
+    /// which the pattern takes.
+    pub(crate) fn reaches_assignment_pattern(expr: &SyntaxNode) -> bool {
+        Self::reached(expr, SyntaxKind::ASSIGN_PATTERN)
+            .next()
+            .is_some()
+    }
+
+    /// Gives the assignment patterns of `operand` the type of the
+    /// assignment-like context it stands in (IEEE 1800-2017 §10.8, §10.9):
+    /// the right-hand side of such a context gives its type to the
+    /// expression in its parentheses, to both branches of a conditional and
+    /// to each corner of a `min:typ:max`, so a pattern that stands there is
+    /// one side of the context as a pattern at its top is. Each is read in
+    /// that type where the expression is evaluated, under the conversion
+    /// rules of `origin`, until the query being answered ends
+    /// ([`Self::query`]). A type that already failed is kept as the failed
+    /// one: the pattern it reaches fails with it, and reports nothing of its
+    /// own.
+    pub(super) fn give_pattern_type(
+        &mut self,
+        operand: &SyntaxNode,
+        ty: &DataType,
+        origin: PatternOrigin,
+    ) {
+        for node in Self::reached(operand, SyntaxKind::ASSIGN_PATTERN) {
+            let given = self.pattern_type(&node);
+            if given.as_ref().map(|(given, _)| given) != Some(ty) {
+                self.pattern_targets
+                    .borrow_mut()
+                    .push((node, ty.clone(), origin));
+            }
+        }
+    }
+
+    /// The type an assignment-like context gave the assignment pattern
+    /// `node` through a conditional or a `min:typ:max`, the last one where
+    /// it was given more than one, with the conversion rules it is read
+    /// under.
+    pub(super) fn pattern_type(&self, node: &SyntaxNode) -> Option<(DataType, PatternOrigin)> {
+        self.pattern_targets
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(known, _, _)| known == node)
+            .map(|(_, ty, origin)| (ty.clone(), *origin))
+    }
+
+    /// An assignment pattern met where an expression is read on its own
+    /// (IEEE 1800-2017 §10.9). One an assignment-like context reaches
+    /// through a conditional or a `min:typ:max` is read in the type that
+    /// context gave it (§10.8). Any other has no type: a pattern has no
+    /// self-determined one, and stands only as a side of an assignment-like
+    /// context or after a type, so the design breaks the rule, which is an
+    /// error and no gap of this crate.
+    pub(super) fn pattern_in_expression(
+        &mut self,
+        pattern: &ast::AssignPattern,
+        ctx: Context,
+        want: bool,
+    ) -> Evaluated {
+        let Some((target, origin)) = self.pattern_type(pattern.syntax()) else {
+            return self.error(pattern.syntax().text_range(), UNTYPED_PATTERN);
+        };
+        let evaluated = self.evaluate_pattern(pattern, Some(&target), want, origin);
+        self.leaf(evaluated.ty, evaluated.value, ctx)
+    }
+
     /// Gives the tagged union expressions of `operand` the type of the
     /// assignment-like context or the cast it stands in (IEEE 1800-2017
     /// §10.8, §11.9). A tagged union reaches each of them, one beside an
@@ -1513,13 +1585,15 @@ impl Evaluator<'_> {
         // A failed target already has a diagnostic. Each expression it
         // reaches must fail with it, even beside a branch of known type.
         if *ty == DataType::Error {
-            self.tagged_targets
-                .borrow_mut()
-                .extend(Self::reached_tagged(operand).map(|node| (node, DataType::Error)));
+            self.tagged_targets.borrow_mut().extend(
+                Self::reached(operand, SyntaxKind::TAGGED_EXPR).map(|node| (node, DataType::Error)),
+            );
             return;
         }
         let nodes = match ty {
-            DataType::Struct(record) if record.tagged => Self::reached_tagged(operand).collect(),
+            DataType::Struct(record) if record.tagged => {
+                Self::reached(operand, SyntaxKind::TAGGED_EXPR).collect()
+            }
             _ => self.untyped_tagged(&SyntaxElement::Node(operand.clone())),
         };
         self.give_tagged_type(&nodes, ty);
@@ -1542,14 +1616,16 @@ impl Evaluator<'_> {
     }
 
     /// Answers one query, and forgets the types it gave to tagged union
-    /// expressions: the type and the value passes within it share them, and
-    /// another query of the same syntax may stand in another context or in
-    /// none (IEEE 1800-2017 §11.9). A query within another reads what the
-    /// outer one gave.
+    /// expressions and to assignment patterns: the type and the value passes
+    /// within it share them, and another query of the same syntax may stand
+    /// in another context or in none (IEEE 1800-2017 §11.9, §10.9). A query
+    /// within another reads what the outer one gave.
     pub(super) fn query<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
         let given = self.tagged_targets.borrow().len();
+        let patterns = self.pattern_targets.borrow().len();
         let result = read(self);
         self.tagged_targets.borrow_mut().truncate(given);
+        self.pattern_targets.borrow_mut().truncate(patterns);
         result
     }
 
@@ -1731,10 +1807,11 @@ impl Evaluator<'_> {
     /// parts are assembled into one packed value. An associative array
     /// takes a keyed pattern, which gives each `key: value` entry's key an
     /// entry (§7.8), and the empty pattern. A pattern for a value that is
-    /// neither an array nor a structure, a `real`, a `string`, an enum or a
-    /// scalar, is an error (§10.9). A pattern for a value of another type,
-    /// and the other forms of pattern, are reported as unsupported where
-    /// they are written.
+    /// neither an array nor a structure, a `real`, a `string`, an enum, a
+    /// scalar or a union, packed, unpacked or tagged, is an error (§10.9),
+    /// and so is a pattern with no target: it has no type of its own. A
+    /// pattern for a value of a type another scope names is reported as
+    /// unsupported where it is written.
     fn assign_pattern(
         &mut self,
         pattern: &ast::AssignPattern,
@@ -1742,9 +1819,15 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         let node = pattern.syntax();
-        let Some(target) = target.filter(|target| **target != DataType::Error) else {
-            return self.unsupported(node.text_range(), "an assignment pattern");
+        // A pattern has no self-determined type (IEEE 1800-2017 §10.9):
+        // with no target it stands where no assignment-like context gives
+        // it one. A target that failed has reported why.
+        let Some(target) = target else {
+            return self.error(node.text_range(), UNTYPED_PATTERN);
         };
+        if *target == DataType::Error {
+            return Self::poison();
+        }
         let items: Vec<_> = pattern.items().collect();
         // The grammar requires all entries to use the same form.
         let keyed = items
@@ -1811,8 +1894,11 @@ impl Evaluator<'_> {
                     "an assignment pattern for an array of no dimension",
                 ),
             },
-            DataType::Struct(record) if record.union => {
-                self.unsupported(node.text_range(), "an assignment pattern for a union")
+            // A union is neither: §10.9.1 and §10.9.2 give a pattern to an
+            // array and to a structure, and a tagged union takes a `tagged`
+            // expression (§11.9). Verilator 5.054 reports the same.
+            union @ DataType::Struct(record) if record.union => {
+                self.no_pattern_parts(node.text_range(), union)
             }
             DataType::Struct(record) if keyed => {
                 self.member_pattern(pattern, target, record, &items, want)
@@ -3228,6 +3314,16 @@ impl Evaluator<'_> {
 /// width alone: a target of another type names no union either.
 pub(super) const UNTYPED_TAGGED: &str = "`tagged` makes a value of a tagged union, and nothing \
      around it gives the type of the union: write it in a cast";
+
+/// An assignment pattern that nothing gives a type: it has no
+/// self-determined one, and stands as a side of an assignment-like context
+/// whose other side has a type, or after a type of its own (IEEE 1800-2017
+/// §10.9, §10.8). An operand of an operator, of a comparison, of a cast or
+/// of a system function, a condition, a `case` item and the initializer of
+/// a parameter written without a type are no such context. The words hold
+/// where a reader passes no target too.
+pub(super) const UNTYPED_PATTERN: &str = "an assignment pattern has no type of its own, and \
+     nothing here gives it one: write the type before it, as in `T'{...}`";
 
 /// The one place the grammar gives `new[...]` (IEEE 1800-2017 §7.5.1).
 pub(super) const MISPLACED_NEW: &str = "`new[...]` stands only as the whole right-hand side of a \

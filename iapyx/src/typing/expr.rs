@@ -726,7 +726,10 @@ impl Evaluator<'_> {
             && (Self::array_braces(node)
                 || matches!(
                     node.kind(),
-                    SyntaxKind::PAREN_EXPR | SyntaxKind::CONDITIONAL_EXPR | SyntaxKind::MIN_TYP_MAX
+                    SyntaxKind::PAREN_EXPR
+                        | SyntaxKind::CONDITIONAL_EXPR
+                        | SyntaxKind::MIN_TYP_MAX
+                        | SyntaxKind::ASSIGN_PATTERN
                 ))
         {
             return self.eval_node(node, ctx, want, array);
@@ -845,6 +848,7 @@ impl Evaluator<'_> {
                 }
                 None => self.error(tagged.syntax().text_range(), UNTYPED_TAGGED),
             },
+            Some(ExprKind::Pattern(pattern)) => self.pattern_in_expression(pattern, ctx, want),
             Some(ExprKind::Type(reference)) if self.in_type_reference => Evaluated {
                 is_type: true,
                 ..Evaluated::new(self.type_reference(reference.syntax()), None)
@@ -864,7 +868,6 @@ impl Evaluator<'_> {
             Some(other) => self.unsupported(
                 other.syntax().text_range(),
                 match other {
-                    ExprKind::Pattern(_) => "an assignment pattern",
                     ExprKind::Matches(_) => "a `matches` expression",
                     ExprKind::New(_) => "`new`",
                     ExprKind::Postfix(_) => "an increment or a decrement in an expression",

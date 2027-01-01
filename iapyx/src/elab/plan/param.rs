@@ -879,10 +879,13 @@ fn evaluate_value(
     let form = inner.kind();
     match ty {
         // Still check the initializer. Where the declaration would give a
-        // tagged expression its type (§10.8, §11.9), preserve the failed
-        // target so it cannot be mistaken for an absent one.
+        // tagged expression or an assignment pattern its type (§10.8, §11.9,
+        // §10.9), preserve the failed target so it cannot be mistaken for an
+        // absent one: the type has reported why it failed, and a pattern read
+        // with no type would be reported as standing where nothing gives it
+        // one.
         ResolvedType::Error => {
-            if Evaluator::reaches_tagged(node) {
+            if Evaluator::reaches_tagged(node) || Evaluator::reaches_assignment_pattern(node) {
                 cx.expression(node, Some(&DataType::Error));
             } else {
                 cx.expression_in_width(node, None);
@@ -915,9 +918,9 @@ fn evaluate_value(
                 }
             }
         },
-        _ if form == ASSIGN_PATTERN
+        _ if Evaluator::reaches_assignment_pattern(node)
             || matches!(ty, ResolvedType::Array { .. })
-                && Evaluator::has_array_concatenation(&inner) =>
+                && Evaluator::has_array_concatenation(node) =>
         {
             // A pattern or unpacked concatenation takes its shape from the
             // declaration, including for an override read in the parent's
