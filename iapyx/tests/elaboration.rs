@@ -30903,6 +30903,53 @@ fn streaming_a_string_takes_its_width_in_each_instance() {
     );
 }
 
+/// A `with` range gives a stream the elements it names (IEEE 1800-2017
+/// §11.4.14.4), as many as the parameter of each instance counts: the value
+/// gives an untyped parameter its width, a wider one takes the stream at its
+/// left, and a generate condition selects on what was streamed.
+#[test]
+fn a_with_range_streams_the_elements_each_instance_names() {
+    let found = systemverilog(
+        r#"module child #(parameter int N = 1);
+             localparam byte DATA[4] = '{8'h11, 8'h22, 8'h33, 8'h44};
+             localparam P = {>>{DATA with [0 +: N]}};
+             localparam logic [31:0] W = {<<byte{DATA with [4 - N:3]}};
+             function automatic logic [15:0] last_two();
+               byte q[$] = '{8'h11, 8'h22, 8'h33, 8'h44};
+               logic [15:0] x;
+               x = {>>{q with [$ - 1:$]}};
+               return x;
+             endfunction
+             if (16'({>>{DATA with [N - 1 +: 2]}}) == last_two()) begin : tail
+               localparam SELECTED = 7;
+             end
+           endmodule
+           module top; child one(); child #(.N(3)) three(); endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (instance, streamed, width, reversed) in [
+        ("one", 0x11, 8, 0x4400_0000),
+        ("three", 0x11_2233, 24, 0x4433_2200),
+    ] {
+        assert_eq!(
+            top_parameter(&found, &format!("{instance}.P")),
+            Some(Const::int(streamed, width, false)),
+            "{instance}"
+        );
+        assert_eq!(
+            top_parameter(&found, &format!("{instance}.W")),
+            Some(Const::int(reversed, 32, false)),
+            "{instance}"
+        );
+    }
+    assert!(found.design.find("top.one.tail").is_none());
+    assert_eq!(
+        top_parameter(&found, "three.tail.SELECTED"),
+        Some(Const::int(7, 32, true))
+    );
+}
+
 /// The conditional contributes its selected byte to the stream (§11.4.14)
 /// before the generate condition reads the parameter.
 #[test]

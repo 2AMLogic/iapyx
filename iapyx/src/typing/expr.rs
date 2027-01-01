@@ -1869,16 +1869,31 @@ impl Evaluator<'_> {
         if last_index(expr).is_some() {
             return Ok(Bound::Last);
         }
+        self.known_bound(
+            expr,
+            want,
+            "a bound of a slice of a queue shall be a known integer",
+        )
+    }
+
+    /// A bound that names elements of an array, read as the index of an
+    /// element is: a slice of a queue (IEEE 1800-2017 §7.10.1) and the
+    /// `with` range of a stream expression (§11.4.14.4) read theirs here.
+    /// Where a value is read, a bound that is not known is the error
+    /// `unknown` at the bound; where none is, it is [`Bound::Unknown`].
+    pub(super) fn known_bound(
+        &mut self,
+        expr: &SyntaxNode,
+        want: bool,
+        unknown: &str,
+    ) -> Result<Bound, Evaluated> {
         match self
             .index_element_for(&SyntaxElement::Node(expr.clone()), want)
             .map(|index| index.into_position(expr))
         {
             Ok(Index::Known { number }) | Err(number) => Ok(Bound::Known(number)),
             Ok(Index::Unknown) if !want => Ok(Bound::Unknown),
-            Ok(Index::Unknown) => Err(self.error(
-                expr.text_range(),
-                "a bound of a slice of a queue shall be a known integer",
-            )),
+            Ok(Index::Unknown) => Err(self.error(expr.text_range(), unknown)),
             Ok(Index::Broken) => Err(Self::poison()),
         }
     }
