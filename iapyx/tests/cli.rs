@@ -200,6 +200,70 @@ fn a_construct_that_is_not_read_yet_is_unsupported_under_its_section() {
     assert!(lines[0].ends_with(" [coverage]"), "{}", lines[0]);
 }
 
+#[test]
+fn a_bit_stream_cast_to_an_unpacked_type_reports_only_the_cast() {
+    let sources = Sources::new("bit-stream-cast");
+    sources.write(
+        "cast.sv",
+        "module top;
+  typedef byte b_t[4];
+  localparam b_t X = b_t'(32'h12345678);
+endmodule\n",
+    );
+    sources.write(
+        "struct.sv",
+        "module top;
+  function automatic int f();
+    typedef struct { shortint hi; shortint lo; } s_t;
+    s_t s = s_t'(32'h12345678);
+    return s.hi;
+  endfunction
+  localparam int P = f();
+endmodule\n",
+    );
+    for (file, location) in [("cast.sv", "3:22"), ("struct.sv", "4:13")] {
+        let run = sources.iapyx(&[file]);
+        assert_eq!(run.status, UNSUPPORTED, "{}", run.stderr);
+        assert_eq!(run.lines().len(), 1, "{}", run.stderr);
+        assert!(
+            run.stderr
+                .starts_with(&format!("{file}:{location}: error: ")),
+            "{}",
+            run.stderr
+        );
+        assert!(run.stderr.contains("bit-stream cast"), "{}", run.stderr);
+        assert!(run.stderr.ends_with(" [typing]\n"), "{}", run.stderr);
+    }
+}
+
+#[test]
+fn a_cast_to_an_invalid_target_or_from_an_invalid_operand_is_rejected() {
+    let sources = Sources::new("cast-types");
+    for (declaration, operand, status) in [
+        ("real b_t[1]", "64'h12345678", REJECTED),
+        ("byte b_t[4]", "16'h1234", REJECTED),
+        ("byte b_t[4]", "1.25", REJECTED),
+        ("logic [31:0] b_t", "32'h12345678", ACCEPTED),
+    ] {
+        let source = format!(
+            "module top;\n  typedef {declaration};\n  localparam b_t X = b_t'({operand});\nendmodule\n"
+        );
+        let run = sources.write("cast.sv", &source).iapyx(&["cast.sv"]);
+        assert_eq!(run.status, status, "{source}{}", run.stderr);
+        if status == REJECTED {
+            assert_eq!(run.lines().len(), 1, "{}", run.stderr);
+            assert!(
+                run.stderr
+                    .starts_with("cast.sv:3:22: error: a value cannot be cast to"),
+                "{}",
+                run.stderr
+            );
+        } else {
+            assert_eq!(run.stderr, "");
+        }
+    }
+}
+
 /// Grammar errors are diagnosed once at their source, even without a
 /// target type or when a called constant function skips the statement.
 #[test]

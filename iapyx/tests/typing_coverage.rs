@@ -113,6 +113,17 @@ const PROBES: &[Probe] = &[
         source: "specparam PATHPULSE$ = (1, 2);",
     },
     Probe {
+        section: "§6.24",
+        construct: "bit-stream cast from an integral value",
+        source: "typedef byte b_t[4]; localparam b_t X = b_t'(32'h12345678);",
+    },
+    Probe {
+        section: "§6.24",
+        construct: "bit-stream cast",
+        source: "typedef logic [15:0] word_t; localparam byte A[2] = '{8'h12, 8'h34}; \
+                 localparam word_t W = word_t'(A);",
+    },
+    Probe {
         section: "§7.5, §7.8, §7.10",
         construct: "a slice on the left-hand side",
         source: "function automatic int f(); int q[$] = '{3, 7, 9}; q[1:3] = '{7, 8, 9}; return 1; endfunction \
