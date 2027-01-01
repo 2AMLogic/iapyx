@@ -2222,22 +2222,17 @@ impl Builder {
         }
         let bindings =
             self.plan_parameter_bindings(plan, plan_scope, reference, &mut HashMap::new());
-        let reader = ArgumentScope {
-            builder: self,
+        let value = self.read_in(
             scope,
-            enclosing: &bindings,
-            depth: 0,
-            constants: &ConstantBindings::default(),
-            evaluation: &Evaluation::default(),
-            strict: None,
-        };
-        let mut diagnostics = Diagnostics::new();
+            &bindings,
+            &ConstantBindings::default(),
+            None,
+            |evaluator| evaluator.evaluate(index, None),
+        );
         // A local expression contains an identifier, so it cannot be a
         // directly written decimal.
-        match Evaluator::new(&reader, &mut diagnostics).evaluate(index, None) {
-            Some(crate::typing::Value::Int(bits, sign)) if diagnostics.is_empty() => {
-                super::IndexRead::from_bits(&bits, sign)
-            }
+        match value {
+            Some(crate::typing::Value::Int(bits, sign)) => super::IndexRead::from_bits(&bits, sign),
             _ => super::IndexRead::Unknown,
         }
     }
@@ -2689,6 +2684,30 @@ impl Builder {
             .unwrap_or(TypeRelation::Same)
     }
 
+    /// Evaluate in the lexical scope with the enclosing class arguments.
+    /// Callers can share successful bindings across readings. Failed lookups
+    /// belong to this reading alone, and any diagnostic discards its result.
+    fn read_in<T>(
+        &self,
+        scope: ScopeId,
+        enclosing: &[(SymbolId, ClassArgument)],
+        constants: &ConstantBindings,
+        strict: Option<Strict<'_>>,
+        read: impl FnOnce(&mut Evaluator<'_>) -> Option<T>,
+    ) -> Option<T> {
+        let reader = ArgumentScope {
+            builder: self,
+            scope,
+            enclosing,
+            depth: 0,
+            constants,
+            evaluation: &Evaluation::default(),
+            strict,
+        };
+        let mut diagnostics = Diagnostics::new();
+        read(&mut Evaluator::new(&reader, &mut diagnostics)).filter(|_| diagnostics.is_empty())
+    }
+
     /// What `read` evaluates at `used` in `scope` from typedefs and constants
     /// independent of the instantiation (IEEE 1800 §6.18, §6.20.4).
     /// Returns `None` for a diagnostic or a dependency on elaboration,
@@ -2704,22 +2723,13 @@ impl Builder {
         read: impl FnOnce(&mut Evaluator<'_>) -> Option<T>,
     ) -> Option<T> {
         let elaborated = Cell::new(false);
-        let reader = ArgumentScope {
-            builder: self,
-            scope,
-            enclosing: &[],
-            depth: 0,
-            constants,
-            evaluation: &Evaluation::default(),
-            strict: Some(Strict {
-                used,
-                shadowed: &shadowed,
-                elaborated: &elaborated,
-            }),
+        let strict = Strict {
+            used,
+            shadowed: &shadowed,
+            elaborated: &elaborated,
         };
-        let mut diagnostics = Diagnostics::new();
-        let value = read(&mut Evaluator::new(&reader, &mut diagnostics));
-        value.filter(|_| diagnostics.is_empty() && !elaborated.get())
+        self.read_in(scope, &[], constants, Some(strict), read)
+            .filter(|_| !elaborated.get())
     }
 
     /// Evaluate the unpacked dimensions where their declaration was written.
@@ -2729,15 +2739,8 @@ impl Builder {
         enclosing: &[(SymbolId, ClassArgument)],
         depth: usize,
     ) -> Vec<UnpackedDimension> {
-        let reader = ArgumentScope {
-            builder: self,
-            scope: self.symbols[symbol].scope,
-            enclosing,
-            depth: 0,
-            constants: &ConstantBindings::default(),
-            evaluation: &Evaluation::default(),
-            strict: None,
-        };
+        let scope = self.symbols[symbol].scope;
+        let constants = ConstantBindings::default();
         self.dimensions_of(symbol)
             .iter()
             .rev()
@@ -2745,11 +2748,10 @@ impl Builder {
                 if let Some(key) = self.dimension_key(symbol, node) {
                     return UnpackedDimension::IndexType(self.substituted(key, enclosing, depth));
                 }
-                let mut diagnostics = Diagnostics::new();
-                Evaluator::new(&reader, &mut diagnostics)
-                    .array_dimension(node)
-                    .filter(|_| diagnostics.is_empty())
-                    .map_or(UnpackedDimension::Unknown, UnpackedDimension::from)
+                self.read_in(scope, enclosing, &constants, None, |evaluator| {
+                    evaluator.array_dimension(node)
+                })
+                .map_or(UnpackedDimension::Unknown, UnpackedDimension::from)
             })
             .collect()
     }
@@ -2768,20 +2770,14 @@ impl Builder {
                 let PackedDimension::Written { scope, node } = dimension else {
                     return dimension.clone();
                 };
-                let reader = ArgumentScope {
-                    builder: self,
-                    scope: *scope,
+                self.read_in(
+                    *scope,
                     enclosing,
-                    depth: 0,
-                    constants: &ConstantBindings::default(),
-                    evaluation: &Evaluation::default(),
-                    strict: None,
-                };
-                let mut diagnostics = Diagnostics::new();
-                Evaluator::new(&reader, &mut diagnostics)
-                    .range_of(node)
-                    .filter(|_| diagnostics.is_empty())
-                    .map_or_else(|| dimension.clone(), PackedDimension::Known)
+                    &ConstantBindings::default(),
+                    None,
+                    |evaluator| evaluator.range_of(node),
+                )
+                .map_or_else(|| dimension.clone(), PackedDimension::Known)
             })
             .collect()
     }
@@ -2792,52 +2788,48 @@ impl Builder {
             TypeName::Resolved(_) => self.unit,
             _ => return None,
         };
-        let reader = ArgumentScope {
-            builder: self,
+        self.read_in(
             scope,
-            enclosing: &reference.arguments,
-            depth: 0,
-            constants: &ConstantBindings::default(),
-            evaluation: &Evaluation::default(),
-            strict: None,
-        };
-        let mut diagnostics = Diagnostics::new();
-        let mut evaluator = Evaluator::new(&reader, &mut diagnostics);
-        // The underlying type already includes its own dimensions.
-        // Apply only the outer dimensions accumulated while following aliases.
-        let (ty, rank, range) = match &reference.name {
-            TypeName::Inline { node, .. } => {
-                let rank = node
-                    .child_node(DATA_TYPE)
-                    .as_ref()
-                    .unwrap_or(node)
-                    .child_nodes(DIMENSION)
-                    .count();
-                (evaluator.type_in(node)?, rank, node.text_range())
-            }
-            TypeName::Resolved(ty) => {
-                let element = ty.array().map_or(ty.as_ref(), |a| a.base_element());
-                let rank = resolved_packed_dimensions(element).len();
-                (
-                    element.clone(),
-                    rank,
-                    TextRange::new(TextSize::from(0), TextSize::from(0)),
-                )
-            }
-            _ => return None,
-        };
-        let outer = reference.shape.packed.get(rank..)?;
-        let ranges = outer
-            .iter()
-            .rev()
-            .map(|dimension| match dimension {
-                PackedDimension::Known(range) => Some(*range),
-                PackedDimension::Written { .. } => None,
-            })
-            .collect::<Option<Vec<_>>>()?;
-        let ty = evaluator.resign(ty, None, &ranges, range);
-        (diagnostics.is_empty() && !matches!(ty, DataType::Error | DataType::Named(_)))
-            .then_some(ty)
+            &reference.arguments,
+            &ConstantBindings::default(),
+            None,
+            |evaluator| {
+                // The underlying type already includes its own dimensions.
+                // Apply only the outer dimensions accumulated while following aliases.
+                let (ty, rank, range) = match &reference.name {
+                    TypeName::Inline { node, .. } => {
+                        let rank = node
+                            .child_node(DATA_TYPE)
+                            .as_ref()
+                            .unwrap_or(node)
+                            .child_nodes(DIMENSION)
+                            .count();
+                        (evaluator.type_in(node)?, rank, node.text_range())
+                    }
+                    TypeName::Resolved(ty) => {
+                        let element = ty.array().map_or(ty.as_ref(), |a| a.base_element());
+                        let rank = resolved_packed_dimensions(element).len();
+                        (
+                            element.clone(),
+                            rank,
+                            TextRange::new(TextSize::from(0), TextSize::from(0)),
+                        )
+                    }
+                    _ => return None,
+                };
+                let outer = reference.shape.packed.get(rank..)?;
+                let ranges = outer
+                    .iter()
+                    .rev()
+                    .map(|dimension| match dimension {
+                        PackedDimension::Known(range) => Some(*range),
+                        PackedDimension::Written { .. } => None,
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some(evaluator.resign(ty, None, &ranges, range))
+            },
+        )
+        .filter(|ty| !matches!(ty, DataType::Error | DataType::Named(_)))
     }
 
     /// Read each actual in the specialization that contains the assignment.
@@ -2879,38 +2871,30 @@ impl Builder {
             ClassArgument::Type(ty) => {
                 ClassArgument::Type(self.substitute_type(ty, enclosing, depth, substitution))
             }
-            ClassArgument::Value { scope, expr } => {
-                let reader = ArgumentScope {
-                    builder: self,
-                    scope: *scope,
+            ClassArgument::Value { scope, expr } => self
+                .read_in(
+                    *scope,
                     enclosing,
-                    depth: 0,
-                    constants: &ConstantBindings::default(),
-                    evaluation: &Evaluation::default(),
-                    strict: None,
-                };
-                let mut diagnostics = Diagnostics::new();
-                let mut evaluator = Evaluator::new(&reader, &mut diagnostics);
-                let declared = self.parameter_type(parameter, &mut evaluator);
-                let stream = match &declared {
-                    None => evaluator.untyped_stream(expr),
-                    Some(_) => None,
-                };
-                let (ty, value) = match stream {
-                    Some(read) => (read.ty, read.value),
-                    None => {
-                        let ty = declared.unwrap_or_else(|| evaluator.type_of(expr));
-                        let value = evaluator.evaluate(expr, Some(&ty));
-                        (ty, value)
-                    }
-                };
-                match value {
-                    Some(value) if diagnostics.is_empty() => {
-                        ClassArgument::Constant(Binding::constant(ty, value))
-                    }
-                    _ => arg.clone(),
-                }
-            }
+                    &ConstantBindings::default(),
+                    None,
+                    |evaluator| {
+                        let declared = self.parameter_type(parameter, evaluator);
+                        let stream = match &declared {
+                            None => evaluator.untyped_stream(expr),
+                            Some(_) => None,
+                        };
+                        let (ty, value) = match stream {
+                            Some(read) => (read.ty, read.value),
+                            None => {
+                                let ty = declared.unwrap_or_else(|| evaluator.type_of(expr));
+                                let value = evaluator.evaluate(expr, Some(&ty));
+                                (ty, value)
+                            }
+                        };
+                        Some(Binding::constant(ty, value?))
+                    },
+                )
+                .map_or_else(|| arg.clone(), ClassArgument::Constant),
             ClassArgument::Constant(_) => arg.clone(),
         }
     }
@@ -3228,6 +3212,27 @@ mod tests {
     use super::*;
     use crate::typing::Value;
     use iapyx_value::Sign;
+
+    #[test]
+    fn declared_dimensions_share_bindings_but_retry_failed_dependencies() {
+        let mut source = String::from("localparam W0 = 4;");
+        for i in 1..=33 {
+            source.push_str(&format!(" localparam W{i} = W{};", i - 1));
+        }
+        // Innermost first. W33 runs out of depth at W0. Reading W1 directly
+        // can retry it, and the outer W33 can then reuse the binding of W1.
+        source.push_str(" int a[W33][W1][W33];");
+        let builder = Builder::collect(vec![crate::names::SourceFile::systemverilog(
+            "t.sv", source,
+        )]);
+        let symbol = builder.scopes[builder.unit].symbols["a"];
+        let four =
+            UnpackedDimension::Evaluated(ArrayDimension::Fixed(crate::typing::Range::new(0, 3)));
+        assert_eq!(
+            builder.declared_dimensions(symbol, &[], 0),
+            [UnpackedDimension::Unknown, four.clone(), four]
+        );
+    }
 
     #[test]
     fn common_bindings_distinguish_constant_class_arguments() {
