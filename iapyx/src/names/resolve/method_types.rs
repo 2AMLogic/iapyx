@@ -62,10 +62,41 @@ pub(super) struct Subroutine<'a> {
     node: &'a SyntaxNode,
     arguments: ScopeId,
     result: ScopeId,
-    /// The names the subroutine declares, its arguments and what its body
-    /// declares, and whether the body imports a package, which may give the
-    /// subroutine any name. Read on the first use of a name in a type.
-    own: OnceCell<(BTreeSet<String>, bool)>,
+    own: OnceCell<Locals>,
+}
+
+/// The subroutine's own scope is still being built when an external
+/// definition is compared. Keep the sites that can hide an outer name.
+#[derive(Default)]
+struct Locals {
+    declared: BTreeMap<String, TextSize>,
+    wildcards: Vec<(TextSize, ElementId)>,
+}
+
+impl Locals {
+    fn declare(&mut self, node: &SyntaxNode) {
+        if let Some(name) = node.child_node(NAME) {
+            if let Some(key) = path::identifier(&name) {
+                self.declared.entry(key).or_insert(name.text_range().start);
+            }
+        }
+    }
+
+    fn import(&mut self, builder: &Builder, import: &ast::ImportDecl) {
+        for item in import.items() {
+            let start = item.syntax().text_range().start;
+            if let Some(name) = item.item() {
+                self.declared
+                    .entry(identifier_key(name).to_owned())
+                    .or_insert(start);
+            } else if let Some(package) = item
+                .package()
+                .and_then(|p| builder.package_named(identifier_key(p)))
+            {
+                self.wildcards.push((start, package));
+            }
+        }
+    }
 }
 
 impl<'a> Subroutine<'a> {
@@ -92,29 +123,51 @@ impl<'a> Subroutine<'a> {
         self.node
     }
 
-    /// Whether the subroutine may declare `name` itself. A bound that reads
-    /// such a name is not compared: the name is an argument, which is no
-    /// constant, or a declaration of the body, which is read after the
-    /// header is compared.
-    fn declares(&self, name: &str) -> bool {
-        let (own, imports) = self.own.get_or_init(|| {
-            let mut own = BTreeSet::new();
-            let mut imports = false;
-            for node in self.node.descendants() {
-                // A NAME inside a type path is a use, not a declaration.
-                if node.kind() == PATH_NAME {
+    /// Nothing in the body precedes an ANSI list. Without one, port
+    /// declarations may follow local declarations and imports (§13.3).
+    fn locals(&self) -> Locals {
+        let mut own = Locals::default();
+        for list in self
+            .node
+            .children()
+            .filter(|node| matches!(node.kind(), ARG_LIST | BLOCK_ITEM))
+        {
+            for decl in list.children() {
+                if let Some(import) = ast::ImportDecl::cast(decl.clone()) {
+                    own.import(self.builder, &import);
                     continue;
                 }
-                imports |= node.kind() == IMPORT_DECL;
-                for declared in node.child_nodes(NAME) {
-                    own.extend(
-                        names(&declared).map(|token| identifier_key(token.text()).to_owned()),
-                    );
+                // A declarator belongs to this scope. A field of its
+                // type belongs to the struct or union (§7.2, §7.3).
+                own.declare(&decl);
+                for item in decl
+                    .children()
+                    .filter(|n| matches!(n.kind(), DECL_ITEM | PARAM_ASSIGN))
+                {
+                    own.declare(&item);
+                }
+                if let Some(enumeration) = decl
+                    .child_node(DATA_TYPE)
+                    .and_then(|ty| ty.child_node(ENUM_DECL))
+                {
+                    for member in enumeration.child_nodes(ENUM_NAME) {
+                        own.declare(&member);
+                    }
                 }
             }
-            (own, imports)
-        });
-        *imports || own.contains(name)
+            if list.kind() == ARG_LIST {
+                break;
+            }
+        }
+        own
+    }
+
+    fn shadows(&self, name: &str, at: TextSize) -> bool {
+        let own = self.own.get_or_init(|| self.locals());
+        own.declared.get(name).is_some_and(|&start| start < at)
+            || own.wildcards.iter().any(|&(start, package)| {
+                start < at && exported(&self.builder.tables(), package, name).is_some()
+            })
     }
 }
 
@@ -127,26 +180,48 @@ fn in_header<T>(
     node: &SyntaxNode,
     read: impl FnOnce(&mut Evaluator<'_>, &SyntaxNode) -> Option<T>,
 ) -> Option<T> {
-    if names(node).any(|token| subroutine.declares(identifier_key(token.text()))) {
-        return None;
-    }
     let used = Use::at(subroutine.file, node);
-    subroutine
-        .builder
-        .constant_in(subroutine.constants, scope, used, |evaluator| {
-            read(evaluator, node)
-        })
+    subroutine.builder.constant_in(
+        subroutine.constants,
+        scope,
+        used,
+        |name| subroutine.shadows(name, used.start),
+        |evaluator| read(evaluator, node),
+    )
 }
 
-fn unpacked(subroutine: &Subroutine<'_>, node: &SyntaxNode) -> Option<ArrayDimension> {
-    // A queue's bound is not part of its type (§7.10), even when the bound
-    // needs a name from the declaring scope.
+/// A queue's bound is not part of its type (§7.10), even when the bound
+/// needs a name from the declaring scope.
+fn unpacked(evaluator: &mut Evaluator<'_>, node: &SyntaxNode) -> Option<ArrayDimension> {
     if ast::UnpackedDimension::from_syntax(node.clone()).is_queue() {
         return Some(ArrayDimension::Queue { bound: None });
     }
-    in_header(subroutine, subroutine.arguments, node, |evaluator, node| {
-        evaluator.array_dimension(node)
-    })
+    evaluator.array_dimension(node)
+}
+
+fn with_unpacked(element: DataType, dims: Vec<ArrayDimension>) -> DataType {
+    if dims.is_empty() {
+        element
+    } else {
+        DataType::Array(ArrayType {
+            element: Box::new(element),
+            dims,
+        })
+    }
+}
+
+/// Read the dimensions on an alias by the same matching rules as the
+/// dimensions on a port. In particular, a queue bound need not be known.
+pub(super) fn typedef(evaluator: &mut Evaluator<'_>, alias: &ast::TypedefDecl) -> Option<DataType> {
+    let element = evaluator.type_in(alias.syntax())?;
+    if element == DataType::Error {
+        return None;
+    }
+    let dims = alias
+        .dimensions()
+        .map(|dim| unpacked(evaluator, dim.syntax()))
+        .collect::<Option<_>>()?;
+    Some(with_unpacked(element, dims))
 }
 
 /// What a header writes where a data type may stand.
@@ -299,19 +374,17 @@ pub(super) fn with_dimensions(
     let mut named = data.named;
     for item in port.child_nodes(DECL_ITEM) {
         for dimension in item.child_nodes(UNPACKED_DIMENSION) {
-            dims.push(unpacked(subroutine, &dimension)?);
+            dims.push(in_header(
+                subroutine,
+                subroutine.arguments,
+                &dimension,
+                unpacked,
+            )?);
             named |= names(&dimension).next().is_some();
             text.push_str(dimension.text());
         }
     }
-    let data = if dims.is_empty() {
-        data.data.clone()
-    } else {
-        DataType::Array(ArrayType {
-            element: Box::new(data.data.clone()),
-            dims,
-        })
-    };
+    let data = with_unpacked(data.data.clone(), dims);
     Some(Written { data, text, named })
 }
 

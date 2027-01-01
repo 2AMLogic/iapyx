@@ -2228,7 +2228,8 @@ impl Builder {
             scope,
             enclosing: &bindings,
             depth: 0,
-            constants: &RefCell::new(BTreeMap::new()),
+            constants: &ConstantBindings::default(),
+            evaluation: &Evaluation::default(),
             strict: None,
         };
         let mut diagnostics = Diagnostics::new();
@@ -2701,6 +2702,7 @@ impl Builder {
         constants: &ConstantBindings,
         scope: ScopeId,
         used: Use,
+        shadowed: impl Fn(&str) -> bool,
         read: impl FnOnce(&mut Evaluator<'_>) -> Option<T>,
     ) -> Option<T> {
         let elaborated = Cell::new(false);
@@ -2710,8 +2712,10 @@ impl Builder {
             enclosing: &[],
             depth: 0,
             constants,
+            evaluation: &Evaluation::default(),
             strict: Some(Strict {
                 used,
+                shadowed: &shadowed,
                 elaborated: &elaborated,
             }),
         };
@@ -2732,7 +2736,8 @@ impl Builder {
             scope: self.symbols[symbol].scope,
             enclosing,
             depth: 0,
-            constants: &RefCell::new(BTreeMap::new()),
+            constants: &ConstantBindings::default(),
+            evaluation: &Evaluation::default(),
             strict: None,
         };
         self.dimensions_of(symbol)
@@ -2770,7 +2775,8 @@ impl Builder {
                     scope: *scope,
                     enclosing,
                     depth: 0,
-                    constants: &RefCell::new(BTreeMap::new()),
+                    constants: &ConstantBindings::default(),
+                    evaluation: &Evaluation::default(),
                     strict: None,
                 };
                 let mut diagnostics = Diagnostics::new();
@@ -2793,7 +2799,8 @@ impl Builder {
             scope,
             enclosing: &reference.arguments,
             depth: 0,
-            constants: &RefCell::new(BTreeMap::new()),
+            constants: &ConstantBindings::default(),
+            evaluation: &Evaluation::default(),
             strict: None,
         };
         let mut diagnostics = Diagnostics::new();
@@ -2881,7 +2888,8 @@ impl Builder {
                     scope: *scope,
                     enclosing,
                     depth: 0,
-                    constants: &RefCell::new(BTreeMap::new()),
+                    constants: &ConstantBindings::default(),
+                    evaluation: &Evaluation::default(),
                     strict: None,
                 };
                 let mut diagnostics = Diagnostics::new();
@@ -2933,7 +2941,16 @@ impl Builder {
 /// Declarations evaluated together. Both headers of a method comparison
 /// share these bindings so an enum or packed struct retains its declaration
 /// identity through every alias (IEEE 1800 §6.18, §6.22.1).
-pub(super) type ConstantBindings = RefCell<BTreeMap<SymbolId, Option<Binding>>>;
+pub(super) type ConstantBindings = RefCell<BTreeMap<SymbolId, Binding>>;
+
+/// One expression can ask for the same dependency many times, for its
+/// type and its value. Keep failures local to this evaluation so a later
+/// dimension can retry a dependency with the full depth budget.
+#[derive(Default)]
+struct Evaluation {
+    active: RefCell<BTreeSet<SymbolId>>,
+    failed: RefCell<BTreeSet<SymbolId>>,
+}
 
 /// Resolve names in a value argument by symbol identity. In particular a
 /// method formal that shadows a class parameter cannot borrow its value.
@@ -2943,6 +2960,7 @@ struct ArgumentScope<'a> {
     enclosing: &'a [(SymbolId, ClassArgument)],
     depth: usize,
     constants: &'a ConstantBindings,
+    evaluation: &'a Evaluation,
     /// A reading of what is constant whatever the instantiation, for
     /// `constant_in`.
     strict: Option<Strict<'a>>,
@@ -2955,6 +2973,9 @@ struct Strict<'a> {
     /// Where the expression is written: a declaration that follows it is
     /// not visible to it (IEEE 1800 §6.5, §26.3).
     used: Use,
+    /// Only the first, lexical lookup in a header sees the method's
+    /// formals. A declaration reached through it sees its own scope.
+    shadowed: &'a dyn Fn(&str) -> bool,
     /// Set when the reading asks the scope for its scale of time or its
     /// delay corner. The initializer of a parameter the reading names sets
     /// it too.
@@ -2975,6 +2996,9 @@ impl ArgumentScope<'_> {
     /// member of the name, which hides what is declared further out (IEEE
     /// 1800 §8.15, §8.25).
     fn find(&self, tables: &Tables<'_>, name: &str) -> Option<Result<SymbolId, Miss>> {
+        if self.depth == 0 && self.strict.is_some_and(|strict| (strict.shadowed)(name)) {
+            return None;
+        }
         let used = self.strict.map(|strict| strict.used);
         let found = lookup(tables, self.scope, name, used).map(|(symbol, _)| symbol);
         let scopes = &self.builder.scopes;
@@ -3023,6 +3047,17 @@ impl ArgumentScope<'_> {
             }
         };
         for name in members {
+            // A class alias can qualify a member just as the class itself
+            // can (§6.18, §8.15). Bound nested qualifiers in cyclic paths
+            // such as `typedef D::K D`; plain alias chains stay iterative.
+            if self.strict.is_some()
+                && matches!(tables.symbols[symbol].kind, SymbolKind::Typedef { .. })
+            {
+                if self.depth > 32 {
+                    return None;
+                }
+                symbol = self.follow_aliases(symbol)?;
+            }
             let SymbolKind::Element(element) = tables.symbols[symbol].kind else {
                 return None;
             };
@@ -3057,9 +3092,12 @@ impl ArgumentScope<'_> {
     /// Follow plain aliases (§6.18) without consuming the recursion budget
     /// for expressions. Stop at any declaration that adds dimensions so
     /// the evaluator reads them in that declaration's scope.
-    fn underlying_typedef(&self, mut symbol: SymbolId) -> Option<SymbolId> {
+    fn follow_aliases(&self, mut symbol: SymbolId) -> Option<SymbolId> {
         let mut seen = BTreeSet::new();
-        loop {
+        while matches!(
+            self.builder.symbols[symbol].kind,
+            SymbolKind::Typedef { .. }
+        ) {
             let alias = TypedefDecl::cast(self.builder.symbols[symbol].node.clone())?;
             let Some(ty) = alias.data_type() else {
                 return Some(symbol);
@@ -3079,6 +3117,39 @@ impl ArgumentScope<'_> {
             let names: Vec<_> = segments.iter().map(String::as_str).collect();
             symbol = self.at_declaration(symbol).symbol(&names)?;
         }
+        Some(symbol)
+    }
+
+    /// Evaluate in the declaration's scope. A failed reading (including
+    /// one that ran out of depth) says nothing about a later lookup.
+    fn evaluate_binding(&self, symbol: SymbolId) -> Option<Binding> {
+        let declared = &self.builder.symbols[symbol];
+        let reader = self.at_declaration(symbol);
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::new(&reader, &mut diagnostics);
+        let value = if let Some(alias) = TypedefDecl::cast(declared.node.clone()) {
+            Binding::Type(super::method_types::typedef(&mut evaluator, &alias)?)
+        } else {
+            let param = ParamAssign::cast(declared.node.clone())?;
+            // The declaration that holds the assignment gives its type.
+            let start = declared.node.text_range().start;
+            let mut holder = self.builder.files[declared.file].parse.syntax();
+            while !(holder.kind() == PARAM_DECL
+                && holder
+                    .child_nodes(PARAM_ASSIGN)
+                    .any(|assign| assign == declared.node))
+            {
+                holder = holder.child_at(start)?;
+            }
+            let ty = evaluator.type_in(&holder);
+            evaluator.parameter(&param, ty.as_ref(), None, false)?.1
+        };
+        // Never reuse a value evaluated with the default time scale or
+        // delay corner in a later dimension.
+        if !diagnostics.is_empty() || self.strict.is_some_and(|strict| strict.elaborated.get()) {
+            return None;
+        }
+        Some(value)
     }
 }
 
@@ -3107,7 +3178,12 @@ impl Resolver for ArgumentScope<'_> {
         let declared = &self.builder.symbols[symbol];
         let symbol = match declared.kind {
             SymbolKind::Typedef { .. } if self.strict.is_some() => {
-                self.underlying_typedef(symbol)?
+                let target = self.follow_aliases(symbol)?;
+                matches!(
+                    self.builder.symbols[target].kind,
+                    SymbolKind::Typedef { .. }
+                )
+                .then_some(target)?
             }
             SymbolKind::Param { local }
                 if local
@@ -3121,44 +3197,22 @@ impl Resolver for ArgumentScope<'_> {
             _ => return None,
         };
         if let Some(value) = self.constants.borrow().get(&symbol) {
-            return value.clone();
+            return Some(value.clone());
         }
-        // Mark the declaration before reading its type or initializer.
-        // Either can refer back to it through another declaration.
-        self.constants.borrow_mut().insert(symbol, None);
-        let declared = &self.builder.symbols[symbol];
-        let reader = self.at_declaration(symbol);
-        let mut diagnostics = Diagnostics::new();
-        let mut evaluator = Evaluator::new(&reader, &mut diagnostics);
-        let value = if let Some(alias) = TypedefDecl::cast(declared.node.clone()) {
-            let (_, ty) = evaluator.typedef(&alias)?;
-            if ty == DataType::Error {
-                return None;
-            }
-            Binding::Type(ty)
-        } else {
-            let param = ParamAssign::cast(declared.node.clone())?;
-            // The declaration that holds the assignment gives its type.
-            let start = declared.node.text_range().start;
-            let mut holder = self.builder.files[declared.file].parse.syntax();
-            while !(holder.kind() == PARAM_DECL
-                && holder
-                    .child_nodes(PARAM_ASSIGN)
-                    .any(|assign| assign == declared.node))
-            {
-                holder = holder.child_at(start)?;
-            }
-            let ty = evaluator.type_in(&holder);
-            evaluator.parameter(&param, ty.as_ref(), None, false)?.1
-        };
-        // Never reuse a value evaluated with the default time scale or
-        // delay corner in a later dimension.
-        if !diagnostics.is_empty() || self.strict.is_some_and(|strict| strict.elaborated.get()) {
+        // A type or initializer can refer back to its own declaration.
+        // End the cycle check even when evaluation fails.
+        if self.evaluation.failed.borrow().contains(&symbol)
+            || !self.evaluation.active.borrow_mut().insert(symbol)
+        {
             return None;
         }
-        self.constants
-            .borrow_mut()
-            .insert(symbol, Some(value.clone()));
+        let value = self.evaluate_binding(symbol);
+        self.evaluation.active.borrow_mut().remove(&symbol);
+        let Some(value) = value else {
+            self.evaluation.failed.borrow_mut().insert(symbol);
+            return None;
+        };
+        self.constants.borrow_mut().insert(symbol, value.clone());
         Some(value)
     }
 }

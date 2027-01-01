@@ -21428,6 +21428,99 @@ fn typedef_indexes_in_method_prototypes() {
     );
 }
 
+/// A method's types use the names visible at each occurrence (§6.5,
+/// §6.18, §7.10, §8.24, §23.7.1). In each case the differing argument
+/// or return type is independent of another declaration or bound.
+#[test]
+fn independent_lookups_in_method_headers() {
+    let method = |context: &str, declared: &str, defined: &str, body: &str| {
+        format!(
+            "{context} class C; extern function {declared}; endclass\n\
+             function {defined}; {body} endfunction\n\
+             initial begin C c; c = new; end endmodule\n"
+        )
+    };
+    let mut chain = String::from("module top; localparam W0 = 4;");
+    for i in 1..=33 {
+        chain.push_str(&format!(" localparam W{i} = W{};", i - 1));
+    }
+    let imported = "package q; typedef int V; endpackage typedef int T; module top;";
+    let external = "External methods are not yet supported";
+    let mismatch = "PROTOTYPEMIS";
+    check_typed(
+        "method-header-lookups",
+        &[
+            Typed {
+                name: "bound_after_a_long_dependency_chain",
+                program: &method(
+                    &chain,
+                    "void f(int a[W33], int b[W1])",
+                    "void C::f(int a[4], int b[5])",
+                    "",
+                ),
+                verilator: mismatch,
+                iverilog: external,
+                ours: &["argument `b` of type `int[5]` where the prototype declares `int[W1]`"],
+            },
+            Typed {
+                name: "package_member_and_formal",
+                program: &method(
+                    "package p; typedef int T; endpackage module top;",
+                    "void f(int a[p::T], int T)",
+                    "void C::f(int a[string], int T)",
+                    "",
+                ),
+                verilator: mismatch,
+                iverilog: external,
+                ours: &["`int[p::T]` (read as `int[int]`)"],
+            },
+            Typed {
+                name: "unit_index_and_body_import",
+                program: &method(
+                    imported,
+                    "void f(int a[string])",
+                    "void C::f(int a[$unit::T])",
+                    "import q::V;",
+                ),
+                verilator: mismatch,
+                iverilog: external,
+                ours: &["`int[$unit::T]` (read as `int[int]`)"],
+            },
+            Typed {
+                name: "unit_return_and_body_import",
+                program: &method(imported, "string f()", "$unit::T C::f()", "import q::V;"),
+                verilator: mismatch,
+                iverilog: external,
+                ours: &["return type `$unit::T` (read as `int`)"],
+            },
+            Typed {
+                name: "class_qualifier_alias",
+                program: &method(
+                    "class K; typedef int T; endclass typedef K D; module top;",
+                    "void f(int a[D::T])",
+                    "void C::f(int a[string])",
+                    "",
+                ),
+                verilator: mismatch,
+                iverilog: "syntax error",
+                ours: &["`int[D::T]` (read as `int[int]`)"],
+            },
+            Typed {
+                name: "queue_element_despite_overridable_bound",
+                program: &method(
+                    "module top; parameter W = 4; typedef int Q[$:W];",
+                    "void f(Q a)",
+                    "void C::f(string a[$])",
+                    "",
+                ),
+                verilator: mismatch,
+                iverilog: external,
+                ours: &["prototype declares `Q` (read as `int[$]`)"],
+            },
+        ],
+    );
+}
+
 /// IEEE 1800 §6.20.4, §6.22.1, §8.20 and §8.24. A bound that names a local
 /// parameter, or a parameter of a package or of the compilation unit, is
 /// read where its header is written: the arguments in the class, and the

@@ -1487,7 +1487,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - The built-in argument and return types of a method shall match those of the method it overrides or implements (§8.20) and those of the `extern` prototype that a declaration outside the class completes (§8.24). Under §6.22.1, `reg` matches `logic`, `realtime` matches `real`, and `int` matches `bit signed [31:0]`. Verilator 5.054 checks the types outside the class, rejects the last pair there and accepts overrides with mismatching types. See `built_in_method_types_are_matched_as_the_standard_matches_types` in `tests/name_resolution_differential.rs`.
 - Fixed dimensions match by their evaluated bounds and direction. The unpacked size `[3+1]` matches `[0:3]` (§7.4.2). Associative dimensions match when both use `[*]` or their index types match (§6.22.1, §7.8). A queue bound does not affect the match (§7.10).
 - A typedef can name the argument or return type, the index of an associative array, or the whole array (§6.18, §7.8). Each alias is read where it was declared, including its packed ranges and unpacked dimensions. Two aliases of the same enum or packed struct match, while two separate declarations with identical fields do not (§6.22.1). The diagnostic shows both the written and resolved types, including dimensions added to an alias (§8.20, §8.24, §8.26).
-- A type or bound in a method header can name a declaration through `$unit::`, a package or a nonparameterized class, including an inherited member (§3.12.1, §8.15, §26.6). See `typedef_indexes_in_method_prototypes` in `tests/name_resolution_differential.rs`.
+- A type or bound in a method header can name a declaration through `$unit::`, a package or a nonparameterized class, including an alias of the class and an inherited member (§3.12.1, §6.18, §8.15, §26.6). Only the first name of a qualified path is subject to lexical shadowing. A formal named `T` cannot hide `T` in `p::T`, and an import in the body cannot hide a name in the preceding header (§6.5, §23.7.1, §26.3). See `typedef_indexes_in_method_prototypes` and `independent_lookups_in_method_headers` in `tests/name_resolution_differential.rs`.
 - A bound that names a constant is read where its header is written, each name as it is declared there (§6.5, §26.3): a local parameter, and a parameter of a package or of the compilation unit, which nothing overrides (§6.20.4). The arguments of both headers of a method declared outside its class are read in the class, and the type before its name where the declaration is written (§8.24). A virtual method and the method it overrides or implements are each read in the class that declares them, a constant the class inherits included (§8.15, §8.20). The report of a type with such a bound gives what was read after what is written, `int[W]` (read as `int[0:3]`). See `named_bounds_in_method_prototypes` in `tests/name_resolution_differential.rs`.
 - An object of a `virtual` class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21);
 - an object of an interface class shall not be constructed (§8.26.5).
@@ -1881,9 +1881,13 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_bound_that_names_a_constant_is_compared_with_the_prototype`
 - `tests/name_resolution.rs::each_header_reads_a_named_bound_in_its_own_scope`
 - `tests/name_resolution.rs::an_override_reads_a_named_bound_in_the_class_that_declares_it`
+- `tests/name_resolution.rs::a_failed_method_bound_does_not_hide_another_mismatch`
 - `tests/name_resolution.rs::a_typedef_in_a_method_index_is_read_where_it_is_declared`
 - `tests/name_resolution.rs::a_method_index_follows_a_long_alias_chain_and_stops_at_a_cycle`
 - `tests/name_resolution.rs::method_types_can_name_the_class_or_compilation_unit`
+- `tests/name_resolution.rs::method_headers_observe_lexical_shadowing_at_the_use`
+- `tests/name_resolution.rs::method_headers_follow_aliases_of_class_qualifiers`
+- `tests/name_resolution.rs::a_queue_typedef_in_a_method_ignores_its_bound`
 - `tests/name_resolution.rs::a_typedef_can_supply_the_array_type_of_a_method`
 - `tests/name_resolution.rs::an_override_compares_the_index_types_its_typedefs_name`
 - `tests/name_resolution.rs::a_bound_name_resolution_cannot_read_is_not_compared`
@@ -3504,6 +3508,16 @@ override in which `T` changes from `int` to `string`, which violates §8.20.
 Icarus Verilog 13.0 rejects the class-qualified dimensions at syntax,
 reports unsupported external methods on the other external definitions
 and treats the override's index types as invalid size expressions.
+
+In the six programs of `independent_lookups_in_method_headers`, Verilator
+5.054 and the resolver report the same mismatches (§8.24). These include
+a second argument after a long chain of local parameters, a package member
+that shares a formal's name, an index and a return type qualified by
+`$unit` before a body import, and an index qualified by a class alias.
+Both also compare the element type of a queue named by a typedef even
+when a parameter sets its bound (§7.10). Icarus Verilog 13.0 rejects the
+class alias in the index at syntax and reports unsupported external
+methods on the other five programs.
 
 The test `named_bounds_in_method_prototypes` checks twelve programs whose
 bounds name a constant (§6.20.4). Verilator 5.054 agrees with the resolver
