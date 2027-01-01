@@ -1504,6 +1504,7 @@ fn read_name(
     ExpressionResult {
         value,
         ty: evaluated.ty,
+        needs_runtime_value: diagnostics.needs_runtime_value(),
         diagnostics: reported,
         ran: evaluation.ran.into_inner(),
     }
@@ -1591,6 +1592,9 @@ fn reports(file: usize, evaluation: &Evaluation, diagnostics: &Diagnostics) -> V
 pub(in crate::elab) struct ExpressionResult {
     pub value: Value,
     pub ty: DataType,
+    /// A runtime read prevented evaluation. An unsupported construct or
+    /// a parameter with no value can also yield `Value::Error` without one.
+    pub needs_runtime_value: bool,
     pub diagnostics: Vec<Diagnostic>,
     pub ran: HashSet<Loc>,
 }
@@ -2121,6 +2125,7 @@ fn finish(
     ExpressionResult {
         value,
         ty,
+        needs_runtime_value: diagnostics.needs_runtime_value(),
         diagnostics: reported,
         ran: evaluation.ran.borrow().clone(),
     }

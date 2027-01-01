@@ -222,7 +222,7 @@ impl Elaborator<'_> {
     /// where the reading reported why there is none.
     fn cast_target(&mut self, ctx: Ctx, cast: &ast::CastExpr, loc: Loc) -> Option<CastTarget> {
         let lowered = self.lowered();
-        let read = self.with_procedural_site(ctx, loc, |site| {
+        let read = self.with_expression_site(ctx, loc, |site| {
             plan::query_expression_resolved(
                 self.hierarchy,
                 ctx.plan_scope,
@@ -416,7 +416,7 @@ impl Elaborator<'_> {
             } => {}
             _ => return,
         }
-        let typed = self.with_array_operand_site(ctx, |site| {
+        let typed = self.with_expression_site(ctx, self.loc(node), |site| {
             plan::expression_type_resolved(
                 self.hierarchy,
                 ctx.plan_scope,
@@ -605,14 +605,14 @@ impl Elaborator<'_> {
                 ExprKind::Const(_) | ExprKind::Unsupported
             )
         {
-            let value = self.with_array_operand_site(ctx, |site| {
-                plan::expression_resolved(self.hierarchy, ctx.plan_scope, node, site).value
+            let evaluated = self.with_expression_site(ctx, self.loc(node), |site| {
+                plan::expression_resolved(self.hierarchy, ctx.plan_scope, node, site)
             });
-            // A preceding operand can introduce a net. Use the evaluator
-            // to distinguish a constant use such as $bits(x) from a read
-            // of the net's value (IEEE 1800 §11.2.1).
+            // A net's value cannot supply a constant, but its type can
+            // (§11.2.1). A failed fold alone proves neither. When an array
+            // needs the width, its own check reports unsupported constructs.
             if constant
-                && matches!(value, plan::Value::Error)
+                && evaluated.needs_runtime_value
                 && !self.reported_in_apart_from_selects(self.loc(node))
             {
                 self.error(
@@ -621,7 +621,7 @@ impl Elaborator<'_> {
                     "a constant expression is required here".to_owned(),
                 );
             }
-            if let Some(value) = value.to_i128() {
+            if let Some(value) = evaluated.value.to_i128() {
                 if ctx.array_actual {
                     self.array_constants.insert(expr, value);
                 }
@@ -780,7 +780,7 @@ impl Elaborator<'_> {
             return Some(value);
         }
         let loc = self.loc(node);
-        self.with_procedural_site(ctx, loc, |site| {
+        self.with_expression_site(ctx, loc, |site| {
             plan::expression_resolved(self.hierarchy, ctx.plan_scope, node, site)
         })
         .value
@@ -1494,7 +1494,7 @@ impl Elaborator<'_> {
         }
         let lowered = self.lowered();
         let mut depth_limited = false;
-        let queried = self.with_procedural_site(ctx, loc, |site| {
+        let queried = self.with_expression_site(ctx, loc, |site| {
             plan::query_expression_resolved(
                 self.hierarchy,
                 ctx.plan_scope,
@@ -1515,6 +1515,15 @@ impl Elaborator<'_> {
             self.check_operands(ctx, value, loc);
         } else if let Err(found) = &queried {
             self.forward_value_errors(rhs, loc, found);
+        } else if let Some((object, at)) = self.selected_scalar(rhs) {
+            // The evaluator can read a single bit as a one-bit vector.
+            // Only the declaration distinguishes a scalar from [0:0].
+            let name = &self.design().object(object).name;
+            self.error(
+                Code::Assignment,
+                at,
+                format!("cannot select from scalar `{name}`"),
+            );
         }
         // Only a known type of the value is compared: a call the evaluator
         // could not read has the type its function returns.
@@ -1641,7 +1650,7 @@ impl Elaborator<'_> {
         }
         let locs: Vec<Loc> = operands.iter().map(|(node, _)| self.loc(node)).collect();
         let mut types = Vec::new();
-        let queried = self.with_procedural_site(ctx, loc, |site| {
+        let queried = self.with_expression_site(ctx, loc, |site| {
             plan::query_expression_resolved(
                 self.hierarchy,
                 ctx.plan_scope,

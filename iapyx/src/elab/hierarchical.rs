@@ -1225,11 +1225,13 @@ impl Elaborator<'_> {
             }
             // A hierarchical destination's dimensions become known here.
             if let Some((last, indices)) = reference.selects.split_last() {
-                if !self.can_select_after(object, indices.len()) {
+                let single = ast::exprs(last).count() == 1;
+                if let Some(message) = self.destination_select_error(object, indices.len(), single)
+                {
                     self.error(
                         Code::Assignment,
                         reference.select_loc(last),
-                        "no dimension left to select in the destination".to_owned(),
+                        message.to_owned(),
                     );
                 }
             }
@@ -1634,7 +1636,7 @@ impl Elaborator<'_> {
             .iter()
             .filter_map(|reference| self.resolved_reference_type(reference))
             .collect();
-        let (excess, found) = self.with_procedural_site(ctx, loc, |site| {
+        let (excess, found) = self.with_expression_site(ctx, loc, |site| {
             self.clockvar_query(ctx.plan_scope, site, &hierarchical, |evaluator| {
                 for select in &reference.selects {
                     let dimensions = plan::elaborated_type(&ty)
@@ -2243,7 +2245,7 @@ impl Elaborator<'_> {
             hierarchical: &hierarchical,
             ..self.lowered()
         };
-        self.with_procedural_site(ctx, loc, |site| {
+        self.with_expression_site(ctx, loc, |site| {
             plan::query_expression_resolved(
                 self.hierarchy,
                 ctx.plan_scope,

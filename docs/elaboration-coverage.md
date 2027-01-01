@@ -414,6 +414,11 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::implicit_nets_are_declared_for_operands_and_not_for_selects_or_constants`
 - `tests/elaboration.rs::a_later_declaration_of_an_enclosing_scope_leaves_the_name_to_an_implicit_net`
 - `tests/elaboration.rs::an_earlier_use_cannot_bind_to_a_later_enclosing_declaration`
+- `tests/elaboration.rs::implicit_port_connections_only_bind_previously_declared_objects`
+- `tests/elaboration.rs::a_clocking_signal_cannot_use_a_later_enclosing_declaration`
+- `tests/elaboration.rs::a_connection_distinguishes_an_unread_constant_function_from_a_runtime_value`
+- `tests/elaboration.rs::a_read_cannot_select_a_bit_of_an_implicit_or_explicit_scalar`
+- `tests/elaboration.rs::a_continuous_assignment_can_write_a_string_byte_and_its_bits`
 - `tests/elaboration.rs::a_driven_select_declares_no_net_for_its_index`
 - `tests/elaboration.rs::invalid_continuous_assignment_targets_declare_no_nets`
 - `tests/elaboration.rs::default_nettype_none_refuses_each_operand_at_its_name_and_declares_nothing`
@@ -422,6 +427,9 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::a_later_declaration_around_a_generate_block_leaves_its_name_to_an_implicit_net_as_icarus_reads_it`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::a_name_in_the_index_of_a_select_in_a_connection_is_an_implicit_net_as_verilator_reads_it`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::a_select_a_constant_or_a_read_cannot_use_a_later_enclosing_declaration`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::implicit_port_connections_require_a_previous_declaration`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_later_net_cannot_hide_a_visible_replication_count`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_constant_function_can_supply_a_connection_bound_and_count`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::a_driven_select_cannot_declare_its_index_as_icarus_reports`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::both_references_refuse_a_replication_or_call_as_a_continuous_assignment_target`
 

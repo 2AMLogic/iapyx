@@ -14,8 +14,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 use super::plan::{self, ArrayElement};
 use super::{Ctx, DefId, Elaborator};
 use crate::design::{
-    Callee, Code, Const, Dim, Element, Expr, ExprId, ExprKind, Loc, ObjKind, ObjectId, Port,
-    Section, Select,
+    Callee, Code, Const, Dim, Element, Expr, ExprId, ExprKind, Loc, ObjectId, Port, Section, Select,
 };
 use crate::typing::value::convert_string_bits;
 use crate::typing::{ArrayDimension, ArrayType, DataType, Range};
@@ -97,29 +96,6 @@ impl Elaborator<'_> {
         }
     }
 
-    /// A connection reads parameters and specparams in its enclosing plan
-    /// scope. Use the lowered types for nets and variables, including implicit nets.
-    pub(super) fn with_array_operand_site<T>(
-        &self,
-        ctx: Ctx,
-        read: impl FnOnce(plan::Site<'_>) -> T,
-    ) -> T {
-        read(plan::Site {
-            reference: None,
-            in_specparam: true,
-            declaration: &|name| {
-                let design = self.design();
-                let object = design.object(self.lookup(ctx, name)?);
-                match object.kind {
-                    ObjKind::Param { .. } | ObjKind::Specparam { .. } => None,
-                    _ => Some(plan::Declaration::LoweredVariable(plan::data_type(
-                        design.r#type(object.ty),
-                    ))),
-                }
-            },
-        })
-    }
-
     /// Validate select operands before broadcasting or splitting an actual.
     /// A runtime selector is allowed on an input, but its type must be
     /// integral (IEEE 1364-2005 §5.2.1; IEEE 1800 §11.5.1).
@@ -129,7 +105,7 @@ impl Elaborator<'_> {
         node: &SyntaxNode,
         actual: ExprId,
     ) -> bool {
-        if let Some(object) = self.selected_scalar(actual) {
+        if let Some((object, _)) = self.selected_scalar(actual) {
             let name = &self.design().object(object).name;
             self.error(
                 Code::Connection,
@@ -147,7 +123,7 @@ impl Elaborator<'_> {
             .collect();
         for select in selects.iter().rev() {
             for operand in ast::exprs(select) {
-                let ty = self.with_array_operand_site(ctx, |site| {
+                let ty = self.with_expression_site(ctx, self.loc(&operand), |site| {
                     plan::expression_type_resolved(
                         self.hierarchy,
                         ctx.plan_scope,
@@ -227,7 +203,7 @@ impl Elaborator<'_> {
 
     /// An explicit select requires an indexable declaration, including when
     /// the select is nested in a concatenation, index or replication count.
-    fn selected_scalar(&self, expr: ExprId) -> Option<ObjectId> {
+    pub(super) fn selected_scalar(&self, expr: ExprId) -> Option<(ObjectId, Loc)> {
         let design = self.design();
         for expr in design.walk_expr(expr) {
             let ExprKind::Select { base, .. } = expr.kind else {
@@ -241,7 +217,7 @@ impl Elaborator<'_> {
                 && ty.packed.is_empty()
                 && matches!(ty.element, Element::Logic | Element::Bit)
             {
-                return Some(object);
+                return Some((object, expr.loc));
             }
         }
         None

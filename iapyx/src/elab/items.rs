@@ -554,16 +554,14 @@ impl Elaborator<'_> {
             let expr = match matched.connection.expr() {
                 Some(written) => self.connection_expr(ctx, &written, driven),
                 None if matched.connection.is_named() && node.child_node(ARG_LIST).is_none() => {
-                    // `.name` stands for `.name(name)`; `.name()` connects
-                    // nothing.
                     let name = matched.connection.name().unwrap_or_default();
-                    match self.resolve(ctx, name, self.name_loc(node)) {
-                        Some(object) => Some(self.builder.add_expr(Expr {
-                            kind: ExprKind::Ref(object),
-                            loc,
-                        })),
-                        None => None,
-                    }
+                    self.implicit_connection(ctx, name, self.name_loc(node), false)
+                        .map(|object| {
+                            self.builder.add_expr(Expr {
+                                kind: ExprKind::Ref(object),
+                                loc,
+                            })
+                        })
                 }
                 None => None,
             };
@@ -577,15 +575,7 @@ impl Elaborator<'_> {
             let loc = self.loc(matched.connections[wildcard.index].connection.syntax());
             for &index in &wildcard.ports {
                 let port = &ports[index];
-                // A defaulted input finds no name: it keeps its default,
-                // and nothing is reported (IEEE 1800 §23.3.2.4).
-                let declared = self.declarations_named(ctx, &port.name).next();
-                let object = match declared {
-                    Some(declaration) => self.referenced_object(declaration, &port.name, loc),
-                    None if port.default => None,
-                    None => self.resolve(ctx, &port.name, loc),
-                };
-                if let Some(object) = object {
+                if let Some(object) = self.implicit_connection(ctx, &port.name, loc, port.default) {
                     let expr = self.builder.add_expr(Expr {
                         kind: ExprKind::Ref(object),
                         loc,
@@ -609,6 +599,24 @@ impl Elaborator<'_> {
                 loc: loc.unwrap_or_else(|| Loc::new(self.unit, 0, 0)),
             })
             .collect()
+    }
+
+    /// Both `.name` and `.*` require a prior declaration, even in the
+    /// instantiating scope. Only a wildcard can leave a missing signal
+    /// to the port's default (IEEE 1800 §23.3.2.3, §23.3.2.4).
+    fn implicit_connection(
+        &mut self,
+        ctx: Ctx,
+        name: &str,
+        loc: Loc,
+        default: bool,
+    ) -> Option<ObjectId> {
+        let (visible, later) = self.declaration_at(ctx, name, loc, |_| true);
+        match visible {
+            Some(declaration) => self.referenced_object(declaration, name, loc),
+            None if default => None,
+            None => self.missing_object(ctx, name, loc, later),
+        }
     }
 
     /// A connection the definition cannot take (IEEE 1800 §23.3.2),

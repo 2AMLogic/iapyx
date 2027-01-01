@@ -1937,24 +1937,36 @@ impl Elaborator<'_> {
         name: &str,
         loc: Loc,
     ) -> (Option<LexicalDeclaration>, Option<ObjectId>) {
+        self.declaration_at(ctx, name, loc, |object| {
+            if ctx.in_process {
+                matches!(object.kind, ObjKind::Var | ObjKind::Net(_))
+            } else {
+                object.scope != ctx.scope
+            }
+        })
+    }
+
+    /// Skip later objects for which source order matters. Keep the nearest
+    /// skipped declaration for a note if no enclosing name is visible.
+    fn declaration_at(
+        &self,
+        ctx: Ctx,
+        name: &str,
+        loc: Loc,
+        requires_prior: impl Fn(&Object) -> bool,
+    ) -> (Option<LexicalDeclaration>, Option<ObjectId>) {
         let mut later = None;
         let visible = self.declarations_named(ctx, name).find(|&declaration| {
             let LexicalDeclaration::Object(id) = declaration else {
                 return true;
             };
             let object = self.design().object(id);
-            if object.loc.unit != loc.unit || object.loc.start <= loc.start {
-                return true;
-            }
-            let hidden = if ctx.in_process {
-                matches!(object.kind, ObjKind::Var | ObjKind::Net(_))
-            } else {
-                object.scope != ctx.scope
-            };
-            if hidden {
+            if object.loc.unit == loc.unit && object.loc.start > loc.start && requires_prior(object)
+            {
                 later.get_or_insert(id);
+                return false;
             }
-            !hidden
+            true
         });
         (visible, later)
     }
@@ -1973,6 +1985,16 @@ impl Elaborator<'_> {
         if implicit {
             return self.implicit_net(ctx, name, loc);
         }
+        self.missing_object(ctx, name, loc, later)
+    }
+
+    fn missing_object(
+        &mut self,
+        ctx: Ctx,
+        name: &str,
+        loc: Loc,
+        later: Option<ObjectId>,
+    ) -> Option<ObjectId> {
         if let Some(id) = later {
             // A specparam has its own declaration-order diagnostic.
             if !self.check_reference_order(id, loc) {
@@ -2021,12 +2043,7 @@ impl Elaborator<'_> {
 
     /// Resolves a name, or reports that nothing declares it.
     pub(crate) fn resolve(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
-        let declaration = self.declarations_named(ctx, name).next();
-        if let Some(declaration) = declaration {
-            return self.referenced_object(declaration, name, loc);
-        }
-        self.error(Code::Undeclared, loc, format!("nothing declares `{name}`"));
-        None
+        self.expression_object(ctx, name, loc, false)
     }
 
     fn check_reference_order(&mut self, id: ObjectId, loc: Loc) -> bool {
@@ -2249,7 +2266,7 @@ impl Elaborator<'_> {
     pub(crate) fn is_lvalue(&self, expr: ExprId) -> bool {
         match &self.design().expr(expr).kind {
             ExprKind::Concat(parts) => parts.iter().all(|part| self.is_lvalue(*part)),
-            ExprKind::Select { base, .. } => {
+            ExprKind::Select { base, select } => {
                 // Each preceding index must leave a dimension for this
                 // select. Only the outermost select may be a part-select.
                 let mut object = *base;
@@ -2264,32 +2281,41 @@ impl Elaborator<'_> {
                 let ExprKind::Ref(id) = self.design().expr(object).kind else {
                     return self.is_name_reference(object);
                 };
-                self.can_select_after(id, indices)
+                self.destination_select_error(id, indices, matches!(select, Select::Bit(_)))
+                    .is_none()
             }
             _ => self.names_object(expr),
         }
     }
 
-    fn can_select_after(&self, object: ObjectId, indices: usize) -> bool {
+    fn destination_select_error(
+        &self,
+        object: ObjectId,
+        indices: usize,
+        single: bool,
+    ) -> Option<&'static str> {
         let ty = self.design().r#type(self.design().object(object).ty);
-        indices < Self::selectable_dimensions(ty)
+        // A range can select bits of one byte, but cannot span bytes of
+        // the string itself (IEEE 1800 §6.16).
+        if ty.element == Element::String && indices == ty.unpacked.len() && !single {
+            return Some("a string requires a single byte index");
+        }
+        (indices >= Self::value_select_dimensions(ty)?)
+            .then_some("no dimension left to select in the destination")
     }
 
     /// Each bit or element index consumes a dimension. An integer atom
     /// has one implicit packed dimension after any declared ranges (§7.4.1).
-    fn selectable_dimensions(ty: &Type) -> usize {
-        ty.unpacked.len()
-            + ty.packed.len()
-            + usize::from(ty.element.bits().is_some_and(|bits| bits > 1))
-    }
-
-    /// Value selects also reach the byte of a string and its bits (§6.16).
+    /// A string allows a byte index and a select of its bits (§6.16).
     fn value_select_dimensions(ty: &Type) -> Option<usize> {
         if ty.is_error() {
             return None;
         }
-        let string_selects = if ty.element == Element::String { 2 } else { 0 };
-        Some(Self::selectable_dimensions(ty) + string_selects)
+        let implicit = match ty.element {
+            Element::String => 2,
+            element => usize::from(element.bits().is_some_and(|bits| bits > 1)),
+        };
+        Some(ty.unpacked.len() + ty.packed.len() + implicit)
     }
 
     /// Whether an expression is the name of an object, a hierarchical one

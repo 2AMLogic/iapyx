@@ -261,8 +261,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
 - **Connections.** Connections bind by order or by name, and the two are
   not mixed in one instantiation: the first connection written in the
   other form than the first is an error (IEEE 1800 §23.3.2). `.name`
-  stands for `.name(name)` and `.name()` connects nothing; `.*` connects
-  every port left to the object of its name (IEEE 1800 clause 23). Mixed
+  connects the object of that name and `.name()` connects nothing.
+  The wildcard `.*` makes an implicit named connection for each remaining
+  port. [Both forms](elaboration-coverage/disagreements/1458-implicit-port-connections.md)
+  require a previous declaration, even in the instantiating scope
+  (IEEE 1800 §23.3.2.3, §23.3.2.4). Neither declares a net. Mixed
   forms, more connections than ports, a port the module does not have, a
   port connected twice, and something that cannot take a value connected
   to an `output` or `inout` port are reported, as both references report
@@ -292,8 +295,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   of `wire x;` in the module leaves `assign x = 1;` in block `g` driving
   its own implicit `g.x`. In `{x[0], x}` above a later module declaration
   of `x`, the first use fails because a select needs an existing object.
-  The second can declare a local net. A declaration in the same scope is
-  read wherever it stands, and a module port is visible from the header.
+  The second can declare a local net. In the opposite order, a select of
+  the new scalar is an error. For an explicit connection or continuous
+  assignment, a declaration in the same scope is read wherever it stands.
+  A module port is visible from the header.
 - **Literals.** An integer literal's bits, width and signedness are read
   from its size, base and digits (IEEE 1364-2005 §2.5): a sized literal is
   extended with zeros, or with `x` or `z` when its leftmost digit is one

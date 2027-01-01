@@ -789,7 +789,7 @@ impl Elaborator<'_> {
     fn constant_condition(&self, ctx: Ctx, node: &SyntaxNode) -> Option<bool> {
         let condition = ast::exprs(node).next()?;
         let loc = self.loc(&condition);
-        self.with_procedural_site(ctx, loc, |site| {
+        self.with_expression_site(ctx, loc, |site| {
             plan::expression_resolved(self.hierarchy, ctx.plan_scope, &condition, site)
         })
         .value
@@ -1871,7 +1871,7 @@ impl Elaborator<'_> {
     ) -> Option<DataType> {
         let loc = self.loc(operand);
         let lowered = self.lowered();
-        let read = self.with_procedural_site(ctx, loc, |site| {
+        let read = self.with_expression_site(ctx, loc, |site| {
             plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, operand, site, lowered)
         });
         match read {

@@ -856,14 +856,9 @@ impl Elaborator<'_> {
             formals: &formals,
             untaken: self.untaken_branch(),
         };
-        let query = |site: plan::Site<'_>| {
+        self.with_expression_site(ctx, loc, |site| {
             plan::query_expression_resolved(self.hierarchy, ctx.plan_scope, site, lowered, read)
-        };
-        if ctx.array_actual {
-            self.with_array_operand_site(ctx, query)
-        } else {
-            self.with_procedural_site(ctx, loc, query)
-        }
+        })
     }
 
     /// The types of the arguments of each function the expression calls, as

@@ -1662,10 +1662,10 @@ impl Elaborator<'_> {
         ty
     }
 
-    /// Hands `read` the site of a procedural expression standing at `loc`:
-    /// source order is enforced there, a specparam may be read, and a name
-    /// of a procedural scope is the declaration visible at `loc`.
-    pub(super) fn with_procedural_site<T>(
+    /// Type and evaluate an expression using the objects visible where it
+    /// was lowered. A connection can name an implicit net or a parameter
+    /// that a later declaration in an intervening scope would otherwise hide.
+    pub(super) fn with_expression_site<T>(
         &self,
         ctx: Ctx,
         loc: Loc,
@@ -1674,12 +1674,12 @@ impl Elaborator<'_> {
         read(super::plan::Site {
             reference: Some(loc),
             in_specparam: true,
-            declaration: &|name| self.procedural_declaration(ctx, name, loc),
+            declaration: &|name| self.expression_declaration(ctx, name, loc),
         })
     }
 
-    /// The declaration visible to the typing evaluator at a procedural use site.
-    fn procedural_declaration(
+    /// The declaration visible to the typing evaluator at the use site.
+    fn expression_declaration(
         &self,
         ctx: Ctx,
         name: &str,
@@ -1733,7 +1733,7 @@ impl RangeConstants<'_, '_> {
         if self.is_defining(name) {
             return Some(super::plan::Declaration::DefiningParameter);
         }
-        self.elaborator.procedural_declaration(self.ctx, name, at)
+        self.elaborator.expression_declaration(self.ctx, name, at)
     }
 
     fn reference_position(&self) -> Option<Loc> {

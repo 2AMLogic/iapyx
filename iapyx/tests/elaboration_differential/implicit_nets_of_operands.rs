@@ -341,9 +341,9 @@ fn a_name_in_the_index_of_a_select_in_a_connection_is_an_implicit_net_as_verilat
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Cases that iapyx and Icarus both refuse. Check Verilator's verdict
-/// independently, including any diagnostic that explains the difference.
-fn refused(tag: &str, bodies: &[&str], verilator_accepts: bool, diagnostic: Option<&str>) {
+/// Cases where iapyx follows Icarus. Pin each reference's verdict
+/// and, where relevant, the diagnostic from Verilator.
+fn as_icarus(tag: &str, bodies: &[&str], accepts: fn(&str) -> bool, diagnostic: Option<&str>) {
     let references = references();
     let work = Scratch::new("iapyx-elab", tag);
     for (index, body) in bodies.iter().enumerate() {
@@ -351,12 +351,17 @@ fn refused(tag: &str, bodies: &[&str], verilator_accepts: bool, diagnostic: Opti
         let path = written(&work, &format!("case{index}"), &source);
         for language in LANGUAGES {
             let found = elaborated(&source, language);
-            assert!(found.has_errors(), "{language:?}: iapyx accepted {body}");
+            assert_eq!(
+                !found.has_errors(),
+                accepts("iverilog"),
+                "{language:?}: {body}: {}",
+                found.render()
+            );
             for (simulator, _, version) in &references {
                 let flags = reference_flags(simulator, language);
                 let model = work.path().join("case.vvp");
                 let (accepted, printed) = reference_stderr(simulator, &flags, &path, &model);
-                let expected = *simulator == "verilator" && verilator_accepts;
+                let expected = accepts(simulator);
                 assert!(
                     accepted == expected
                         && (*simulator == "iverilog"
@@ -373,7 +378,7 @@ fn refused(tag: &str, bodies: &[&str], verilator_accepts: bool, diagnostic: Opti
 /// declaration (IEEE 1364-2005 §4.5, IEEE 1800 §6.10).
 #[test]
 fn a_select_a_constant_or_a_read_cannot_use_a_later_enclosing_declaration() {
-    refused(
+    as_icarus(
         "before-enclosing-declaration",
         &[
             "if (1) begin : g leaf u(.p(x[0])); end wire [1:0] x;",
@@ -385,8 +390,75 @@ fn a_select_a_constant_or_a_read_cannot_use_a_later_enclosing_declaration() {
             "if (1) begin : g pair u(.p({N, {N{1'b1}}})); end localparam N = 1;",
             "wire [1:0] w; if (1) begin : g pair u(.p({w[N:0], N})); end localparam N = 0;",
             "wire y; if (1) begin : g assign y = x; leaf u(.p(x)); end wire x;",
+            "wire y; if (1) begin : g assign x = 1; assign y = x[1]; end wire [1:0] x;",
+            "wire N; if (1) begin : g if (1) begin : h pair u(.p({N{1'b1}})); end localparam N = 2; end",
         ],
-        true,
+        |simulator| simulator == "verilator",
+        None,
+    );
+}
+
+#[test]
+fn a_later_net_cannot_hide_a_visible_replication_count() {
+    as_icarus(
+        "visible-replication-count",
+        &["localparam N = 2; if (1) begin : g
+             if (1) begin : h pair u(.p({N{1'b1}})); end wire N; end"],
+        |simulator| simulator == "iverilog",
+        Some("Replication value isn't a constant"),
+    );
+}
+
+/// A wildcard makes an implicit named connection for each remaining
+/// port (§23.3.2.4). Icarus defers the wildcard and accepts the later
+/// declaration, even though it rejects the equivalent `.p`.
+#[test]
+fn implicit_port_connections_require_a_previous_declaration() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "implicit-port-order");
+    let language = Language::SystemVerilog;
+    for shorthand in [".p", ".*"] {
+        for (body, prior) in [
+            (
+                format!("if (1) begin : g leaf v({shorthand}); leaf u(.p(p)); end wire p;"),
+                false,
+            ),
+            (
+                format!("if (1) begin : g leaf u(.p(p)); leaf v({shorthand}); end wire p;"),
+                true,
+            ),
+            (format!("leaf v({shorthand}); wire p;"), false),
+        ] {
+            let source = program("", &body);
+            let found = elaborated(&source, language);
+            assert_eq!(!found.has_errors(), prior, "{body}: {}", found.render());
+            let path = written(&work, "order", &source);
+            for (simulator, _, version) in &references {
+                let flags = reference_flags(simulator, language);
+                let (accepted, printed) =
+                    reference_stderr(simulator, &flags, &path, &work.path().join("order.vvp"));
+                let expected = prior || shorthand == ".*" || *simulator == "verilator";
+                assert_eq!(
+                    accepted, expected,
+                    "{body}: {simulator} {version}: {printed}"
+                );
+            }
+        }
+    }
+}
+
+/// The references evaluate the function in both constant positions,
+/// including the concatenated assignment in its body.
+#[test]
+fn a_constant_function_can_supply_a_connection_bound_and_count() {
+    as_icarus(
+        "constant-connection-function",
+        &["function integer f(input integer a);
+             reg [1:0] r, q;
+             begin {r, q} = a; f = q; end
+           endfunction
+           wire [7:0] w; pair u(.p(w[f(1):0])); pair v(.p({f(2){1'b1}}));"],
+        |_| true,
         None,
     );
 }
@@ -395,14 +467,14 @@ fn a_select_a_constant_or_a_read_cannot_use_a_later_enclosing_declaration() {
 /// IEEE 1800 A.8.5). Verilator declares a scalar net for the index.
 #[test]
 fn a_driven_select_cannot_declare_its_index_as_icarus_reports() {
-    refused(
+    as_icarus(
         "implicit-net-driven-index",
         &[
             "wire [3:0] w; assign w[i] = 1;",
             "wire [3:0] w; outl u(.p(w[i]));",
             "wire [3:0] w; wire a, b; and g(w[i], a, b);",
         ],
-        true,
+        |simulator| simulator == "verilator",
         Some("creating implicitly: 'i'"),
     );
 }
@@ -410,7 +482,7 @@ fn a_driven_select_cannot_declare_its_index_as_icarus_reports() {
 /// A replication or call cannot serve as a net lvalue (IEEE 1800 A.8.5).
 #[test]
 fn both_references_refuse_a_replication_or_call_as_a_continuous_assignment_target() {
-    refused(
+    as_icarus(
         "implicit-net-invalid-target",
         &[
             "assign {2{x}} = 3;",
@@ -418,7 +490,7 @@ fn both_references_refuse_a_replication_or_call_as_a_continuous_assignment_targe
             "function f(input i); f = i; endfunction assign f(x) = 1;",
             "wire x; function f(input i); f = i; endfunction assign f(x) = 1;",
         ],
-        false,
+        |_| false,
         Some("syntax error"),
     );
 }
