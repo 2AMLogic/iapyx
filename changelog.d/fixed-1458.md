@@ -12,7 +12,9 @@
   The shorthand `.p`, wildcard `.*` and explicit `.p(p)` all see the same
   earlier declarations. Only the explicit connection can introduce a net.
   Elaboration rejects scalar selects in procedural reads and primitive
-  terminals, and runtime indices, bounds or widths on driven net selects.
+  terminals, and runtime indices, bounds or widths on continuously driven
+  nets and variables, including output connections, unpacked array
+  elements and string bytes.
   Parameters, declaration bounds, generate branches and instance arrays
   use the same implicit nets as their connections. A string replication
   in a port can use an integral runtime count, including a hierarchical one.

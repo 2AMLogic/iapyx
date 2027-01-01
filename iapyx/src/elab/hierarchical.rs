@@ -276,7 +276,8 @@ pub(super) enum Check {
     /// An operand of a concatenation target is no `real`.
     TargetOperand(ExprId),
     /// A bound, a width or the index of a driven select reads no runtime
-    /// value (IEEE 1800 §11.5.1, A.8.5), and a width is positive.
+    /// value (IEEE 1800-2017 §11.5.1, §10.2 Table 10-1, A.8.5), and a
+    /// width is positive.
     ConstantOperand { operand: Retype, width: bool },
     /// A runtime count requires a string operand (IEEE 1800 §6.16).
     ReplicationCount {

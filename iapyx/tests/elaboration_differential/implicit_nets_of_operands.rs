@@ -630,6 +630,54 @@ fn a_driven_select_cannot_read_the_value_of_an_implicit_net() {
     );
 }
 
+/// A continuous assignment to a packed variable needs a constant select
+/// (IEEE 1800-2017 §10.2 Table 10-1), including an output connection
+/// (§23.3.3). Check the same policy separately for an array and a string.
+#[test]
+fn a_continuously_driven_variable_requires_a_fixed_destination() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "driven-variable");
+    for (name, body) in [
+        ("bit", "logic [3:0] w; assign w[n] = 1'b1;"),
+        ("part", "logic [3:0] w; assign w[n +: 2] = 2'b11;"),
+        ("concat", "logic [3:0] w; assign {c, w[n]} = 2'b11;"),
+        (
+            "hierarchy",
+            "if (1) begin : s logic [3:0] w; end assign s.w[n] = 1'b1;",
+        ),
+        ("output", "logic [3:0] w; outl u(.p(w[n]));"),
+        ("element", "logic w [0:3]; assign w[n] = 1'b1;"),
+        ("byte", "string w; assign w[n] = 8'h41;"),
+    ] {
+        for (declaration, constant) in [("localparam n = 1;", true), ("logic [1:0] n;", false)] {
+            let source = program("", &format!("{declaration} {body}"));
+            let found = elaborated(&source, Language::SystemVerilog);
+            if constant {
+                assert!(found.diagnostics.is_empty(), "{body}: {}", found.render());
+            } else {
+                let [error] = &found.diagnostics[..] else {
+                    panic!("{body}: {}", found.render());
+                };
+                assert_eq!(error.code, Code::Range, "{body}");
+                assert_eq!(found.design.sources().text(error.loc.unwrap()), Some("n"));
+            }
+            let path = written(&work, name, &source);
+            for (simulator, _, version) in &references {
+                // Icarus 13.0 aborts even for a constant string byte.
+                if *simulator == "iverilog" && name == "byte" {
+                    continue;
+                }
+                let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
+                assert_eq!(
+                    accepted,
+                    constant || *simulator == "verilator",
+                    "{declaration} {body}: {simulator} {version}: {stderr}"
+                );
+            }
+        }
+    }
+}
+
 /// The instance index is a constant that can declare nothing (IEEE 1800
 /// §23.6). Icarus reads the undeclared name there as an empty type.
 #[test]
@@ -782,9 +830,7 @@ fn a_later_enclosing_gate_leaves_the_name_to_the_block_as_both_references_read_i
     let block = |rest: &str| {
         program(
             "",
-            &format!(
-                "wire y; if (1) begin : g leaf u(.p(~x)); {rest} end and x(y, 1'b1, 1'b0);"
-            ),
+            &format!("wire y; if (1) begin : g leaf u(.p(~x)); {rest} end and x(y, 1'b1, 1'b0);"),
         )
     };
     let query = "localparam N = $bits(x); if (N == 1) begin : one wire a; end \
@@ -845,17 +891,21 @@ fn a_connection_reads_a_later_parameter_of_its_scope_as_verilator_does() {
 
     let shown = "module show(input wire p); initial #1 $display(\"p=%b\", p); endmodule\n\
                  module top; show u(.p(x)); localparam x = 1'b1; endmodule\n";
-    let work = Scratch::new("iapyx-elab", "later-parameter-value");
-    let path = written(&work, "shown", shown);
-    let printed = run_iverilog(&path, work.path(), 0).unwrap();
-    assert_eq!(lines(&printed), ["p=z"]);
     let found = elaborated(shown, Language::SystemVerilog);
     assert!(found.diagnostics.is_empty(), "{}", found.render());
     let x = object(&found, "top.x");
-    assert!(matches!(
-        found.design.object(x).kind,
-        ObjKind::Param { .. }
-    ));
+    assert!(matches!(found.design.object(x).kind, ObjKind::Param { .. }));
+    let work = Scratch::new("iapyx-elab", "later-parameter-value");
+    let path = written(&work, "shown", shown);
+    for (simulator, _, _) in references() {
+        if simulator == "iverilog" {
+            let printed = run_iverilog(&path, work.path(), 0).unwrap();
+            assert_eq!(lines(&printed), ["p=z"]);
+        } else {
+            let printed = run_verilator_as(Some("1800-2017"), &path, work.path(), 0).unwrap();
+            assert_eq!(lines(&printed), ["p=1"]);
+        }
+    }
 }
 
 /// A constant count or width out of range is an error in both references,

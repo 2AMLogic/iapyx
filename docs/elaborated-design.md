@@ -287,7 +287,19 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   invalid as a continuous assignment target. A [driven net select](elaboration-coverage/disagreements/1458-a-name-in-the-index-of-a-select-in-a-connection.md)
   needs a constant index, so `assign w[i] = 1;` and a gate driving
   `w[i]` cannot declare `i`, and neither can the output of a [primitive
-  connected by name](elaboration-coverage/disagreements/1458-the-index-of-a-named-primitive-output.md). A selected name, a part-select bound or width,
+  connected by name](elaboration-coverage/disagreements/1458-the-index-of-a-named-primitive-output.md).
+
+  A [continuously driven variable](elaboration-coverage/disagreements/1458-selects-of-continuously-driven-variables.md)
+  also needs a fixed destination. IEEE 1800-2017 §10.2 Table 10-1 requires
+  constant bit and part selects of packed variables, including those in
+  concatenations. This covers the base in `assign w[n +: 2] = 3;` and
+  applies to output connections through §23.3.3. The table does not list
+  unpacked element or string byte selects as continuous targets. iapyx
+  accepts these writes at a constant index (§6.5, §7.4.6, §6.16) and
+  requires the destination to stay fixed. Reads and procedural writes can
+  use a runtime index.
+
+  A selected name, a part-select bound or width,
   a packed replication count, a delay, a hierarchical name, an assignment
   value and a procedural assignment also declare nothing. Neither does the
   [index of an instance](elaboration-coverage/disagreements/1458-an-undeclared-name-in-an-instance-index.md)

@@ -460,6 +460,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::an_implicit_operand_cannot_hide_a_runtime_packed_replication_count`
 - `tests/elaboration.rs::grouped_output_destinations_declare_their_implicit_nets`
 - `tests/elaboration.rs::driven_net_indices_require_constants_even_after_an_implicit_declaration`
+- `tests/elaboration.rs::a_runtime_variable_select_can_be_read_or_written_procedurally`
 - `tests/elaboration.rs::a_string_replication_can_declare_its_count_before_a_type_query`
 - `tests/elaboration.rs::hierarchical_replication_checks_both_count_and_operand_types`
 - `tests/elaboration.rs::a_driven_part_select_cannot_use_an_implicit_net_as_a_bound_or_width`
@@ -484,6 +485,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::an_implicit_net_is_neither_a_constant_bound_nor_a_vector`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::arrays_and_grouped_destinations_keep_their_implicit_net_operands`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::a_driven_select_cannot_read_the_value_of_an_implicit_net`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_continuously_driven_variable_requires_a_fixed_destination`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::an_instance_index_declares_no_net_as_verilator_reports`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::a_later_event_or_specparam_leaves_the_name_to_the_block`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::a_bound_and_a_count_stay_nonconstant_beside_a_constant_operand`

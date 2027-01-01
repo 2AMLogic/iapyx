@@ -852,8 +852,11 @@ impl Elaborator<'_> {
     /// specparam can supply a constant part-select operand or width, or the
     /// index or base (IEEE 1800 §11.5.1 and A.8.4).
     fn select(&mut self, ctx: Ctx, node: &SyntaxNode, base: ExprId) -> Option<Select> {
-        // An input can read a net as an index. A driven net select needs
-        // a constant index (IEEE 1364-2005 §6.1, IEEE 1800 A.8.5).
+        // A continuous driver needs a constant bit index or part-select
+        // base on a net or packed variable (IEEE 1364-2005 §6.1, IEEE
+        // 1800-2017 §10.2 Table 10-1). An output connection is such a
+        // driver (§23.3.3). We also require a fixed destination for an
+        // unpacked element or string byte, which the table does not list.
         // Instance arrays check the folded destination before splitting
         // it and report an unknown index at the whole select.
         let driven = ctx.implicit_nets == ImplicitNets::Target && !ctx.array_actual;
@@ -867,8 +870,8 @@ impl Elaborator<'_> {
             .children_with_tokens()
             .find(|element| matches!(element.kind(), PLUS_COLON | DASH_COLON))
             .map(|token| token.kind());
-        // The bounds of a part-select and the width of an indexed one are
-        // constant expressions; an index and a base are not.
+        // Even on a read, both bounds of a part-select and the width
+        // of an indexed one must be constant (§11.5.1).
         let constants_from = match written.len() {
             2 => usize::from(token.is_some()),
             _ => written.len(),

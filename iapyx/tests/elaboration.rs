@@ -3855,6 +3855,29 @@ fn driven_net_indices_require_constants_even_after_an_implicit_declaration() {
 }
 
 #[test]
+fn a_runtime_variable_select_can_be_read_or_written_procedurally() {
+    for (declaration, value) in [
+        ("logic [3:0] w;", "1'b1"),
+        ("logic w [0:3];", "1'b1"),
+        ("string w;", "8'h41"),
+    ] {
+        let text = format!(
+            "module top(input logic [1:0] sel);
+                {declaration}
+                wire [7:0] read = w[sel];
+                initial w[sel] = {value};
+             endmodule"
+        );
+        let found = systemverilog(&text);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{declaration}: {}",
+            found.render()
+        );
+    }
+}
+
+#[test]
 fn a_string_replication_can_declare_its_count_before_a_type_query() {
     let found = systemverilog(
         "module leaf(input var string p); endmodule
