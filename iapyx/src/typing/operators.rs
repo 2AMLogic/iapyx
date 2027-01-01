@@ -395,8 +395,8 @@ impl Evaluator<'_> {
             self.diags.error(
                 lhs.range().cover(rhs.range()),
                 format!(
-                    "the result of `{}` has type `{}`, and the target has type `{target}`",
-                    operator_name(kind),
+                    "the result of {} has type `{}`, and the target has type `{target}`",
+                    kind.name(),
                     result.ty
                 ),
             );
@@ -468,8 +468,8 @@ impl Evaluator<'_> {
         self.error(
             range,
             format!(
-                "`{}` needs integral or real operands, not `{first}` and `{second}`",
-                operator_name(kind)
+                "{} needs integral or real operands, not `{first}` and `{second}`",
+                kind.name()
             ),
         )
     }
@@ -493,10 +493,7 @@ impl Evaluator<'_> {
         if matches!(class_of(kind), Some(Class::Bitwise)) {
             return self.error(
                 lhs.range().cover(rhs.range()),
-                format!(
-                    "`{}` needs integral operands, and one is real",
-                    operator_name(kind)
-                ),
+                format!("{} needs integral operands, and one is real", kind.name()),
             );
         }
         if !want {
@@ -576,8 +573,8 @@ impl Evaluator<'_> {
             return self.error(
                 lhs.range().cover(rhs.range()),
                 format!(
-                    "`{}` needs {needed} operands, not `{first}` and `{second}`",
-                    operator_name(kind)
+                    "{} needs {needed} operands, not `{first}` and `{second}`",
+                    kind.name()
                 ),
             );
         }
@@ -705,8 +702,8 @@ impl Evaluator<'_> {
             return self.error(
                 range,
                 format!(
-                    "`{}` needs integral or real operands, not `{first}` and `{second}`",
-                    operator_name(kind)
+                    "{} needs integral or real operands, not `{first}` and `{second}`",
+                    kind.name()
                 ),
             );
         }
@@ -722,10 +719,7 @@ impl Evaluator<'_> {
             ) {
                 return self.error(
                     range,
-                    format!(
-                        "`{}` needs integral operands, and one is real",
-                        operator_name(kind)
-                    ),
+                    format!("{} needs integral operands, and one is real", kind.name()),
                 );
             }
             if !want {
@@ -824,8 +818,8 @@ impl Evaluator<'_> {
             return self.error(
                 lhs.text_range().cover(rhs.text_range()),
                 format!(
-                    "`{}` compares operands of equivalent types, not `{first}` and `{second}`",
-                    operator_name(kind)
+                    "{} compares operands of equivalent types, not `{first}` and `{second}`",
+                    kind.name()
                 ),
             );
         }
@@ -875,8 +869,8 @@ impl Evaluator<'_> {
             return self.error(
                 lhs.text_range().cover(rhs.text_range()),
                 format!(
-                    "`{}` needs integral, real or string operands, not `{first}` and `{second}`",
-                    operator_name(kind)
+                    "{} needs integral, real or string operands, not `{first}` and `{second}`",
+                    kind.name()
                 ),
             );
         }
@@ -1879,40 +1873,6 @@ fn truthful(ty: &DataType) -> bool {
     numeric(ty) || *ty == DataType::String
 }
 
-/// The operator a token spells, for a diagnostic.
-pub(super) fn operator_name(kind: SyntaxKind) -> &'static str {
-    match kind {
-        SyntaxKind::PLUS => "+",
-        SyntaxKind::DASH => "-",
-        SyntaxKind::STAR => "*",
-        SyntaxKind::SLASH => "/",
-        SyntaxKind::PERCENT => "%",
-        SyntaxKind::AMP => "&",
-        SyntaxKind::PIPE => "|",
-        SyntaxKind::CARET => "^",
-        SyntaxKind::CARET_TILDE | SyntaxKind::TILDE_CARET => "~^",
-        SyntaxKind::POW => "**",
-        SyntaxKind::SHL => "<<",
-        SyntaxKind::SHR => ">>",
-        SyntaxKind::ASHL => "<<<",
-        SyntaxKind::ASHR => ">>>",
-        SyntaxKind::LT => "<",
-        SyntaxKind::LE => "<=",
-        SyntaxKind::GT => ">",
-        SyntaxKind::GE => ">=",
-        SyntaxKind::EQ2 => "==",
-        SyntaxKind::NE => "!=",
-        SyntaxKind::EQ3 => "===",
-        SyntaxKind::NE3 => "!==",
-        SyntaxKind::EQ_QUESTION => "==?",
-        SyntaxKind::NE_QUESTION => "!=?",
-        SyntaxKind::AND2 => "&&",
-        SyntaxKind::OR2 => "||",
-        SyntaxKind::ARROW => "->",
-        _ => "<->",
-    }
-}
-
 /// Evaluates a compound loop generate step such as `i += 1` or `i <<= 2`
 /// (IEEE 1800-2017 §27.4). [`Evaluator::arithmetic`] sizes arithmetic and
 /// bitwise results, and [`Evaluator::sized_by_left`] sizes shifts
@@ -1936,7 +1896,7 @@ pub(crate) fn compound_step(
         return evaluator
             .error(
                 range,
-                format!("`{}` needs integral or real operands", operator_name(kind)),
+                format!("{} needs integral or real operands", kind.name()),
             )
             .value;
     };
