@@ -823,23 +823,20 @@ impl Elaborator<'_> {
                 self.unsupported(Section::SvExpressions, arg_loc, "a named argument");
             }
             let written = arg.expr();
-            if name == "typename"
+            let written_type = name == "typename"
                 && (arg.syntax().child_node(DATA_TYPE).is_some()
-                    || matches!(written, Some(Written::Node(ast::ExprKind::Type(_)))))
+                    || matches!(written, Some(Written::Node(ast::ExprKind::Type(_)))));
+            if written_type
+                || (args.is_empty()
+                    && queries_type(name)
+                    && self.names_typedef(ctx, written.as_ref()))
             {
-                args.push(self.query_type_argument(ctx, &arg));
+                args.push(self.query_type_argument(ctx, name, &arg));
                 continue;
             }
             match written {
                 Some(written) => {
-                    let position = args.len();
-                    if position == 0 && queries_type(name) {
-                        if let Some(operand) = self.typedef_operand(ctx, &written) {
-                            args.push(operand);
-                            continue;
-                        }
-                    }
-                    args.push(self.system_call_argument(ctx, name, &written, position));
+                    args.push(self.system_call_argument(ctx, name, &written, args.len()));
                 }
                 None => {
                     self.unsupported(Section::SvExpressions, arg_loc, "an argument");
@@ -855,14 +852,36 @@ impl Elaborator<'_> {
         args
     }
 
-    /// Keep the written type of a `$typename` operand in the design after
-    /// instance specialization (§20.6.1), just as for a type parameter.
-    fn query_type_argument(&mut self, ctx: Ctx, arg: &ast::Arg) -> ExprId {
+    /// A path such as `t[2:0]` can select a value or add a packed dimension
+    /// to a typedef. Only the latter is a type operand (§6.18, §7.4.1).
+    fn names_typedef(&self, ctx: Ctx, written: Option<&Written>) -> bool {
+        let Some(Written::Node(ast::ExprKind::Path(path))) = written else {
+            return false;
+        };
+        let node = path.syntax();
+        if path.is_system() || node.child_nodes(PATH_NAME).count() != 1 {
+            return false;
+        }
+        path.name().is_some_and(|name| {
+            matches!(
+                self.visible_declaration(ctx, name, self.loc(node)).0,
+                Some(super::LexicalDeclaration::NonValue(
+                    super::NonValueName::Typedef { read: Some(_) }
+                ))
+            )
+        })
+    }
+
+    /// Resolve the whole operand of a type query (§20.6, §20.7) in this
+    /// instance, including any packed dimensions following a typedef name.
+    fn query_type_argument(&mut self, ctx: Ctx, name: &str, arg: &ast::Arg) -> ExprId {
         let node = arg.syntax();
         let loc = self.loc(node);
         match self.expression_query(ctx, &[], node, |evaluator| {
             evaluator.type_or_expression(arg).ty
         }) {
+            // A failed declaration already has a diagnostic at its source.
+            Ok(DataType::Error) => {}
             Ok(ty) => {
                 if let Some(ty) = plan::elaborated_type(&ty) {
                     let id = self.builder.add_type(ty);
@@ -874,7 +893,7 @@ impl Elaborator<'_> {
                 self.unsupported(
                     Section::Typing,
                     loc,
-                    "a `$typename` operand of a type the design cannot represent",
+                    &format!("a `${name}` operand of a type the design cannot represent"),
                 );
             }
             Err(diagnostics) => {
@@ -884,35 +903,6 @@ impl Elaborator<'_> {
             }
         }
         self.unread_expr(loc)
-    }
-
-    /// A typedef named as the operand a data query reads the type of (IEEE
-    /// 1800-2017 §6.18, §20.6, §20.7): the design holds the type it names
-    /// in this instance, as it holds a type written in place. `None` for an
-    /// operand that names no typedef the plan reads.
-    fn typedef_operand(&mut self, ctx: Ctx, written: &Written) -> Option<ExprId> {
-        let node = written.node().filter(|node| node.kind() == PATH_EXPR)?;
-        let path = ast::PathExpr::from_syntax(node.clone());
-        let segments: Vec<String> = path.segments().collect();
-        let [name] = segments.as_slice() else {
-            return None;
-        };
-        if path.is_system() {
-            return None;
-        }
-        let loc = self.loc(node);
-        let super::LexicalDeclaration::NonValue(super::NonValueName::Typedef {
-            read: Some(binding),
-        }) = self.visible_declaration(ctx, name, loc).0?
-        else {
-            return None;
-        };
-        let ty = self.typedef_type(name, binding, loc);
-        if self.design().r#type(ty).is_error() {
-            return Some(self.unread_expr(loc));
-        }
-        let kind = ExprKind::Const(Const::Type(ty));
-        Some(self.builder.add_expr(Expr { kind, loc }))
     }
 
     /// An argument a call of a system task or function leaves out,

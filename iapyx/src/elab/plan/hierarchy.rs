@@ -791,8 +791,11 @@ impl Expressions for Context<'_> {
         self.record(read)
     }
 
-    fn lookup_at(&mut self, name: &str, at: &SyntaxNode) -> Result<Option<Value>, String> {
-        const_fn::lookup_at(self, name, at)
+    fn lookup_at(&mut self, name: &str, at: &SyntaxNode) -> Option<Value> {
+        const_fn::lookup_at(self, name, at).unwrap_or_else(|diagnostic| {
+            self.builder.diagnostics.push(diagnostic);
+            Some(Value::Error)
+        })
     }
 
     fn report(&mut self, node: &SyntaxNode, message: String) {
@@ -2045,6 +2048,29 @@ impl Builder {
             Some(body) => (None, vec![ast::GenerateItem::from_syntax(body).kind()]),
             None => (None, Vec::new()),
         };
+        // The loop index is an implicit localparam of each iteration
+        // (§27.4). Check the body's own typedefs here, before a dependent
+        // constant can read the index in place of the type (§3.13).
+        for item in &items {
+            let GenerateKind::Item(Item::Typedef(decl)) = item else {
+                continue;
+            };
+            if decl
+                .name()
+                .is_some_and(|name| crate::typing::scope::identifier_key(name) == variable)
+            {
+                let at = decl
+                    .syntax()
+                    .child_node(NAME)
+                    .unwrap_or_else(|| decl.syntax().clone());
+                self.report(
+                    &at,
+                    file,
+                    format!("`{variable}` is declared twice in this scope"),
+                );
+                return Err(at.text_range());
+            }
+        }
         let named = block_name.is_some();
         let block_name = block_name.unwrap_or_else(|| self.implicit_generate_name(scope, number));
         let step_value = step.value();

@@ -41,8 +41,8 @@ use super::{Builder, Context, GenerateKind, Item, Scope, ScopeId, ScopeKind};
 use crate::design::{Code, Diagnostic, Dim, Element, Loc, Section, TimeScale, Type};
 use crate::elab::interface_port;
 use crate::elab::plan::param::{
-    declared_at, design_element, real_element, recursive_reference, typedef_order_error, Declared,
-    ResolvedType,
+    declared_at, design_element, early_typedef, real_element, recursive_reference,
+    typedef_order_error, Declared, ResolvedType,
 };
 use crate::elab::plan::{block_names, loc, Parameter, Plan, Value};
 use crate::typing::const_fn::ArgumentType;
@@ -403,7 +403,12 @@ impl Scopes<'_, '_> {
     /// Resolve a name in a written data type once. Check the declaration
     /// before requesting its value, so an early reference cannot recursively
     /// evaluate a typedef or supply its type to the surrounding expression.
-    fn resolve(self, id: ScopeId, name: &str, at: &SyntaxNode) -> Result<Option<Value>, String> {
+    fn resolve(
+        self,
+        id: ScopeId,
+        name: &str,
+        at: &SyntaxNode,
+    ) -> Result<Option<Value>, Diagnostic> {
         let name = identifier_key(name);
         let Some((owner, declared)) = self.declaration(id, name) else {
             return Ok(None);
@@ -413,7 +418,7 @@ impl Scopes<'_, '_> {
                 if let Some(declared) = typedef {
                     let used = loc(self.with_scope(id, |scope| scope.file), at.text_range());
                     if let Some(error) = typedef_order_error(name, declared, used) {
-                        return Err(error);
+                        return Err(early_typedef(used, error));
                     }
                 }
                 Scopes {
@@ -1509,7 +1514,7 @@ pub(super) fn lookup_at(
     cx: &mut Context<'_>,
     name: &str,
     at: &SyntaxNode,
-) -> Result<Option<Value>, String> {
+) -> Result<Option<Value>, Diagnostic> {
     let builder = RefCell::new(&mut *cx.builder);
     Scopes::building(cx.design, &builder, cx.in_specparam).resolve(cx.scope, name, at)
 }
@@ -1521,7 +1526,7 @@ pub(in crate::elab) fn lookup_resolved(
     name: &str,
     at: &SyntaxNode,
     site: Site<'_>,
-) -> Result<Option<Value>, String> {
+) -> Result<Option<Value>, Diagnostic> {
     Scopes::resolved(plan, &site).resolve(scope, name, at)
 }
 
@@ -1542,12 +1547,7 @@ fn reports(file: usize, evaluation: &Evaluation, diagnostics: &Diagnostics) -> V
                 .borrow()
                 .contains(&diagnostic.range)
             {
-                return Diagnostic::error(
-                    Code::Undeclared,
-                    loc(file, diagnostic.range),
-                    diagnostic.message.clone(),
-                )
-                .in_section(Section::AggregateTypes);
+                return early_typedef(loc(file, diagnostic.range), diagnostic.message.clone());
             }
             if diagnostics.is_declared_twice(diagnostic) {
                 return Diagnostic::error(

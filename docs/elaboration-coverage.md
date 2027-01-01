@@ -365,7 +365,9 @@ table, under a heading that names the row: `What is not elaborated` and
 - `struct`, `union`, `enum`, `const`, `rand`, `randc`, `static`, `automatic`, `chandle`, and a type named by an identifier that is no typedef and no type parameter the scope reads.
 - A `typedef` of the body of a module or of a generate block is read (IEEE 1800-2017 §6.18, #178) where it writes a type a type parameter takes: a vector with its packed dimensions, an integer atom type, a real type or `string`, or the name of a type parameter or of another typedef. It is read once in each instance and once in each generate block, where its declaration stands, so a bound that names a parameter or a genvar follows the instance and the iteration, and a typedef of a generate block hides one of the same name around it.
 - The type a typedef names is the type of a parameter, a variable, a net, a port declared in the body, the result and an argument of a function or a task, the target of a cast, the operand of `$bits` and the value of a type parameter, in its declaration and in the override of an instance.
+- A procedural data query keeps the packed dimensions after a typedef name (§7.4.1, §20.6, §20.7). For `typedef logic [3:0] t;`, the operand of `$bits(t[2:0])` has type `logic [2:0][3:0]`. The design cannot represent an unsigned packed array whose elements are signed, so elaboration reports that operand as unsupported.
 - A typedef holds no object of the design and is no parameter: an override of an instance or a defparam that names it names no parameter of the module. Its name is a name of its scope (§3.13), so a second declaration of it, as a typedef, a parameter, a variable, a genvar, an instance, a generate block, a block or a subroutine, is reported at the later of the two.
+- The index of a generate loop is an implicit localparam in each iteration (§27.4). A [typedef of the same name](elaboration-coverage/disagreements/178-a-typedef-and-the-implicit-generate-index.md) in that scope is a duplicate declaration.
 - A use before the typedef is an error at the type name (IEEE 1800-2017 §6.18). This includes declarations in functions, parameter types and initializers, overrides, casts, assignment pattern keys, and [`$bits` in expressions and ranges](elaboration-coverage/disagreements/178-a-typedef-named-by-a-data-query-before-its-declaration.md).
 - A generate block's typedef hides an outer type of the same name throughout the block. Elaboration follows Verilator in rejecting an early reference, including one in the inner typedef itself. [Icarus Verilog uses the outer type](elaboration-coverage/disagreements/178-a-typedef-hidden-by-a-later-typedef.md).
 - Not read, and reported where it is written: a forward typedef; a typedef with a dimension after its name, an unpacked array type; a typedef of a `struct`, a `union`, an `enum`, a class or `chandle`; a typedef of a named type with a range after it or through a scope, `typedef nib_t [1:0] two_t;`; a range or a signing after a type named by an identifier in a declaration, `nib_t [1:0] x;`; and a typedef of the compilation unit, of a package, of a block, and of a task or a function whose body is lowered.
@@ -380,6 +382,9 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_typedef_is_reported_where_it_is_named_too_early_or_as_a_parameter`
 - `tests/elaboration.rs::a_later_typedef_hides_an_outer_type_without_giving_its_type_to_earlier_uses`
 - `tests/elaboration.rs::a_typedef_named_in_a_function_declaration_is_checked_once_even_without_a_call`
+- `tests/elaboration.rs::a_query_of_a_typedef_keeps_the_packed_dimensions_after_its_name`
+- `tests/elaboration.rs::a_query_of_a_typedef_checks_the_bounds_after_its_name`
+- `tests/elaboration.rs::a_typedef_cannot_redeclare_the_implicit_generate_index`
 - `tests/elaboration.rs::an_early_typedef_use_cannot_select_a_generate_branch`
 - `tests/elaboration.rs::a_typedef_elaboration_does_not_read_is_reported_in_its_own_words`
 - `tests/elaboration_differential/typedefs_of_a_module_and_a_generate_block.rs::a_later_typedef_in_a_generate_block_hides_the_outer_type`
@@ -389,6 +394,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential/typedefs_of_a_module_and_a_generate_block.rs::a_typedef_is_no_parameter_an_instance_or_a_defparam_overrides`
 - `tests/elaboration_differential/typedefs_of_a_module_and_a_generate_block.rs::a_typedef_is_declared_before_the_type_is_named`
 - `tests/elaboration_differential/typedefs_of_a_module_and_a_generate_block.rs::a_typedef_name_is_declared_once_in_its_scope`
+- `tests/elaboration_differential/typedefs_of_a_module_and_a_generate_block.rs::a_typedef_and_the_implicit_generate_index_share_one_scope`
 - `tests/elaboration_differential/typedefs_of_a_module_and_a_generate_block.rs::a_typedef_name_is_no_value_of_an_expression`
 - `tests/elaboration_differential/typedefs_of_a_module_and_a_generate_block.rs::a_typedef_named_by_a_data_query_before_its_declaration_is_refused_as_verilator_refuses_it`
 

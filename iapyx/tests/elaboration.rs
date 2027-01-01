@@ -52928,23 +52928,140 @@ fn a_later_typedef_hides_an_outer_type_without_giving_its_type_to_earlier_uses()
     }
 }
 
+/// The display probe evaluates its source again. Check the actual operands
+/// stored in the design, including the order of all their packed dimensions.
 #[test]
-fn a_typedef_named_in_a_function_declaration_is_checked_once_even_without_a_call() {
-    for calls in ["", "localparam int P = f(); initial $display(\"%d\", f());"] {
+fn a_query_of_a_typedef_keeps_the_packed_dimensions_after_its_name() {
+    let found = systemverilog(
+        r#"module top;
+             typedef logic [3:0] t;
+             localparam int C = $bits(t[2:0]);
+             initial begin
+               localparam int N = 2;
+               $display("%0d %0d", $bits(t[N:0]), $size(t[0:1][N:0], 2));
+             end
+           endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "C"), Some(int_const(12)));
+    let design = &found.design;
+    let mut operands = Vec::new();
+    for expr in design.exprs() {
+        let Call {
+            callee: Callee::System(name),
+            args,
+        } = &expr.kind
+        else {
+            continue;
+        };
+        if matches!(name.as_str(), "bits" | "size") {
+            let Const(Const::Type(id)) = design.expr(args[0]).kind else {
+                panic!("expected a type argument to `${name}`");
+            };
+            operands.push((name.as_str(), design.r#type(id).clone()));
+        }
+    }
+    let base = Dim::new(3, 0);
+    let outer = Dim::new(2, 0);
+    assert_eq!(
+        operands,
+        [
+            ("bits", iapyx::design::Type::logic(vec![outer, base], false)),
+            (
+                "size",
+                iapyx::design::Type::logic(vec![Dim::new(0, 1), outer, base], false)
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_query_of_a_typedef_checks_the_bounds_after_its_name() {
+    let (program, at, _) = unmarked(
+        r#"module top; typedef logic [3:0] t;
+             initial $display("%0d", $bits(t[@bad:0]));
+           endmodule"#,
+        "top.sv",
+    );
+    assert_eq!(
+        errors_of(&systemverilog(&program)),
+        [format!("{at}: `bad` is not a name this scope knows")]
+    );
+
+    // The unsigned array and its signed elements (§7.4.1) need two
+    // distinct signs. A design Type holds only one.
+    let (program, at, _) = unmarked(
+        r#"module top; typedef logic signed [3:0] t;
+             initial $display("%0d", $bits(@t[2:0]));
+           endmodule"#,
+        "top.sv",
+    );
+    let found = systemverilog(&program);
+    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+    assert_eq!(found.diagnostics[0].code, Code::Unsupported);
+    assert!(errors_of(&found)[0].starts_with(&format!(
+        "{at}: a `$bits` operand of a type the design cannot represent"
+    )));
+}
+
+/// An iteration declares its own implicit localparam (IEEE 1800-2017
+/// §27.4). Its name cannot also denote a typedef in that same scope (§3.13).
+#[test]
+fn a_typedef_cannot_redeclare_the_implicit_generate_index() {
+    for header in ["for (genvar i", "genvar i; for (i"] {
         let (program, at, _) = unmarked(
             &format!(
-                "module top; function automatic int f(); @t x; return 1; endfunction \
-                 typedef logic [3:0] t; {calls} endmodule"
+                "module top; {header} = 0; i < 2; ++i) begin : g
+                   typedef logic [3:0] @i;
+                   localparam int B = $bits(i);
+                   if (B == 32) begin : bad end
+                 end endmodule"
             ),
             "top.sv",
         );
+        let found = systemverilog(&program);
         assert_eq!(
-            errors_of(&systemverilog(&program)),
-            [format!(
-                "{at}: the type `t` is used before the typedef that declares it"
-            )],
+            errors_of(&found),
+            [format!("{at}: `i` is declared twice in this scope")],
             "{program}"
         );
+        assert!(found.design.find("top.g[0].bad").is_none());
+    }
+}
+
+#[test]
+fn a_typedef_named_in_a_function_declaration_is_checked_once_even_without_a_call() {
+    for body in ["@t x; return 1;", "localparam @t C = 255; return C;"] {
+        for calls in [
+            "",
+            "localparam int P = f();",
+            "initial $display(\"%d\", f());",
+            "localparam int P = f(); initial $display(\"%d\", f());",
+        ] {
+            let (program, at, _) = unmarked(
+                &format!(
+                    "module top; function automatic int f(); {body} endfunction \
+                     typedef logic [3:0] t; {calls} endmodule"
+                ),
+                "top.sv",
+            );
+            let found = systemverilog(&program);
+            assert_eq!(
+                errors_of(&found),
+                [format!(
+                    "{at}: the type `t` is used before the typedef that declares it"
+                )],
+                "{program}"
+            );
+            let error = &found.diagnostics[0];
+            assert_eq!(
+                (error.code, error.section),
+                (Code::Undeclared, Some(Section::AggregateTypes))
+            );
+            if body.starts_with("localparam") {
+                assert_eq!(value_of(&found, "top.f.C"), None, "{program}");
+            }
+        }
     }
 }
 

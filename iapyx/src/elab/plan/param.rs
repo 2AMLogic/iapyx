@@ -10,7 +10,7 @@ use iapyx_value::{Sign, Vec4};
 use super::hierarchy::const_fn;
 use super::hierarchy::MAX_ELEMENTS;
 use super::value::Value;
-use crate::design::{Element, Loc};
+use crate::design::{Code, Diagnostic, Element, Loc, Section};
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, RealType};
 use crate::typing::{signing_only, writes_type};
 
@@ -40,9 +40,9 @@ pub(crate) trait Expressions {
     /// target is not (IEEE 1800-2017 §11.4.14).
     fn expression_in_width(&mut self, node: &SyntaxNode, width: Option<u32>) -> Read;
 
-    /// Resolve the name in a written type at its source position. A
-    /// typedef must precede the use even in a finished plan (§6.18).
-    fn lookup_at(&mut self, name: &str, at: &SyntaxNode) -> Result<Option<Value>, String>;
+    /// Resolve a name in a written type at its source position. A failed
+    /// lookup with a diagnostic gives `Some(Value::Error)`.
+    fn lookup_at(&mut self, name: &str, at: &SyntaxNode) -> Option<Value>;
 
     /// Reports an error of the design at `node`.
     fn report(&mut self, node: &SyntaxNode, message: String);
@@ -117,6 +117,12 @@ pub struct Declared {
 pub(in crate::elab) fn typedef_order_error(name: &str, declared: Loc, at: Loc) -> Option<String> {
     (declared.unit == at.unit && at.start < declared.start)
         .then(|| format!("the type `{name}` is used before the typedef that declares it"))
+}
+
+/// Keep declaration-order errors distinct from errors in the value of a
+/// parameter. They apply even in a subroutine that is never called.
+pub(in crate::elab) fn early_typedef(at: Loc, message: String) -> Diagnostic {
+    Diagnostic::error(Code::Undeclared, at, message).in_section(Section::AggregateTypes)
 }
 
 pub(in crate::elab) fn recursive_reference(name: &str) -> String {
@@ -460,14 +466,7 @@ fn named_type(
         return Some(owner.qualified_name(cx, at));
     };
     let name = super::simple_name(name);
-    let resolved = match cx.lookup_at(&name, &path) {
-        Ok(value) => value,
-        Err(message) => {
-            cx.report(&path, message);
-            return Some(Value::Error);
-        }
-    };
-    Some(match resolved {
+    Some(match cx.lookup_at(&name, &path) {
         Some(value @ Value::Type(_)) => value,
         // Its own diagnostic was reported where it stands.
         Some(Value::Error) => Value::Error,
@@ -707,7 +706,12 @@ fn evaluate_value(
     let inner = const_fn::through_paren(node);
     let form = inner.kind();
     match ty {
-        ResolvedType::Error => plain(cx.expression_in_width(node, None).value),
+        // Still check the initializer, but a failed declared type cannot
+        // take the initializer's self-determined width and value.
+        ResolvedType::Error => {
+            cx.expression_in_width(node, None);
+            plain(Value::Error)
+        }
         ResolvedType::Type => match form {
             DATA_TYPE => plain(data_type(cx, node)),
             _ => {

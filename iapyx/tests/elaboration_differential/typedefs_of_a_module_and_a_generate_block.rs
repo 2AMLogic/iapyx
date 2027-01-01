@@ -89,12 +89,14 @@ module ports (a, y);
   T x;
   localparam T P = -1;
   localparam int B = $bits(T);
+  localparam int D = $bits(T[2:0]);
   localparam int C = T'(35);
   function automatic T f(T v); return v + 1; endfunction
   localparam int F = f(14);
   assign y = T'(a);
   initial $display("%m P=%0d B=%0d C=%0d F=%0d bx=%0d ba=%0d by=%0d",
                    P, B, C, F, $bits(x), $bits(a), $bits(y));
+  initial $display("%m D=%0d bd=%0d", D, $bits(T[2:0]));
 endmodule
 module casts (input logic [7:0] d, output logic [3:0] q);
   typedef logic [3:0] nib_t;
@@ -130,6 +132,7 @@ endmodule
             "top.p4 L=15 S=-56 C=4 A=5 bL=4 bS=8 bC=32",
             "top.p4.fifteen",
             "top.p8 L=255 S=-56 C=4 A=5 bL=8 bS=8 bC=32",
+            "top.u D=12 bd=12",
             "top.u P=15 B=4 C=3 F=15 bx=4 ba=4 by=4",
         ],
     );
@@ -298,6 +301,14 @@ fn a_typedef_is_declared_before_the_type_is_named() {
                 before,
             ),
             (
+                "module top; function automatic int f(); localparam t C = 255; return C; \
+                 endfunction typedef logic [3:0] t; endmodule\n",
+                "t C",
+                message,
+                "syntax error",
+                before,
+            ),
+            (
                 "module top; logic [3:0] a, y; assign y = t'(a); typedef logic [3:0] t; endmodule\n",
                 "t'(a)",
                 message,
@@ -452,6 +463,49 @@ fn a_typedef_name_is_declared_once_in_its_scope() {
     );
 }
 
+/// In both forms of a generate loop, the index is an implicit localparam
+/// of the block (§27.4). Icarus accepts the typedef and uses its width.
+/// Verilator rejects both programs.
+#[test]
+fn a_typedef_and_the_implicit_generate_index_share_one_scope() {
+    let work = Scratch::new("iapyx-elab", "typedef-and-generate-index");
+    let path = work.path().join("top.sv");
+    let references = references();
+    for header in ["for (genvar i", "genvar i; for (i"] {
+        let program = format!(
+            "module top; {header} = 0; i < 1; ++i) begin : g\n\
+             typedef logic [3:0] i; localparam int B = $bits(i);\n\
+             initial $display(\"%m B=%0d\", B); end endmodule\n"
+        );
+        assert_eq!(
+            errors_without_notes(&program, Language::SystemVerilog).unwrap(),
+            [(
+                place(&program, "i; localparam"),
+                "`i` is declared twice in this scope".to_owned()
+            )],
+            "{program}"
+        );
+        fs::write(&path, &program).unwrap();
+        for (simulator, _, version) in &references {
+            if *simulator == "iverilog" {
+                let output = run_iverilog(&path, work.path(), 0).unwrap();
+                assert_eq!(lines(&output), ["top.g[0] B=4"], "{version}: {program}");
+            } else {
+                let (accepted, stderr) = reference_stderr(
+                    simulator,
+                    &reference_flags(simulator, Language::SystemVerilog),
+                    &path,
+                    &work.path().join("top.vvp"),
+                );
+                assert!(
+                    !accepted && stderr.contains("Reference to 'i' before declaration"),
+                    "{version}: {program}: {stderr}"
+                );
+            }
+        }
+    }
+}
+
 /// The name of a typedef is the name of a type, which an expression reads
 /// as no value, beside an operand of `$bits` that reads it as the type.
 #[test]
@@ -548,7 +602,13 @@ fn a_later_typedef_in_a_generate_block_hides_the_outer_type() {
         (block, "localparam int C = @t'(255);", "C", inner, "15 8"),
         (block, "logic [$bits(@t)-1:0] x;", "$bits(x)", inner, "4 8"),
         (block, "typedef @t t;", "$bits(t)", "", "4 4"),
-        (block, "typedef logic [$bits(@t)*2-1:0] t;", "$bits(t)", "", "8 8"),
+        (
+            block,
+            "typedef logic [$bits(@t)*2-1:0] t;",
+            "$bits(t)",
+            "",
+            "8 8",
+        ),
         (
             "for (genvar i = 0; i < 2; i++)",
             "@t x;",

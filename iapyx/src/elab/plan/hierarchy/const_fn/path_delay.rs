@@ -196,8 +196,13 @@ impl Expressions for Initializer<'_, '_> {
         self.record(in_width(self.scopes, self.id, node, width))
     }
 
-    fn lookup_at(&mut self, name: &str, at: &SyntaxNode) -> Result<Option<Value>, String> {
-        self.scopes.resolve(self.id, name, at)
+    fn lookup_at(&mut self, name: &str, at: &SyntaxNode) -> Option<Value> {
+        self.scopes
+            .resolve(self.id, name, at)
+            .unwrap_or_else(|diagnostic| {
+                self.diagnostics.borrow_mut().push(diagnostic);
+                Some(Value::Error)
+            })
     }
 
     fn report(&mut self, node: &SyntaxNode, message: String) {

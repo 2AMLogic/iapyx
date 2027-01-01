@@ -1654,17 +1654,9 @@ impl Elaborator<'_> {
     }
 
     /// Check the order of the very declaration that supplied the type.
-    pub(super) fn typedef_type(
-        &mut self,
-        name: &str,
-        (declared, ty): (Loc, TypeId),
-        at: Loc,
-    ) -> TypeId {
+    fn typedef_type(&mut self, name: &str, (declared, ty): (Loc, TypeId), at: Loc) -> TypeId {
         if let Some(message) = param::typedef_order_error(name, declared, at) {
-            self.report(
-                Diagnostic::error(Code::Undeclared, at, message)
-                    .in_section(Section::AggregateTypes),
-            );
+            self.report(param::early_typedef(at, message));
             return self.builder.add_type(Type::ERROR);
         }
         ty
@@ -1855,7 +1847,7 @@ impl Expressions for RangeConstants<'_, '_> {
         self.record(result)
     }
 
-    fn lookup_at(&mut self, name: &str, at: &SyntaxNode) -> Result<Option<Value>, String> {
+    fn lookup_at(&mut self, name: &str, at: &SyntaxNode) -> Option<Value> {
         self.typed(|site| {
             super::plan::lookup_resolved(
                 self.elaborator.hierarchy,
@@ -1864,6 +1856,10 @@ impl Expressions for RangeConstants<'_, '_> {
                 at,
                 site,
             )
+        })
+        .unwrap_or_else(|diagnostic| {
+            self.elaborator.report(diagnostic);
+            Some(Value::Error)
         })
     }
 
