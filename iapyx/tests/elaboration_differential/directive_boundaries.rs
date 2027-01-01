@@ -118,6 +118,8 @@ fn the_next_token_means_the_same_on_either_line() {
     }
     for first in [
         "`default_nettype wire ;",
+        "`default_nettype none\nmodule a; endmodule\n`default_nettype wire ;",
+        "`default_nettype none\nmodule a; endmodule : a\n`default_nettype wire ;",
         "`resetall ;",
         "`default_nettype none `resetall",
     ] {

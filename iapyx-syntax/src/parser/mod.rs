@@ -941,8 +941,15 @@ impl<'s> Parser<'s> {
         if self.is_sv() {
             self.end_label();
         }
-        self.eat(SEMI);
+        self.complete_definition(mark);
+    }
+
+    /// A definition ends at its closing keyword or optional label. Keep a
+    /// trailing semicolon and any directives before it in the enclosing scope
+    /// (IEEE 1800 §22.8, IEEE 1364-2005 §19.2).
+    fn complete_definition(&mut self, mark: Mark) {
         self.complete(mark);
+        self.eat(SEMI);
     }
 
     /// An external design-unit declaration (§A.1.2 of IEEE 1800). Its
@@ -3347,8 +3354,7 @@ impl<'s> Parser<'s> {
         self.udp_table();
         self.complete(body);
         self.expect(KW_endprimitive);
-        self.eat(SEMI);
-        self.complete(mark);
+        self.complete_definition(mark);
     }
 
     /// `output [reg] name` or `input name` of a primitive (§8.1).
@@ -3502,8 +3508,7 @@ impl<'s> Parser<'s> {
         if self.is_sv() {
             self.end_label();
         }
-        self.eat(SEMI);
-        self.complete(mark);
+        self.complete_definition(mark);
     }
 
     /// The `liblist ...` or `use ...` of a configuration rule.

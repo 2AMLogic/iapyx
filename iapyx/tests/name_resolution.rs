@@ -17792,6 +17792,10 @@ fn default_nettype_is_inside_an_element_wherever_the_element_holds_it() {
             "module `top`",
         ),
         (
+            "module top; program p; endprogram\n`default_nettype none ;\nendmodule\n",
+            "module `top`",
+        ),
+        (
             "module top; endmodule\n`default_nettype none\n: top\n",
             "module `top`",
         ),
@@ -17829,6 +17833,7 @@ fn default_nettype_outside_a_design_element_is_in_effect() {
         "module a; endmodule `default_nettype none\n",
         "module a; endmodule\n`default_nettype none\n",
         "module a; endmodule : a `default_nettype none\n",
+        "module a; endmodule : a `default_nettype none ;\n",
         "package pk; endpackage : pk\n`default_nettype none\n",
         "class C;\n`default_nettype none\nendclass\n",
         "function int f(int a);\n`default_nettype none\nreturn a; endfunction\n",
@@ -17837,6 +17842,13 @@ fn default_nettype_outside_a_design_element_is_in_effect() {
     ] {
         one_error(&resolve(&format!("{before}{top}")), &[refused]);
     }
+    let design = resolve(&format!(
+        "`default_nettype none\nmodule a; endmodule\n`default_nettype wire ;\n{top}"
+    ));
+    clean(&design);
+    let x = design.symbols_of(body(&design, "top"))["x"];
+    assert_eq!(design.symbol(x).net_type, Some(NetType::Wire));
+
     for after in [
         "`default_nettype none\n",
         " `default_nettype none",

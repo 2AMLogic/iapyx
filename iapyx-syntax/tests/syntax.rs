@@ -446,6 +446,30 @@ fn the_tree_round_trips_the_source_exactly() {
 }
 
 #[test]
+fn a_trailing_semicolon_is_outside_the_definition() {
+    use Language::{SystemVerilog, Verilog2005};
+
+    for (language, definition) in [
+        (Verilog2005, "module m; endmodule"),
+        (SystemVerilog, "module m; endmodule : m"),
+        (SystemVerilog, "interface i; endinterface"),
+        (SystemVerilog, "program p; endprogram : p"),
+        (
+            Verilog2005,
+            "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive",
+        ),
+        (SystemVerilog, "config cfg; design m; endconfig : cfg"),
+    ] {
+        let source = format!("{definition}\n`default_nettype wire ;");
+        let parsed = language.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("test.sv"));
+        let root = parsed.syntax();
+        assert_eq!(root.children().next().unwrap().text(), definition);
+        assert_eq!(root.text(), source);
+    }
+}
+
+#[test]
 fn the_child_at_an_offset_is_the_one_whose_range_holds_it() {
     let source = "// first\nmodule m #(parameter N = 2) (input [N-1:0] a);\n\
                   wire b = a[0]; assign b = (a);\nendmodule\nmodule n; endmodule\n";
