@@ -113,9 +113,11 @@ In the README's order:
 - **Epic #17, phase 2**: blocked by its phase 1 (#18) and by front-end
   elaboration (#178, #179, #180).
 - **Epics #21 and #25, phase 2**: blocked by the kernel (epic #17).
-- **#647** (the digital side of the mixed-signal boundary): blocked by #18, by
-  epic #17's phase 2 items, and by 2AMLogic/capsaicin#310 and
-  2AMLogic/cosim-bridge#7.
+- **#647** (the digital side of the mixed-signal boundary): blocked by #18 and
+  by the kernel work of epic #17's phase 2 (the intermediate representation,
+  the event queue and the engine). It also waits for `cosim-bridge` to be
+  published on crates.io, which it is not yet: until then the dependency
+  cannot be added.
 
 ## Not planned
 
