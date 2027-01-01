@@ -268,35 +268,32 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   to an `output` or `inout` port are reported, as both references report
   them. Which port a connection reaches, and each of these refusals, are
   read once for elaboration and for name resolution.
-- **Implicit nets.** An identifier nothing declares that is used in a
-  port connection of an instance, in a terminal of a gate or of a
-  user-defined primitive, or on the left of a continuous assignment is
-  declared a scalar net of the `` `default_nettype `` in force where the
-  identifier is written (IEEE 1364-2005 §4.5; IEEE 1800 §6.10); after
-  `` `default_nettype none `` it is one error at the identifier, which
-  names the directive, and no net is declared. In a connection the
-  identifier is the expression itself or an operand within it, of an
-  operator, a concatenation, a replication or a call, or of the index of a
-  select: `leaf u(.p(~x));`, `leaf u(.p({x, y}));`, `and g(y, ~a, b);` and
-  `leaf u(.p(w[i]));` declare `x`, `y`, `a`, `b` and `i`. On the left of a
-  continuous assignment it is the target itself or an operand of the
-  concatenation that is the target, as in `assign {x, y} = 2;`; the index
-  of a select there shall be a constant, which a net is not. Every use of
-  the name in the scope is the one net. A name with a select of its own, a
-  bound of a part-select, the count of a replication, a delay and a
-  hierarchical name declare nothing, and a name nothing declares is an
-  error there as it is on the right of an assignment and in a procedural
-  one. The net is assumed when the identifier "has not been declared
-  previously in the scope" it is used in or in a scope around it, so a
-  declaration of an enclosing scope written after the identifier is
-  another object: a generate block that assigns to `x` above the
-  `wire x;` of its module drives an implicit net of its own, which `g.x`
-  names, and leaves the net of the module undriven. A declaration of the
-  scope itself is read wherever it stands, and a port is a name of its
-  module from the header on, wherever the body declares its direction.
-  The references part on the later declaration and on the index
-  ([one](elaboration-coverage/disagreements/1458-a-later-declaration-around-a-generate-block.md),
-  [two](elaboration-coverage/disagreements/1458-a-name-in-the-index-of-a-select-in-a-connection.md)).
+- **Implicit nets.** An undeclared identifier in a port connection, gate
+  or user-defined primitive terminal, or continuous assignment target can
+  declare a scalar net (IEEE 1364-2005 §4.5, IEEE 1800 §6.10). The net
+  takes the `` `default_nettype `` in force at the identifier. Under
+  `` `default_nettype none `` elaboration reports the directive at that
+  identifier and declares nothing.
+
+  An input expression can declare a net for a bare name or an operand of
+  an operator, concatenation, replication, call or select index. For
+  example, `leaf u(.p(~x));` declares `x` and `leaf v(.p(w[i]));` can
+  declare `i` if `w` is a declared vector. A continuous assignment, output
+  or inout can declare the destination itself or the destinations in a
+  concatenation such as `assign {x, y} = 2;`. A call or replication is
+  invalid as a continuous assignment target. A [driven net select](elaboration-coverage/disagreements/1458-a-name-in-the-index-of-a-select-in-a-connection.md)
+  needs a constant index, so `assign w[i] = 1;` and a gate driving
+  `w[i]` cannot declare `i`. A selected name, a part-select bound or width,
+  a replication count, a delay, a hierarchical name, an assignment value
+  and a procedural assignment also declare nothing.
+
+  A generate block looks up enclosing objects in declaration order.
+  A [later declaration](elaboration-coverage/disagreements/1458-a-later-declaration-around-a-generate-block.md)
+  of `wire x;` in the module leaves `assign x = 1;` in block `g` driving
+  its own implicit `g.x`. In `{x[0], x}` above a later module declaration
+  of `x`, the first use fails because a select needs an existing object.
+  The second can declare a local net. A declaration in the same scope is
+  read wherever it stands, and a module port is visible from the header.
 - **Literals.** An integer literal's bits, width and signedness are read
   from its size, base and digits (IEEE 1364-2005 §2.5): a sized literal is
   extended with zeros, or with `x` or `z` when its leftmost digit is one

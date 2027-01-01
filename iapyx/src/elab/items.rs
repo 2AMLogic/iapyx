@@ -10,7 +10,7 @@ use iapyx_syntax::SyntaxNode;
 use super::array::{self, whole};
 use super::expr::AssignmentKind;
 use super::plan::ArrayElement;
-use super::{Ctx, DefId, Elaborator, PortExpression};
+use super::{Ctx, DefId, Elaborator, ImplicitNets, PortExpression};
 use crate::body_rules::{self, Body};
 use crate::connections::{match_connections, Matched, Reached, Refusal};
 use crate::design::{
@@ -36,7 +36,8 @@ impl Elaborator<'_> {
             else {
                 continue;
             };
-            let lhs = self.assignment_target(ctx, &target, true);
+            let destination = ctx.with_implicit_nets(ImplicitNets::Target);
+            let lhs = self.assignment_target(destination, &target);
             let rhs = match ast::exprs(&pair).next() {
                 Some(value) => {
                     let rhs = self.lower_expr(ctx, &value);
@@ -333,7 +334,12 @@ impl Elaborator<'_> {
         }
         let expr = match written.node() {
             Some(node) => {
-                let expr = self.lvalue(ctx, node, true);
+                let implicit_nets = if driven {
+                    ImplicitNets::Target
+                } else {
+                    ImplicitNets::Input
+                };
+                let expr = self.lower_expr(ctx.with_implicit_nets(implicit_nets), node);
                 if ctx.array_actual {
                     let valid = !self.calls_a_system_task(expr)
                         && self.validate_array_actual(ctx, node, expr);

@@ -148,12 +148,8 @@ pub(crate) struct Ctx {
     array_actual: bool,
     /// Keep the values of the constant select operands of a port connection.
     port_actual: bool,
-    /// Declare an implicit net for an operand that is a simple name nothing
-    /// declares yet: the expression is a connection of an instance or the
-    /// target of a continuous assignment (IEEE 1364-2005 §4.5; IEEE 1800
-    /// §6.10). A constant operand clears it, and so does the index of a
-    /// select outside a connection.
-    implicit_nets: bool,
+    /// Which undeclared names can introduce nets in this expression.
+    implicit_nets: ImplicitNets,
     /// The enclosing subroutine while lowering a declaration initializer.
     initializer: Option<SubroutineId>,
     /// What a hierarchical name of the expression being lowered stands for.
@@ -161,6 +157,18 @@ pub(crate) struct Ctx {
     /// The body whose call restrictions apply here. Detached fork branches
     /// run as processes of their own (IEEE 1800 §13.4.4).
     body: crate::body_rules::Body,
+}
+
+/// Where a bare identifier can declare a net (IEEE 1364-2005 §4.5,
+/// IEEE 1800 §6.10). A constant operand always takes the ordinary rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImplicitNets {
+    None,
+    /// Any value operand of an input connection.
+    Input,
+    /// A continuous assignment or a driven connection can declare the
+    /// destination itself and the destinations in a concatenation.
+    Target,
 }
 
 #[derive(Clone, Copy)]
@@ -1401,7 +1409,7 @@ impl Elaborator<'_> {
                         in_process: false,
                         array_actual: false,
                         port_actual: false,
-                        implicit_nets: false,
+                        implicit_nets: ImplicitNets::None,
                         initializer: None,
                         names: HierarchicalNames::Read,
                         body: crate::body_rules::Body::Process,
@@ -1496,7 +1504,7 @@ impl Elaborator<'_> {
                     in_process: false,
                     array_actual: false,
                     port_actual: false,
-                    implicit_nets: false,
+                    implicit_nets: ImplicitNets::None,
                     initializer: None,
                     names: HierarchicalNames::Read,
                     body: crate::body_rules::Body::Process,
@@ -1913,6 +1921,11 @@ impl Elaborator<'_> {
         }
     }
 
+    /// A generate block sees enclosing objects declared before the use
+    /// (IEEE 1364-2005 §4.5, IEEE 1800 §6.10). Skip a later declaration
+    /// even for a read, select or constant operand, so all uses see the
+    /// same object. The block's own declarations remain in scope throughout.
+    ///
     /// A later variable cannot hide an earlier, enclosing declaration at
     /// the reference position in a procedural scope (IEEE 1800 §6.5). Nor
     /// can a parameter of the subroutine whose body is being read in order
@@ -1923,40 +1936,55 @@ impl Elaborator<'_> {
         ctx: Ctx,
         name: &str,
         loc: Loc,
-    ) -> (Option<LexicalDeclaration>, Option<Loc>) {
+    ) -> (Option<LexicalDeclaration>, Option<ObjectId>) {
         let mut later = None;
         let visible = self.declarations_named(ctx, name).find(|&declaration| {
             let LexicalDeclaration::Object(id) = declaration else {
                 return true;
             };
             let object = self.design().object(id);
-            let later_variable = matches!(object.kind, ObjKind::Var | ObjKind::Net(_));
-            if ctx.in_process
-                && later_variable
-                && object.loc.unit == loc.unit
-                && loc.start < object.loc.start
-            {
-                later.get_or_insert(object.loc);
-                return false;
+            if object.loc.unit != loc.unit || object.loc.start <= loc.start {
+                return true;
             }
-            true
+            let hidden = if ctx.in_process {
+                matches!(object.kind, ObjKind::Var | ObjKind::Net(_))
+            } else {
+                object.scope != ctx.scope
+            };
+            if hidden {
+                later.get_or_insert(id);
+            }
+            !hidden
         });
         (visible, later)
     }
 
-    fn expression_object(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
+    fn expression_object(
+        &mut self,
+        ctx: Ctx,
+        name: &str,
+        loc: Loc,
+        implicit: bool,
+    ) -> Option<ObjectId> {
         let (visible, later) = self.visible_declaration(ctx, name, loc);
         if let Some(declaration) = visible {
             return self.referenced_object(declaration, name, loc);
         }
-        if let Some(declaration) = later {
+        if implicit {
+            return self.implicit_net(ctx, name, loc);
+        }
+        if let Some(id) = later {
+            // A specparam has its own declaration-order diagnostic.
+            if !self.check_reference_order(id, loc) {
+                return None;
+            }
             self.report(
                 Diagnostic::error(
                     Code::Undeclared,
                     loc,
                     format!("`{name}` is used before its declaration"),
                 )
-                .with_note(declaration, "declared here"),
+                .with_note(self.design().object(id).loc, "declared here"),
             );
         } else if self.is_module_scope(ctx, name) {
             self.error(
@@ -2061,37 +2089,11 @@ impl Elaborator<'_> {
         );
     }
 
-    /// Whether a simple name written at `loc` stands for an implicit net:
-    /// it is an operand of a connection of an instance or of the target of
-    /// a continuous assignment, and nothing has declared it "previously in
-    /// the scope" it stands in "or in any scope whose declarations can be
-    /// directly referenced from" that scope (IEEE 1364-2005 §4.5; IEEE 1800
-    /// §6.10). A declaration of an enclosing scope written after the name
-    /// is therefore another object, and the name takes a net of its own
-    /// scope. A declaration of the scope itself is read wherever it stands,
-    /// and so is a name that is no object; a port of a header of names
-    /// stands where the header lists it.
-    pub(super) fn names_implicit_net(&self, ctx: Ctx, name: &str, loc: Loc) -> bool {
-        ctx.implicit_nets
-            && !ctx.in_process
-            && !self
-                .declarations_named(ctx, name)
-                .any(|declaration| match declaration {
-                    LexicalDeclaration::Object(id) => {
-                        let object = self.design().object(id);
-                        object.scope == ctx.scope
-                            || object.loc.unit != loc.unit
-                            || object.loc.start < loc.start
-                    }
-                    LexicalDeclaration::NonValue(_) => true,
-                })
-    }
-
     /// The object an undeclared name stands for in a port connection or
     /// on the left of a continuous assignment: an implicit net (IEEE
     /// 1364-2005 §4.5; IEEE 1800 §6.10), of the default net type in force
     /// where the name is written.
-    pub(super) fn implicit_net(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
+    fn implicit_net(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
         let Some(net) = self.default_nettype_at(loc.start) else {
             self.error(
                 Code::Undeclared,
@@ -2121,48 +2123,53 @@ impl Elaborator<'_> {
         self.builder.add_type(Type::of(element))
     }
 
-    /// The expression on the left of an assignment or in a port
-    /// connection. Where `implicit` says so, a simple name nothing declares
-    /// is an implicit net ([`Self::names_implicit_net`]): the expression
-    /// itself, or an operand of an operator, a concatenation, a replication
-    /// or a call within it, and in a connection the index of a select. The
-    /// name of a system task or function is a call, a name with a select is
-    /// a select of an object that has to be declared, and a constant
-    /// operand, a bound of a part-select or the count of a replication, is
-    /// read as anywhere else.
-    pub(crate) fn lvalue(&mut self, ctx: Ctx, node: &SyntaxNode, implicit: bool) -> ExprId {
-        let ctx = Ctx {
-            implicit_nets: implicit,
-            ..ctx
-        };
-        self.lower_expr(ctx, node)
-    }
-
-    pub(crate) fn assignment_target(
-        &mut self,
-        ctx: Ctx,
-        node: &SyntaxNode,
-        implicit: bool,
-    ) -> ExprId {
-        let expr = self.lvalue(ctx, node, implicit);
+    pub(crate) fn assignment_target(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        // SystemVerilog diagnoses a write to a call result at the start
+        // of the target, including a call nested in a concatenation.
+        let loc = self.loc(node);
+        if ctx.implicit_nets == ImplicitNets::Target
+            && self.hierarchy.files[self.unit as usize]
+                .parse
+                .diagnostics()
+                .iter()
+                .any(|diagnostic| {
+                    diagnostic.severity == iapyx_syntax::Severity::Error
+                        && diagnostic.range.start == node.text_range().start
+                })
+        {
+            return self.unread_expr(loc);
+        }
+        let expr = self.lower_expr(ctx, node);
         self.check_writable_target(expr);
-        self.check_target_selects(expr);
+        self.check_select_dimensions(expr);
         self.check_concatenation_target(ctx, expr);
+        // The parser also reads value expressions such as a replication
+        // here. Check the whole target even when every operand resolved.
+        if ctx.implicit_nets == ImplicitNets::Target
+            && !self.is_lvalue(expr)
+            && !self.reported_in_apart_from_selects(loc)
+        {
+            self.error(
+                Code::Assignment,
+                loc,
+                "a continuous assignment requires an lvalue".to_owned(),
+            );
+        }
         expr
     }
 
-    /// Refuses a destination that applies more selects than its object has
+    /// Refuses an expression that applies more selects than its object has
     /// dimensions for (IEEE 1800-2017 §11.5.1): each index consumes one, an
     /// unpacked one first and a packed one next, then the bits of an integer
     /// atom (§7.4.1), or the byte of a `string` (§6.16) and then the bits of
-    /// that byte, and the select past the last names nothing to write. A hierarchical name is checked where
+    /// that byte. A hierarchical name is checked where
     /// it resolves, and unread types already have a diagnostic.
-    fn check_target_selects(&mut self, expr: ExprId) {
+    fn check_select_dimensions(&mut self, expr: ExprId) {
         match &self.design().expr(expr).kind {
             ExprKind::Concat(parts) => {
                 let parts = parts.to_vec();
                 for part in parts {
-                    self.check_target_selects(part);
+                    self.check_select_dimensions(part);
                 }
             }
             ExprKind::Select { base, .. } => {

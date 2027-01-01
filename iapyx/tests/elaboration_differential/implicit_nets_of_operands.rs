@@ -8,12 +8,13 @@ use iapyx::design::NetType;
 
 const LANGUAGES: [Language; 2] = [Language::Verilog2005, Language::SystemVerilog];
 
-/// A module `top` around `body`, beside a `leaf` with a one-bit and a
-/// `pair` with a two-bit input, under `directive`.
+/// A module `top` around `body`, with one- and two-bit input modules
+/// and a one-bit output module, under `directive`.
 fn program(directive: &str, body: &str) -> String {
     format!(
         "{directive}module leaf(input wire p); endmodule\n\
          module pair(input wire [1:0] p); endmodule\n\
+         module outl(output wire p); endmodule\n\
          module top; {body} endmodule\n"
     )
 }
@@ -278,7 +279,7 @@ fn a_later_declaration_around_a_generate_block_leaves_its_name_to_an_implicit_ne
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// A name in the index of a select in a port connection is an identifier
+/// A name in the index of a select in an input connection is an identifier
 /// "used in ... the port connection list" (IEEE 1800-2017 §6.10; IEEE
 /// 1364-2005 §4.5), and nothing declaring it, an implicit scalar net is
 /// assumed for it. Verilator 5.054 reads it so; Icarus Verilog 13.0
@@ -338,4 +339,86 @@ fn a_name_in_the_index_of_a_select_in_a_connection_is_an_implicit_net_as_verilat
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Cases that iapyx and Icarus both refuse. Check Verilator's verdict
+/// independently, including any diagnostic that explains the difference.
+fn refused(tag: &str, bodies: &[&str], verilator_accepts: bool, diagnostic: Option<&str>) {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", tag);
+    for (index, body) in bodies.iter().enumerate() {
+        let source = program("", body);
+        let path = written(&work, &format!("case{index}"), &source);
+        for language in LANGUAGES {
+            let found = elaborated(&source, language);
+            assert!(found.has_errors(), "{language:?}: iapyx accepted {body}");
+            for (simulator, _, version) in &references {
+                let flags = reference_flags(simulator, language);
+                let model = work.path().join("case.vvp");
+                let (accepted, printed) = reference_stderr(simulator, &flags, &path, &model);
+                let expected = *simulator == "verilator" && verilator_accepts;
+                assert!(
+                    accepted == expected
+                        && (*simulator == "iverilog"
+                            || diagnostic.is_none_or(|text| printed.contains(text))),
+                    "{language:?}: {body}: {simulator} {version} accepted {accepted}: {printed}"
+                );
+            }
+        }
+    }
+}
+
+/// The first reference cannot declare a net. Icarus rejects that use
+/// before the enclosing declaration and Verilator binds it to that
+/// declaration (IEEE 1364-2005 §4.5, IEEE 1800 §6.10).
+#[test]
+fn a_select_a_constant_or_a_read_cannot_use_a_later_enclosing_declaration() {
+    refused(
+        "before-enclosing-declaration",
+        &[
+            "if (1) begin : g leaf u(.p(x[0])); end wire [1:0] x;",
+            "if (1) begin : g pair u(.p({x[0], x})); end wire [1:0] x;",
+            "if (1) begin : g pair u(.p({x, x[0]})); end wire [1:0] x;",
+            "if (1) begin : g leaf v(.p(x[0])); leaf u(.p(x)); end wire [1:0] x;",
+            "if (1) begin : g assign {x[0], x} = 1; end wire [1:0] x;",
+            "if (1) begin : g pair u(.p({N{N}})); end localparam N = 2;",
+            "if (1) begin : g pair u(.p({N, {N{1'b1}}})); end localparam N = 1;",
+            "wire [1:0] w; if (1) begin : g pair u(.p({w[N:0], N})); end localparam N = 0;",
+            "wire y; if (1) begin : g assign y = x; leaf u(.p(x)); end wire x;",
+        ],
+        true,
+        None,
+    );
+}
+
+/// A driven net select needs a constant index (IEEE 1364-2005 §6.1,
+/// IEEE 1800 A.8.5). Verilator declares a scalar net for the index.
+#[test]
+fn a_driven_select_cannot_declare_its_index_as_icarus_reports() {
+    refused(
+        "implicit-net-driven-index",
+        &[
+            "wire [3:0] w; assign w[i] = 1;",
+            "wire [3:0] w; outl u(.p(w[i]));",
+            "wire [3:0] w; wire a, b; and g(w[i], a, b);",
+        ],
+        true,
+        Some("creating implicitly: 'i'"),
+    );
+}
+
+/// A replication or call cannot serve as a net lvalue (IEEE 1800 A.8.5).
+#[test]
+fn both_references_refuse_a_replication_or_call_as_a_continuous_assignment_target() {
+    refused(
+        "implicit-net-invalid-target",
+        &[
+            "assign {2{x}} = 3;",
+            "wire x; assign {2{x}} = 3;",
+            "function f(input i); f = i; endfunction assign f(x) = 1;",
+            "wire x; function f(input i); f = i; endfunction assign f(x) = 1;",
+        ],
+        false,
+        Some("syntax error"),
+    );
 }

@@ -45,7 +45,7 @@ table, under a heading that names the row: `What is not elaborated` and
 | Packed and unpacked array dimensions | IEEE 1364-2005 clause 3; IEEE 1800 §6.7 | done |
 | Dynamic arrays, queues and associative arrays | IEEE 1800 §6.7 | not started |
 | Structures, unions, enumerations, typedefs, and the `const`, `rand` and lifetime qualifiers | IEEE 1800 clause 6 | partial |
-| Implicit nets and `default_nettype` | IEEE 1364-2005 clause 3; IEEE 1800 §6.10 | done |
+| Implicit nets and `default_nettype` | IEEE 1364-2005 §4.5, IEEE 1800 §6.10 | done |
 | Modules, instances and the top-level modules | IEEE 1364-2005 §12.1; IEEE 1800 clause 23 | done |
 | Instance arrays of modules, gates and user-defined primitives | IEEE 1364-2005 clauses 7, 8, §12.1; IEEE 1800 clauses 23, 28, 29 | partial |
 | Port declarations and connections | IEEE 1364-2005 §12.3; IEEE 1800 clause 23 | partial |
@@ -413,11 +413,17 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::every_use_of_an_implicit_net_names_the_one_net_of_the_default_type`
 - `tests/elaboration.rs::implicit_nets_are_declared_for_operands_and_not_for_selects_or_constants`
 - `tests/elaboration.rs::a_later_declaration_of_an_enclosing_scope_leaves_the_name_to_an_implicit_net`
+- `tests/elaboration.rs::an_earlier_use_cannot_bind_to_a_later_enclosing_declaration`
+- `tests/elaboration.rs::a_driven_select_declares_no_net_for_its_index`
+- `tests/elaboration.rs::invalid_continuous_assignment_targets_declare_no_nets`
 - `tests/elaboration.rs::default_nettype_none_refuses_each_operand_at_its_name_and_declares_nothing`
 - `tests/elaboration.rs::an_undeclared_name_outside_a_connection_or_a_whole_target_declares_no_net`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::an_operand_of_a_connection_or_of_a_driven_concatenation_is_an_implicit_net_as_the_references_read_it`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::a_later_declaration_around_a_generate_block_leaves_its_name_to_an_implicit_net_as_icarus_reads_it`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::a_name_in_the_index_of_a_select_in_a_connection_is_an_implicit_net_as_verilator_reads_it`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_select_a_constant_or_a_read_cannot_use_a_later_enclosing_declaration`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_driven_select_cannot_declare_its_index_as_icarus_reports`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::both_references_refuse_a_replication_or_call_as_a_continuous_assignment_target`
 
 ### Modules, instances and the top-level modules
 

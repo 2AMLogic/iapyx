@@ -3238,6 +3238,167 @@ fn a_later_declaration_of_an_enclosing_scope_leaves_the_name_to_an_implicit_net(
     }
 }
 
+/// Every use in the block sees the same enclosing declarations. A select,
+/// a constant operand or a read cannot introduce a net and cannot borrow
+/// the name from a later declaration either (IEEE 1800 §6.10).
+#[test]
+fn an_earlier_use_cannot_bind_to_a_later_enclosing_declaration() {
+    // Mark the failing use. With the bare name first, it introduces a
+    // scalar net that has no bit to select and cannot supply a count.
+    let vector = "wire [1:0] x;";
+    for (marked, declaration, code) in [
+        ("pair u(.p({@x[0], x}));", vector, Code::Undeclared),
+        (
+            "leaf v(.p(@x[0])); leaf u(.p(x));",
+            vector,
+            Code::Undeclared,
+        ),
+        ("assign {@x[0], x} = 1;", vector, Code::Undeclared),
+        (
+            "pair u(.p({@N{N}}));",
+            "localparam N = 2;",
+            Code::Undeclared,
+        ),
+        (
+            "pair u(.p({w[@N:0], N}));",
+            "localparam N = 0;",
+            Code::Undeclared,
+        ),
+        ("assign y = @x; leaf u(.p(x));", "wire x;", Code::Undeclared),
+        ("pair u(.p({x, @x[0]}));", vector, Code::Assignment),
+        (
+            "pair u(.p({N, {@N{1'b1}}}));",
+            "localparam N = 1;",
+            Code::Range,
+        ),
+    ] {
+        let text = implicit_net_program(
+            "",
+            &format!("wire [1:0] w; wire y; if (1) begin : g {marked} end {declaration}"),
+        );
+        let start = text.find('@').unwrap();
+        let text = text.replace('@', "");
+        let name = &text[start..start + 1];
+        for (language, found) in both_languages(&text) {
+            let [error] = &found.diagnostics[..] else {
+                panic!("{language}: {marked}: {}", found.render());
+            };
+            assert_eq!(error.code, code, "{language}: {marked}");
+            assert_eq!(
+                error.loc.unwrap().start as usize,
+                start,
+                "{language}: {marked}"
+            );
+            let local = object(&found, &format!("top.g.{name}"));
+            let outer = object(&found, &format!("top.{name}"));
+            assert!(found.design.object(local).implicit);
+            let refs = |id| {
+                found
+                    .design
+                    .exprs()
+                    .iter()
+                    .filter(|expr| expr.kind == Ref(id))
+                    .count()
+            };
+            assert_eq!(refs(outer), 0, "{language}: {marked}");
+            let uses = if code == Code::Undeclared { 1 } else { 2 };
+            assert_eq!(refs(local), uses, "{language}: {marked}");
+        }
+    }
+
+    // A constant type query can use the new net even though its value
+    // cannot be a replication count (IEEE 1800 §20.6.2).
+    let found = systemverilog(&implicit_net_program(
+        "",
+        "pair u(.p({x, {$bits(x){1'b0}}}));",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+
+    // A later declaration in the middle scope cannot hide an earlier
+    // visible one. Both names must resolve to the module's vector.
+    let text = implicit_net_program(
+        "",
+        concat!(
+            "wire [1:0] x; if (1) begin : g ",
+            "if (1) begin : h pair u(.p({x[0], x})); end wire [1:0] x; end"
+        ),
+    );
+    for (language, found) in both_languages(&text) {
+        assert!(
+            found.diagnostics.is_empty(),
+            "{language}: {}",
+            found.render()
+        );
+        let outer = object(&found, "top.x");
+        let port = &found
+            .design
+            .instance(instance(&found, "top.g.h.u"))
+            .connections[0];
+        assert_eq!(
+            operands(&found, port.expr.unwrap()),
+            [outer, outer],
+            "{language}"
+        );
+        assert_eq!(found.design.find("top.g.h.x"), None);
+    }
+}
+
+/// Only an input connection can infer a net for a select index
+/// (IEEE 1364-2005 §6.1, IEEE 1800 A.8.5).
+#[test]
+fn a_driven_select_declares_no_net_for_its_index() {
+    for body in [
+        "assign w[i] = 1;",
+        "outl u(.p(w[i]));",
+        "and g(w[i], a, b);",
+        "outl u(.p(w[i +: 1]));",
+    ] {
+        let text = format!(
+            "module outl(output wire p); endmodule\n\
+             module top; wire [3:0] w; wire a, b; {body} endmodule\n"
+        );
+        for (language, found) in both_languages(&text) {
+            let [error] = &found.diagnostics[..] else {
+                panic!("{language}: {body}: {}", found.render());
+            };
+            assert_eq!(error.message, "nothing declares `i`", "{language}: {body}");
+            assert_eq!(
+                error.loc.unwrap().start as usize,
+                text.find("[i").unwrap() + 1
+            );
+            assert_eq!(found.design.find("top.i"), None);
+        }
+    }
+}
+
+/// A call and a replication are values, even when written where a
+/// continuous assignment needs a target (IEEE 1800 A.8.5).
+#[test]
+fn invalid_continuous_assignment_targets_declare_no_nets() {
+    for target in ["{2{x}}", "f(x)", "{y, {2{x}}}", "{y, f(x)}", "{y, ~x}"] {
+        for declaration in ["", "wire x;"] {
+            let text = format!(
+                "module top; wire y; {declaration} function f(input i); f = i; endfunction \
+                 assign {target} = 1; endmodule\n"
+            );
+            for (language, found) in both_languages(&text) {
+                assert!(found.has_errors(), "{language}: {text}");
+                assert_eq!(
+                    problems(&found, Severity::Error).len(),
+                    1,
+                    "{language}: {text}: {}",
+                    found.render()
+                );
+                assert_eq!(
+                    found.design.find("top.x").is_some(),
+                    !declaration.is_empty(),
+                    "{language}: {text}"
+                );
+            }
+        }
+    }
+}
+
 /// Under `` `default_nettype none `` an undeclared operand is one error at
 /// the name, which says what forbids the net, and no net is declared for it
 /// (IEEE 1364-2005 §19.2; IEEE 1800 §22.8).

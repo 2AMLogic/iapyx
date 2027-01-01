@@ -22,7 +22,7 @@ use super::stmt::{
     foreach_dimensions, foreach_no_dimension, foreach_past_dimensions, EventOperand,
 };
 use super::subroutine::{CallSite, HeldCall};
-use super::{plan, Ctx, Elaborator, LexicalDeclaration, NonValueName};
+use super::{plan, Ctx, Elaborator, ImplicitNets, LexicalDeclaration, NonValueName};
 use crate::design::{
     path_segments, CastTarget, ClockingDirection, ClockingId, ClockingVar, Code, DefKind, Design,
     Diagnostic, Edge, Element, ExprId, ExprKind, Found, InstanceId, Loc, LoopDimension,
@@ -53,15 +53,14 @@ impl Ctx {
     /// The operand of a part-select or of a replication that shall be a
     /// constant expression, which an implicit net is not.
     pub(super) fn constant_operand(self) -> Ctx {
-        self.declaring_nothing()
+        self.with_implicit_nets(ImplicitNets::None)
             .with_names(HierarchicalNames::Refused(Code::Range))
     }
 
-    /// The same place, where a name nothing declares is an error and no
-    /// implicit net (IEEE 1800 §6.10).
-    pub(super) fn declaring_nothing(self) -> Ctx {
+    /// The implicit net rule for this operand (IEEE 1800 §6.10).
+    pub(super) fn with_implicit_nets(self, implicit_nets: ImplicitNets) -> Ctx {
         Ctx {
-            implicit_nets: false,
+            implicit_nets,
             ..self
         }
     }

@@ -1070,7 +1070,7 @@ impl Elaborator<'_> {
         // around included, and a genvar are no block or task.
         let variable = match declaration {
             Some(super::LexicalDeclaration::Object(id)) => Some(self.design().object(id).loc),
-            None => later,
+            None => later.map(|id| self.design().object(id).loc),
             Some(super::LexicalDeclaration::NonValue(super::NonValueName::Genvar)) => {
                 self.error(
                     Code::Undeclared,
@@ -1730,7 +1730,7 @@ impl Elaborator<'_> {
     /// The left side of an assignment.
     fn lvalue_of(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
         match self.lvalue_node(node) {
-            Some(target) => self.assignment_target(ctx, &target, false),
+            Some(target) => self.assignment_target(ctx, &target),
             None => self.unread_expr(self.loc(node)),
         }
     }
@@ -1738,7 +1738,7 @@ impl Elaborator<'_> {
     /// The left side of an assignment, read for its value.
     fn lvalue_value(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
         match self.lvalue_node(node) {
-            Some(target) => self.lvalue(ctx, &target, false),
+            Some(target) => self.lower_expr(ctx, &target),
             None => self.unread_expr(self.loc(node)),
         }
     }

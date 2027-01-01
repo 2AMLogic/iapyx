@@ -12,7 +12,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use super::hierarchical::{Check, HierarchicalNames, Typed};
 use super::subroutine::CallSite;
-use super::{plan, Ctx, Elaborator};
+use super::{plan, Ctx, Elaborator, ImplicitNets};
 use crate::design::{
     BinaryOp, Callee, CastForm, CastTarget, Code, Const, Diagnostic, Element, Expr, ExprId,
     ExprKind, Loc, ObjKind, ObjectId, Section, Select, Severity, SubroutineId, SubroutineKind,
@@ -44,6 +44,15 @@ impl Elaborator<'_> {
         if node.contains_error_node() {
             return self.unread_expr(loc);
         }
+        // Only a concatenation contains further lvalues (IEEE 1800 A.8.5).
+        // An invalid target such as f(x) or {2{x}} must not declare x.
+        let ctx = if ctx.implicit_nets == ImplicitNets::Target
+            && !matches!(node.kind(), EXPR | CONCAT | PATH_EXPR)
+        {
+            ctx.with_implicit_nets(ImplicitNets::None)
+        } else {
+            ctx
+        };
         match node.kind() {
             EXPR => {
                 let Some(inner) = node
@@ -432,10 +441,9 @@ impl Elaborator<'_> {
         let loc = self.loc(node);
         let replication = ast::Replication::from_syntax(node.clone());
         let (count, operand) = match (replication.count(), replication.operand()) {
-            (Some(count), Some(operand)) => (
-                self.select_or_count_operand(ctx.constant_operand(), &count),
-                operand,
-            ),
+            (Some(count), Some(operand)) => {
+                (self.select_or_count_operand(ctx, &count, true), operand)
+            }
             _ => {
                 self.unsupported(Section::Expressions, loc, "a replication");
                 return self.unread_expr(loc);
@@ -478,19 +486,22 @@ impl Elaborator<'_> {
             self.unsupported(Section::Expressions, loc, "an empty name");
             return self.unread_expr(loc);
         };
-        let object = if simple_name(node).is_some() && self.names_implicit_net(ctx, name, loc) {
-            self.implicit_net(ctx, name, loc)
-        } else {
-            self.expression_object(ctx, name, loc)
-        };
-        let Some(object) = object else {
+        let selected = path.selects().next().is_some();
+        let implicit = ctx.implicit_nets != ImplicitNets::None && !selected;
+        let Some(object) = self.expression_object(ctx, name, loc, implicit) else {
             return self.unread_expr(loc);
         };
         let base = self.builder.add_expr(Expr {
             kind: ExprKind::Ref(object),
             loc,
         });
-        self.selects(ctx, node.child_nodes(SELECT), base, loc)
+        let expr = self.selects(ctx, node.child_nodes(SELECT), base, loc);
+        // A preceding operand may just have declared a scalar, as in
+        // {x, x[0]}. Arrays check their selects before splitting the input.
+        if selected && ctx.implicit_nets == ImplicitNets::Input && !ctx.array_actual {
+            self.check_select_dimensions(expr);
+        }
+        expr
     }
 
     /// The `[ ... ]` after a name, a concatenation or a replication, each a
@@ -581,7 +592,12 @@ impl Elaborator<'_> {
     /// Array splitting needs the integer value in the enclosing instance.
     /// Evaluate the syntax while its scope and Verilog operand types are
     /// available, without replacing the expression in a whole connection.
-    fn select_or_count_operand(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+    fn select_or_count_operand(&mut self, ctx: Ctx, node: &SyntaxNode, constant: bool) -> ExprId {
+        let ctx = if constant {
+            ctx.constant_operand()
+        } else {
+            ctx
+        };
         let expr = self.lower_expr(ctx, node);
         if (ctx.array_actual || ctx.port_actual)
             && !matches!(
@@ -590,11 +606,22 @@ impl Elaborator<'_> {
             )
         {
             let value = self.with_array_operand_site(ctx, |site| {
-                plan::expression_resolved(self.hierarchy, ctx.plan_scope, node, site)
-                    .value
-                    .to_i128()
+                plan::expression_resolved(self.hierarchy, ctx.plan_scope, node, site).value
             });
-            if let Some(value) = value {
+            // A preceding operand can introduce a net. Use the evaluator
+            // to distinguish a constant use such as $bits(x) from a read
+            // of the net's value (IEEE 1800 §11.2.1).
+            if constant
+                && matches!(value, plan::Value::Error)
+                && !self.reported_in_apart_from_selects(self.loc(node))
+            {
+                self.error(
+                    Code::Range,
+                    self.loc(node),
+                    "a constant expression is required here".to_owned(),
+                );
+            }
+            if let Some(value) = value.to_i128() {
                 if ctx.array_actual {
                     self.array_constants.insert(expr, value);
                 }
@@ -611,16 +638,12 @@ impl Elaborator<'_> {
     /// specparam can supply a constant part-select operand or width, or the
     /// index or base (IEEE 1800 §11.5.1 and A.8.4).
     fn select(&mut self, ctx: Ctx, node: &SyntaxNode, base: ExprId) -> Option<Select> {
-        // A name in the index of a select in a connection is an identifier
-        // "used in" that connection (IEEE 1800 §6.10) and declares an
-        // implicit net as any operand of it does. On the left of a
-        // continuous assignment the index is no net the assignment drives:
-        // it shall be a constant expression (IEEE 1364-2005 §6.1; IEEE 1800
-        // A.8.5), which an implicit net is not, and the name stays an error.
-        let ctx = if ctx.port_actual {
-            ctx
+        // An input can read a net as an index. A driven net select needs
+        // a constant index (IEEE 1364-2005 §6.1, IEEE 1800 A.8.5).
+        let ctx = if ctx.implicit_nets == ImplicitNets::Target {
+            ctx.with_implicit_nets(ImplicitNets::None)
         } else {
-            ctx.declaring_nothing()
+            ctx
         };
         let written: Vec<SyntaxNode> = ast::exprs(node).collect();
         let token = node
@@ -637,11 +660,6 @@ impl Elaborator<'_> {
             .into_iter()
             .enumerate()
             .map(|(position, bound)| {
-                let ctx = if position >= constants_from {
-                    ctx.constant_operand()
-                } else {
-                    ctx
-                };
                 // A directly written wide position keeps all its bits, as the
                 // constant evaluator reads it. A key of an associative array
                 // is a value and takes the ordinary rule.
@@ -650,7 +668,7 @@ impl Elaborator<'_> {
                         let loc = self.loc(&bound);
                         self.index_expr(value, loc)
                     }
-                    _ => self.select_or_count_operand(ctx, &bound),
+                    _ => self.select_or_count_operand(ctx, &bound, position >= constants_from),
                 };
                 (bound, operand)
             })
@@ -1097,7 +1115,7 @@ impl Elaborator<'_> {
                     && !self.loop_variables.contains(&id)
                     && !self.const_ref_formals.contains(&id) =>
             {
-                self.check_target_selects(destination);
+                self.check_select_dimensions(destination);
                 return;
             }
             _ => {}
