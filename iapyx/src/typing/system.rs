@@ -1138,19 +1138,19 @@ impl Evaluator<'_> {
         if !want {
             return Evaluated::new(DataType::String, None);
         }
-        let time_scale = self.time_scale();
         let scope = self.scope.scope_name();
-        let formatted = format::sformat(
-            &arguments,
-            &format::Context {
-                base: format::Base::Decimal,
-                scope: scope.as_deref(),
-                library: None,
-                time_unit: time_scale.unit.exponent() as i8,
-                time_precision: time_scale.precision.exponent() as i8,
-                time_format: None,
-            },
-        );
+        let context = format::Context {
+            scope: scope.as_deref(),
+            ..format::Context::default()
+        };
+        let time_scale = || {
+            let scale = self.time_scale();
+            (
+                scale.unit.exponent() as i8,
+                scale.precision.exponent() as i8,
+            )
+        };
+        let formatted = format::sformat_with_time_scale(&arguments, &context, Some(&time_scale));
         let mut rendered = true;
         for diagnostic in &formatted.diagnostics {
             // Every problem is named, so that a new one has to be placed.

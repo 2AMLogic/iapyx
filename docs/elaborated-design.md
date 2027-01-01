@@ -1277,7 +1277,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   a syntax error. An `iff` belongs to the form in parentheses, an
   unparenthesized `@` takes none, and the `edge [01]` of a timing check
   (A.7.5.3) is no form of an event control (A.6.5): each is a syntax
-  error of the parser, which read the last one before. With the pinned
+  error of the parser, which read the last one before. A list of events,
+  `@a or b` or `@a, b`, takes parentheses too (A.6.5), and is a syntax
+  error without them. With the pinned
   references, both read `edge` as IEEE 1800 alike; Verilator 5.054 reads
   `iff` and Icarus Verilog 13.0 refuses every `iff` with a syntax error,
   and read as 1364-2005 Icarus Verilog 13.0 refuses `edge` where Verilator

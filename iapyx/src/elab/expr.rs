@@ -212,19 +212,16 @@ impl Elaborator<'_> {
     /// What a cast converts to, in the scope the cast stands in. `None`
     /// where the reading reported why there is none.
     fn cast_target(&mut self, ctx: Ctx, cast: &ast::CastExpr, loc: Loc) -> Option<CastTarget> {
-        let site = plan::Site {
-            reference: Some(loc),
-            in_specparam: true,
-            declaration: &|name| self.procedural_declaration(ctx, name, loc),
-        };
         let lowered = self.lowered();
-        let read = plan::query_expression_resolved(
-            self.hierarchy,
-            ctx.plan_scope,
-            site,
-            lowered,
-            |evaluator| evaluator.written_cast(cast).ok(),
-        );
+        let read = self.with_procedural_site(ctx, loc, |site| {
+            plan::query_expression_resolved(
+                self.hierarchy,
+                ctx.plan_scope,
+                site,
+                lowered,
+                |evaluator| evaluator.written_cast(cast).ok(),
+            )
+        });
         let written = match read {
             Ok(written) => written?,
             Err(problems) => {
@@ -629,7 +626,16 @@ impl Elaborator<'_> {
                 } else {
                     ctx
                 };
-                let operand = self.select_or_count_operand(ctx, &bound);
+                // A directly written wide position keeps all its bits, as the
+                // constant evaluator reads it. A key of an associative array
+                // is a value and takes the ordinary rule.
+                let operand = match literal::decimal_index(&bound) {
+                    Some(value) if !self.keyed_by_value(base) => {
+                        let loc = self.loc(&bound);
+                        self.index_expr(value, loc)
+                    }
+                    _ => self.select_or_count_operand(ctx, &bound),
+                };
                 (bound, operand)
             })
             .collect();
@@ -669,6 +675,16 @@ impl Elaborator<'_> {
                 None
             }
         }
+    }
+
+    /// Whether a select of `base` looks a key up in an associative array
+    /// rather than naming a position.
+    fn keyed_by_value(&self, base: ExprId) -> bool {
+        matches!(
+            self.stored_type(base),
+            Some(DataType::Array(array))
+                if matches!(array.dims.first(), Some(ArrayDimension::Associative(_)))
+        )
     }
 
     /// Refuses a part select whose bounds run against the direction of the
@@ -730,17 +746,9 @@ impl Elaborator<'_> {
             return Some(value);
         }
         let loc = self.loc(node);
-        plan::expression_resolved(
-            self.hierarchy,
-            ctx.plan_scope,
-            node,
-            None,
-            plan::Site {
-                reference: Some(loc),
-                in_specparam: true,
-                declaration: &|name| self.procedural_declaration(ctx, name, loc),
-            },
-        )
+        self.with_procedural_site(ctx, loc, |site| {
+            plan::expression_resolved(self.hierarchy, ctx.plan_scope, node, None, site)
+        })
         .value
         .to_i128()
     }
@@ -1425,24 +1433,21 @@ impl Elaborator<'_> {
             );
             return;
         }
-        let site = plan::Site {
-            reference: Some(loc),
-            in_specparam: true,
-            declaration: &|name| self.procedural_declaration(ctx, name, loc),
-        };
         let lowered = self.lowered();
         let mut depth_limited = false;
-        let queried = plan::query_expression_resolved(
-            self.hierarchy,
-            ctx.plan_scope,
-            site,
-            lowered,
-            |evaluator| {
-                let ty = evaluator.type_of(value);
-                depth_limited = evaluator.depth_limited();
-                ty
-            },
-        );
+        let queried = self.with_procedural_site(ctx, loc, |site| {
+            plan::query_expression_resolved(
+                self.hierarchy,
+                ctx.plan_scope,
+                site,
+                lowered,
+                |evaluator| {
+                    let ty = evaluator.type_of(value);
+                    depth_limited = evaluator.depth_limited();
+                    ty
+                },
+            )
+        });
         // Lowering reads a long chain of operators iteratively (§11.3.2),
         // and the evaluator stops at its depth limit. The operands of a
         // net's value are then typed one by one, so that the limit alone
@@ -1576,21 +1581,18 @@ impl Elaborator<'_> {
             pending[from..].reverse();
         }
         let locs: Vec<Loc> = operands.iter().map(|(node, _)| self.loc(node)).collect();
-        let site = plan::Site {
-            reference: Some(loc),
-            in_specparam: true,
-            declaration: &|name| self.procedural_declaration(ctx, name, loc),
-        };
         let mut types = Vec::new();
-        let queried = plan::query_expression_resolved(
-            self.hierarchy,
-            ctx.plan_scope,
-            site,
-            self.lowered(),
-            |evaluator| {
-                types.extend(operands.iter().map(|(node, _)| evaluator.type_of(node)));
-            },
-        );
+        let queried = self.with_procedural_site(ctx, loc, |site| {
+            plan::query_expression_resolved(
+                self.hierarchy,
+                ctx.plan_scope,
+                site,
+                self.lowered(),
+                |evaluator| {
+                    types.extend(operands.iter().map(|(node, _)| evaluator.type_of(node)));
+                },
+            )
+        });
         if let Err(found) = &queried {
             self.report_in_value(loc, found);
         }
@@ -1625,19 +1627,20 @@ impl Elaborator<'_> {
     }
 
     /// The target type used for assignment compatibility. A concatenation of
-    /// integral operands is packed, and a string operand makes it a string
-    /// (IEEE 1800 §6.16, §11.4.12). A hierarchical operand can decide which
-    /// rule applies only after its name resolves.
+    /// integral operands is packed, one of string operands is a string, and
+    /// one of both asks of a value what each asks (IEEE 1800 §6.16, §11.4.12).
+    /// A hierarchical operand can decide which rule applies only after its
+    /// name resolves.
     pub(super) fn assignment_target_type(&self, expr: ExprId) -> Option<Typed> {
         let (base, selects) = self.base_and_selects(expr);
         let mut target = match &self.design().expr(base).kind {
             ExprKind::Concat(parts) => {
-                let mut joined = Typed::Packed;
+                let (mut packed, mut string) = (false, false);
                 for &part in parts.iter() {
                     match self.assignment_target_type(part) {
-                        Some(Typed::Known(DataType::String)) => {
-                            joined = Typed::Known(DataType::String);
-                        }
+                        Some(Typed::Known(DataType::String)) => string = true,
+                        Some(Typed::Packed) => packed = true,
+                        Some(Typed::Mixed) => (packed, string) = (true, true),
                         Some(Typed::Awaited(_)) => return Some(Typed::Awaited(expr)),
                         // Nothing says what a name that leads nowhere would
                         // have made the braces.
@@ -1647,10 +1650,15 @@ impl Elaborator<'_> {
                         Some(Typed::Known(ty)) if ty.is_aggregate() => {
                             return Some(Typed::Packed);
                         }
-                        _ => {}
+                        Some(Typed::Known(ty)) => packed |= ty.is_integral(),
+                        Some(Typed::Operator) => {}
                     }
                 }
-                joined
+                match (packed, string) {
+                    (true, true) => Typed::Mixed,
+                    (false, true) => Typed::Known(DataType::String),
+                    _ => Typed::Packed,
+                }
             }
             _ if self.is_reference(base) => return Some(Typed::Awaited(expr)),
             _ => Typed::Known(self.stored_type(base)?),
@@ -1689,6 +1697,14 @@ impl Elaborator<'_> {
                     loc,
                     format!("`{value}` is a value of type `{source}`, and the target is packed"),
                 );
+            }
+            // The packed parts refuse a string (§6.16), and the string
+            // parts refuse what a string does.
+            (Typed::Mixed, Typed::Known(DataType::String)) => {
+                self.compare_assigned(&Typed::Packed, source, loc, value);
+            }
+            (Typed::Mixed, Typed::Known(source)) => {
+                self.compare_assignment_types(&DataType::String, source, loc, value);
             }
             (Typed::Known(target), Typed::Operator)
                 if target.is_aggregate() && !self.reported_in_apart_from_selects(loc) =>

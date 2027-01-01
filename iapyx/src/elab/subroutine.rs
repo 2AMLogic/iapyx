@@ -850,11 +850,7 @@ impl Elaborator<'_> {
         if ctx.array_actual {
             self.with_array_operand_site(ctx, query)
         } else {
-            query(plan::Site {
-                reference: Some(loc),
-                in_specparam: true,
-                declaration: &|name| self.procedural_declaration(ctx, name, loc),
-            })
+            self.with_procedural_site(ctx, loc, query)
         }
     }
 

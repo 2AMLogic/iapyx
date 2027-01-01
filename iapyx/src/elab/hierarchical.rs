@@ -230,6 +230,8 @@ pub(super) enum Typed {
     Awaited(ExprId),
     /// A target with no stored type that is known to be packed.
     Packed,
+    /// A target of braces around both packed and `string` parts.
+    Mixed,
     /// A value an operator gives, of a type that is not known.
     Operator,
     /// Braces around a part of no known type: nothing is compared with it.
@@ -1600,16 +1602,11 @@ impl Elaborator<'_> {
         };
         let ctx = reference.ctx;
         let loc = reference.node_loc;
-        let site = plan::Site {
-            reference: Some(loc),
-            in_specparam: true,
-            declaration: &|name| self.procedural_declaration(ctx, name, loc),
-        };
         let hierarchical: Vec<_> = met[reference.select_references.clone()]
             .iter()
             .filter_map(|reference| self.resolved_reference_type(reference))
             .collect();
-        let (excess, found) =
+        let (excess, found) = self.with_procedural_site(ctx, loc, |site| {
             self.clockvar_query(ctx.plan_scope, site, &hierarchical, |evaluator| {
                 for select in &reference.selects {
                     let dimensions = plan::elaborated_type(&ty)
@@ -1620,7 +1617,8 @@ impl Elaborator<'_> {
                     ty = evaluator.select(&ty, None, select, false).ty;
                 }
                 None
-            });
+            })
+        });
         self.report_clockvar_operands(loc, found);
         if let Some(excess) = excess {
             let name = reference_text(reference.root, &reference.segments);
@@ -2202,22 +2200,19 @@ impl Elaborator<'_> {
             .filter_map(|&index| self.resolved_reference_type(&met[index]))
             .collect();
         let loc = self.loc(value);
-        let site = plan::Site {
-            reference: Some(loc),
-            in_specparam: true,
-            declaration: &|name| self.procedural_declaration(ctx, name, loc),
-        };
         let lowered = plan::Lowered {
             hierarchical: &hierarchical,
             ..self.lowered()
         };
-        plan::query_expression_resolved(
-            self.hierarchy,
-            ctx.plan_scope,
-            site,
-            lowered,
-            |evaluator| evaluator.type_of(value),
-        )
+        self.with_procedural_site(ctx, loc, |site| {
+            plan::query_expression_resolved(
+                self.hierarchy,
+                ctx.plan_scope,
+                site,
+                lowered,
+                |evaluator| evaluator.type_of(value),
+            )
+        })
         .ok()
         .filter(|ty| *ty != DataType::Error)
     }

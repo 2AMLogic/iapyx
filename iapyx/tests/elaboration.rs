@@ -19292,6 +19292,55 @@ fn literal_bounds_keep_their_value_and_dimension_order() {
 }
 
 #[test]
+fn wide_decimal_selects_use_the_declared_range_in_generate_conditions() {
+    let found = systemverilog(
+        "module top;
+           localparam logic [4294967298:4294967297] P = 2'b10;
+           if (P[4294967298] !== 1'b1 || P[64'd4294967297] !== 1'b0 ||
+               P[(4294967298):4294967297] !== 2'b10 ||
+               P[4294967297 +: 2] !== 2'b10 ||
+               P[4294967298 + 0] !== 1'bx) begin : wrong
+             missing_module u();
+           end
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+#[test]
+fn a_select_target_past_the_signed_32_bit_range_keeps_its_position() {
+    let found = systemverilog(
+        "module top;
+           wire [(2147483648):2147483647] a;
+           assign a[2147483648:2147483647] = 2'b10;
+           wire [2147483648:2147483647] b;
+           assign b[2147483648] = 1'b1;
+           assign b[(2147483647)] = 1'b0;
+           wire [-2147483648:-2147483649] c;
+           assign c[-2147483648:-2147483649] = 2'b10;
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+#[test]
+fn unpacked_array_keys_and_selects_use_the_same_wide_decimal_positions() {
+    let found = systemverilog(
+        "module top;
+           localparam int A[-4294967297:-4294967298] =
+               '{-4294967298: 3, -4294967297: 7};
+           localparam int FIRST = A[(-4294967297)], LAST = A[-4294967298];
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        top_parameter(&found, "FIRST"),
+        Some(Const::int(7, 32, true))
+    );
+    assert_eq!(top_parameter(&found, "LAST"), Some(Const::int(3, 32, true)));
+}
+
+#[test]
 fn event_operands_repeat_counts_and_nested_selects_remain_distinct() {
     let found = plain(concat!(
         "module m; reg a, b, clk, x, y; reg [7:0] bus; localparam [7:0] idx = 2;\n",

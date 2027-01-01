@@ -160,7 +160,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - A unary and a binary operator (IEEE 1364-2005 §5.1; IEEE 1800 §11.4.2 to §11.4.10) is read by the typing layer's evaluator in each of those places as well, whole and with each operand of it (#517): the operands take the width and the signedness the context gives them (§11.8.2, Table 11-21), `!` reads the truth of a real, 0 for a NaN and an infinity and 1 for a zero real, and of a string (§11.4.9, Table 11-21), a string literal is the packed constant of its characters (§5.9), and two strings or a string and a string literal compare in lexicographic order (§6.16, Table 6-9).
 - A short-circuited logical operator checks that its skipped operand is a legal constant expression without evaluating it (§11.2.1, §11.4.7).
 - An explicit real cast of a string reads the unsigned constant of its bytes (IEEE 1364-2005 §2.6.1, §4.8.2).
-- A directly written wide plain decimal range bound retains the full signed 64-bit index range through the typing layer.
+- A directly written wide plain decimal retains its signed 64-bit design index in a fixed array bound, a select of that array, or an assignment pattern keyed by its indices. An expression such as `4294967298 + 0` uses ordinary expression sizing.
 - A parameter with no written type takes the state of its type from the operands as that layer reads them.
 - The step of a loop generate construct, a compound assignment over the loop index (§27.4, §10.7), is the same operation read over two values.
 - An `inside` expression (§11.4.13) and a streaming concatenation (§11.4.14) are read by the typing layer's evaluator wherever elaboration reads a constant, in a parameter initializer, a range bound, a generate condition, a case selector, a loop limit and a defparam value alike (#526): the left operand is compared with each candidate by `==`, a string among them, and the bits are taken in the order the slice size names.
@@ -801,6 +801,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential/a_continuous_assignment_of_a_string.rs::a_string_assigned_to_a_packed_net_is_refused`
 - `tests/elaboration_differential/a_continuous_assignment_of_a_string.rs::an_integral_value_beside_a_string_is_assigned_to_a_packed_net`
 - `tests/elaboration_differential/a_continuous_assignment_of_a_string.rs::a_braced_string_target_takes_a_string_in_either_assignment`
+- `tests/elaboration_differential/a_continuous_assignment_of_a_string.rs::a_string_assigned_to_braces_around_a_packed_and_a_string_part_is_refused`
+- `tests/elaboration_differential/a_continuous_assignment_of_a_string.rs::braces_around_string_parts_take_a_string`
 - `tests/elaboration_differential/a_continuous_assignment_of_a_string.rs::braces_around_an_unpacked_destination_keep_the_errors_of_the_value`
 - `tests/elaboration.rs::the_type_of_a_hierarchical_name_is_checked_as_that_of_a_simple_name_is`
 
@@ -969,6 +971,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - Whether an edge is detected and a condition holds is for the kernel to check as the design runs, which it does not yet.
 - Both are of IEEE 1800: read as Verilog-2005, `edge` is a keyword that opens no event and `iff` an identifier, and the control is a syntax error, where Verilator 5.054 reads `edge` and Icarus Verilog 13.0 refuses it.
 - An `iff` belongs to the form in parentheses, an unparenthesized `@` names one event, and the `edge [01]` of a timing check (A.7.5.3) is no form of an event control (A.6.5): each is a syntax error of the parser, as Verilator 5.054 and Icarus Verilog 13.0 refuse each.
+- A list of events belongs to the form in parentheses too: `@a or b` and `@a, b` are syntax errors at the first `or` or `,`, in either language, where each was read as `@(a or b)` (IEEE 1800 A.6.5; IEEE 1364-2005 A.6.5), as Icarus Verilog 13.0 and Verilator 5.054 refuse each.
 - `disable fork` and `wait fork` (IEEE 1800 clause 9) are statements of their own, where each was reported as not elaborated yet, and `wait fork;` was reported as a `wait` without a condition: the design holds `StmtKind::DisableFork` and `StmtKind::WaitFork`, which end, and wait for the end of, every descendant process of the process that runs them, and nothing else.
 - The nonblocking event trigger `->>` (IEEE 1800 §15.5.1) is held on the trigger with the event it names and the delay or event control written before it, `->> #2 ready;`, `->> @(posedge clk) ready;` and `->> repeat (2) @(posedge clk) ready;`, lowered as the control of an assignment is: `StmtKind::Trigger` carries `nonblocking` and `control`, a `->` holds its event alone, and the text of the statement prints `->>` with its control as it is written.
 - The event a `->` or a `->>` names is a named event (IEEE 1364-2005 §9.7.2; IEEE 1800 §15.5.1): the type of the operand decides, in the scope of the trigger and through a hierarchy, so a net, a variable and a constant are errors at the operand, and a whole array of events is not one event;
@@ -1036,6 +1039,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential.rs::edge_events_trigger_on_a_posedge_or_a_negedge_as_the_references_do`
 - `tests/elaboration_differential.rs::iff_qualifies_the_item_it_follows_as_verilator_reads_it`
 - `tests/elaboration_differential.rs::edge_and_iff_require_systemverilog_and_their_misplaced_forms_are_refused_as_the_references_refuse_them`
+- `tests/elaboration_differential.rs::a_list_of_events_without_parentheses_is_refused_as_the_references_refuse_it`
 - `tests/elaboration.rs::edge_and_iff_require_systemverilog_and_their_misplaced_forms_are_syntax_errors`
 - `tests/elaboration.rs::break_and_continue_are_held_as_statements_of_their_loop`
 - `tests/elaboration_differential.rs::break_and_continue_run_as_the_references_run_them`

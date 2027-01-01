@@ -6,7 +6,7 @@ fn module(packed_kind: &str, statement: &str) -> String {
         "module child;
   string s;
   int v;
-  wire [7:0] p;
+  {packed_kind} [7:0] p;
 endmodule
 module top;
   child u();
@@ -99,8 +99,71 @@ fn a_string_assigned_to_a_packed_select_or_concatenation_in_a_procedure_is_refus
         "initial {p, q} = s;",
         "initial w[7:0] = s;",
         "initial {dst[0], q} = s;",
+        "initial {q, s[0]} = s;",
     ] {
         assert_refused("logic", statement, "s");
+    }
+}
+
+/// Braces around a packed part beside a `string` part take no `string`: the
+/// packed part asks a cast of it (IEEE 1800-2017 §6.16). Verilator 5.054
+/// reads each. Icarus Verilog 13.0 refuses the continuous form where both
+/// parts have a simple name and aborts on the procedural forms, so it gives no
+/// verdict on those.
+#[test]
+fn a_string_assigned_to_braces_around_a_packed_and_a_string_part_is_refused() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "mixed-concatenation-target");
+    let statements = [
+        "assign {q, dst} = s;",
+        "initial {q, dst} = s;",
+        "initial {q, dst} <= s;",
+        "initial {{q, dst}} = s;",
+        "initial {{dst}, q} = s;",
+        "initial {{q, dst}, dst} = s;",
+        "initial {dst[0], dst} = s;",
+        "initial {u.p, dst} = s;",
+        "initial {q, u.s} = s;",
+        "assign {q, u.s} = s;",
+        "initial {{q}, {u.s}} <= s;",
+    ];
+    for (index, statement) in statements.into_iter().enumerate() {
+        let source = assert_refused("logic", statement, "s");
+        let path = work.path().join(format!("refused{index}.sv"));
+        fs::write(&path, &source).expect("the source");
+        for (simulator, _, version) in &references {
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (accepted, stderr) =
+                reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
+            if *simulator == "verilator" {
+                assert!(accepted, "{version}: {statement}: {stderr}");
+            } else if statement == "assign {q, dst} = s;" {
+                assert!(
+                    !accepted && stderr.contains("cannot be implicitly cast"),
+                    "{version}: {statement}: {stderr}"
+                );
+            }
+        }
+    }
+}
+
+/// Braces around `string` parts alone take a `string`.
+#[test]
+fn braces_around_string_parts_take_a_string() {
+    for statement in [
+        "initial {dst, s} = s;",
+        "initial {dst, s} <= s;",
+        "assign {dst, s} = s;",
+        "initial {{dst}, u.s} = s;",
+    ] {
+        let source = module("logic", statement);
+        let parsed = Language::SystemVerilog.parse(&source);
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{statement}: {}",
+            found.render()
+        );
     }
 }
 

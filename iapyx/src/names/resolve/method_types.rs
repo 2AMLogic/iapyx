@@ -1,17 +1,17 @@
 //! The built-in types a subroutine header writes, compared as matching types
 //! (IEEE 1800 §6.22.1) for the prototypes of §8.20 and §8.24.
 //!
-//! Only what the header spells out is read: the built-in types, with integer
-//! literals, plain or based, as bounds. A type that needs name resolution or constant
-//! evaluation has no reading here, and nothing is compared with it.
+//! Dimensions are evaluated when their types and bounds can be determined
+//! from the header alone. Other types wait for their declaration scope.
 
 use super::*;
+use crate::design::TimeScale;
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, Range, RealType, VectorType,
 };
-use crate::typing::literal;
-use iapyx_syntax::SyntaxKind;
+use crate::typing::{Binding, Diagnostics, Evaluator, Resolver};
 use iapyx_value::Sign;
+use std::cell::Cell;
 
 /// A type as written, and what it is matched by.
 #[derive(Clone)]
@@ -30,58 +30,43 @@ impl Written {
     }
 }
 
-/// The value of a bound written as one integer literal, with no x or z.
-fn literal_value(expression: SyntaxNode) -> Option<i128> {
-    let Some(ast::ExprKind::Number(number)) = ast::expr_kind(expression) else {
-        return None;
-    };
-    if let Some(wide) = literal::decimal_index(number.syntax()) {
-        return Some(wide.into());
-    }
-    let number = literal::integral_number(&number).ok()?;
-    if !number.value.is_two_state() {
-        return None;
-    }
-    let bits = number.value.resized(128, number.sign).to_u128()?;
-    Some(bits as i128)
+/// The scope a header is read in: no names, and a record of whether the
+/// reading asked for the scale of time, which only the declaring scope has.
+#[derive(Default)]
+struct HeaderScope {
+    time_scale_read: Cell<bool>,
 }
 
-/// The bounds `[l:r]`, or the size `[n]`, written as integer literals.
-fn bounds(dimension: &SyntaxNode) -> Option<Range> {
-    let mut numbers = Vec::new();
-    let mut range = false;
-    for element in dimension.children_with_tokens() {
-        match element {
-            element if element.is_trivia() => {}
-            SyntaxElement::Token(token) => match token.kind() {
-                LBRACKET | RBRACKET => {}
-                COLON => range = true,
-                _ => return None,
-            },
-            SyntaxElement::Node(expression) => numbers.push(literal_value(expression)?),
-        }
+impl Resolver for HeaderScope {
+    fn lookup(&self, _path: &[&str]) -> Option<Binding> {
+        None
     }
-    match numbers[..] {
-        [left, right] if range => Some(Range::new(left, right)),
-        [size] if !range && size > 0 => Some(Range::new(0, size - 1)),
-        _ => None,
+
+    fn time_scale(&self) -> TimeScale {
+        self.time_scale_read.set(true);
+        TimeScale::DEFAULT
     }
 }
 
-fn unpacked(dimension: &SyntaxNode) -> Option<ArrayDimension> {
-    let inside: Vec<SyntaxKind> = dimension
-        .children_with_tokens()
-        .filter(|element| !element.is_trivia())
-        .map(|element| element.kind())
-        .collect();
-    match inside[..] {
-        [LBRACKET, RBRACKET] => Some(ArrayDimension::Dynamic),
-        // The bound of a queue is no part of its type (§7.10).
-        [LBRACKET, DOLLAR, RBRACKET] | [LBRACKET, DOLLAR, COLON, _, RBRACKET] => {
-            Some(ArrayDimension::Queue { bound: None })
-        }
-        _ => bounds(dimension).map(ArrayDimension::Fixed),
+/// Read a dimension without assuming values for names or a time scale for
+/// the declaring scope. An incomplete evaluation cannot establish a mismatch.
+fn dimension<T>(
+    node: &SyntaxNode,
+    read: impl FnOnce(&mut Evaluator<'_>, &SyntaxNode) -> Option<T>,
+) -> Option<T> {
+    let scope = HeaderScope::default();
+    let mut diagnostics = Diagnostics::new();
+    let value = read(&mut Evaluator::new(&scope, &mut diagnostics), node);
+    value.filter(|_| diagnostics.is_empty() && !scope.time_scale_read.get())
+}
+
+fn unpacked(node: &SyntaxNode) -> Option<ArrayDimension> {
+    // A queue's bound is not part of its type (§7.10), even when the bound
+    // needs a name from the declaring scope.
+    if ast::UnpackedDimension::from_syntax(node.clone()).is_queue() {
+        return Some(ArrayDimension::Queue { bound: None });
     }
+    dimension(node, |evaluator, node| evaluator.array_dimension(node))
 }
 
 /// What a header writes where a data type may stand.
@@ -122,7 +107,7 @@ fn data_type(node: &SyntaxNode, implicit: bool) -> Header {
                     text.push(child.text().to_string());
                 }
                 DIMENSION => {
-                    match bounds(&child) {
+                    match dimension(&child, |evaluator, node| evaluator.fixed_range(node, true)) {
                         Some(range) => packed.push(range),
                         None => unread = true,
                     }
