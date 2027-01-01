@@ -10,6 +10,58 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2027-01-01
+
+- **PR #1428**: fix(elab): refuse a real operand of a concatenation in an output actual
+- **PR #1427**: Share named parameter lookup for configuration and instance overrides
+- **PR #1405**: fix(names): compare array dimensions in method prototypes
+- **PR #1425**: fix(syntax): require parentheses around a list of events
+- **PR #1422**: Refuse a string value on a concatenation target mixing packed and string parts
+- **PR #1424**: Define syntax keyword spellings once for lexing and diagnostics
+- **PR #1423**: refactor: share procedural evaluator site construction in elaboration
+- **PR #1419**: fix(elab): refuse a real operand of a concatenation target
+- **PR #1421**: Evaluate SystemVerilog $typename in constant expressions
+- **PR #1420**: fix: respect escaped declarations in generate and defparam lookup
+- **PR #1412**: feat(elab): hold static casts in processes and continuous assignments
+- **PR #1406**: fix(elab): refuse a string value on a packed net
+- **PR #1414**: test(syntax): share parser checks across Verilog and SystemVerilog
+- **PR #1411**: Remove the typing real_of and truth_of forwarding functions
+- **PR #1409**: feat(typing): stream fixed-size unpacked arrays and structs in constant expressions
+- **PR #1410**: refactor: share matches-term checks between if and ?:
+- **PR #1380**: feat(elab): elaborate const ref subroutine arguments
+- **PR #1402**: Support type-sized slices in constant streaming concatenations
+- **PR #1371**: fix(names): scope pattern variables to successful matches
+- **PR #1403**: Share the strict list parser for variable outputs and clocking signals
+- **PR #1401**: Inline five single-use pinned and timed process loaders in the Python runners
+- **PR #1398**: test(status): use list.index to find the record closer
+- **PR #1400**: refactor(elab): share target descriptions in hierarchy diagnostics
+- **PR #1392**: fix(names): match built-in method types against prototypes
+- **PR #1395**: feat(typing): type tagged union expressions from casts, equalities and ?:
+- **PR #1393**: fix(elab): a clocking signal bound to an expression needs no object of its name
+- **PR #1384**: fix(elab): type check continuous assignments of unpacked arrays
+- **PR #1390**: Use one range-containment check across the front end
+- **PR #1387**: feat(typing): read matches in the predicate of the conditional operator
+- **Issue #1418** (closed): A real operand of a concatenation is accepted in an output port or output argument actual
+- **Issue #1426** (closed): Share named parameter lookup for configuration and instance overrides
+- **Issue #1416** (closed): A concatenation target mixing a packed part and a string accepts a string value
+- **Issue #1415** (closed): Define syntax keyword spellings once for lexing and diagnostics
+- **Issue #1413** (closed): Share procedural evaluator site construction in elaboration
+- **Issue #1417** (closed): A real operand of a concatenation target is accepted with no diagnostic
+- **Issue #1385** (closed): Continuous assignments accept implicit conversion from string to a packed net
+- **Issue #1399** (closed): A conditional with a hierarchical arm is not checked for assignment compatibility
+- **Issue #1408** (closed): Share diagnostic position, tree depth and delay observations between the parser test suites
+- **Issue #1407** (closed): Remove the typing expression real_of and truth_of forwarding functions
+- **Issue #1404** (closed): Share the matches-term checks between constant-function if conditions and the ?: predicate
+- **Issue #1369** (closed): fix(names): declare the variables of case-matches patterns
+- **Issue #1394** (closed): Share the strict name and optional-expression list parser for variable outputs and clocking signals
+- **Issue #1391** (closed): Inline five single-use pinned and timed process loaders in the Python runners
+- **Issue #1396** (closed): Use list.index for the closing marker in status test fixtures
+- **Issue #1397** (closed): Share target descriptions in hierarchical elaboration diagnostics
+- **Issue #1300** (closed): Elaboration requires a same-name object for a clocking signal bound to an expression
+- **Issue #1375** (closed): Continuous assignment to or from an unpacked array is not type checked
+- **Issue #1388** (closed): Use one range-containment check across the front end
+
+
 ### 2026-12-31
 
 - **PR #1386**: fix(names): diagnose checker inputs written by default arguments
