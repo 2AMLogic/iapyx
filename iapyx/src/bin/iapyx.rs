@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use iapyx::design::{Code, Diagnostic, Severity, SourceUnit, Sources};
+use iapyx::design::{Code, Diagnostic, Section, Severity, SourceUnit, Sources};
 use iapyx::elab::{elaborate, SourceFile};
 use iapyx_preproc::{preprocess, Options};
 use iapyx_syntax::Language;
@@ -192,10 +192,21 @@ fn run(arguments: Arguments) -> u8 {
             .collect();
         report(&diagnostics, &sources)
     } else {
-        let elaborated = elaborate(
+        let mut elaborated = elaborate(
             vec![SourceFile::with_source(parse, unit)],
             arguments.top.as_deref(),
         );
+        // Keep the preprocessor's error for this occurrence of `default_nettype`.
+        // Other expansions can point back to the same macro definition.
+        let reported = &preprocessed.malformed_directives;
+        if !reported.is_empty() {
+            elaborated.diagnostics.retain(|d| {
+                d.code != Code::Syntax
+                    || d.section != Some(Section::ImplicitNets)
+                    || d.loc
+                        .is_none_or(|loc| !reported.contains(&(loc.start as usize)))
+            });
+        }
         report(&elaborated.diagnostics, &elaborated.design.sources)
     };
     if found.unread {

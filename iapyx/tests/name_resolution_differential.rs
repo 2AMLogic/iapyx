@@ -3883,6 +3883,67 @@ fn implicit_nets_where_the_references_disagree_follow_the_standard() {
     );
 }
 
+/// IEEE 1800 §6.10, §22.8. Icarus Verilog 13.0 accepts the resolved
+/// wire and tri defaults but rejects `trireg` and `uwire`. Verilator 5.054
+/// supports only `wire` and `none`. Both refuse malformed directives.
+#[test]
+fn default_nettype_operands_against_the_references() {
+    let invalid = "is not a valid (or supported) default net type";
+    let unsupported = "Unsupported: `default_nettype of other than none or wire";
+    let cases = [
+        ("wire", "", "", &[][..]),
+        ("tri", "", unsupported, &[]),
+        ("tri0", "", unsupported, &[]),
+        ("tri1", "", unsupported, &[]),
+        ("wand", "", unsupported, &[]),
+        ("triand", "", unsupported, &[]),
+        ("wor", "", unsupported, &[]),
+        ("trior", "", unsupported, &[]),
+        ("trireg", invalid, unsupported, &[]),
+        ("uwire", invalid, unsupported, &[]),
+        (
+            "supply0",
+            invalid,
+            unsupported,
+            &["`supply0` is not a valid default net type"],
+        ),
+        (
+            "bogus",
+            invalid,
+            unsupported,
+            &["top.sv:1:1: error: `default_nettype bogus` names no net type"],
+        ),
+        (
+            "",
+            invalid,
+            "Define or directive not defined",
+            &["top.sv:1:1: error: `default_nettype` names no net type"],
+        ),
+    ];
+    let programs: Vec<_> = cases
+        .iter()
+        .map(|(word, ..)| {
+            let directive = format!("`default_nettype {word}");
+            format!(
+                "{}\nmodule top; assign x = 1; endmodule\n",
+                directive.trim_end()
+            )
+        })
+        .collect();
+    let probes: Vec<_> = cases
+        .into_iter()
+        .zip(&programs)
+        .map(|((name, iverilog, verilator, ours), program)| Typed {
+            name,
+            program,
+            iverilog,
+            verilator,
+            ours,
+        })
+        .collect();
+    check_typed("default-nettype-operands", &probes);
+}
+
 /// A directive is in effect until another supersedes it, across the files
 /// of a compilation unit (IEEE 1364-2005 clause 19), and the resolver reads
 /// its files as one. Icarus Verilog 13.0 reads them so as well: a
