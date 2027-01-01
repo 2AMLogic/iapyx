@@ -2725,7 +2725,7 @@ impl Frame<'_> {
                 }
             }
             match node.kind() {
-                IF_STMT if predicate_of(&node).is_some() => {
+                IF_STMT if let Some(terms) = predicate_of(&node) => {
                     if let Some(reads) = &evaluator.skipped_reads {
                         reads.borrow_mut().has_deferred_predicate = true;
                     }
@@ -2737,7 +2737,6 @@ impl Frame<'_> {
                     pending.extend(statement.else_branch().map(branch));
                     pending.push(Visit::LeaveScope);
                     pending.extend(statement.then_branch().map(branch));
-                    let terms = predicate_of(&node).unwrap_or_default();
                     pending.extend(terms.into_iter().rev().map(Visit::PredicateTerm));
                     self.shadowed.push(Vec::new());
                     continue;
