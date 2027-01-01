@@ -14,7 +14,7 @@ use crate::names::build::{PackedDimension, UnpackedDimension};
 use crate::names::ElementKind;
 use crate::typing::scope::{identifier_key, DelayCorner};
 use crate::typing::{ArrayDimension, Binding, DataType, Diagnostics, Evaluator, Resolver};
-use iapyx_syntax::ast::{AstNode, ParamAssign};
+use iapyx_syntax::ast::{AstNode, ParamAssign, TypedefDecl};
 use iapyx_syntax::text::TextSize;
 use iapyx_syntax::SyntaxKind::*;
 use std::cell::{Cell, RefCell};
@@ -2690,17 +2690,15 @@ impl Builder {
             .unwrap_or(TypeRelation::Same)
     }
 
-    /// What `read` evaluates of a constant expression written at `used` in
-    /// `scope`, from the constants name resolution gives whatever the
-    /// instantiation: local parameters and the parameters of a package or of
-    /// the compilation unit (IEEE 1800 §6.20.4). `None` when the reading
-    /// reports anything or needs what an instantiation or elaboration gives:
-    /// the value of a parameter that can be overridden, a name that a base
-    /// given by a specialization can declare, the scale of time or the delay
-    /// corner. The scope has no hierarchical name, so a `%m` is reported and
-    /// not read.
+    /// What `read` evaluates at `used` in `scope` from typedefs and constants
+    /// independent of the instantiation (IEEE 1800 §6.18, §6.20.4).
+    /// Returns `None` for a diagnostic or a dependency on elaboration,
+    /// including an overridable parameter, a name that a specialized base
+    /// can declare, the time scale or the delay corner. The scope has no
+    /// hierarchical name, so a `%m` conversion also gives a diagnostic.
     pub(super) fn constant_in<T>(
         &self,
+        constants: &ConstantBindings,
         scope: ScopeId,
         used: Use,
         read: impl FnOnce(&mut Evaluator<'_>) -> Option<T>,
@@ -2711,7 +2709,7 @@ impl Builder {
             scope,
             enclosing: &[],
             depth: 0,
-            constants: &RefCell::new(BTreeMap::new()),
+            constants,
             strict: Some(Strict {
                 used,
                 elaborated: &elaborated,
@@ -2932,6 +2930,11 @@ impl Builder {
     }
 }
 
+/// Declarations evaluated together. Both headers of a method comparison
+/// share these bindings so an enum or packed struct retains its declaration
+/// identity through every alias (IEEE 1800 §6.18, §6.22.1).
+pub(super) type ConstantBindings = RefCell<BTreeMap<SymbolId, Option<Binding>>>;
+
 /// Resolve names in a value argument by symbol identity. In particular a
 /// method formal that shadows a class parameter cannot borrow its value.
 struct ArgumentScope<'a> {
@@ -2939,7 +2942,7 @@ struct ArgumentScope<'a> {
     scope: ScopeId,
     enclosing: &'a [(SymbolId, ClassArgument)],
     depth: usize,
-    constants: &'a RefCell<BTreeMap<SymbolId, Option<Binding>>>,
+    constants: &'a ConstantBindings,
     /// A reading of what is constant whatever the instantiation, for
     /// `constant_in`.
     strict: Option<Strict<'a>>,
@@ -2987,6 +2990,96 @@ impl ArgumentScope<'_> {
                 .any(|scope| self.builder.unread_base(scope));
         (!unread).then_some(found)
     }
+
+    /// Resolve a constant or type named in a dimension or type declaration.
+    /// A method header can qualify the name with `$unit` (§3.12.1), a
+    /// package (§26.6) or a class (§8.15, §8.24). The segments alone do
+    /// not identify a specialization of a generic class (§8.25).
+    fn symbol(&self, path: &[&str]) -> Option<SymbolId> {
+        let tables = self.builder.tables();
+        let (&first, rest) = path.split_first()?;
+        let mut members = rest.iter().map(|name| identifier_key(name));
+        let mut symbol = match (first, self.strict) {
+            ("$unit", Some(strict)) => {
+                lookup(
+                    &tables,
+                    self.builder.unit,
+                    members.next()?,
+                    Some(strict.used),
+                )
+                .ok()?
+                .0
+            }
+            _ => {
+                let name = identifier_key(first);
+                match self.find(&tables, name)? {
+                    Ok(symbol) => symbol,
+                    // A prefix the scope rules do not resolve is a package (§23.7.1).
+                    Err(Miss::NotFound | Miss::DeclaredLater(_)) if !rest.is_empty() => {
+                        *self.builder.packages.get(name)?
+                    }
+                    Err(_) => return None,
+                }
+            }
+        };
+        for name in members {
+            let SymbolKind::Element(element) = tables.symbols[symbol].kind else {
+                return None;
+            };
+            let owner = &tables.elements[element];
+            symbol = match owner.kind {
+                ElementKind::Package => super::exported(&tables, element, name)?,
+                ElementKind::Class
+                    if self.strict.is_some() && !self.builder.in_generic_class(owner.scope) =>
+                {
+                    tables.class_member(element, name)?
+                }
+                _ => return None,
+            };
+        }
+        Some(symbol)
+    }
+
+    /// A declaration's type and initializer see its own scope and imports.
+    fn at_declaration(&self, symbol: SymbolId) -> Self {
+        let declared = &self.builder.symbols[symbol];
+        Self {
+            depth: self.depth + 1,
+            scope: declared.scope,
+            strict: self.strict.map(|strict| Strict {
+                used: Use::at(declared.file, &declared.node),
+                ..strict
+            }),
+            ..*self
+        }
+    }
+
+    /// Follow plain aliases (§6.18) without consuming the recursion budget
+    /// for expressions. Stop at any declaration that adds dimensions so
+    /// the evaluator reads them in that declaration's scope.
+    fn underlying_typedef(&self, mut symbol: SymbolId) -> Option<SymbolId> {
+        let mut seen = BTreeSet::new();
+        loop {
+            let alias = TypedefDecl::cast(self.builder.symbols[symbol].node.clone())?;
+            let Some(ty) = alias.data_type() else {
+                return Some(symbol);
+            };
+            let Some(path) = ty.type_name() else {
+                return Some(symbol);
+            };
+            if ty.syntax().text_range() != path.syntax().text_range()
+                || alias.dimensions().next().is_some()
+            {
+                return Some(symbol);
+            }
+            if !seen.insert(symbol) {
+                return None;
+            }
+            let segments: Vec<_> = path.segments().collect();
+            let names: Vec<_> = segments.iter().map(String::as_str).collect();
+            symbol = self.at_declaration(symbol).symbol(&names)?;
+        }
+    }
 }
 
 impl Resolver for ArgumentScope<'_> {
@@ -3001,33 +3094,10 @@ impl Resolver for ArgumentScope<'_> {
     }
 
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
-        if self.depth > 32 {
+        if self.depth > 32 || self.strict.is_some_and(|strict| strict.elaborated.get()) {
             return None;
         }
-        let tables = self.builder.tables();
-        let symbol = match path {
-            [name] => self.find(&tables, identifier_key(name))?.ok()?,
-            [package, name] => {
-                // A prefix the scope rules do not resolve is a package
-                // (§23.7.1).
-                let package = identifier_key(package);
-                let prefix = match self.find(&tables, package)? {
-                    Ok(prefix) => prefix,
-                    Err(Miss::NotFound | Miss::DeclaredLater(_)) => {
-                        *self.builder.packages.get(package)?
-                    }
-                    Err(_) => return None,
-                };
-                let SymbolKind::Element(package) = self.builder.symbols[prefix].kind else {
-                    return None;
-                };
-                if self.builder.elements[package].kind != super::ElementKind::Package {
-                    return None;
-                }
-                super::exported(&tables, package, identifier_key(name))?
-            }
-            _ => return None,
-        };
+        let symbol = self.symbol(path)?;
         if let Some((_, arg)) = self.enclosing.iter().find(|(id, _)| *id == symbol) {
             return match arg {
                 ClassArgument::Constant(value) => Some(value.clone()),
@@ -3035,49 +3105,55 @@ impl Resolver for ArgumentScope<'_> {
             };
         }
         let declared = &self.builder.symbols[symbol];
-        let SymbolKind::Param { local } = declared.kind else {
-            return None;
+        let symbol = match declared.kind {
+            SymbolKind::Typedef { .. } if self.strict.is_some() => {
+                self.underlying_typedef(symbol)?
+            }
+            SymbolKind::Param { local }
+                if local
+                    || matches!(
+                        self.builder.scopes[declared.scope].kind,
+                        ScopeKind::Unit | ScopeKind::Package
+                    ) =>
+            {
+                symbol
+            }
+            _ => return None,
         };
-        if !local
-            && !matches!(
-                self.builder.scopes[declared.scope].kind,
-                super::ScopeKind::Unit | super::ScopeKind::Package
-            )
-        {
-            return None;
-        }
         if let Some(value) = self.constants.borrow().get(&symbol) {
             return value.clone();
         }
-        // Mark a parameter before reading its initializer, including when
-        // the initializer refers back to it through another declaration.
+        // Mark the declaration before reading its type or initializer.
+        // Either can refer back to it through another declaration.
         self.constants.borrow_mut().insert(symbol, None);
-        let reader = Self {
-            depth: self.depth + 1,
-            scope: declared.scope,
-            // The initializer reads its names where it is written.
-            strict: self.strict.map(|strict| Strict {
-                used: Use::at(declared.file, &declared.node),
-                ..strict
-            }),
-            ..*self
-        };
+        let declared = &self.builder.symbols[symbol];
+        let reader = self.at_declaration(symbol);
         let mut diagnostics = Diagnostics::new();
         let mut evaluator = Evaluator::new(&reader, &mut diagnostics);
-        let param = ParamAssign::cast(declared.node.clone())?;
-        // The declaration that holds the assignment gives its type.
-        let start = declared.node.text_range().start;
-        let mut holder = self.builder.files[declared.file].parse.syntax();
-        while !(holder.kind() == PARAM_DECL
-            && holder
-                .child_nodes(PARAM_ASSIGN)
-                .any(|assign| assign == declared.node))
-        {
-            holder = holder.child_at(start)?;
-        }
-        let ty = evaluator.type_in(&holder);
-        let (_, value) = evaluator.parameter(&param, ty.as_ref(), None, false)?;
-        if !diagnostics.is_empty() {
+        let value = if let Some(alias) = TypedefDecl::cast(declared.node.clone()) {
+            let (_, ty) = evaluator.typedef(&alias)?;
+            if ty == DataType::Error {
+                return None;
+            }
+            Binding::Type(ty)
+        } else {
+            let param = ParamAssign::cast(declared.node.clone())?;
+            // The declaration that holds the assignment gives its type.
+            let start = declared.node.text_range().start;
+            let mut holder = self.builder.files[declared.file].parse.syntax();
+            while !(holder.kind() == PARAM_DECL
+                && holder
+                    .child_nodes(PARAM_ASSIGN)
+                    .any(|assign| assign == declared.node))
+            {
+                holder = holder.child_at(start)?;
+            }
+            let ty = evaluator.type_in(&holder);
+            evaluator.parameter(&param, ty.as_ref(), None, false)?.1
+        };
+        // Never reuse a value evaluated with the default time scale or
+        // delay corner in a later dimension.
+        if !diagnostics.is_empty() || self.strict.is_some_and(|strict| strict.elaborated.get()) {
             return None;
         }
         self.constants

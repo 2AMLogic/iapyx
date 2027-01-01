@@ -2082,7 +2082,7 @@ struct MethodArgument {
     name: String,
     direction: &'static str,
     default: Option<SyntaxNode>,
-    /// The type, when the header spells out a built-in one.
+    /// The type, when the header and its scope determine it.
     data_type: Option<method_types::Written>,
 }
 
@@ -2091,8 +2091,7 @@ fn method_arguments(node: &SyntaxNode) -> Vec<MethodArgument> {
     arguments_of(node, None)
 }
 
-/// The named arguments of a subroutine with the built-in types its header
-/// spells out, the names of their dimensions read in its scopes.
+/// The named arguments of a subroutine with the types its header declares.
 fn typed_arguments(subroutine: &method_types::Subroutine<'_>) -> Vec<MethodArgument> {
     arguments_of(subroutine.node(), Some(subroutine))
 }
@@ -3162,16 +3161,18 @@ impl Builder {
         // The arguments of both are read in the class, and the type before
         // the name where each is written (§8.24).
         let prototype_file = self.symbols[symbol].file;
+        let constants = specialization::ConstantBindings::default();
         let difference = method_argument_mismatch(
             method,
             &method_types::Subroutine::new(
                 self,
+                &constants,
                 prototype_file,
                 &in_class,
                 class_scope,
                 class_scope,
             ),
-            &method_types::Subroutine::new(self, file, &node, class_scope, scope),
+            &method_types::Subroutine::new(self, &constants, file, &node, class_scope, scope),
         );
         if let Some(difference) = difference {
             self.error(
@@ -8286,7 +8287,7 @@ impl Builder {
     /// (IEEE 1800 §8.20, §8.26): one is a function and the other a task, or
     /// they differ in the number, names or directions of their arguments or
     /// in which arguments have a default. The defaults themselves may
-    /// differ. Built-in argument and return types shall match
+    /// differ. Resolved argument and return types shall match
     /// ([`method_types`]).
     fn check_overrides(&mut self) {
         for element in 0..self.elements.len() {
@@ -8465,9 +8466,10 @@ impl Builder {
             ));
         }
         // Each header is read in the class that declares its method.
+        let constants = specialization::ConstantBindings::default();
         let [given, declared] = [method, overridden].map(|symbol| {
             let (file, class) = (symbol.file, symbol.scope);
-            method_types::Subroutine::new(self, file, &symbol.node, class, class)
+            method_types::Subroutine::new(self, &constants, file, &symbol.node, class, class)
         });
         if let (Some(given), Some(declared)) = (
             method_types::return_type(&given),

@@ -40496,6 +40496,196 @@ fn an_override_reads_a_named_bound_in_the_class_that_declares_it() {
     );
 }
 
+/// An associative index matches by type, including through typedefs
+/// (IEEE 1800 §6.18, §6.22.1, §7.8, §8.24).
+#[test]
+fn a_typedef_in_a_method_index_is_read_where_it_is_declared() {
+    let external = |prototype, definition| External {
+        module: "typedef int T;",
+        prototype,
+        definition,
+        ..External::NONE
+    };
+    external("int a[T]", "int a[string]").differs(
+        "argument `a` of type `int[string]` where the prototype declares `int[T]` (read as `int[int]`)",
+    );
+    external("int a[T]", "int a[bit signed [31:0]]").matches();
+    external("int a[T]", "int a[bit [31:0]]").differs("argument `a`");
+    external("int a[*]", "int a[T]").differs("type `int[T]` (read as `int[int]`)");
+    external("int a[4]", "int a[T]").differs("type `int[T]` (read as `int[int]`)");
+    external("int a[type(T)]", "int a[string]").differs("(read as `int[int]`)");
+    external("int a[$bits(T)]", "int a[33]").differs("(read as `int[0:31]`)");
+
+    // Both headers see the class's T, but the width of the type it names
+    // comes from the package, even though the module and class each declare W.
+    let package = "package p; parameter W = 4; typedef bit [W-1:0] key_t; endpackage";
+    for (import, alias) in [
+        ("", "p::key_t"),
+        ("import p::key_t;", "key_t"),
+        ("import p::*;", "key_t"),
+    ] {
+        let module = format!("localparam W = 5; typedef string T; {import} typedef {alias} K;");
+        let method = |definition| External {
+            unit: package,
+            module: &module,
+            class: "localparam W = 6; typedef K T;",
+            prototype: "int a[T][2]",
+            definition,
+            ..External::NONE
+        };
+        method("int a[bit [3:0]][0:1]").matches();
+        method("int a[p::key_t][2]").matches();
+        method("int a[bit [4:0]][2]").differs("(read as `int[bit [3:0]][0:1]`)");
+    }
+
+    // A wildcard import between the two headers changes which T is visible.
+    External {
+        unit: "package p; typedef string T; endpackage typedef int T;",
+        between: "import p::*;",
+        prototype: "int a[T]",
+        definition: "int a[T]",
+        ..External::NONE
+    }
+    .differs("`int[T]` (read as `int[string]`) where the prototype declares `int[T]` (read as `int[int]`)");
+}
+
+#[test]
+fn a_method_index_follows_a_long_alias_chain_and_stops_at_a_cycle() {
+    let mut aliases = String::from("typedef bit [3:0] T0;");
+    for i in 1..=64 {
+        aliases.push_str(&format!(" typedef T{} T{i};", i - 1));
+    }
+    let method = |module, prototype| External {
+        module,
+        prototype,
+        definition: "int a[string]",
+        ..External::NONE
+    };
+    method(&aliases, "int a[T64]").differs("(read as `int[bit [3:0]]`)");
+    // The cycle already has its own diagnostic. It proves no mismatch.
+    let cyclic = method("typedef U T; typedef T U;", "int a[T]");
+    one_error(&resolve(&cyclic.program()), &["cyclic type alias"]);
+}
+
+/// The explicit qualifier selects the scope even when a local name hides
+/// the type or constant (§3.12.1, §8.15, §8.24).
+#[test]
+fn method_types_can_name_the_class_or_compilation_unit() {
+    let external = |prototype, definition| External {
+        unit: "typedef string T; parameter W = 4;",
+        module: "typedef bit T; localparam W = 6;",
+        class: "typedef int T; localparam W = 8;",
+        prototype,
+        definition,
+        ..External::NONE
+    };
+    external("int a[C::T]", "int a[int]").matches();
+    external("int a[$unit::T]", "int a[string]").matches();
+    external("int a[C::T]", "int a[$unit::T]").differs(
+        "`int[$unit::T]` (read as `int[string]`) where the prototype declares `int[C::T]` (read as `int[int]`)",
+    );
+    external("int a[C::W + 1]", "int a[4]").differs("(read as `int[0:8]`)");
+    external("int a[$unit::W]", "int a[5]").differs("(read as `int[0:3]`)");
+    let returning = |index: &str| {
+        format!(
+            "class B; typedef int Map[{index}]; endclass\n\
+             class C extends B; typedef int M[int]; extern function M f(); endclass\n\
+             function C::Map C::f(); endfunction\nmodule top; endmodule\n"
+        )
+    };
+    clean(&resolve(&returning("int")));
+    one_error_at(
+        &returning("string"),
+        3,
+        "C::f",
+        &["return type `C::Map` (read as `int[string]`)".into()],
+    );
+}
+
+/// The index may be inside the type named by the header (§6.18, §7.8).
+/// A return type before C::f is read outside C, unlike the arguments
+/// (§8.24).
+#[test]
+fn a_typedef_can_supply_the_array_type_of_a_method() {
+    let method = |prototype, definition| External {
+        unit: "package p; typedef int Key; typedef int Map[Key]; endpackage",
+        module: "import p::*;",
+        prototype,
+        definition,
+        ..External::NONE
+    };
+    method("Map a", "int a[int]").matches();
+    method("p::Map a[2]", "int a[0:1][int]").matches();
+    method("p::Map a[2]", "int a[2][string]").differs("`p::Map[2]` (read as `int[0:1][int]`)");
+    method("p::Map a", "int a[string]").differs("prototype declares `p::Map` (read as `int[int]`)");
+    method("Key a[Key]", "int a[string]")
+        .differs("prototype declares `Key[Key]` (read as `int[int]`)");
+    method("Map x, a", "Map x, int a[4]").differs("argument `a` of type `int[4]`");
+    let returning = |key: &str| {
+        format!(
+            "module top; typedef int Map[{key}];\n\
+             class C; typedef int Map[int]; extern function Map f(Map a); endclass\n\
+             function Map C::f(Map a); return a; endfunction\nendmodule\n"
+        )
+    };
+    clean(&resolve(&returning("int")));
+    one_error_at(
+        &returning("string"),
+        3,
+        "C::f",
+        &["return type `Map` (read as `int[string]`) where the prototype of `f` declares `Map` (read as `int[int]`)".into()],
+    );
+    one_error_at(
+        &overriding(
+            "typedef int Map[int]; virtual function Map f(); endfunction",
+            "typedef int Map[string]; function Map f(); endfunction",
+        ),
+        2,
+        "f(",
+        &["returns `Map` (read as `int[string]`)".into()],
+    );
+}
+
+/// The class that declares each method supplies its index type. Aliases of
+/// one enumeration or packed struct denote the same type, even when the
+/// headers name it differently (§6.22.1, §8.15, §8.20, §8.26).
+#[test]
+fn an_override_compares_the_index_types_its_typedefs_name() {
+    for ty in ["int", "enum {A, B1}", "struct packed { bit b; }"] {
+        let base = format!("typedef {ty} T; virtual function void f(int a[T]); endfunction");
+        let program = |alias: &str| {
+            overriding(
+                &base,
+                &format!("typedef {alias} K; function void f(int a[K]); endfunction"),
+            )
+        };
+        clean(&resolve(&program("T")));
+        one_error_at(
+            &program("string"),
+            2,
+            "f(",
+            &["argument `a` of type `int[K]` (read as `int[string]`)".into()],
+        );
+    }
+    one_error_at(
+        &overriding(
+            "typedef struct packed { bit b; } T; virtual function void f(int a[T]); endfunction",
+            "typedef struct packed { bit b; } T; function void f(int a[T]); endfunction",
+        ),
+        2,
+        "f(",
+        &["method it overrides".into()],
+    );
+    one_error_at(
+        "interface class I; typedef int T; pure virtual function void f(int a[T]); endclass\n\
+         class C implements I; typedef string T; virtual function void f(int a[T]); endfunction endclass\n\
+         module top; C c; endmodule\n",
+        2,
+        "f(",
+        &["`int[T]` (read as `int[string]`)".into(), "`I::f` (§8.20, §8.26)".into()],
+    );
+}
+
 /// A bound whose value an instantiation, a specialization or elaboration
 /// gives is not compared: nothing is reported for it, whatever the other
 /// header writes.
@@ -40511,13 +40701,25 @@ fn a_bound_name_resolution_cannot_read_is_not_compared() {
             "int a[W]",
             "int a[5]",
         ),
-        // A variable, an enumeration name and a type name.
+        // A variable, an enumeration name and a type with a dependent width.
         ("", "int W;", "", "int a[W]", "int a[5]"),
         ("", "typedef enum {W = 4} e_t;", "", "int a[W]", "int a[5]"),
-        ("", "typedef int T;", "", "int a[T]", "int a[string]"),
-        // A name through a class or `$unit`.
-        ("", "", "localparam W = 4;", "int a[4]", "int a[C::W + 1]"),
-        ("parameter W = 4;", "", "", "int a[$unit::W]", "int a[5]"),
+        (
+            "",
+            "parameter W = 4; typedef bit [W-1:0] T;",
+            "",
+            "int a[T]",
+            "int a[string]",
+        ),
+        // A repeated lookup cannot turn a time-dependent alias into a
+        // comparable type by caching the default time scale.
+        (
+            "",
+            "typedef bit [int'(1ns):0] T;",
+            "",
+            "int a[T], int b[T]",
+            "int a[string], int b[string]",
+        ),
         // The name of an argument, which is no constant.
         (
             "",

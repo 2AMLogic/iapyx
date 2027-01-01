@@ -21308,6 +21308,126 @@ fn array_dimensions_in_external_method_prototypes() {
     );
 }
 
+/// A typedef names the index type of an associative array (§6.18, §7.8).
+/// Compare it by the matching rules of §6.22.1 for both an external
+/// definition (§8.24) and a virtual override (§8.20).
+#[test]
+fn typedef_indexes_in_method_prototypes() {
+    let method = |unit: &str, declared: &str, defined: &str| {
+        format!(
+            "{unit} module top; class C; extern function void f(int a[{declared}]); endclass\n\
+             function void C::f(int a[{defined}]); endfunction\n\
+             initial begin C c; c = new; end endmodule\n"
+        )
+    };
+    let integer = |defined: &str| method("typedef int T;", "T", defined);
+    let qualified = |declared: &str, defined: &str| {
+        format!(
+            "typedef string T; parameter W = 4; module top; typedef bit T; localparam W = 6;\n\
+             class C; typedef int T; localparam W = 8; extern function void f(int a[{declared}]); endclass\n\
+             function void C::f(int a[{defined}]); endfunction\n\
+             initial begin C c; c = new; end endmodule\n"
+        )
+    };
+    let external = "External methods are not yet supported";
+    let mismatch = "PROTOTYPEMIS";
+    check_typed(
+        "method-typedef-indexes",
+        &[
+            Typed {
+                name: "alias_and_its_type",
+                program: &integer("int"),
+                verilator: "",
+                iverilog: external,
+                ours: &[],
+            },
+            Typed {
+                name: "alias_and_a_matching_vector",
+                program: &integer("bit signed [31:0]"),
+                verilator: mismatch,
+                iverilog: external,
+                ours: &[],
+            },
+            Typed {
+                name: "alias_and_a_different_index",
+                program: &integer("string"),
+                verilator: mismatch,
+                iverilog: external,
+                ours: &["`int[string]` where the prototype declares `int[T]` (read as `int[int]`)"],
+            },
+            Typed {
+                name: "alias_and_a_fixed_dimension",
+                program: &integer("4"),
+                verilator: mismatch,
+                iverilog: external,
+                ours: &["`int[4]` where the prototype declares `int[T]` (read as `int[int]`)"],
+            },
+            Typed {
+                name: "package_index",
+                program: &method("package p; typedef string K; endpackage", "p::K", "int"),
+                verilator: mismatch,
+                iverilog: external,
+                ours: &["`int[p::K]` (read as `int[string]`)"],
+            },
+            Typed {
+                name: "class_and_unit_indexes",
+                program: &qualified("C::T", "$unit::T"),
+                verilator: mismatch,
+                iverilog: "syntax error",
+                ours: &["`int[$unit::T]` (read as `int[string]`) where the prototype declares `int[C::T]` (read as `int[int]`)"],
+            },
+            Typed {
+                name: "unit_bound",
+                program: &qualified("$unit::W", "5"),
+                verilator: mismatch,
+                iverilog: external,
+                ours: &["`int[$unit::W]` (read as `int[0:3]`)"],
+            },
+            Typed {
+                name: "class_bound",
+                program: &qualified("C::W + 1", "4"),
+                verilator: mismatch,
+                iverilog: "syntax error",
+                ours: &["`int[C::W + 1]` (read as `int[0:8]`)"],
+            },
+            Typed {
+                name: "two_names_of_one_enum",
+                program: &method("typedef enum {A, B} E; typedef E T;", "E", "T"),
+                verilator: "",
+                iverilog: external,
+                ours: &[],
+            },
+            Typed {
+                name: "index_inside_a_named_argument_type",
+                program: "typedef int Key; typedef int Map[Key]; module top; class C; extern function void f(Map a); endclass\n\
+                          function void C::f(int a[string]); endfunction\n\
+                          initial begin C c; c = new; end endmodule\n",
+                verilator: mismatch,
+                iverilog: external,
+                ours: &["`int[string]` where the prototype declares `Map` (read as `int[int]`)"],
+            },
+            Typed {
+                name: "index_inside_a_named_return_type",
+                program: "typedef int Key; typedef int Map[Key]; typedef int Other[string]; module top; class C; extern function Map f(); endclass\n\
+                          function Other C::f(); endfunction\n\
+                          initial begin C c; c = new; end endmodule\n",
+                verilator: mismatch,
+                iverilog: external,
+                ours: &["return type `Other` (read as `int[string]`) where the prototype of `f` declares `Map` (read as `int[int]`)"],
+            },
+            Typed {
+                name: "override_hides_index_type",
+                program: "module top; class B; typedef int T; virtual function void f(int a[T]); endfunction endclass\n\
+                          class D extends B; typedef string T; function void f(int a[T]); endfunction endclass\n\
+                          initial begin D d; d = new; end endmodule\n",
+                verilator: "",
+                iverilog: "Type names are not valid expressions here",
+                ours: &["`int[T]` (read as `int[string]`) where the method it overrides has `int[T]` (read as `int[int]`)"],
+            },
+        ],
+    );
+}
+
 /// IEEE 1800 §6.20.4, §6.22.1, §8.20 and §8.24. A bound that names a local
 /// parameter, or a parameter of a package or of the compilation unit, is
 /// read where its header is written: the arguments in the class, and the

@@ -1,9 +1,9 @@
-//! The built-in types a subroutine header writes, compared as matching types
+//! The types a subroutine header writes, compared as matching types
 //! (IEEE 1800 §6.22.1) for the prototypes of §8.20 and §8.24.
 //!
-//! A dimension is evaluated where its bounds are constants name resolution
-//! can read: literals, local parameters and the parameters of a package or
-//! of the compilation unit. Other types wait for the type system.
+//! A dimension is evaluated where its bounds and index types can be read
+//! from literals, typedefs, local parameters and the parameters of a
+//! package or of the compilation unit.
 
 use super::*;
 use crate::typing::data_type::{
@@ -18,8 +18,7 @@ use std::cell::OnceCell;
 pub(super) struct Written {
     data: DataType,
     text: String,
-    /// Whether a dimension names a constant, whose value the text does not
-    /// show.
+    /// Whether the text names a type or constant that needs resolving.
     named: bool,
 }
 
@@ -28,17 +27,17 @@ impl Written {
         self.data.matches_type(&other.data)
     }
 
-    /// The type for a report: as written, and as read too when a dimension
-    /// names a constant, two headers written alike naming different ones
-    /// where their scopes differ.
+    /// Show the resolved type alongside any names. The same spelling in
+    /// two headers can refer to different declarations.
     pub(super) fn shown(&self) -> String {
         if !self.named {
             return format!("`{}`", self.text);
         }
         let read = match &self.data {
             DataType::Array(array) => {
-                let dimensions: String = array.dims.iter().map(ToString::to_string).collect();
-                format!("{}{dimensions}", array.element)
+                let (dimensions, element) = array.shape();
+                let dimensions: String = dimensions.map(ToString::to_string).collect();
+                format!("{element}{dimensions}")
             }
             data => data.to_string(),
         };
@@ -46,7 +45,7 @@ impl Written {
     }
 }
 
-/// The names the dimension `node` writes.
+/// The identifiers in a type or dimension.
 fn names(node: &SyntaxNode) -> impl Iterator<Item = iapyx_syntax::SyntaxToken> + '_ {
     node.descendant_tokens()
         .filter(|token| matches!(token.kind(), IDENT | ESCAPED_IDENT))
@@ -58,19 +57,21 @@ fn names(node: &SyntaxNode) -> impl Iterator<Item = iapyx_syntax::SyntaxToken> +
 /// class, where that is written.
 pub(super) struct Subroutine<'a> {
     builder: &'a Builder,
+    constants: &'a specialization::ConstantBindings,
     file: FileId,
     node: &'a SyntaxNode,
     arguments: ScopeId,
     result: ScopeId,
     /// The names the subroutine declares, its arguments and what its body
     /// declares, and whether the body imports a package, which may give the
-    /// subroutine any name. Read when a dimension first writes a name.
+    /// subroutine any name. Read on the first use of a name in a type.
     own: OnceCell<(BTreeSet<String>, bool)>,
 }
 
 impl<'a> Subroutine<'a> {
     pub(super) fn new(
         builder: &'a Builder,
+        constants: &'a specialization::ConstantBindings,
         file: FileId,
         node: &'a SyntaxNode,
         arguments: ScopeId,
@@ -78,6 +79,7 @@ impl<'a> Subroutine<'a> {
     ) -> Self {
         Self {
             builder,
+            constants,
             file,
             node,
             arguments,
@@ -98,15 +100,16 @@ impl<'a> Subroutine<'a> {
         let (own, imports) = self.own.get_or_init(|| {
             let mut own = BTreeSet::new();
             let mut imports = false;
-            // Everything the subroutine writes after its own name.
-            let written = self.node.children().filter(|child| child.kind() != NAME);
-            for declared in written.flat_map(|child| child.descendants()) {
-                match declared.kind() {
-                    NAME => own.extend(
+            for node in self.node.descendants() {
+                // A NAME inside a type path is a use, not a declaration.
+                if node.kind() == PATH_NAME {
+                    continue;
+                }
+                imports |= node.kind() == IMPORT_DECL;
+                for declared in node.child_nodes(NAME) {
+                    own.extend(
                         names(&declared).map(|token| identifier_key(token.text()).to_owned()),
-                    ),
-                    IMPORT_DECL => imports = true,
-                    _ => {}
+                    );
                 }
             }
             (own, imports)
@@ -115,10 +118,10 @@ impl<'a> Subroutine<'a> {
     }
 }
 
-/// Read a dimension of `subroutine` written in `scope`, each name as it is
-/// declared where the dimension stands (§6.5, §26.3). An incomplete
+/// Read a type or dimension of `subroutine` in its declaration scope,
+/// respecting the order of declarations and imports (§6.5, §26.3). An incomplete
 /// evaluation cannot establish a mismatch.
-fn dimension<T>(
+fn in_header<T>(
     subroutine: &Subroutine<'_>,
     scope: ScopeId,
     node: &SyntaxNode,
@@ -130,7 +133,9 @@ fn dimension<T>(
     let used = Use::at(subroutine.file, node);
     subroutine
         .builder
-        .constant_in(scope, used, |evaluator| read(evaluator, node))
+        .constant_in(subroutine.constants, scope, used, |evaluator| {
+            read(evaluator, node)
+        })
 }
 
 fn unpacked(subroutine: &Subroutine<'_>, node: &SyntaxNode) -> Option<ArrayDimension> {
@@ -139,7 +144,7 @@ fn unpacked(subroutine: &Subroutine<'_>, node: &SyntaxNode) -> Option<ArrayDimen
     if ast::UnpackedDimension::from_syntax(node.clone()).is_queue() {
         return Some(ArrayDimension::Queue { bound: None });
     }
-    dimension(subroutine, subroutine.arguments, node, |evaluator, node| {
+    in_header(subroutine, subroutine.arguments, node, |evaluator, node| {
         evaluator.array_dimension(node)
     })
 }
@@ -183,12 +188,27 @@ fn data_type(
             SyntaxElement::Node(child) => match child.kind() {
                 NAME | DECL_ITEM => break,
                 ATTRIBUTE => {}
+                // A typedef can supply the element, the index type or the
+                // entire array (§6.18). Read any packed ranges on its use
+                // here, before adding the dimensions after the port name.
+                DATA_TYPE if child.child_node(PATH_EXPR).is_some() => {
+                    let Some(data) = in_header(subroutine, scope, &child, |evaluator, node| {
+                        evaluator.type_in(node)
+                    }) else {
+                        return Header::Unread;
+                    };
+                    return Header::Read(Written {
+                        data,
+                        text: child.text().to_string(),
+                        named: true,
+                    });
+                }
                 SIGNING => {
                     signed = child.first_token().map(|token| token.kind() == KW_signed);
                     text.push(child.text().to_string());
                 }
                 DIMENSION => {
-                    let range = dimension(subroutine, scope, &child, |evaluator, node| {
+                    let range = in_header(subroutine, scope, &child, |evaluator, node| {
                         evaluator.fixed_range(node, true)
                     });
                     match range {

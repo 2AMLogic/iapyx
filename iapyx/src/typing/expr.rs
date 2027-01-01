@@ -710,9 +710,11 @@ impl Evaluator<'_> {
         let kind = ast::expr_kind(node.clone());
         match &kind {
             Some(ExprKind::Number(number)) => self.number(number, ctx, want),
-            // `$root.top.a` is a name, not a call of a system function.
+            // `$unit::P` (§3.12.1) and a resolved hierarchical path such
+            // as `$root.top.a` start with a system identifier but name data.
             Some(ExprKind::Path(path))
                 if path.is_system()
+                    && path.name() != Some("$unit")
                     && !self
                         .hierarchical
                         .iter()
@@ -1292,7 +1294,9 @@ impl Evaluator<'_> {
     /// (`crate::elab::plan::hierarchy::const_fn`).
     pub(crate) fn path_name(&mut self, path: &SyntaxNode) -> Evaluated {
         match ast::PathExpr::cast(path.clone()) {
-            Some(expr) if expr.is_system() => self.system_function(&expr, None, true),
+            Some(expr) if expr.is_system() && expr.name() != Some("$unit") => {
+                self.system_function(&expr, None, true)
+            }
             Some(expr) => self.path_before(&expr, SELF, true, None),
             None => self.error(path.text_range(), "this expression is not a name"),
         }
