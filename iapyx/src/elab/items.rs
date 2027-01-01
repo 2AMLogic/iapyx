@@ -926,7 +926,7 @@ impl Elaborator<'_> {
             let Some(actual) = terminal.expr else {
                 continue;
             };
-            terminal.expr = match self.array_share(actual, 1, element, terminal.loc) {
+            terminal.expr = match self.array_share(actual, 1, &element, terminal.loc) {
                 array::Share::Whole => Some(actual),
                 array::Share::Part(part) => Some(part),
                 array::Share::Unconnected => None,
@@ -938,7 +938,7 @@ impl Elaborator<'_> {
                         format!(
                             "a terminal of a {kind} array of {} {kind}s takes `1` bit, to each {kind}, or `{}` bits, split between them, and `{text}` has {found}",
                             element.count,
-                            whole(1, element),
+                            whole(1, &element),
                         ),
                     );
                     None

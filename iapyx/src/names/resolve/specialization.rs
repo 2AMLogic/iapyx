@@ -2190,20 +2190,24 @@ impl Builder {
     /// Read an index in its lexical scope (§23.6), with the parameter values
     /// of this elaborated instance. The plan can evaluate the expression itself
     /// when intervening class or procedural scopes do not change its names.
+    /// Both evaluators preserve numeric overflow for the endpoint check.
     pub(super) fn select_index(
         &self,
         plan: &crate::elab::plan::Plan,
         reference: crate::elab::plan::ScopeId,
         scope: ScopeId,
         index: &SyntaxNode,
-    ) -> Option<i128> {
-        let plan_scope =
-            std::iter::successors(Some(scope), |&id| self.scopes[id].parent).find(|&id| {
+    ) -> super::IndexRead {
+        let Some(plan_scope) = std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
+            .find(|&id| {
                 !matches!(
                     self.scopes[id].kind,
                     ScopeKind::Class | ScopeKind::Block | ScopeKind::Function | ScopeKind::Task
                 )
-            })?;
+            })
+        else {
+            return super::IndexRead::Unknown;
+        };
         let tables = self.tables();
         let local = scope != plan_scope
             && index
@@ -2215,7 +2219,7 @@ impl Builder {
                     symbol(scope) != symbol(plan_scope)
                 });
         if !local {
-            return plan.constant(reference, index);
+            return plan.constant_index(reference, index);
         }
         let bindings =
             self.plan_parameter_bindings(plan, plan_scope, reference, &mut HashMap::new());
@@ -2228,8 +2232,14 @@ impl Builder {
             strict: None,
         };
         let mut diagnostics = Diagnostics::new();
-        let value = Evaluator::new(&reader, &mut diagnostics).evaluate(index, None)?;
-        diagnostics.is_empty().then(|| value.to_i128()).flatten()
+        // A local expression contains an identifier, so it cannot be a
+        // directly written decimal.
+        match Evaluator::new(&reader, &mut diagnostics).evaluate(index, None) {
+            Some(crate::typing::Value::Int(bits, sign)) if diagnostics.is_empty() => {
+                super::IndexRead::from_bits(&bits, sign)
+            }
+            _ => super::IndexRead::Unknown,
+        }
     }
 
     /// The bindings of `previous` that `bindings` gives the same thing.

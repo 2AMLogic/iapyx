@@ -1008,8 +1008,6 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 **What is not resolved**
 
 - A dimension whose constant expression the elaboration plan cannot read, one naming a parameter of a package or of `$unit`, is not compared, nor is a bound of a range select that the plan cannot read.
-- The sizes of a multidimensional array of instances are not compared either, as the plan reads none;
-- its count is.
 
 **Read by**
 
@@ -3198,10 +3196,9 @@ their verdicts. Those rows ran on the conda-forge build of the Verilator
 
 The resolver compares the sizes as it does for an array port, through the
 elaboration plan, which reads an instance array written as a size, `[3]`,
-as the range §7.4.2 makes it, `[0:2]`. Two sizes are not compared. The
-plan reads no multidimensional array of instances, so `leaf u[2][3](a)`
-with `bus a[2][4]()` is compared by count only, where Verilator 5.054
-refuses it with the message of those rows. A generic interface port at an
+as the range §7.4.2 makes it, `[0:2]`. Every dimension of a
+multidimensional array of instances is compared, so `leaf u[2][3](a)`
+with `bus a[2][4]()` is an error. A generic interface port at an
 array of instances, `leaf u[4](a)` with `leaf(interface p)`, is an internal
 fault of Verilator 5.054, `Not every generic interface implicit param is
 used`, as two instances of one generic port are, so the resolver's reading

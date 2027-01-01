@@ -36,6 +36,72 @@ use crate::design::{Code, Diagnostic, Loc, Scale, Section, Severity, TimeScale};
 #[cfg(test)]
 use crate::design::{path_segments, PathSegment};
 
+/// How an instance index compares with the design's signed 64-bit indices
+/// and the resolver's wider range arithmetic. Only an unknown operand
+/// leaves an endpoint unchecked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndexRead {
+    /// An index an elaborated element can answer to.
+    Index(i64),
+    /// A known integer outside the indices an elaborated design gives its
+    /// elements, which are the signed 64-bit integers.
+    Unaddressable(i128),
+    /// An integer or computed endpoint outside the signed 128-bit range.
+    Overflow,
+    /// No constant integer.
+    Unknown,
+}
+
+impl From<i128> for IndexRead {
+    fn from(number: i128) -> Self {
+        match i64::try_from(number) {
+            Ok(index) => Self::Index(index),
+            Err(_) => Self::Unaddressable(number),
+        }
+    }
+}
+
+impl IndexRead {
+    /// An integer's value determines whether it fits, even if its declared
+    /// width exceeds 128 bits. Keep X and Z distinct from numeric overflow.
+    pub(crate) fn from_bits(bits: &iapyx_value::Vec4, sign: iapyx_value::Sign) -> Self {
+        match crate::typing::index_number(bits, sign) {
+            Ok(Some(number)) => Self::from(number),
+            Ok(None) => Self::Unknown,
+            Err(_) => Self::Overflow,
+        }
+    }
+
+    /// The exact integer when available for range arithmetic. A select
+    /// must check for overflow separately before comparing its endpoints.
+    pub(crate) fn value(self) -> Option<i128> {
+        match self {
+            Self::Index(index) => Some(i128::from(index)),
+            Self::Unaddressable(number) => Some(number),
+            Self::Overflow | Self::Unknown => None,
+        }
+    }
+}
+
+/// How a bound of an instance array, an index of a `defparam` target or an
+/// index in a hierarchical name reads `expr`, where `evaluated` is the
+/// value ordinary expression sizing gives it. Every path that names an
+/// element of an instance array uses this one rule, so that one index names
+/// one element: a directly written wide decimal keeps its magnitude
+/// ([`crate::typing::literal::decimal_magnitude`]), and an elaborated design
+/// gives an element only an index of the signed 64-bit range that a range
+/// bound and a hierarchical select read (IEEE 1800 §23.3.2, §23.6).
+pub(super) fn element_index(expr: &iapyx_syntax::SyntaxNode, evaluated: &Value) -> IndexRead {
+    match crate::typing::literal::decimal_magnitude(expr) {
+        Some(Ok(number)) => IndexRead::from(number),
+        Some(Err(_)) => IndexRead::Overflow,
+        None => match evaluated {
+            Value::Int(bits, sign) => IndexRead::from_bits(bits, *sign),
+            _ => IndexRead::Unknown,
+        },
+    }
+}
+
 /// Which kind of definition a scope is an instance of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DefinitionKind {
@@ -155,7 +221,7 @@ pub struct Specparam {
 /// A port or a terminal of each element takes the bits its actual gives it:
 /// all of them when the actual is as wide as the port, else the part that
 /// is the element's share of an actual as wide as the whole array.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArrayElement {
     /// The elements of the array.
     pub count: usize,
@@ -163,6 +229,23 @@ pub struct ArrayElement {
     /// 0 for the element of the left bound, which takes the most
     /// significant bits.
     pub ordinal: usize,
+    /// The elements of each dimension of the array, the leftmost first.
+    pub spans: std::sync::Arc<[usize]>,
+}
+
+impl ArrayElement {
+    /// The element's position in each dimension, from the left bound of
+    /// that dimension as written: [`ArrayElement::ordinal`] with the
+    /// rightmost dimension varying fastest.
+    pub(crate) fn places(&self) -> Vec<usize> {
+        let mut rest = self.ordinal;
+        let mut places = vec![0; self.spans.len()];
+        for (place, &span) in places.iter_mut().zip(self.spans.iter()).rev() {
+            *place = rest % span;
+            rest /= span;
+        }
+        places
+    }
 }
 
 /// One scope of the hierarchy: a root, an instance, a gate or a generate
@@ -231,9 +314,15 @@ impl Scope {
     }
 
     /// The index of the scope in the array of instances or of generate
-    /// blocks it is an element of (IEEE 1800 §23.6, §27.4).
+    /// blocks it is an element of (IEEE 1800 §23.6, §27.4); the first
+    /// index of an instance array of several dimensions.
     pub(crate) fn index(&self) -> Option<i128> {
-        self.segment.index
+        self.segment.indices.first().copied()
+    }
+
+    /// Every index of the scope, one per dimension of its array.
+    pub(crate) fn indices(&self) -> &[i128] {
+        &self.segment.indices
     }
 }
 
@@ -242,14 +331,14 @@ impl Scope {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ScopeSegment {
     identifier: String,
-    index: Option<i128>,
+    indices: Vec<i128>,
 }
 
 impl ScopeSegment {
-    fn new(identifier: impl Into<String>, index: Option<i128>) -> Self {
+    fn new(identifier: impl Into<String>, indices: impl IntoIterator<Item = i128>) -> Self {
         Self {
             identifier: identifier.into(),
-            index,
+            indices: indices.into_iter().collect(),
         }
     }
 
@@ -257,14 +346,15 @@ impl ScopeSegment {
     /// identifier as an array index (IEEE 1364-2005 §2.7.1).
     fn matches(&self, written: &Self) -> bool {
         use crate::typing::scope::identifier_key;
-        self.index == written.index
+        self.indices == written.indices
             && identifier_key(&self.identifier) == identifier_key(&written.identifier)
     }
 
     fn local_name(&self) -> String {
-        match self.index {
-            Some(_) => self.to_string(),
-            None => self.identifier.clone(),
+        if self.indices.is_empty() {
+            self.identifier.clone()
+        } else {
+            self.to_string()
         }
     }
 }
@@ -275,7 +365,7 @@ impl fmt::Display for ScopeSegment {
         if self.identifier.starts_with('\\') {
             f.write_str(" ")?;
         }
-        if let Some(index) = self.index {
+        for index in &self.indices {
             write!(f, "[{index}]")?;
         }
         Ok(())
@@ -573,8 +663,12 @@ impl Plan {
     #[cfg(test)]
     pub fn find(&self, path: &str) -> Option<ScopeId> {
         let mut at: Option<ScopeId> = None;
-        for PathSegment { identifier, index } in path_segments(path)? {
-            let segment = ScopeSegment::new(identifier, index);
+        for PathSegment {
+            identifier,
+            indices,
+        } in path_segments(path)?
+        {
+            let segment = ScopeSegment::new(identifier, indices);
             let candidates = match at {
                 Some(parent) => &self.scopes[parent].children,
                 None => &self.roots,

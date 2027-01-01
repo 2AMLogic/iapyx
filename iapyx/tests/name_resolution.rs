@@ -3843,6 +3843,97 @@ fn an_instance_array_declared_in_a_generate_loop_is_compared_with_its_own_sizes(
 }
 
 #[test]
+fn an_instance_array_bound_is_read_as_a_hierarchical_index_reads_it() {
+    // The declaration, an interface connection and a hierarchical name read
+    // a directly written wide decimal alike (§23.3.2, §23.6), so the second
+    // dimension below has two elements, not 4294967296, and the element the
+    // design gives that index answers to its own index.
+    let design = resolve(concat!(
+        "interface bus; endinterface\n",
+        "module leaf(bus p); endmodule\n",
+        "module top; bus a[2][2147483648:2147483647](); leaf u[2][2](a); endmodule\n",
+    ));
+    clean(&design);
+    for slice in [
+        "2147483648:2147483647",
+        "2147483647:2147483648",
+        "2147483648-:2",
+    ] {
+        let connect = |size| {
+            resolve(&format!(
+                "interface bus; endinterface\n\
+                 module leaf(bus p); endmodule\n\
+                 module top; bus a[2147483648:2147483647][3]();\n\
+                   leaf u[{size}][3](a[{slice}]); endmodule\n"
+            ))
+        };
+        clean(&connect(2));
+        one_error(&connect(1), &["array of 2x3 elements", "has 1x3 instances"]);
+    }
+    let design = resolve(concat!(
+        "module leaf; wire w; endmodule\n",
+        "module top; leaf u[1:0][4294967298:4294967298]();\n",
+        "initial $display(u[1][64'd4294967298].w); endmodule\n",
+    ));
+    clean(&design);
+    // The element of the ordinary 32-bit reading of that bound is none.
+    one_error(
+        &resolve(concat!(
+            "module leaf; wire w; endmodule\n",
+            "module top; leaf u[1:0][4294967298:4294967298]();\n",
+            "initial $display(u[1][2].w); endmodule\n",
+        )),
+        &[selects_nothing(
+            "2",
+            "instance array `u`",
+            "its elements are indexed 4294967298",
+            "u[1][2].w",
+        )
+        .as_str()],
+    );
+}
+
+#[test]
+fn interface_dimensions_and_slices_check_the_size_at_integer_limits() {
+    // An invalid negative size still disagrees with a two-element port.
+    one_error(
+        &resolve(concat!(
+            "interface bus; endinterface\n",
+            "module leaf(bus p[2]); endmodule\n",
+            "module top; bus a[-1](); leaf u(a); endmodule\n",
+        )),
+        &["array of 0 elements"],
+    );
+
+    // A signed difference of i128::MIN has an unsigned magnitude of 2^127.
+    // The dimension and its full slice both have one more element than that.
+    for (bounds, size) in [
+        (format!("-1:{}", i128::MAX), Some((1u128 << 127) + 1)),
+        (format!("{}:-1", i128::MAX), Some((1u128 << 127) + 1)),
+        (format!("0:{}", i128::MAX), Some(1u128 << 127)),
+        // The entire signed domain has 2^128 elements, beyond even u128.
+        (format!("{}:{}", i128::MIN, i128::MAX), None),
+    ] {
+        for actual in ["a".to_owned(), format!("a[{bounds}]")] {
+            let design = resolve(&format!(
+                "interface bus; endinterface\n\
+                 module leaf(bus p); endmodule\n\
+                 module top; bus a[{bounds}][2]();\n\
+                   leaf u[2][2]({actual}); endmodule\n"
+            ));
+            if let Some(size) = size {
+                one_error(
+                    &design,
+                    &[&format!("array of {size}x2 elements"), "has 2x2 instances"],
+                );
+            } else {
+                clean(&design);
+            }
+        }
+    }
+}
+
+#[test]
 fn an_index_of_a_loop_generate_block_out_of_range_is_reported_at_the_index() {
     // "The index values in this array are the values assumed by the genvar
     // during elaboration" (§27.4), which need not be contiguous.
@@ -3987,6 +4078,15 @@ fn an_index_reads_the_name_a_named_block_declares() {
         "module top; localparam N = 2; child u[1:0]();\n",
         "initial begin : blk localparam N = 1; $display(u[N].z); end endmodule",
     )));
+    // A wide local parameter with a small, known value still gets checked.
+    one_error(
+        &resolve(concat!(
+            "module child; wire z; endmodule\n",
+            "module top; localparam N = 1; child u[1:0]();\n",
+            "initial begin : blk localparam N = 256'd2; $display(u[N].z); end endmodule",
+        )),
+        &["index 2 of instance array `u` is out of range"],
+    );
 }
 
 #[test]
@@ -10348,6 +10448,104 @@ fn an_indexed_range_on_an_interface_actual_checks_indices_at_integer_limits() {
             )],
         );
     }
+}
+
+#[test]
+fn an_instance_index_outside_the_design_index_range_is_out_of_range_not_unknown() {
+    // An elaborated design indexes its elements by the signed 64-bit
+    // integers (§23.3.2, §23.6), so an index the design knows to be an
+    // integer outside that range answers for no element of any dimension and
+    // is reported as out of range, with the integer that was written. Only
+    // an index the design gives no integer at all is left to elaboration.
+    let read = |index: &str| {
+        format!(
+            "module leaf; wire w; endmodule\n\
+             module top;\n\
+             localparam B = 66'd36893488147419103232;\n\
+             leaf u[4]();\n\
+             initial $display(u[{index}].w);\n\
+             endmodule"
+        )
+    };
+    for (index, value) in [
+        ("B", "36893488147419103232"),
+        // Written as a plain decimal, the index keeps its magnitude instead
+        // of the value 32-bit decimal sizing would truncate it to, which
+        // would read an unusable index as a legal element.
+        ("36893488147419103232", "36893488147419103232"),
+        ("-18446744073709551616", "-18446744073709551616"),
+        (
+            "-170141183460469231731687303715884105728",
+            "-170141183460469231731687303715884105728",
+        ),
+        (
+            "170141183460469231731687303715884105728",
+            "170141183460469231731687303715884105728",
+        ),
+        (
+            "128'h8000_0000_0000_0000_0000_0000_0000_0000",
+            "128'h8000_0000_0000_0000_0000_0000_0000_0000",
+        ),
+        ("256'd4", "4"),
+    ] {
+        one_error_at(
+            &read(index),
+            5,
+            &format!("[{index}].w"),
+            &[selects_nothing(
+                value,
+                "instance array `u`",
+                "its elements are indexed from 0 to 3",
+                &format!("u[{index}].w"),
+            )],
+        );
+    }
+    // An index the design gives no integer stays unchecked here.
+    clean(&resolve(&read("1'bx")));
+    clean(&resolve(&read("256'd0")));
+    clean(&resolve(&read("4294967296+0")));
+
+    // A decimal beyond i128 is still a known invalid endpoint, even
+    // when ordinary expression sizing would turn it into zero.
+    let overflow = "170141183460469231731687303715884105728";
+    for range in [
+        format!("{overflow}:0"),
+        format!("0:{overflow}"),
+        format!("{overflow}+:1"),
+    ] {
+        let design = resolve(&format!(
+            "interface bus; endinterface\n\
+             module leaf(bus p[1]); endmodule\n\
+             module top; bus a[4](); leaf u(a[{range}]); endmodule\n"
+        ));
+        one_error(
+            &design,
+            &["an endpoint of the range select", "is out of range"],
+        );
+    }
+
+    // A declared bound outside the range keeps its value too, so the size of
+    // the dimension is still compared with the interface port array.
+    let declared = |bound: &str| {
+        format!(
+            "interface bus; endinterface\n\
+             module leaf(bus p[2]); endmodule\n\
+             module top;\n\
+             localparam B = 66'd36893488147419103232;\n\
+             bus a[{bound}:{bound}]();\n\
+             leaf u(.p(a));\n\
+             endmodule"
+        )
+    };
+    one_error_at(
+        &declared("B"),
+        6,
+        "a)",
+        &["`a` is an array of 1 element".to_owned()],
+    );
+    // A bound the design gives no integer leaves the dimension without a
+    // fixed size, and the comparison to elaboration.
+    clean(&resolve(&declared("1'bx")));
 }
 
 #[test]
@@ -24996,15 +25194,21 @@ fn a_mismatch_between_an_interface_array_and_an_array_of_instances_is_reported()
         &design,
         &["t.sv:3:54: error: `a` is an array of 3 elements; the instance array `u` of `leaf` has 4 instances (a in the instance `top.y.m.u`)"],
     );
-    // The sizes of a multidimensional array of instances are not compared:
-    // the elaboration plan reads none yet, so the count is.
-    for top in [
-        "bus a[2][4](); leaf u[2][3](a);",
-        "bus a[4][2](); leaf u[2][3](a[0:1]);",
+    // Every dimension of a multidimensional array of instances is compared.
+    for (top, written, elements) in [
+        ("bus a[2][4](); leaf u[2][3](@a);", "a", "2x4"),
+        ("bus a[4][2](); leaf u[2][3](@a[0:1]);", "a[0:1]", "2x2"),
     ] {
-        let (_, design) = connect("bus p", top);
-        clean(&design);
+        let (column, design) = connect("bus p", top);
+        one_error(
+            &design,
+            &[&format!(
+                "t.sv:3:{column}: error: `{written}` is an array of {elements} elements; the instance array `u` of `leaf` has 2x3 instances ({written})"
+            )],
+        );
     }
+    let (_, design) = connect("bus p", "bus a[2][3](); leaf u[2][3](a);");
+    clean(&design);
     // A slice as wide as the instance array distributes over it.
     for (formal, top) in [
         ("bus p", "bus a[4](); leaf u[2](.p(a[0:1]));"),
