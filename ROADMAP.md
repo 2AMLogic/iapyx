@@ -11,7 +11,7 @@ against one reference process per test ([`README.md`](README.md) §Targets, #29)
 Nothing simulates yet; the work in front of it is finishing elaboration and
 building the kernel.
 
-Status as of 2026-12-26, `main` @ `3b342943`. This file orders the work. It is
+Status as of 2026-12-28, `main` @ `bc0db75e`. This file orders the work. It is
 not the evidence: the evidence of record is the coverage documents under
 [`docs/`](docs/), [`CHANGELOG.md`](CHANGELOG.md) with the changes not yet
 released under `changelog.d/`, and the epics (#7, #12, #17, #21, #25). The
@@ -75,8 +75,6 @@ Not done:
 - **Land the kernel architecture note** (#18; PR #47). It decides the
   execution strategy with a measured prototype, and epic #17's execution phase
   follows it.
-- **Share the conformance runner's resolved inputs** with the elaboration
-  harness (#249; PR #253).
 
 ## Next
 
