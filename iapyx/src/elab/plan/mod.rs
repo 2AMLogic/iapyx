@@ -13,8 +13,8 @@ pub(super) use hierarchy::const_fn::{
     argument_types, data_type, declared_parameter_type, elaborated_type, expression_annotated,
     expression_at_corner, expression_resolved, expression_type_resolved, in_width_resolved,
     inspect_expression_resolved, lookup_resolved, query_expression_resolved, specparam_annotated,
-    token_resolved, type_resolved, written_dimension, written_type, Declaration, ExpressionResult,
-    Formals, Lowered, Site,
+    specparam_at_corner, token_resolved, type_resolved, written_dimension, written_type,
+    Declaration, ExpressionResult, Formals, Lowered, Site,
 };
 
 use std::collections::BTreeMap;

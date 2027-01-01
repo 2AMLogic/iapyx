@@ -34,8 +34,10 @@ pub(crate) trait Expressions {
     /// read, which is reported.
     fn unpacked_dimension(&mut self, dimension: &SyntaxNode) -> Option<ArrayDimension>;
 
-    /// Reads a constant expression in a context of `width` bits: the value
-    /// a typed parameter takes from its initializer (§11.8.2).
+    /// Reads the initializer of a value parameter in a context of `width`
+    /// bits (§11.8.2), or on its own where the declaration gives no width.
+    /// It is the source of an assignment, which [`Self::expression`] with no
+    /// target is not (IEEE 1800-2017 §11.4.14).
     fn expression_in_width(&mut self, node: &SyntaxNode, width: Option<u32>) -> Read;
 
     /// The value a parameter or a loop index of this scope denotes, when the
@@ -583,7 +585,7 @@ fn evaluate_value(
     let inner = const_fn::through_paren(node);
     let form = inner.kind();
     match ty {
-        ResolvedType::Error => plain(cx.expression(node, None).value),
+        ResolvedType::Error => plain(cx.expression_in_width(node, None).value),
         ResolvedType::Type => match form {
             DATA_TYPE => plain(data_type(cx, node)),
             _ => {
@@ -614,7 +616,7 @@ fn evaluate_value(
             plain(cx.expression(node, target.as_ref()).value)
         }
         ResolvedType::Array { .. } => {
-            let value = cx.expression(node, None).value;
+            let value = cx.expression_in_width(node, None).value;
             match value {
                 Value::Array { .. } | Value::Error => plain(convert(cx, value, ty, node)),
                 _ => {
@@ -638,7 +640,7 @@ fn evaluate_value(
             }
             let width = ty.width();
             let (value, inferred) = if matches!(ty, ResolvedType::Inferred(_)) {
-                let read = cx.expression(node, None);
+                let read = cx.expression_in_width(node, None);
                 (read.value, Some(read.ty))
             } else {
                 (cx.expression_in_width(node, width).value, None)

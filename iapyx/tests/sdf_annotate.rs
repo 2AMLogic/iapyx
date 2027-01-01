@@ -1622,6 +1622,44 @@ fn design_values_keep_their_corner_and_sign() {
     assert_eq!(limits, &[Some(-1_000), Some(3_000)]);
 }
 
+/// A `LABEL` increments the value the declaration gives the specparam at each
+/// corner: a stream is left-justified in the range at the minimum and the
+/// maximum too (IEEE 1800-2017 §11.4.14, §6.20.5), so adding zero keeps the
+/// delays of the design.
+#[test]
+fn an_increment_starts_from_the_converted_value_at_each_corner() {
+    for declared in [
+        "specparam [15:0] D = {>>{(8'd1:8'd2:8'd3)}};",
+        "localparam string S = (8'd1:8'd2:8'd3); specparam [15:0] D = {>>{S}};",
+    ] {
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(&format!(
+            "`timescale 1ps/1ps\nmodule gate (output wire y, input wire a);\n\
+                 {declared}\nspecify (a => y) = D; endspecify\nendmodule\n\
+                 module top; wire y, a; gate u (.y(y), .a(a)); endmodule\n"
+        ));
+        assert!(parse.is_ok(), "{}", parse.render("t.sv"));
+        let design = elaborate_for_sdf(vec![SourceFile::new("t.sv", parse)], None);
+        assert!(!design.has_errors(), "{}", design.render());
+        let top = instance(&design, "top");
+        let id = path(&design, instance(&design, "top.u"), "(a => y)");
+        for (corner, units) in [(Corner::Min, 256), (Corner::Typ, 512), (Corner::Max, 768)] {
+            for (labels, expected) in [
+                ("", units),
+                ("(LABEL (INCREMENT (D (0))))", units),
+                ("(LABEL (INCREMENT (D (1))))", units + 1),
+            ] {
+                let found = delays(&design, top, labels, corner);
+                assert_eq!(found.warnings, [], "{declared} {labels}");
+                assert_eq!(
+                    found.path(id).delay[T],
+                    Some(expected * 1_000),
+                    "{declared} {labels} {corner:?}"
+                );
+            }
+        }
+    }
+}
+
 /// SDF 3.0 §3-28: an edge of an entry is not met by the opposite one of an
 /// edge list.
 #[test]

@@ -11,7 +11,8 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, ArrayType, DataType, Range, StructType};
 use crate::typing::evaluator::{
-    checked_total, checked_width, Context, Evaluated, Evaluator, PatternOrigin, Unwrapped, SELF,
+    checked_total, checked_width, stream_at, Context, Evaluated, Evaluator, OperandState,
+    PatternOrigin, Unwrapped, SELF,
 };
 use crate::typing::expr::operands;
 use crate::typing::expr::{index_number, integral_bits, signs_together, wildcard_eq, Index, Tag};
@@ -152,8 +153,18 @@ impl Evaluator<'_> {
             .unwrap_or_default()
     }
 
-    /// Reads one argument of a call in a context.
-    pub(crate) fn argument(&mut self, argument: &ast::Arg, ctx: Context, want: bool) -> Evaluated {
+    /// Reads one argument of a call on its own: one of a system function or
+    /// a method, where no formal argument gives it a type.
+    pub(crate) fn argument(&mut self, argument: &ast::Arg, want: bool) -> Evaluated {
+        match argument.expr() {
+            Some(ast::Expr::Node(kind)) => self.eval(kind.syntax(), SELF, want),
+            _ => self.argument_in(argument, SELF, want),
+        }
+    }
+
+    /// Reads one argument of a call as the source of an assignment to a
+    /// formal argument that gives `ctx` (IEEE 1800-2017 §10.8).
+    fn argument_in(&mut self, argument: &ast::Arg, ctx: Context, want: bool) -> Evaluated {
         match argument.expr() {
             Some(ast::Expr::Node(kind)) => self.assignment_source(kind.syntax(), ctx, want),
             Some(ast::Expr::Str(token)) => self.string_literal(&token, ctx),
@@ -177,7 +188,7 @@ impl Evaluator<'_> {
                 return evaluated;
             }
         }
-        self.argument(argument, Context::of_target(target), want)
+        self.argument_in(argument, Context::of_target(target), want)
     }
 
     /// An explicitly typed pattern is a self-determined expression (§10.9).
@@ -259,8 +270,18 @@ impl Evaluator<'_> {
                 Err(reported) => return reported,
             }
         };
-        let operand_type = self.value_of_node(&inner, SELF, false).ty;
-        let read = |ev: &mut Self, ctx: Context| ev.value_of_node(&inner, ctx, want);
+        // A cast that takes its type from its operand -- a signing cast or
+        // `const` -- gives a stream no width of its own, so such a stream
+        // does not stand where a dynamically sized operand is read.
+        let from_operand = operand_cast(node).is_some();
+        let cast_operand = |ev: &mut Self, ctx: Context, want: bool| {
+            if from_operand {
+                ev.value_of_node(&inner, ctx, want)
+            } else {
+                ev.with_stream_source(&inner, |ev| ev.value_of_node(&inner, ctx, want))
+            }
+        };
+        let operand_type = cast_operand(self, SELF, false).ty;
         if operand_type == DataType::Error {
             return Self::poison();
         }
@@ -272,6 +293,7 @@ impl Evaluator<'_> {
             Ok(cast) => cast,
             Err(reported) => return reported,
         };
+        let read = |ev: &mut Self, ctx: Context| cast_operand(ev, ctx, want);
         if cast_type == DataType::Error {
             return Self::poison();
         }
@@ -664,27 +686,44 @@ impl Evaluator<'_> {
                 "a `with` clause of a streaming concatenation",
             );
         }
+        let placed = self.stream_source == Some(node.text_range());
+        // Whether an operand gave no value and no type gives its width. The
+        // type is then one bit for want of the width: what encloses a placed
+        // stream gives the result its type, and takes none from this one.
+        let mut unread = false;
         let mut parts: Vec<Vec4> = Vec::new();
         let mut total = 0u128;
         for expression in streaming.expressions() {
-            let evaluated = self.value_of_node(&expression, SELF, want);
+            // An operand that is itself a stream takes the place of this
+            // one: it may read a dynamically sized operand only where this
+            // stream may (§11.4.14). An unplaced stream passes no permission
+            // down, so a nested stream is reported where a bare one is.
+            let evaluated = if placed {
+                self.with_stream_source(&expression, |this| {
+                    this.value_of_node(&expression, SELF, want)
+                })
+            } else {
+                self.value_of_node(&expression, SELF, want)
+            };
             if evaluated.ty == DataType::Error {
                 return Self::poison();
             }
+            // A stream inside this one that holds no bit adds none: the zero
+            // bit it stands for is that of a whole value alone. One that gave
+            // no value leaves the width of this one open too.
+            if evaluated.state == OperandState::Ignored {
+                continue;
+            }
+            unread |= evaluated.value.is_none() && stream_at(&expression).is_some();
             // An integral operand is one part. An unpacked array or struct
             // of a fixed width is the parts of its elements, from the left
             // bound, and of its members, in the order declared (§11.4.14.1).
             let integral = evaluated.ty.bit_width();
+            // `None` for an operand whose width its value alone gives.
             let width = match integral {
-                Some(width) => u128::from(width),
+                Some(width) => Some(u128::from(width)),
                 None if super::system::is_bit_stream(&evaluated.ty) => {
-                    let Some(width) = stream_slice_bits(&evaluated.ty) else {
-                        return self.unsupported(
-                            expression.text_range(),
-                            "a dynamically sized bit-stream operand of a streaming concatenation",
-                        );
-                    };
-                    width
+                    stream_slice_bits(&evaluated.ty)
                 }
                 None => {
                     return self.error(expression.text_range(), format!(
@@ -693,19 +732,42 @@ impl Evaluator<'_> {
                     ))
                 }
             };
+            if width.is_none() && !placed {
+                return self.unsupported(
+                    expression.text_range(),
+                    "a dynamically sized bit-stream operand of a streaming concatenation \
+                     that is not the source of an assignment or the operand of a cast",
+                );
+            }
             // Refused before the bits of a wide aggregate are built.
-            total = total.saturating_add(width);
+            total = total.saturating_add(width.unwrap_or(0));
             if total > u128::from(MAX_WIDTH) {
                 return self.error(node.text_range(), "the streaming concatenation is too wide");
             }
             let bits = evaluated.value.as_ref().and_then(|value| match integral {
                 Some(_) => integral_bits(value).map(|bits| vec![bits]),
-                None => super::system::stream_parts(value),
+                None => super::system::stream_parts(value, &evaluated.ty),
             });
-            match bits {
-                Some(bits) => parts.extend(bits),
-                None => parts.push(Vec4::unknown(width as u32)),
+            match (bits, width) {
+                (Some(bits), Some(_)) => parts.extend(bits),
+                (Some(bits), None) => {
+                    let read: u128 = bits.iter().map(|part| u128::from(part.width())).sum();
+                    total = total.saturating_add(read);
+                    if total > u128::from(MAX_WIDTH) {
+                        return self
+                            .error(node.text_range(), "the streaming concatenation is too wide");
+                    }
+                    parts.extend(bits);
+                }
+                (None, Some(width)) => parts.push(Vec4::unknown(width as u32)),
+                (None, None) => unread = true,
             }
+        }
+        // No integral value has no bits: a stream of empty operands is one
+        // zero bit, which a target is filled with zeros from.
+        let empty = parts.iter().all(|part| part.width() == 0);
+        if empty {
+            parts = vec![Vec4::zero(1)];
         }
         let references: Vec<&Vec4> = parts.iter().collect();
         let stream = Vec4::concat(&references);
@@ -727,10 +789,15 @@ impl Evaluator<'_> {
             let references: Vec<&Vec4> = slices.iter().collect();
             Vec4::concat(&references)
         };
-        Evaluated::new(
+        let evaluated = Evaluated::new(
             DataType::vector(total, Sign::Unsigned),
-            want.then_some(Value::Int(value, Sign::Unsigned)),
-        )
+            (want && !unread).then_some(Value::Int(value, Sign::Unsigned)),
+        );
+        if empty && evaluated.value.is_some() {
+            evaluated.ignored()
+        } else {
+            evaluated
+        }
     }
 
     // ---- assignment patterns (IEEE 1800-2017 §10.9) ------------------------------
@@ -831,7 +898,7 @@ impl Evaluator<'_> {
             }
             let at = arg.syntax().text_range();
             let text = arg.syntax().text().to_owned();
-            let evaluated = self.argument(arg, SELF, want);
+            let evaluated = self.argument(arg, want);
             if evaluated.ty == DataType::Error {
                 return Self::poison();
             }

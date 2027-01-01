@@ -17,8 +17,9 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::format::{self, Argument};
 use crate::typing::data_type::{ArrayDimension, DataType, Range};
-use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
+use crate::typing::evaluator::{Evaluated, Evaluator};
 use crate::typing::expr::integral_bits;
+use crate::typing::methods::compare_assoc_keys;
 use crate::typing::value::{convert_bits, narrow_single, widen_single, Value};
 
 /// The type `$clog2`, `$bits` and the array query functions give: `int`.
@@ -707,22 +708,20 @@ fn known_ones(bits: &Vec4) -> u64 {
 }
 
 /// Collect the integral parts and string bytes of a bit-stream value for
-/// the bit queries (IEEE 1800-2017 §20.9, §6.24.3) and a streaming
-/// concatenation (§11.4.14.1). Counts and predicates are independent of bit
-/// position, so associative array values can be visited in storage order; a
-/// stream takes no associative array. Returns `None` for a non-bit-stream part.
-pub(super) fn stream_parts(value: &Value) -> Option<Vec<Vec4>> {
-    fn collect(value: &Value, stream: &mut Vec<Vec4>) -> Option<()> {
+/// the bit queries (IEEE 1800-2017 §20.9, §6.24.3), which ask nothing of
+/// their order. Returns `None` for a non-bit-stream part.
+fn query_parts(value: &Value) -> Option<Vec<Vec4>> {
+    fn collect(value: &Value, parts: &mut Vec<Vec4>) -> Option<()> {
         match value {
-            Value::Int(..) | Value::Str(..) => stream.push(integral_bits(value)?),
-            Value::Array(parts) | Value::Struct(parts) => {
-                for part in parts {
-                    collect(part, stream)?;
+            Value::Int(..) | Value::Str(..) => parts.push(integral_bits(value)?),
+            Value::Array(values) | Value::Struct(values) => {
+                for value in values {
+                    collect(value, parts)?;
                 }
             }
             Value::Assoc(entries, _) => {
-                for (_, part) in entries {
-                    collect(part, stream)?;
+                for (_, value) in entries {
+                    collect(value, parts)?;
                 }
             }
             Value::Real(_) => return None,
@@ -731,6 +730,47 @@ pub(super) fn stream_parts(value: &Value) -> Option<Vec<Vec4>> {
     }
     let mut parts = Vec::new();
     collect(value, &mut parts)?;
+    Some(parts)
+}
+
+/// The parts of a value of type `ty` in the order a streaming concatenation
+/// takes them (IEEE 1800-2017 §11.4.14.1). An associative array gives its
+/// entries in the order of its keys (§6.24.3), which its index type decides
+/// and no key does alone: two keys of a wildcard index can differ in their
+/// signedness. Returns `None` for a non-bit-stream part.
+pub(super) fn stream_parts(value: &Value, ty: &DataType) -> Option<Vec<Vec4>> {
+    fn collect(value: &Value, ty: &DataType, parts: &mut Vec<Vec4>) -> Option<()> {
+        match value {
+            Value::Int(..) | Value::Str(..) => parts.push(integral_bits(value)?),
+            Value::Array(values) => {
+                let element = ty.array()?.element_type();
+                for value in values {
+                    collect(value, &element, parts)?;
+                }
+            }
+            Value::Struct(values) => {
+                let DataType::Struct(record) = ty else {
+                    return None;
+                };
+                for (value, member) in values.iter().zip(record.members.iter()) {
+                    collect(value, &member.ty, parts)?;
+                }
+            }
+            Value::Assoc(entries, _) => {
+                let array = ty.array()?;
+                let (sign, element) = (array.key_sign(), array.element_type());
+                let mut entries: Vec<_> = entries.iter().collect();
+                entries.sort_by(|(a, _), (b, _)| compare_assoc_keys(a, b, sign));
+                for (_, value) in entries {
+                    collect(value, &element, parts)?;
+                }
+            }
+            Value::Real(_) => return None,
+        }
+        Some(())
+    }
+    let mut parts = Vec::new();
+    collect(value, ty, &mut parts)?;
     Some(parts)
 }
 
@@ -956,9 +996,13 @@ impl Evaluator<'_> {
             }
             self.sign_function(name, &args, range, want)
         } else if is_number_function(name) {
-            Self::number_function(callee, call, name, &args, |arg| {
-                Ok(self.argument(arg, SELF, want))
-            })
+            Self::number_function(
+                callee,
+                call,
+                name,
+                &args,
+                |arg| Ok(self.argument(arg, want)),
+            )
             .unwrap_or_else(|diagnostic| self.error(diagnostic.range, diagnostic.message))
         } else {
             self.dispatch(callee, call, name, &args, range, want)
@@ -1087,7 +1131,7 @@ impl Evaluator<'_> {
                 continue;
             }
             let literal = matches!(arg.expr(), Some(ast::Expr::Str(_)));
-            let evaluated = self.argument(arg, SELF, want);
+            let evaluated = self.argument(arg, want);
             let evaluated = self.only_value(evaluated, arg.syntax().text_range());
             if evaluated.ty == DataType::Error {
                 complete = false;
@@ -1189,7 +1233,7 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Option<Evaluated> {
         match args {
-            [arg] => Some(self.argument(arg, SELF, want)),
+            [arg] => Some(self.argument(arg, want)),
             _ => {
                 self.diags
                     .error(range, format!("`${name}` takes one argument"));
@@ -1301,7 +1345,7 @@ impl Evaluator<'_> {
                     evaluated
                 }
                 Some(ast::Expr::Node(kind)) => self.type_query_operand(kind.syntax()),
-                _ => self.argument(arg, SELF, false),
+                _ => self.argument(arg, false),
             },
         }
     }
@@ -1384,7 +1428,7 @@ impl Evaluator<'_> {
                     .push(arg.syntax().clone());
             }
             let characters = want
-                .then(|| self.argument(arg, SELF, true).value)
+                .then(|| self.argument(arg, true).value)
                 .flatten()
                 .and_then(|value| match value {
                     Value::Str(bytes) => Some(bytes.len()),
@@ -1538,7 +1582,7 @@ impl Evaluator<'_> {
                     // arguments are bound, so defer it like a call's value.
                     // A call read for its type alone never needs it.
                     let saved = std::mem::take(self.diags);
-                    let read = self.argument(dimension, SELF, true);
+                    let read = self.argument(dimension, true);
                     let trial = std::mem::replace(self.diags, saved);
                     if trial.has_errors()
                         && !trial.failed_constant_probe()
@@ -1553,7 +1597,7 @@ impl Evaluator<'_> {
                 }
                 let mut evaluated = match trial_read {
                     Some(read) => read,
-                    None => self.argument(dimension, SELF, runs),
+                    None => self.argument(dimension, runs),
                 };
                 if evaluated.ty == DataType::Error {
                     return Self::poison();
@@ -1573,7 +1617,7 @@ impl Evaluator<'_> {
                     // Only the dimension is needed here. A skipped recursive
                     // call may have a type without a foldable value.
                     evaluated.value =
-                        self.skipped_value(|probe| probe.argument(dimension, SELF, true).value);
+                        self.skipped_value(|probe| probe.argument(dimension, true).value);
                 }
                 if (deferred && !folds) || (!runs && evaluated.value.is_none()) {
                     if let Some(reads) = &self.skipped_reads {
@@ -1734,7 +1778,7 @@ impl Evaluator<'_> {
         dimension: &mut Dimension,
     ) -> Result<(), Evaluated> {
         let saved = std::mem::take(self.diags);
-        let read = self.argument(arg, SELF, true);
+        let read = self.argument(arg, true);
         let trial = std::mem::replace(self.diags, saved);
         // A packed string bound needs the actual bytes. Keep the operand's
         // diagnostic when a constant read cannot supply them.
@@ -1927,7 +1971,7 @@ impl Evaluator<'_> {
             );
             return None;
         }
-        Some(evaluated.value.as_ref().and_then(stream_parts))
+        Some(evaluated.value.as_ref().and_then(query_parts))
     }
 
     /// A bit-vector query takes a self-determined bit-stream argument.
@@ -1960,7 +2004,7 @@ impl Evaluator<'_> {
         if !self.written_expression(arg, &format!("`${name}` requires a bit-stream expression")) {
             return Evaluated::error();
         }
-        let evaluated = self.argument(arg, SELF, want);
+        let evaluated = self.argument(arg, want);
         let Some(parts) = self.bit_stream_parts(name, arg, &evaluated) else {
             return Evaluated::error();
         };
@@ -2002,7 +2046,7 @@ impl Evaluator<'_> {
         if !self.written_expression(value, "`$countbits` requires a bit-stream expression") {
             return Evaluated::error();
         }
-        let evaluated = self.argument(value, SELF, want);
+        let evaluated = self.argument(value, want);
         let Some(parts) = self.bit_stream_parts("countbits", value, &evaluated) else {
             return Evaluated::error();
         };
@@ -2014,7 +2058,7 @@ impl Evaluator<'_> {
             if !self.written_expression(control, CONTROL_BIT) {
                 return Evaluated::error();
             }
-            let evaluated = self.argument(control, SELF, want);
+            let evaluated = self.argument(control, want);
             let Some(bits) = self.control_argument(control, &evaluated) else {
                 return Evaluated::error();
             };

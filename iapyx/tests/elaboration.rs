@@ -6330,6 +6330,44 @@ fn a_null_generate_branch_that_is_taken_is_an_empty_scope() {
     }
 }
 
+/// A generate `case` compares its selector in the width of the comparison,
+/// not as an assignment to it: a streaming concatenation narrower than an
+/// item is zero-extended as any other value is, and is not left-justified
+/// the way §11.4.14 places a stream in a wider target.
+#[test]
+fn a_generate_case_compares_a_stream_in_the_comparison_width() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  case ({>>{8'h12}}) 16'h0012: begin : extended wire w; end",
+        " 16'h1200: begin : justified wire w; end",
+        " default: begin : fell_back wire w; end endcase\n",
+        "  localparam logic [15:0] P = {>>{8'h12}};\n",
+        "  case (P) 16'h0012: begin : target_extended wire w; end",
+        " 16'h1200: begin : target_justified wire w; end",
+        " default: begin : target_fell_back wire w; end endcase\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (block, taken) in [
+        ("extended", true),
+        ("justified", false),
+        ("fell_back", false),
+        // A stream that is the source of an assignment is left-justified in
+        // a wider target, so the parameter holds `16'h1200` (§11.4.14).
+        ("target_extended", false),
+        ("target_justified", true),
+        ("target_fell_back", false),
+    ] {
+        let scope = match found.design.find(&format!("top.{block}")) {
+            Some(Found::Scope(scope)) => Some(scope),
+            None => None,
+            other => panic!("`top.{block}` is {other:?}"),
+        };
+        assert_eq!(scope.is_some(), taken, "top.{block}");
+    }
+}
+
 #[test]
 fn a_generate_case_selects_by_a_real_selector() {
     let found = systemverilog(concat!(
@@ -30368,6 +30406,133 @@ fn inside_and_streaming_concatenation_are_read_where_a_constant_is_read() {
         Some(Const::int(0x5A, 8, false)),
         "a defparam value"
     );
+}
+
+/// A stream of a string takes its width from the string each instance gives
+/// (IEEE 1800-2017 §11.4.14, §6.24.3), with a written type and without.
+#[test]
+fn streaming_a_string_takes_its_width_in_each_instance() {
+    let found = systemverilog(
+        r#"module child #(parameter string S = "ab");
+             localparam P = {<< byte {S}};
+             localparam logic [31:0] W = {>> {S}};
+             if (32'({>> {S}}) == 32'h636465) begin : three
+               localparam SELECTED = 7;
+             end
+           endmodule
+           module top; child two(); child #(.S("cde")) more(); endmodule"#,
+    );
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (instance, reversed, width, left) in [
+        ("two", 0x6261, 16, 0x6162_0000),
+        ("more", 0x65_6463, 24, 0x6364_6500),
+    ] {
+        assert_eq!(
+            top_parameter(&found, &format!("{instance}.P")),
+            Some(Const::int(reversed, width, false))
+        );
+        assert_eq!(
+            top_parameter(&found, &format!("{instance}.W")),
+            Some(Const::int(left, 32, false))
+        );
+    }
+    assert!(found.design.find("top.two.three").is_none());
+    assert_eq!(
+        top_parameter(&found, "more.three.SELECTED"),
+        Some(Const::int(7, 32, true))
+    );
+}
+
+/// The conditional contributes its selected byte to the stream (§11.4.14)
+/// before the generate condition reads the parameter.
+#[test]
+fn a_stream_keeps_an_unparenthesized_conditional_operand() {
+    let found = systemverilog(
+        r#"module top;
+             localparam string S = "AB";
+             localparam logic [23:0] P = {>>{S, 1 ? 8'h43 : 8'h44}};
+             if (P == 24'h414243) begin : correct
+               localparam MATCH = 1;
+             end else begin : wrong
+               localparam MATCH = 0;
+             end
+           endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        top_parameter(&found, "P"),
+        Some(Const::int(0x41_4243, 24, false))
+    );
+    assert_eq!(
+        top_parameter(&found, "correct.MATCH"),
+        Some(Const::int(1, 32, true))
+    );
+    assert!(found.design.find("top.wrong").is_none());
+}
+
+/// Only the initializer of a parameter places a stream whose width its value
+/// gives (IEEE 1800-2017 §11.4.14): a generate condition, a generate `case`
+/// and a range are not assignments, and report its operand.
+#[test]
+fn a_stream_of_a_string_is_read_by_an_initializer_and_not_by_a_condition() {
+    for item in [
+        "if ({>>{S}}) begin : taken wire w; end",
+        "case ({>>{S}}) 8'h41: begin : taken wire w; end endcase",
+        "wire [{>>{S}}:0] w;",
+        "localparam P = $signed({>>{S}});",
+    ] {
+        let found = systemverilog(&format!(
+            "module top; localparam string S = \"A\"; {item} endmodule"
+        ));
+        let [error] = &found.diagnostics[..] else {
+            panic!("{item}: {}", found.render())
+        };
+        assert!(
+            error
+                .message
+                .contains("dynamically sized bit-stream operand"),
+            "{item}: {}",
+            error.message
+        );
+    }
+    let found = systemverilog(
+        r#"module top;
+             localparam string S = "AB";
+             string s;
+             function automatic string spin(); while (1) ; return "A"; endfunction
+             function automatic string make_s(); return S; endfunction
+             function automatic logic [31:0] given(input logic [31:0] a);
+               return a; endfunction
+             function automatic int width_of_p();
+               localparam P = {>>{8'h01, make_s()}}; return $bits(P); endfunction
+             localparam P = {>>{S}};
+             localparam signed Q = {>>{S}};
+             localparam real R = {>>{S}};
+             localparam string T = {>>{S}};
+             localparam int WIDTH = width_of_p();
+             localparam int QUERY = $bits(given({>>{s}}));
+             localparam int SKIPPED = 1 ? 7 : given({>>{spin()}});
+             specparam D = {>>{S}};
+             specify specparam E = {<<byte{S}}; endspecify
+           endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, value) in [
+        ("P", Const::int(0x4142, 16, false)),
+        ("Q", Const::int(0x4142, 16, true)),
+        ("WIDTH", Const::int(24, 32, true)),
+        ("QUERY", Const::int(32, 32, true)),
+        ("SKIPPED", Const::int(7, 32, true)),
+    ] {
+        assert_eq!(top_parameter(&found, name), Some(value), "{name}");
+    }
+    for (path, bits) in [("top.D", 0x4142), ("top.E", 0x4241)] {
+        let ObjKind::Specparam { value, .. } = &found.design.object(object(&found, path)).kind
+        else {
+            panic!("{path} is no specparam")
+        };
+        assert_eq!(*value, Some(Const::int(bits, 16, false)), "{path}");
+    }
 }
 
 #[test]
