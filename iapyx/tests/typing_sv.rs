@@ -24756,10 +24756,10 @@ fn default_values_charge_fixed_parts_of_variable_size_aggregates() {
 #[test]
 fn array_method_diagnostics_depend_on_the_receiver_and_name() {
     for (body, method, unsupported) in [
-        ("return q.sum();", "sum", true),
-        ("return d.sum;", "sum", true),
-        ("return a.sum();", "sum", true),
-        ("q.sum(); return 1;", "sum", true),
+        ("return q.min();", "min", true),
+        ("return d.unique;", "unique", true),
+        ("return a.max();", "max", true),
+        ("q.sort(); return 1;", "sort", true),
         ("return d.pop_front();", "pop_front", false),
         ("return d.pop_front;", "pop_front", false),
         ("d.push_back(1); return 1;", "push_back", false),
@@ -26324,6 +26324,11 @@ fn a_method_that_gives_a_value_is_called_as_a_statement_without_its_parentheses(
         "d.size;",
         "a.size;",
         "a.num;",
+        // With the parentheses the call is the same one.
+        "q.size();",
+        "a.num();",
+        "void'(q.size());",
+        "if (x) d.size();",
         // An argument, a member of a struct, an element of a queue of queues
         // and an entry of an associative array.
         "arg.len;",
@@ -32282,9 +32287,9 @@ fn a_method_is_called_on_the_value_of_an_expression_in_a_constant_function() {
              an expression",
         ),
         (
-            "x = (q).sum();",
-            "sum",
-            "the `sum` method of a queue in a constant function",
+            "x = (q).min();",
+            "min",
+            "the `min` method of a queue in a constant function",
         ),
     ] {
         let source = source(body);
@@ -34554,5 +34559,792 @@ fn a_tagged_union_expression_without_a_tagged_union_around_it_is_reported() {
         let (_, diagnostics) = module_reporting_sv(&source);
         let messages = format!("{:?}", diagnostics.messages());
         assert!(messages.contains(message), "{expression}: {messages}");
+    }
+}
+
+// ---- the reduction methods of an unpacked array (IEEE 1800-2017 §7.12.3, §7.12.4) ----
+
+/// The bits `text` gives in `scope`, as the value prints them.
+fn bits_of(scope: &MapScope, text: &str) -> String {
+    eval_sv(scope, text).to_string()
+}
+
+/// `sum`, `product`, `and`, `or` and `xor` of a fixed-size array, a dynamic
+/// array, a queue and an associative array, each by its bare name, with empty
+/// parentheses, of a receiver in parentheses and with a `with` clause
+/// (IEEE 1800-2017 §7.12.3, Annex A.8.2). An associative array gives each
+/// entry it stores once, and its `default` never.
+#[test]
+fn reductions_combine_the_elements_of_every_unpacked_array() {
+    for (kind, declaration) in [
+        ("fixed", "byte a[3] = '{2, 3, 5};"),
+        ("dynamic", "byte a[] = '{2, 3, 5};"),
+        ("queue", "byte a[$] = '{2, 3, 5};"),
+        ("associative", "byte a[int] = '{7: 2, -4: 3, 900: 5};"),
+        (
+            "associative with a default",
+            "byte a[string] = '{\"x\": 2, \"y\": 3, \"zz\": 5, default: 64};",
+        ),
+        ("wildcard", "byte a[*] = '{7: 2, 4: 3, 900: 5};"),
+    ] {
+        for (method, plain, projected) in [
+            ("sum", 10, 23),
+            ("product", 30, 5 * 7 * 11),
+            ("and", 0, 1),
+            ("or", 7, 15),
+            ("xor", 4, 5 ^ 7 ^ 11),
+        ] {
+            for (call, expected) in [
+                (format!("a.{method}"), plain),
+                (format!("a.{method}()"), plain),
+                (format!("(a).{method}"), plain),
+                (format!("(a).{method}()"), plain),
+                (format!("a.{method} with (item)"), plain),
+                (format!("a.{method} with (2 * item + 1)"), projected),
+                (format!("a.{method}() with (2 * item + 1)"), projected),
+                (format!("a.{method}(v) with (2 * v + 1)"), projected),
+                (format!("(a).{method}(v) with (2 * v + 1)"), projected),
+            ] {
+                let scope = scope_of_sv(&format!(
+                    "function automatic int f(); {declaration} return {call}; endfunction"
+                ));
+                assert_eq!(
+                    eval_sv(&scope, "f()").to_i128(),
+                    Some(expected),
+                    "{call} of a {kind} array"
+                );
+            }
+        }
+    }
+}
+
+/// The result has the type of the element, or of the expression of the
+/// `with` clause, which is self-determined (IEEE 1800-2017 §7.12.3): four
+/// bits wrap, `int'(item)` keeps the carry, and a sign is seen where the
+/// result is widened.
+#[test]
+fn a_reduction_has_the_type_of_the_element_or_of_its_with_clause() {
+    let scope = scope_of_sv(
+        "localparam bit [3:0] A[2] = '{4'd15, 4'd2}; \
+         localparam byte S[2] = '{-8'sd3, 8'sd1}; \
+         typedef enum logic [1:0] {A0, B0, C0} e_t; localparam e_t E[2] = '{B0, C0}; \
+         localparam PLAIN = A.sum(); localparam BARE = A.sum; \
+         localparam ITEM = A.sum with (int'(item)); localparam NAMED = A.sum(v) with (int'(v)); \
+         localparam ENUM = E.or; \
+         localparam logic signed [15:0] WIDE = S.sum; \
+         localparam logic signed [15:0] NARROW = S.sum with (4'(item)); \
+         localparam logic [15:0] BITS = S.sum with (unsigned'(item)); \
+         function automatic int f(); return A.sum(v) with (int'(v)); endfunction \
+         localparam CALLED = f();",
+    );
+    for (name, ty, value) in [
+        ("PLAIN", "bit [3:0]", 1),
+        ("BARE", "bit [3:0]", 1),
+        ("ITEM", "int", 17),
+        ("NAMED", "int", 17),
+        ("CALLED", "int", 17),
+        ("ENUM", "enum logic [1:0] { A0, B0, C0 }", 3),
+        ("WIDE", "logic signed [15:0]", -2),
+        ("NARROW", "logic signed [15:0]", -2),
+        ("BITS", "logic [15:0]", 0xfe),
+    ] {
+        let Some(Binding::Value {
+            ty: found,
+            value: Some(found_value),
+        }) = scope.get(name)
+        else {
+            panic!("{name} has no value");
+        };
+        assert_eq!(found.to_string(), ty, "{name}");
+        assert_eq!(found_value.to_i128(), Some(value), "{name}");
+    }
+    for (query, width) in [
+        ("$bits(A.sum)", 4),
+        ("$bits(A.sum with (item + 7'd1))", 7),
+        ("$bits(A.sum with (int'(item)))", 32),
+        // The context of the call does not widen the clause.
+        ("32'd0 + A.sum with (item + item)", 2),
+    ] {
+        assert_eq!(eval_sv(&scope, query).to_i128(), Some(width), "{query}");
+    }
+}
+
+/// A declaration range of a design reads a reduction, of a local parameter
+/// and inside a constant function (IEEE 1800-2017 §7.12.3, §13.4.3), and the
+/// design holds the object it gives the width of.
+#[test]
+fn a_reduction_gives_the_width_of_a_declaration_of_an_elaborated_design() {
+    let text = "module top;
+         localparam bit [3:0] A[2] = '{4'd15, 4'd2};
+         localparam W = A.sum with (int'(item));
+         localparam V = A.sum(v) with (int'(v));
+         localparam N = A.sum();
+         localparam K = type(A.sum with (item.index)) == type(int);
+         localparam C = A.sum with (int'(item < 8 && item > 0));
+         function automatic int pick();
+           return A.sum(x) with (x < 8 ? x : 0);
+         endfunction
+         function automatic int f(); int q[$] = '{1, 2, 3};
+           q.sum(); void'(q.sum()); return q.sum(v) with (v * v.index); endfunction
+         logic [W-1:0] w; logic [V-1:0] v; logic [A.sum with (int'(item))-1:0] direct;
+         logic [f()-1:0] called;
+         if (K && C == 1) begin : matched logic [pick()-1:0] picked; end
+         if (N == 1) begin : one logic [A.xor-1:0] z; end
+         endmodule\n";
+    let parse = Language::SystemVerilog.parse(text);
+    assert!(parse.is_ok(), "{}", parse.render("top.sv"));
+    let unit = SourceUnit::file("top.sv", text.into());
+    let found = elaborate(vec![SourceFile::with_source(parse, unit)], None);
+    assert!(found.diagnostics.is_empty(), "{:?}", found.diagnostics);
+    for (name, width) in [
+        ("w", 17),
+        ("v", 17),
+        ("direct", 17),
+        ("called", 8),
+        ("picked", 2),
+        ("z", 13),
+    ] {
+        let object = found
+            .design
+            .objects()
+            .iter()
+            .find(|object| object.name == name)
+            .unwrap_or_else(|| panic!("the design holds no `{name}`"));
+        assert_eq!(
+            found.design.r#type(object.ty).width(),
+            Some(width),
+            "{name}"
+        );
+    }
+}
+
+/// The iterator is a name of its `with` clause alone, `item` where the call
+/// names none, and hides a name of the scope there; `index` of it is the
+/// declared index or the key of the element (IEEE 1800-2017 §7.12,
+/// §7.12.4).
+#[test]
+fn the_iterator_of_a_reduction_is_local_to_its_with_clause() {
+    for (body, expected) in [
+        // 10 * 5 + 20 * 4 + 30 * 3, as a `foreach` gives it.
+        (
+            "int a[5:3] = '{10, 20, 30}; int t = 0; foreach (a[i]) t += a[i] * i;
+             return t * 1000 + a.sum(v) with (v * v.index);",
+            220_220,
+        ),
+        // 2 * 5 + 3 * 11 - 5 * 9.
+        (
+            "int a[int]; int t = 0; a[5] = 2; a[11] = 3; a[-9] = 5; foreach (a[i]) t += a[i] * i;
+             return t * 1000 + a.sum(v) with (v * v.index());",
+            -2002,
+        ),
+        (
+            "int a[3:5] = '{10, 20, 30}; return a.sum(v) with (v.index(1));",
+            12,
+        ),
+        (
+            "int a[] = '{10, 20, 30}; return a.sum with (item.index);",
+            3,
+        ),
+        (
+            "int q[$] = '{10, 20, 30}; return q.sum(v) with ((v).index);",
+            3,
+        ),
+        (
+            "int a[string]; a[\"bb\"] = 2; a[\"c\"] = 3; return a.sum(v) with (v * v.index.len());",
+            7,
+        ),
+        (
+            "int a[*]; a[5] = 2; a[11] = 3; return a.sum(v) with (2 * v);",
+            10,
+        ),
+        // A variable of the iterator's name is hidden in the clause alone.
+        (
+            "int q[$] = '{1, 2, 3}; int v = 100; int item = 7;
+             return q.sum(v) with (v) + v * 10 + q.sum with (item) + item;",
+            1019,
+        ),
+        // A clause inside a clause reads the iterator around it, or hides it.
+        (
+            "int a[2][2] = '{'{1, 2}, '{3, 4}}; return a.sum with (item.sum with (item));",
+            10,
+        ),
+        (
+            "int a[2][2] = '{'{1, 2}, '{3, 4}};
+             return a.sum(r) with (r.sum(c) with (c * (10 * r.index + c.index)));",
+            76,
+        ),
+        // Each element reads the clause once, in the order of the indices.
+        (
+            "int q[$] = '{1, 2, 3}; int p[$] = '{10, 20, 30};
+             return q.sum with (p.pop_front() * item) * 10 + p.size();",
+            1400,
+        ),
+        // The iterator selects the variable the method writes (§7.10.2,
+        // §7.9.4). The same-named local stays hidden while selecting it.
+        (
+            "int a[2] = '{0, 1}; int q[2][$] = '{'{8}, '{9}}; int item = 1;
+             return a.sum with (q[item].pop_front()) + 100 * q[0].size();",
+            17,
+        ),
+        (
+            "int a[2] = '{1, 0}; int q[2][$] = '{'{1, 8}, '{2, 9}};
+             return a.sum(v) with (q[v].pop_back) + 100 * q[1].size();",
+            117,
+        ),
+        (
+            "int a[2] = '{0, 1}; int keys[2] = '{0, 0}; int m[int] = '{7: 4};
+             int hits = a.sum with (m.first(keys[item]));
+             return 100 * hits + keys[0] + keys[1];",
+            214,
+        ),
+        // The value may be done without (§13.4.1).
+        (
+            "int a[2] = '{1, 2}; a.sum(); a.sum; void'(a.sum()); return 4;",
+            4,
+        ),
+        (
+            "int a[2] = '{1, 2}; a.sum with (item); void'(a.sum(v) with (v)); return 5;",
+            5,
+        ),
+    ] {
+        let source =
+            format!("module m; function automatic int f(); {body} endfunction localparam int R = f(); endmodule");
+        let (scope, diagnostics) = module_reporting_sv(&source);
+        assert!(diagnostics.all().is_empty(), "{body}: {diagnostics:?}");
+        assert_eq!(eval_sv(&scope, "R").to_i128(), Some(expected), "{body}");
+    }
+    // An iterator in the default of a port hides a block of the function.
+    let (scope, diagnostics) = module_reporting_sv(
+        "module m; localparam int C[2] = '{1, 2};
+         function automatic int f(int n = C.sum(blk) with (blk)); begin : blk int z; end
+         return n; endfunction localparam int R = f(); endmodule",
+    );
+    assert!(diagnostics.all().is_empty(), "{diagnostics:?}");
+    assert_eq!(eval_sv(&scope, "R").to_i128(), Some(3));
+}
+
+/// Integral and string comparisons read the same reduction (§11.4.13).
+/// Each element runs the projection once, even on a grouped receiver.
+#[test]
+fn a_mixed_inside_selector_evaluates_a_reduction_once() {
+    let scope = scope_of_sv(r#"localparam int A[2] = '{30, 35}; localparam string S = "A";"#);
+    for call in [
+        "A.sum with (item)",
+        "(A).sum with (item)",
+        "A.sum(v) with (v)",
+        "(A).sum(v) with (v)",
+    ] {
+        let expr = format!("{call} inside {{999, S}}");
+        let mut diagnostics = Diagnostics::new();
+        let options = Options {
+            max_steps: 2,
+            ..Options::default()
+        };
+        let value = Evaluator::with_options(&scope, &mut diagnostics, options)
+            .evaluate(&expr_sv(&expr), None);
+        assert_eq!(value, Some(Value::bit(true)), "{expr}: {diagnostics:?}");
+        assert!(diagnostics.all().is_empty(), "{expr}: {diagnostics:?}");
+    }
+
+    for receiver in ["a", "(a)"] {
+        let scope = scope_of_sv(&format!(
+            r#"function automatic int f();
+                 int a[2] = '{{1, 2}};
+                 int p[$] = '{{30, 35, 31, 35}};
+                 string s = "A";
+                 int hit = {receiver}.sum with (p.pop_front()) inside {{999, s}};
+                 return hit * 10 + p.size();
+               endfunction"#
+        ));
+        assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(12), "{receiver}");
+    }
+}
+
+/// A select on the result leaves the operand check in force (§7.12.3).
+/// Checking the method does not execute the selector.
+#[test]
+fn a_bare_reduction_before_a_select_is_checked_in_an_untaken_statement() {
+    for call in [
+        "a.sum[0]",
+        "a.sum[7:0]",
+        "a.sum()[0]",
+        "(a).sum[0]",
+        "rows[1].sum[0]",
+    ] {
+        one_error_at(
+            &format!(
+                "function automatic int f();
+                   struct {{ int score; }} a[2], rows[2][2];
+                   if (0) return {call};
+                   return 55;
+                 endfunction
+                 localparam R = f();"
+            ),
+            "sum",
+            "the `sum` method combines integral or real values",
+        );
+    }
+    let scope = scope_of_sv(
+        "function automatic int f();
+           int a[2] = '{1, 2};
+           int p[$] = '{0};
+           if (0) return a.sum[p.pop_front()];
+           return a.sum[0] * p.size();
+         endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(1));
+}
+
+/// Only array methods can declare an iterator with their argument (§7.12).
+/// An ordinary function argument remains a read even in skipped code.
+#[test]
+fn a_with_clause_on_a_function_does_not_hide_argument_reads() {
+    for name in ["g", "sum"] {
+        one_error_at(
+            &format!(
+                "int signal;
+                 function automatic int {name}(int n); return n; endfunction
+                 localparam R = 1 || {name}(signal) with (1);"
+            ),
+            "signal",
+            "`signal` is a variable",
+        );
+    }
+    for name in ["g", "s.compare", "(s).compare"] {
+        one_error_at(
+            &format!(
+                "function automatic int g(int n); return n; endfunction
+                 function automatic int f();
+                   string s;
+                   if (0) return {name}(missing) with (1);
+                   return 55;
+                 endfunction
+                 localparam R = f();"
+            ),
+            "missing",
+            "`missing` is not a name this scope knows",
+        );
+    }
+}
+
+/// A conditional can be the whole projection (§7.12.3, §11.4.11). Both arms
+/// see the iterator, including when the function body is checked before use.
+#[test]
+fn a_reduction_can_project_a_conditional() {
+    let scope = scope_of_sv(
+        "localparam int A[2] = '{4, 6};
+         localparam R = A.sum(v) with (v == 4 ? v : 0);
+         function automatic int f();
+           return (A).sum with (item == 4 ? 0 : item);
+         endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "R").to_i128(), Some(4));
+    assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(6));
+}
+
+/// An enumerator initializer sees the preceding members (§6.19), but its
+/// projection declares the iterator in a scope of its own (§7.12).
+#[test]
+fn a_reduction_in_a_later_enum_initializer_opens_its_own_scope() {
+    for call in ["A.sum with (item)", "(A).sum(ZERO) with (ZERO)"] {
+        let scope = scope_of_sv(&format!(
+            "localparam int A[2] = '{{1, 2}};
+             function automatic int f();
+               typedef enum int {{ ZERO = 0, TOTAL = {call}, NEXT = TOTAL + 1 }} state_t;
+               return TOTAL + ZERO;
+             endfunction"
+        ));
+        assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(3), "{call}");
+    }
+
+    // A pattern in the initializer still checks its own declarations.
+    let (_, diagnostics, _) = scope_reporting(
+        "typedef struct packed { bit a, b; } pair_t;
+         localparam pair_t P = '{1, 0};
+         function automatic int f();
+           typedef enum int { ZERO = 0, TOTAL = P matches '{.dup, .dup} ? 1 : 2 } state_t;
+           return TOTAL;
+         endfunction
+         localparam R = f();",
+    );
+    assert_eq!(diagnostics.messages(), ["the pattern binds `dup` twice"]);
+
+    // A member still conflicts with an earlier declaration in its block.
+    let (_, diagnostics, source) = scope_reporting(
+        "localparam int A[2] = '{1, 2};
+         function automatic int f();
+           begin
+             int TOTAL;
+             typedef enum int { ZERO = 0, TOTAL = A.sum with (item) } state_t;
+             return TOTAL;
+           end
+         endfunction
+         localparam R = f();",
+    );
+    declared_twice_at_second(&diagnostics, &source, "TOTAL");
+}
+
+/// A projection over no elements still checks the functions it calls
+/// (§13.4.3), without evaluating the arguments or the calls.
+#[test]
+fn an_empty_reduction_checks_calls_without_running_the_projection() {
+    for (body, at, message) in [
+        (
+            "int a[2]; return a.sum(1, 2);",
+            "a.sum(1, 2)",
+            "takes no arguments",
+        ),
+        ("return signal + n;", "signal", "`signal` is a variable"),
+    ] {
+        for (array, call) in [
+            ("q[$]", "q.sum with (bad(item))"),
+            ("q[]", "(q).product(v) with (bad(v))"),
+            ("q[int]", "q.or with (bad(item.index()))"),
+        ] {
+            let (scope, diagnostics, source) = scope_reporting(&format!(
+                "int signal;
+                 function automatic int bad(int n); {body} endfunction
+                 function automatic int f(); int {array}; return {call}; endfunction
+                 localparam R = f();"
+            ));
+            let [error] = diagnostics.errors() else {
+                panic!("{source}: {diagnostics:?}");
+            };
+            assert!(error.message.contains(message), "{source}: {error:?}");
+            let (start, end) = error.range.as_usize();
+            assert_eq!(&source[start..end], at);
+            assert!(scope.get("R").and_then(Binding::value).is_none());
+        }
+    }
+
+    let scope = scope_of_sv(
+        "function automatic shortint id(int v); return v; endfunction
+         function automatic int f();
+           int q[$]; int p[$] = '{7};
+           int total = q.sum with (id(item + p.pop_front()));
+           return total * 10 + p.size();
+         endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(1));
+}
+
+/// A cast in a projection reads a dynamically sized stream, of the iterator
+/// too, and a stream reads a reduction as an operand (§7.12.3, §11.4.14). The
+/// clause is an expression of its own, so a stream around the call does not
+/// let a bare stream in the clause take its width from its value.
+#[test]
+fn a_reduction_reads_a_dynamically_sized_stream_where_a_cast_gives_its_width() {
+    let declarations = "byte a[2][$]; byte b[$] = '{0, 0, 0, 3};
+         int q[$] = '{1, 2}; shortint s[$] = '{1, 2};";
+    let function = |call: &str| {
+        format!(
+            "function automatic int f();
+               {declarations}
+               a[0] = '{{0, 0, 0, 1}}; a[1] = '{{0, 0, 1, 0}};
+               return {call};
+             endfunction"
+        )
+    };
+    for (call, value) in [
+        ("a.sum with (int'({>>{item}}))", 257),
+        ("q.sum(v) with (v + int'({>>{b}}))", 9),
+        ("int'({>>{s.sum, s.product}})", 0x0003_0002),
+    ] {
+        let scope = scope_of_sv(&function(call));
+        assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(value), "{call}");
+    }
+    for call in ["q.sum with ({>>{b}})", "int'({>>{q.sum with ({>>{b}})}})"] {
+        let (_, diagnostics, source) =
+            scope_reporting(&format!("{} localparam R = f();", function(call)));
+        let [error] = diagnostics.all()[..] else {
+            panic!("{source}: {diagnostics:?}");
+        };
+        assert!(
+            error
+                .message
+                .contains("dynamically sized bit-stream operand"),
+            "{source}: {error:?}"
+        );
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], "b", "{source}");
+    }
+}
+
+/// The iterator is a value. Its index is selected with a dot (§7.12.4).
+#[test]
+fn a_reduction_requires_a_dot_before_the_iterator_index() {
+    let scope = scope_of_sv("localparam int A[1:2] = '{1, 2};");
+    for projection in ["item.index()", "item.index() == 1 ? 1 : 2"] {
+        let valid = format!("A.sum with ({projection})");
+        assert_eq!(eval_sv(&scope, &valid).to_i128(), Some(3));
+        let invalid = valid.replace("item.", "item::");
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, &invalid, &mut diagnostics), None);
+        let [error] = diagnostics.errors() else {
+            panic!("{invalid}: {diagnostics:?}");
+        };
+        assert_eq!(reported_text(&invalid, error.range), "::");
+        assert_eq!(error.message, "a value cannot be used as the scope of `::`");
+    }
+}
+
+/// For each operator the first element skips the right operand and the
+/// other two read it. Only the iterator is bound by the clause (§11.4.7).
+#[test]
+fn a_reduction_keeps_its_iterator_in_a_skipped_operand() {
+    let scope = scope_of_sv(
+        "int signal;
+         localparam int A[3] = '{0, 4, 9};
+         localparam R = A.sum with (int'(item > 0 && item < 8));
+         localparam S = A.sum(v) with (int'(v == 0 || v > 8));",
+    );
+    assert_eq!(eval_sv(&scope, "R").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "S").to_i128(), Some(2));
+    for expression in [
+        "A.sum with (int'(item > 0 && item < signal))",
+        "A.sum(v) with (int'(v == 0 || v > signal))",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {diagnostics:?}");
+        };
+        assert_eq!(reported_text(expression, error.range), "signal");
+        assert!(error.message.contains("`signal` is a variable"));
+    }
+}
+
+/// An iterator's index in a type reference is a query on the element's
+/// position or key (§6.23, §7.12.4). The wildcard index has no type.
+#[test]
+fn a_reduction_reads_the_index_type_in_a_type_reference() {
+    let scope = scope_of_sv(
+        "localparam byte A[2] = '{4, 6};
+         byte keys[shortint]; byte wild[*];
+         localparam R = type(A.sum with (item.index)) == type(int);",
+    );
+    assert_eq!(eval_sv(&scope, "R").to_i128(), Some(1));
+    for index in ["v.index", "v.index()", "(v).index"] {
+        let query = format!("type(keys.sum(v) with ({index})) == type(shortint)");
+        assert_eq!(eval_sv(&scope, &query).to_i128(), Some(1), "{query}");
+    }
+    for (path, message) in [
+        ("item.index", "wildcard index type"),
+        (
+            "u.index",
+            "a type reference shall not contain a hierarchical name",
+        ),
+    ] {
+        let query = format!("type(wild.sum with ({path})) == type(int)");
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, &query, &mut diagnostics), None);
+        let [error] = diagnostics.errors() else {
+            panic!("{query}: {diagnostics:?}");
+        };
+        assert!(error.message.contains(message), "{query}: {error:?}");
+    }
+}
+
+/// The bits of a four-state reduction are those of the operator the method
+/// is named after (IEEE 1800-2017 §11.4.3, §11.4.8), a real array has a sum
+/// and a product, a struct element is read by a member, and an array that
+/// holds no element gives 0 in the type of the result.
+#[test]
+fn reductions_of_unknown_bits_of_reals_of_structs_and_of_no_element() {
+    let scope = scope_of_sv(
+        "localparam logic [3:0] X[2] = '{4'b10xz, 4'b0101}; \
+         localparam real R[2] = '{1.5, 2.25}; \
+         typedef struct { string name; int score; } rec_t; \
+         function automatic int scores(); rec_t a[2]; a[0].score = 3; a[1].score = 7; \
+           return a.sum with (item.score); endfunction",
+    );
+    for (method, bits) in [
+        ("sum", "4'bxxxx"),
+        ("product", "4'bxxxx"),
+        ("and", "4'b000x"),
+        ("or", "4'b11x1"),
+        ("xor", "4'b11xx"),
+    ] {
+        assert_eq!(bits_of(&scope, &format!("X.{method}()")), bits, "{method}");
+    }
+    assert_eq!(eval_sv(&scope, "R.sum"), Value::Real(3.75));
+    assert_eq!(eval_sv(&scope, "R.product()"), Value::Real(3.375));
+    assert_eq!(eval_sv(&scope, "R.sum with (2.0 * item)"), Value::Real(7.5));
+    assert_eq!(eval_sv(&scope, "scores()").to_i128(), Some(10));
+
+    for method in ["sum", "product", "and", "or", "xor"] {
+        for array in ["a[]", "a[$]", "a[int]", "a[*]"] {
+            let scope = scope_of_sv(&format!(
+                "function automatic logic [3:0] plain(); logic [3:0] {array}; \
+                   return a.{method}; endfunction \
+                 function automatic int width(); logic [3:0] {array}; \
+                   return $bits(a.{method}) * 100 + $bits(a.{method} with (int'(item))); \
+                 endfunction \
+                 function automatic int projected(); logic [3:0] {array}; \
+                   return a.{method} with (int'(item) + 1); endfunction"
+            ));
+            assert_eq!(bits_of(&scope, "plain()"), "4'b0000", "{method} of {array}");
+            assert_eq!(eval_sv(&scope, "width()").to_i128(), Some(432));
+            assert_eq!(eval_sv(&scope, "projected()").to_i128(), Some(0));
+        }
+    }
+    let scope = scope_of_sv(
+        "function automatic real f(); real q[$]; return q.sum + q.product; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "f()"), Value::Real(0.0));
+}
+
+/// What a reduction may not be written with (IEEE 1800-2017 §7.12, §7.12.3,
+/// §7.12.4, §7.8.1) is one error at the same place where the statement runs,
+/// where it does not, and where the value is done without.
+#[test]
+fn a_reduction_reports_what_breaks_a_rule_where_it_is_written() {
+    for (call, at, message) in [
+        (
+            "a.sum(1, 2)",
+            "a.sum(1, 2)",
+            "the `sum` method of a fixed-size array takes no arguments, not 2",
+        ),
+        (
+            "a.sum(v, w) with (v)",
+            "a.sum(v, w) with (v)",
+            "the `sum` method takes one iterator argument at most, not 2",
+        ),
+        (
+            "a.sum(2) with (item)",
+            "2",
+            "the argument of `sum` names the iterator of its `with` clause, and shall be an \
+             identifier",
+        ),
+        (
+            "a.sum(n)",
+            "n",
+            "the argument of `sum` names the iterator of a `with` clause, and this call has none",
+        ),
+        (
+            "a.sum(7)",
+            "7",
+            "the argument of `sum` names the iterator of a `with` clause, and this call has none",
+        ),
+        (
+            "r.and",
+            "and",
+            "the `and` method combines integral values, and a value of type `real` is not one",
+        ),
+        (
+            "r.xor()",
+            "xor",
+            "the `xor` method combines integral values, and a value of type `real` is not one",
+        ),
+        (
+            "a.or with (item * 1.5)",
+            "item * 1.5",
+            "the `or` method combines integral values, and a value of type `real` is not one",
+        ),
+        (
+            "s.sum()",
+            "sum",
+            "the `sum` method combines integral or real values, and a value of type \
+             `struct { int score }` is not one",
+        ),
+        (
+            "s.product with (item)",
+            "item",
+            "the `product` method combines integral or real values, and a value of type \
+             `struct { int score }` is not one",
+        ),
+        (
+            "a.sum with (nope)",
+            "nope",
+            "`nope` is not a name this scope knows",
+        ),
+        (
+            "w.sum(v) with (v * v.index)",
+            "index",
+            "the iterator of an associative array with the wildcard index type `*` has no \
+             `index`: its keys have no one type",
+        ),
+        (
+            "a.sum(v) with (v.index(2))",
+            "2",
+            "the array has 1 unpacked dimension, and `index` takes one of them, counted from 1",
+        ),
+    ] {
+        for statement in [
+            format!("return {call};"),
+            format!("if (0) return {call}; return 1;"),
+            format!("{call}; return 1;"),
+            format!("if (0) {call}; return 1;"),
+            format!("if (0) void'({call}); return 1;"),
+            format!("return 0 ? {call} : 1;"),
+        ] {
+            let source = format!(
+                "module m; typedef struct {{ int score; }} s_t;
+                 function automatic int f(); int a[2] = '{{1, 2}}; real r[2] = '{{1.5, 2.25}};
+                 s_t s[2]; int w[*]; int n; {statement} endfunction
+                 localparam int R = f(); endmodule"
+            );
+            let (scope, diagnostics) = module_reporting_sv(&source);
+            assert!(
+                diagnostics.unsupported_constructs().is_empty(),
+                "{statement}: {diagnostics:?}"
+            );
+            let [error] = diagnostics.errors() else {
+                panic!("{statement}: {diagnostics:?}");
+            };
+            assert_eq!(error.message, message, "{statement}");
+            let (start, end) = error.range.as_usize();
+            assert_eq!(&source[start..end], at, "{statement}");
+            assert!(
+                scope.get("R").and_then(Binding::value).is_none(),
+                "{statement}"
+            );
+        }
+    }
+    // The iterator is no name outside its clause.
+    let (_, diagnostics) = module_reporting_sv(
+        "module m; localparam int C[2] = '{1, 2}; localparam int R = C.sum(v) with (v) + v;
+         endmodule",
+    );
+    assert_eq!(
+        diagnostics.messages(),
+        ["`v` is not a name this scope knows"]
+    );
+    // The index in a dimension after the first of the array.
+    let (_, diagnostics) = module_reporting_sv(
+        "module m; localparam int C[2][2] = '{'{1, 2}, '{3, 4}};
+         localparam int R = C.sum(v) with (v.index(2)); endmodule",
+    );
+    assert!(diagnostics.errors().is_empty(), "{diagnostics:?}");
+    let [unsupported] = diagnostics.unsupported_constructs() else {
+        panic!("{diagnostics:?}");
+    };
+    assert!(
+        unsupported.message.contains("dimension 2"),
+        "{unsupported:?}"
+    );
+}
+
+/// A `with` clause read for an element is one step of the budget of an
+/// evaluation, so a reduction of many elements ends at the limit, with one
+/// error, as a loop over them does.
+#[test]
+fn a_projected_reduction_counts_against_the_step_limit() {
+    let scope = scope_of_sv("localparam int A[8] = '{1, 2, 3, 4, 5, 6, 7, 8};");
+    let node = expr_sv("A.sum with (2 * item)");
+    for (max_steps, expected) in [(8, Some(72)), (7, None)] {
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::with_options(
+            &scope,
+            &mut diagnostics,
+            Options {
+                max_steps,
+                ..Options::default()
+            },
+        )
+        .evaluate(&node, None);
+        assert_eq!(value.and_then(|value| value.to_i128()), expected);
+        let errors = usize::from(expected.is_none());
+        assert_eq!(diagnostics.errors().len(), errors, "{diagnostics:?}");
     }
 }

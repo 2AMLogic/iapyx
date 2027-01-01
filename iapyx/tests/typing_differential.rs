@@ -8328,6 +8328,321 @@ fn verilator_refuses_a_key_iterator_and_a_foreach_for_the_wildcard_index_type() 
     assert_eq!(refused, 5);
 }
 
+/// The reduction methods of an unpacked array in a constant function (IEEE
+/// 1800-2017 §7.12.3, §7.12.4): the five over a fixed-size array, a dynamic
+/// array, a queue and an associative array, by the bare name, with empty
+/// parentheses, in parentheses and with a `with` clause, the index of an
+/// element of a dynamic array, a queue and an associative array, a clause
+/// inside a clause, a struct element read by a member, a sign that is seen
+/// where the result is widened, and an array that holds no element, which
+/// both read as 0. Verilator 5.054 reads the same bodies at run time;
+/// Icarus Verilog 13.0 has none of the methods
+/// (`iverilog_has_no_reduction_method`). Where Verilator parts from the
+/// standard is in `verilator_parts_from_the_standard_on_a_reduction`.
+#[test]
+fn reductions_of_unpacked_arrays_match_verilator_at_runtime() {
+    if !have_reference("verilator", "compare the reductions of unpacked arrays") {
+        return;
+    }
+    let mut functions = String::new();
+    let mut calls = Vec::new();
+    for (kind, declaration) in [
+        ("fixed", "byte a[3]; a = '{2, 3, 5};"),
+        ("dynamic", "byte a[]; a = '{2, 3, 5};"),
+        ("queue", "byte a[$]; a = '{2, 3, 5};"),
+        ("assoc", "byte a[int]; a[7] = 2; a[-4] = 3; a[900] = 5;"),
+        ("wildcard", "byte a[*]; a[7] = 2; a[4] = 3; a[900] = 5;"),
+        ("none", "byte a[$];"),
+        ("no_entry", "byte a[int];"),
+    ] {
+        for method in ["sum", "product", "and", "or", "xor"] {
+            for (form, call) in [
+                ("bare", format!("a.{method}")),
+                ("empty", format!("a.{method}()")),
+                ("parens", format!("(a).{method}")),
+                ("item", format!("a.{method} with (int'(item) * 2 + 1)")),
+                ("named", format!("a.{method}(v) with (int'(v) * 2 + 1)")),
+            ] {
+                let name = format!("red_{kind}_{method}_{form}");
+                functions.push_str(&format!(
+                    "function automatic int {name}(); {declaration} return {call}; endfunction\n"
+                ));
+                calls.push(format!("{name}()"));
+            }
+        }
+    }
+    functions.push_str(
+        r#"function automatic int red_assoc_index();
+             int a[int]; a[5] = 2; a[11] = 3; a[-9] = 5;
+             return a.sum(v) with (v * v.index);
+           endfunction
+           function automatic int red_queue_index();
+             int q[$]; q = '{10, 20, 30}; return q.sum(v) with (v * v.index);
+           endfunction
+           function automatic int red_dynamic_index();
+             int d[]; d = '{10, 20, 30}; return d.sum with (item * item.index);
+           endfunction
+           function automatic int red_nested();
+             int a[2][2]; a = '{'{1, 2}, '{3, 4}};
+             return a.sum with (item.sum with (item));
+           endfunction
+           function automatic int red_struct();
+             rec_t a[2]; a[0].score = 3; a[1].score = 7; return a.sum with (item.score);
+           endfunction
+           function automatic int red_signed();
+             byte a[2]; a = '{-8'sd3, 8'sd1}; return a.sum;
+           endfunction
+           function automatic int red_signed_clause();
+             byte a[2]; a = '{-8'sd3, 8'sd1}; return a.sum with (4'(item));
+           endfunction
+           function automatic int red_hidden();
+             int q[$]; int v; q = '{1, 2, 3}; v = 100;
+             return q.sum(v) with (v) + v;
+           endfunction
+           function automatic int red_discarded();
+             int a[2]; a = '{1, 2}; a.sum(); void'(a.sum()); return a.sum();
+           endfunction
+           function automatic int red_bits();
+             bit [3:0] a[2]; a = '{15, 2};
+             return $bits(a.sum) * 100 + $bits(a.sum with (int'(item)));
+           endfunction
+           function automatic int red_carry();
+             bit [3:0] a[2]; a = '{15, 2}; return a.sum with (int'(item));
+           endfunction
+           function automatic int red_conditional();
+             int a[2]; a = '{4, 6}; return a.sum(v) with (v == 4 ? v : 0);
+           endfunction
+           function automatic int red_logical_and();
+             int a[3]; a = '{0, 4, 9}; return a.sum with (int'(item > 0 && item < 8));
+           endfunction
+           function automatic int red_logical_or();
+             int a[3]; a = '{0, 4, 9}; return a.sum(v) with (int'(v == 0 || v > 8));
+           endfunction
+"#,
+    );
+    calls.extend(
+        [
+            "red_assoc_index()",
+            "red_queue_index()",
+            "red_dynamic_index()",
+            "red_nested()",
+            "red_struct()",
+            "red_signed()",
+            "red_signed_clause()",
+            "red_hidden()",
+            "red_discarded()",
+            "red_bits()",
+            "red_carry()",
+            "red_conditional()",
+            "red_logical_and()",
+            "red_logical_or()",
+        ]
+        .map(str::to_owned),
+    );
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "typedef struct { int score; } rec_t;",
+        functions: &functions,
+    };
+    let calls: Vec<&str> = calls.iter().map(String::as_str).collect();
+    let cases = cases_of(&calls);
+    assert_eq!(cases.len(), 7 * 5 * 5 + 14);
+    compare_at_runtime(
+        &["verilator"],
+        "reductions",
+        "calls that reduce an unpacked array",
+        &fixture,
+        &cases,
+    );
+}
+
+/// Where Verilator 5.054 and the standard part on a reduction, pinned as
+/// each reads it. The index of an element of a fixed-size array is its
+/// declared index (IEEE 1800-2017 §7.12.4), where Verilator gives 0. The
+/// result has the type of the element (§7.12.3), so the sum of a fixed-size
+/// array of four-bit elements wraps whatever it is assigned to, where
+/// Verilator widens it, though not that of a queue or of a clause. A bitwise
+/// reduction takes no real (§11.4.8), where Verilator gives one. And the sum
+/// of a queue of `int` is signed, where Verilator prints it as unsigned in a
+/// `$display` unless it is the first argument.
+#[test]
+fn verilator_parts_from_the_standard_on_a_reduction() {
+    if !have_reference("verilator", "pin what it makes of a reduction") {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "reduction-disagreements");
+    for (name, declaration, call, printed, own) in [
+        (
+            "fixed_index",
+            "int a[5:3]; int r; a = '{10, 20, 30};",
+            "a.sum(v) with (v * v.index)",
+            "0",
+            Some(220),
+        ),
+        (
+            "widened",
+            "bit [3:0] a[2]; logic [15:0] r; a = '{15, 2};",
+            "a.sum",
+            "17",
+            Some(1),
+        ),
+        (
+            "real_and",
+            "real a[2]; real r; a = '{1.5, 2.25};",
+            "a.and",
+            "2",
+            None,
+        ),
+    ] {
+        let body = format!("{declaration} r = {call};");
+        let output = run_verilator(
+            &dir,
+            name,
+            &format!(
+                "module m;\ninitial begin automatic {} $display(\"%0g\", r); $finish; end\n\
+                 endmodule\n",
+                body.replacen("; ", "; automatic ", 1)
+            ),
+        );
+        assert_eq!(
+            output.lines().next().map(str::trim),
+            Some(printed),
+            "{name}: {output}"
+        );
+        let (scope, diagnostics) = typing_common::module_reporting_sv(&format!(
+            "module m; function automatic int f(); {body} return r; endfunction \
+             localparam int R = f(); endmodule"
+        ));
+        let value = scope.get("R").and_then(|binding| binding.value());
+        assert_eq!(value.and_then(|value| value.to_i128()), own, "{name}");
+        assert_eq!(
+            diagnostics.errors().len(),
+            usize::from(own.is_none()),
+            "{name}: {diagnostics:?}"
+        );
+    }
+    let output = run_verilator(
+        &dir,
+        "displayed_sign",
+        "module m;\nint q[$];\ninitial begin q = '{-5, 2}; \
+         $display(\"%0d %0d\", q.sum, q.sum); $finish; end\nendmodule\n",
+    );
+    assert_eq!(output.lines().next().map(str::trim), Some("-3 4294967293"));
+}
+
+/// A reduction Verilator 5.054 refuses as this crate does, in a statement
+/// that does not run (IEEE 1800-2017 §7.12, §7.12.3): more arguments than an
+/// iterator, an argument without a `with` clause, declared or not, an
+/// expression as the iterator, a scope qualifier on an iterator, and an
+/// unpacked struct as the operand.
+#[test]
+fn verilator_refuses_a_malformed_reduction_in_a_statement_that_does_not_run() {
+    if !have_reference("verilator", "compare the reductions that are refused") {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "reduction-refusals");
+    for (name, call, said) in [
+        ("two_arguments", "a.sum(1, 2)", "passed to .sum method"),
+        ("no_clause", "a.sum(v)", "passed to .sum method"),
+        (
+            "expression_iterator",
+            "a.sum(2) with (item)",
+            "expects simple variable name",
+        ),
+        ("struct_operand", "s.sum()", "expects a numeric"),
+        ("selected_struct_operand", "s.sum[0]", "expects a numeric"),
+        (
+            "qualified_index",
+            "a.sum with (item::index() == 1 ? 1 : 2)",
+            "Package/class for ':: reference' not found",
+        ),
+    ] {
+        let function = format!(
+            "typedef struct {{ int score; }} s_t;\nfunction automatic int f(); int a[2]; \
+             s_t s[2]; int v; if (0) return {call}; return 1; endfunction"
+        );
+        let source = format!("module m;\n{function}\nlocalparam int R = f();\nendmodule\n");
+        let (_, diagnostics) = typing_common::module_reporting_sv(&source);
+        assert_eq!(diagnostics.errors().len(), 1, "{name}: {diagnostics:?}");
+
+        let file = dir.path().join(format!("reduction_{name}.sv"));
+        std::fs::write(
+            &file,
+            format!(
+                "module m;\n{function}\ninitial begin $display(\"%0d\", f()); $finish; end\n\
+                 endmodule\n"
+            ),
+        )
+        .unwrap();
+        let out = std::process::Command::new("verilator")
+            .args(["--lint-only", "-Wno-fatal", "-Wno-lint", "-Wno-style"])
+            .arg("--Mdir")
+            .arg(dir.path().join(format!("reduction_{name}_obj")))
+            .arg(&file)
+            .current_dir(dir.path())
+            .output()
+            .expect("run verilator");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{name}: Verilator reads it");
+        assert!(stderr.contains(said), "{name}: {stderr}");
+    }
+}
+
+/// Icarus Verilog 13.0 has no reduction method (IEEE 1800-2017 §7.12.3): it
+/// refuses each of the five of a fixed-size array without the parentheses as
+/// an unknown member, and with them `sum` and `product` as an unknown method
+/// and `and`, `or` and `xor`, which are keywords, as a syntax error, and it
+/// reads no `with` clause after one, so it is no reference for what they
+/// give.
+#[test]
+fn iverilog_has_no_reduction_method() {
+    if !have_reference("iverilog", "pin that it has no reduction method") {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "reduction-iverilog");
+    let mut refused = 0;
+    for method in ["sum", "product", "and", "or", "xor"] {
+        for (form, call, said) in [
+            (
+                "call",
+                format!("a.{method}()"),
+                match method {
+                    "sum" | "product" => format!("has no method \"{method}(...)\""),
+                    _ => "syntax error".to_owned(),
+                },
+            ),
+            (
+                "bare",
+                format!("a.{method}"),
+                format!("does not have a field named: {method}"),
+            ),
+            (
+                "with",
+                format!("a.{method} with (item)"),
+                "syntax error".to_owned(),
+            ),
+        ] {
+            let file = dir.path().join(format!("{method}_{form}.sv"));
+            std::fs::write(
+                &file,
+                format!("module m; int a[2]; initial $display(\"%0d\", {call}); endmodule\n"),
+            )
+            .unwrap();
+            let out = std::process::Command::new("iverilog")
+                .args(["-g2012", "-s", "m", "-o"])
+                .arg(dir.path().join(format!("{method}_{form}.vvp")))
+                .arg(&file)
+                .output()
+                .expect("run iverilog");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{call}: Icarus Verilog reads it");
+            assert!(stderr.contains(&said), "{call}: {stderr}");
+            refused += 1;
+        }
+    }
+    assert_eq!(refused, 15);
+}
+
 /// A count of arguments no method takes, in a statement that does not run,
 /// is refused by Verilator 5.054, which names the method. Icarus Verilog
 /// 13.0 reads such a statement and is not asked (IEEE 1800-2017 §7.10.2

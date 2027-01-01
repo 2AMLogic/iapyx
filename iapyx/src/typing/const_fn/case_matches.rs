@@ -11,8 +11,8 @@ use crate::typing::{
     evaluator::Evaluated,
     evaluator::SELF,
     expr::{Selection, Tag},
-    scope::{identifier_key, ConstantName},
-    Binding, DataType, Evaluator, Resolver, Value,
+    scope::{identifier_key, LocalNames},
+    Binding, DataType, Evaluator, Value,
 };
 use iapyx_syntax::{
     ast::{self, AstNode},
@@ -944,143 +944,7 @@ impl Frame<'_> {
 
 // ---- the predicate of a conditional operator (§12.6.3) ----
 
-/// The variables the patterns of a predicate bind, in the order bound, each
-/// with its value where its pattern matched a constant.
-#[derive(Default)]
-pub(in crate::typing) struct PatternNames(Vec<(String, Binding)>);
-
-impl PatternNames {
-    fn bind(&mut self, name: &SyntaxNode, ty: DataType, value: Option<Value>) {
-        let binding = Binding::Value { ty, value };
-        self.0
-            .push((identifier_key(name.text()).to_owned(), binding));
-    }
-}
-
-/// The pattern variables above the scope of the expression they stand in.
-struct PatternScope<'a> {
-    parent: &'a dyn Resolver,
-    names: &'a PatternNames,
-    /// A constant expression sees the names and their types, and no value.
-    values: bool,
-}
-
-impl PatternScope<'_> {
-    /// The latest binding of a name: a later pattern shadows an earlier one.
-    fn local(&self, name: &str) -> Option<&Binding> {
-        let key = identifier_key(name);
-        let mut names = self.names.0.iter().rev();
-        names.find_map(|(found, binding)| (found == key).then_some(binding))
-    }
-}
-
-impl Resolver for PatternScope<'_> {
-    fn lookup(&self, path: &[&str]) -> Option<Binding> {
-        let (name, rest) = path.split_first()?;
-        match self.local(name) {
-            Some(_) if !rest.is_empty() => None,
-            Some(binding) if !self.values => binding.ty().cloned().map(Binding::variable),
-            Some(binding) => Some(binding.clone()),
-            None => self.parent.lookup(path),
-        }
-    }
-
-    fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
-        match path.first().and_then(|name| self.local(name)) {
-            Some(_) => self.lookup(path),
-            None => self.parent.lookup_type(path),
-        }
-    }
-
-    fn enclosing(&self) -> Option<&dyn Resolver> {
-        Some(self.parent)
-    }
-
-    fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
-        match self.local(name) {
-            Some(_) => None,
-            None => self.parent.reference_error(name, at),
-        }
-    }
-
-    fn constant_name(&self, name: &str) -> ConstantName {
-        match self.local(name) {
-            Some(_) => ConstantName::Variable,
-            None => self.parent.constant_name(name),
-        }
-    }
-
-    fn non_value_error(&self, name: &str) -> Option<String> {
-        match self.local(name) {
-            Some(_) => None,
-            None => self.parent.non_value_error(name),
-        }
-    }
-
-    fn is_hierarchical_receiver(&self, name: &str) -> bool {
-        self.local(name).is_none() && self.parent.is_hierarchical_receiver(name)
-    }
-
-    fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
-        match path.first().and_then(|name| self.local(name)) {
-            Some(_) => None,
-            None => self.parent.function(path),
-        }
-    }
-
-    fn is_const_variable(&self, name: &str) -> bool {
-        self.local(name).is_none() && self.parent.is_const_variable(name)
-    }
-
-    fn is_unvalued_local(&self, name: &str) -> bool {
-        match self.local(name) {
-            Some(binding) => !self.values || matches!(binding, Binding::Value { value: None, .. }),
-            None => self.parent.is_unvalued_local(name),
-        }
-    }
-
-    fn is_net(&self, name: &str) -> bool {
-        self.local(name).is_none() && self.parent.is_net(name)
-    }
-
-    fn declaring_scope(&self) -> Option<&dyn Resolver> {
-        self.parent.declaring_scope()
-    }
-
-    /// A function the arm calls sees no pattern variable.
-    fn declaring_scope_of(&self, function: &ast::FunctionDecl) -> Option<&dyn Resolver> {
-        Some(
-            self.parent
-                .declaring_scope_of(function)
-                .unwrap_or(self.parent),
-        )
-    }
-}
-
 impl Evaluator<'_> {
-    /// Reads with the pattern variables `names` in scope.
-    pub(in crate::typing) fn with_pattern_names<T>(
-        &mut self,
-        names: &PatternNames,
-        body: impl FnOnce(&mut Evaluator<'_>) -> T,
-    ) -> T {
-        if names.0.is_empty() {
-            return body(self);
-        }
-        let (parent, constant_parent) = (self.scope, self.constant_scope);
-        let scope = PatternScope {
-            parent,
-            names,
-            values: true,
-        };
-        let constants = PatternScope {
-            parent: constant_parent,
-            names,
-            values: false,
-        };
-        self.over_scope(&scope, &constants, body)
-    }
-
     /// The predicate of a conditional operator that holds a `matches` or
     /// terms joined by `&&&`, as a
     /// one-bit value, and the variables its patterns bind, which the first
@@ -1093,12 +957,12 @@ impl Evaluator<'_> {
         &mut self,
         condition: &SyntaxElement,
         want: bool,
-    ) -> Option<(Evaluated, PatternNames)> {
+    ) -> Option<(Evaluated, LocalNames)> {
         let SyntaxElement::Node(condition) = condition else {
             return None;
         };
         let terms = predicate_terms(condition)?;
-        let mut names = PatternNames::default();
+        let mut names = LocalNames::default();
         match self.predicate_terms_value(&terms, want, &mut names) {
             Ok((bit, two_state)) => Some((flag(bit, two_state), names)),
             Err(()) => Some((Evaluator::poison(), names)),
@@ -1109,7 +973,7 @@ impl Evaluator<'_> {
         &mut self,
         terms: &[Term],
         want: bool,
-        names: &mut PatternNames,
+        names: &mut LocalNames,
     ) -> Result<(Option<Bit>, bool), ()> {
         // `Some(false)` once a term fails, `None` once one is ambiguous.
         let mut truth = Some(true);
@@ -1119,8 +983,8 @@ impl Evaluator<'_> {
             let run = want && truth != Some(false);
             match term {
                 Term::Truth(expr) => {
-                    let read = self
-                        .with_pattern_names(names, |inner| inner.value_of_node(expr, SELF, run));
+                    let read =
+                        self.with_local_names(names, |inner| inner.value_of_node(expr, SELF, run));
                     if read.ty == DataType::Error {
                         return Err(());
                     }
@@ -1153,7 +1017,7 @@ impl Evaluator<'_> {
                     operand,
                     pattern,
                 } => {
-                    let held = self.with_pattern_names(names, |inner| {
+                    let held = self.with_local_names(names, |inner| {
                         inner.predicate_match(node, operand, pattern, run)
                     })?;
                     if run {
@@ -1166,7 +1030,7 @@ impl Evaluator<'_> {
                         return Err(());
                     }
                     for (name, ty, value) in held.1 {
-                        names.bind(&name, ty, value);
+                        names.bind(name.text(), ty, value);
                     }
                 }
             }
@@ -1178,8 +1042,8 @@ impl Evaluator<'_> {
     }
 
     /// Checks the calls of a term the predicate does not reach.
-    fn check_skipped_term(&mut self, names: &PatternNames, expr: &SyntaxNode) -> bool {
-        self.with_pattern_names(names, |inner| {
+    fn check_skipped_term(&mut self, names: &LocalNames, expr: &SyntaxNode) -> bool {
+        self.with_local_names(names, |inner| {
             inner.check_untaken_expression(&SyntaxElement::Node(expr.clone()))
         })
     }
