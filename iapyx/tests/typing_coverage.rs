@@ -105,7 +105,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 15] = [
+const PROBES: [Probe; 16] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
@@ -156,8 +156,17 @@ const PROBES: [Probe; 15] = [
     },
     Probe {
         section: "§11.4.14",
-        construct: "with",
-        source: "localparam byte A[2] = '{1, 2}; localparam P = {<< {A with [0:1]}};",
+        construct: "stream as the target of an assignment",
+        source: "function automatic int f(); byte a, b; {>>{a, b}} = 16'h1234; return a; \
+                 endfunction localparam P = f();",
+    },
+    Probe {
+        section: "§11.4.14",
+        construct: "a $ in a range that holds a call",
+        source: "typedef byte q_t[$]; function automatic q_t all(); return '{1, 2, 3}; endfunction \
+                 function automatic int one(); return 1; endfunction \
+                 function automatic int f(); logic [15:0] x; x = {>>{all() with [$ - one():$]}}; \
+                 return x; endfunction localparam P = f();",
     },
     Probe {
         section: "§8, §25",

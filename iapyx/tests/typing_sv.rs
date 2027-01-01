@@ -13887,6 +13887,276 @@ fn streaming_takes_dynamically_sized_operands_whole() {
     }
 }
 
+/// What the `with` tests stream: a fixed-size array counted up and one
+/// counted down, a queue of a two-state and of a four-state element, an array
+/// of structs and one of two dimensions.
+const RANGED: &str = "localparam byte A[4] = '{8'h11, 8'h22, 8'h33, 8'h44}; \
+     localparam byte D[3:0] = '{8'h11, 8'h22, 8'h33, 8'h44}; \
+     localparam byte Q[$] = '{8'h11, 8'h22, 8'h33}; \
+     localparam logic [7:0] L[$] = '{8'h11}; \
+     typedef struct { byte a; bit [3:0] b; } s_t; \
+     localparam s_t S[2] = '{'{8'h12, 4'h3}, '{8'h45, 4'h6}}; \
+     localparam byte M[2][2] = '{'{8'h01, 8'h02}, '{8'h03, 8'h04}}; \
+     typedef byte bytes_t[$]; \
+     function automatic bytes_t copy(input bytes_t v); return v; endfunction \
+     function automatic int two(); return 2; endfunction";
+
+/// A range after `with` gives a stream operand the elements it names, as a
+/// slice of the array does (IEEE 1800-2017 §11.4.14.4): one index, two
+/// bounds in the direction the array counts its elements in, or a base and a
+/// count. A fixed-size array is counted by its declared indices, from its
+/// left bound on, and a dynamic array and a queue from 0, where `$` is the
+/// last index of a queue (§7.10.1).
+#[test]
+fn a_with_range_gives_a_stream_the_elements_it_names() {
+    let scope = scope_of_sv(&format!(
+        "{RANGED} localparam P = {{>>{{A with [1:3]}}}}; \
+         localparam logic [31:0] WIDE = {{>>{{A with [0:1]}}}}; \
+         function automatic logic [15:0] dynamic(); byte v[] = '{{8'h0a, 8'h0b, 8'h0c}}; \
+           logic [15:0] x; x = {{>>{{v with [1:2]}}}}; return x; endfunction \
+         function automatic logic [15:0] member(); \
+           struct {{ byte n; byte data[$]; }} h; logic [15:0] x; \
+           h.data = '{{8'h0a, 8'h0b, 8'h0c}}; x = {{>>{{h.data with [1 +: 2]}}}}; \
+           return x; endfunction"
+    ));
+    for (expression, same) in [
+        ("16'({>>{A with [1:2]}})", "16'h2233"),
+        ("16'({<<byte{A with [1:2]}})", "16'h3322"),
+        ("8'({>>{A with [3]}})", "8'h44"),
+        ("16'({>>{A with [1+:2]}})", "16'h2233"),
+        ("16'({>>{A with [2-:2]}})", "16'h2233"),
+        ("16'({>>{D with [2:1]}})", "16'h2233"),
+        ("16'({>>{D with [1+:2]}})", "16'h2233"),
+        ("16'({>>{D with [2-:2]}})", "16'h2233"),
+        ("8'({>>{D with [0:0]}})", "8'h44"),
+        ("16'({>>{Q with [0:1]}})", "16'h1122"),
+        ("16'({>>{Q with [1:$]}})", "16'h2233"),
+        ("16'({>>{Q with [$-1:$]}})", "16'h2233"),
+        ("8'({>>{Q with [$]}})", "8'h33"),
+        ("24'({>>{8'haa, Q with [2:2], 8'hbb}})", "24'haa33bb"),
+        ("12'({>>{S with [1]}})", "12'h456"),
+        ("16'({>>{M[1] with [0:1]}})", "16'h0304"),
+        ("16'({>>{(A) with [0:1]}})", "16'h1122"),
+        ("16'({>>{copy(Q) with [1 +: two()]}})", "16'h2233"),
+        // The value gives an untyped parameter its width, and a wider
+        // target takes the stream at its left (§11.4.14).
+        ("P", "24'h223344"),
+        ("$bits(P)", "32'sd24"),
+        ("WIDE", "32'h11220000"),
+        ("dynamic()", "16'h0b0c"),
+        ("member()", "16'h0b0c"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            eval_sv(&scope, same).to_string(),
+            "{expression}"
+        );
+    }
+}
+
+/// A range gives as many elements as it names (IEEE 1800-2017 §11.4.14.4):
+/// past the elements a dynamic array or a queue holds, each is the value of
+/// an element that does not exist (Table 7-1), `0` in a two-state type and
+/// `x` in a four-state one. A count of zero and a range of a queue whose
+/// left bound is above its right (§7.10.1) name none, so the operand adds no
+/// bit. The bounds are read where the stream is, so a variable of a constant
+/// function gives the number of elements.
+#[test]
+fn a_with_range_names_as_many_elements_as_it_counts() {
+    let scope = scope_of_sv(&format!(
+        "{RANGED} function automatic logic [31:0] payload(input int len); \
+           byte data[$] = '{{8'h0a, 8'h0b, 8'h0c, 8'h0d}}; logic [31:0] x; \
+           x = {{>>{{data with [0 +: len]}}}}; return x; endfunction \
+         function automatic logic [23:0] grown(); byte v[] = '{{8'h0a}}; \
+           logic [23:0] x; x = {{>>{{v with [0:2]}}}}; return x; endfunction"
+    ));
+    for (expression, same) in [
+        ("16'({>>{Q with [2:3]}})", "16'h3300"),
+        ("16'({>>{Q with [5 -: 2]}})", "16'h0000"),
+        ("16'({>>{L with [0:1]}})", "16'h11xx"),
+        ("8'({>>{Q with [1 +: 0], 8'h55}})", "8'h55"),
+        ("8'({>>{Q with [2:1], 8'h55}})", "8'h55"),
+        ("payload(0)", "32'h0"),
+        ("payload(2)", "32'h0a0b0000"),
+        ("payload(4)", "32'h0a0b0c0d"),
+        ("grown()", "24'h0a0000"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            eval_sv(&scope, same).to_string(),
+            "{expression}"
+        );
+    }
+}
+
+/// The range is read immediately before its array is streamed (IEEE
+/// 1800-2017 §11.4.14.4), so a call in the range runs first and the stream
+/// takes the elements the array holds after it, where the operand is a
+/// variable and where it holds a call of its own.
+#[test]
+fn a_with_range_is_read_before_its_array() {
+    let scope = scope_of_sv(&format!(
+        "{RANGED} function automatic logic [15:0] popped(); \
+           byte q[$] = '{{8'h01, 8'h02, 8'h03}}; logic [15:0] x; \
+           x = {{>>{{q with [0:q.pop_front()]}}}}; return x; endfunction \
+         function automatic logic [15:0] copied(); \
+           byte q[$] = '{{8'h01, 8'h02, 8'h03}}; logic [15:0] x; \
+           x = {{>>{{copy(q) with [0:q.pop_front()]}}}}; return x; endfunction \
+         function automatic logic [15:0] counted(); \
+           byte q[$] = '{{8'h01, 8'h02, 8'h03}}; logic [15:0] x; \
+           x = {{>>{{q with [$ - two() + 1:$]}}}}; return x; endfunction"
+    ));
+    for (expression, same) in [
+        ("popped()", "16'h0203"),
+        ("copied()", "16'h0203"),
+        ("counted()", "16'h0203"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            eval_sv(&scope, same).to_string(),
+            "{expression}"
+        );
+    }
+}
+
+/// What a `with` range may not be is an error where it is written (IEEE
+/// 1800-2017 §11.4.14.4): the operand is an unpacked array of one dimension
+/// that is no associative array, each bound is a known integer, the bounds
+/// lie within the bounds of a fixed-size array and name no negative index of
+/// a dynamic array or a queue, and run in the direction the array counts
+/// its elements in.
+#[test]
+fn a_with_range_that_names_no_elements_of_its_array_is_an_error() {
+    for (stream, message, place) in [
+        ("{>>{M with [0:1]}}", "of one dimension", "M"),
+        ("{>>{8'h12 with [0]}}", "of one dimension", "8'h12"),
+        (
+            "{>>{A with [2:4]}}",
+            "shall lie within its bounds `[0:3]`",
+            "[2:4]",
+        ),
+        (
+            "{>>{A with [4]}}",
+            "shall lie within its bounds `[0:3]`",
+            "[4]",
+        ),
+        (
+            "{>>{D with [3 +: 2]}}",
+            "shall lie within its bounds `[3:0]`",
+            "[3 +: 2]",
+        ),
+        ("{>>{A with [2:1]}}", "reverses the direction", "[2:1]"),
+        ("{>>{D with [1:2]}}", "reverses the direction", "[1:2]"),
+        (
+            "{>>{Q with [-1:1]}}",
+            "shall name no negative index",
+            "[-1:1]",
+        ),
+        (
+            "{>>{Q with [1 -: 3]}}",
+            "shall name no negative index",
+            "[1 -: 3]",
+        ),
+        ("{>>{A with [0 +: -1]}}", "shall not be negative", "-1"),
+        ("{>>{A with [1'bx]}}", "shall be a known integer", "1'bx"),
+        ("{>>{A with [1.5]}}", "is not an integer", "1.5"),
+        ("{>>{A with [0:$]}}", "is not a queue", "$"),
+        ("{>>{Q with [0:2000000]}}", "too wide", "Q with [0:2000000]"),
+    ] {
+        let source = format!("module m; {RANGED} localparam logic [15:0] P = {stream}; endmodule");
+        let (_, diagnostics) = module_reporting_sv(&source);
+        let [error] = diagnostics.all()[..] else {
+            panic!("{stream}: {:?}", diagnostics.messages())
+        };
+        assert!(
+            error.message.contains(message),
+            "{stream}: {}",
+            error.message
+        );
+        assert_eq!(
+            &source[error.range.start.as_usize()..error.range.end.as_usize()],
+            place,
+            "{stream}"
+        );
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{stream}");
+    }
+    // A dynamic array counts up from 0 as a fixed-size one does, and an
+    // associative array has no range of elements to take.
+    for (body, message, place) in [
+        (
+            "byte v[] = '{1, 2, 3}; x = {>>{v with [2:1]}};",
+            "reverses the direction",
+            "[2:1]",
+        ),
+        (
+            "byte m[int]; m[0] = 1; x = {>>{m with [0:1]}};",
+            "of one dimension",
+            "m",
+        ),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); logic [15:0] x; {body} return x; \
+             endfunction localparam P = f(); endmodule"
+        );
+        let (_, diagnostics) = module_reporting_sv(&source);
+        let errors = diagnostics.errors();
+        let error = errors.first().unwrap_or_else(|| panic!("{body}: no error"));
+        assert!(error.message.contains(message), "{body}: {}", error.message);
+        assert_eq!(
+            &source[error.range.start.as_usize()..error.range.end.as_usize()],
+            place,
+            "{body}"
+        );
+    }
+}
+
+/// The range gives the width of its operand and no type does, so the stream
+/// is read where a dynamically sized one is and reported at the operand
+/// anywhere else (IEEE 1800-2017 §11.4.14). A `$` that counts from a length
+/// a call in the same range changes, or from the value of an operand that
+/// holds a call where the range holds one too, is not read.
+#[test]
+fn a_with_range_that_is_not_read_is_reported_where_it_is_written() {
+    for (declarations, message, place) in [
+        (
+            "localparam P = $bits({>>{A with [0:1]}});",
+            "a dynamically sized bit-stream operand",
+            "A with [0:1]",
+        ),
+        (
+            "function automatic int f(); byte q[$] = '{1, 2, 3}; logic [15:0] x; \
+             x = {>>{q with [0:$ - q.pop_front()]}}; return x; endfunction \
+             localparam P = f();",
+            "a `$` as an operand in an index of a queue whose length changes",
+            "[0:$ - q.pop_front()]",
+        ),
+        (
+            "function automatic int f(); logic [15:0] x; \
+             x = {>>{copy(Q) with [$ - two():$]}}; return x; endfunction \
+             localparam P = f();",
+            "a `$` in a `with` range that holds a call",
+            "with [$ - two():$]",
+        ),
+    ] {
+        let source = format!("module m; {RANGED} {declarations} endmodule");
+        let (_, diagnostics) = module_reporting_sv(&source);
+        let unsupported = diagnostics.unsupported_constructs();
+        let [reported] = unsupported else {
+            panic!("{declarations}: {:?}", diagnostics.messages())
+        };
+        assert!(
+            reported.message.contains(message),
+            "{declarations}: {}",
+            reported.message
+        );
+        assert_eq!(
+            &source[reported.range.start.as_usize()..reported.range.end.as_usize()],
+            place,
+            "{declarations}"
+        );
+    }
+}
+
 /// The index type of an associative array orders its entries in a stream, in
 /// an aggregate that holds the array too: a wildcard index as unsigned
 /// values, whatever the signedness of each key and the order of the writes,

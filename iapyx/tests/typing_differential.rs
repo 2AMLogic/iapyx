@@ -2357,6 +2357,78 @@ fn streams_of_unpacked_operands_match_verilator() {
     );
 }
 
+/// Neither reference reads the `with` range of a stream expression:
+/// Icarus Verilog 13.0 reports a syntax error and Verilator
+/// `Unsupported: with[] stream expression`. The range behaves as a slice of
+/// its array does (IEEE 1800-2017 §11.4.14.4), so Verilator is given the
+/// same stream with the elements the range names written out, in the order
+/// the array counts them, and reads it from variables at run time. A stream
+/// of the slice itself, `{>>{A[1:2]}}`, it does not read.
+#[test]
+fn with_ranges_match_verilators_stream_of_the_elements_they_name() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 rejects a streaming concatenation",
+    ) {
+        return;
+    }
+    // The width of the stream, the stream with its range and the same
+    // elements written out.
+    let cases = [
+        (16, "{>>{A with [1:2]}}", "{>>{A[1], A[2]}}"),
+        (16, "{<<byte{A with [1:2]}}", "{<<byte{A[1], A[2]}}"),
+        (8, "{>>{A with [3]}}", "{>>{A[3]}}"),
+        (16, "{>>{A with [1+:2]}}", "{>>{A[1], A[2]}}"),
+        (16, "{>>{A with [2-:2]}}", "{>>{A[1], A[2]}}"),
+        (24, "{>>{A with [0:2]}}", "{>>{A[0], A[1], A[2]}}"),
+        (16, "{>>{D with [2:1]}}", "{>>{D[2], D[1]}}"),
+        (16, "{<<4{D with [1+:2]}}", "{<<4{D[2], D[1]}}"),
+        (16, "{>>{D with [3-:2]}}", "{>>{D[3], D[2]}}"),
+        (16, "{>>{Q with [1:$]}}", "{>>{Q[1], Q[2]}}"),
+        (16, "{<<byte{Q with [0+:2]}}", "{<<byte{Q[0], Q[1]}}"),
+        (
+            24,
+            "{>>{8'haa, Q with [2:2], 8'hbb}}",
+            "{>>{8'haa, Q[2], 8'hbb}}",
+        ),
+    ];
+    // Constants here, and variables in the reference.
+    let arrays = |keyword: &str| {
+        [
+            "A[4] = '{8'h11, 8'h22, 8'h33, 8'h44}",
+            "D[3:0] = '{8'h11, 8'h22, 8'h33, 8'h44}",
+            "Q[$] = '{8'h11, 8'h22, 8'h33}",
+        ]
+        .map(|array| format!("{keyword}byte {array}; "))
+        .concat()
+    };
+    let scope = typing_common::scope_of_sv(&arrays("localparam "));
+    let mut runtime = format!("module top; {}\n", arrays(""));
+    for (id, (width, _, _)) in cases.iter().enumerate() {
+        runtime.push_str(&format!("logic [{}:0] R{id};\n", width - 1));
+    }
+    runtime.push_str("initial begin\n#1;\n");
+    for (id, (_, _, written_out)) in cases.iter().enumerate() {
+        runtime.push_str(&format!(
+            "R{id} = {written_out}; $display(\"{id} %h\", R{id});\n"
+        ));
+    }
+    runtime.push_str("$finish;\nend\nendmodule\n");
+    let dir = Scratch::new("iapyx-typing-differential", "stream-with");
+    let seen = parse_output(&run_verilator(&dir, "stream_with", &runtime));
+    for (id, (width, ranged, _)) in cases.iter().enumerate() {
+        assert_eq!(
+            typing_common::eval_sv(&scope, &format!("{width}'({ranged})")),
+            typing_common::eval_sv(&scope, &format!("{width}'h{}", seen[&id])),
+            "{ranged}"
+        );
+    }
+    eprintln!(
+        "with ranges of stream expressions: {} comparisons with Verilator",
+        cases.len()
+    );
+}
+
 #[test]
 fn equality_of_unpacked_values_match_verilator() {
     if !have_reference(
