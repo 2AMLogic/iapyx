@@ -19493,6 +19493,39 @@ fn unpacked_tagged_values_select_a_parameter_and_a_generate_branch() {
     assert_eq!(top_parameter(&found, "P"), Some(Const::int(7, 32, true)));
 }
 
+/// A tagged union expression takes its union from the other branch of a
+/// conditional, which does not read the pattern variable `W` (IEEE
+/// 1800-2017 §11.9, §12.6.3), and from the function's assignments at each
+/// corner of a `min:typ:max` (§10.8).
+#[test]
+fn tagged_values_beside_typed_ones_select_a_parameter_and_a_generate_branch() {
+    let found = systemverilog(
+        "module top;
+           function automatic bit same();
+             typedef union tagged packed { void None; int Word; bit [3:0] Nib; } u_t;
+             typedef union tagged packed { int Word; void None; bit [3:0] Nib; } r_t;
+             u_t W = tagged Word 5;
+             r_t R = tagged Word 9;
+             return (R matches .W
+               ? (tagged Word 1 : tagged Word 5 : tagged Word 3) : W) == W;
+           endfunction
+           function automatic int corner(input int n);
+             typedef union tagged packed { void None; int Word; } u_t;
+             u_t W = tagged Word 5;
+             u_t x;
+             x = (W : tagged Word n : W);
+             return x.Word;
+           endfunction
+           localparam int P = corner(7);
+           if (!same() || corner(2) != 2) begin : wrong
+             missing_module u();
+           end
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "P"), Some(Const::int(7, 32, true)));
+}
+
 #[test]
 fn queue_writes_after_a_pop_select_a_parameter_and_a_generate_branch() {
     let found = systemverilog(

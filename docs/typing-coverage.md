@@ -1009,7 +1009,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - For a packed tagged union, wildcard equality and relational comparisons can also supply the type. In `inside` (§11.4.13) and a constant function's `case`, `casez`, `casex` or `case ... inside` (§12.5), the selector supplies its packed union to each `tagged` item and each finite range bound. The comparison includes the tag and payload. A case checks all items for type errors and stops evaluating their values at the first match.
 - A member of a tagged union is read and written only while the union holds it. Another member or an unknown tag is an error at the select, and a `void` member is never read. A packed variable whose members are all two-state starts with every bit `0`, which is the tag of the first member.
 - In a pattern-matching case (§12.6, §12.6.1), `tagged Member` matches by the tag, and `tagged Member pattern` matches the member's value too. A union with an unknown tag matches no `tagged` pattern. Neither reference reads tagged unions (Icarus Verilog 13.0 reports a syntax error; Verilator 5.054 reports them unsupported), so the standard alone decides these rules.
-- An assignment-like context reaches a tagged union expression through parentheses, through each branch of a conditional and through each expression of a `min:typ:max` (§10.8). The corner the scope selects gives the value, and the other corners are checked against the union all the same.
+- An assignment-like context reaches a tagged union expression through parentheses, through each branch of a conditional and through each expression of a `min:typ:max` (§10.8), one beside an expression that has a type of its own too: `u_t x = (W : tagged Word 2 : W)` is read. The corner the scope selects gives the value, and the other corners are checked against the union all the same.
+- A corner of a `min:typ:max` is an alternative to the others and takes no type from them, so one with a corner that needs a type takes the union of the other operand of a comparison and gives none to it. A branch of a conditional takes the union of the other branch, each read in its own scope: the variables of a pattern are the first branch's alone (§12.6.3).
 - The type of a tagged union expression shall be known from its context (§11.9), so one that nothing gives a union is an error of the language at the expression, and no construct left unread. That is an operand of an arithmetic, a logical, a shift or a reduction operator, of a concatenation, a replication or a stream, of a system function, of a select or of `type`, and two operands of a comparison that each need a type.
 - The selector of a `case`, which is evaluated once and before its items (§12.5), and the left-hand operand of `inside` give the items and the members their union and take none from them. A condition, of `?:`, of an `if` or of a loop, is given none either.
 - A signing cast, a size cast and a `const` cast write no type (§6.24.1) and are no assignment-like context (§10.8: a static cast is none), so the target around one does not reach a tagged union expression that is its operand, which is the same error.
@@ -1026,6 +1027,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `check_tags`
 - `tagged_against`
 - `untyped_tagged`
+- `give_context_type`
 - `type_tagged_pair`
 - `inside_members`
 - `check_statement_types`
@@ -1058,6 +1060,10 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::a_statement_of_a_constant_function_gives_a_tagged_selector_no_type`
 - `tests/typing_sv.rs::a_failed_operand_is_the_one_error_beside_a_tagged_union_expression`
 - `tests/typing_sv.rs::a_min_typ_max_gives_each_tagged_corner_the_type_of_its_context`
+- `tests/typing_sv.rs::a_tagged_corner_beside_a_typed_one_takes_the_type_of_the_context`
+- `tests/typing_sv.rs::a_pattern_variable_gives_no_type_from_the_second_branch`
+- `tests/typing_sv.rs::a_target_of_one_query_gives_no_type_to_the_next`
+- `tests/elaboration.rs::tagged_values_beside_typed_ones_select_a_parameter_and_a_generate_branch`
 - `tests/elaboration.rs::a_tagged_union_expression_with_no_union_from_its_context_is_an_error_of_the_design`
 - `tests/typing_sv.rs::case_matches_selects_a_tagged_member_and_binds_its_value`
 - `tests/typing_sv.rs::a_constant_function_builds_and_writes_a_tagged_union`

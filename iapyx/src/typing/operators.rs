@@ -656,7 +656,7 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         let range = lhs.text_range().cover(rhs.text_range());
-        if !self.type_tagged_pair(lhs, rhs) {
+        if !self.type_tagged_pair((lhs, &LocalNames::default()), rhs) {
             return Self::poison();
         }
         let first_operand = self.value_of_element(lhs, SELF, false);
@@ -982,16 +982,18 @@ impl Evaluator<'_> {
                 }
             };
         // A predicate that failed leaves its variables unbound: the first
-        // branch, which reads them, would report each as unknown.
+        // branch, which reads them, would report each as unknown. The second
+        // is read where it takes no type from the first.
         if matching && condition_operand.ty == DataType::Error {
-            self.value_of_element(if_false, SELF, false);
+            if self.holds_tagged_types(&self.untyped_tagged(if_false)) {
+                self.value_of_element(if_false, SELF, false);
+            }
             return Self::poison();
         }
         let early_truth = condition_operand.value.as_ref().and_then(Value::truth);
         // A branch that is a tagged union expression takes the type of the
-        // other (IEEE 1800-2017 §11.9). Either may read the variables of a
-        // pattern, as the first does below.
-        if !self.with_local_names(&names, |inner| inner.type_tagged_pair(if_true, if_false)) {
+        // other (IEEE 1800-2017 §11.9), each read in its own scope.
+        if !self.type_tagged_pair((if_true, &names), if_false) {
             return Self::poison();
         }
         let true_operand =

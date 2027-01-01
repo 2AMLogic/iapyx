@@ -24,7 +24,7 @@ use crate::typing::literal::MAX_WIDTH;
 use crate::typing::operators::{
     can_order_strings, compare_strings, is_unbounded_endpoint, operands_of, string_of,
 };
-use crate::typing::scope::Binding;
+use crate::typing::scope::{Binding, LocalNames};
 use crate::typing::value::{AggregateSize, Value};
 
 /// A one-bit result: the type of a comparison, a reduction or a logical
@@ -273,22 +273,21 @@ impl Evaluator<'_> {
         // A tagged union expression takes the type the cast writes (IEEE
         // 1800-2017 §11.9), which is read first. A signing cast and a
         // `const` cast write none.
-        let tagged = match size {
-            None if operand_cast(node).is_none() => {
-                Self::untyped_tagged(&SyntaxElement::Node(inner.clone()))
-            }
-            _ => Vec::new(),
-        };
-        let written_type = if tagged.is_empty() {
-            None
-        } else {
+        let gives_type = size.is_none()
+            && operand_cast(node).is_none()
+            && !Self::reached_tagged(&inner).is_empty();
+        let written_type = if gives_type {
             match self.cast_type(cast, &DataType::Error, &expression, None) {
+                // A type that failed is the one error.
+                Ok((DataType::Error, _)) => return Self::poison(),
                 Ok((ty, signing)) => {
-                    self.give_tagged_type(&tagged, &ty);
+                    self.give_context_type(&inner, &ty);
                     Some((ty, signing))
                 }
                 Err(reported) => return reported,
             }
+        } else {
+            None
         };
         // A cast that takes its type from its operand -- a signing cast or
         // `const` -- gives a stream no width of its own, so such a stream
@@ -449,7 +448,7 @@ impl Evaluator<'_> {
             }
             // The selector supplies the union before this member or bound
             // contributes to the common comparison width (§11.9, §11.4.13).
-            self.give_tagged_type(&Self::untyped_tagged(&member), &operand_type);
+            self.give_tagged_type(&self.untyped_tagged(&member), &operand_type);
             let (ty, array) = self
                 .inside_type(&member, saw_string, !bound)
                 .ok_or_else(Self::poison)?;
@@ -1234,62 +1233,132 @@ impl Evaluator<'_> {
         Evaluated::new(ty.clone(), Some(Value::Array(values)))
     }
 
-    /// The tagged union expressions `operand` needs a type for: itself,
-    /// through any parentheses, every branch of a conditional or every
-    /// corner of a `min:typ:max`, the three forms an assignment-like
-    /// context reaches through (IEEE 1800-2017 §10.8). Empty when any part
-    /// of it has a type of its own.
-    pub(super) fn untyped_tagged(operand: &SyntaxElement) -> Vec<SyntaxNode> {
+    /// The expressions a type given to `node` reaches, itself aside (IEEE
+    /// 1800-2017 §10.8): the one in parentheses, both branches of a
+    /// conditional and every corner of a `min:typ:max`. Any other form keeps
+    /// the types of its operands to itself and has none.
+    fn context_parts(node: &SyntaxNode) -> Vec<SyntaxElement> {
+        match node.kind() {
+            SyntaxKind::PAREN_EXPR => ast::ParenExpr::from_syntax(node.clone())
+                .inner()
+                .map(SyntaxElement::Node)
+                .into_iter()
+                .collect(),
+            SyntaxKind::CONDITIONAL_EXPR => operands(node).into_iter().skip(1).collect(),
+            SyntaxKind::MIN_TYP_MAX => operands(node),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The tagged union expressions `operand` gives no type of its own, which
+    /// need one from around it (IEEE 1800-2017 §11.9). Empty when `operand`
+    /// has a type and can give it to another. A branch of a conditional takes
+    /// the type of the other, so a conditional needs one only when both of
+    /// its branches do; a corner of a `min:typ:max` is an alternative to the
+    /// others and takes nothing from them, so each corner needs its own.
+    pub(super) fn untyped_tagged(&self, operand: &SyntaxElement) -> Vec<SyntaxNode> {
+        // Evaluation reports an operand that nests deeper than this.
+        Self::untyped_within(operand, self.options.max_depth)
+    }
+
+    fn untyped_within(operand: &SyntaxElement, depth: u32) -> Vec<SyntaxNode> {
+        let (SyntaxElement::Node(node), Some(depth)) = (operand, depth.checked_sub(1)) else {
+            return Vec::new();
+        };
+        let Unwrapped::Node(node) = Self::unwrap(node) else {
+            return Vec::new();
+        };
+        if node.kind() == SyntaxKind::TAGGED_EXPR {
+            return vec![node];
+        }
+        let parts: Vec<_> = Self::context_parts(&node)
+            .iter()
+            .map(|part| Self::untyped_within(part, depth))
+            .collect();
+        if node.kind() == SyntaxKind::CONDITIONAL_EXPR && parts.iter().any(Vec::is_empty) {
+            return Vec::new();
+        }
+        parts.concat()
+    }
+
+    /// Every tagged union expression a type given to `operand` reaches,
+    /// whatever stands beside it.
+    fn reached_tagged(operand: &SyntaxNode) -> Vec<SyntaxNode> {
         let mut found = Vec::new();
-        let mut pending = vec![operand.clone()];
+        let mut pending = vec![SyntaxElement::Node(operand.clone())];
         while let Some(element) = pending.pop() {
             let SyntaxElement::Node(node) = element else {
-                return Vec::new();
+                continue;
             };
             let Unwrapped::Node(node) = Self::unwrap(&node) else {
-                return Vec::new();
+                continue;
             };
-            match node.kind() {
-                SyntaxKind::TAGGED_EXPR => found.push(node),
-                SyntaxKind::PAREN_EXPR => match ast::ParenExpr::from_syntax(node).inner() {
-                    Some(inner) => pending.push(SyntaxElement::Node(inner)),
-                    None => return Vec::new(),
-                },
-                SyntaxKind::CONDITIONAL_EXPR => match operands(&node).as_slice() {
-                    [_, if_true, if_false] => {
-                        pending.extend([if_false.clone(), if_true.clone()]);
-                    }
-                    _ => return Vec::new(),
-                },
-                SyntaxKind::MIN_TYP_MAX => pending.extend(operands(&node).into_iter().rev()),
-                _ => return Vec::new(),
+            if node.kind() == SyntaxKind::TAGGED_EXPR {
+                found.push(node);
+            } else {
+                pending.extend(Self::context_parts(&node).into_iter().rev());
             }
         }
         found
     }
 
+    /// Gives the tagged union expressions of `operand` the type of the
+    /// assignment-like context or the cast it stands in (IEEE 1800-2017
+    /// §10.8, §11.9). A tagged union reaches each of them, one beside an
+    /// expression with a type of its own too. Another type makes no value of
+    /// any: only those `operand` gives no type take it, and are reported
+    /// against it, where a branch of a conditional may still have the union
+    /// of the other.
+    pub(super) fn give_context_type(&mut self, operand: &SyntaxNode, ty: &DataType) {
+        let nodes = match ty {
+            DataType::Struct(record) if record.tagged => Self::reached_tagged(operand),
+            _ => self.untyped_tagged(&SyntaxElement::Node(operand.clone())),
+        };
+        self.give_tagged_type(&nodes, ty);
+    }
+
     /// Records the type the context of each tagged union expression of
-    /// `nodes` gives it. A type that already failed gives none.
+    /// `nodes` gives it, until the query being answered ends
+    /// ([`Self::query`]). A type that already failed gives none.
     pub(super) fn give_tagged_type(&mut self, nodes: &[SyntaxNode], ty: &DataType) {
-        if nodes.is_empty() || *ty == DataType::Error {
+        if *ty == DataType::Error {
             return;
         }
-        let mut targets = self.tagged_targets.borrow_mut();
         for node in nodes {
-            match targets.iter_mut().find(|(known, _)| known == node) {
-                Some((_, known)) => known.clone_from(ty),
-                None => targets.push((node.clone(), ty.clone())),
+            if self.tagged_type(node).as_ref() != Some(ty) {
+                self.tagged_targets
+                    .borrow_mut()
+                    .push((node.clone(), ty.clone()));
             }
         }
     }
 
-    /// The type the context of a tagged union expression gave it.
+    /// Answers one query, and forgets the types it gave to tagged union
+    /// expressions: the type and the value passes within it share them, and
+    /// another query of the same syntax may stand in another context or in
+    /// none (IEEE 1800-2017 §11.9). A query within another reads what the
+    /// outer one gave.
+    pub(super) fn query<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
+        let given = self.tagged_targets.borrow().len();
+        let result = read(self);
+        self.tagged_targets.borrow_mut().truncate(given);
+        result
+    }
+
+    /// The type the context of a tagged union expression gave it, the last
+    /// one where it was given more than one.
     pub(super) fn tagged_type(&self, node: &SyntaxNode) -> Option<DataType> {
         self.tagged_targets
             .borrow()
             .iter()
+            .rev()
             .find(|(known, _)| known == node)
             .map(|(_, ty)| ty.clone())
+    }
+
+    /// Whether the context of each of `nodes` gave it a type.
+    pub(super) fn holds_tagged_types(&self, nodes: &[SyntaxNode]) -> bool {
+        nodes.iter().all(|node| self.tagged_type(node).is_some())
     }
 
     /// Gives the tagged union expressions of one operand of a pair the type
@@ -1298,25 +1367,31 @@ impl Evaluator<'_> {
     /// reported where it is read. `false` when the operand that has a type
     /// failed: it has reported why, and the pair is read no further, so the
     /// expressions it left without a type report nothing of their own.
+    /// `first` alone is read with the pattern variables `names` in scope, as
+    /// the first branch of a conditional is (§12.6.3).
     #[must_use]
     pub(super) fn type_tagged_pair(
         &mut self,
-        first: &SyntaxElement,
+        (first, names): (&SyntaxElement, &LocalNames),
         second: &SyntaxElement,
     ) -> bool {
         let (untyped_first, untyped_second) =
-            (Self::untyped_tagged(first), Self::untyped_tagged(second));
-        let (needs, other) = match (untyped_first.is_empty(), untyped_second.is_empty()) {
-            (false, true) => (untyped_first, second),
-            (true, false) => (untyped_second, first),
+            (self.untyped_tagged(first), self.untyped_tagged(second));
+        let (needs, first_has_type) = match (untyped_first.is_empty(), untyped_second.is_empty()) {
+            (false, true) => (untyped_first, false),
+            (true, false) => (untyped_second, true),
             _ => return true,
         };
         // A branch of a conditional may already hold the type of what is
         // around it.
-        if needs.iter().all(|node| self.tagged_type(node).is_some()) {
+        if self.holds_tagged_types(&needs) {
             return true;
         }
-        let ty = self.value_of_element(other, SELF, false).ty;
+        let ty = if first_has_type {
+            self.with_local_names(names, |inner| inner.element_type(first))
+        } else {
+            self.element_type(second)
+        };
         self.give_tagged_type(&needs, &ty);
         ty != DataType::Error
     }
