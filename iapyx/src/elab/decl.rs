@@ -1117,12 +1117,15 @@ impl Elaborator<'_> {
     }
 
     /// The view with the unpacked dimensions a name of the declaration
-    /// adds, `reg mem [0:255]`.
+    /// adds, `reg mem [0:255]`. They stand before the unpacked dimensions
+    /// of a type a typedef names, `mem_t ba [0:7]`, an array of eight
+    /// `mem_t` (IEEE 1800-2017 §7.4.5).
     pub(super) fn with_unpacked(&mut self, ctx: Ctx, view: &View, item: &SyntaxNode) -> View {
         let ty = match self.unpacked_dims(ctx, item) {
             Some(dims) if dims.is_empty() => view.ty,
-            Some(dims) => {
+            Some(mut dims) => {
                 let base = self.design().r#type(view.ty).clone();
+                dims.extend(base.unpacked.iter().copied());
                 self.builder.add_type(Type {
                     unpacked: dims,
                     ..base
