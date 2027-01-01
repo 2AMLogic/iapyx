@@ -9,7 +9,6 @@
 //! of a budget, so a loop that never ends is reported, not waited for.
 
 mod case_matches;
-pub(super) use case_matches::PatternNames;
 mod formals;
 mod validate;
 
@@ -44,6 +43,7 @@ use crate::typing::methods::{
     MethodCall,
 };
 use crate::typing::operators::Operand;
+use crate::typing::reductions::{children_in_scope, Reduction};
 use crate::typing::scope::{identifier_key, Binding, ConstantName, FunctionScope, Resolver};
 use crate::typing::system::{constant_function, queries_type};
 use crate::typing::value::Value;
@@ -1030,7 +1030,7 @@ impl<'a> Evaluator<'a> {
                 }
                 _ => {}
             }
-            let children: Vec<_> = node.children().collect();
+            let children: Vec<_> = children_in_scope(&node).collect();
             for child in children.into_iter().rev() {
                 if Some(child.text_range()) != callee {
                     pending.push((child, follows));
@@ -2614,25 +2614,10 @@ impl Frame<'_> {
 
     /// Spends one step of the budget of the call.
     fn step(&self, evaluator: &mut Evaluator<'_>, range: TextRange) -> Ran {
-        let spent = if evaluator.checking_body_declarations {
-            &evaluator.spendings.declaration_steps
-        } else {
-            &evaluator.spendings.steps
-        };
-        let steps = spent.get() + 1;
-        spent.set(steps);
-        if steps > evaluator.options.max_steps {
-            evaluator.diags.evaluation_limited = true;
-            report(
-                evaluator,
-                range,
-                format!(
-                    "the constant function did not finish within {} statements",
-                    evaluator.options.max_steps
-                ),
-            )
-        } else {
+        if evaluator.spend_step(range, "the constant function") {
             Ok(Flow::Next)
+        } else {
+            Err(())
         }
     }
 
@@ -3018,7 +3003,7 @@ impl Frame<'_> {
                 node.kind(),
                 ASSIGN_PATTERN | TAGGED_EXPR | TYPE_EXPR | PATTERN_ITEM | NEW_EXPR
             );
-            pending.extend(node.children());
+            pending.extend(children_in_scope(&node));
         }
         if check_calls_only {
             // Calls within an argument are checked by the outer call.
@@ -3037,7 +3022,9 @@ impl Frame<'_> {
     /// including standalone paths and statements that never run
     /// (IEEE 1800-2017 §6.16, §6.19.5, §7.5, §7.9, §7.10.2).
     /// For a named receiver, type the path and report its errors without
-    /// reading arguments. Name resolution has already checked the body.
+    /// reading arguments. Name resolution has already checked the body. A
+    /// reduction of an array is typed whole, as its `with` clause gives the
+    /// type it combines (§7.12.3).
     /// For an expression receiver, use [`Self::check_expression_method`].
     /// `statement` means the expression stands on its own as a subroutine
     /// call. Returns `false` after reporting an error.
@@ -3066,11 +3053,13 @@ impl Frame<'_> {
             if let Some(member) = ast::MemberExpr::cast(node.clone()) {
                 // Checking the receiver also checks its descendants. Walk
                 // only the arguments, under the usual type-query exclusions.
-                if let Some(args) = member.args() {
-                    let start = pending.len();
-                    pending.extend(args.args().map(|arg| arg.syntax().clone()));
-                    pending[start..].reverse();
-                }
+                let args = children_in_scope(&node).filter_map(ast::ArgList::cast);
+                let start = pending.len();
+                pending.extend(args.flat_map(|list| {
+                    let args = list.args().map(|arg| arg.syntax().clone());
+                    args.collect::<Vec<_>>()
+                }));
+                pending[start..].reverse();
                 valid &= self.check_expression_method(
                     evaluator,
                     &member,
@@ -3087,7 +3076,7 @@ impl Frame<'_> {
                         .skip(1)
                         .map(|argument| argument.syntax().clone()),
                 ),
-                None => pending.extend(node.children()),
+                None => pending.extend(children_in_scope(&node)),
             }
             pending[start..].reverse();
             let (callee, call) = match ast::Call::cast(node.clone()) {
@@ -3100,13 +3089,17 @@ impl Frame<'_> {
                 callees.push(callee.syntax().clone());
             }
             let at = callee.syntax().text_range();
-            // A `with` clause is reported where the call is typed.
-            if node.child_node(SyntaxKind::WITH_CLAUSE).is_some() {
-                continue;
-            }
             let Some(name) = dotted_method_name(&callee) else {
                 continue;
             };
+            let text = identifier_key(name.first_token_text().unwrap_or_default());
+            // The `with` clause of any other method is reported where the
+            // call is typed.
+            if node.child_node(SyntaxKind::WITH_CLAUSE).is_some()
+                && Reduction::from_name(text).is_none()
+            {
+                continue;
+            }
             if !self.method_receiver_named(&callee) {
                 continue;
             }
@@ -3130,7 +3123,6 @@ impl Frame<'_> {
                         && (call.is_some() || (statement && node == *expression)) => {}
                 _ => continue,
             }
-            let text = identifier_key(name.first_token_text().unwrap_or_default());
             let Some(method) = method_of(&receiver.ty, text) else {
                 // A method this crate does not read yet is reported where
                 // its statement is typed, as every construct is.
@@ -3149,6 +3141,13 @@ impl Frame<'_> {
                 continue;
             }
             let counted = self.read_declarations(evaluator, |inner| match &call {
+                _ if matches!(method, Method::Reduction(_)) => {
+                    let call = call
+                        .as_ref()
+                        .map_or_else(|| MethodCall::bare(&name), MethodCall::from);
+                    let reduced = inner.method_call(receiver, method, &name, call, false, None);
+                    reduced.ty != DataType::Error
+                }
                 Some(call) => inner
                     .method_argument_count(method, &receiver.ty, &MethodCall::from(call))
                     .is_ok(),
@@ -3195,6 +3194,11 @@ impl Frame<'_> {
                     .error(name.text_range(), no_such_method(text, &ty));
                 return false;
             };
+            if matches!(method, Method::Reduction(_)) {
+                let receiver = Evaluated::new(ty, None);
+                let reduced = inner.method_call(receiver, method, &name, call, false, None);
+                return reduced.ty != DataType::Error;
+            }
             if inner.check_method_clause(method, &call).is_err() {
                 return false;
             }
@@ -3519,7 +3523,7 @@ impl Frame<'_> {
                     // A method that gives a value, written without its
                     // parentheses, is read as a statement and its value is
                     // done without (Annex A.8.2, §13.4).
-                    if let Some(flow) = self.bare_method_statement(evaluator, &callee)? {
+                    if let Some(flow) = self.value_method_statement(evaluator, &callee, None)? {
                         return Ok(flow);
                     }
                     if self.array_method(evaluator, &callee)? {
@@ -3573,7 +3577,7 @@ impl Frame<'_> {
                         if let Some(flow) = self.bare_array_write(evaluator, &callee)? {
                             return Ok(flow);
                         }
-                        if let Some(flow) = self.bare_method_statement(evaluator, &callee)? {
+                        if let Some(flow) = self.value_method_statement(evaluator, &callee, None)? {
                             return Ok(flow);
                         }
                         if self.call_statement(
@@ -4553,9 +4557,10 @@ impl Frame<'_> {
     /// A call a statement of a constant function makes and does without the
     /// value of (IEEE 1800-2017 §13.4, A.6.10), written `f(x);` or
     /// `void'(f(x));`. A method that updates the frame is tried first, then
-    /// a function the scope knows, and a method of a local array that is
-    /// neither is reported where it stands. `Ok(None)` when the call is none
-    /// of these: the statement reports it in its own words.
+    /// a function the scope knows, then a method that gives a value, and a
+    /// method of a local array that is none of these is reported where it
+    /// stands. `Ok(None)` when the call is no such call: the statement reports
+    /// it in its own words.
     fn discarded_call(
         &mut self,
         evaluator: &mut Evaluator<'_>,
@@ -4584,10 +4589,15 @@ impl Frame<'_> {
             self.value_of(evaluator, call.syntax(), None)?;
             return Ok(Some(Flow::Next));
         }
-        if let Some(callee) = callee {
-            if self.array_method(evaluator, &callee)? {
-                return Err(());
-            }
+        let Some(callee) = callee else {
+            return Ok(None);
+        };
+        // The value of a method is done without in the same way.
+        if let Some(flow) = self.value_method_statement(evaluator, &callee, Some(call))? {
+            return Ok(Some(flow));
+        }
+        if self.array_method(evaluator, &callee)? {
+            return Err(());
         }
         Ok(None)
     }
@@ -4776,19 +4786,21 @@ impl Frame<'_> {
     }
 
     /// A method that gives a value, written as a statement of a constant
-    /// function without its parentheses (IEEE 1800-2017 Annex A.8.2, §13.4):
-    /// `s.len;`, `e.next;`, `q.size;`, `a.num;` and `P.len;`, as a statement
+    /// function (IEEE 1800-2017 Annex A.8.2, §13.4, §13.4.1): `a.sum();`, or
+    /// without its parentheses, where `call` is `None`, `s.len;`, `e.next;`,
+    /// `q.size;`, `a.num;` and `P.len;`, as a statement
     /// of its own or under `void'`. The method is read as the expression it
     /// stands in is, on a variable of the function, an argument, a member or
     /// an element of one, or a constant of the scope, and the value it gives
     /// is done without, as the value of a function called as a statement is.
     /// A method that writes an array is read before this, by
-    /// [`Self::bare_array_write`]. `Ok(None)` when the path names no method
-    /// of what precedes its last name.
-    fn bare_method_statement(
+    /// [`Self::array_write`] or [`Self::bare_array_write`]. `Ok(None)` when
+    /// the path names no method of what precedes its last name.
+    fn value_method_statement(
         &mut self,
         evaluator: &mut Evaluator<'_>,
         callee: &ast::PathExpr,
+        call: Option<&ast::Call>,
     ) -> Result<Option<Flow>, ()> {
         if !callee.syntax().language().is_systemverilog() {
             return Ok(None);
@@ -4818,7 +4830,8 @@ impl Frame<'_> {
         {
             return Ok(None);
         }
-        let read = self.read(evaluator, |inner| inner.evaluate_whole(callee.syntax()));
+        let whole = call.map_or_else(|| callee.syntax(), |call| call.syntax());
+        let read = self.read(evaluator, |inner| inner.evaluate_whole(whole));
         if read.ty == DataType::Error {
             return Err(());
         }
@@ -6503,7 +6516,7 @@ fn bare_writes(expression: &SyntaxNode) -> Vec<ast::PathExpr> {
             continue;
         }
         found.extend(bare_write(&node));
-        pending.extend(node.children());
+        pending.extend(children_in_scope(&node));
     }
     found
 }

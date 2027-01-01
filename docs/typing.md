@@ -379,7 +379,7 @@ of two pops in one expression comes first: this crate reads the left one
 first, as Icarus Verilog does.
 A method that gives a value and needs no argument is written without its
 parentheses as a statement of a constant function too (Annex A.8.2; §13.4):
-`s.len;`, `e.next;`, `q.size;` and `void'(s.len);`. `Frame::bare_method_statement`
+`s.len;`, `e.next;`, `q.size;` and `void'(s.len);`. `Frame::value_method_statement`
 reads the path as the expression it stands in is and does without the value,
 on a variable of the function, an argument, a member or an element of one, a
 `const` variable and a constant of the scope; a method that writes an array
@@ -389,6 +389,15 @@ name is a variable, an argument or a constant (`Frame::name_alone`), in a
 statement that runs and in one that does not, as Verilator 5.054 refuses it
 at compile time. Before, the first was refused as a call of the name the
 path starts with, and the second only where the statement ran.
+The reduction methods of an unpacked array (IEEE 1800-2017 §7.12.3) are in
+[`reductions.rs`](../iapyx/src/typing/reductions.rs). `Evaluator::reduce`
+folds the elements from the first on with the binary operator the method is
+named after, in the type of the element or of the `with` clause. The
+iterator is a name above the scope of the call (`LocalNames` in
+[`scope.rs`](../iapyx/src/typing/scope.rs)), so each pass that reads names
+skips the argument that declares it and the clause
+(`reductions::children_in_scope`) and reads the clause with the iterator
+declared.
 Before a constant function runs, its declaration pass checks method names
 and argument counts in `Frame::check_method_arguments`. It types the
 receiver without reading arguments and skips the operand of a type query.

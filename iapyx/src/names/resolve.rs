@@ -55,6 +55,7 @@ use super::{
 };
 use crate::connections::{match_connections, Matches, Reached, Wildcard};
 use crate::typing::methods::{EnumMethod, Method, StringMethod};
+use crate::typing::reductions::IteratorClause;
 use crate::typing::scope::identifier_key;
 
 /// Why an argument of a class parameter assignment is given to no parameter
@@ -2285,24 +2286,6 @@ fn identifier_head(path: &Path) -> Option<&Segment> {
     })
 }
 
-/// An array method's `with (expression)` binds an iterator (§7.12). Its
-/// optional single identifier declares the iterator in place of `item`.
-fn array_iterator(filter: &SyntaxNode, arguments: Option<&SyntaxNode>) -> Option<String> {
-    filter.child_node(EXPR)?;
-    let Some(list) = arguments.filter(|list| list.child_node(ARG).is_some()) else {
-        return Some("item".to_owned());
-    };
-    let argument = only_argument(list)?;
-    let expression = only_child(&argument)?;
-    let path = only_child(&expression)?;
-    let name = only_child(&path)?;
-    let token = name.first_token()?;
-    (path.kind() == PATH_EXPR
-        && name.kind() == PATH_NAME
-        && matches!(token.kind(), IDENT | ESCAPED_IDENT))
-    .then(|| identifier_key(token.text()).to_owned())
-}
-
 /// A dotted array manipulation call with an iterator expression (§7.12).
 fn array_method_predicate(call: &SyntaxNode) -> Option<(SyntaxNode, SyntaxNode, String)> {
     let filter = call.child_node(WITH_CLAUSE)?;
@@ -2314,7 +2297,7 @@ fn array_method_predicate(call: &SyntaxNode) -> Option<(SyntaxNode, SyntaxNode, 
     {
         return None;
     }
-    let iterator = array_iterator(&filter, call.child_node(ARG_LIST).as_ref())?;
+    let iterator = IteratorClause::of_call(call)?.name;
     Some((receiver, filter, iterator))
 }
 
@@ -9833,7 +9816,12 @@ impl Builder {
             }
             let arguments = rest.iter().find(|part| part.kind() == ARG_LIST);
             let filter = rest.iter().find(|part| part.kind() == WITH_CLAUSE);
-            let iterator = filter.and_then(|filter| array_iterator(filter, arguments));
+            let iterator = filter
+                .and_then(|filter| {
+                    let arguments = arguments.cloned().and_then(ast::ArgList::cast);
+                    IteratorClause::of(filter, arguments.as_ref())
+                })
+                .map(|clause| clause.name);
             let mut randomize = false;
             // A `with` clause that is an inline constraint of a call of
             // `randomize()` is read once the receiver of the call is known.

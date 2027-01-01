@@ -46,7 +46,7 @@ use crate::typing::diagnostics::Diagnostics;
 use crate::typing::expr::ReadPath;
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{ArrayMethod, MethodCall};
-use crate::typing::scope::{FunctionReturnTypes, Resolver};
+use crate::typing::scope::{FunctionReturnTypes, LocalNames, LocalScope, Resolver};
 use crate::typing::value::Value;
 
 /// What an evaluation may spend before it stops and reports.
@@ -1140,7 +1140,7 @@ impl<'a> Evaluator<'a> {
 
     /// Reads in `scope`, a layer of names above the scope this evaluator
     /// reads in, keeping the context the expression stands in.
-    pub(super) fn over_scope<T>(
+    fn over_scope<T>(
         &mut self,
         scope: &dyn Resolver,
         constant_scope: &dyn Resolver,
@@ -1175,6 +1175,29 @@ impl<'a> Evaluator<'a> {
         body(&mut inner)
     }
 
+    /// Reads with `names` in scope, above the scope this evaluator reads in.
+    pub(super) fn with_local_names<T>(
+        &mut self,
+        names: &LocalNames,
+        body: impl FnOnce(&mut Evaluator<'_>) -> T,
+    ) -> T {
+        if names.is_empty() {
+            return body(self);
+        }
+        let (parent, constant_parent) = (self.scope, self.constant_scope);
+        let scope = LocalScope {
+            parent,
+            names,
+            values: true,
+        };
+        let constants = LocalScope {
+            parent: constant_parent,
+            names,
+            values: false,
+        };
+        self.over_scope(&scope, &constants, body)
+    }
+
     /// Read a declaration-time constant in the current type-reference context.
     pub(super) fn in_constant_scope(&mut self) -> Evaluator<'_> {
         let in_elaboration_constant = self.in_elaboration_constant;
@@ -1194,6 +1217,31 @@ impl<'a> Evaluator<'a> {
         inner.queue_last = queue_last;
         inner.queue_constant = queue_constant;
         inner
+    }
+
+    /// Spends one step of the budget of the evaluation on `what`: a statement
+    /// of a constant function, or the `with` clause of an array method read
+    /// for one element. `false` after reporting that the budget is spent.
+    pub(super) fn spend_step(&mut self, range: TextRange, what: &str) -> bool {
+        let spent = if self.checking_body_declarations {
+            &self.spendings.declaration_steps
+        } else {
+            &self.spendings.steps
+        };
+        let steps = spent.get() + 1;
+        spent.set(steps);
+        if steps <= self.options.max_steps {
+            return true;
+        }
+        self.diags.evaluation_limited = true;
+        self.diags.error(
+            range,
+            format!(
+                "{what} did not finish within {} statements",
+                self.options.max_steps
+            ),
+        );
+        false
     }
 
     pub(crate) fn error(&mut self, range: TextRange, message: impl Into<String>) -> Evaluated {

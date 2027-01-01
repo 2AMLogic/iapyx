@@ -105,7 +105,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 15] = [
+const PROBES: [Probe; 18] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
@@ -149,6 +149,24 @@ const PROBES: [Probe; 15] = [
         construct: "a $ as an operand",
         source: "function automatic int f(); int q[$] = '{3, 7, 9}; q[$-1] = q.pop_back(); return 1; \
                  endfunction localparam P = f();",
+    },
+    Probe {
+        section: "§7.12.3, §7.12.4",
+        construct: "a dimension after the first",
+        source: "localparam int A[2][2] = '{'{1, 2}, '{3, 4}}; \
+                 localparam P = A.sum(v) with (v.index(2));",
+    },
+    Probe {
+        section: "§7.12.3, §7.12.4",
+        construct: "a pop of an element",
+        source: "function automatic int f(); int q[2][$]; \
+                 return q.sum with (item.pop_front()); endfunction localparam P = f();",
+    },
+    Probe {
+        section: "§7.12.3, §7.12.4",
+        construct: "a key iterator that writes the iterator",
+        source: "function automatic int f(); int ks[2]; int a[int]; \
+                 return ks.sum with (a.first(item)); endfunction localparam P = f();",
     },
     Probe {
         section: "§11.4.14",

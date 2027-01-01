@@ -1376,6 +1376,9 @@ impl Evaluator<'_> {
         } else {
             Vec::new()
         };
+        if let Some(error) = self.untyped_iterator_index(node, &names) {
+            return error;
+        }
         if let Some((name, message)) = names.first().and_then(|name| {
             let message = self.scope.reference_error(name, node.text_range())?;
             Some((*name, message))

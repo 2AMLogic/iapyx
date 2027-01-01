@@ -13,6 +13,7 @@ use crate::typing::declaration::{declares_enum, enum_member_names, name_range};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::SkippedReads;
 use crate::typing::methods::{dotted_method_name, writing_method, ArrayMethod, EnumMethod};
+use crate::typing::reductions::{children_in_scope, iterates, IteratorClause};
 use crate::typing::scope::{identifier_key, Binding, ConstantName, FunctionScope, Resolver};
 
 pub(super) enum BodyError {
@@ -118,6 +119,27 @@ fn visit_pattern(pattern: Pattern, access: Access, pending: &mut Vec<Visit>) {
             Pattern::Wildcard => {}
         }
     }
+}
+
+/// Declares the iterator of an array method for its `with` clause alone, and
+/// reads the clause (IEEE 1800-2017 §7.12). The names declared so far end at
+/// `start`. Pushed in the order visited.
+fn visit_iterator(
+    clause: IteratorClause,
+    access: Access,
+    start: usize,
+    blocks: &mut Vec<usize>,
+    pending: &mut Vec<Visit>,
+) {
+    let at = clause
+        .declared
+        .unwrap_or_else(|| clause.expression.text_range());
+    blocks.push(start);
+    pending.extend([
+        Visit::Declare(clause.name, Local::Variable, at),
+        Visit::Node(clause.expression, access),
+        Visit::LeaveScope(start),
+    ]);
 }
 
 /// What a statement uses a name for, which decides what the name needs.
@@ -1031,17 +1053,30 @@ fn walk_on(
                 );
                 pending.extend(node.children().map(|child| Visit::Node(child, access)));
             }
-            CALL => call_children(
-                ast::Call::from_syntax(node),
-                access,
-                &locals,
-                scope,
-                site,
-                &mut pending,
-                &mut operands,
-                calls.as_deref_mut(),
-                errors,
-            )?,
+            CALL => {
+                let clause = IteratorClause::of_call(&node);
+                call_children(
+                    ast::Call::from_syntax(node.clone()),
+                    iterates(&node),
+                    access,
+                    &locals,
+                    scope,
+                    site,
+                    &mut pending,
+                    &mut operands,
+                    calls.as_deref_mut(),
+                    errors,
+                )?;
+                if let Some(clause) = clause {
+                    visit_iterator(clause, access, locals.len(), &mut blocks, &mut pending);
+                }
+            }
+            MEMBER_EXPR => {
+                pending.extend(children_in_scope(&node).map(|child| Visit::Node(child, access)));
+                if let Some(clause) = IteratorClause::of_call(&node) {
+                    visit_iterator(clause, access, locals.len(), &mut blocks, &mut pending);
+                }
+            }
             PATTERN_ITEM => {
                 // The target type decides whether a bare key reads an index
                 // or names a struct member. Leave that key to pattern typing.
@@ -1185,7 +1220,21 @@ fn declare_block_names(
 /// evaluated where a call binds them, so this reads the names alone, and
 /// the errors are those of the body.
 fn check_header(node: &SyntaxNode, locals: &[(String, Local)]) -> Result<(), BodyError> {
-    let mut pending: Vec<SyntaxNode> = node
+    // The iterators of the array methods of the header, each with the one
+    // around it. An iterator hides a block of its name in its own `with`
+    // clause (IEEE 1800-2017 §7.12).
+    let mut iterators: Vec<(String, Option<usize>)> = Vec::new();
+    let is_block_name =
+        |name: &str, iterators: &[(String, Option<usize>)], mut within: Option<usize>| {
+            while let Some((iterator, around)) = within.and_then(|at| iterators.get(at)) {
+                if iterator == identifier_key(name) {
+                    return false;
+                }
+                within = *around;
+            }
+            matches!(local(locals, name), Some(Local::Block { .. }))
+        };
+    let mut pending: Vec<(SyntaxNode, Option<usize>)> = node
         .children()
         .take_while(|node| node.kind() != NAME)
         .chain(node.child_node(ARG_LIST))
@@ -1193,60 +1242,61 @@ fn check_header(node: &SyntaxNode, locals: &[(String, Local)]) -> Result<(), Bod
             node.child_nodes(BLOCK_ITEM)
                 .filter_map(|item| item.child_node(TF_PORT)),
         )
+        .map(|node| (node, None))
         .collect();
-    while let Some(node) = pending.pop() {
-        match node.kind() {
+    while let Some((node, within)) = pending.pop() {
+        let children: Vec<SyntaxNode> = match node.kind() {
             PATH_EXPR => {
                 if let Some(name) = node.child_text(PATH_NAME) {
-                    if matches!(local(locals, name), Some(Local::Block { .. })) {
+                    if is_block_name(name, &iterators, within) {
                         return Err(BodyError::Invalid(node.text_range(), block_read(name)));
                     }
                 }
                 // The selects of the path read names of their own.
-                pending.extend(node.children());
+                node.children().collect()
             }
-            ATTRIBUTE | REJECTED_PORT_DEFAULT => {}
+            ATTRIBUTE | REJECTED_PORT_DEFAULT => continue,
             // The name after `tagged` is a member, not one of this scope.
-            TAGGED_EXPR => pending.extend(node.children().skip(1)),
+            TAGGED_EXPR => node.children().skip(1).collect(),
             // A bare key may name a struct member, as in the body.
             PATTERN_ITEM => {
                 let item = ast::PatternItem::from_syntax(node);
                 let member = item
                     .key()
                     .filter(|key| crate::typing::constructs::member_key(key).is_some());
-                pending.extend(
-                    item.syntax()
-                        .children()
-                        .filter(|child| Some(child) != member.as_ref()),
-                );
+                item.syntax()
+                    .children()
+                    .filter(|child| Some(child) != member.as_ref())
+                    .collect()
             }
-            // A function the block is named after is not called through the
-            // name, as in the body.
-            CALL => {
-                if let Some(callee) = ast::Call::from_syntax(node.clone()).callee() {
-                    if is_block(&callee, locals) {
-                        let name = callee.name().unwrap_or_default();
+            CALL | MEMBER_EXPR => {
+                // A function the block is named after is not called through
+                // the name, as in the body.
+                if let Some(callee) = ast::Call::cast(node.clone()).and_then(|call| call.callee()) {
+                    let name = callee.name().unwrap_or_default();
+                    if callee.segments().nth(1).is_none() && is_block_name(name, &iterators, within)
+                    {
                         return Err(BodyError::Invalid(
                             callee.syntax().text_range(),
                             not_a_function(name),
                         ));
                     }
                 }
-                pending.extend(node.children());
+                if let Some(clause) = IteratorClause::of_call(&node) {
+                    iterators.push((clause.name, within));
+                    pending.push((clause.expression, Some(iterators.len() - 1)));
+                }
+                children_in_scope(&node).collect()
             }
-            DATA_TYPE => pending.extend(node.children().filter(|child| child.kind() != PATH_EXPR)),
-            _ => pending.extend(node.children()),
-        }
+            DATA_TYPE => node
+                .children()
+                .filter(|child| child.kind() != PATH_EXPR)
+                .collect(),
+            _ => node.children().collect(),
+        };
+        pending.extend(children.into_iter().map(|child| (child, within)));
     }
     Ok(())
-}
-
-/// Whether `callee`, a function called by one name, names a block.
-fn is_block(callee: &ast::PathExpr, locals: &[(String, Local)]) -> bool {
-    callee.segments().nth(1).is_none()
-        && callee
-            .name()
-            .is_some_and(|name| matches!(local(locals, name), Some(Local::Block { .. })))
 }
 
 /// The error of a read of the name of a block as a value.
@@ -1428,6 +1478,8 @@ fn port_name_range(port: &ast::TfPort) -> TextRange {
 #[allow(clippy::too_many_arguments)]
 fn call_children(
     call: ast::Call,
+    // Whether the arguments declare an iterator, which reads nothing.
+    iterates: bool,
     access: Access,
     locals: &[(String, Local)],
     scope: &dyn Resolver,
@@ -1506,6 +1558,7 @@ fn call_children(
     }
 
     let type_query = is_type_query(&callee);
+    let args = args.filter(|_| !iterates);
     for (index, arg) in args.iter().flat_map(ast::ArgList::args).enumerate() {
         let needs_value = !matches!(access, Access::UntakenRead | Access::UntakenIndex)
             && site.skipped_reads().is_some_and(|(reads, path)| {
