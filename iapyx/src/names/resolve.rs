@@ -84,6 +84,8 @@ enum Substitution {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Miss {
     NotFound,
+    /// No previous declaration, and `default_nettype none` forbids a net.
+    ForbiddenNet,
     /// More than one wildcard import exports the name, from these packages.
     Ambiguous(Vec<ElementId>),
     /// The nearest scope that declares the name declares it after the use,
@@ -1751,7 +1753,22 @@ fn lookup(
     name: &str,
     used: Option<Use>,
 ) -> Result<(SymbolId, Option<WildcardBinding>), Miss> {
+    lookup_with_net_scope(t, start, name, used, None)
+}
+
+/// At an implicit-net position (§6.10), only previous declarations in
+/// scopes enclosing `net_scope` can prevent a net. Skip a later declaration
+/// even of a kind normally visible throughout its scope, but still search
+/// the wildcard imports of that scope (§26.3).
+fn lookup_with_net_scope(
+    t: &Tables,
+    start: ScopeId,
+    name: &str,
+    used: Option<Use>,
+    net_scope: Option<ScopeId>,
+) -> Result<(SymbolId, Option<WildcardBinding>), Miss> {
     let mut scope = Some(start);
+    let mut enclosing = false;
     let mut later = None;
     while let Some(id) = scope {
         let current = &t.scopes[id];
@@ -1765,10 +1782,16 @@ fn lookup(
         if let Some(&symbol) = current.symbols.get(name) {
             let explicit = current.explicit_import_sites.contains_key(name)
                 || matches!(t.symbols[symbol].kind, SymbolKind::Imported { .. });
-            if declared_before(t, id, symbol, used) && !(explicit && active.is_some()) {
+            let visible = if enclosing && !explicit {
+                let (file, node) = t.symbols[symbol].declared_from();
+                used.is_none_or(|at| at.follows(file, node))
+            } else {
+                declared_before(t, id, symbol, used)
+            };
+            if visible && !(explicit && active.is_some()) {
                 return Ok((symbol, None));
             }
-            if !explicit {
+            if !explicit && !enclosing {
                 later = later.or(Some(symbol));
             }
         }
@@ -1805,6 +1828,7 @@ fn lookup(
             }
             return Err(Miss::Ambiguous(packages));
         }
+        enclosing |= net_scope == Some(id);
         scope = t.scopes[id].parent;
     }
     Err(match later {
@@ -3469,10 +3493,25 @@ impl Builder {
         }
     }
 
+    /// Wildcard activation and reference resolution both follow the
+    /// source-order decision made at an implicit-net position (§6.10).
+    fn lookup_at(
+        &self,
+        scope: ScopeId,
+        name: &str,
+        used: Option<Use>,
+    ) -> Result<(SymbolId, Option<WildcardBinding>), Miss> {
+        let net_scope = used
+            .and_then(|at| self.implicit_net_uses.get(&at))
+            .cloned()
+            .transpose()?;
+        lookup_with_net_scope(&self.tables(), scope, name, used, net_scope)
+    }
+
     /// The simple name `name` as seen from `scope`; `used` is where, so
     /// that a declaration which follows the use is not found.
     fn lookup(&mut self, scope: ScopeId, name: &str, used: Option<Use>) -> Result<SymbolId, Miss> {
-        let (symbol, wildcard) = lookup(&self.tables(), scope, name, used)?;
+        let (symbol, wildcard) = self.lookup_at(scope, name, used)?;
         if let Some(binding) = wildcard {
             self.record_wildcard(name, used.map(|at| (at, at)), symbol, binding);
         }
@@ -3614,7 +3653,7 @@ impl Builder {
                                 &name,
                                 Some(used),
                             ),
-                            None => lookup(&self.tables(), scope, &name, Some(used)),
+                            None => self.lookup_at(scope, &name, Some(used)),
                         };
                         if let Ok((symbol, Some(binding))) = found {
                             self.record_wildcard(&name, Some((used, used)), symbol, binding);
@@ -3911,12 +3950,6 @@ impl Builder {
                     )
                 } else if let Some(package) = package {
                     package
-                } else if self.in_bind == InBind::None
-                    && self.refused_implicit_nets.contains(&(file, range.start))
-                {
-                    format!(
-                        "`{name}` is not declared, and `default_nettype none` forbids an implicit net"
-                    )
                 } else if self.in_bind == InBind::None {
                     format!(
                         "`{name}` is not declared: no declaration in this scope, its enclosing scopes, `$unit` or a package import"
@@ -3928,6 +3961,13 @@ impl Builder {
                 };
                 self.error(file, range, message);
             }
+            Miss::ForbiddenNet => self.error(
+                file,
+                range,
+                format!(
+                    "`{name}` is not declared, and `default_nettype none` forbids an implicit net"
+                ),
+            ),
             Miss::DeclaredLater(symbol) => {
                 let message = self.used_before(symbol, file);
                 self.error(file, range, message);
@@ -4846,27 +4886,18 @@ impl Builder {
     }
 
     /// A named body type can make a non-ANSI header name an interface
-    /// port. Any candidate still classified as a variable is internal, and
-    /// keeps a position in the header that no port occupies.
+    /// port. A candidate that proved to be a variable or a net is internal.
+    /// Keep its position empty and report it when binding the header.
     fn finalize_ports(&mut self, element: ElementId) {
-        let invalid: Vec<_> = self.elements[element]
+        let valid = |symbol: SymbolId| {
+            let kind = &self.symbols[symbol].kind;
+            kind.is_port_declaration() || *kind == SymbolKind::PortAlias
+        };
+        self.elements[element]
             .ports
-            .extract_if(.., |_, symbol| {
-                self.symbols[*symbol].kind == SymbolKind::Var
-            })
-            .collect();
+            .retain(|_, symbol| valid(*symbol));
         for slot in &mut self.elements[element].port_order {
-            if slot.is_some_and(|symbol| self.symbols[symbol].kind == SymbolKind::Var) {
-                *slot = None;
-            }
-        }
-        for (name, symbol) in invalid {
-            let declaration = &self.symbols[symbol];
-            self.error(
-                declaration.file,
-                declaration.node.text_range(),
-                format!("non-ANSI port `{name}` requires a port direction"),
-            );
+            *slot = slot.filter(|&symbol| valid(symbol));
         }
     }
 
@@ -9269,7 +9300,9 @@ impl Builder {
                         self.read_child(scope, file, conditional, node, pending);
                     }
                 }
-                Step::Read((scope, child)) | Step::Selector((scope, child)) => {
+                Step::Read((scope, child))
+                | Step::Constant((scope, child))
+                | Step::Selector((scope, child)) => {
                     self.read_child(scope, file, conditional, child, pending);
                 }
                 // The wildcard pass only records the names used.
@@ -12378,7 +12411,7 @@ impl Builder {
                 match port.kind() {
                     PORT => {
                         self.binding_ports = true;
-                        self.walk(scope, file, &port);
+                        self.walk_non_ansi_port(scope, file, &port);
                         self.binding_ports = false;
                     }
                     PORT_DECL => {
@@ -12394,6 +12427,39 @@ impl Builder {
                     }
                     _ => self.walk(scope, file, &port),
                 }
+            }
+        }
+    }
+
+    /// Each reference in a non-ANSI port expression names a port declared
+    /// in this body (§23.2.2.1), including the references in a concatenation
+    /// or a renamed port. The expressions in selects use ordinary lookup.
+    fn walk_non_ansi_port(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
+        for child in node.children() {
+            match child.kind() {
+                ARG_LIST | ARG | EXPR | CONCAT => self.walk_non_ansi_port(scope, file, &child),
+                PATH_EXPR => {
+                    let Some(name) = child.child_node(PATH_NAME) else {
+                        continue;
+                    };
+                    let key = identifier_key(name.text());
+                    let declared = self.scopes[scope]
+                        .symbols
+                        .get(key)
+                        .is_some_and(|&id| self.symbols[id].kind.is_port_declaration());
+                    if declared {
+                        self.reference(scope, file, child, PathUse::Value, None);
+                    } else if self.wildcard_uses.is_none() {
+                        self.error(
+                            file,
+                            name.text_range(),
+                            format!("non-ANSI port `{key}` requires a port direction"),
+                        );
+                        self.walk(scope, file, &child);
+                        self.connection_reference(scope, file, child, None);
+                    }
+                }
+                _ => self.walk_child(scope, file, node, child),
             }
         }
     }
@@ -14104,7 +14170,8 @@ impl Builder {
     /// function, a type, a member or an argument, nor a name within a
     /// constant: a repeat count, the bounds or the width of a part-select, the
     /// index of an instance array or of a loop generate, a size of a cast or
-    /// of a stream and a cycle delay. The `with` clause of an array method is
+    /// of a stream, a pattern constant (§12.6), a cycle delay or a sequence
+    /// repetition bound (§16.9). The `with` clause of an array method is
     /// read with the names of the method (§7.12), and the arguments of a call
     /// that binds them are none of the scope.
     fn names_used_in(
@@ -14168,49 +14235,15 @@ impl Builder {
                     .scoped_children(scope, file, &node)
                     .filter_map(|step| match step {
                         Step::Read(read) | Step::Selector(read) => Some(read),
-                        Step::Bind(..) => None,
+                        Step::Constant(_) | Step::Bind(..) => None,
                     })
                     .collect(),
-                DATA_TYPE | WITH_CLAUSE | ATTRIBUTE | CYCLE_DELAY => Vec::new(),
+                DATA_TYPE | WITH_CLAUSE | ATTRIBUTE | CYCLE_DELAY | SEQUENCE_REPEAT => Vec::new(),
                 _ => same(node.children().collect()),
             };
             pending.extend(parts.into_iter().rev());
         }
         names
-    }
-
-    /// Whether nothing declares `name` before `used`, read in `read_in`, as
-    /// an implicit net of `scope` needs (§6.10). The lookup finds a name other
-    /// than that of a net or a variable before it is declared, an instance, a
-    /// block, a subroutine, a type and a parameter among them. One that an
-    /// enclosing scope declares later is no previous declaration, so the
-    /// search goes on outside that scope.
-    fn undeclared_before(
-        &self,
-        scope: ScopeId,
-        read_in: ScopeId,
-        name: &str,
-        used: Option<Use>,
-    ) -> bool {
-        let mut from = Some(read_in);
-        while let Some(start) = from {
-            let symbol = match lookup(&self.tables(), start, name, used) {
-                Err(Miss::NotFound | Miss::DeclaredLater(_)) => return true,
-                Err(Miss::Ambiguous(_)) => return false,
-                Ok((symbol, _)) => symbol,
-            };
-            let found = &self.symbols[symbol];
-            let (file, declaration) = found.declared_from();
-            let later = used.is_some_and(|used| !used.follows(file, declaration));
-            let encloses =
-                std::iter::successors(self.scopes[scope].parent, |&id| self.scopes[id].parent)
-                    .any(|id| id == found.scope);
-            if !later || !encloses {
-                return false;
-            }
-            from = self.scopes[found.scope].parent;
-        }
-        true
     }
 
     /// The name `path`, read in the scope `read_in`, declared as an implicit
@@ -14236,32 +14269,30 @@ impl Builder {
         if name.system || name.keyword.is_some() || !name.selects.is_empty() {
             return;
         }
-        let used = self.used(file, &path);
-        if !self.undeclared_before(scope, read_in, &name.text, used) {
-            return;
-        }
-        if let Some(&follows) = self.scopes[scope].symbols.get(&name.text) {
-            // That walk reads a later declaration of an enclosing scope, such
-            // as a parameter, past the one of `scope`, and reports nothing.
-            let imported = self.scopes[scope]
-                .explicit_import_sites
-                .contains_key(&name.text);
-            if !imported && lookup(&self.tables(), read_in, &name.text, used).is_ok() {
-                let message = self.used_before(follows, file);
-                self.error(file, path.text_range(), message);
+        let used = Use::at(file, &path);
+        match lookup_with_net_scope(&self.tables(), read_in, &name.text, Some(used), Some(scope)) {
+            // A local declaration wins under either lookup rule.
+            Ok((symbol, _)) if self.symbols[symbol].scope == scope => return,
+            Ok(_) | Err(Miss::Ambiguous(_)) => {
+                self.implicit_net_uses.insert(used, Ok(scope));
+                return;
             }
-            return;
+            // A later explicit import already occupies the local slot.
+            Err(Miss::NotFound) if !self.scopes[scope].symbols.contains_key(&name.text) => {}
+            Err(miss) => {
+                self.implicit_net_uses.insert(used, Err(miss));
+                return;
+            }
         }
-        let at = path.text_range().start;
         let permitted = permitted
             .iter()
             .rev()
-            .find(|&&(start, _)| start <= at)
+            .find(|&&(start, _)| start <= used.start)
             .is_none_or(|&(_, permitted)| permitted);
         if permitted {
             self.declare(scope, &name.text, SymbolKind::Net, path, file);
         } else {
-            self.refused_implicit_nets.insert((file, at));
+            self.implicit_net_uses.insert(used, Err(Miss::ForbiddenNet));
         }
     }
 

@@ -3395,6 +3395,16 @@ fn implicit_nets_the_references_refuse_are_refused() {
                 ours: &[forbidden],
             },
             Typed {
+                name: "default_nettype_none_before_a_later_enclosing_instance",
+                program: concat!(
+                    "`default_nettype none\nmodule leaf(input wire p); endmodule\n",
+                    "module top; if (1) begin : g leaf u(x); end leaf x(1'b1); endmodule\n",
+                ),
+                iverilog: "Unable to bind wire/reg/memory `x' in `top.g'",
+                verilator: "Found definition of 'x' as a CELL but expected a variable",
+                ours: &[forbidden],
+            },
+            Typed {
                 name: "a_dot_name_connection",
                 program: concat!(
                     "module leaf(input x); endmodule\n",
@@ -3560,6 +3570,51 @@ fn implicit_nets_the_references_refuse_are_refused() {
                 iverilog: "syntax error",
                 verilator: "syntax error, unexpected IDENTIFIER-for-instance",
                 ours: &["`x` is not declared"],
+            },
+        ],
+    );
+}
+
+/// A non-ANSI header needs a direction in the body (§23.2.2.1), even
+/// when a connection or an assignment declares a net there (§6.10).
+#[test]
+fn non_ansi_port_directions_match_the_references() {
+    let missing = "Port x (1) of module top has no direction declaration";
+    let undeclared = "Input/output/inout declaration not found for port: 'x'";
+    let direction = "12: error: non-ANSI port `x` requires a port direction";
+    check_typed(
+        "non-ansi-port-direction",
+        &[
+            Typed {
+                name: "an_assignment_declares_a_net",
+                program: "module top(x); assign x = 1; endmodule\n",
+                iverilog: missing,
+                verilator: undeclared,
+                ours: &[direction],
+            },
+            Typed {
+                name: "a_connection_declares_a_net",
+                program: concat!(
+                    "module leaf(input wire p); endmodule\n",
+                    "module top(x); leaf u(x); endmodule\n",
+                ),
+                iverilog: missing,
+                verilator: undeclared,
+                ours: &[direction],
+            },
+            Typed {
+                name: "an_explicit_internal_net",
+                program: "module top(x); wire x; endmodule\n",
+                iverilog: missing,
+                verilator: "Pin is not an in/out/inout/interface: 'x'",
+                ours: &[direction],
+            },
+            Typed {
+                name: "an_output_declared_in_the_body",
+                program: "module top(x); output x; assign x = 1; endmodule\n",
+                iverilog: "",
+                verilator: "",
+                ours: &[],
             },
         ],
     );
@@ -3788,6 +3843,27 @@ fn implicit_nets_where_the_references_disagree_follow_the_standard() {
                 program: concat!(
                     "package pk; logic x = 1; endpackage\nmodule leaf(input p); endmodule\n",
                     "module top; if (1) begin : g leaf u(x); import pk::x; end endmodule\n",
+                ),
+                iverilog: "",
+                verilator: "",
+                ours: &["top.sv:3:37: error: `x` is not declared"],
+            },
+            Typed {
+                name: "an_enclosing_wildcard_before_a_later_instance",
+                program: concat!(
+                    "package pk; parameter x = 0; endpackage\nmodule leaf(input p); endmodule\n",
+                    "module top; import pk::*; if (1) begin : g leaf u(x); end leaf x(1'b1); endmodule\n",
+                ),
+                iverilog: "'x' has already been imported into this scope from package 'pk'",
+                verilator: "Found definition of 'x' as a CELL but expected a variable",
+                ours: &["`x` is declared after a reference made it locally visible from package `pk`"],
+            },
+            Typed {
+                name: "an_import_after_a_connection_before_an_enclosing_parameter",
+                program: concat!(
+                    "package pk; logic x; endpackage\nmodule leaf(input p); endmodule\n",
+                    "module top; if (1) begin : g leaf u(x); import pk::x; end",
+                    " localparam x = 0; endmodule\n",
                 ),
                 iverilog: "",
                 verilator: "",

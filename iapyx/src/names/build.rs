@@ -639,10 +639,9 @@ pub(crate) struct Builder {
     /// The prototypes a class declares with `extern`, whose body a
     /// declaration outside the class gives (IEEE 1800 §8.24).
     pub(super) extern_methods: BTreeSet<SymbolId>,
-    /// Where a name nothing declares stands in a position an implicit net
-    /// fills (IEEE 1800 §6.10) while `default_nettype none` is in effect: the
-    /// walk reports the directive there and not a plain miss.
-    pub(super) refused_implicit_nets: BTreeSet<(FileId, TextSize)>,
+    /// For a use that needs the source-order rule of §6.10, the scope
+    /// that would own the implicit net, or why the use cannot bind.
+    pub(super) implicit_net_uses: BTreeMap<resolve::Use, Result<ScopeId, resolve::Miss>>,
     /// The `bind` directives of the files (IEEE 1800 §23.11), in order.
     pub(super) binds: Vec<PendingBind>,
     /// Per-instance declarations for each bound name, keyed by the symbol
@@ -818,7 +817,7 @@ impl Builder {
             out_of_block_constraints: BTreeMap::new(),
             refused_outside: BTreeSet::new(),
             extern_methods: BTreeSet::new(),
-            refused_implicit_nets: BTreeSet::new(),
+            implicit_net_uses: BTreeMap::new(),
             binds: Vec::new(),
             bound: BTreeMap::new(),
             in_bind: InBind::None,
@@ -1365,10 +1364,8 @@ impl Builder {
                         .iter()
                         .any(|pending| pending.symbols.contains(&symbol))
                 };
-                let port = (matches!(
-                    self.symbols[symbol].kind,
-                    SymbolKind::Port { .. } | SymbolKind::InterfacePort { .. }
-                ) || (self.symbols[symbol].kind == SymbolKind::Var && named_type()))
+                let port = (self.symbols[symbol].kind.is_port_declaration()
+                    || (self.symbols[symbol].kind == SymbolKind::Var && named_type()))
                 .then_some(symbol);
                 if let Some(port) = port {
                     self.elements[element].ports.insert(name, port);
@@ -3447,7 +3444,10 @@ impl Builder {
                 levels.pop();
                 continue;
             };
-            let (Step::Read((scope, child)) | Step::Selector((scope, child))) = step else {
+            let (Step::Read((scope, child))
+            | Step::Constant((scope, child))
+            | Step::Selector((scope, child))) = step
+            else {
                 continue;
             };
             // The scope the children of `child` are read in, with `child`.

@@ -17123,6 +17123,10 @@ fn an_import_after_an_implicit_net_position_is_reported_once() {
         for (program, line) in [
             (format!("{item} import pk::x;"), 4),
             (format!("if (1) begin : g\n{item} import pk::x; end"), 5),
+            (
+                format!("if (1) begin : g\n{item} import pk::x; end localparam x = 0;"),
+                5,
+            ),
         ] {
             let design = resolve(&format!(
                 concat!(
@@ -17136,6 +17140,7 @@ fn an_import_after_an_implicit_net_position_is_reported_once() {
                 &design,
                 &[&format!("t.sv:{line}:{column}: error: `x` is not declared")],
             );
+            assert_eq!(reference(&design, "x").target, None);
         }
         let design = resolve(&format!(
             concat!(
@@ -17253,14 +17258,18 @@ fn an_implicit_net_hides_a_later_declaration_of_an_enclosing_scope() {
         assert_eq!(uses, [Some(Target::Symbol(of_block)); 2], "{declaration}");
     }
 
-    // A previous declaration further out is one the scope can reference, so
-    // the block declares no net.
+    // A previous declaration further out still supplies the argument.
+    // With a leaf displaying its input, Icarus prints 0 and Verilator 1.
     let design = resolve(concat!(
         "localparam x = 0;\n",
         "module leaf(input p); endmodule\n",
         "module top; if (1) begin : g leaf u(x); end localparam x = 1; endmodule\n",
     ));
     clean(&design);
+    assert_eq!(
+        target(&design, "x"),
+        Target::Symbol(design.symbols_of(design.unit())["x"])
+    );
     assert!(design
         .scopes()
         .iter()
@@ -17367,6 +17376,29 @@ fn an_implicit_net_is_declared_where_nothing_declares_the_name() {
         "endmodule\n",
     ));
     one_error(&design, &["`x` is ambiguous: it is exported by"]);
+
+    // Passing over a later instance still searches the earlier wildcard
+    // imports of its scope. The use makes the import visible there (§26.3).
+    let design = resolve(concat!(
+        "package pk; parameter x = 0; endpackage\n",
+        "module leaf(input p); endmodule\n",
+        "module top; import pk::*;\n",
+        "  if (1) begin : g leaf u(x); end\n",
+        "  leaf x(1'b1);\n",
+        "endmodule\n",
+    ));
+    one_error(
+        &design,
+        &[
+            "t.sv:5:8:",
+            "locally visible from package `pk`",
+            "the reference is at 4:27",
+        ],
+    );
+    assert_eq!(
+        target(&design, "x"),
+        Target::Symbol(design.symbols_of(body(&design, "pk"))["x"])
+    );
 }
 
 /// While `default_nettype none` is in effect, no implicit net is declared
@@ -17403,6 +17435,24 @@ fn default_nettype_none_forbids_an_implicit_net() {
     );
     // The name is still read where it is used after.
     assert_eq!(reference(&design, "x").target, None);
+
+    // A later declaration in the module cannot supply a name that the
+    // directive forbids the block to declare (§6.10).
+    for (item, later) in [
+        ("leaf u(x);", "leaf x(1'b1);"),
+        ("leaf u(.p(~x));", "wire x;"),
+        ("assign x = 1;", "localparam x = 1;"),
+        ("assign x = 1;", "typedef logic x;"),
+        ("assign x = 1;", "function x(); return 1; endfunction"),
+    ] {
+        let design = resolve(&format!(
+            "`default_nettype none\nmodule leaf(input wire p); endmodule\n\
+             module top; if (1) begin : g\n{item}\nend {later} endmodule\n"
+        ));
+        let column = item.find('x').unwrap() + 1;
+        one_error(&design, &[&format!("t.sv:4:{column}: error: {refused}")]);
+        assert_eq!(reference(&design, "x").target, None);
+    }
 
     let design = resolve(concat!(
         "`default_nettype none\n",
@@ -17580,6 +17630,7 @@ fn an_implicit_net_is_declared_in_the_body_of_a_checker() {
         ".e(posedge x)",
         "posedge clk iff x",
         "clk ##1 x",
+        "x [*3]",
     ] {
         let design = resolve(&format!(
             concat!(
@@ -17595,6 +17646,46 @@ fn an_implicit_net_is_declared_in_the_body_of_a_checker() {
             "{connection}"
         );
     }
+}
+
+/// A sequence repetition count or range (§16.9) and a pattern constant
+/// (§12.6) must be read, but neither can declare a net for a later use.
+#[test]
+fn constants_in_a_connection_declare_no_implicit_net() {
+    for repeat in ["[*x]", "[*1:x]", "[*x:$]", "[=x]", "[->x]"] {
+        let design = resolve(&format!(
+            "checker c(input untyped e); endchecker\n\
+             checker d(input logic clk);\nc ck(clk {repeat});\nassign a = x;\nendchecker\n\
+             module top; logic b; d k(b); endmodule\n"
+        ));
+        assert!(
+            !design.symbols_of(body(&design, "d")).contains_key("x"),
+            "{repeat}"
+        );
+        let column = "c ck(clk ".len() + repeat.find('x').unwrap() + 1;
+        reports(
+            &design,
+            &[
+                &format!("t.sv:3:{column}: error: `x` is not declared"),
+                "t.sv:4:12: error: `x` is not declared",
+            ],
+        );
+    }
+
+    let design = resolve(concat!(
+        "module leaf(input p); endmodule\n",
+        "module top; wire a;\n",
+        "leaf u(.p(a matches x ? 1 : 0));\n",
+        "initial $display(x); endmodule\n",
+    ));
+    assert!(!design.symbols_of(body(&design, "top")).contains_key("x"));
+    reports(
+        &design,
+        &[
+            "t.sv:3:21: error: `x` is not declared",
+            "t.sv:4:18: error: `x` is not declared",
+        ],
+    );
 }
 
 /// Only the three positions of §6.10 declare an implicit net: a select or
@@ -20320,16 +20411,59 @@ fn named_subprogram_arguments_exclude_locals() {
 
 #[test]
 fn a_header_name_needs_a_port_declaration() {
-    let design = resolve(concat!(
-        "module child(a); wire a; endmodule\n",
-        "module top; wire a; child u(.a(a)); endmodule",
-    ));
-    one_error(&design, &["port `a` is not declared by `child`"]);
+    for internal in ["wire a;", "nettype logic n_t; n_t a;"] {
+        let design = resolve(&format!(
+            "module child(a); {internal} endmodule\nmodule top; wire a; child u(.a(a)); endmodule"
+        ));
+        reports(
+            &design,
+            &[
+                "t.sv:1:14: error: non-ANSI port `a` requires a port direction",
+                "port `a` is not declared by `child`",
+            ],
+        );
+    }
     let design = resolve(concat!(
         "module child(a); input a; endmodule\n",
         "module top; wire a; child u(.a(a)); endmodule",
     ));
     clean(&design);
+}
+
+/// A body net remains available to the body. Only a port declaration can
+/// bind a reference in a non-ANSI header (§23.2.2.1).
+#[test]
+fn a_body_net_cannot_supply_a_non_ansi_port_direction() {
+    for item in ["assign x = 1;", "leaf u(x);", "wire x;"] {
+        let design = resolve(&format!(
+            "module leaf(input wire p); endmodule\nmodule top(x); {item} initial $display(x); endmodule"
+        ));
+        one_error(
+            &design,
+            &["t.sv:2:12: error: non-ANSI port `x` requires a port direction"],
+        );
+        let net = design.symbols_of(body(&design, "top"))["x"];
+        assert_eq!(design.symbol(net).kind, SymbolKind::Net);
+        let mut uses = design.references().iter().filter(|r| r.node.text() == "x");
+        assert_eq!(uses.next().unwrap().target, None);
+        assert_eq!(uses.next().unwrap().target, Some(Target::Symbol(net)));
+        assert!(uses.all(|r| r.target == Some(Target::Symbol(net))));
+    }
+    for header in ["x[0]", "{x, y}", ".p(x)", ".p({x, y})"] {
+        let design = resolve(&format!(
+            "module top({header}); output y; wire x; endmodule"
+        ));
+        one_error(
+            &design,
+            &["t.sv:1:", "non-ANSI port `x` requires a port direction"],
+        );
+    }
+    for program in [
+        "module top(x); output x; assign x = 1; endmodule",
+        "module top(.p({x[N], y})); parameter N=0; output [1:0] x; output y; endmodule",
+    ] {
+        clean(&resolve(program));
+    }
 }
 
 #[test]

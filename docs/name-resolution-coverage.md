@@ -222,11 +222,13 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - An identifier used in the port connections of an instance, in the terminals of a primitive instance or on the left of a continuous assignment, which nothing declares before it in the scope or in an enclosing one, declares an implicit net of that name (IEEE 1800 §6.10; IEEE 1364-2005 §4.5): in a connection by position and by name, to an input, an output or an `inout` port, in a terminal of a gate or of a primitive, and on the left of a continuous assignment, a simple name within a concatenation or a streaming concatenation (§11.4.14.3) included.
 - A connection and a terminal declare a net for each simple name their expression uses: an operand, an argument of a function, an element of a concatenation, of a replication, of a stream or of an assignment pattern, the operand of a cast and the index of a select of a value, and for each name of an event or a sequence that a static checker instance connects. A variable a pattern binds (§12.6) is none of them, and neither is an argument a call binds: the iterator of an array method with a `with` clause (§7.12) and the variables `randomize` names (§18.11, §18.12).
+- Names in pattern constants (§12.6) and the bounds of a cycle delay or a sequence repetition (§16.9) declare no implicit nets. In `x [*n]` only the operand `x` can declare a net.
 - The implicit net is a scalar, so a name that is selected declares none, and neither does a name within a constant: a repeat count, the bounds or the width of a part-select, a size of a cast or of a stream, the index of an instance array, of a loop generate or of an array of interfaces (§23.6, §27.4), and an index on the left of a continuous assignment (§10.3.1). A `with` range of a stream selects too (§11.4.14.4). Icarus Verilog 13.0 and Verilator 5.054 refuse `x[0]`, `y[x:0]` and `{x{1'b1}}` in a connection, and the resolver reports `x`.
 - A hierarchical name, a system name, a `.name` connection, a `.*`, a procedural assignment, a procedural continuous assignment, a checker instance in procedural code (§17.3) and an instantiation of a `bind` directive (§23.11) declare none.
 - The net is declared in the scope the identifier is written in, a generate block, a single item of a conditional or of a loop, the body of a loop generate and the body of a checker included, where a hierarchical name reaches it (§23.6); from outside that scope the name declares nothing there, and a block and the module around it each declare their own net of one name.
 - The net is declared where its identifier stands, in source order: a use in one of the three positions before another makes the two one net, and a use elsewhere before the position that declares it is a use before its declaration (§6.5). A declaration of the name written later in the same scope does not stand in the way of the report of the earlier use; one written later in an enclosing scope is no previous declaration, so the block declares its own net: `if (1) begin : g assign x = 1; end wire x;` has `g.x` and `x`, and so it has where the later declaration is one that a use otherwise finds before it: a parameter, an enumeration name, an event, a genvar, an instance, a generate block, a named block, a task, a function or a type.
 - An interface port connects to an instance of its interface and to no net (§25.3), so a connection in a block names an interface instance that an enclosing scope declares later: `if (1) begin : g leaf u(i); end ibus i();` connects `i`, as Verilator 5.054 reads it.
+- The search continues past later enclosing declarations. Given `localparam x = 0;` in `$unit` and `if (1) begin : g leaf u(x); end localparam x = 1;` in `top`, the argument binds to `$unit::x`. A leaf displaying its input prints `0` in Icarus Verilog 13.0 and `1` in Verilator 5.054. When the search finds no previous declaration, a later enclosing name cannot override `default_nettype none` or suppress an error for a later import.
 - An explicit import that follows the use in the same scope would bring in a name the net has taken, which is illegal (§26.3): `leaf u(x); import p::x;` declares no net, and the use is reported. One that follows in an enclosing scope is no previous declaration, and the block declares its own net.
 - An identifier that a declaration before it names already, in the scope or in an enclosing one, or that an import brings in, names that declaration and declares no net, and a name two wildcard imports export stays ambiguous (§26.3); an implicit net does not hide a module of the same name (§3.13).
 - While `default_nettype none` is in effect, from the directive to the next `default_nettype` or `resetall` (IEEE 1364-2005 clause 19), no net is declared, and the identifier is reported where it stands. The files read together are one compilation unit, so a directive reaches the files after its own, in the order they are given. A comment in the directive is white space, and the directive ends with its net type, so another directive after it on the line is read as well. One that names no net type changes nothing.
@@ -256,7 +258,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `scalars_streamed`
 - `value_selects`
 - `arguments_are_bound`
-- `undeclared_before`
+- `lookup_with_net_scope`
+- `lookup_at`
 - `implicit_net`
 - `implicit_nets_permitted`
 - `declared_before`
@@ -267,6 +270,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::an_undeclared_name_in_an_implicit_net_position_declares_a_net`
 - `tests/name_resolution.rs::an_undeclared_name_within_an_expression_of_a_connection_declares_a_net`
 - `tests/name_resolution.rs::a_name_in_a_connection_that_no_scalar_net_can_be_declares_none`
+- `tests/name_resolution.rs::constants_in_a_connection_declare_no_implicit_net`
 - `tests/name_resolution.rs::an_argument_a_call_binds_declares_no_implicit_net`
 - `tests/name_resolution.rs::a_hierarchy_index_in_a_connection_declares_no_implicit_net`
 - `tests/name_resolution.rs::an_implicit_net_is_declared_in_the_scope_it_is_written_in`
@@ -707,7 +711,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - For each remaining named port, `.*` looks up its external name in the caller, where an input with a default keeps its default if the caller has no name of it (§23.3.2.4).
 - Named parameter overrides bind to the declared parameter.
 - A named override of a type parameter checks the type name and resolves its dimension expressions in the caller.
-- A non-ANSI header name backed by a variable with an ordinary named type requires a direction declaration.
+- Each non-ANSI port reference must name a port declared in the body (§23.2.2.1), including a selected port and each port in a concatenation or renamed port. Select indices use ordinary lookup. An internal variable or net, including an implicit net (§6.10), leaves the header reference unresolved. A body declaration of an interface port supplies the port without a direction.
 - A parameter port list makes body parameters local (§6.20.4).
 - A simple name nothing declares that the expression of a port connection uses declares an implicit net in the instantiating scope, by position and by name (§6.10); the name of a `.name` connection or of a `.*` that nothing declares is reported.
 
@@ -722,11 +726,12 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - The resolver follows the standard and reports nothing, where it reports a port with no default and a `.name` connection whose name is missing, the default written or not.
 - Only a declaration in the port list gives a default: an initializer on a non-ANSI port declaration in the body is not one (A.2.1.2), and the `.*` miss on that port is reported.
 - A third that differs, a repeated `.*`, is settled by the standard and recorded with the wildcard connection probes below.
-- A header name with no port declaration in the body is not a port.
 
 **Read by**
 
 - `index_ports`
+- `walk_non_ansi_port`
+- `is_port_declaration`
 - `check_connections`
 - `matched`
 - `no_port`
@@ -747,6 +752,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_repeated_port_connection_is_reported_at_the_second_name_in_each_instance`
 - `tests/name_resolution.rs::a_wildcard_port_connection_is_written_at_most_once_in_each_instance`
 - `tests/name_resolution.rs::a_header_name_needs_a_port_declaration`
+- `tests/name_resolution.rs::a_body_net_cannot_supply_a_non_ansi_port_direction`
 - `tests/name_resolution.rs::a_non_ansi_interface_port_is_an_interface_port_not_an_instance`
 - `tests/name_resolution.rs::a_value_is_not_a_type_parameter_actual`
 - `tests/name_resolution.rs::names_in_type_parameter_dimensions_are_value_references`
