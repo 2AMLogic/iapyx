@@ -1,8 +1,8 @@
 //! The system functions a constant expression may call, and what each gives:
 //! `$signed` and `$unsigned` (IEEE 1364-2005 §5.5.2), the mathematical
 //! functions and `$clog2` (IEEE 1364-2005 §17.11; IEEE 1800-2017 §20.8), the
-//! array query functions (IEEE 1800-2017 §20.7), `$bits` (IEEE 1800-2017
-//! §20.6.2), the conversion functions between reals and bits (IEEE
+//! array query functions (IEEE 1800-2017 §20.7), `$typename` and `$bits`
+//! (IEEE 1800-2017 §20.6), the conversion functions between reals and bits (IEEE
 //! 1364-2005 §17.4; IEEE 1800-2017 §20.4) and the bit query functions
 //! `$countones`, `$onehot`, `$onehot0`, `$isunknown` and `$countbits` (IEEE
 //! 1800-2017 §20.9). Any other system function is not a constant one and is
@@ -310,9 +310,10 @@ pub(crate) fn takes_value(name: &str, index: usize) -> bool {
 }
 
 /// The functions a constant expression may call.
-const FUNCTIONS: [&str; 45] = [
+const FUNCTIONS: [&str; 46] = [
     "signed",
     "unsigned",
+    "typename",
     "bits",
     "clog2",
     "size",
@@ -391,12 +392,10 @@ pub(crate) fn is_array_query(name: &str) -> bool {
     )
 }
 
-/// `$bits`, `$clog2` and the array query functions (IEEE 1800-2017 §20.6,
-/// §20.7, §20.8): the system functions that read the type of an expression
-/// or of a data type and give an `int`. `name` is the function's without
-/// its `$`.
-pub(crate) fn is_size_query(name: &str) -> bool {
-    matches!(name, "bits" | "clog2") || is_array_query(name)
+/// Whether the first argument can supply its type without supplying a value
+/// (IEEE 1800-2017 §20.6, §20.7). Size queries may also need a dynamic value.
+pub(crate) fn queries_type(name: &str) -> bool {
+    matches!(name, "bits" | "typename") || is_array_query(name)
 }
 
 /// Check a system callee and its known signature before lowering its actuals.
@@ -417,7 +416,12 @@ pub(crate) fn check_system_call_syntax(
         || callee.syntax().text_range(),
         |call| call.syntax().text_range(),
     );
-    if let Err(error) = BitQuery::validate_bare(callee, call, identifier) {
+    let form = if identifier == "$typename" {
+        BitQuery::validate_call(callee, call, identifier)
+    } else {
+        BitQuery::validate_bare(callee, call, identifier)
+    };
+    if let Err(error) = form {
         if callee.syntax().children().nth(1).is_some() && omitted.is_some() {
             let path = callee.segments().collect::<Vec<_>>().join(".");
             return Err(Diagnostic::error(range, format!(
@@ -435,7 +439,7 @@ pub(crate) fn check_system_call_syntax(
             format!("an argument of the system function `{identifier}` cannot be left out"),
         ));
     }
-    if is_size_query(name) || matches!(name, "cast" | "urandom" | "value$plusargs") {
+    if queries_type(name) || matches!(name, "clog2" | "cast" | "urandom" | "value$plusargs") {
         let args: Vec<_> = list.iter().flat_map(ast::ArgList::args).collect();
         return query_arguments(name, &args, omitted.is_some(), range);
     }
@@ -460,7 +464,8 @@ fn argument_count_rule(name: &str) -> Option<(RangeInclusive<usize>, &'static st
         "sformatf" => (1..=usize::MAX, "a format argument"),
         _ if math_arguments(name) == Some(2) => (2..=2, "two arguments"),
         "signed" | "unsigned" => (1..=1, "one argument"),
-        _ if is_size_query(name)
+        _ if queries_type(name)
+            || name == "clog2"
             || is_number_function(name)
             || BitQuery::from_name(name).is_some() =>
         {
@@ -1021,12 +1026,11 @@ impl Evaluator<'_> {
         range: TextRange,
         want: bool,
     ) -> Evaluated {
-        if is_size_query(name) {
-            // A bare identifier and no `with` clause, and the array query
-            // functions of IEEE 1800 alone (Annex A.2.2.1, A.8.2): checked
-            // before any argument is read.
+        if queries_type(name) || name == "clog2" {
+            // Check the language and the call form (Annex A.2.2.1, A.8.2)
+            // before reading an argument.
             let written_name = callee.name().unwrap_or_default();
-            let form = if is_array_query(name) {
+            let form = if name == "typename" || is_array_query(name) {
                 BitQuery::validate_call(callee, call, written_name)
             } else {
                 BitQuery::validate_bare(callee, call, written_name)
@@ -1038,6 +1042,7 @@ impl Evaluator<'_> {
             }
         }
         match name {
+            "typename" => self.typename(&args[0], want),
             "bits" => self.bits_function(args, range, want),
             "clog2" => self.clog2(args, range, want),
             "sformatf" => self.sformatf(callee, call, args, range, want),
@@ -1237,12 +1242,10 @@ impl Evaluator<'_> {
         Evaluated::new(ty, bits.map(|bits| Value::Int(bits, sign)))
     }
 
-    /// `$bits(x)`: the number of bits of an expression or of a type.
-    /// An argument that is a type or an expression, as `$bits` and the array
-    /// query functions take (IEEE 1800-2017 §20.6.2, §20.7): a built-in type
-    /// keyword is a `DATA_TYPE` node, read as the type it writes; anything
-    /// else is read as an expression, self-determined and without a value.
-    fn type_or_expression(&mut self, arg: &ast::Arg) -> Evaluated {
+    /// A data type or expression for a type query (IEEE 1800-2017 §20.6,
+    /// §20.7). A written type is a `DATA_TYPE` node. An expression supplies
+    /// its self-determined type.
+    pub(crate) fn type_or_expression(&mut self, arg: &ast::Arg) -> Evaluated {
         match Self::written_type(arg) {
             Some(node) => {
                 // An integer atom type written directly cannot declare packed
@@ -1322,6 +1325,37 @@ impl Evaluator<'_> {
         arg.syntax()
             .children()
             .find(|child| child.kind() == SyntaxKind::DATA_TYPE)
+    }
+
+    /// §20.6.1 queries even a dynamic object's declared type without reading it.
+    fn typename(&mut self, arg: &ast::Arg, want: bool) -> Evaluated {
+        let ty = self.type_or_expression(arg).ty;
+        if ty == DataType::Error {
+            return Evaluated::error();
+        }
+        if !want {
+            return Evaluated::new(DataType::String, None);
+        }
+        // Typedefs can repeat a nested aggregate many times. Stop formatting
+        // as soon as the expanded name exceeds the constant width limit.
+        struct Name(Vec<u8>);
+        impl std::fmt::Write for Name {
+            fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                if text.len() > super::literal::MAX_WIDTH as usize / 8 - self.0.len() {
+                    return Err(std::fmt::Error);
+                }
+                self.0.extend_from_slice(text.as_bytes());
+                Ok(())
+            }
+        }
+        let mut name = Name(Vec::new());
+        if std::fmt::write(&mut name, format_args!("{ty}")).is_err() {
+            return self.error(
+                arg.syntax().text_range(),
+                "the type name exceeds the constant width limit",
+            );
+        }
+        Evaluated::new(DataType::String, Some(Value::Str(name.0)))
     }
 
     /// `$bits(x)`: the number of bits of an expression or of a type. A value

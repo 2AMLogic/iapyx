@@ -2292,11 +2292,18 @@ impl<'s> Parser<'s> {
             }
             return true;
         }
-        if self.kind().is_data_type_keyword() && matches!(self.nth(1), COMMA | RPAREN | LBRACKET) {
+        let kind = self.kind();
+        let keyword_type = match self.nth(1) {
+            COMMA | RPAREN | LBRACKET => kind.is_data_type_keyword(),
+            KW_signed | KW_unsigned => kind.is_integer_atom_type() || kind.is_integer_vector_type(),
+            _ => false,
+        };
+        if keyword_type
+            || system_operand
+                && matches!(kind, KW_event | KW_struct | KW_union | KW_enum | KW_virtual)
+        {
             let mark = self.start(DATA_TYPE);
-            self.bump();
-            self.opt_signing();
-            self.packed_dimensions();
+            self.sv_data_type();
             self.complete(mark);
             return true;
         }

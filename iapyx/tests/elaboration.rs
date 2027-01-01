@@ -30261,6 +30261,64 @@ fn streaming_uses_the_slice_type_of_each_instance() {
     }
 }
 
+/// Parameter defaults, local parameters, and generate conditions see the
+/// operand's type after specialization (IEEE 1800-2017 §20.6.1).
+#[test]
+fn typename_uses_the_operand_type_of_each_instance() {
+    let found = systemverilog(
+        r#"module child #(parameter type T = byte, parameter string NAME = $typename(T));
+             T v;
+             localparam string ACTUAL = $typename(v);
+             initial $display("%s %s", $typename(int unsigned), $typename(type(v)));
+             if (ACTUAL == "byte") begin : byte_case
+               localparam SELECTED = 7;
+             end
+           endmodule
+           module top; child bytes(); child #(.T(int unsigned)) words(); endmodule"#,
+    );
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (instance, name) in [("bytes", "byte"), ("words", "int unsigned")] {
+        for parameter in ["NAME", "ACTUAL"] {
+            assert_eq!(
+                top_parameter(&found, &format!("{instance}.{parameter}")),
+                Some(Const::Str(name.as_bytes().to_vec()))
+            );
+        }
+    }
+    assert_eq!(
+        top_parameter(&found, "bytes.byte_case.SELECTED"),
+        Some(Const::int(7, 32, true))
+    );
+    assert!(found.design.find("top.words.byte_case").is_none());
+
+    let mut operands = Vec::new();
+    for expr in found.design.exprs() {
+        if let Call {
+            callee: Callee::System(name),
+            args,
+        } = &expr.kind
+        {
+            if name == "typename" {
+                let Const(Const::Type(id)) = found.design.expr(args[0]).kind else {
+                    panic!("expected a type argument");
+                };
+                let ty = found.design.r#type(id);
+                operands.push((ty.element.name(), ty.signed));
+            }
+        }
+    }
+    operands.sort_unstable();
+    assert_eq!(
+        operands,
+        [
+            ("byte", true),
+            ("int", false),
+            ("int", false),
+            ("int", false)
+        ]
+    );
+}
+
 /// An expression for a stream slice size must be constant even when an
 /// operand is short-circuited. A type query may name a function argument
 /// without reading its value (IEEE 1800-2017 §11.2.1, §11.4.14.2, §20.6.2).

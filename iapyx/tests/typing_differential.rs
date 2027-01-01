@@ -2883,6 +2883,46 @@ fn parameter_ports_of_a_header_match_both_references() {
     );
 }
 
+/// Compare the strings themselves for built-in types and the result of an
+/// alias query for a type whose printed spelling differs between tools (§20.6.1).
+#[test]
+fn typename_queries_match_verilator() {
+    if !have_reference("verilator", "compare constant $typename queries") {
+        return;
+    }
+    let declarations = "typedef logic [3:0] word_t; word_t word_var; int unsigned idx; \
+                        string q[$]; function automatic byte f(); return $random; endfunction";
+    let mut body = declarations.to_owned();
+    let queries = [
+        "$typename(integer)",
+        "$typename(idx)",
+        "$typename(q[idx])",
+        "$typename(word_var[idx])",
+        "$typename(f())",
+        "$typename($typename(q))",
+        r#"($typename(word_t) == $typename(word_var)) ? "same" : "different""#,
+    ];
+    for (id, query) in queries.iter().enumerate() {
+        body.push_str(&format!("\nlocalparam string P{id} = {query};"));
+    }
+    let scope = typing_common::scope_of_sv(&body);
+    let mut source = format!("module top; {body}\ninitial begin\n");
+    let mut expected = BTreeMap::new();
+    for (id, query) in queries.iter().enumerate() {
+        let Value::Str(bytes) = typing_common::eval_sv(&scope, &format!("P{id}")) else {
+            panic!("{query}")
+        };
+        expected.insert(id, String::from_utf8(bytes).unwrap());
+        source.push_str(&format!("$display(\"{id} %s\", P{id});\n"));
+    }
+    source.push_str("$finish; end endmodule\n");
+    let dir = Scratch::new("iapyx-typing-differential", "typename");
+    assert_eq!(
+        parse_output(&run_verilator(&dir, "typename", &source)),
+        expected
+    );
+}
+
 /// A parameter port with neither a type nor a default value (IEEE 1800-2017
 /// §A.1.3.1, §6.20.1) has the type and the value of the override an instance
 /// gives it: both references print the same five values, and the elaborator
