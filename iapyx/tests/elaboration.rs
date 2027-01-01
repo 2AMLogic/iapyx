@@ -8599,6 +8599,10 @@ fn a_select_after_a_concatenation_or_a_replication_is_read() {
     }
 }
 
+const EMPTY_BRACES: &str = "`{}` is an empty unpacked array concatenation, which only an \
+                            assignment to an unpacked array takes: a vector or a string \
+                            concatenation has at least one operand";
+
 /// The empty braces `{}` that no unpacked array takes are one error of the
 /// design, at the braces, over a design read whole: they are the unpacked
 /// array concatenation of no elements, which stands only as the source of
@@ -8613,9 +8617,6 @@ fn a_select_after_a_concatenation_or_a_replication_is_read() {
 /// before is reported still.
 #[test]
 fn empty_braces_that_no_unpacked_array_takes_are_one_error_at_the_braces() {
-    const EMPTY: &str = "`{}` is an empty unpacked array concatenation, which only an \
-                         assignment to an unpacked array takes: a vector or a string \
-                         concatenation has at least one operand";
     let function = |body: &str| {
         format!(
             "  function automatic int f();\n    int x;\n    {body}\n  endfunction\n  \
@@ -8665,7 +8666,7 @@ fn empty_braces_that_no_unpacked_array_takes_are_one_error_at_the_braces() {
         assert_ne!(diagnostic.code, Code::Unsupported, "{body}");
         assert_eq!(
             problems(&found, Severity::Error),
-            [format!("top.sv:{line}:{column}: {EMPTY}")],
+            [format!("top.sv:{line}:{column}: {EMPTY_BRACES}")],
             "{body}"
         );
         assert!(found.design.is_complete(), "{body}");
@@ -8676,7 +8677,7 @@ fn empty_braces_that_no_unpacked_array_takes_are_one_error_at_the_braces() {
                       leaf #(.P({})) u();\nendmodule\n";
     assert_eq!(
         problems(&systemverilog(overridden), Severity::Error),
-        [format!("top.sv:4:13: {EMPTY}")]
+        [format!("top.sv:4:13: {EMPTY_BRACES}")]
     );
 
     // An unpacked array takes the braces: each program reports what it
@@ -8761,11 +8762,7 @@ fn empty_braces_beside_a_hierarchical_operand_are_reported_once() {
         let found = read(value);
         assert_eq!(
             found.render(),
-            format!(
-                "top.sv:4:{column}: error: `{{}}` is an empty unpacked array concatenation, \
-                 which only an assignment to an unpacked array takes: a vector or a string \
-                 concatenation has at least one operand\n"
-            ),
+            format!("top.sv:4:{column}: error: {EMPTY_BRACES}\n"),
             "{value}"
         );
         assert_eq!(found.diagnostics[0].code, Code::Assignment);
@@ -8807,17 +8804,14 @@ fn empty_braces_beside_a_hierarchical_operand_are_reported_once() {
 #[test]
 fn what_stands_beside_the_empty_braces_of_an_array_parameter_is_still_read() {
     const UNKNOWN: &str = "`missing` is not a name this scope knows";
-    const EMPTY: &str = "`{}` is an empty unpacked array concatenation, which only an \
-                         assignment to an unpacked array takes: a vector or a string \
-                         concatenation has at least one operand";
     for (value, expected) in [
         ("1 ? {} : @missing", UNKNOWN),
         ("0 ? @missing : {}", UNKNOWN),
         ("@missing ? {} : {}", UNKNOWN),
         ("({} : @missing : {})", UNKNOWN),
-        ("$bits(@{}) ? {} : {}", EMPTY),
-        ("1 ? {} : {1'b1, @{}}", EMPTY),
-        ("{1'b1, @{}}", EMPTY),
+        ("$bits(@{}) ? {} : {}", EMPTY_BRACES),
+        ("1 ? {} : {1'b1, @{}}", EMPTY_BRACES),
+        ("{1'b1, @{}}", EMPTY_BRACES),
     ] {
         for (before, after) in [
             ("module top;\n  localparam int A[2] = ", ";\nendmodule\n"),
@@ -8864,9 +8858,6 @@ fn what_stands_beside_the_empty_braces_of_an_array_parameter_is_still_read() {
 /// the braces. Braces the target does not take are in error whatever it is.
 #[test]
 fn a_hierarchical_target_decides_what_its_empty_braces_are_once_it_resolves() {
-    const EMPTY: &str = "`{}` is an empty unpacked array concatenation, which only an \
-                         assignment to an unpacked array takes: a vector or a string \
-                         concatenation has at least one operand";
     const NOT_ELABORATED: &str = "an unpacked array concatenation (IEEE 1800 clause 10, §11.4.1) \
                                   is not elaborated yet";
     let read = |statement: &str| {
@@ -8906,7 +8897,7 @@ fn a_hierarchical_target_decides_what_its_empty_braces_are_once_it_resolves() {
                 let statement = format!("  initial {target} {operator} {value};");
                 let expected: Vec<_> = braces
                     .iter()
-                    .map(|at| error(&statement, *at, EMPTY))
+                    .map(|at| error(&statement, *at, EMPTY_BRACES))
                     .collect();
                 assert_eq!(read(&statement), expected, "{statement}");
             }
@@ -8929,7 +8920,7 @@ fn a_hierarchical_target_decides_what_its_empty_braces_are_once_it_resolves() {
     assert_eq!(
         read("  initial u.a = $bits({}) ? {} : {};"),
         [
-            format!("top.sv:12:23: {EMPTY}"),
+            format!("top.sv:12:23: {EMPTY_BRACES}"),
             format!("top.sv:12:17: {NOT_ELABORATED}"),
         ]
     );
@@ -8950,11 +8941,11 @@ fn a_hierarchical_target_decides_what_its_empty_braces_are_once_it_resolves() {
     );
     assert_eq!(
         read("  int b = (1 : {} : 1);"),
-        [format!("top.sv:12:16: {EMPTY}")]
+        [format!("top.sv:12:16: {EMPTY_BRACES}")]
     );
     assert_eq!(
         read("  assign u.x = {};"),
-        [format!("top.sv:12:16: {EMPTY}")]
+        [format!("top.sv:12:16: {EMPTY_BRACES}")]
     );
     assert_eq!(
         read("  assign u.a = {};"),
@@ -8969,8 +8960,8 @@ fn a_hierarchical_target_decides_what_its_empty_braces_are_once_it_resolves() {
     assert_eq!(
         problems(&systemverilog(twice), Severity::Error),
         [
-            format!("top.sv:12:11: {EMPTY}"),
-            format!("top.sv:7:11: {EMPTY}"),
+            format!("top.sv:12:11: {EMPTY_BRACES}"),
+            format!("top.sv:7:11: {EMPTY_BRACES}"),
         ]
     );
 }
@@ -9305,6 +9296,57 @@ fn a_reversed_part_select_of_a_statement_that_cannot_run_is_read_as_a_target_too
         let found = systemverilog(text);
         assert!(found.diagnostics.is_empty(), "{}", found.render());
         assert!(found.design.is_complete(), "{}", found.render());
+    }
+}
+
+/// A fixed unpacked slice follows the same direction rule as a packed
+/// select in an untaken branch (#1071). Resolving a hierarchical name
+/// later must preserve the branch, and other errors must still be reported.
+#[test]
+fn a_reversed_unpacked_slice_is_allowed_only_in_an_untaken_branch() {
+    let read = |statement: &str| {
+        systemverilog(&format!(
+            "module leaf; logic [7:0] m [0:3]; endmodule\n\
+             module top #(parameter N = 2);\n  \
+             leaf u(); logic [7:0] m [0:3], b [0:1]; int x;\n  {statement}\nendmodule\n"
+        ))
+    };
+    for statement in [
+        "initial if (N > 2) b = m[2:N-1];",
+        "initial if (N > 2) b <= u.m[2:N-1];",
+        "initial if (N == 2) b = m[0:1]; else b = u.m[2:N-1];",
+        "initial if (N > 2) x = m[2:N-1] == u.m[2:N-1];",
+        "task t; if (N > 2) x = $bits(m[2:N-1]); endtask initial t;",
+    ] {
+        let found = read(statement);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{statement}: {}",
+            found.render()
+        );
+        assert!(found.design.is_complete(), "{statement}");
+    }
+
+    let reversed = "the slice reverses the declared array direction";
+    for (statement, column, message) in [
+        ("initial if (N == 2) b = m[2:N-1];", 28, reversed),
+        ("initial if (x) b = u.m[2:N-1];", 25, reversed),
+        (
+            "initial if (N > 2) b = m[x +: 0];",
+            27,
+            "the width of an indexed slice shall be positive",
+        ),
+        (
+            "initial if (N > 2) x = {$bits(u.m[2:N-1]), {}};",
+            46,
+            EMPTY_BRACES,
+        ),
+    ] {
+        assert_eq!(
+            problems(&read(statement), Severity::Error),
+            [format!("top.sv:4:{column}: {message}")],
+            "{statement}"
+        );
     }
 }
 

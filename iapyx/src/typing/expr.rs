@@ -1940,11 +1940,11 @@ impl Evaluator<'_> {
         }
     }
 
-    /// Whether `node` stands in the branch of an `if` that a constant
+    /// Whether `range` stands in the branch of an `if` that a constant
     /// condition of a process leaves, which cannot run.
-    fn in_untaken_branch(&self, node: &SyntaxNode) -> bool {
+    fn in_untaken_branch(&self, range: TextRange) -> bool {
         self.untaken
-            .is_some_and(|branch| branch.contains_range(node.text_range()))
+            .is_some_and(|branch| branch.contains_range(range))
     }
 
     /// What a select of a value of type `ty` takes. `Err` carries the error
@@ -2133,7 +2133,7 @@ impl Evaluator<'_> {
                     // `docs/elaboration-coverage/disagreements/1071-reversed-select-untaken-branch.md`
                     // records.
                     let reversed = reversed_part_select(ty, msb, lsb)
-                        .filter(|_| !self.in_untaken_branch(select));
+                        .filter(|_| !self.in_untaken_branch(select.text_range()));
                     if let Some(message) = reversed {
                         return Err(self.error(select.text_range(), message));
                     }
@@ -2252,9 +2252,13 @@ impl Evaluator<'_> {
         } else {
             let left = self.fixed_slice_bound(left)?;
             let selected = Range::new(left, right);
+            // As for a packed part-select, keep the written bounds in a
+            // branch that cannot run. The slice still gives its type to
+            // the surrounding expression (§7.4.6).
             if left != right
                 && declared.left != declared.right
                 && selected.is_ascending() != declared.is_ascending()
+                && !self.in_untaken_branch(range)
             {
                 return Err(self.error(range, "the slice reverses the declared array direction"));
             }

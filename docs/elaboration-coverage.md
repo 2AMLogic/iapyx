@@ -332,7 +332,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - An initializer on a named event (IEEE 1800 §15.5).
 - The value of a variable initializer shall be assignment-compatible with the type of the variable (IEEE 1800 §6.22, §7.6), as the value of an assignment is: a scalar into an unpacked array, an unpacked array into a scalar and arrays of different lengths are errors at the value, for an initializer at the module level, in a named block and in the header of a `for`.
 - The type of the value is read by the typing layer's evaluator in the scope of the initializer, which also reports a type error inside the value that lowering does not, a select of a `real` or an unpacked array as an operand of a concatenation, at it.
-- A slice of an unpacked array of fixed size, which the evaluator does not read, has the type of the elements it takes.
+- The evaluator types a slice of a fixed-size unpacked array as an array with the selected range and the original element type (§7.4.6). It checks the other operands in the initializer too, including those whose types become known only after a hierarchical name resolves.
+- In initializers and assignment values, ordinary slices require constant bounds in declaration order and indexed slices require a positive constant width. As for packed part-selects, the evaluator keeps the written bounds of a reversed slice in a branch that a constant procedural `if` leaves untaken. [Icarus Verilog and Verilator disagree on the untaken branch](elaboration-coverage/disagreements/1473-reversed-unpacked-slice.md).
 - Icarus Verilog 13.0 refuses a slice assigned to an array of the same length and an assignment of a whole array.
 - Verilator 5.054 and elaboration accept both.
 - Both pinned references and elaboration reject a slice assigned to a scalar.
@@ -895,6 +896,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_coverage.rs::procedural_assign`
 - `tests/elaboration.rs::every_statement_of_verilog_2005_lowers_to_a_tree`
 - `tests/elaboration.rs::a_statement_assignment_whose_value_does_not_fit_its_target_is_reported`
+- `tests/elaboration.rs::a_reversed_unpacked_slice_is_allowed_only_in_an_untaken_branch`
+- `tests/elaboration_differential/a_reversed_unpacked_slice.rs::a_reversed_unpacked_slice_in_an_untaken_branch_agrees_with_icarus`
 - `tests/elaboration_differential.rs::assignment_types_agree_with_the_references`
 
 ### Operator assignment and increment and decrement
