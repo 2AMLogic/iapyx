@@ -24996,15 +24996,21 @@ fn a_mismatch_between_an_interface_array_and_an_array_of_instances_is_reported()
         &design,
         &["t.sv:3:54: error: `a` is an array of 3 elements; the instance array `u` of `leaf` has 4 instances (a in the instance `top.y.m.u`)"],
     );
-    // The sizes of a multidimensional array of instances are not compared:
-    // the elaboration plan reads none yet, so the count is.
-    for top in [
-        "bus a[2][4](); leaf u[2][3](a);",
-        "bus a[4][2](); leaf u[2][3](a[0:1]);",
+    // Every dimension of a multidimensional array of instances is compared.
+    for (top, written, elements) in [
+        ("bus a[2][4](); leaf u[2][3](@a);", "a", "2x4"),
+        ("bus a[4][2](); leaf u[2][3](@a[0:1]);", "a[0:1]", "2x2"),
     ] {
-        let (_, design) = connect("bus p", top);
-        clean(&design);
+        let (column, design) = connect("bus p", top);
+        one_error(
+            &design,
+            &[&format!(
+                "t.sv:3:{column}: error: `{written}` is an array of {elements} elements; the instance array `u` of `leaf` has 2x3 instances ({written})"
+            )],
+        );
     }
+    let (_, design) = connect("bus p", "bus a[2][3](); leaf u[2][3](a);");
+    clean(&design);
     // A slice as wide as the instance array distributes over it.
     for (formal, top) in [
         ("bus p", "bus a[4](); leaf u[2](.p(a[0:1]));"),
