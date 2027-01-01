@@ -1037,7 +1037,14 @@ impl Evaluator<'_> {
             let index = self.assoc_index(index, dimension.syntax().text_range());
             return Some(ArrayDimension::Associative(Box::new(index)));
         }
-        if let Some(ty) = dimension.size().and_then(|size| self.type_named_by(&size)) {
+        // A name of a type, or a type reference `type(int)` (§6.23), is the
+        // index type of an associative array and not the size of a fixed one.
+        if let Some(ty) = dimension.size().and_then(|size| match Self::unwrap(&size) {
+            Unwrapped::Node(node) if node.kind() == SyntaxKind::TYPE_EXPR => {
+                Some(self.type_reference(&node))
+            }
+            _ => self.type_named_by(&size),
+        }) {
             let index = self.assoc_index(ty, dimension.syntax().text_range());
             return Some(ArrayDimension::Associative(Box::new(index)));
         }

@@ -514,7 +514,16 @@ impl Elaborator<'_> {
                 } else {
                     ctx
                 };
-                let operand = self.select_or_count_operand(ctx, &bound);
+                // A directly written wide position keeps all its bits, as the
+                // constant evaluator reads it. A key of an associative array
+                // is a value and takes the ordinary rule.
+                let operand = match literal::decimal_index(&bound) {
+                    Some(value) if !self.keyed_by_value(base) => {
+                        let loc = self.loc(&bound);
+                        self.index_expr(value, loc)
+                    }
+                    _ => self.select_or_count_operand(ctx, &bound),
+                };
                 (bound, operand)
             })
             .collect();
@@ -554,6 +563,16 @@ impl Elaborator<'_> {
                 None
             }
         }
+    }
+
+    /// Whether a select of `base` looks a key up in an associative array
+    /// rather than naming a position.
+    fn keyed_by_value(&self, base: ExprId) -> bool {
+        matches!(
+            self.stored_type(base),
+            Some(DataType::Array(array))
+                if matches!(array.dims.first(), Some(ArrayDimension::Associative(_)))
+        )
     }
 
     /// Refuses a part select whose bounds run against the direction of the

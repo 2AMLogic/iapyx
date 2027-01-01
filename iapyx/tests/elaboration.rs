@@ -19308,6 +19308,22 @@ fn wide_decimal_selects_use_the_declared_range_in_generate_conditions() {
 }
 
 #[test]
+fn a_select_target_past_the_signed_32_bit_range_keeps_its_position() {
+    let found = systemverilog(
+        "module top;
+           wire [(2147483648):2147483647] a;
+           assign a[2147483648:2147483647] = 2'b10;
+           wire [2147483648:2147483647] b;
+           assign b[2147483648] = 1'b1;
+           assign b[(2147483647)] = 1'b0;
+           wire [-2147483648:-2147483649] c;
+           assign c[-2147483648:-2147483649] = 2'b10;
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+#[test]
 fn unpacked_array_keys_and_selects_use_the_same_wide_decimal_positions() {
     let found = systemverilog(
         "module top;
