@@ -566,7 +566,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   Elaboration checks the default even when explicit keys fill every slot.
   An index outside the range, one given twice and an element left with no
   `default` are errors. A type key and a pattern of both forms are not read
-  yet. Grouping parentheses preserve the target type of a pattern.
+  yet. Grouping parentheses preserve the target type of a pattern, and so
+  do a branch of a conditional and a corner of a `min:typ:max` (IEEE
+  1800-2017 §10.8): `parameter int A[2] = W ? '{1, 2} : '{3, 4}`.
   A packed vector or an integer atom type takes one value per bit, starting
   at the declared left bound, with each value converted to one bit of its
   element type. A scalar `logic` or `bit` declaration cannot take an

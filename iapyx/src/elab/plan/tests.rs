@@ -3357,7 +3357,7 @@ fn a_defparam_an_expression_and_a_mismatched_value_are_reported_for_these_parame
         ),
         (
             "module top; localparam unsigned U = '{1, 0}; endmodule\n",
-            "top.sv:1:37: error: not supported yet in a constant expression: an assignment pattern",
+            "top.sv:1:37: error: an assignment pattern has no type of its own, and nothing here gives it one: write the type before it, as in `T'{...}`",
         ),
         (
             "module top; localparam real R = '{1.5}; endmodule\n",

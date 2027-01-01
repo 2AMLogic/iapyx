@@ -12,7 +12,7 @@ use super::hierarchy::MAX_ELEMENTS;
 use super::value::Value;
 use crate::design::{Code, Diagnostic, Element, Loc, Section};
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, RealType};
-use crate::typing::{signing_only, writes_type};
+use crate::typing::{signing_only, writes_type, Evaluator};
 
 /// The scope a parameter's type and value are read in. A constant
 /// expression of it is read whole by the typing layer's evaluator over the
@@ -780,9 +780,14 @@ fn evaluate_value(
     let form = inner.kind();
     match ty {
         // Still check the initializer, but a failed declared type cannot
-        // take the initializer's self-determined width and value.
+        // take the initializer's self-determined width and value. A value
+        // that reaches a pattern has neither: the pattern takes the declared
+        // type (§10.9), which has reported why it failed, and read with no
+        // type it would be reported as standing where nothing gives it one.
         ResolvedType::Error => {
-            cx.expression_in_width(node, None);
+            if !Evaluator::reaches_assignment_pattern(node) {
+                cx.expression_in_width(node, None);
+            }
             plain(Value::Error)
         }
         ResolvedType::Type => match form {
@@ -811,9 +816,12 @@ fn evaluate_value(
                 }
             }
         },
-        _ if form == ASSIGN_PATTERN => {
+        _ if Evaluator::reaches_assignment_pattern(node) => {
             // A pattern takes its shape from the declaration, including for
-            // an instance override read in the parent's scope (§10.9).
+            // an instance override read in the parent's scope (§10.9): at
+            // the top of the value, and in a branch of a conditional or a
+            // corner of a `min:typ:max` there, which the declaration
+            // reaches as it reaches the value (§10.8).
             let target = const_fn::declared_parameter_type(ty);
             plain(cx.expression(node, target.as_ref()).value)
         }
