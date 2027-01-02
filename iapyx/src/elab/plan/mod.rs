@@ -143,13 +143,21 @@ pub struct Definition {
     pub items: Vec<Item>,
     pub(crate) node: iapyx_syntax::SyntaxNode,
     /// Local definitions belong to the declaring body, outside the
-    /// compilation-unit definitions namespace (§3.13, §23.4, §25.3).
+    /// compilation-unit definitions namespace (§3.13, §23.4, §24.3, §25.3).
     pub(crate) enclosing: Option<usize>,
     nested: HashMap<String, usize>,
-    /// Portless modules in declaration order (§23.4).
+    /// Portless modules and programs in declaration order (§23.4, §24.3).
     implicit_candidates: Vec<usize>,
     pub(super) time_scale: Option<TimeScale>,
     pub(super) time_diagnostics: Vec<Diagnostic>,
+}
+
+impl Definition {
+    /// The plan keeps a nested program's header and instance sites for
+    /// name resolution and connections, but does not elaborate its body.
+    pub(super) fn is_nested_program(&self) -> bool {
+        self.enclosing.is_some() && self.kind == DefinitionKind::Program
+    }
 }
 
 /// The generate construct a block was taken from.
@@ -641,6 +649,7 @@ impl Plan {
                     &mut definition.time_diagnostics,
                 );
                 let items: Vec<Item> = match kind {
+                    DefinitionKind::Program if enclosing.is_some() => Vec::new(),
                     DefinitionKind::Interface => ast::InterfaceDecl::from_syntax(node.clone())
                         .items()
                         .collect(),
@@ -770,6 +779,7 @@ impl Plan {
                     for item in &items {
                         let (kind, name) = match item {
                             Item::Module(module) => (DefinitionKind::Module, module.name()),
+                            Item::Program(program) => (DefinitionKind::Program, program.name()),
                             Item::Interface(interface) => {
                                 (DefinitionKind::Interface, interface.name())
                             }
@@ -790,7 +800,7 @@ impl Plan {
             }
             if let Some(owner) = enclosing {
                 // Check the syntax, since the port reader can reject a port.
-                if kind == DefinitionKind::Module
+                if matches!(kind, DefinitionKind::Module | DefinitionKind::Program)
                     && definition
                         .ports
                         .as_ref()
@@ -999,7 +1009,7 @@ fn body_items(items: &[Item]) -> impl Iterator<Item = ast::GenerateKind> + '_ {
 fn nested_label(item: &Item) -> Option<iapyx_syntax::SyntaxNode> {
     use iapyx_syntax::SyntaxKind::{MODULE_HEADER, NAME};
     match item {
-        Item::Module(_) | Item::Interface(_) => {
+        Item::Module(_) | Item::Interface(_) | Item::Program(_) => {
             item.syntax().child_node(MODULE_HEADER)?.child_node(NAME)
         }
         _ => None,

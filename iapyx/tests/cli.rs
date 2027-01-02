@@ -240,7 +240,8 @@ fn a_construct_that_is_not_read_yet_is_unsupported_under_its_section() {
     assert!(lines[0].ends_with(" [coverage]"), "{}", lines[0]);
 }
 
-/// IEEE 1800 §23.4, §25.3. Only full interface semantics remain unsupported.
+/// IEEE 1800 §23.4, §24.3, §25.3. Nested programs and full interface
+/// semantics remain unsupported.
 #[test]
 fn nested_declarations_parse_and_modules_elaborate() {
     let sources = Sources::new("nested-declarations");
@@ -257,8 +258,22 @@ fn nested_declarations_parse_and_modules_elaborate() {
         .write(
             "interface.sv",
             "module top;\n  interface inner; endinterface\nendmodule\n",
+        )
+        .write(
+            "program.sv",
+            "module top;\n  program inner; initial $display(\"p\"); endprogram\nendmodule\n",
+        )
+        .write(
+            "explicit.sv",
+            "module top;\n  program inner; initial $display(\"p\"); endprogram\n  inner i();\nendmodule\n",
         );
-    for file in ["module.sv", "instance.sv", "interface.sv"] {
+    for file in [
+        "module.sv",
+        "instance.sv",
+        "interface.sv",
+        "program.sv",
+        "explicit.sv",
+    ] {
         let parsed = sources.iapyx(&["--stop-after", "parsing", file]);
         assert_eq!(
             (
@@ -270,26 +285,31 @@ fn nested_declarations_parse_and_modules_elaborate() {
             "{file}"
         );
         let run = sources.iapyx(&[file]);
-        if file == "interface.sv" {
-            assert_eq!(run.status, UNSUPPORTED, "{}", run.stderr);
-            let lines = run.lines();
-            assert_eq!(lines.len(), 1, "{}", run.stderr);
-            assert!(
-                lines[0].starts_with(
-                    "interface.sv:2:3: error: the full semantics of an interface declaration ("
-                ),
-                "{}",
-                lines[0]
-            );
-            assert!(
-                lines[0].ends_with(") is not elaborated yet [interfaces]"),
-                "{}",
-                lines[0]
-            );
-        } else {
-            assert_eq!(run.status, ACCEPTED, "{file}: {}", run.stderr);
-            assert!(run.stderr.is_empty(), "{}", run.stderr);
-        }
+        let (what, section) = match file {
+            "interface.sv" => (
+                "the full semantics of an interface declaration",
+                "interfaces",
+            ),
+            "program.sv" | "explicit.sv" => ("the nested program `inner`", "programs"),
+            _ => {
+                assert_eq!(run.status, ACCEPTED, "{file}: {}", run.stderr);
+                assert!(run.stderr.is_empty(), "{}", run.stderr);
+                continue;
+            }
+        };
+        assert_eq!(run.status, UNSUPPORTED, "{file}: {}", run.stderr);
+        let lines = run.lines();
+        assert_eq!(lines.len(), 1, "{file}: {}", run.stderr);
+        assert!(
+            lines[0].starts_with(&format!("{file}:2:3: error: {what} (")),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[0].ends_with(&format!(") is not elaborated yet [{section}]")),
+            "{}",
+            lines[0]
+        );
     }
     // IEEE 1364-2005 nests no module (A.1.4).
     let verilog = sources.iapyx(&["--verilog", "--stop-after", "parsing", "module.sv"]);
@@ -1371,6 +1391,120 @@ fn a_default_nettype_inside_a_module_is_reported_where_it_is_written() {
     let run = sources.iapyx(&["outside.sv"]);
     assert_eq!(run.status, ACCEPTED, "{}", run.stderr);
     assert!(run.lines().is_empty(), "{}", run.stderr);
+}
+
+#[test]
+fn a_misplaced_resetall_is_reported_once_and_keeps_none_in_effect() {
+    let sources = Sources::new("resetall-placement");
+    sources
+        .write(
+            "top.sv",
+            concat!(
+                "`default_nettype none\n",
+                "module top;\n",
+                "`include \"reset.svh\"\n",
+                "  assign x = 1;\n",
+                "endmodule\n",
+                "`include \"reset.svh\"\n",
+                "module later; assign y = 1; endmodule\n",
+            ),
+        )
+        .write("reset.svh", "  `resetall\n");
+    for args in [&["top.sv"][..], &["--verilog", "top.sv"]] {
+        let run = sources.iapyx(args);
+        assert_eq!(run.status, REJECTED, "{}", run.stderr);
+        assert_eq!(
+            run.lines(),
+            [
+                "reset.svh:1:3: error: `resetall` is not allowed inside the module `top`",
+                "top.sv:4:10: error: `x` is not declared, and `default_nettype none` forbids an implicit net",
+            ],
+            "{}",
+            run.stderr
+        );
+    }
+    let parsed = sources.iapyx(&["--stop-after", "parsing", "top.sv"]);
+    assert_eq!(parsed.status, REJECTED);
+    assert_eq!(
+        parsed.lines(),
+        ["reset.svh:1:3: error: `resetall` is not allowed inside a design element"]
+    );
+}
+
+#[test]
+fn a_resetall_in_an_unterminated_module_is_reported_with_the_missing_keyword() {
+    let sources = Sources::new("resetall-unterminated");
+    sources.write(
+        "missing.v",
+        concat!(
+            "`default_nettype none\n",
+            "`timescale 10ns/1ps\n",
+            "module m;\n",
+            "  `resetall\n",
+            "primitive inv(o, i); output o; input i;\n",
+            "  table 0 : 1; 1 : 0; endtable\n",
+            "endprimitive\n",
+            "module top; assign x = 1; endmodule\n",
+        ),
+    );
+    let run = sources.iapyx(&["--verilog", "missing.v"]);
+    assert_eq!(run.status, REJECTED);
+    let mut lines = run.lines();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "missing.v:4:3: error: `resetall` is not allowed inside the module `m`",
+            "missing.v:5:1: error: expected `endmodule`, found `primitive`",
+            "missing.v:8:20: error: `x` is not declared, and `default_nettype none` forbids an implicit net",
+        ],
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn resetall_placement_uses_the_declarations_in_each_expansion() {
+    let sources = Sources::new("resetall-macro");
+    sources.write(
+        "top.sv",
+        concat!(
+            "`define CLEAR `resetall\n",
+            "`default_nettype none\n",
+            "module top; endmodule\n",
+            "`CLEAR\n",
+            ": top\n",
+            "`CLEAR\n",
+            "module later; assign x = 1; endmodule\n",
+        ),
+    );
+    let run = sources.iapyx(&["top.sv"]);
+    assert_eq!(run.status, REJECTED);
+    assert_eq!(
+        run.lines(),
+        [
+            "top.sv:1:15: error: `resetall` is not allowed inside the module `top`",
+            "top.sv:4:1: note: in this expansion of macro `CLEAR`",
+            "top.sv:1:9: note: macro `CLEAR` defined here",
+        ]
+    );
+}
+
+/// A keyword count would mistake this Verilog net for a second element.
+#[test]
+fn a_net_named_interface_does_not_block_a_verilog_resetall() {
+    let sources = Sources::new("resetall-verilog");
+    sources.write(
+        "top.v",
+        concat!(
+            "`default_nettype none\n",
+            "module a; wire interface; endmodule\n",
+            "`resetall\n",
+            "module top; assign x = 1; endmodule\n",
+        ),
+    );
+    let run = sources.iapyx(&["--verilog", "top.v"]);
+    assert_eq!((run.status, run.stderr.as_str()), (ACCEPTED, ""));
 }
 
 #[test]

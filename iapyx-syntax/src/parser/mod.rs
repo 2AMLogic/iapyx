@@ -366,13 +366,7 @@ impl<'s> Parser<'s> {
 
     /// Emits the trivia before the current token, then the token.
     fn bump(&mut self) {
-        let raw = self.raw();
-        while self.pos < raw {
-            let token = self.tokens[self.pos];
-            self.events
-                .push(Event::Token(token.kind, TextSize::of(token.range.len())));
-            self.pos += 1;
-        }
+        self.flush_trivia();
         let token = self.tokens[self.pos];
         if token.kind == EOF {
             return;
@@ -384,8 +378,13 @@ impl<'s> Parser<'s> {
 
     /// Emits the trivia before the current token and leaves the token.
     fn flush_trivia(&mut self) {
-        let raw = self.raw();
-        while self.pos < raw {
+        self.emit_trivia(self.raw());
+    }
+
+    /// Emits the trivia before the token at `end`, an index no later than
+    /// that of the current token.
+    fn emit_trivia(&mut self, end: usize) {
+        while self.pos < end {
             let token = self.tokens[self.pos];
             self.events
                 .push(Event::Token(token.kind, TextSize::of(token.range.len())));
@@ -1060,8 +1059,25 @@ impl<'s> Parser<'s> {
             self.body_item(kind);
         }
         self.body_ends.truncate(outer);
-        self.expect(end);
+        self.expect_closing_keyword(end);
         self.complete_definition(mark);
+    }
+
+    /// Reads the keyword that closes a design element. When it is missing,
+    /// the element is still open at the directives before the current token,
+    /// so its node takes them, up to the last one. A directive that has to
+    /// stand outside design elements (IEEE 1800 §22.3, §22.8) is then found
+    /// inside the element.
+    fn expect_closing_keyword(&mut self, end: SyntaxKind) {
+        if self.expect(end) {
+            return;
+        }
+        let next = self.raw();
+        let directives = self.tokens[self.pos..next]
+            .iter()
+            .rposition(|token| token.kind == DIRECTIVE)
+            .map_or(0, |last| last + 1);
+        self.emit_trivia(self.pos + directives);
     }
 
     /// A definition ends at its closing keyword or optional label. Keep a
@@ -3532,7 +3548,7 @@ impl<'s> Parser<'s> {
         }
         self.udp_table();
         self.complete(body);
-        self.expect(KW_endprimitive);
+        self.expect_closing_keyword(KW_endprimitive);
         self.complete_definition(mark);
     }
 
@@ -3683,7 +3699,7 @@ impl<'s> Parser<'s> {
             }
             self.recover_stuck(before);
         }
-        self.expect(KW_endconfig);
+        self.expect_closing_keyword(KW_endconfig);
         self.complete_definition(mark);
     }
 

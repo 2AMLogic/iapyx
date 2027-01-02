@@ -901,7 +901,13 @@ impl Elaborator<'_> {
         let definition = &self.hierarchy.definitions[index];
         let node = &definition.node;
         let module = ModuleDecl::from_syntax(node.clone());
-        if node.kind() == INTERFACE_DECL {
+        if definition.is_nested_program() {
+            self.unsupported(
+                Section::Programs,
+                self.word_loc(node),
+                &format!("the nested program `{}`", definition.name),
+            );
+        } else if node.kind() == INTERFACE_DECL {
             self.unsupported(
                 Section::Interfaces,
                 self.loc(node),
@@ -1516,6 +1522,11 @@ impl Elaborator<'_> {
                     ),
                     _ => (Vec::new(), None),
                 };
+                // The connection can declare nets in the parent even
+                // though nested programs have no design instance (§24.3).
+                if definition.is_nested_program() {
+                    return;
+                }
                 let instance = self.builder.add_instance(Instance {
                     def,
                     name: scope.name.clone(),
@@ -2501,8 +2512,8 @@ impl Elaborator<'_> {
                 self.unsupported(Section::Macros, loc, "a text macro left unexpanded")
             }
             Item::ExternHeader(_) | Item::Error(_) => {}
-            // Their instances are among the children of the plan.
-            Item::Module(_) | Item::Interface(_) => {}
+            // Their instance sites are among the children of the plan.
+            Item::Module(_) | Item::Interface(_) | Item::Program(_) => {}
             // The plan read the type a typedef names, in each instance.
             Item::Typedef(decl) if plan::param::reads_typedef(&decl) => {}
             _ => self.unread_item(item, loc),

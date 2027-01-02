@@ -23,6 +23,7 @@ use iapyx::design::{
     DefKind, InstanceId, ObjKind, ProcessKind, ScopeId, SourceUnit, SubroutineId, SubroutineKind,
 };
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
+use iapyx_preproc::{preprocess_for_elaboration, FsLoader, Options};
 use iapyx_syntax::Language;
 
 fn main() {
@@ -41,7 +42,7 @@ fn main() {
         exit(2);
     }
     let files: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-    let preprocessed = iapyx_preproc::preprocess(&files, &iapyx_preproc::Options::default());
+    let preprocessed = preprocess_for_elaboration(&FsLoader, &files, &Options::default());
     let mut status = i32::from(preprocessed.has_errors());
     for diagnostic in &preprocessed.diagnostics {
         println!("{diagnostic}");

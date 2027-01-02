@@ -473,6 +473,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_default_nettype_inside_a_module_is_reported_and_changes_nothing`
 - `tests/elaboration.rs::a_default_nettype_inside_an_element_without_a_name_is_reported`
 - `tests/elaboration.rs::a_default_nettype_inside_a_primitive_is_reported_in_systemverilog_alone`
+- `tests/elaboration.rs::a_misplaced_resetall_preserves_the_net_type_and_time_scale`
+- `tests/elaboration.rs::a_resetall_in_an_unterminated_module_preserves_both_defaults`
 - `tests/elaboration.rs::the_plan_and_connection_use_the_directives_of_their_compilation_unit`
 - `tests/elaboration.rs::an_operand_of_a_connection_or_of_a_driven_concatenation_declares_an_implicit_net`
 - `tests/elaboration.rs::a_streaming_target_declares_implicit_nets_for_reads_and_type_queries`
@@ -526,6 +528,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_hierarchical_replication_searches_upward_for_the_whole_path`
 - `tests/elaboration.rs::a_hierarchical_replication_stops_at_a_nested_instance`
 - `tests/elaboration.rs::a_connection_of_a_nested_instance_declares_a_hierarchical_count`
+- `tests/elaboration.rs::a_nested_string_count_follows_the_declaring_instance`
 - `tests/elaboration.rs::a_hierarchical_string_replication_can_itself_supply_a_count`
 - `tests/elaboration.rs::a_defparam_that_changes_the_repeated_type_decides_the_count_of_a_hierarchical_replication`
 - `tests/elaboration.rs::a_driven_part_select_cannot_use_an_implicit_net_as_a_bound_or_width`
@@ -1708,6 +1711,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::timeunit_and_timeprecision_override_the_directive`
 - `tests/elaboration.rs::a_timeunit_declaration_reads_an_underscore_in_its_number`
 - `tests/elaboration.rs::combined_time_declarations_and_resetall_restore_the_right_defaults`
+- `tests/elaboration.rs::a_misplaced_resetall_preserves_the_net_type_and_time_scale`
+- `tests/elaboration.rs::a_resetall_in_an_unterminated_module_preserves_both_defaults`
 - `tests/typing_sv.rs::a_flat_scope_and_elaboration_read_one_scale_of_time`
 - `tests/typing_differential.rs::a_timeunit_after_a_timeprecision_keeps_the_precision_like_the_references`
 - `tests/elaboration_differential.rs::the_references_part_on_a_timeunit_declaration`
@@ -1739,12 +1744,19 @@ table, under a heading that names the row: `What is not elaborated` and
 
 **What is not elaborated**
 
-- A program definition and its instance scopes are retained.
-- Program scheduling is reported as a gap.
+- Elaboration retains a file-level program definition and its instance scopes. It reports program scheduling as unsupported.
+- For a program declared inside a module or interface (IEEE 1800 §24.3), elaboration reports the program once by name at the `program` keyword under `programs`. It checks where `specparam` declarations and `specify` blocks appear, even in an unused body. The plan records implicit and explicit instance sites for name lookup and connections. These instances do not appear in the elaborated design.
+- An instantiation selects the local program before a file-level definition of the same name. Name resolution can follow a path such as `p.v` through the implicit instance. Elaboration stops at a local program instance, implicit or explicit, even if an enclosing instance has the same name. It reports the reference as unsupported under `names`.
 
 **Tests**
 
 - `tests/elaboration_coverage.rs::programs`
+- `tests/elaboration.rs::a_nested_program_is_reported_once_even_in_an_unreached_body`
+- `tests/elaboration.rs::only_an_instance_of_a_nested_program_can_start_a_hierarchical_path`
+- `tests/elaboration.rs::a_nested_program_instance_hides_an_enclosing_instance_of_the_same_name`
+- `tests/elaboration.rs::a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement`
+- `tests/elaboration.rs::a_specify_block_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement`
+- `tests/cli.rs::nested_declarations_parse_and_modules_elaborate`
 
 ### Classes
 

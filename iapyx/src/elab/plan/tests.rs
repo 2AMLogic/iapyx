@@ -6,7 +6,7 @@
 //! `tests/elaboration_differential.rs` runs the references themselves.
 
 use super::{build as elaborate, Origin, Plan, ScopeKind, SourceFile, Value};
-use crate::design::Found;
+use crate::design::{Code, Found};
 use crate::typing::data_type::Range;
 use iapyx_syntax::{parse_systemverilog, Language};
 
@@ -1594,8 +1594,11 @@ fn a_defparam_distinguishes_instances_from_nested_declarations() {
         "  module local_leaf #(parameter P = 1); endmodule\n",
         "  module with_ports(input a); parameter P = 1; endmodule\n",
         "  interface bus; parameter P = 1; endinterface\n",
+        "  program p #(parameter P = 1); endprogram\n",
+        "  program q #(parameter P = 1); endprogram q i();\n",
         "  if (1) begin : g bus b(); end\n",
         "  defparam u.P = 2, top.v.P = 2, g.b.P = 2;\n",
+        "  defparam p.P = 2, i.P = 2, q.P = 2;\n",
         "  defparam local_leaf.P = 2, with_ports.P = 2, bus.P = 2;\n",
         "endmodule\n",
     ));
@@ -1603,13 +1606,37 @@ fn a_defparam_distinguishes_instances_from_nested_declarations() {
     for path in ["top.u", "top.v", "top.g.b"] {
         assert_eq!(decimal(&plan, path, "P"), "2");
     }
-    for name in ["local_leaf", "with_ports", "bus"] {
+    assert_eq!(
+        rendered
+            .matches("a defparam through an instance of a nested declaration")
+            .count(),
+        2,
+        "{rendered}"
+    );
+    for name in ["local_leaf", "with_ports", "bus", "q"] {
         assert!(
             rendered.contains(&format!("no instance named `{name}.P`")),
             "{rendered}"
         );
     }
-    assert_eq!(plan.diagnostics.len(), 3, "{rendered}");
+    assert_eq!(plan.diagnostics.len(), 6, "{rendered}");
+}
+
+#[test]
+fn a_defparam_stops_at_a_nested_program_even_after_an_incomplete_upward_match() {
+    // The instance named receiver has no p. The root of that name does.
+    let plan = design(
+        "module receiver; program p; parameter P=1; endprogram endmodule
+         module writer; defparam receiver.p.P=7; endmodule
+         module top; writer receiver(); endmodule",
+    );
+    let rendered = plan.render_diagnostics();
+    assert_eq!(plan.diagnostics.len(), 1, "{rendered}");
+    assert_eq!(plan.diagnostics[0].code, Code::Unsupported, "{rendered}");
+    assert!(
+        rendered.contains("a defparam through an instance of a nested declaration"),
+        "{rendered}"
+    );
 }
 
 #[test]

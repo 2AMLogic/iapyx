@@ -65,8 +65,8 @@ pub(super) fn named_block(bodies: &[SyntaxNode], key: &str) -> Option<Vec<Syntax
 }
 
 impl super::Scope {
-    /// An instance name is reserved even before its array bounds can be
-    /// read. A path through it cannot fall through to an enclosing scope.
+    /// An explicit instance reserves its name before its array bounds
+    /// can be read. A path through it cannot fall through to an outer scope.
     pub(in crate::elab) fn declares_instance(&self, key: &str) -> bool {
         self.items.iter().any(|item| match item {
             GenerateKind::Item(Item::Instantiation(inst)) => inst
@@ -118,7 +118,9 @@ impl super::Scope {
                         .child_nodes(DECL_ITEM)
                         .filter_map(|decl| decl.child_node(NAME))
                         .find(named),
-                    Item::Module(_) | Item::Interface(_) => nested_label(item).filter(named),
+                    Item::Module(_) | Item::Interface(_) | Item::Program(_) => {
+                        nested_label(item).filter(named)
+                    }
                     Item::Process(_) => None,
                     _ => item.syntax().child_node(NAME).filter(named),
                 };

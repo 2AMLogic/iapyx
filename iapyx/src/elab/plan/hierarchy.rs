@@ -212,6 +212,15 @@ impl Defparam {
             loc(self.file, self.node.text_range())
         }
     }
+
+    fn through_nested_program(&self, position: usize) -> Diagnostic {
+        Diagnostic::error(
+            Code::Unsupported,
+            self.name_loc(position),
+            "not supported yet: a defparam through an instance of a nested declaration".to_owned(),
+        )
+        .in_section(Section::Parameters)
+    }
 }
 
 /// One instantiation to elaborate: a root, or an instance of a definition.
@@ -336,7 +345,7 @@ fn visit_instantiations<'a>(items: impl Iterator<Item = &'a Item>, mut visit: im
                     }
                 }
             }
-            MODULE_DECL | INTERFACE_DECL => {
+            MODULE_DECL | INTERFACE_DECL | PROGRAM_DECL => {
                 hidden.push(
                     node.child_nodes(MODULE_ITEM)
                         .filter_map(|item| nested_name(&Item::from_node(item)))
@@ -349,7 +358,7 @@ fn visit_instantiations<'a>(items: impl Iterator<Item = &'a Item>, mut visit: im
     }
 }
 
-/// The identifier key of a nested declaration (IEEE 1800 §23.4, §25.3).
+/// The identifier key of a nested declaration (IEEE 1800 §23.4, §24.3, §25.3).
 fn nested_name(item: &Item) -> Option<String> {
     super::nested_label(item).map(|label| super::simple_name(label.text()))
 }
@@ -1478,6 +1487,9 @@ impl Builder {
             self.roots.push(id);
         }
         self.scopes[id].definition = Some(definition);
+        if module.is_nested_program() {
+            return;
+        }
         self.scopes[id].params = design.definitions[definition]
             .params
             .iter()
@@ -2506,7 +2518,7 @@ impl Builder {
     }
 
     /// Resolve a target in the lexical chain before trying the global
-    /// namespace (§3.13, §23.4, §25.3). Connections use the same header.
+    /// namespace (§3.13, §23.4, §24.3, §25.3). Connections use the same header.
     fn target(
         &self,
         design: &Plan,
@@ -3133,7 +3145,7 @@ impl Builder {
         let Some(first) = parents.get(usize::from(defparam.from_root)) else {
             return Ok(defparam.scope);
         };
-        let descend = |head| self.descend_defparam(defparam, parents, head);
+        let descend = |head| self.descend_defparam(design, defparam, parents, head);
         let name = crate::typing::scope::identifier_key(&first.identifier);
         let mut external = None;
         let mut nearest_error = None;
@@ -3157,8 +3169,11 @@ impl Builder {
                     if instance_name
                         && !matches!(self.scopes[child].scope.kind, ScopeKind::Instance { .. })
                     {
-                        if let Ok(target) = descend(Some(id)) {
-                            return Ok(target);
+                        match descend(Some(id)) {
+                            Err(error) if error.code != Code::Unsupported => {
+                                nearest_error.get_or_insert(error);
+                            }
+                            result => return result,
                         }
                     }
                     child
@@ -3173,12 +3188,10 @@ impl Builder {
                     }
                     id
                 }
-                PathStart::Root => {
-                    if let Some(root) = self.top_named(first) {
-                        return descend(Some(root)).map_err(|error| nearest_error.unwrap_or(error));
-                    }
-                    break;
-                }
+                PathStart::Root => match self.top_named(first) {
+                    Some(root) => root,
+                    None => break,
+                },
             };
             if self.scopes[candidate].scope.is_unnamed_generate() {
                 external.get_or_insert(candidate);
@@ -3186,7 +3199,9 @@ impl Builder {
             }
             match descend(Some(candidate)) {
                 Ok(target) => return Ok(target),
-                Err(error) if local => return Err(error),
+                // Reaching a nested program is a match, even when an
+                // earlier upward candidate had an incomplete path.
+                Err(error) if local || error.code == Code::Unsupported => return Err(error),
                 Err(error) => {
                     nearest_error.get_or_insert(error);
                 }
@@ -3199,6 +3214,7 @@ impl Builder {
 
     fn descend_defparam(
         &self,
+        design: &Plan,
         defparam: &Defparam,
         parents: &[ScopeSegment],
         head: Option<ScopeId>,
@@ -3231,6 +3247,12 @@ impl Builder {
                     message,
                 ));
             };
+            if self.scopes[id]
+                .definition
+                .is_some_and(|d| design.definitions[d].is_nested_program())
+            {
+                return Err(defparam.through_nested_program(position));
+            }
             if self.scopes[id].scope.is_unnamed_generate() {
                 return Err(Diagnostic::error(
                     Code::Parameter,

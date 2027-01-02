@@ -127,6 +127,12 @@ of each directive passed through with a syntax error. Later stages can
 match a diagnostic to one expansion even when several expansions point
 back to the same macro definition.
 
+Standalone preprocessing checks `` `resetall `` placement by counting the
+keywords that open and close design elements. [`preprocess_for_elaboration`]
+leaves that check to the caller. Elaboration uses the parsed declarations
+and the file's language to report each misplaced reset once, including one
+between a closing keyword and its label (IEEE 1800-2017 §22.3, §A.1.2).
+
 ## Command line
 
 ```sh
@@ -230,9 +236,9 @@ after a directive on the same line and on the next line.
   and the `` `ifdef `` left open, both at the end of the file; this crate
   reports the comment where it starts, as for a directive line, and the
   missing `` `endif `` as a warning.
-- Icarus Verilog does not read `` `` `` as a paste outside its own narrow
-  cases (`` `W``_x `` becomes `` 8"" ``) and does not accept `` `include
-  <file> ``; Verilator and this crate do.
+- Icarus Verilog does not read ``` `` ``` as a paste outside its own narrow
+  cases (``` `W``_x ``` becomes `` 8"" ``) and does not accept
+  `` `include <file> ``. Verilator and this crate do.
 - Two macros that expand to each other stop one step apart in both
   references (`` `A `` gives `B` when `` `define A B `` and `` `define B A ``);
   this crate leaves the name the recursion comes back to, as it does for a

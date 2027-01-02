@@ -312,6 +312,47 @@ fn every_keyword_of_annex_b_is_a_keyword_and_no_other_word_is() {
     }
 }
 
+/// A design element without its closing keyword is still open at the
+/// directives before the token that ends it; a closed one is not.
+#[test]
+fn an_unterminated_design_element_holds_the_directives_before_its_end() {
+    for (open, close, kind) in [
+        ("module m;", "endmodule", MODULE_DECL),
+        ("interface i;", "endinterface", INTERFACE_DECL),
+        ("program p;", "endprogram", PROGRAM_DECL),
+        ("package pk;", "endpackage", PACKAGE_DECL),
+        ("checker c;", "endchecker", CHECKER_DECL),
+        (
+            "primitive u(output o, input i); table 0 : 1; endtable",
+            "endprimitive",
+            UDP_DECL,
+        ),
+        ("config c; design top;", "endconfig", CONFIG_DECL),
+    ] {
+        for next in ["", "package after; endpackage\n"] {
+            // A configuration reads on to its `endconfig` or the end of the file.
+            if kind == CONFIG_DECL && !next.is_empty() {
+                continue;
+            }
+            let element = |close: &str| {
+                let text =
+                    format!("{open}{close}\n`timescale 1ns/1ps\n// a\n`resetall\n// b\n{next}");
+                let parse = Language::SystemVerilog.parse(&text);
+                assert_eq!(parse.syntax().text(), text);
+                let node = parse
+                    .syntax()
+                    .descendants()
+                    .find(|node| node.kind() == kind);
+                (node.unwrap().text().to_string(), parse.diagnostics().len())
+            };
+            let held = format!("{open}\n`timescale 1ns/1ps\n// a\n`resetall");
+            assert_eq!(element(""), (held, 1), "{open}");
+            let closed = format!(" {close}");
+            assert_eq!(element(&closed), (format!("{open}{closed}"), 0), "{open}");
+        }
+    }
+}
+
 #[test]
 fn comments_strings_and_directives_are_trivia() {
     assert_eq!(

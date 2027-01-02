@@ -866,7 +866,7 @@ impl Builder {
             }
         }
         // Use the growing element table as a work list. Each body declares
-        // its nested modules and interfaces without recursing into them.
+        // its nested modules, interfaces and programs without recursion.
         // Nested classes and checkers are built at their declarations.
         let mut next = collected;
         while next < builder.elements.len() {
@@ -1902,8 +1902,8 @@ impl Builder {
                 form: BindForm::Unread,
                 placed: Vec::new(),
             }),
-            Item::Module(_) | Item::Interface(_) => {
-                self.declare_nested_element(scope, file, item.syntax().clone());
+            Item::Module(_) | Item::Interface(_) | Item::Program(_) => {
+                self.declare_nested_element(scope, file, &item);
             }
             Item::Assign(_)
             | Item::Defparam(_)
@@ -1916,32 +1916,29 @@ impl Builder {
         }
     }
 
-    /// A module or an interface declared in a body (IEEE 1800 §23.4, §25.3;
+    /// A module, interface or program declared in a body (IEEE 1800 §23.4, §24.3, §25.3;
     /// §A.1.4, §A.1.6). Its name is one of the names of that body and not
     /// of the definitions name space (§3.13 a, e), so two bodies each
     /// declare their own. Its own body is a scope inside the one that
     /// declares it: a name declared there is visible in it unless a local
     /// name hides it (§23.4).
-    fn declare_nested_element(&mut self, scope: ScopeId, file: FileId, node: SyntaxNode) {
-        let (kind, name) = match node.kind() {
-            INTERFACE_DECL => {
-                let interface = ast::InterfaceDecl::from_syntax(node.clone());
-                (ElementKind::Interface, interface.name().map(str::to_owned))
-            }
-            _ => {
-                let module = ast::ModuleDecl::from_syntax(node.clone());
+    fn declare_nested_element(&mut self, scope: ScopeId, file: FileId, item: &Item) {
+        let (kind, name) = match item {
+            Item::Interface(interface) => (ElementKind::Interface, interface.name()),
+            Item::Program(program) => (ElementKind::Program, program.name()),
+            Item::Module(module) => {
                 let kind = if module.keyword() == Some("macromodule") {
                     ElementKind::Macromodule
                 } else {
                     ElementKind::Module
                 };
-                (kind, module.name().map(str::to_owned))
+                (kind, module.name())
             }
+            _ => unreachable!("a nested declaration"),
         };
-        let Some(name) = name else {
-            return;
-        };
-        self.new_element(kind, &name, scope, node, file);
+        if let Some(name) = name {
+            self.new_element(kind, name, scope, item.syntax().clone(), file);
+        }
     }
 
     /// Whether a module, an interface or a program is declared in the body

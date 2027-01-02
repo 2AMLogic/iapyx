@@ -164,8 +164,24 @@ pub fn preprocess(files: &[PathBuf], options: &Options) -> Preprocessed {
 
 /// Preprocesses files through a loader.
 pub fn preprocess_with(loader: &dyn Loader, files: &[PathBuf], options: &Options) -> Preprocessed {
+    run(Engine::new(loader, options), files)
+}
+
+/// Like [`preprocess_with`], for a caller that checks `` `resetall `` placement
+/// on the parsed declarations. Only the syntax tree knows their full extent
+/// and whether the file uses the Verilog-2005 or SystemVerilog rules.
+pub fn preprocess_for_elaboration(
+    loader: &dyn Loader,
+    files: &[PathBuf],
+    options: &Options,
+) -> Preprocessed {
     let mut engine = Engine::new(loader, options);
-    for (name, value) in &options.defines {
+    engine.defer_resetall_placement = true;
+    run(engine, files)
+}
+
+fn run(mut engine: Engine<'_>, files: &[PathBuf]) -> Preprocessed {
+    for (name, value) in &engine.options.defines {
         engine.predefine(name, value);
     }
     for file in files {
@@ -240,6 +256,7 @@ struct Engine<'a> {
     squash: bool,
     /// How many design elements are open around the text being read.
     design_depth: u32,
+    defer_resetall_placement: bool,
     last_word: String,
     /// Whether the text being read continues an escaped identifier (IEEE
     /// 1800-2023 §5.6.1), which runs to the next white space: no keyword is
@@ -271,6 +288,7 @@ impl<'a> Engine<'a> {
             },
             squash: false,
             design_depth: 0,
+            defer_resetall_placement: false,
             last_word: String::new(),
             escaped: false,
             diags: Diagnostics::new(),
@@ -1669,7 +1687,7 @@ impl<'a> Engine<'a> {
                 Self::to_line_end(cursor);
             }
         }
-        if name == "resetall" && self.design_depth > 0 {
+        if name == "resetall" && !self.defer_resetall_placement && self.design_depth > 0 {
             self.error(origin, "`resetall` is not allowed inside a design element");
         }
         // Keep trailing trivia up to the next token. A comment that crosses

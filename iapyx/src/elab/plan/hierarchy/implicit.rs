@@ -335,7 +335,7 @@ impl Context<'_> {
             let local = matches!(start, PathStart::Local(_));
             let mut target = match start {
                 PathStart::Local(id) | PathStart::Enclosing(id) => {
-                    match ValueScope::planned(id).child(builder, first) {
+                    match ValueScope::planned(id).child(self, first) {
                         Child::Found(child) => child,
                         Child::Missing => continue,
                         Child::Invalid if !local => continue,
@@ -360,7 +360,7 @@ impl Context<'_> {
                 if target.declares(self, identifier_key(&segment.identifier)) {
                     return None;
                 }
-                target = match target.child(builder, segment) {
+                target = match target.child(self, segment) {
                     Child::Found(child) => child,
                     Child::Missing | Child::Invalid if !local => continue 'search,
                     _ => return None,
@@ -371,7 +371,7 @@ impl Context<'_> {
             }
             if local
                 || !matches!(
-                    target.child(builder, &ScopeSegment::new(key, [])),
+                    target.child(self, &ScopeSegment::new(key, [])),
                     Child::Missing
                 )
             {
@@ -394,7 +394,7 @@ enum Child {
     Missing,
     /// A named array without the requested element, or an unnamed generate.
     Invalid,
-    /// A generate control or an instance bound is not known.
+    /// A generate control, an instance bound or a program body is not known.
     Pending,
 }
 
@@ -406,7 +406,8 @@ impl ValueScope {
         }
     }
 
-    fn child(&self, builder: &Builder, segment: &ScopeSegment) -> Child {
+    fn child(&self, cx: &Context<'_>, segment: &ScopeSegment) -> Child {
+        let builder = &*cx.builder;
         let scope = &builder.scopes[self.id].scope;
         let key = identifier_key(&segment.identifier);
         let bodies = if let Some(block) = self.blocks.last() {
@@ -416,6 +417,12 @@ impl ValueScope {
                 return Child::Pending;
             }
             if let Some(child) = builder.children_named(self.id, segment) {
+                if builder.scopes[child]
+                    .definition
+                    .is_some_and(|id| cx.design.definitions[id].is_nested_program())
+                {
+                    return Child::Pending;
+                }
                 return if builder.scopes[child].scope.is_unnamed_generate() {
                     Child::Invalid
                 } else {
@@ -431,10 +438,10 @@ impl ValueScope {
             }
             // A local definition without an implicit child still hides a
             // same-named instance outside this scope (§23.4).
-            if scope.items.iter().any(|item| {
-                matches!(item, GenerateKind::Item(item)
-                    if super::nested_name(item).as_deref() == Some(key))
-            }) {
+            if builder.scopes[self.id]
+                .definition
+                .is_some_and(|id| cx.design.definitions[id].nested.contains_key(key))
+            {
                 return Child::Invalid;
             }
             if scope.declares_instance(key) {

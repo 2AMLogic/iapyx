@@ -103,9 +103,9 @@ impl Builder {
             })
             .chain(self.elements_a_bind_instantiates())
             .collect();
-        self.instantiate_nested_modules(&instantiated);
-        // A module or an interface declared in a body is no top-level
-        // instance: its instances are in the instances of that body (§23.4).
+        self.instantiate_implicit_children(&instantiated);
+        // Nested declarations have instances only inside the enclosing
+        // body (IEEE 1800 §23.4, §24.3, §25.3).
         let roots: Vec<_> = (0..self.elements.len())
             .filter(|id| {
                 self.elements[*id].kind.is_instantiated()
@@ -153,12 +153,12 @@ impl Builder {
         self.read_bound_instances();
     }
 
-    /// A portless nested module with no explicit instantiation anywhere
-    /// always denotes its implicit instance (§23.4), even in bodies the
+    /// A portless nested module or program with no explicit instantiation
+    /// always denotes its implicit instance (§23.4, §24.3), even in bodies the
     /// plan does not elaborate. An explicit use can be inside an unused
     /// sibling or an inactive generate branch. Leave those declarations
     /// for the plan to decide per parent in `instantiate`.
-    fn instantiate_nested_modules(&mut self, instantiated: &BTreeSet<ElementId>) {
+    fn instantiate_implicit_children(&mut self, instantiated: &BTreeSet<ElementId>) {
         for symbol in 0..self.symbols.len() {
             if let Some(element) = self.implicit_candidate(symbol) {
                 if !instantiated.contains(&element) {
@@ -176,8 +176,10 @@ impl Builder {
             return None;
         };
         let element = &self.elements[id];
-        (matches!(element.kind, ElementKind::Module | ElementKind::Macromodule)
-            && self.is_nested(id)
+        (matches!(
+            element.kind,
+            ElementKind::Module | ElementKind::Macromodule | ElementKind::Program
+        ) && self.is_nested(id)
             && element.port_order.is_empty())
         .then_some(id)
     }

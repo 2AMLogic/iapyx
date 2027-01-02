@@ -1876,7 +1876,7 @@ impl<'s> Parser<'s> {
             }
             self.recover_stuck(before);
         }
-        self.expect(KW_endchecker);
+        self.expect_closing_keyword(KW_endchecker);
         self.end_label();
         self.leave_nest();
         self.complete(mark);
