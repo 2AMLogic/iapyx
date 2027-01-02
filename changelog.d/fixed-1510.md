@@ -13,6 +13,12 @@
   is an error wherever the loop stands. It was accepted in a constant
   function, where the variable started at the default of its type, and in a
   generate branch that is not taken.
-- A file with many selects or dimensions that nothing closes is read in
-  time linear in its length: looking past the brackets started over at
-  each token.
+- A struct, a union or an enum without its braces is an error except as the
+  forward declaration `typedef struct name;` (IEEE 1800-2017 §6.18, Annex
+  A.2.2.1), and so are empty braces, a comma after the last name of an
+  enum, and `packed` or `tagged` out of its place. The parser accepted them, and a struct without members was a
+  type of no bits.
+- A file with many selects, dimensions or parameter values that nothing
+  closes, or that are closed far from where they open, and one with a long
+  scoped name are read in less time: looking past them started over at each
+  token.

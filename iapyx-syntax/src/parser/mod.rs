@@ -68,7 +68,7 @@ pub fn parse_in(source: &str, language: Language) -> Parse {
     let lines = LineIndex::new(source);
     let mut parser = Parser {
         source,
-        unclosed_brackets: unclosed_brackets(&tokens),
+        groups: token_groups(&tokens),
         tokens,
         pos: 0,
         language,
@@ -103,30 +103,44 @@ pub fn parse_in(source: &str, language: Language) -> Parse {
     }
 }
 
-/// The index in `tokens` of each `[` that no `]` closes, in order.
-fn unclosed_brackets(tokens: &[RawToken]) -> Vec<usize> {
-    let mut open = Vec::new();
+/// Each `(` and `[` of `tokens` in order, with the index of the token after
+/// the group it opens. A `(` that no `)` closes opens a group up to the
+/// `EOF`; a `[` that no `]` closes opens none, and its group ends at itself.
+/// Parentheses and brackets are paired apart, each without regard to the
+/// other, so a lookahead past one kind is not misled by an error in the other.
+fn token_groups(tokens: &[RawToken]) -> Vec<(usize, usize)> {
+    let mut groups = Vec::new();
+    let (mut parens, mut brackets) = (Vec::new(), Vec::new());
     for (index, token) in tokens.iter().enumerate() {
-        match token.kind {
-            LBRACKET => open.push(index),
-            RBRACKET => {
-                open.pop();
+        let closed = match token.kind {
+            LPAREN => {
+                parens.push(groups.len());
+                groups.push((index, tokens.len() - 1));
+                None
             }
-            _ => {}
+            LBRACKET => {
+                brackets.push(groups.len());
+                groups.push((index, index));
+                None
+            }
+            RPAREN => parens.pop(),
+            RBRACKET => brackets.pop(),
+            _ => None,
+        };
+        if let Some(group) = closed {
+            groups[group].1 = index + 1;
         }
     }
-    open
+    groups
 }
 
 struct Parser<'s> {
     source: &'s str,
     /// Every token, trivia included, ending with a zero-length `EOF`.
     tokens: Vec<RawToken>,
-    /// The `[` tokens that nothing closes, as indexes into `tokens` in
-    /// order. A lookahead past brackets stops at one of them, where it
-    /// would otherwise walk to the end of the file, once for each target of
-    /// a list that leaves its selects open.
-    unclosed_brackets: Vec<usize>,
+    /// The groups `token_groups` finds, so that a lookahead steps over one
+    /// without walking its tokens.
+    groups: Vec<(usize, usize)>,
     /// The index into `tokens` of the next token, which may be trivia.
     pos: usize,
     /// The language the text is read as.
@@ -247,11 +261,7 @@ impl<'s> Parser<'s> {
     /// cannot tell, since opening a node emits the white space before a
     /// token and moves it.
     fn raw(&self) -> usize {
-        let mut index = self.pos;
-        while self.tokens[index].kind.is_trivia() {
-            index += 1;
-        }
-        index
+        self.skip_trivia(self.pos)
     }
 
     fn kind(&self) -> SyntaxKind {
@@ -260,17 +270,65 @@ impl<'s> Parser<'s> {
 
     /// The kind of the `n`-th non-trivia token ahead.
     fn nth(&self, n: usize) -> SyntaxKind {
-        let mut index = self.raw();
-        for _ in 0..n {
-            if self.tokens[index].kind == EOF {
+        self.tokens[self.ahead(n)].kind
+    }
+
+    /// The index of the `n`-th non-trivia token ahead, or that of the `EOF`
+    /// when the text ends before it. `nth` walks from the current token each
+    /// time, so a lookahead of unbounded length keeps an index instead and
+    /// moves it with `after`, `after_parens` and `after_brackets`.
+    fn ahead(&self, n: usize) -> usize {
+        (0..n).fold(self.raw(), |index, _| self.after(index))
+    }
+
+    /// The index of the non-trivia token after the one at `index`; the `EOF`
+    /// has none after it and stays.
+    fn after(&self, index: usize) -> usize {
+        if self.tokens[index].kind == EOF {
+            return index;
+        }
+        self.skip_trivia(index + 1)
+    }
+
+    /// The index of the first non-trivia token at or after `index`.
+    fn skip_trivia(&self, mut index: usize) -> usize {
+        while self.tokens[index].kind.is_trivia() {
+            index += 1;
+        }
+        index
+    }
+
+    /// The index of the token after the `( ... )` or `[ ... ]` that opens at
+    /// `index`, or `index` itself for a `[` that nothing closes.
+    fn after_group(&self, index: usize) -> usize {
+        match self.groups.binary_search_by_key(&index, |group| group.0) {
+            Ok(group) => self.skip_trivia(self.groups[group].1),
+            Err(_) => index,
+        }
+    }
+
+    /// The index of the token after the `( ... )` that starts at `index`, or
+    /// `index` itself when none does.
+    fn after_parens(&self, index: usize) -> usize {
+        if self.tokens[index].kind == LPAREN {
+            self.after_group(index)
+        } else {
+            index
+        }
+    }
+
+    /// The index of the token after the `[ ... ]` groups that start at
+    /// `index`, or `index` itself when none does. A `[` that nothing closes
+    /// starts no group, so the index is that of the `[`.
+    fn after_brackets(&self, mut index: usize) -> usize {
+        while self.tokens[index].kind == LBRACKET {
+            let after = self.after_group(index);
+            if after == index {
                 break;
             }
-            index += 1;
-            while self.tokens[index].kind.is_trivia() {
-                index += 1;
-            }
+            index = after;
         }
-        self.tokens[index].kind
+        index
     }
 
     /// Whether the text is read as IEEE 1800.
@@ -936,7 +994,7 @@ impl<'s> Parser<'s> {
             end += 1;
         }
         // An unterminated attribute instance runs to the end.
-        (end < last).then(|| self.index_after(end + 1))
+        (end < last).then(|| self.after(end + 1))
     }
 
     /// `attribute_instance* module_keyword [name] [#(params)] [(ports)] ;`
@@ -1042,7 +1100,7 @@ impl<'s> Parser<'s> {
         if self.tokens[start].kind != KW_extern {
             return None;
         }
-        let keyword = self.index_after_attributes_from(self.index_after(start));
+        let keyword = self.index_after_attributes_from(self.after(start));
         let kind = match self.tokens[keyword].kind {
             KW_module | KW_macromodule => MODULE_DECL,
             KW_interface => INTERFACE_DECL,
@@ -1050,16 +1108,6 @@ impl<'s> Parser<'s> {
             _ => return None,
         };
         Some((keyword, kind))
-    }
-
-    /// The index of the first non-trivia token after the one at `index`,
-    /// which is not the `EOF` sentinel.
-    fn index_after(&self, index: usize) -> usize {
-        let mut next = index + 1;
-        while self.tokens[next].kind.is_trivia() {
-            next += 1;
-        }
-        next
     }
 
     /// Whether the items of a `body` that lacks its closer end here: at a
@@ -1087,9 +1135,9 @@ impl<'s> Parser<'s> {
         if nests {
             return false;
         }
-        let mut name = self.index_after(keyword);
+        let mut name = self.after(keyword);
         while self.tokens[name].kind.is_lifetime() {
-            name = self.index_after(name);
+            name = self.after(name);
         }
         matches!(self.tokens[name].kind, IDENT | ESCAPED_IDENT)
     }
@@ -1565,7 +1613,7 @@ impl<'s> Parser<'s> {
                 // `DFF u[7:0] (...)` is an instance array (A.4.1), while
                 // `logic b [3:0];` is a declaration: the token after the
                 // balanced ranges tells them apart.
-                self.nth(self.after_balanced_brackets(2)) != LPAREN
+                self.tokens[self.after_brackets(self.ahead(2))].kind != LPAREN
             }
             KW_signed | KW_unsigned | LBRACKET | COMMA | SEMI | EQ => true,
             _ => false,
@@ -2211,7 +2259,7 @@ impl<'s> Parser<'s> {
             if groups
                 && self.at_paren_expr()
                 && matches!(
-                    self.nth(self.after_balanced_parens(0)),
+                    self.tokens[self.after_parens(self.ahead(0))].kind,
                     KW_or | KW_iff | COMMA | RPAREN
                 )
                 && self.enter()
@@ -3869,7 +3917,7 @@ impl<'s> Parser<'s> {
     /// follows the parentheses, and the statement to its `;` is one error
     /// node, so the statement after it is parsed on its own.
     fn paren_statement(&mut self) {
-        let after = self.nth(self.after_balanced_parens(0));
+        let after = self.tokens[self.after_parens(self.ahead(0))].kind;
         if self.is_sv() && after == DOT {
             self.paren_call_statement();
             return;
@@ -4993,7 +5041,7 @@ impl<'s> Parser<'s> {
             if self.is_sv()
                 && self.at(HASH)
                 && self.nth(1) == LPAREN
-                && matches!(self.nth(self.after_balanced_parens(1)), COLON2)
+                && matches!(self.tokens[self.after_parens(self.ahead(1))].kind, COLON2)
             {
                 // `C #(T) :: member`: a class scope with its parameter
                 // values (§8.25.2).

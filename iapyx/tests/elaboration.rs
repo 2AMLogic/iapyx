@@ -32513,6 +32513,53 @@ fn a_for_header_requires_its_initializers_where_the_loop_is_not_lowered() {
     }
 }
 
+/// A `for` header declares with a complete data type (IEEE 1800-2017 Annex
+/// A.2.2.1, A.6.8). A struct or a union without members was read as one of
+/// no bits, so a constant function that asks for its size generated `none`
+/// without an error, and so did an enum with a comma after its last name.
+#[test]
+fn a_malformed_type_in_a_for_header_is_an_error_in_a_constant_function() {
+    let constant = |ty: &str| {
+        systemverilog(&format!(
+            "module top;\n\
+             \x20 function automatic int f();\n\
+             \x20   for (int i = 0, {ty} k = 2; i < 1; i++)\n\
+             \x20     return $bits(k);\n\
+             \x20   return -1;\n\
+             \x20 endfunction\n\
+             \x20 localparam int P = f();\n\
+             \x20 if (P == 0) begin : none wire hit; end\n\
+             \x20 if (P == 8) begin : eight wire hit; end\n\
+             endmodule\n"
+        ))
+    };
+    let member = "expected a member in the braces of a struct or a union";
+    for (ty, place, message) in [
+        ("struct packed", "3:35", "expected `{`, found `k`"),
+        ("union packed", "3:34", "expected `{`, found `k`"),
+        ("struct packed {}", "3:36", member),
+        ("union packed {}", "3:35", member),
+        (
+            "enum byte {A, B, C,}",
+            "3:40",
+            "expected an enum name after `,`",
+        ),
+    ] {
+        let found = constant(ty);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:{place}: {message}")],
+            "{ty}\n{}",
+            found.render()
+        );
+    }
+    for ty in ["struct packed { byte b; }", "union packed { byte b; }"] {
+        let found = constant(ty);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(value_of(&found, "top.P"), Some(Const::int(8, 32, true)));
+    }
+}
+
 /// The initialization of a `for` header either assigns or declares (IEEE
 /// 1800-2017 Annex A.6.8 `for_initialization`). A declaration after an
 /// assignment is the parser's one error, where the declaration starts, and

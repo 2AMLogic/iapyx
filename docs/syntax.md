@@ -524,7 +524,11 @@ the file still parses.
   (`initial begin ... end;`).
 - `typedef name;` and `typedef struct name;` are forward declarations
   (§6.18): the first a `TYPEDEF_DECL` with a name and no type, the second
-  a type whose struct has no members.
+  a type whose struct has no members. Only a `typedef` makes one, with the
+  keyword alone: elsewhere, and after `packed`, a struct, a union or an
+  enum without its braces is an error, as are empty braces and a comma
+  after the last name of an enum (§A.2.2.1). Both references refuse each
+  of these.
 - A concatenation and a replication may carry one select, `{b, c}[9:6]`
   (Annex A.8.1; §11.4.12). A second is a syntax error at its bracket, and
   a concatenation that stands as an lvalue carries none (A.8.3): the

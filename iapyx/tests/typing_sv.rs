@@ -18720,13 +18720,13 @@ fn unsupported_constructs_report_a_diagnostic_with_their_location() {
     }
 }
 
-/// A class type, a virtual class and a `struct tagged` are not read yet either,
+/// A class type, a virtual class and a `union tagged` are not read yet either,
 /// and are reported where they are written, by line and column.
 #[test]
 fn unsupported_types_report_a_diagnostic_with_their_location() {
     use iapyx_syntax::ast::AstNode;
     use iapyx_syntax::{Language, SyntaxKind};
-    let source = "module m;\nclass C; int x; endclass\nC obj;\nvirtual C v;\ntypedef struct tagged { int a; } tg;\nendmodule\n";
+    let source = "module m;\nclass C; int x; endclass\nC obj;\nvirtual C v;\ntypedef union tagged { int a; } tg;\nendmodule\n";
     let parse = Language::SystemVerilog.parse(source);
     assert!(parse.is_ok(), "{}", parse.render("m.sv"));
     let mut scope = MapScope::new();

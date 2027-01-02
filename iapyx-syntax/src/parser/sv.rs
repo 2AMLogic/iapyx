@@ -459,18 +459,22 @@ impl<'s> Parser<'s> {
     /// Whether a parameter value assignment `#( ... )` follows the scoped
     /// name that starts here, making the type a class type.
     fn sv_at_class_type(&self) -> bool {
-        let mut n = self.unit_scope_prefix();
+        let mut index = self.ahead(self.unit_scope_prefix());
         loop {
-            if !matches!(self.nth(n), IDENT | ESCAPED_IDENT) {
+            if !matches!(self.tokens[index].kind, IDENT | ESCAPED_IDENT) {
                 return false;
             }
-            n += 1;
-            if self.nth(n) != COLON2 {
-                break;
+            index = self.after(index);
+            if self.tokens[index].kind != COLON2 {
+                return self.at_param_values(index);
             }
-            n += 1;
+            index = self.after(index);
         }
-        self.nth(n) == HASH && self.nth(n + 1) == LPAREN
+    }
+
+    /// Whether a parameter value assignment `#( ... )` starts at `index`.
+    fn at_param_values(&self, index: usize) -> bool {
+        self.tokens[index].kind == HASH && self.tokens[self.after(index)].kind == LPAREN
     }
 
     /// A `virtual` class type or a `virtual interface` as a type (§A.2.2.1
@@ -542,7 +546,7 @@ impl<'s> Parser<'s> {
             IDENT | ESCAPED_IDENT | COLON2 => true,
             HASH | LBRACKET => self
                 .after_named_type()
-                .is_some_and(|(n, _)| matches!(self.nth(n), IDENT | ESCAPED_IDENT)),
+                .is_some_and(|(end, _)| matches!(self.tokens[end].kind, IDENT | ESCAPED_IDENT)),
             _ => false,
         }
     }
@@ -604,26 +608,35 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// `struct [packed [signing]] { member }` or `union [tagged] [packed
-    /// [signing]] { member }` (§A.2.2.1, §7.2, §7.3). The keyword alone is
-    /// the forward declaration of a type (§6.18).
+    /// `struct [packed [signing]] { member {member} }` or `union [tagged]
+    /// [packed [signing]] { member {member} }` (§A.2.2.1, §7.2, §7.3). The
+    /// keyword alone is no data type: `typedef_decl` reads the forward
+    /// declaration of one.
     fn struct_union(&mut self, kind: SyntaxKind) {
         let mark = self.start(kind);
         self.bump();
-        while self.at(KW_tagged) || self.at(KW_packed) {
-            if self.eat(KW_packed) {
+        if kind == UNION_DECL {
+            self.eat(KW_tagged);
+        }
+        if self.eat(KW_packed) {
+            self.opt_signing();
+        }
+        if self.at_any(&[KW_tagged, KW_packed]) {
+            // Out of its place or written twice: reported once, and read.
+            self.expect(LBRACE);
+            while self.eat(KW_tagged) || self.eat(KW_packed) {
                 self.opt_signing();
-            } else {
-                self.bump();
             }
         }
         if !self.at(LBRACE) {
-            // `typedef struct name;`: the keyword alone names a type that
-            // is defined later (§6.18).
+            self.expect(LBRACE);
             self.complete(mark);
             return;
         }
         self.bump();
+        if self.at(RBRACE) {
+            self.error("expected a member in the braces of a struct or a union");
+        }
         while !self.at_any(&[RBRACE, EOF]) {
             let before = self.raw();
             self.struct_member();
@@ -655,26 +668,37 @@ impl<'s> Parser<'s> {
     }
 
     /// `enum [base_type] { name [ [range] ] [= value] {, ...} }`
-    /// (§A.2.2.1, §6.19).
+    /// (§A.2.2.1, §6.19), with at least one name and one after each comma.
     fn enum_decl(&mut self) {
         let mark = self.start(ENUM_DECL);
         self.bump();
-        if !self.at(LBRACE) {
-            if self.at_any(&[IDENT, ESCAPED_IDENT]) && self.nth(1) == SEMI {
-                // `typedef enum name;`: a type that is defined later (§6.18).
-                self.complete(mark);
-                return;
-            }
+        // A name that neither `{` nor the rest of a type follows is the
+        // declared one, in an enum without its braces.
+        let declared = self.at_any(&[IDENT, ESCAPED_IDENT])
+            && self.nth(1) != LBRACE
+            && !self.sv_at_type_name()
+            && self.nth(1) != LBRACKET;
+        if !self.at(LBRACE) && !declared {
             let base = self.start(DATA_TYPE);
             self.sv_data_type();
             self.complete(base);
         }
-        self.expect(LBRACE);
+        if !self.at(LBRACE) {
+            self.expect(LBRACE);
+            self.complete(mark);
+            return;
+        }
+        self.bump();
+        if self.at(RBRACE) {
+            self.error("expected a name in the braces of an enum");
+        }
         while !self.at_any(&[RBRACE, EOF]) {
-            let before = self.raw();
             self.enum_name();
-            if !self.eat(COMMA) || self.raw() == before {
+            if !self.eat(COMMA) {
                 break;
+            }
+            if self.at(RBRACE) {
+                self.error("expected an enum name after `,`");
             }
         }
         self.expect(RBRACE);
@@ -727,11 +751,34 @@ impl<'s> Parser<'s> {
             self.complete(mark);
             return;
         }
-        self.sv_data_type();
+        if self.at_any(&[KW_struct, KW_union, KW_enum])
+            && matches!(self.nth(1), IDENT | ESCAPED_IDENT)
+            && self.nth(2) == SEMI
+        {
+            self.forward_struct_union_or_enum();
+        } else {
+            self.sv_data_type();
+        }
         self.name();
         self.unpacked_dimensions();
         self.expect(SEMI);
         self.complete(mark);
+    }
+
+    /// The `struct`, `union` or `enum` of `typedef struct name ;`, the
+    /// forward declaration of a type that is defined later (§6.18). Only a
+    /// `typedef` has this form (§A.2.1.3), with the keyword alone, in the
+    /// nodes of a type without a body.
+    fn forward_struct_union_or_enum(&mut self) {
+        let ty = self.start(DATA_TYPE);
+        let mark = self.start(match self.kind() {
+            KW_struct => STRUCT_DECL,
+            KW_union => UNION_DECL,
+            _ => ENUM_DECL,
+        });
+        self.bump();
+        self.complete(mark);
+        self.complete(ty);
     }
 
     /// Whether a forward declaration of a class stands after `typedef`:
@@ -799,29 +846,29 @@ impl<'s> Parser<'s> {
     /// instantiation is read so: its instance name is followed by `(`. A
     /// delay written `#( ... )` is read as the parameter values of a type.
     fn sv_at_delayed_declaration(&self) -> bool {
-        let Some((n, _)) = self.after_named_type() else {
+        let Some((hash, _)) = self.after_named_type() else {
             return false;
         };
-        if self.nth(n) != HASH || self.nth(n + 1) == LPAREN {
+        let mut index = self.after(hash);
+        if self.tokens[hash].kind != HASH || self.tokens[index].kind == LPAREN {
             return false;
         }
         // The delay: a number with its time unit, or a name, in a package or
         // the compilation unit.
-        let mut n = n + 1;
-        if matches!(self.nth(n), INT_NUMBER | REAL_NUMBER) {
-            n += 1;
-            if self.nth(n) == TIME_UNIT {
-                n += 1;
+        if matches!(self.tokens[index].kind, INT_NUMBER | REAL_NUMBER) {
+            index = self.after(index);
+            if self.tokens[index].kind == TIME_UNIT {
+                index = self.after(index);
             }
         } else {
-            n += 1;
-            while self.nth(n) == COLON2 {
-                n += 2;
+            index = self.after(index);
+            while self.tokens[index].kind == COLON2 {
+                index = self.after(self.after(index));
             }
         }
-        matches!(self.nth(n), IDENT | ESCAPED_IDENT)
+        matches!(self.tokens[index].kind, IDENT | ESCAPED_IDENT)
             && matches!(
-                self.nth(self.after_balanced_brackets(n + 1)),
+                self.tokens[self.after_brackets(self.after(index))].kind,
                 SEMI | COMMA | EQ
             )
     }
@@ -885,7 +932,7 @@ impl<'s> Parser<'s> {
                 self.tf_header_ports();
             } else if self
                 .after_type_path()
-                .is_some_and(|(n, _)| self.nth(n) == SEMI)
+                .is_some_and(|(end, _)| self.tokens[end].kind == SEMI)
             {
                 // `[package_scope | class_scope] tf_identifier`.
                 self.named_type();
@@ -1206,7 +1253,7 @@ impl<'s> Parser<'s> {
             // by the method name. With an implicit return, the path here is
             // the method name itself, as in `function $unit::C::f();`.
             if self.after_named_type().is_some_and(|(end, _)| {
-                matches!(self.nth(end), IDENT | ESCAPED_IDENT | SYSTEM_IDENT)
+                matches!(self.tokens[end].kind, IDENT | ESCAPED_IDENT | SYSTEM_IDENT)
             }) {
                 self.sv_data_type();
             }
@@ -1379,15 +1426,15 @@ impl<'s> Parser<'s> {
     /// instantiation's second name is followed by its array and its
     /// connections; a statement's name by an operator.
     pub(super) fn sv_at_declaration(&self) -> bool {
-        let Some((n, _)) = self.after_named_type() else {
+        let Some((name, _)) = self.after_named_type() else {
             return false;
         };
-        if !matches!(self.nth(n), IDENT | ESCAPED_IDENT) {
+        if !matches!(self.tokens[name].kind, IDENT | ESCAPED_IDENT) {
             return false;
         }
         // The declared name's own dimensions precede what ends the item.
-        let after = self.after_balanced_brackets(n + 1);
-        !matches!(self.nth(after), LPAREN | HASH)
+        let after = self.after_brackets(self.after(name));
+        !matches!(self.tokens[after].kind, LPAREN | HASH)
     }
 
     /// A parameter argument is a type when its final name is specialized.
@@ -1395,96 +1442,36 @@ impl<'s> Parser<'s> {
     /// expression, as in `C#(int)::N + 1`.
     pub(super) fn sv_at_parameterized_type_argument(&self) -> bool {
         self.sv_at_class_type()
-            && self.after_named_type().is_some_and(|(n, specialized)| {
-                specialized && matches!(self.nth(n), COMMA | RPAREN)
+            && self.after_named_type().is_some_and(|(end, specialized)| {
+                specialized && matches!(self.tokens[end].kind, COMMA | RPAREN)
             })
     }
 
-    /// The token after a scoped type name and its packed dimensions, and
-    /// whether its final name has a parameter value assignment. The name
-    /// may open with `$unit ::` (§A.1.9).
+    /// The index of the token after a scoped type name and its packed
+    /// dimensions, and whether its final name has a parameter value
+    /// assignment. The name may open with `$unit ::` (§A.1.9).
     fn after_named_type(&self) -> Option<(usize, bool)> {
-        let (n, specialized) = self.after_type_path()?;
-        Some((self.after_balanced_brackets(n), specialized))
+        let (end, specialized) = self.after_type_path()?;
+        Some((self.after_brackets(end), specialized))
     }
 
     /// The end of the name itself, before any dimensions or selects.
     fn after_type_path(&self) -> Option<(usize, bool)> {
-        let mut n = self.unit_scope_prefix();
+        let mut index = self.ahead(self.unit_scope_prefix());
         loop {
-            if !matches!(self.nth(n), IDENT | ESCAPED_IDENT) {
+            if !matches!(self.tokens[index].kind, IDENT | ESCAPED_IDENT) {
                 return None;
             }
-            n += 1;
-            let specialized = self.nth(n) == HASH && self.nth(n + 1) == LPAREN;
+            index = self.after(index);
+            let specialized = self.at_param_values(index);
             if specialized {
-                n = self.after_balanced_parens(n + 1);
+                index = self.after_parens(self.after(index));
             }
-            if self.nth(n) != COLON2 {
-                return Some((n, specialized));
+            if self.tokens[index].kind != COLON2 {
+                return Some((index, specialized));
             }
-            n += 1;
+            index = self.after(index);
         }
-    }
-
-    /// The index of the first token after the balanced `( ... )` that
-    /// starts at `n`, or `n` itself when none does.
-    pub(super) fn after_balanced_parens(&self, n: usize) -> usize {
-        let mut kinds = self.tokens[self.pos..]
-            .iter()
-            .filter(|token| !token.kind.is_trivia())
-            .map(|token| token.kind);
-        if kinds.nth(n) != Some(LPAREN) {
-            return n;
-        }
-        let mut depth = 1usize;
-        let mut next = n + 1;
-        for kind in kinds {
-            match kind {
-                LPAREN => depth += 1,
-                RPAREN => depth -= 1,
-                EOF => break,
-                _ => {}
-            }
-            next += 1;
-            if depth == 0 {
-                break;
-            }
-        }
-        next
-    }
-
-    /// The index of the first token after the balanced `[ ... ]` groups
-    /// that start at `n`, or `n` itself when none does. A `[` that nothing
-    /// closes starts no group, so the index is that of the `[`. Each token
-    /// of the groups is visited once.
-    pub(super) fn after_balanced_brackets(&self, n: usize) -> usize {
-        let mut kinds = self
-            .tokens
-            .iter()
-            .enumerate()
-            .skip(self.pos)
-            .map(|(index, token)| (index, token.kind))
-            .filter(|(_, kind)| !kind.is_trivia())
-            .skip(n);
-        let mut next = n;
-        while let Some((index, LBRACKET)) = kinds.next() {
-            if self.unclosed_brackets.binary_search(&index).is_ok() {
-                break;
-            }
-            next += 1;
-            let mut depth = 1usize;
-            while depth > 0 {
-                match kinds.next() {
-                    Some((_, LBRACKET)) => depth += 1,
-                    Some((_, RBRACKET)) => depth -= 1,
-                    Some(_) => {}
-                    None => return next,
-                }
-                next += 1;
-            }
-        }
-        next
     }
 
     // ---- generate ---------------------------------------------------------------
@@ -2142,18 +2129,18 @@ impl<'s> Parser<'s> {
     /// form. A parenthesis after the apostrophe belongs to a cast.
     fn at_pattern_type(&self) -> bool {
         let end = match self.kind() {
-            kind if kind.is_integer_atom_type() => 1,
-            KW_type if self.nth(1) == LPAREN => self.after_balanced_parens(1),
+            kind if kind.is_integer_atom_type() => self.ahead(1),
+            KW_type if self.nth(1) == LPAREN => self.after_parens(self.ahead(1)),
             IDENT | ESCAPED_IDENT | SYSTEM_IDENT if matches!(self.nth(1), COLON2 | HASH) => {
                 let Some((end, false)) = self.after_type_path() else {
                     return false;
                 };
                 end
             }
-            IDENT | ESCAPED_IDENT => 1,
+            IDENT | ESCAPED_IDENT => self.ahead(1),
             _ => return false,
         };
-        self.nth(end) == APOSTROPHE && self.nth(end + 1) == LBRACE
+        self.tokens[end].kind == APOSTROPHE && self.tokens[self.after(end)].kind == LBRACE
     }
 
     fn typed_assign_pattern(&mut self) {
@@ -2299,7 +2286,7 @@ impl<'s> Parser<'s> {
             // either name belongs to the index expression.
             _ if self.nth(1) == COLON2
                 && self.after_type_path().is_some_and(|(end, specialized)| {
-                    self.nth(end) == COLON && (!self.at_unit_scope() || specialized)
+                    self.tokens[end].kind == COLON && (!self.at_unit_scope() || specialized)
                 }) =>
             {
                 self.sv_data_type()
@@ -2356,7 +2343,7 @@ impl<'s> Parser<'s> {
         }
         let mark = self.start(WITH_CLAUSE);
         self.bump();
-        if self.at(LPAREN) && self.nth(self.after_balanced_parens(0)) == LBRACE {
+        if self.at(LPAREN) && self.tokens[self.after_parens(self.ahead(0))].kind == LBRACE {
             self.bump();
             if !self.at(RPAREN) {
                 loop {

@@ -328,3 +328,54 @@ fn a_missing_initializer_in_a_for_header_is_refused_as_the_references_refuse_it(
         }
     }
 }
+
+/// A `for` header declares with a complete data type (IEEE 1800-2017 Annex
+/// A.2.2.1, A.6.8): a struct and a union with a member. Both
+/// references refuse each malformed type, and Verilator 5.054 at the token
+/// reported here. The complete type is read here and by Verilator, which runs
+/// no constant function with such a type, so the loop is in an `initial`.
+#[test]
+fn a_malformed_type_in_a_for_header_is_refused_as_the_references_refuse_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "for-header-types");
+    let path = work.path().join("top.sv");
+    let program = |ty: &str| {
+        format!(
+            "module top;\n\
+             \x20 initial for (int i = 0, {ty} k = 2; i < 1; i++) $display(\"%0d\", $bits(k));\n\
+             endmodule\n"
+        )
+    };
+    // The malformed type, the text from the token reported, and the type
+    // as it is complete.
+    for (ty, at, control) in [
+        ("struct packed", "k = 2", "struct packed {byte b;}"),
+        ("union packed", "k = 2", "union packed {byte b;}"),
+        ("struct packed {}", "} k", "struct packed {byte b;}"),
+    ] {
+        let (malformed, control) = (program(ty), program(control));
+        let place = line_column(&malformed, malformed.find(at).expect("the token"));
+        let ours_found = Language::SystemVerilog.parse(&malformed).render("top.sv");
+        assert!(
+            ours_found.starts_with(&format!("top.sv:{place}: error: "))
+                && ours_found.lines().count() == 1,
+            "{malformed}{ours_found}"
+        );
+        assert!(Language::SystemVerilog.parse(&control).is_ok(), "{control}");
+        for (program, valid) in [(&malformed, false), (&control, true)] {
+            fs::write(&path, program).expect("the source");
+            for (simulator, _, version) in &references {
+                let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
+                // Icarus Verilog refuses a header that declares two variables.
+                let reads = valid && *simulator != "iverilog";
+                assert_eq!(accepted, reads, "{version}: {program}{stderr}");
+                assert!(
+                    valid
+                        || *simulator == "iverilog"
+                        || stderr.contains(&format!("top.sv:{place}: syntax error")),
+                    "{version}: {program}{stderr}"
+                );
+            }
+        }
+    }
+}

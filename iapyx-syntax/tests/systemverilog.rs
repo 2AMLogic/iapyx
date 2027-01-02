@@ -11175,14 +11175,120 @@ fn a_dimension_after_a_name_in_a_for_header_is_one_error() {
     }
 }
 
+/// A struct and a union have a member, an enum has a name and one after each
+/// comma (IEEE 1800-2017 Annex A.2.2.1). The keyword alone is a forward declaration, which only a
+/// `typedef` makes (§6.18, Annex A.2.1.3). Each malformed type is one error,
+/// in the header of a `for`, after a comma and first, and in an ordinary
+/// declaration, and what follows the type is read in its place.
+#[test]
+fn a_malformed_type_written_out_is_one_error() {
+    let member = "expected a member in the braces of a struct or a union";
+    let after_comma = "expected an enum name after `,`";
+    // The type, the text from the token reported in `<type> k = 2`, and the
+    // message.
+    for (ty, at, message) in [
+        ("struct", "k =", "expected `{`, found `k`"),
+        ("struct packed", "k =", "expected `{`, found `k`"),
+        ("union packed signed", "k =", "expected `{`, found `k`"),
+        ("enum", "k =", "expected `{`, found `k`"),
+        ("enum b_t", "k =", "expected `{`, found `k`"),
+        ("enum logic [1:0]", "k =", "expected `{`, found `k`"),
+        ("struct packed {}", "} k", member),
+        ("union {}", "} k", member),
+        ("enum {}", "} k", "expected a name in the braces of an enum"),
+        ("enum {A, B, C,}", "} k", after_comma),
+        ("enum bit [1:0] {A = 1,}", "} k", after_comma),
+        (
+            "struct tagged {byte b;}",
+            "tagged",
+            "expected `{`, found `tagged`",
+        ),
+        (
+            "union packed tagged {byte b;}",
+            "tagged",
+            "expected `{`, found `tagged`",
+        ),
+        (
+            "struct packed packed {byte b;}",
+            "packed {",
+            "expected `{`, found `packed`",
+        ),
+    ] {
+        for source in [
+            format!(
+                "module m; initial for (int i = 0, {ty} k = 2; i < 2; i++) ; wire w; endmodule"
+            ),
+            format!(
+                "module m; initial for ({ty} k = 2, int i = 0; i < 2; i++) ; wire w; endmodule"
+            ),
+            format!("module m; {ty} k = 2; wire w; endmodule"),
+            format!("module m; initial begin {ty} k = 2; n = 1; end endmodule"),
+        ] {
+            assert_eq!(
+                round_trip(&source).render("test.sv"),
+                format!("test.sv:1:{}: error: {message}\n", position(&source, at).1),
+                "{source}"
+            );
+        }
+    }
+    for (declaration, at, message) in [
+        ("typedef struct packed t;", "t;", "expected `{`, found `t`"),
+        ("typedef enum logic t;", "t;", "expected `{`, found `t`"),
+        ("typedef struct {} t;", "} t", member),
+        ("typedef enum {A,} t;", "} t", after_comma),
+    ] {
+        let source = format!("module m; {declaration} wire w; endmodule");
+        assert_eq!(
+            round_trip(&source).render("test.sv"),
+            format!("test.sv:1:{}: error: {message}\n", position(&source, at).1),
+            "{source}"
+        );
+    }
+
+    // The complete types, and the forward declarations of a `typedef`.
+    for ty in [
+        "struct {byte b;}",
+        "struct packed {byte b;}",
+        "struct packed signed {byte b, c; bit d;} [1:0]",
+        "union packed {byte b; bit [7:0] c;}",
+        "union tagged packed {byte b;}",
+        "enum {A}",
+        "enum {A, B = 2, C[2]}",
+        "enum b_t {A, B}",
+        "enum pkg::t {A, B}",
+        "enum b_t [1:0] {A, B}",
+        "enum logic [1:0] {A, B} [1:0]",
+        "type(n)",
+    ] {
+        ok(&format!(
+            "module m; typedef {ty} t; {ty} v; \
+             initial for (int i = 0, {ty} k = 2; i < 2; i++) ; endmodule"
+        ));
+    }
+    for keyword in ["struct", "union", "enum"] {
+        let parsed = ok(&format!(
+            "module m; typedef {keyword} t; initial begin typedef {keyword} \\u ; end endmodule"
+        ));
+        let forward: Vec<_> = parsed
+            .syntax()
+            .descendants()
+            .filter_map(iapyx_syntax::ast::TypedefDecl::cast)
+            .map(|decl| (decl.is_forward(), decl.basic_data_type()))
+            .collect();
+        assert_eq!(forward, [(true, Some(keyword)); 2]);
+    }
+}
+
 /// Telling a declaration from an assignment after a comma of a `for` header
 /// looks past the brackets of a select or of a dimension. Where nothing
 /// closes them, that costs no walk over the rest of the file for each token
-/// of it, nor one for each target: a header with open brackets takes about
-/// as long as one that closes them. With such walks the open ones took over
-/// a hundred times as long.
+/// of it, nor one for each target, also where the brackets that close them
+/// all stand after the header: a header with open brackets takes about as
+/// long as one that closes them. With such walks the open ones took over a
+/// hundred times as long. Nor does looking past a scoped name start over at
+/// each of its parts.
 #[test]
-fn an_open_bracket_in_a_for_header_is_read_in_linear_time() {
+fn the_lookahead_in_a_for_header_takes_linear_time() {
     let fastest = |source: &str| {
         (0..3)
             .map(|_| {
@@ -11214,12 +11320,27 @@ fn an_open_bracket_in_a_for_header_is_read_in_linear_time() {
             header(&format!("i = 0{}", ", a[0 = 1".repeat(8_000)), ""),
             header(&format!("i = 0{}", ", a[0] = 1".repeat(8_000)), ""),
         ),
+        // The same, each closed by a bracket at the end of the file.
+        (
+            header(
+                &format!("i = 0{}", ", a[0 = 1".repeat(8_000)),
+                &"]".repeat(8_000),
+            ),
+            header(
+                &format!("i = 0{}", ", a[0] = 1".repeat(8_000)),
+                &"]".repeat(8_000),
+            ),
+        ),
+        // A long scoped name, against as many names in a list.
+        (
+            header(&format!("i = 0, {}j = 1", "p::".repeat(8_000)), ""),
+            header(&format!("i = 0{}", ", j = 1".repeat(8_000)), ""),
+        ),
     ] {
-        assert!(!parse_systemverilog(&open).is_ok());
         let (open_took, closed_took) = (fastest(&open), fastest(&closed));
         assert!(
             open_took < closed_took * 10,
-            "{}...: {open_took:?} with an open bracket, {closed_took:?} with it closed",
+            "{}...: {open_took:?}, and {closed_took:?} for its control",
             &open[..50]
         );
     }
