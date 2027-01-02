@@ -13362,14 +13362,14 @@ fn empty_braces_beside_a_hierarchical_operand_are_reported_once() {
     );
     // Once both names resolve, report the unsupported array cast once
     // and still check the empty operand on the other side of the sum.
-    let found = read("int'(u.a) + {u.x, {}}");
+    let found = read("longint'(u.a) + {u.x, {}}");
     let [cast, braces] = found.diagnostics.as_slice() else {
         panic!("{}", found.render());
     };
     let sources = found.design.sources();
-    assert_eq!(cast.section, Some(Section::Typing));
+    assert_eq!(cast.section, Some(Section::SvExpressions));
     assert_eq!(cast.code, Code::Unsupported);
-    assert_eq!(sources.text(cast.loc.unwrap()), Some("int'(u.a)"));
+    assert_eq!(sources.text(cast.loc.unwrap()), Some("longint'(u.a)"));
     assert_eq!(braces.message, EMPTY_BRACES);
     assert_eq!(sources.text(braces.loc.unwrap()), Some("{}"));
 
@@ -30215,9 +30215,9 @@ fn size_casts_are_read_by_the_typing_layer_where_a_constant_is_read() {
 /// (`tests/typing_sv.rs::a_cast_to_an_equivalent_unpacked_type_gives_what_an_assignment_gives`
 /// records what each reference reports).
 ///
-/// A cast to a type of another number of elements is no assignment, and the
-/// bit-stream cast it would be (§6.24.3) is not read yet: it is reported at
-/// the cast and the parameter takes no value. In a process, a cast to an
+/// A cast to a type of another number of elements is no assignment but a
+/// bit-stream cast (§6.24.3), whose operand has to fill the type: it is an
+/// error at the cast and the parameter takes no value. In a process, a cast to an
 /// unpacked typedef and a `const'` cast of a local array are each reported
 /// as not elaborated at the cast.
 #[test]
@@ -30294,12 +30294,10 @@ fn a_cast_to_an_equivalent_unpacked_type_is_read_where_a_constant_is_read() {
     assert_eq!(
         errors_of(&found),
         [concat!(
-            "top.sv:4:26: a cast of an unpacked array or struct to a type that is not ",
-            "equivalent to its own (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not ",
-            "elaborated yet"
+            "top.sv:4:26: a value cannot be cast to `int $ [0:2]`: the bits of the operand ",
+            "do not fill the type exactly"
         )]
     );
-    assert_eq!(found.unsupported().collect::<Vec<_>>(), [Section::Typing]);
     assert_eq!(top_parameter(&found, "C"), None);
 
     let found = systemverilog(concat!(
@@ -30320,6 +30318,102 @@ fn a_cast_to_an_equivalent_unpacked_type_is_read_where_a_constant_is_read() {
             ),
         ]
     );
+}
+
+/// A bit-stream cast is read where a constant expression stands (IEEE 1800
+/// §6.24.3): an integral value or a string as an array, an array as an
+/// integral value, a string or an array of other elements, and an array as
+/// a queue, which an assignment makes too (§7.6).
+#[test]
+fn a_bit_stream_cast_is_read_where_a_constant_is_read() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  typedef byte b_t[4];\n",
+        "  typedef shortint h_t[2];\n",
+        "  localparam b_t X = b_t'(32'h12345678);\n",
+        "  localparam h_t Y = h_t'(X);\n",
+        "  localparam string S = string'(b_t'(\"wxyz\"));\n",
+        "  localparam int X0 = X[0], X3 = X[3], Y1 = Y[1], Z = int'(X), S1 = S[1];\n",
+        "  function automatic int f(input logic [31:0] bits);\n",
+        "    typedef struct { byte head; byte data[$]; } m_t;\n",
+        "    typedef int q_t[$];\n",
+        "    int pair[2] = '{7, 9};\n",
+        "    m_t m = m_t'(bits);\n",
+        "    q_t q = q_t'(pair);\n",
+        "    return 1000 * m.data.size() + 100 * m.data[2] + 10 * q.size() + q[1];\n",
+        "  endfunction\n",
+        "  localparam int F = f(32'h01020304);\n",
+        "  if (b_t'(F) == b_t'(3429)) begin : taken\n",
+        "    wire w;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("X0", 0x12),
+        ("X3", 0x78),
+        ("Y1", 0x5678),
+        ("Z", 0x1234_5678),
+        ("S1", i128::from(b'x')),
+        ("F", 3429),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(int_const(expected)),
+            "top.{name}"
+        );
+    }
+    assert!(found.design.find("top.taken").is_some());
+}
+
+/// In a process or a continuous assignment a bit-stream cast of an unpacked
+/// array is checked and not elaborated yet, whether the operand is named
+/// directly or through a hierarchy (IEEE 1800 §6.24.3): one whose bits do
+/// not fill the type is an error of the source instead.
+#[test]
+fn a_bit_stream_cast_of_an_array_in_a_process_is_reported() {
+    for operand in ["a", "u.a", "(c ? a : b)"] {
+        let read = |ty: &str| {
+            systemverilog(&format!(
+                "module leaf; byte a[4]; endmodule\n\
+                 module top; byte a[4], b[4]; bit c; longint x; string s; leaf u();\n\
+                 initial x = {ty}'({operand});\n\
+                 endmodule\n"
+            ))
+        };
+        let found = read("int");
+        assert_eq!(
+            errors_of(&found),
+            [concat!(
+                "top.sv:3:13: a bit-stream cast of an unpacked array or struct (IEEE 1800 ",
+                "clause 11, clause 16) is not elaborated yet"
+            )],
+            "{operand}"
+        );
+        assert_eq!(
+            found.unsupported().collect::<Vec<_>>(),
+            [Section::SvExpressions]
+        );
+        assert_eq!(
+            errors_of(&read("shortint")),
+            [concat!(
+                "top.sv:3:13: a value cannot be cast to `shortint`: the bits of the operand ",
+                "do not fill the type exactly"
+            )],
+            "{operand}"
+        );
+        // A size cast takes an integral expression alone (§6.24.1).
+        let sized = errors_of(&read("32"));
+        let [error] = sized.as_slice() else {
+            panic!("{operand}: {sized:?}");
+        };
+        assert!(
+            error.ends_with(
+                "the operand of a size cast shall be an integral value, and this is byte $ [0:3]"
+            ),
+            "{operand}: {error}"
+        );
+    }
 }
 
 /// A cast to an integer type of a string literal, a cast of a `string`

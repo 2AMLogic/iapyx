@@ -259,6 +259,18 @@ fn parameter_type(
     (signing, written)
 }
 
+/// Why a value of type `operand` has no size cast (IEEE 1800-2017 §6.24.1).
+pub(crate) fn size_cast_operand_error(operand: &DataType) -> Option<String> {
+    let found = match operand {
+        DataType::String => "a string".to_owned(),
+        ty if ty.is_aggregate() => ty.to_string(),
+        _ => return None,
+    };
+    Some(format!(
+        "the operand of a size cast shall be an integral value, and this is {found}"
+    ))
+}
+
 impl Evaluator<'_> {
     /// The type that `node` writes before its names: the elements of the
     /// node, up to the first one that is not part of a type, read as a
@@ -384,12 +396,9 @@ impl Evaluator<'_> {
             // The expression a size cast casts is an integral expression
             // (IEEE 1800-2017 §6.24.1). A value of the string type is none,
             // where a string literal is the unsigned constant it stands for
-            // (§5.9).
-            if *operand == DataType::String {
-                return Err(self.error(
-                    written.text_range(),
-                    "the operand of a size cast shall be an integral value, and this is a string",
-                ));
+            // (§5.9), and neither is an unpacked array or struct.
+            if let Some(message) = size_cast_operand_error(operand) {
+                return Err(self.error(written.text_range(), message));
             }
             return Ok((DataType::vector(width, sign), None));
         }

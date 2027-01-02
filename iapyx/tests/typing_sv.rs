@@ -26,7 +26,7 @@ use iapyx::typing::{
     Value, VectorType,
 };
 use iapyx_syntax::Language;
-use iapyx_value::Vec4;
+use iapyx_value::{Bit, Vec4};
 
 fn vector(element: ElementType, sign: Sign, dims: &[Range]) -> DataType {
     DataType::Vector(VectorType {
@@ -1295,31 +1295,81 @@ fn reported_text(expression: &str, range: iapyx_syntax::TextRange) -> String {
     node.text()[range.start.as_usize() - offset..range.end.as_usize() - offset].to_owned()
 }
 
-/// A fixed-size bit-stream cast (§6.24.3) takes the operand at its own
-/// width. An array and a struct can both receive all 32 bits.
-#[test]
-fn bit_stream_casts_from_integral_values_to_unpacked_types_are_reported() {
-    let scope = scope_of_sv(
-        "typedef byte b_t[4]; typedef struct { shortint hi; shortint lo; } s_t; \
-         typedef struct { b_t data; bit flag; } nested_t;",
-    );
-    for expression in [
-        "b_t'(32'h12345678)",
-        "s_t'(32'h12345678)",
-        "nested_t'({32'h12345678, 1'b1})",
-    ] {
-        let mut diagnostics = Diagnostics::new();
-        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
-        assert!(
-            diagnostics.errors().is_empty(),
-            "{expression}: {diagnostics:?}"
-        );
-        let [report] = diagnostics.unsupported_constructs() else {
-            panic!("{expression}: {diagnostics:?}");
-        };
-        assert!(report.message.contains("bit-stream cast"), "{report:?}");
-        assert_eq!(reported_text(expression, report.range), expression);
+/// The parts of a value in their order: an integral part in the hexadecimal
+/// digits its width takes, a string in quotes, an array or a struct in
+/// braces.
+fn parts_of(value: &Value) -> String {
+    match value {
+        Value::Int(bits, _) => bits
+            .to_bits()
+            .rchunks(4)
+            .rev()
+            .map(|digit| {
+                digit.iter().try_fold(0, |digit, bit| match bit {
+                    Bit::Zero => Some(digit * 2),
+                    Bit::One => Some(digit * 2 + 1),
+                    _ => None,
+                })
+            })
+            .map(|digit| digit.map_or('x', |digit| char::from_digit(digit, 16).unwrap()))
+            .collect(),
+        Value::Str(bytes) => format!("{:?}", String::from_utf8_lossy(bytes)),
+        Value::Array(parts) | Value::Struct(parts) => {
+            let parts: Vec<_> = parts.iter().map(parts_of).collect();
+            format!("{{{}}}", parts.join(" "))
+        }
+        other => panic!("{other:?}"),
     }
+}
+
+/// The value of a cast that reports nothing, as [`parts_of`] writes it. The
+/// value fits the type the cast has before it is read.
+fn cast_parts(scope: &MapScope, expression: &str) -> String {
+    let ty = typed_sv(scope, expression);
+    let mut diagnostics = Diagnostics::new();
+    let value = eval_sv_diags(scope, expression, &mut diagnostics);
+    assert!(diagnostics.is_empty(), "{expression}: {diagnostics:?}");
+    let value = value.unwrap_or_else(|| panic!("{expression} gives no value"));
+    assert!(value.fits(&ty), "{expression}: {value:?} in `{ty}`");
+    parts_of(&value)
+}
+
+/// A fixed-size bit-stream cast (§6.24.3) takes the operand at its own
+/// width. The first element or member takes the most significant bits,
+/// whatever the bounds of the array, and each part converts the bits it
+/// takes to its own type.
+#[test]
+fn bit_stream_casts_from_integral_values_fill_unpacked_types() {
+    let scope = scope_of_sv(
+        "typedef byte b_t[4]; typedef byte down_t[3:0]; \
+         typedef struct { shortint hi; shortint lo; } s_t; \
+         typedef struct { b_t data; bit flag; } nested_t; \
+         typedef enum logic [3:0] { A = 1, B = 2 } e_t; \
+         typedef struct { e_t e; struct packed { bit p; logic [2:0] q; } r; logic [7:0] v; } m_t; \
+         typedef logic [3:0] grid_t[2][2]; localparam logic [31:0] X = 32'h1234567x;",
+    );
+    for (expression, expected) in [
+        ("b_t'(32'h12345678)", "{12 34 56 78}"),
+        ("down_t'(32'h12345678)", "{12 34 56 78}"),
+        ("b_t'({16'h1234, 16'h5678})", "{12 34 56 78}"),
+        ("s_t'(32'h12345678)", "{1234 5678}"),
+        ("nested_t'({32'h12345678, 1'b1})", "{{12 34 56 78} 1}"),
+        ("m_t'(16'h2fxz)", "{2 f xx}"),
+        ("grid_t'(16'h1234)", "{{1 2} {3 4}}"),
+        // A two-state element reads an unknown bit as 0 (§6.3.1).
+        ("b_t'(X)", "{12 34 56 70}"),
+        ("grid_t'(X[15:0])", "{{5 6} {7 x}}"),
+    ] {
+        assert_eq!(cast_parts(&scope, expression), expected, "{expression}");
+    }
+    assert_eq!(
+        eval_sv(&scope, "b_t'(32'hff345678)"),
+        Value::Array(
+            [-1, 0x34, 0x56, 0x78]
+                .map(|byte| Value::int(byte, 8, Sign::Signed))
+                .to_vec()
+        )
+    );
 }
 
 #[test]
@@ -1346,28 +1396,6 @@ fn invalid_casts_to_unpacked_types_are_language_errors() {
         };
         assert_eq!(reported_text(expression, error.range), expression);
     }
-}
-
-/// The one report of a legal bit-stream cast that is not evaluated: it
-/// spans the cast, no error of the language stands beside it and the cast
-/// gives no value.
-fn assert_unevaluated_bit_stream_cast(scope: &MapScope, expression: &str, source: &str) {
-    let mut diagnostics = Diagnostics::new();
-    assert_eq!(eval_sv_diags(scope, expression, &mut diagnostics), None);
-    assert!(
-        diagnostics.errors().is_empty(),
-        "{expression}: {diagnostics:?}"
-    );
-    let [report] = diagnostics.unsupported_constructs() else {
-        panic!("{expression}: {diagnostics:?}");
-    };
-    assert!(
-        report
-            .message
-            .starts_with(&format!("a bit-stream cast from {source} to ")),
-        "{expression}: {report:?}"
-    );
-    assert_eq!(reported_text(expression, report.range), expression);
 }
 
 /// The one error of a bit-stream cast the language forbids: it spans the
@@ -1398,6 +1426,8 @@ const STREAM_TARGETS: &str = "typedef byte b_t[4]; typedef byte d_t[]; typedef b
      typedef struct { byte head; byte data[]; byte tail; } m_t; \
      typedef struct { byte a[$]; bit b; } flagged_t; \
      typedef struct { byte first[]; int later[$]; string text; } greedy_t; \
+     typedef struct { shortint head; byte data[]; } headed_t; typedef headed_t packets_t[]; \
+     typedef struct { byte data[$:0]; byte tail; } capped_t; \
      typedef struct { shortint hi; shortint lo; } s_t; \
      typedef byte a_t[int]; typedef byte any_t[*]; typedef byte keyed_rows_t[2][int]; \
      typedef struct { byte a[$]; int keyed[int]; } keyed_member_t; \
@@ -1414,56 +1444,61 @@ const STREAM_TARGETS: &str = "typedef byte b_t[4]; typedef byte d_t[]; typedef b
 /// A destination with a dynamically sized part takes any stream that fills
 /// its fixed-size parts and leaves a whole number of elements for the
 /// first dynamic array, queue or string among them; the ones after it stay
-/// empty (§6.24.3). The cast is legal and not evaluated yet.
+/// empty (§6.24.3).
 #[test]
-fn bit_stream_casts_to_dynamically_sized_types_are_reported() {
+fn bit_stream_casts_size_the_first_dynamically_sized_part() {
     let scope = scope_of_sv(STREAM_TARGETS);
-    for expression in [
-        "d_t'(32'h12345678)",
-        "q_t'(32'h12345678)",
-        "d_t'(1'b1 ? 8'h12 : 8'h34)",
+    for (expression, expected) in [
+        ("d_t'(32'h12345678)", "{12 34 56 78}"),
+        ("q_t'(32'h12345678)", "{12 34 56 78}"),
+        ("d_t'(1'b1 ? 8'h12 : 8'h34)", "{12}"),
         // The excess of a bounded queue is discarded, which is no error
         // (§7.10.5).
-        "bounded_t'(32'h12345678)",
-        "w_t'(64'h12345678)",
+        ("bounded_t'(32'h12345678)", "{12 34}"),
+        ("w_t'(64'h12345678)", "{00000000 12345678}"),
         // An element that is an array of a fixed size is filled whole.
-        "rows_t'(32'h12345678)",
+        ("rows_t'(32'h12345678)", "{{12 34} {56 78}}"),
         // The first of two dynamic arrays takes every bit.
-        "lists_t'(24'h123456)",
-        // No element of the outer array has a size before the inner one.
-        "nested_t'(64'h12345678)",
+        ("lists_t'(24'h123456)", "{{12 34 56} {}}"),
+        // No element of the outer array has a size before the inner one,
+        // so there is one that takes every bit.
+        ("nested_t'(64'h12345678)", "{{00000000 12345678}}"),
         // A string is a dynamic array of bytes.
-        "names_t'(24'h616263)",
+        ("names_t'(24'h616263)", "{\"abc\" \"\"}"),
         // The two fixed bytes leave 16 bits, or none, for `data`.
-        "m_t'(32'h12345678)",
-        "m_t'(16'h1234)",
-        "flagged_t'(33'h012345678)",
-        "flagged_t'(25'h0123456)",
-        "flagged_t'(1'b1)",
-        "greedy_t'(40'h1234567890)",
+        ("m_t'(32'h12345678)", "{12 {34 56} 78}"),
+        ("m_t'(16'h1234)", "{12 {} 34}"),
+        ("flagged_t'(33'h012345679)", "{{09 1a 2b 3c} 1}"),
+        ("flagged_t'(25'h0123456)", "{{09 1a 2b} 0}"),
+        ("flagged_t'(1'b1)", "{{} 1}"),
+        ("greedy_t'(40'h1234567890)", "{{12 34 56 78 90} {} \"\"}"),
+        // Each element of the array takes its fixed part alone.
+        ("packets_t'(32'h12345678)", "{{1234 {}} {5678 {}}}"),
+        // What follows a bounded queue takes its own bits.
+        ("capped_t'(40'h1234567890)", "{{12} 90}"),
     ] {
-        assert_unevaluated_bit_stream_cast(&scope, expression, "an integral value");
+        assert_eq!(cast_parts(&scope, expression), expected, "{expression}");
     }
 }
 
 /// A string gives eight bits for each character its value holds (§6.24.3),
 /// so the same cast is legal for one value and an error for another.
 #[test]
-fn bit_stream_casts_from_strings_are_reported() {
+fn bit_stream_casts_from_strings_take_their_characters() {
     let scope = scope_of_sv(STREAM_TARGETS);
-    for expression in [
-        "b_t'(S)",
-        "s_t'(S)",
-        "b_t'(text(4))",
-        "d_t'(S)",
-        "d_t'(SHORT)",
-        "q_t'(text(5))",
-        "w_t'(S)",
+    for (expression, expected) in [
+        ("b_t'(S)", "{61 62 63 64}"),
+        ("s_t'(S)", "{6162 6364}"),
+        ("b_t'(text(4))", "{61 61 61 61}"),
+        ("d_t'(S)", "{61 62 63 64}"),
+        ("d_t'(SHORT)", "{61 62 63}"),
+        ("q_t'(text(5))", "{61 61 61 61 61}"),
+        ("w_t'(S)", "{61626364}"),
         // An empty string leaves a dynamic array empty.
-        "d_t'(EMPTY)",
-        "m_t'(SHORT)",
+        ("d_t'(EMPTY)", "{}"),
+        ("m_t'(SHORT)", "{61 {62} 63}"),
     ] {
-        assert_unevaluated_bit_stream_cast(&scope, expression, "a string");
+        assert_eq!(cast_parts(&scope, expression), expected, "{expression}");
     }
     for expression in [
         // Three bytes for four elements, and five.
@@ -1486,16 +1521,16 @@ fn bit_stream_casts_from_strings_are_reported() {
 #[test]
 fn bit_stream_casts_take_the_size_of_a_stream_from_its_value() {
     let scope = scope_of_sv(STREAM_TARGETS);
-    for expression in [
-        "b_t'({>>{S}})",
-        "b_t'({>>{text(4)}})",
-        "b_t'({<< byte {text(3), 8'h64}})",
-        "d_t'({>>{text(3)}})",
+    for (expression, expected) in [
+        ("b_t'({>>{S}})", "{61 62 63 64}"),
+        ("b_t'({>>{text(4)}})", "{61 61 61 61}"),
+        ("b_t'({<< byte {text(3), 8'h64}})", "{64 61 61 61}"),
+        ("d_t'({>>{text(3)}})", "{61 61 61}"),
         // No bit at all leaves a dynamic array empty.
-        "d_t'({>>{EMPTY}})",
-        "m_t'({>>{text(2)}})",
+        ("d_t'({>>{EMPTY}})", "{}"),
+        ("m_t'({>>{text(2)}})", "{61 {} 61}"),
     ] {
-        assert_unevaluated_bit_stream_cast(&scope, expression, "an integral value");
+        assert_eq!(cast_parts(&scope, expression), expected, "{expression}");
     }
     for expression in [
         "b_t'({>>{SHORT}})",
@@ -1586,18 +1621,7 @@ fn a_bit_stream_cast_checks_known_widths_without_reading_operands() {
         // The cast writes its type, which an operator around it reads.
         let ty = typed_sv_diags(&scope, expression, &mut diagnostics);
         assert!(ty.is_aggregate(), "{expression}: {ty}");
-        assert!(
-            diagnostics.errors().is_empty(),
-            "{expression}: {diagnostics:?}"
-        );
-        let [report] = diagnostics.unsupported_constructs() else {
-            panic!("{expression}: {diagnostics:?}");
-        };
-        assert!(
-            report.message.starts_with("a bit-stream cast from "),
-            "{report:?}"
-        );
-        assert_eq!(reported_text(expression, report.range), expression);
+        assert!(diagnostics.is_empty(), "{expression}: {diagnostics:?}");
     }
     for expression in [
         // The destination itself is an error whatever the size of the stream.
@@ -1686,43 +1710,37 @@ fn a_bit_stream_cast_checks_known_widths_without_reading_operands() {
     assert_eq!(reported_text(expression, error.range), "[0+:2]");
 }
 
-/// The value of a cast is read after its type, and replaces what its type
-/// reported: one report is left, of the size the value has (§6.24.3).
+/// An operator types a cast before it reads the value, and a mismatch only
+/// the value shows is reported once (§6.24.3).
 #[test]
-fn a_bit_stream_cast_typed_before_its_value_is_reported_once() {
+fn a_bit_stream_cast_under_an_operator_gives_its_value_or_one_error() {
     let scope = scope_of_sv(&format!(
         "{STREAM_TARGETS} localparam b_t z = '{{1, 2, 3, 4}};"
     ));
-    let read = |expression: &str| {
+    for (ty, around, expected) in [
+        ("b_t", "@ == z", "0"),
+        ("b_t", "1 ? @ : z", "{61 61 61 61}"),
+        ("b_t", "(1 ? @ : z) === z", "0"),
+        ("b_t", "!(z != @)", "0"),
+        // A dynamic bound reads its argument in a separate probe (§20.7).
+        ("w_t", "$size(@)", "00000001"),
+        ("w_t", "$high(@)", "00000000"),
+        ("w_t", "$right(@)", "00000000"),
+    ] {
+        let fits = around.replace('@', &format!("{ty}'(text(4))"));
+        assert_eq!(cast_parts(&scope, &fits), expected, "{fits}");
+        let cast = format!("{ty}'(text(3))");
+        let expression = around.replace('@', &cast);
         let mut diagnostics = Diagnostics::new();
-        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
-        diagnostics
-    };
-    for count in [3, 4] {
-        for (ty, around) in [
-            ("b_t", "@ == z"),
-            ("b_t", "1 ? @ : z"),
-            ("b_t", "(1 ? @ : z) === z"),
-            ("b_t", "!(z != @)"),
-            // A dynamic bound reads its argument in a separate probe (§20.7).
-            ("w_t", "$size(@)"),
-            ("w_t", "$high(@)"),
-            ("w_t", "$right(@)"),
-        ] {
-            let cast = format!("{ty}'(text({count}))");
-            let expression = around.replace('@', &cast);
-            let diagnostics = read(&expression);
-            let (reports, others) = if count == 4 {
-                (diagnostics.unsupported_constructs(), diagnostics.errors())
-            } else {
-                (diagnostics.errors(), diagnostics.unsupported_constructs())
-            };
-            let [report] = reports else {
-                panic!("{expression}: {diagnostics:?}");
-            };
-            assert!(others.is_empty(), "{expression}: {diagnostics:?}");
-            assert_eq!(reported_text(&expression, report.range), cast);
-        }
+        assert_eq!(eval_sv_diags(&scope, &expression, &mut diagnostics), None);
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {diagnostics:?}");
+        };
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{expression}: {diagnostics:?}"
+        );
+        assert_eq!(reported_text(&expression, error.range), cast);
     }
 }
 
@@ -25669,73 +25687,172 @@ fn positional_patterns_diagnose_implicit_real_to_string_conversion() {
 }
 
 /// A cast of an unpacked array or struct to a type that neither matches
-/// its own nor is equivalent to it is no assignment: it is a bit-stream cast
-/// (IEEE 1800-2017 §6.24.3), or it changes the kind of the array (§7.6).
-/// Neither is read yet, so each is reported as unsupported at the cast and
-/// gives no value: an array of bytes as a packed word, two `int` elements
-/// as three, `int` elements as four-state ones, which are not equivalent to
-/// them (§6.22.2 c)), and a fixed-size array as a queue.
+/// its own nor is equivalent to it is a bit-stream cast (IEEE 1800-2017
+/// §6.24.3): the operand gives its bits in the order a streaming
+/// concatenation takes them, an associative array its elements in the order
+/// of its keys, and the destination takes them apart. A string drops the
+/// zero bytes it cannot hold (§6.16).
 #[test]
-fn casting_an_aggregate_is_reported() {
+fn casting_an_aggregate_takes_its_bits_apart() {
     let scope = scope_of_sv(
-        "typedef logic [15:0] word_t; typedef int three_t[3]; \
-         typedef logic signed [31:0] four_state_t[2]; typedef int queue_t[$]; \
-         localparam byte A[2] = '{8'h12, 8'h34}; localparam int B[2] = '{7, 9};",
+        "typedef logic [15:0] word_t; typedef logic signed [31:0] four_state_t[2]; \
+         typedef bit [0:1][7:0] packed_t; typedef shortint shorts_t[]; \
+         typedef struct { byte a; byte b; } s_t; typedef struct { string s; byte tail; } t_t; \
+         localparam byte A[2] = '{8'h12, 8'h34}; localparam int B[2] = '{7, 9}; \
+         localparam byte C[3:0] = '{8'h61, 0, 8'h62, 8'h63}; \
+         localparam logic [7:0] X[2] = '{8'h1x, 8'h34}; localparam s_t S = '{5, 6}; \
+         localparam t_t T = '{\"ab\", 8'h7f}; localparam byte E[] = '{}; \
+         localparam byte Q[$] = '{1, 2, 3, 4}; \
+         localparam byte K[int] = '{9: 8'h99, -1: 8'h11, 4: 8'h44, 7: 8'h77};",
     );
-    for cast in [
-        "word_t'(A)",
-        "three_t'(B)",
-        "four_state_t'(B)",
-        "queue_t'(B)",
+    for (expression, expected) in [
+        ("word_t'(A)", "1234"),
+        ("packed_t'(A)", "1234"),
+        ("word_t'(S)", "0506"),
+        ("word_t'(X)", "1x34"),
+        ("shortint'(X)", "1034"),
+        ("int'(Q)", "01020304"),
+        ("int'(K)", "11447799"),
+        ("four_state_t'(B)", "{00000007 00000009}"),
+        ("s_t'(A)", "{12 34}"),
+        ("shorts_t'(C)", "{6100 6263}"),
+        ("shorts_t'(E)", "{}"),
+        ("string'(C)", "\"abc\""),
+        ("string'(E)", "\"\""),
+        ("t_t'(Q)", "{\"\\u{1}\\u{2}\\u{3}\" 04}"),
+        ("shortint'(s_t'(A))", "1234"),
     ] {
-        for want in [false, true] {
-            let node = expr_sv(cast);
-            let written = node
-                .descendant(iapyx_syntax::SyntaxKind::CAST_EXPR)
-                .expect("a cast");
-            let mut diagnostics = Diagnostics::new();
-            let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
-            if want {
-                assert_eq!(evaluator.evaluate(&node, None), None, "{cast}");
-            } else {
-                assert_eq!(evaluator.type_of(&node), DataType::Error, "{cast}");
-            }
-            assert!(
-                diagnostics.errors().is_empty(),
-                "{cast}: {:?}",
-                diagnostics.errors()
-            );
-            let [unsupported] = diagnostics.unsupported_constructs() else {
-                panic!("{cast}: {:?}", diagnostics.all());
-            };
-            assert_eq!(
-                unsupported.message,
-                "a cast of an unpacked array or struct to a type that is not equivalent to its \
-                 own is not supported yet",
-                "{cast}"
-            );
-            assert_eq!(unsupported.range, written.text_range(), "{cast}");
-            assert_eq!(written.text(), cast);
-        }
+        assert_eq!(cast_parts(&scope, expression), expected, "{expression}");
+    }
+    // `T` holds three bytes.
+    assert_illegal_bit_stream_cast(&scope, "shorts_t'(T)");
+}
+
+/// An operand that does not fill the destination is an error at the cast,
+/// before it is read where its type gives the size, and so is one that is
+/// no stream of bits (§6.24.3). A bit-stream cast to an integral type does
+/// not extend or truncate.
+#[test]
+fn casts_of_aggregates_that_cannot_fit_are_language_errors() {
+    let scope = scope_of_sv(
+        "typedef int three_t[3]; typedef byte keyed_t[int]; typedef byte b_t[2]; \
+         typedef logic [63:0] wide_t; \
+         localparam int B[2] = '{7, 9}; localparam byte Q[$] = '{1, 2, 3}; \
+         localparam real R[1] = '{1.5}; byte v[3];",
+    );
+    for expression in [
+        "three_t'(B)",
+        "int'(B)",
+        "shortint'(Q)",
+        "int'(Q)",
+        "keyed_t'(B)",
+        "wide_t'(R)",
+        "b_t'(R)",
+    ] {
+        assert_illegal_bit_stream_cast(&scope, expression);
+    }
+    // A size cast takes an integral expression alone (§6.24.1).
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(&scope, "64'(B)", &mut diagnostics), None);
+    let [error] = diagnostics.errors() else {
+        panic!("{diagnostics:?}");
+    };
+    assert_eq!(
+        error.message,
+        "the operand of a size cast shall be an integral value, and this is int $ [0:1]"
+    );
+    assert_eq!(reported_text("64'(B)", error.range), "(B)");
+    for expression in ["three_t'(B)", "b_t'(v)", "keyed_t'(Q)", "wide_t'(R)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression}"
+        );
+        assert_eq!(
+            diagnostics.errors().len(),
+            1,
+            "{expression}: {diagnostics:?}"
+        );
     }
 }
 
-/// A cast to an equivalent type reads its operand, so an integral value cast
-/// to an unpacked array inside it, which is not read yet (IEEE 1800-2017
-/// §6.24.3), is the one thing reported, at the inner cast.
+/// A cast between a fixed-size array, a dynamic array and a queue of
+/// equivalent elements gives what an assignment gives (§6.24.1, §7.6): a
+/// bounded queue keeps what its bound allows, and a fixed-size array takes
+/// as many elements as it has. Elements that are no bit-stream type are
+/// copied as well.
 #[test]
-fn a_cast_around_an_unread_bit_stream_cast_adds_no_report() {
+fn a_cast_between_kinds_of_array_gives_what_an_assignment_gives() {
+    let scope = scope_of_sv(
+        "typedef int queue_t[$]; typedef int short_t[$:0]; typedef int dynamic_t[]; \
+         typedef int pair_t[1:0]; typedef real reals_t[$]; typedef string names_t[]; \
+         localparam int B[2] = '{7, 9}; localparam int Q[$] = '{1, 2}; \
+         localparam int L[$] = '{1, 2, 3}; localparam string N[2] = '{\"ab\", \"c\"}; \
+         localparam real R[2] = '{1.5, 2.5};",
+    );
+    for (expression, expected) in [
+        ("queue_t'(B)", "{00000007 00000009}"),
+        ("short_t'(B)", "{00000007}"),
+        ("dynamic_t'(Q)", "{00000001 00000002}"),
+        ("pair_t'(Q)", "{00000001 00000002}"),
+        ("names_t'(N)", "{\"ab\" \"c\"}"),
+    ] {
+        assert_eq!(cast_parts(&scope, expression), expected, "{expression}");
+    }
+    assert_eq!(
+        eval_sv(&scope, "reals_t'(R)"),
+        Value::Array(vec![Value::Real(1.5), Value::Real(2.5)])
+    );
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(&scope, "pair_t'(L)", &mut diagnostics), None);
+    let [error] = diagnostics.errors() else {
+        panic!("{diagnostics:?}");
+    };
+    assert_eq!(
+        error.message,
+        "`L` is a value of type `int $ [$]`, and the target has type `int $ [1:0]`"
+    );
+    assert_eq!(reported_text("pair_t'(L)", error.range), "L");
+}
+
+/// A part that takes no bits of the stream still takes room, so a type of
+/// more parts than a constant may hold is an error at the cast and no
+/// allocation (§6.24.3).
+#[test]
+fn a_bit_stream_cast_to_too_many_parts_is_an_error() {
+    let scope = scope_of_sv(
+        "typedef string names_t[1 << 30]; typedef byte lists_t[1 << 30][]; \
+         typedef struct { byte head; byte data[1 << 16][]; } wide_t; typedef wide_t wides_t[];",
+    );
+    for expression in ["names_t'(8'h61)", "lists_t'(8'h61)", "wides_t'(1024'h0)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {diagnostics:?}");
+        };
+        assert_eq!(reported_text(expression, error.range), expression);
+    }
+    assert_eq!(cast_parts(&scope, "$size(wides_t'(16'h0))"), "00000002");
+}
+
+/// A cast to an equivalent type around a bit-stream cast gives the value of
+/// the inner one (IEEE 1800-2017 §6.24.1, §6.24.3), and an error of the
+/// inner cast is the one thing reported.
+#[test]
+fn a_cast_around_a_bit_stream_cast_gives_its_value() {
     let scope = scope_of_sv("typedef byte b_t[4]; typedef byte down_t[3:0];");
-    let inner = "b_t'(32'h12345678)";
     for outer in ["b_t", "down_t", "const"] {
+        let expression = format!("{outer}'(b_t'(32'h12345678))");
+        assert_eq!(cast_parts(&scope, &expression), "{12 34 56 78}");
+        let inner = "b_t'(16'h1234)";
         let expression = format!("{outer}'({inner})");
         let mut diagnostics = Diagnostics::new();
         assert_eq!(eval_sv_diags(&scope, &expression, &mut diagnostics), None);
-        assert_eq!(diagnostics.all().len(), 1, "{expression}: {diagnostics:?}");
-        let [report] = diagnostics.unsupported_constructs() else {
+        let [error] = diagnostics.errors() else {
             panic!("{expression}: {diagnostics:?}");
         };
-        assert_eq!(reported_text(&expression, report.range), inner);
+        assert_eq!(reported_text(&expression, error.range), inner);
     }
 }
 
@@ -36555,9 +36672,9 @@ fn a_function_that_returns_an_aggregate_reports_what_breaks_a_rule_where_it_is_w
             "`$clog2` needs an integral argument, and this is a struct { int a, byte b }",
         ),
         (
-            "localparam int X = string'(mk(1)).len();",
+            "localparam real X = real'(mk(1));",
             "mk(1)",
-            "the operand of a cast to `string` shall be an integral value or a string, and this is struct { int a, byte b }",
+            "the operand of a cast to `real` shall be an integral value, a real or a string, and this is struct { int a, byte b }",
         ),
         (
             "localparam int X = arr(10)[1:0];",

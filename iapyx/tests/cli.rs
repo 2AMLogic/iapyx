@@ -369,7 +369,7 @@ endmodule\n",
 }
 
 #[test]
-fn a_bit_stream_cast_to_an_unpacked_type_reports_only_the_cast() {
+fn a_bit_stream_cast_to_an_unpacked_type_is_accepted() {
     let sources = Sources::new("bit-stream-cast");
     sources.write("cast.sv", &cast_module("byte b_t[4]", "32'h12345678"));
     // The cast reads the concatenation as a 32-bit vector even though the
@@ -389,29 +389,16 @@ fn a_bit_stream_cast_to_an_unpacked_type_reports_only_the_cast() {
   localparam int P = f();
 endmodule\n",
     );
-    for (file, location) in [
-        ("cast.sv", "3:22"),
-        ("concat.sv", "3:22"),
-        ("struct.sv", "4:13"),
-    ] {
-        assert_only_the_cast_is_unsupported(&sources, file, location);
+    for file in ["cast.sv", "concat.sv", "struct.sv"] {
+        assert_cast_is_accepted(&sources, file);
     }
 }
 
-/// The run of `file` waits on one construct alone, the bit-stream cast at
-/// `location`, which the typing section reports.
-fn assert_only_the_cast_is_unsupported(sources: &Sources, file: &str, location: &str) {
+/// The run of `file` reads its bit-stream cast and reports nothing.
+fn assert_cast_is_accepted(sources: &Sources, file: &str) {
     let run = sources.iapyx(&[file]);
-    assert_eq!(run.status, UNSUPPORTED, "{file}: {}", run.stderr);
-    assert_eq!(run.lines().len(), 1, "{file}: {}", run.stderr);
-    assert!(
-        run.stderr
-            .starts_with(&format!("{file}:{location}: error: ")),
-        "{}",
-        run.stderr
-    );
-    assert!(run.stderr.contains("bit-stream cast"), "{}", run.stderr);
-    assert!(run.stderr.ends_with(" [typing]\n"), "{}", run.stderr);
+    assert_eq!(run.status, ACCEPTED, "{file}: {}", run.stderr);
+    assert_eq!(run.stderr, "", "{file}");
 }
 
 fn assert_only_the_cast_is_rejected(sources: &Sources, source: &str, location: &str) {
@@ -461,10 +448,9 @@ const DYNAMIC_MEMBER: &str = "struct { byte head; byte data[]; byte tail; } b_t"
 
 /// A bit-stream cast whose size a value gives is legal where the stream
 /// fits: into a dynamic array, a queue or a struct with one, and from a
-/// string (IEEE 1800-2017 §6.24.3). It waits on the evaluator and is no
-/// error of the source.
+/// string (IEEE 1800-2017 §6.24.3).
 #[test]
-fn a_bit_stream_cast_of_a_dynamic_size_reports_only_the_cast() {
+fn a_bit_stream_cast_of_a_dynamic_size_is_accepted() {
     let sources = Sources::new("dynamic-bit-stream-cast");
     for (file, declaration, result) in [
         ("dynamic.sv", "byte b_t[]", "b.size()"),
@@ -475,13 +461,13 @@ fn a_bit_stream_cast_of_a_dynamic_size_reports_only_the_cast() {
             file,
             &local_cast_module(declaration, "32'h12345678", result),
         );
-        assert_only_the_cast_is_unsupported(&sources, file, "4:13");
+        assert_cast_is_accepted(&sources, file);
     }
     sources.write(
         "string.sv",
         &string_cast_module("abcd", "localparam b_t X = b_t'(S);"),
     );
-    assert_only_the_cast_is_unsupported(&sources, "string.sv", "4:22");
+    assert_cast_is_accepted(&sources, "string.sv");
 }
 
 /// A stream the destination cannot take is an error of the source, and
@@ -548,7 +534,7 @@ endmodule\n"
         "{>>{a with [0:i]}}",
     ] {
         sources.write("fits.sv", &queried(operand));
-        assert_only_the_cast_is_unsupported(&sources, "fits.sv", "4:28");
+        assert_cast_is_accepted(&sources, "fits.sv");
     }
 }
 
@@ -574,7 +560,7 @@ endmodule\n"
         );
         if fits {
             sources.write("cast.sv", &source);
-            assert_only_the_cast_is_unsupported(&sources, "cast.sv", "4:28");
+            assert_cast_is_accepted(&sources, "cast.sv");
         } else {
             assert_only_the_cast_is_rejected(&sources, &source, "4:28");
         }
@@ -614,7 +600,7 @@ endmodule\n"
         );
         if fits {
             sources.write("cast.sv", &source);
-            assert_only_the_cast_is_unsupported(&sources, "cast.sv", "6:18");
+            assert_cast_is_accepted(&sources, "cast.sv");
         } else {
             assert_only_the_cast_is_rejected(&sources, &source, "6:18");
         }
@@ -657,7 +643,7 @@ endmodule\n"
         );
         if fits {
             sources.write("cast.sv", &source);
-            assert_only_the_cast_is_unsupported(&sources, "cast.sv", "6:13");
+            assert_cast_is_accepted(&sources, "cast.sv");
         } else {
             assert_only_the_cast_is_rejected(&sources, &source, "6:13");
         }
@@ -665,7 +651,7 @@ endmodule\n"
 }
 
 /// An indexed range starting outside the array can contribute zero elements.
-/// A nonzero count fails at the range before the cast can be reported.
+/// A nonzero count fails at the range, before the cast takes the stream.
 #[test]
 fn a_bit_stream_cast_checks_the_selected_elements_of_a_with_range() {
     let sources = Sources::new("bit-stream-cast-empty-range");
@@ -684,7 +670,7 @@ endmodule\n"
             )
         };
         sources.write("empty.sv", &module(0));
-        assert_only_the_cast_is_unsupported(&sources, "empty.sv", "5:13");
+        assert_cast_is_accepted(&sources, "empty.sv");
         let run = sources.write("bad.sv", &module(1)).iapyx(&["bad.sv"]);
         assert_eq!(run.status, REJECTED, "{}", run.stderr);
         assert_eq!(run.lines().len(), 1, "{}", run.stderr);
@@ -714,8 +700,8 @@ endmodule\n",
 
 /// An operator types its operands before it reads them. What the value of a
 /// cast shows is reported all the same: the size of a string that does not
-/// fit and a read that is no constant are errors of the source, and the
-/// cast is unsupported only where nothing else is wrong with it.
+/// fit and a read that is no constant are each one error of the source, and
+/// a value that fits is none.
 #[test]
 fn a_bit_stream_cast_under_an_operator_reports_what_its_value_shows() {
     let sources = Sources::new("bit-stream-cast-operators");
@@ -768,31 +754,31 @@ fn a_bit_stream_cast_under_an_operator_reports_what_its_value_shows() {
         );
         for (ty, value) in [("string", "\"abcd\""), ("int", "42")] {
             sources.write("fits.sv", &operand_call_module(ty, value, declaration));
-            assert_only_the_cast_is_unsupported(&sources, "fits.sv", &format!("8:{column}"));
+            assert_cast_is_accepted(&sources, "fits.sv");
         }
     }
 }
 
-/// A cast that is typed and not run stays unsupported, and the string it
-/// would read is not counted: its function does not run. An error of the
-/// source in the same expression is the one report.
+/// The string a cast would read is not counted where the cast is typed and
+/// not run: its function does not run. An error of the source in the same
+/// expression is the one report.
 #[test]
 fn a_bit_stream_cast_that_is_not_run_reads_no_operand() {
     let sources = Sources::new("bit-stream-cast-unread");
-    for (declaration, location) in [
-        ("localparam b_t X = 1 ? z : b_t'(g());", "8:30"),
-        ("localparam int X = 1 || b_t'(g()) == z;", "8:27"),
-        ("localparam int X = $bits(b_t'(g()));", "8:28"),
-        ("localparam int X = $bits(1 ? b_t'(g()) : z);", "8:32"),
-        ("localparam int X = $bits(c_t'(b_t'(g())));", "8:33"),
-        ("localparam b_t X = 0 ? const'(b_t'(g())) : z;", "8:33"),
+    for declaration in [
+        "localparam b_t X = 1 ? z : b_t'(g());",
+        "localparam int X = 1 || b_t'(g()) == z;",
+        "localparam int X = $bits(b_t'(g()));",
+        "localparam int X = $bits(1 ? b_t'(g()) : z);",
+        "localparam int X = $bits(c_t'(b_t'(g())));",
+        "localparam b_t X = 0 ? const'(b_t'(g())) : z;",
     ] {
         for value in ["\"abc\"", "\"abcd\""] {
             sources.write(
                 "cast.sv",
                 &operand_call_module("string", value, declaration),
             );
-            assert_only_the_cast_is_unsupported(&sources, "cast.sv", location);
+            assert_cast_is_accepted(&sources, "cast.sv");
         }
     }
     for (declaration, location) in [
@@ -836,10 +822,10 @@ endmodule\n"
         };
         let at = format!("7:{column}");
         sources.write("query.sv", &module("abcd"));
-        assert_only_the_cast_is_unsupported(&sources, "query.sv", &at);
+        assert_cast_is_accepted(&sources, "query.sv");
         if query == "left" {
             sources.write("query.sv", &module("abc"));
-            assert_only_the_cast_is_unsupported(&sources, "query.sv", &at);
+            assert_cast_is_accepted(&sources, "query.sv");
         } else {
             assert_only_the_cast_is_rejected(&sources, &module("abc"), &at);
         }
@@ -866,7 +852,7 @@ fn a_bit_stream_cast_in_a_type_query_checks_the_call_body() {
 
 /// The return type of `g` supplies the width in both forms. A constant
 /// initializer also needs its value, so an illegal read in `g` is the
-/// diagnostic even though the evaluator cannot perform the cast.
+/// diagnostic.
 #[test]
 fn a_bit_stream_cast_checks_its_constant_operand() {
     let sources = Sources::new("bit-stream-cast-operand");
@@ -902,7 +888,7 @@ endmodule\n",
             run.stderr
         );
         sources.write("constant.sv", &module("42"));
-        assert_only_the_cast_is_unsupported(&sources, "constant.sv", "11:13");
+        assert_cast_is_accepted(&sources, "constant.sv");
     }
 }
 
