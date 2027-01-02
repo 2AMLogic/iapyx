@@ -1799,6 +1799,9 @@ impl Elaborator<'_> {
                     NonValueName::Instance(_) => {
                         format!("`{name}` names an instance and cannot be called")
                     }
+                    NonValueName::LocalDefinition(_) => {
+                        format!("`{name}` names a local definition and cannot be called")
+                    }
                     NonValueName::Genvar(_) => {
                         format!("`{name}` names a genvar outside its generate loop and cannot be called")
                     }
@@ -1812,7 +1815,7 @@ impl Elaborator<'_> {
                 };
                 return Err(message);
             }
-            scope = self.design().scope(id).parent;
+            scope = self.lexical_parent(id);
         }
         Err(format!("nothing declares `{name}`"))
     }

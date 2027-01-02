@@ -341,8 +341,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   (§13.3, §23.9). An [automatic local](elaboration-coverage/disagreements/1552-an-automatic-string-of-a-static-task.md)
   hides an enclosing match but cannot supply a type through a hierarchical
   name (§6.21). An instance array reserves its name while
-  its bounds are unknown, as does a nested module, whose body is not
-  elaborated. Each rebuild checks the operand types again,
+  its bounds are unknown. A nested body searches its declaring instance
+  first. A nested program reserves its instance name even though its
+  body is not elaborated. Each rebuild checks the operand types again,
   since a nearer declaration can hide an enclosing string. A count can
   itself contain a string replication. Once those counts settle, the
   pass binds new `defparam` target indices. If another override makes

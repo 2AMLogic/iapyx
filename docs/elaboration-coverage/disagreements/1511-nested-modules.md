@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| Module `inner` inside `top`, reading `outer` in an initial process | Prints `top.inner 1` once, or `top.inner 0` with a local `outer`. With an input port it prints nothing. It rejects `inner i();` as an unknown module type. | Reports nested modules as unsupported | Builds `top.inner` with the enclosing or shadowing object, no child for the unused module with a port, and only `top.i` for the explicit instance. | IEEE 1800-2017 §3.13 and §23.4 give the declaration local scope and a portless module an implicit instance when no explicit instantiation names it. See `tests/elaboration_differential/nested_declarations.rs::nested_modules_and_interfaces_select_the_local_body`. |
