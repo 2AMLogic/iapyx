@@ -439,7 +439,9 @@ impl ArrayDimension {
                 a.left.abs_diff(a.right) == b.left.abs_diff(b.right)
             }
             (Self::Associative(a), Self::Associative(b)) => a.equivalent_element(b),
-            _ => self == from,
+            // Matching dimensions are equivalent (§6.22.2(a)). Queue
+            // bounds apply when writing the destination (§7.10.5).
+            _ => self.matches_dimension(from),
         }
     }
 
