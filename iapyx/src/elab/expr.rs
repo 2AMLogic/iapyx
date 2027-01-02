@@ -60,10 +60,20 @@ impl ImplicitNets {
         }
     }
 
-    /// Parentheses preserve a destination. Only a concatenation contains
-    /// further lvalues (IEEE 1800 A.8.5), so f(x) and {2{x}} cannot declare x.
+    /// Parentheses preserve a destination. Concatenations, streams and
+    /// assignment patterns contain further destinations (§10.9, §11.4.14.3, A.8.5).
     pub(super) fn operand(self, kind: SyntaxKind) -> Self {
-        if self == Self::Target && !matches!(kind, EXPR | PAREN_EXPR | CONCAT | PATH_EXPR) {
+        if self == Self::Target
+            && !matches!(
+                kind,
+                EXPR | PAREN_EXPR
+                    | CONCAT
+                    | STREAM_CONCAT
+                    | PATH_EXPR
+                    | ASSIGN_PATTERN
+                    | TYPED_ASSIGN_PATTERN
+            )
+        {
             Self::None
         } else {
             self
@@ -90,7 +100,15 @@ impl Elaborator<'_> {
         if node.contains_error_node() {
             return self.unread_expr(loc);
         }
-        let ctx = ctx.with_implicit_nets(ctx.implicit_nets.operand(node.kind()));
+        let ctx = Ctx {
+            implicit_nets: ctx.implicit_nets.operand(node.kind()),
+            destination: ctx.destination
+                && matches!(
+                    node.kind(),
+                    EXPR | PAREN_EXPR | CONCAT | ASSIGN_PATTERN | TYPED_ASSIGN_PATTERN
+                ),
+            ..ctx
+        };
         match node.kind() {
             EXPR => {
                 let Some(inner) = node
@@ -195,7 +213,20 @@ impl Elaborator<'_> {
                 self.builder.add_expr(Expr { kind, loc })
             }
             kind => {
-                let (section, what) = unread_expression(kind);
+                // Streams and assignment patterns still declare their scalar
+                // destinations even though the write cannot be lowered yet
+                // (§6.10, §10.9, §11.4.14.3).
+                let driven = ctx.implicit_nets == ImplicitNets::Target;
+                if driven && matches!(kind, STREAM_CONCAT | ASSIGN_PATTERN | TYPED_ASSIGN_PATTERN) {
+                    let mut paths = Vec::new();
+                    crate::names::assigned_net_names(node, &mut paths);
+                    for path in paths {
+                        if let Some(name) = implicit_name(&path) {
+                            self.expression_object(ctx, name, self.loc(&path), true);
+                        }
+                    }
+                }
+                let (section, what) = unread_expression(kind, driven || ctx.destination);
                 self.unsupported(section, loc, what);
                 self.unread_expr(loc)
             }
@@ -494,9 +525,13 @@ impl Elaborator<'_> {
         };
         // A hierarchical part can still turn out to be a string. Allow
         // its count to resolve too, without declaring an implicit net for
-        // an unknown packed count.
+        // an unknown packed count. The built hierarchy already holds the
+        // type of such a part of a connection: where it is a string, the
+        // count is the runtime operand it is beside a local string.
         let string = self.string_count_type(ctx, &count, operand.syntax(), &[]);
-        let count_ctx = if string.is_some() {
+        let count_ctx = if string.is_some()
+            || self.hierarchy.scopes[ctx.plan_scope].repeats_hierarchical_string(loc)
+        {
             ctx
         } else if ctx.fold_selects && node.language().is_systemverilog() {
             ctx.with_implicit_nets(ImplicitNets::None)
@@ -722,7 +757,7 @@ impl Elaborator<'_> {
             return self.unread_expr(loc);
         };
         let selected = path.selects().next().is_some();
-        let implicit = ctx.implicit_nets != ImplicitNets::None && !selected;
+        let implicit = ctx.implicit_nets != ImplicitNets::None && implicit_name(node).is_some();
         let Some(object) = self.expression_object(ctx, name, loc, implicit) else {
             return self.unread_expr(loc);
         };
@@ -828,7 +863,7 @@ impl Elaborator<'_> {
         );
     }
 
-    /// Keep constant operands for array splitting and timing checks. Return
+    /// Keep constant operands for connection and timing checks. Return
     /// whether evaluation needed a runtime value. A failed fold alone
     /// proves nothing about constancy, and a type query can read a net
     /// without needing its value (IEEE 1800 §11.2.1).
@@ -845,9 +880,7 @@ impl Elaborator<'_> {
             plan::expression_resolved(self.hierarchy, ctx.plan_scope, node, site)
         });
         if let Some(value) = evaluated.value.to_i128() {
-            if ctx.array_actual {
-                self.array_constants.insert(expr, value);
-            }
+            self.folded_operands.insert(expr, value);
             if let Ok(value) = i64::try_from(value) {
                 self.builder
                     .specify_facts()
@@ -2158,6 +2191,14 @@ fn is_operation(node: &SyntaxNode) -> bool {
     )
 }
 
+/// Only a simple or escaped identifier can declare an implicit net (§6.10).
+pub(super) fn implicit_name(node: &SyntaxNode) -> Option<&str> {
+    match node.first_token()?.kind() {
+        IDENT | ESCAPED_IDENT => simple_name(node),
+        _ => None,
+    }
+}
+
 /// The simple identifier a node is, when it is one: a name with no select.
 pub(crate) fn simple_name(node: &SyntaxNode) -> Option<&str> {
     (node.kind() == PATH_EXPR
@@ -2281,11 +2322,15 @@ pub(super) fn binary_op(kind: SyntaxKind) -> Option<BinaryOp> {
 }
 
 /// The section an unread expression belongs to, and how to name it.
-fn unread_expression(kind: SyntaxKind) -> (Section, &'static str) {
+fn unread_expression(kind: SyntaxKind, destination: bool) -> (Section, &'static str) {
     match kind {
         MACRO_ITEM => (Section::Macros, "a text macro left unexpanded"),
         INSIDE_EXPR => (Section::SvExpressions, "an `inside` expression"),
         MATCHES_EXPR => (Section::SvExpressions, "a `matches` expression"),
+        ASSIGN_PATTERN | TYPED_ASSIGN_PATTERN if destination => (
+            Section::SvExpressions,
+            "an assignment pattern as the target of an assignment",
+        ),
         ASSIGN_PATTERN | TYPED_ASSIGN_PATTERN => (Section::SvExpressions, "an assignment pattern"),
         STREAM_CONCAT => (Section::SvExpressions, "a streaming concatenation"),
         TYPE_EXPR => (Section::SvExpressions, "a `type` expression"),

@@ -180,8 +180,8 @@ class OracleTestCase(unittest.TestCase):
                 env[key] = value
         return env
 
-    def oracle(self, *args, **overrides):
-        cmd = [sys.executable, str(ORACLE), *map(str, args)]
+    def _run_oracle(self, script, *args, **overrides):
+        cmd = [sys.executable, str(script), *map(str, args)]
         result = subprocess.run(
             cmd,
             check=False,
@@ -191,6 +191,9 @@ class OracleTestCase(unittest.TestCase):
         )
         result.lines = result.stdout.splitlines()
         return result
+
+    def oracle(self, *args, **overrides):
+        return self._run_oracle(ORACLE, *args, **overrides)
 
     def symlink(self, name):
         bindir = self.tmp / "bin"
@@ -202,16 +205,7 @@ class OracleTestCase(unittest.TestCase):
         return link
 
     def via_symlink(self, name, *args, **overrides):
-        cmd = [sys.executable, str(self.symlink(name)), *map(str, args)]
-        result = subprocess.run(
-            cmd,
-            check=False,
-            capture_output=True,
-            text=True,
-            env=self.environment(**overrides),
-        )
-        result.lines = result.stdout.splitlines()
-        return result
+        return self._run_oracle(self.symlink(name), *args, **overrides)
 
     def calls(self):
         path = self.home / "calls"

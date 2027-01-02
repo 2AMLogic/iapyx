@@ -631,6 +631,14 @@ impl Value {
         )
     }
 
+    /// Whether an aggregate value, or a value for an aggregate, does not fit
+    /// `target`. Types that are assignment compatible leave this to the
+    /// value: a queue has its size only there, and a fixed array takes as
+    /// many elements as it has (IEEE 1800-2017 §7.6).
+    pub(crate) fn misfits_aggregate(&self, target: &DataType) -> bool {
+        (target.is_aggregate() || self.is_aggregate()) && !self.fits(target)
+    }
+
     /// Whether the value can take the type `target`, as an assignment gives
     /// it one (IEEE 1800-2017 §10.8): an integral value, a real or a string
     /// takes an integral type, a real takes a real type, a string takes a

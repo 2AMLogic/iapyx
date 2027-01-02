@@ -15791,6 +15791,9 @@ fn a_write_of_an_input_formal_of_a_checker_is_reported() {
         "initial ++a;",
         "initial force a = 1;",
         "initial {f, a} = 0;",
+        "int w[2]; initial '{a, f} <= w;",
+        "typedef int row_t[2]; row_t w; initial row_t'{f, a} <= w;",
+        "typedef int row_t[2]; row_t w[1]; initial '{row_t'{a, f}} <= w;",
         "function void g(); a = 1; endfunction",
         "checker inner; initial a = 1; endchecker",
     ] {
@@ -15804,6 +15807,7 @@ fn a_write_of_an_input_formal_of_a_checker_is_reported() {
         "initial g = a;",
         "int v; initial v = a;",
         "int v[2]; initial v[a] = 1;",
+        "int v[2], w[2]; initial type(w)'{v[a], f} = '{a, a};",
         "function void h(int a); a = 1; endfunction",
         "initial begin : n int a; a = 1; end",
         "initial for (int a = 0; a < 2; a++) f = a;",
@@ -17296,6 +17300,9 @@ fn an_undeclared_name_in_an_implicit_net_position_declares_a_net() {
     // nested or not; a selected one is not, nor is its slice size.
     for (left, nets, reported) in [
         ("{<<{x, y}}", &["x", "y"][..], &[][..]),
+        ("{>>{(x), y}}", &["x", "y"], &[]),
+        ("{>>{(x[0]), y}}", &["y"], &["`x` is not declared"]),
+        ("{>>{(~x), y}}", &["y"], &["`x` is not declared"]),
         ("{<<2{x, y}}", &["x", "y"], &[]),
         ("{<<{{x, y}, z}}", &["x", "y", "z"], &[]),
         ("{<<{{>>{x, y}}, z}}", &["x", "y", "z"], &[]),
@@ -17338,6 +17345,44 @@ fn an_undeclared_name_in_an_implicit_net_position_declares_a_net() {
         .collect::<Vec<_>>();
     assert_eq!(uses.len(), 2, "{uses:?}");
     assert_eq!(uses[0], uses[1], "one net");
+}
+
+/// A simple name in a pattern on the left of a continuous assignment
+/// declares a scalar net (§6.10), through nested patterns too. A select
+/// and the expression that gives the pattern its type declare none.
+#[test]
+fn a_pattern_target_declares_implicit_nets_for_its_members() {
+    for (target, source) in [
+        ("'{a, b}", "w"),
+        ("row_t'{a, b}", "w"),
+        ("'{row_t'{a, b}}", "m"),
+        ("type(m)'{'{a, b}}", "m"),
+    ] {
+        let design = resolve(&format!(
+            "module top; typedef logic row_t[2]; row_t w, m[1];
+               assign {target} = {source};
+               wire z = a & b;
+             endmodule"
+        ));
+        clean(&design);
+        for name in ["a", "b"] {
+            assert_eq!(
+                declared(&design, element(&design, "top"), name),
+                SymbolKind::Net
+            );
+            all_resolved(&design, name);
+        }
+    }
+    for target in ["'{a[i], b}", "type(i)'{a[0], b}"] {
+        let design = resolve(&format!(
+            "module top; wire [1:0] a; logic w[2]; assign {target} = w; endmodule"
+        ));
+        one_error(&design, &["`i` is not declared"]);
+        assert_eq!(
+            declared(&design, element(&design, "top"), "b"),
+            SymbolKind::Net
+        );
+    }
 }
 
 /// A port connection and a terminal declare a net for each name their
@@ -42077,6 +42122,9 @@ fn an_assignment_to_a_triggered_state_is_reported() {
         "initial --e.triggered;",
         "initial {x, {e.triggered}} = 2'b0;",
         "initial {<<{e.triggered, x}} = 2'b0;",
+        "initial '{e.triggered, x} = a;",
+        "typedef logic [1:0] pair_t; initial pair_t'{x, e.triggered} = a;",
+        "logic [0:0][1:0] w; initial type(w)'{'{e.triggered, x}} = w;",
         "initial ev[0].triggered = 1;",
         "initial top.e.triggered = 1;",
         "initial s.triggered = 1;",
@@ -42100,6 +42148,7 @@ fn an_assignment_to_a_triggered_state_is_reported() {
         "initial x = e.triggered;",
         "initial a[e.triggered] = 1;",
         "initial {a[ev[1].triggered], x} <= s.triggered;",
+        "initial '{a[e.triggered], x} = a;",
     ] {
         clean(&resolve(&module(item)));
     }

@@ -14,8 +14,8 @@ use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, Range, StructType,
 };
 use crate::typing::evaluator::{
-    checked_width, stream_at, Context, Evaluated, Evaluator, OperandState, PatternOrigin,
-    SharedReads, Unwrapped, SELF,
+    checked_width, Context, Evaluated, Evaluator, OperandState, PatternOrigin, SharedReads,
+    StreamWidth, Unwrapped, SELF,
 };
 use crate::typing::expr::{
     contains_call, counts_from_last, index_number, integral_bits, last_index, operands,
@@ -27,7 +27,7 @@ use crate::typing::operators::{
     can_order_strings, compare_strings, is_unbounded_endpoint, operands_of, string_of,
     unparenthesized,
 };
-use crate::typing::scope::{Binding, LocalNames};
+use crate::typing::scope::{Binding, DelayCorner, LocalNames};
 use crate::typing::value::{AggregateSize, Value};
 
 /// Whether the actual is a string literal for a one-dimensional array
@@ -88,6 +88,360 @@ fn stream_slice_bits(ty: &DataType) -> Option<u128> {
             })
         }
         ty if ty.is_integral() || ty.is_real() => ty.value_bits(),
+        _ => None,
+    }
+}
+
+/// The greatest common divisor, which is the other number where one is zero.
+fn gcd(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+impl StreamWidth {
+    fn exact(bits: u128) -> Self {
+        Self {
+            least: bits,
+            parts: Vec::new(),
+        }
+    }
+
+    fn any() -> Self {
+        Self {
+            least: 0,
+            parts: vec![(Self::exact(1), u128::MAX)],
+        }
+    }
+
+    /// Up to `count` more elements, each as wide as `element` can be.
+    fn add_elements(&mut self, element: Self, count: u128) {
+        match self.parts.iter_mut().find(|(held, _)| *held == element) {
+            Some((_, most)) => *most = most.saturating_add(count),
+            None => self.parts.push((element, count)),
+        }
+    }
+
+    /// The width of the two streams after each other.
+    fn and(mut self, other: Self) -> Option<Self> {
+        self.least = self.least.checked_add(other.least)?;
+        for (element, count) in other.parts {
+            self.add_elements(element, count);
+        }
+        Some(self)
+    }
+
+    /// The width of exactly `count` elements of this width.
+    fn times(&self, count: u128) -> Option<Self> {
+        if count == 0 {
+            return Some(Self::exact(0));
+        }
+        Some(Self {
+            least: self.least.checked_mul(count)?,
+            parts: self
+                .parts
+                .iter()
+                .map(|(element, most)| (element.clone(), most.saturating_mul(count)))
+                .collect(),
+        })
+    }
+
+    /// The width of `minimum` to `maximum` elements of this width. What an
+    /// element holds beyond its fixed bits comes with those bits only, so an
+    /// element that may be absent stays one part.
+    fn repeated(self, minimum: u128, maximum: u128) -> Option<Self> {
+        // Elements with no fixed bits can all be there and empty.
+        if self.least == 0 {
+            return self.times(maximum);
+        }
+        let mut width = self.times(minimum)?;
+        if maximum > minimum {
+            width.add_elements(self, maximum - minimum);
+        }
+        Some(width)
+    }
+
+    /// The width of one of two values of equivalent types, which differ in
+    /// the bounds of their queues alone and so in the counts of the parts.
+    fn either(mut self, other: Self) -> Self {
+        let same = self.least == other.least
+            && self.parts.len() == other.parts.len()
+            && self.parts.iter().zip(&other.parts).all(|(a, b)| a.0 == b.0);
+        if !same {
+            return Self::any();
+        }
+        for ((_, most), (_, count)) in self.parts.iter_mut().zip(other.parts) {
+            *most = count.max(*most);
+        }
+        self
+    }
+
+    /// The width of a conditional whose arms are `first` and `second`, where
+    /// the type of the first does not give it: the conditional keeps that
+    /// type and the value of either arm (IEEE 1800-2017 §11.4.11).
+    pub(super) fn of_arms(first: &Evaluated, second: &Evaluated) -> Option<Self> {
+        let of_arm = |arm: &Evaluated| match &arm.state {
+            OperandState::OpenStream(width) => Some((**width).clone()),
+            _ => Self::of_type(&arm.ty),
+        };
+        let width = of_arm(first)?.either(of_arm(second)?);
+        (!width.parts.is_empty()).then_some(width)
+    }
+
+    /// The widest the stream can be beyond its least width.
+    fn spread(&self) -> u128 {
+        self.parts.iter().fold(0, |spread, (element, most)| {
+            let widest = element.least.saturating_add(element.spread());
+            spread.saturating_add(widest.saturating_mul(*most))
+        })
+    }
+
+    /// The bits every width beyond the least one is a multiple of, zero
+    /// where there is none.
+    fn granule(&self) -> u128 {
+        self.parts.iter().fold(0, |granule, (element, _)| {
+            gcd(gcd(granule, element.least), element.granule())
+        })
+    }
+
+    /// The width a value of the bit-stream type `ty` gives a stream (IEEE
+    /// 1800-2017 §6.24.3): a string holds any number of bytes, and an array
+    /// that is not of a fixed size any number of elements. `None` for a type
+    /// that is no bit-stream type and for a width past counting.
+    fn of_type(ty: &DataType) -> Option<Self> {
+        match ty {
+            DataType::Array(array) => {
+                let element = Self::of_type(&array.element_type())?;
+                match array.dims.first()? {
+                    ArrayDimension::Fixed(range) => {
+                        let count = range.checked_len()?;
+                        element.repeated(count, count)
+                    }
+                    ArrayDimension::Queue { bound: Some(bound) } => {
+                        let count = ArrayDimension::bounded_queue_capacity(*bound);
+                        element.repeated(0, count as u128)
+                    }
+                    _ => element.repeated(0, u128::MAX),
+                }
+            }
+            DataType::Struct(record) if !record.packed && !record.union => record
+                .members
+                .iter()
+                .try_fold(Self::exact(0), |width, member| {
+                    width.and(Self::of_type(&member.ty)?)
+                }),
+            DataType::String => Self::exact(8).repeated(0, u128::MAX),
+            ty if ty.is_integral() => Some(Self::exact(ty.bit_width()?.into())),
+            _ => None,
+        }
+    }
+}
+
+/// The table entries the search for an attainable width may visit before it
+/// leaves the cast undecided.
+const STREAM_WORK: usize = 1 << 28;
+
+/// Which sums of elements a stream can hold, as tables indexed by the sum in
+/// units of `unit` bits. Where the destination grows by whole elements, the
+/// sums from `start` on that differ by a multiple of `cycle` fill it alike
+/// and share an entry. Without a cycle, a sum past the table is too wide.
+struct StreamSums {
+    unit: u128,
+    start: usize,
+    cycle: Option<usize>,
+    work: usize,
+}
+
+impl StreamSums {
+    /// The sums of `from`, each with `bits` more. `None` past the work limit.
+    fn shifted(&mut self, from: &[bool], bits: u128) -> Option<Vec<bool>> {
+        let size = from.len();
+        self.work = self.work.checked_sub(size)?;
+        let mut sums = vec![false; size];
+        let units = bits / self.unit;
+        let by = match (usize::try_from(units), self.cycle) {
+            (Ok(by), _) if by < size => by,
+            (_, Some(cycle)) => {
+                self.start + ((units - self.start as u128) % cycle as u128) as usize
+            }
+            (_, None) => return Some(sums),
+        };
+        let (kept, past) = from.split_at(size - by);
+        sums[by..].copy_from_slice(kept);
+        if let Some(cycle) = self.cycle {
+            for (index, sum) in past.iter().enumerate() {
+                sums[self.start + index % cycle] |= sum;
+            }
+        }
+        Some(sums)
+    }
+
+    /// The sums of `from`, each with every width of `stream` added. Groups
+    /// of one, two, four and so on elements, each there or not, make up
+    /// every count of a part. No more elements than the table has entries
+    /// are needed to reach an entry.
+    fn with(&mut self, from: &[bool], stream: &StreamWidth) -> Option<Vec<bool>> {
+        let mut sums = self.shifted(from, stream.least)?;
+        for (element, most) in &stream.parts {
+            let mut left = (*most).min(sums.len() as u128);
+            let mut group = 1;
+            while left != 0 {
+                let count = left.min(group);
+                let more = self.with(&sums, &element.times(count)?)?;
+                let mut grown = false;
+                for (sum, more) in sums.iter_mut().zip(more) {
+                    grown |= more && !*sum;
+                    *sum |= more;
+                }
+                if !grown {
+                    break;
+                }
+                left -= count;
+                group *= 2;
+            }
+        }
+        Some(sums)
+    }
+}
+
+/// What a bit-stream cast fills of a destination type (IEEE 1800-2017
+/// §6.24.3). The parts of a fixed size take their bits first. The first
+/// dynamically sized part, a dynamic array, a queue or a string, which the
+/// cast reads as a dynamic array of bytes, takes what they leave, and any
+/// later one is left empty.
+struct StreamTarget {
+    /// The bits of the parts whose size the type gives.
+    fixed: u128,
+    /// The bits of one element of the first dynamically sized part: the
+    /// stream gives it a whole number of them. `None` where every part has
+    /// a fixed size.
+    element: Option<u128>,
+}
+
+impl StreamTarget {
+    /// Whether an integral or string operand can fill the destination
+    /// (§6.24.3). Without the value of an operand of a dynamic size, this is
+    /// whether some size of it can: the bits known to be there and the size
+    /// of its elements can rule out every one.
+    fn takes(&self, operand: &Evaluated) -> bool {
+        let bits = match (&operand.state, operand.ty.bit_width(), &operand.value) {
+            (OperandState::OpenStream(width), ..) => return self.takes_stream(width),
+            // The one zero bit of an empty stream is only a placeholder.
+            (OperandState::Ignored, ..) => 0,
+            (_, Some(width), _) => u128::from(width),
+            (_, None, Some(Value::Str(bytes))) => bytes.len() as u128 * 8,
+            (_, None, _) => {
+                return StreamWidth::of_type(&operand.ty)
+                    .is_none_or(|width| self.takes_stream(&width))
+            }
+        };
+        bits >= self.fixed && (bits - self.fixed).is_multiple_of(self.element.unwrap_or(0))
+    }
+
+    /// Whether the unread operands can supply a width that fills the
+    /// destination with whole elements on both sides. For example, 16- and
+    /// 24-bit elements can never supply just 8 bits between them.
+    fn takes_stream(&self, stream: &StreamWidth) -> bool {
+        let unit = gcd(stream.granule(), self.element.unwrap_or(0));
+        let apart = stream.least.abs_diff(self.fixed);
+        if unit == 0 {
+            return apart == 0;
+        }
+        if !apart.is_multiple_of(unit) {
+            return false;
+        }
+        let apart = apart / unit;
+        // The sum the parts of the stream shall supply, and the entries that
+        // tell the sums apart.
+        let (wanted, start, cycle) = match self.element {
+            None if stream.least > self.fixed => return false,
+            None => (apart, apart + 1, 0),
+            Some(element) if stream.least < self.fixed => (apart, apart, element / unit),
+            Some(element) => {
+                let cycle = element / unit;
+                ((cycle - apart % cycle) % cycle, 0, cycle)
+            }
+        };
+        let reach = (stream.spread() / unit).saturating_add(1);
+        let size = start.saturating_add(cycle);
+        if wanted == 0 {
+            return true;
+        }
+        if wanted >= reach {
+            return false;
+        }
+        // Never allocate from an unchecked declaration size. Beyond the
+        // constant width limit, and past the work limit, leave the cast
+        // undecided.
+        if size.min(reach) > u128::from(MAX_WIDTH) {
+            return true;
+        }
+        let mut table = vec![false; size.min(reach) as usize];
+        table[0] = true;
+        let mut sums = StreamSums {
+            unit,
+            start: start.min(reach) as usize,
+            cycle: (cycle != 0 && size <= reach).then_some(cycle as usize),
+            work: STREAM_WORK,
+        };
+        let optional = StreamWidth {
+            least: 0,
+            parts: stream.parts.clone(),
+        };
+        sums.with(&table, &optional)
+            .is_none_or(|sums| sums[wanted as usize])
+    }
+}
+
+/// The destination of a bit-stream cast `ty` is (IEEE 1800-2017 §6.24.3).
+/// `None` for a type such a cast cannot fill: one with a part that is no
+/// bit-stream type, as a real or an unpacked union, or with an associative
+/// array, which is illegal as a destination: no bit of the stream names a
+/// key.
+fn stream_target(ty: &DataType) -> Option<StreamTarget> {
+    match ty {
+        DataType::Array(array) => {
+            let element = stream_target(&array.element_type())?;
+            match array.dims.first()? {
+                ArrayDimension::Fixed(range) => Some(StreamTarget {
+                    fixed: range.checked_len()?.checked_mul(element.fixed)?,
+                    element: element.element,
+                }),
+                // Empty until the stream gives it elements. An element with
+                // no fixed part of its own grows by the elements of its
+                // first dynamically sized part.
+                ArrayDimension::Dynamic | ArrayDimension::Queue { .. } => Some(StreamTarget {
+                    fixed: 0,
+                    element: match element.fixed {
+                        0 => element.element,
+                        bits => Some(bits),
+                    },
+                }),
+                ArrayDimension::Any | ArrayDimension::Associative(_) => None,
+            }
+        }
+        DataType::Struct(record) if !record.packed && !record.union => {
+            let mut target = StreamTarget {
+                fixed: 0,
+                element: None,
+            };
+            for member in record.members.iter() {
+                let member = stream_target(&member.ty)?;
+                target.fixed = target.fixed.checked_add(member.fixed)?;
+                target.element = target.element.or(member.element);
+            }
+            Some(target)
+        }
+        DataType::String => Some(StreamTarget {
+            fixed: 0,
+            element: Some(8),
+        }),
+        // Only an integral type is left: it takes its own width.
+        ty if ty.is_integral() => Some(StreamTarget {
+            fixed: ty.bit_width()?.into(),
+            element: None,
+        }),
         _ => None,
     }
 }
@@ -343,13 +697,13 @@ impl Evaluator<'_> {
                 ev.with_stream_source(&inner, |ev| ev.value_of_node(&inner, ctx, want))
             }
         };
-        let operand_type = cast_operand(self, SELF, false).ty;
-        if operand_type == DataType::Error {
+        let operand = cast_operand(self, SELF, false);
+        if operand.ty == DataType::Error {
             return Self::poison();
         }
         let written_type = match written_type {
             Some(written) => Ok(written),
-            None => self.cast_type(cast, &operand_type, &expression, size),
+            None => self.cast_type(cast, &operand.ty, &expression, size),
         };
         let (cast_type, signing) = match written_type {
             Ok(cast) => cast,
@@ -368,19 +722,28 @@ impl Evaluator<'_> {
             }
             return Evaluated::new(DataType::Void, None);
         }
-        if let Some(message) = cast_type.cast_operand_error(&operand_type) {
+        if let Some(message) = cast_type.cast_operand_error(&operand.ty) {
             return self.error(inner.text_range(), message);
         }
-        if operand_type.is_aggregate() {
+        if operand.ty.is_aggregate() {
             // Equivalent types include matching types (§6.22.2). Bit-stream
             // casts (§6.24.3) and changes of array kind (§7.6) remain unread.
-            if !cast_type.is_aggregate() || !cast_type.equivalent_element(&operand_type) {
+            if !cast_type.is_aggregate() || !cast_type.equivalent_element(&operand.ty) {
                 return self.unsupported(node.text_range(), UNREAD_AGGREGATE_CAST);
             }
             // The operand was already typed in SELF. Repeating that walk
             // for a type query would double the work at each nested cast.
+            let constant = matches!(from_operand, Some(WrittenCast::Const));
+            let preserved = |ty: DataType, operand: Evaluated| Evaluated {
+                state: operand.state,
+                ..Evaluated::new(ty, operand.value)
+            };
             if !want {
-                return Evaluated::new(cast_type, None);
+                return if constant {
+                    preserved(cast_type, operand)
+                } else {
+                    Evaluated::new(cast_type, None)
+                };
             }
             let evaluated = read(self, SELF);
             if evaluated.ty == DataType::Error {
@@ -399,25 +762,49 @@ impl Evaluator<'_> {
             // `const'` preserves the operand's value (§6.24.1). A conditional
             // can carry the unselected arm's queue bound in its type. Only
             // an explicit destination applies its bounds (§7.10.5).
-            let value = if matches!(from_operand, Some(WrittenCast::Const)) {
-                evaluated.value
-            } else {
-                evaluated.value.map(|value| value.convert_to(&cast_type))
-            };
+            if constant {
+                return preserved(cast_type, evaluated);
+            }
+            let value = evaluated.value.map(|value| value.convert_to(&cast_type));
             return Evaluated::new(cast_type, value);
         }
-        // A fixed-size bit-stream cast requires equal widths before conversion
-        // (§6.24.3). A real contributes to a slice size but cannot be part of
-        // the bit stream, so check the target's members as well as its width.
-        if cast_type.is_aggregate()
-            && operand_type.is_integral()
-            && super::system::is_bit_stream(&cast_type)
-            && stream_slice_bits(&cast_type) == operand_type.value_bits()
+        // A bit-stream cast to an unpacked array or struct (§6.24.3).
+        // Invalid destinations and width mismatches reach the error below.
+        if cast_type.is_aggregate() && (operand.ty.is_integral() || operand.ty == DataType::String)
         {
-            return self.unsupported(
-                node.text_range(),
-                "a bit-stream cast from an integral value to an unpacked array or struct",
-            );
+            if let Some(target) = stream_target(&cast_type) {
+                // Reject a known mismatch before running the operand.
+                if target.takes(&operand) {
+                    let source = if operand.ty.is_integral() {
+                        "an integral value"
+                    } else {
+                        "a string"
+                    };
+                    let sized = match target.element {
+                        Some(_) => "a dynamically sized unpacked array or struct",
+                        None => "an unpacked array or struct",
+                    };
+                    let construct = format!("a bit-stream cast from {source} to {sized}");
+                    // An operator types the cast before it reads its value,
+                    // which can still show an error of the source.
+                    if !want {
+                        self.diags.unread_value(node.text_range(), &construct);
+                        return Evaluated::new(cast_type, None);
+                    }
+                    self.diags.reading_value(node.text_range(), &construct);
+                    // Check the constant expression even if its type already
+                    // gave the width (§13.4.3). A failed function body can
+                    // still give its return type.
+                    let errors = self.diags.error_count();
+                    let evaluated = read(self, SELF);
+                    if evaluated.ty == DataType::Error || self.diags.error_count() != errors {
+                        return Self::poison();
+                    }
+                    if target.takes(&evaluated) {
+                        return self.unsupported(node.text_range(), construct);
+                    }
+                }
+            }
         }
         if !cast_type.is_integral() && !cast_type.is_real() && cast_type != DataType::String {
             return self.error(
@@ -788,10 +1175,10 @@ impl Evaluator<'_> {
             None => 1,
         };
         let placed = self.stream_source == Some(node.text_range());
-        // Whether an operand gave no value and no type gives its width. The
-        // type is then one bit for want of the width: what encloses a placed
-        // stream gives the result its type, and takes none from this one.
+        // Whether an operand gave no value and no type gives its width, and
+        // what is known of the width of the operands together.
         let mut unread = false;
+        let mut held = Some(StreamWidth::exact(0));
         let mut parts: Vec<Vec4> = Vec::new();
         let mut total = 0u128;
         let mut operands = streaming.expressions().peekable();
@@ -807,12 +1194,11 @@ impl Evaluator<'_> {
                 return Self::poison();
             }
             // A stream inside this one that holds no bit adds none: the zero
-            // bit it stands for is that of a whole value alone. One that gave
-            // no value leaves the width of this one open too.
+            // bit it stands for is that of a whole value alone. A nested
+            // stream need not have a value for its width to be known.
             if evaluated.state == OperandState::Ignored {
                 continue;
             }
-            unread |= evaluated.value.is_none() && stream_at(&expression).is_some();
             // An integral operand is one part. An unpacked array or struct
             // of a fixed width is the parts of its elements, from the left
             // bound, and of its members, in the order declared (§11.4.14.1).
@@ -842,6 +1228,18 @@ impl Evaluator<'_> {
                 Some(_) => integral_bits(value).map(|bits| vec![bits]),
                 None => super::system::stream_parts(value, &evaluated.ty),
             });
+            let known = match (evaluated.state, &bits, width) {
+                (OperandState::OpenStream(width), ..) => {
+                    unread = true;
+                    Some(*width)
+                }
+                (_, _, Some(width)) => Some(StreamWidth::exact(width)),
+                (_, Some(bits), None) => Some(StreamWidth::exact(
+                    bits.iter().map(|part| u128::from(part.width())).sum(),
+                )),
+                (_, None, None) => StreamWidth::of_type(&evaluated.ty),
+            };
+            held = held.zip(known).and_then(|(held, known)| held.and(known));
             match (bits, width) {
                 (Some(bits), Some(_)) => parts.extend(bits),
                 (Some(bits), None) => {
@@ -887,7 +1285,12 @@ impl Evaluator<'_> {
             DataType::vector(total, Sign::Unsigned),
             (want && !unread).then_some(Value::Int(value, Sign::Unsigned)),
         );
-        if empty && evaluated.value.is_some() {
+        if unread {
+            Evaluated {
+                state: OperandState::OpenStream(Box::new(held.unwrap_or_else(StreamWidth::any))),
+                ..evaluated
+            }
+        } else if empty {
             evaluated.ignored()
         } else {
             evaluated
@@ -1064,7 +1467,11 @@ impl Evaluator<'_> {
             }
         }
         let (true, Some(Value::Array(elements))) = (want, &read.value) else {
-            return Evaluated::new(ranged, None);
+            let width = self.unread_range_width(&element, &bounds, operator, declared, queue);
+            return Evaluated {
+                state: OperandState::OpenStream(Box::new(width)),
+                ..Evaluated::new(ranged, None)
+            };
         };
         let known: Vec<i128> = known
             .iter()
@@ -1156,6 +1563,81 @@ impl Evaluator<'_> {
             }
         }
         Evaluated::new(ranged, Some(Value::Array(values)))
+    }
+
+    /// What the `with` range of a stream operand gives of its width where
+    /// the array is not read (IEEE 1800-2017 §11.4.14.4). One index names one
+    /// element whatever its value. A range with constant bounds and an
+    /// indexed range with a constant count name as many as they write.
+    /// Any other `[left:right]` names at least one, but for a queue, where
+    /// a left bound above the right one names none (§7.10.1). The declared
+    /// bounds and any known endpoint limit an unknown count. Only the value
+    /// pass checks the selected indices, since the range may never be read.
+    /// A bound that holds a call is not read for a type alone.
+    fn unread_range_width(
+        &mut self,
+        element: &DataType,
+        bounds: &[SyntaxNode],
+        operator: Option<SyntaxKind>,
+        declared: Option<Range>,
+        queue: bool,
+    ) -> StreamWidth {
+        let mut constant = |bound: &SyntaxNode| {
+            if contains_call(bound) {
+                return None;
+            }
+            let (value, diagnostics) = self.probe(|probe| probe.eval(bound, SELF, true).value);
+            match value.filter(|_| diagnostics.is_empty())? {
+                Value::Int(bits, sign) => index_number(&bits, sign).ok()?,
+                _ => None,
+            }
+        };
+        let Some(element) = StreamWidth::of_type(element) else {
+            return StreamWidth::any();
+        };
+        let [first, second] = bounds else {
+            return element;
+        };
+        let (first, second) = (constant(first), constant(second));
+        let ascending = declared.is_none_or(|range| range.is_ascending());
+        let count = match (first, operator, second) {
+            (_, Some(_), Some(count)) => u128::try_from(count).ok(),
+            (Some(left), None, Some(right)) if left == right || (left < right) == ascending => {
+                left.abs_diff(right).checked_add(1)
+            }
+            (Some(_), None, Some(_)) if queue => Some(0),
+            _ => None,
+        };
+        if let Some(count) = count {
+            return element
+                .repeated(count, count)
+                .unwrap_or_else(StreamWidth::any);
+        }
+        // A nonempty indexed range includes its base. Outside the array
+        // only a count of zero is possible, for either indexed operator.
+        let span = |a: i128, b: i128| a.abs_diff(b).saturating_add(1);
+        let maximum = match (declared, first, operator, second) {
+            (Some(range), Some(base), Some(_), _) if range.position(base).is_none() => 0,
+            (Some(range), Some(base), Some(op), _) => {
+                let end = if op == SyntaxKind::PLUS_COLON {
+                    range.left.max(range.right)
+                } else {
+                    range.left.min(range.right)
+                };
+                span(base, end)
+            }
+            (Some(range), Some(left), None, _) => span(left, range.right),
+            (Some(range), _, None, Some(right)) => span(range.left, right),
+            (Some(range), ..) => range.checked_len().unwrap_or(u128::MAX),
+            (None, Some(base), Some(_), _) if base < 0 => 0,
+            (None, Some(base), Some(SyntaxKind::DASH_COLON), _) => span(0, base),
+            (None, _, None, Some(right)) => span(0, right),
+            _ => u128::MAX,
+        };
+        let minimum = u128::from(operator.is_none() && !queue);
+        element
+            .repeated(minimum, maximum)
+            .unwrap_or_else(StreamWidth::any)
     }
 
     // ---- assignment patterns (IEEE 1800-2017 §10.9) ------------------------------
@@ -1528,8 +2010,12 @@ impl Evaluator<'_> {
 
     /// The expressions an assignment-like context reaches, in source order
     /// (§10.8). In particular it reaches the results of a conditional, but
-    /// stops before its predicate or the arguments of a call.
-    fn context_leaves(operand: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
+    /// stops before its predicate or the arguments of a call. All corners
+    /// are checked, but only the selected corner gives the result its width.
+    fn context_leaves(
+        operand: &SyntaxNode,
+        corner: Option<DelayCorner>,
+    ) -> impl Iterator<Item = SyntaxNode> {
         let mut pending = vec![SyntaxElement::Node(operand.clone())];
         std::iter::from_fn(move || {
             while let Some(element) = pending.pop() {
@@ -1543,6 +2029,10 @@ impl Evaluator<'_> {
                 if parts.is_empty() {
                     return Some(node);
                 }
+                if let Some(corner) = corner.filter(|_| node.kind() == SyntaxKind::MIN_TYP_MAX) {
+                    pending.extend(corner.select(&parts).cloned());
+                    continue;
+                }
                 pending.extend(parts.into_iter().rev());
             }
             None
@@ -1551,7 +2041,14 @@ impl Evaluator<'_> {
 
     /// Every expression of `kind` reached by the assignment context (§10.8).
     fn reached(operand: &SyntaxNode, kind: SyntaxKind) -> impl Iterator<Item = SyntaxNode> {
-        Self::context_leaves(operand).filter(move |node| node.kind() == kind)
+        Self::context_leaves(operand, None).filter(move |node| node.kind() == kind)
+    }
+
+    /// An unbased unsized literal fills the target (§5.7.1). The same
+    /// holds for a conditional when neither result arm supplies a width.
+    pub(super) fn unbased_result(&self, operand: &SyntaxNode) -> bool {
+        let mut results = Self::context_leaves(operand, Some(self.scope.delay_corner())).peekable();
+        results.peek().is_some() && results.all(|node| Self::is_unbased_in_context(&node))
     }
 
     /// Whether the type of an assignment or cast reaches a tagged union
@@ -1580,7 +2077,7 @@ impl Evaluator<'_> {
     /// Whether an array parameter must supply its type before its source
     /// can be evaluated, including for an override in the parent scope.
     pub(crate) fn has_array_concatenation(operand: &SyntaxNode) -> bool {
-        Self::context_leaves(operand).any(|node| Self::array_braces(&node))
+        Self::context_leaves(operand, None).any(|node| Self::array_braces(&node))
     }
 
     /// Whether an assignment-like context `expr` is the right-hand side of
@@ -2041,7 +2538,7 @@ impl Evaluator<'_> {
 
     /// The error of an assignment pattern for a value of type `ty`, which
     /// is neither an array nor a structure (IEEE 1800-2017 §10.9).
-    fn no_pattern_parts(&mut self, range: TextRange, ty: &DataType) -> Evaluated {
+    pub(super) fn no_pattern_parts(&mut self, range: TextRange, ty: &DataType) -> Evaluated {
         self.error(
             range,
             format!(
@@ -3770,7 +4267,7 @@ fn assembled(target: &DataType, values: Option<Vec<Value>>) -> Option<Value> {
 /// first range of a vector or of a packed array, or the implicit range of an
 /// integer atom type, whose elements are one bit of the atom's state. `None`
 /// for a scalar of one bit, which has no element.
-fn packed_dimension(ty: &DataType) -> Option<(Range, DataType)> {
+pub(super) fn packed_dimension(ty: &DataType) -> Option<(Range, DataType)> {
     match ty {
         DataType::Vector(vector) => match vector.dims.first() {
             Some(range) => Some((*range, vector.row())),
@@ -3931,6 +4428,8 @@ fn operand_cast(node: &SyntaxNode) -> Option<WrittenCast> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use std::cell::Cell;
 
     use iapyx_syntax::Language;
@@ -3979,5 +4478,77 @@ mod tests {
             middle - short,
             "{short} steps for 20 arms, {middle} for 40, {long} for 60"
         );
+    }
+
+    /// Every width up to `limit` a stream can have, by counting elements.
+    fn widths(stream: &StreamWidth, limit: u128) -> BTreeSet<u128> {
+        let mut sums = BTreeSet::from([stream.least]);
+        for (element, most) in &stream.parts {
+            let element = widths(element, limit);
+            let mut last = sums.clone();
+            for _ in 0..(*most).min(limit) {
+                last = last
+                    .iter()
+                    .flat_map(|sum| element.iter().map(move |bits| sum + bits))
+                    .filter(|sum| *sum <= limit)
+                    .collect();
+                sums.extend(&last);
+            }
+        }
+        sums.retain(|sum| *sum <= limit);
+        sums
+    }
+
+    /// The widths a destination takes are those of whole elements on both
+    /// sides (IEEE 1800-2017 §6.24.3), and a payload stands only beside the
+    /// fixed bits of its element.
+    #[test]
+    fn a_stream_fits_where_some_count_of_its_elements_does() {
+        const LIMIT: u128 = 60;
+        let element = |least, parts: &[(u128, u128)]| {
+            parts
+                .iter()
+                .fold(StreamWidth::exact(least), |mut width, &(bits, count)| {
+                    width.add_elements(StreamWidth::exact(bits), count);
+                    width
+                })
+        };
+        let any = u128::MAX;
+        let elements = [
+            element(2, &[]),
+            element(3, &[]),
+            element(2, &[(1, any)]),
+            element(2, &[(4, 1)]),
+            element(5, &[(3, 2), (4, 1)]),
+            element(0, &[(3, 2)]),
+            element(3, &[(4, any)]).repeated(1, 2).unwrap(),
+            element(1, &[(6, 1)]).repeated(0, 2).unwrap(),
+        ];
+        let mut streams = Vec::new();
+        for (index, first) in elements.iter().enumerate() {
+            for (minimum, maximum) in [(0, 0), (0, 1), (0, 3), (1, 4), (2, 2), (0, any)] {
+                let first = first.clone().repeated(minimum, maximum).unwrap();
+                let second = elements[(index + 3) % elements.len()].clone();
+                streams.push(first.clone().and(StreamWidth::exact(7)).unwrap());
+                streams.push(first.clone().and(second.repeated(0, 2).unwrap()).unwrap());
+                streams.push(first);
+            }
+        }
+        for stream in &streams {
+            let widths = widths(stream, LIMIT);
+            for fixed in 0..24 {
+                for element in [None, Some(1), Some(2), Some(5), Some(6)] {
+                    let target = StreamTarget { fixed, element };
+                    let fits = widths.iter().any(|width| {
+                        *width >= fixed && (width - fixed).is_multiple_of(element.unwrap_or(0))
+                    });
+                    assert_eq!(
+                        target.takes_stream(stream),
+                        fits,
+                        "{stream:?} into {fixed} and {element:?}"
+                    );
+                }
+            }
+        }
     }
 }

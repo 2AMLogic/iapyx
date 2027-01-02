@@ -86,6 +86,16 @@ impl SourceFile {
             .clone()
             .unwrap_or_else(|| SourceUnit::file(&self.name, self.parse.source().into()))
     }
+
+    /// A write to a call result, even inside a concatenation, gives a parser
+    /// error at the start of the target without an error node. Planning and
+    /// lowering must both skip that target.
+    fn rejects_assignment_target(&self, target: &SyntaxNode) -> bool {
+        let start = target.text_range().start;
+        self.parse.diagnostics().iter().any(|diagnostic| {
+            diagnostic.severity == iapyx_syntax::Severity::Error && diagnostic.range.start == start
+        })
+    }
 }
 
 impl Diagnostic {
@@ -151,6 +161,9 @@ pub(crate) struct Ctx {
     fold_selects: bool,
     /// Which undeclared names can introduce nets in this expression.
     implicit_nets: ImplicitNets,
+    /// The expression is the left-hand side of an assignment, or an operand
+    /// of the concatenation that is one.
+    destination: bool,
     /// The enclosing subroutine while lowering a declaration initializer.
     initializer: Option<SubroutineId>,
     /// What a hierarchical name of the expression being lowered stands for.
@@ -272,9 +285,9 @@ pub(crate) struct Elaborator<'a> {
     /// plain name (IEEE 1364-2005 §12.3.2), by definition and by the index
     /// of the port among the definition's ports.
     port_selects: HashMap<(DefId, usize), PortExpression>,
-    /// Self-determined values of nonliteral operands in instance-array connections.
-    /// The design keeps the original expression when a port takes it whole.
-    array_constants: HashMap<ExprId, i128>,
+    /// Nonliteral select operands and replication counts folded in their
+    /// original scope. A connection keeps its expression for later checks.
+    folded_operands: HashMap<ExprId, i128>,
     /// Self-determined types of array operands whose layout is not in the
     /// design: operators, system functions and selects beyond a single vector.
     array_types: HashMap<ExprId, crate::typing::DataType>,
@@ -437,7 +450,7 @@ fn lower(
         port_data: HashMap::new(),
         port_conflicts: std::collections::HashSet::new(),
         port_selects: HashMap::new(),
-        array_constants: HashMap::new(),
+        folded_operands: HashMap::new(),
         array_types: HashMap::new(),
         zero_replications: std::collections::HashSet::new(),
         replications_alone: Vec::new(),
@@ -1459,7 +1472,7 @@ impl Elaborator<'_> {
                         site.expect("gate instance"),
                         &scope.name,
                         kind,
-                        scope.element.clone(),
+                        scope.element.as_ref(),
                     );
                 }
                 return;
@@ -1499,7 +1512,7 @@ impl Elaborator<'_> {
                         def,
                         node,
                         instantiation,
-                        scope.element.clone(),
+                        scope.element.is_some(),
                     ),
                     _ => (Vec::new(), None),
                 };
@@ -1521,7 +1534,11 @@ impl Elaborator<'_> {
                     time_scale: None,
                     loc,
                 });
-                if parent.is_none() {
+                if let Some(parent) = parent {
+                    if self.design().def(def).kind == DefKind::Udp {
+                        self.bind_terminals(parent, instance, scope.element.as_ref());
+                    }
+                } else {
                     self.builder.add_root(instance);
                 }
                 let Some(module) = module else { return };
@@ -2230,23 +2247,23 @@ impl Elaborator<'_> {
         self.builder.add_type(Type::of(element))
     }
 
+    /// The left-hand side of an assignment as an expression of the design.
+    pub(crate) fn lower_destination(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        let ctx = Ctx {
+            destination: true,
+            ..ctx
+        };
+        self.lower_expr(ctx, node)
+    }
+
     pub(crate) fn assignment_target(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
-        // SystemVerilog diagnoses a write to a call result at the start
-        // of the target, including a call nested in a concatenation.
         let loc = self.loc(node);
         if ctx.implicit_nets == ImplicitNets::Target
-            && self.hierarchy.files[self.unit as usize]
-                .parse
-                .diagnostics()
-                .iter()
-                .any(|diagnostic| {
-                    diagnostic.severity == iapyx_syntax::Severity::Error
-                        && diagnostic.range.start == node.text_range().start
-                })
+            && self.hierarchy.files[self.unit as usize].rejects_assignment_target(node)
         {
             return self.unread_expr(loc);
         }
-        let expr = self.lower_expr(ctx, node);
+        let expr = self.lower_destination(ctx, node);
         self.check_writable_target(expr);
         self.check_select_dimensions(expr);
         self.check_concatenation_target(ctx, expr);
@@ -2937,25 +2954,23 @@ enum PortObject {
 /// The object a port of a non-ANSI header written `.external(expression)`
 /// names, by the form of its expression.
 fn port_object(port: &SyntaxNode) -> PortObject {
-    let arguments = port
-        .child_node(ARG_LIST)
-        .map(|list| list.child_nodes(ARG).collect::<Vec<_>>())
-        .unwrap_or_default();
-    let [argument] = arguments.as_slice() else {
-        return if arguments.is_empty() {
-            PortObject::Empty
-        } else {
-            PortObject::Other
-        };
+    let Some(list) = port.child_node(ARG_LIST) else {
+        return PortObject::Empty;
     };
-    let expressions = ast::exprs(argument).collect::<Vec<_>>();
-    let [written] = expressions.as_slice() else {
+    let mut arguments = list.child_nodes(ARG);
+    let argument = match (arguments.next(), arguments.next()) {
+        (Some(argument), None) => argument,
+        (None, _) => return PortObject::Empty,
+        (Some(_), Some(_)) => return PortObject::Other,
+    };
+    let mut expressions = ast::exprs(&argument);
+    let (Some(written), None) = (expressions.next(), expressions.next()) else {
         return PortObject::Other;
     };
     if let Some(ast::ExprKind::Concat(concat)) = ast::expr_kind(written.clone()) {
         return PortObject::Concatenation(concat.syntax().clone());
     }
-    match selected_path(written) {
+    match selected_path(&written) {
         Some((name, path)) if path.child_nodes(SELECT).next().is_some() => {
             PortObject::Select { name, path }
         }
@@ -2964,19 +2979,12 @@ fn port_object(port: &SyntaxNode) -> PortObject {
     }
 }
 
-/// The identifier a port expression names, and whether a select follows
-/// it: `sig`, or `bus[1]`. `None` for any other expression.
-fn selected_name(written: &SyntaxNode) -> Option<(String, bool)> {
-    let (name, path) = selected_path(written)?;
-    Some((name, path.child_nodes(SELECT).next().is_some()))
-}
-
 /// The identifier a port expression names and the path it begins, `sig`
 /// or `bus[3:0]`: one identifier that selects alone may follow. `None` for
 /// any other expression.
 fn selected_path(written: &SyntaxNode) -> Option<(String, SyntaxNode)> {
-    let children = written.children().collect::<Vec<_>>();
-    let [path] = children.as_slice() else {
+    let mut children = written.children();
+    let (Some(path), None) = (children.next(), children.next()) else {
         return None;
     };
     if path.kind() != PATH_EXPR {
@@ -2990,7 +2998,7 @@ fn selected_path(written: &SyntaxNode) -> Option<(String, SyntaxNode)> {
     if parts.any(|part| part.kind() != SELECT) {
         return None;
     }
-    Some((name, path.clone()))
+    Some((name, path))
 }
 
 /// A direction keyword.
