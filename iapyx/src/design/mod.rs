@@ -293,10 +293,11 @@ pub struct Port {
     /// 1364-2005 §12.3.2). `.SEL(bus[1])` names the port `SEL`.
     pub name: String,
     /// The local object name, such as `sig` in `.EXT(sig)` or `bus` in
-    /// `bus[1]` (IEEE 1364-2005 §12.3.2). An explicit ANSI port whose
-    /// binding is unread has an empty object name, and so has a port of a
-    /// non-ANSI header whose concatenation elaboration reported and does
-    /// not bind.
+    /// `bus[1]` (IEEE 1364-2005 §12.3.2), and in `input .EXT(sig)` of an
+    /// ANSI-style header (IEEE 1800 §23.2.2.2). A port written with an empty
+    /// pair of parentheses, `.E()`, binds nothing and has an empty object
+    /// name, and so has a port whose expression or concatenation
+    /// elaboration reported and does not bind.
     pub object: Option<String>,
     /// The objects a concatenation in the header binds the port to, one
     /// per reference and in order: `b` and `c` for `.CX({b, c})` or
@@ -509,7 +510,10 @@ pub struct Object {
     pub scope: ScopeId,
     pub kind: ObjKind,
     pub ty: TypeId,
-    /// The direction, when the object is a port.
+    /// The direction, when the object is a port. An object the explicit
+    /// ports of an ANSI-style header bind, `input .EXT(sig)`, has the
+    /// direction they give it: `Inout` where some are inputs and some are
+    /// outputs, and `Ref` where one is a `ref`.
     pub port: Option<Direction>,
     /// Whether the rules for implicit nets declared the object.
     pub implicit: bool,
@@ -934,6 +938,13 @@ impl Builder {
         self.design.instances[instance.index()].connections[port].expr = expr;
     }
 
+    /// Makes an object the body declares the object of a port, with the
+    /// direction the header gives it, `input .EXT(sig)` (IEEE 1800
+    /// §23.2.2.2).
+    pub fn set_port_direction(&mut self, object: ObjectId, direction: Direction) {
+        self.design.objects[object.index()].port = Some(direction);
+    }
+
     /// Gives a port of one instance what the header binds it to besides
     /// the whole of one object: the select of part of it, or a
     /// concatenation of its objects (IEEE 1364-2005 §12.3.2).
@@ -1051,8 +1062,8 @@ impl Design {
         }
     }
 
-    /// What a port of the definition binds in this instance when a
-    /// non-ANSI header does not bind it to the whole of one object: the
+    /// What a port of the definition binds in this instance when the
+    /// header does not bind it to the whole of one object: the
     /// select of part of one, `bus[1]` or `bus[3:0]`, or the concatenation
     /// of its references, `{b, c[1]}` (IEEE 1364-2005 §12.3.2), as an
     /// lvalue in the scope of the instance, read with the parameters of

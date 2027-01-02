@@ -2203,15 +2203,15 @@ impl Elaborator<'_> {
                     .and_then(|module| module.header())
                     .is_some_and(|header| {
                         header.syntax().descendants().any(|node| {
-                            ast::PortDecl::cast(node.clone()).is_some_and(|port| {
-                                super::interface_port(&port) || super::explicit_port(&port)
-                            }) && names(&node)
+                            ast::PortDecl::cast(node.clone())
+                                .is_some_and(|port| super::interface_port(&port))
+                                && names(&node)
                         })
                     })
     }
 
     /// What a scope declares under a name that is no object.
-    fn non_value(&self, scope: ScopeId, name: &str) -> Option<NonValueName> {
+    pub(super) fn non_value(&self, scope: ScopeId, name: &str) -> Option<NonValueName> {
         self.non_value_names
             .get(&scope)?
             .get(identifier_key(name))

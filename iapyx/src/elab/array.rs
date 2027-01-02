@@ -12,7 +12,7 @@ use iapyx_syntax::{ast, SyntaxKind::SELECT, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use super::plan::{self, ArrayElement};
-use super::{Ctx, DefId, Elaborator};
+use super::{Ctx, DefId, Elaborator, PortExpression};
 use crate::design::{
     Callee, Code, Const, Dim, Expr, ExprId, ExprKind, Loc, ObjectId, Port, Section, Select,
 };
@@ -1036,6 +1036,11 @@ impl Elaborator<'_> {
                     format!("array `{text}` needs an array index here (IEEE 1364-2005 §3.10)"),
                 );
                 self.builder.set_connection(ctx.instance, index, None);
+                continue;
+            }
+            // A port that binds nothing, `.E()`, has no width to hold its
+            // actual to: each element keeps the actual whole.
+            if let Some(PortExpression::Empty) = self.port_selects.get(&(def, index)) {
                 continue;
             }
             let formal = self.port_shape(ctx, def, index, port);

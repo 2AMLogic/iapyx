@@ -189,11 +189,14 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   with an explicit data type defaults to a variable. An explicit net
   kind or `var` selects the kind directly (IEEE 1800 §23.2.2.3).
   For an ANSI-style port written `input .EXT(sig)` (IEEE 1800 §23.2.2.1/2),
-  the port list keeps `EXT` and its input direction for instance connections.
-  Inside the module, a reference to `EXT` needs its own declaration.
-  Elaboration reports the unread binding at the header and marks the design
-  incomplete. A bare port following this declaration inherits its input
-  direction and default type.
+  the definition's port is `EXT`, `Port::object_name` is `sig`, and the
+  body declares `sig` as any net or variable, without a direction.
+  `Object::port` of `sig` is the direction of its port: `Inout` where some
+  of the ports that bind it are inputs and some are outputs, and `Ref` where
+  one is a `ref`. A constant select or a concatenation in the parentheses is
+  held by `Design::port_select`, as in a header of names. Inside the module,
+  a reference to `EXT` needs its own declaration. A bare port following this
+  declaration inherits its input direction and default type.
   A `ref` port aliases a connected variable of equivalent type (IEEE
   1800 §6.22.2 and §23.3.3). The port and actual keep their declaration
   IDs. Given either ID, including the `ExprKind::Ref` in a child
@@ -219,8 +222,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   it: an instance connects it by position alone, a named connection
   `.bus(x)` is refused, and `.*` connects nothing to it. `.SEL(bus[1])`
   connects by `SEL`. A select in a `ref` formal is reported as unsupported
-  and leaves that connection unbound. An empty pair of parentheses or
-  another expression in place of `sig` is reported as unread.
+  and leaves that connection unbound. An empty pair of parentheses, `.E()`,
+  binds the port to nothing, and its `Port::object_name` is empty. Another
+  expression in place of `sig` is reported as unread.
   A concatenation of references may stand where a select does, `{b, c}` in
   the list or `.CX({b, c})` in the parentheses of a port (IEEE 1364-2005
   §12.3.2): the port binds the concatenation of its references, each whole

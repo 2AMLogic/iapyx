@@ -35,7 +35,7 @@ pub use plan::value::Value;
 pub use plan::{param, value};
 pub use reevaluate::{elaborate_for_sdf, SdfElaboration};
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use iapyx_syntax::ast::{self, AstNode, Item, ModuleDecl};
 use iapyx_syntax::{
@@ -277,6 +277,10 @@ pub(crate) struct Elaborator<'a> {
     /// plain name (IEEE 1364-2005 §12.3.2), by definition and by the index
     /// of the port among the definition's ports.
     port_selects: HashMap<(DefId, usize), PortExpression>,
+    /// The ports of ANSI-style headers written `input .EXT(sig)` (IEEE 1800
+    /// §23.2.2.2), by their place. Each binds an object the body declares
+    /// as any other, without a direction of its own.
+    explicit_ports: HashSet<Loc>,
     /// Nonliteral select operands and replication counts folded in their
     /// original scope. A connection keeps its expression for later checks.
     folded_operands: HashMap<ExprId, i128>,
@@ -441,6 +445,7 @@ fn lower(
         port_data: HashMap::new(),
         port_conflicts: std::collections::HashSet::new(),
         port_selects: HashMap::new(),
+        explicit_ports: HashSet::new(),
         folded_operands: HashMap::new(),
         array_types: HashMap::new(),
         zero_replications: std::collections::HashSet::new(),
@@ -907,6 +912,16 @@ impl Elaborator<'_> {
             params,
         });
         self.defs.insert(name.to_owned(), def);
+        if let Some(list) = module.header().and_then(|header| header.ports()) {
+            let explicit = list
+                .ports()
+                .filter(|port| {
+                    ast::PortDecl::cast(port.clone()).is_some_and(|port| port.is_explicit_port())
+                })
+                .map(|port| self.loc(&port))
+                .collect::<Vec<_>>();
+            self.explicit_ports.extend(explicit);
+        }
         self.modules.push(Some(module));
         self.port_selects.extend(
             written
@@ -1129,31 +1144,42 @@ impl DeclarationReader<'_> {
                         continue;
                     }
                     direction = decl.direction().and_then(direction_of).or(direction);
-                    if explicit_port(&decl) {
+                    if decl.is_explicit_port() {
                         // `direction .name(expr)` names the port apart from
                         // the object it binds (IEEE 1800 §23.2.2.1/2). The
-                        // binding is not read, so the design is incomplete.
-                        // The port keeps its name and its direction, so an
-                        // instance connects it without another report.
-                        let loc = self.loc(&node);
-                        let name = decl.syntax().child_text(NAME).unwrap_or_default();
-                        self.unsupported(
-                            Section::Ports,
-                            loc,
-                            &format!(
-                                "the ANSI-style port `{} .{name}( ... )` with a name apart \
-                                 from its object",
-                                decl.direction().unwrap_or_default()
-                            ),
-                        );
-                        ports.push(Port {
-                            name: name.to_owned(),
-                            object: Some(String::new()),
+                        // body declares the object, and the port alone has
+                        // the direction.
+                        let name = node.child_text(NAME).unwrap_or_default().to_owned();
+                        let mut port = Port {
+                            name,
+                            object: None,
                             members: Vec::new(),
                             direction,
                             default: false,
-                            loc,
-                        });
+                            loc: self.loc(&node),
+                        };
+                        // Every reference takes the direction of the port.
+                        let taken = match port_object(&node) {
+                            PortObject::Concatenation(concat) => concat
+                                .children()
+                                .filter_map(|operand| selected_path(&operand))
+                                .filter_map(|(name, _)| {
+                                    Some((identifier_key(&name).to_owned(), vec![direction?]))
+                                })
+                                .collect(),
+                            _ => HashMap::new(),
+                        };
+                        if let Some(expression) =
+                            self.explicit_port_object(&node, &mut port, &taken)
+                        {
+                            written.push((ports.len(), expression));
+                        }
+                        // The port is no object of the module, even where
+                        // the object has its name.
+                        if port.object.is_none() && port.members.is_empty() {
+                            port.object = Some(port.name.clone());
+                        }
+                        ports.push(port);
                         continue;
                     }
                     for item in decl.names() {
@@ -1242,40 +1268,10 @@ impl DeclarationReader<'_> {
                         default: false,
                         loc,
                     };
-                    match port_object(&node) {
-                        PortObject::Name(object) => {
-                            if identifier_key(&object) != identifier_key(&port.name) {
-                                port.object = Some(object);
-                            }
-                        }
-                        // `.SEL(bus[1])` binds that bit of `bus`.
-                        PortObject::Select { name: object, path } => {
-                            port.object = Some(object);
-                            written.push((
-                                ports.len(),
-                                PortExpression::Select(path.child_nodes(SELECT).collect()),
-                            ));
-                        }
-                        // `.CX({b, c})` binds the concatenation of its
-                        // references, and connects by `CX`.
-                        PortObject::Concatenation(concat) => {
-                            let expression =
-                                self.concatenation_port(&mut port, &concat, &directions);
-                            written.push((ports.len(), expression));
-                        }
-                        PortObject::Empty => self.unsupported(
-                            Section::Ports,
-                            loc,
-                            &format!(
-                                "the port `.{}` with an empty pair of parentheses",
-                                port.name
-                            ),
-                        ),
-                        PortObject::Other => self.unsupported(
-                            Section::Ports,
-                            loc,
-                            &format!("the port `.{}` bound to an expression", port.name),
-                        ),
+                    if let Some(expression) =
+                        self.explicit_port_object(&node, &mut port, &directions)
+                    {
+                        written.push((ports.len(), expression));
                     }
                     ports.push(port);
                 }
@@ -1348,6 +1344,11 @@ impl DeclarationReader<'_> {
             }
         }
         for port in &mut ports {
+            // An explicit port of an ANSI-style header keeps its own
+            // direction, whatever the body declares.
+            if ansi && port.object.is_some() {
+                continue;
+            }
             if let Some(direction) = directions
                 .get(identifier_key(port.object_name()))
                 .and_then(|declarations| declarations.last())
@@ -1356,6 +1357,63 @@ impl DeclarationReader<'_> {
             }
         }
         (ports, written)
+    }
+
+    /// Reads what the parentheses of a port written `.external(expression)`
+    /// bind it to, in a header of names (IEEE 1364-2005 §12.3.2) and in an
+    /// ANSI-style one (IEEE 1800 §23.2.2.2) alike. Gives what the
+    /// expression writes beside a plain name.
+    fn explicit_port_object(
+        &mut self,
+        node: &SyntaxNode,
+        port: &mut Port,
+        directions: &HashMap<String, Vec<Direction>>,
+    ) -> Option<PortExpression> {
+        let object = match port_object(node) {
+            // The parentheses of an ANSI-style port take an expression, so
+            // an operand that is no port reference is unread and no error.
+            PortObject::Concatenation(concat)
+                if node.kind() == PORT_DECL
+                    && concat
+                        .children()
+                        .any(|operand| selected_path(&operand).is_none()) =>
+            {
+                PortObject::Other
+            }
+            object => object,
+        };
+        match object {
+            PortObject::Name(object) => {
+                if identifier_key(&object) != identifier_key(&port.name) {
+                    port.object = Some(object);
+                }
+                None
+            }
+            // `.SEL(bus[1])` binds that bit of `bus`.
+            PortObject::Select { name: object, path } => {
+                port.object = Some(object);
+                Some(PortExpression::Select(path.child_nodes(SELECT).collect()))
+            }
+            // `.CX({b, c})` binds the concatenation of its references, and
+            // connects by `CX`.
+            PortObject::Concatenation(concat) => {
+                Some(self.concatenation_port(port, &concat, directions))
+            }
+            // `.E()` connects to nothing inside the module.
+            PortObject::Empty => {
+                port.object = Some(String::new());
+                Some(PortExpression::Empty)
+            }
+            PortObject::Other => {
+                port.object = Some(String::new());
+                self.unsupported(
+                    Section::Ports,
+                    port.loc,
+                    &format!("the port `.{}` bound to an expression", port.name),
+                );
+                None
+            }
+        }
     }
 
     /// Retains each reference and its own direction so every instance can
@@ -2883,17 +2941,6 @@ fn interface_port(decl: &ast::PortDecl) -> bool {
                 .is_some_and(|ty| ty.child_node(PATH_EXPR).is_some()))
 }
 
-/// A port of an ANSI-style header written `direction . name ( [expr] )`,
-/// which names the port apart from the object it binds (IEEE 1800
-/// §23.2.2.1/2). The dot follows the direction keyword directly.
-fn explicit_port(decl: &ast::PortDecl) -> bool {
-    decl.direction().is_some()
-        && decl
-            .syntax()
-            .children_with_tokens()
-            .any(|part| part.kind() == DOT)
-}
-
 /// How a diagnostic names a port bound to a concatenation: its name,
 /// `CX` of `.CX({b, c})`, or, for a port of the list, the references it
 /// joins, `{b, c}`.
@@ -2905,8 +2952,8 @@ fn concatenation_called(port: &Port) -> String {
     }
 }
 
-/// What the port expression of a non-ANSI header writes beside a plain
-/// name (IEEE 1364-2005 §12.3.2).
+/// What a port expression writes beside a plain name (IEEE 1364-2005
+/// §12.3.2; IEEE 1800 §23.2.2.1, §23.2.2.2).
 #[derive(Clone, Debug)]
 enum PortExpression {
     /// A bit or part select of the object, `bus[1]` or `bus[3:0]`.
@@ -2916,6 +2963,8 @@ enum PortExpression {
         references: Vec<PortReference>,
         bindable: bool,
     },
+    /// Nothing, `.E()`: the port connects to nothing inside the module.
+    Empty,
 }
 
 #[derive(Clone, Debug)]
@@ -2924,8 +2973,8 @@ struct PortReference {
     direction: Option<Direction>,
 }
 
-/// What the parentheses of a port of a non-ANSI header hold, `.EXT(sig)`
-/// (IEEE 1364-2005 §12.3.2).
+/// What the parentheses of a port hold, `.EXT(sig)` of a non-ANSI header
+/// (IEEE 1364-2005 §12.3.2) or `input .EXT(sig)` (IEEE 1800 §23.2.2.2).
 enum PortObject {
     /// A plain identifier, which names the object the port binds.
     Name(String),
@@ -2940,8 +2989,7 @@ enum PortObject {
     Other,
 }
 
-/// The object a port of a non-ANSI header written `.external(expression)`
-/// names, by the form of its expression.
+/// The object a port written `.external(expression)` names, by the form of its expression.
 fn port_object(port: &SyntaxNode) -> PortObject {
     let arguments = port
         .child_node(ARG_LIST)
