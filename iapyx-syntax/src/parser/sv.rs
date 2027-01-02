@@ -239,7 +239,7 @@ impl<'s> Parser<'s> {
         while !self.at_any(&[KW_endpackage, EOF]) && !self.at_description_outside(PACKAGE_DECL) {
             self.body_item(PACKAGE_DECL);
         }
-        self.expect(KW_endpackage);
+        self.expect_closing_keyword(KW_endpackage);
         self.end_label();
         self.complete(mark);
     }

@@ -1668,6 +1668,35 @@ fn default_nettype_inside_a_nested_module_is_read_as_inside_any_module() {
     assert_eq!(design_net_type(&design, "x"), Some(NetType::Wire));
 }
 
+/// Both modules are design elements (§3.2, §23.4). Closing the nested one
+/// leaves the enclosing one open, so neither reset is allowed (§22.3).
+#[test]
+fn resetall_names_the_innermost_open_module_and_preserves_none() {
+    let design = resolve(concat!(
+        "`default_nettype none\n",
+        "module top;\n",
+        "  module inner;\n",
+        "    `resetall\n",
+        "    assign x = 1;\n",
+        "  endmodule\n",
+        "  `resetall\n",
+        "  assign y = 1;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:4:5: error: `resetall` is not allowed inside the module `inner`",
+            "t.sv:5:12: error: `x` is not declared, and `default_nettype none` forbids an implicit net",
+            "t.sv:7:3: error: `resetall` is not allowed inside the module `top`",
+            "t.sv:8:10: error: `y` is not declared, and `default_nettype none` forbids an implicit net",
+        ]
+    );
+    let inner = nested_body(&design, "top", "inner");
+    assert!(!design.symbols_of(inner).contains_key("x"));
+    assert!(!design.symbols_of(body(&design, "top")).contains_key("y"));
+}
+
 /// The net type of the net `name` that the module `top` declares.
 fn design_net_type(design: &Design, name: &str) -> Option<NetType> {
     let symbol = design.symbols_of(body(design, "top"))[name];
@@ -18636,6 +18665,153 @@ fn default_nettype_in_verilog_2005_is_kept_outside_module_definitions() {
             [format!("t.v:{line}:20: error: {refused}")],
             "{before}"
         );
+    }
+}
+
+/// IEEE 1800-2017 §22.3, §3.2. The declaration includes its attributes
+/// and closing label. A nested checker holds its own directive.
+#[test]
+fn resetall_inside_a_design_element_is_reported_at_the_directive() {
+    for (before, after, element) in [
+        ("module m;", "endmodule", "module `m`"),
+        ("macromodule m;", "endmodule", "module `m`"),
+        ("interface i;", "endinterface", "interface `i`"),
+        ("program p;", "endprogram", "program `p`"),
+        ("package pk;", "endpackage", "package `pk`"),
+        (
+            "module m; checker c;",
+            "endchecker endmodule",
+            "checker `c`",
+        ),
+        (
+            "primitive inv(output o, input i);",
+            "table 0 : 1; 1 : 0; endtable endprimitive",
+            "primitive `inv`",
+        ),
+        (
+            "config cfg;",
+            "design top; endconfig module top; endmodule",
+            "configuration `cfg`",
+        ),
+        ("(* keep *)", "module m; endmodule", "module `m`"),
+        ("module m; endmodule", ": m", "module `m`"),
+    ] {
+        let program = format!("{before}\n  `resetall\n{after}\n");
+        assert_eq!(
+            rendered(&resolve(&program)),
+            [format!(
+                "t.sv:2:3: error: `resetall` is not allowed inside the {element}"
+            )],
+            "{program}"
+        );
+    }
+}
+
+/// A declaration without its closing keyword runs to the description that
+/// ends it, so a directive before that one is still inside (§22.3, §22.8).
+/// After the closing keyword the directive is outside.
+#[test]
+fn a_directive_in_an_unterminated_design_element_is_inside_it() {
+    for (open, close, element) in [
+        ("module m;", "endmodule", "module `m`"),
+        ("interface i;", "endinterface", "interface `i`"),
+        ("program p;", "endprogram", "program `p`"),
+        ("package pk;", "endpackage", "package `pk`"),
+        ("checker c;", "endchecker", "checker `c`"),
+        (
+            "primitive inv(output o, input i); table 0 : 1; 1 : 0; endtable",
+            "endprimitive",
+            "primitive `inv`",
+        ),
+    ] {
+        for directive in ["`resetall", "`default_nettype wire"] {
+            let name = directive.split(' ').next().unwrap();
+            let text = |close: &str| {
+                format!(
+                    "`default_nettype tri\n{open}\n{close}\n{directive} // note\npackage after; endpackage\nmodule top; assign x = 1; endmodule\n"
+                )
+            };
+            let default = |design: &Design| {
+                let x = design.symbols_of(body(design, "top"))["x"];
+                design.symbol(x).net_type
+            };
+
+            let unterminated = resolve(&text(""));
+            let placement = format!("t.sv:4:1: error: {name}` is not allowed inside the {element}");
+            let found = rendered(&unterminated);
+            assert_eq!(
+                found.iter().filter(|line| **line == placement).count(),
+                1,
+                "{open} {directive}: {found:?}"
+            );
+            assert_eq!(
+                default(&unterminated),
+                Some(NetType::Tri),
+                "{open} {directive}"
+            );
+
+            let closed = resolve(&text(close));
+            clean(&closed);
+            assert_eq!(default(&closed), Some(NetType::Wire), "{open} {directive}");
+        }
+    }
+}
+
+/// A rejected reset leaves the compilation unit's default in force until
+/// a legal reset, including across files (§6.10, §22.3, §22.8).
+#[test]
+fn only_a_resetall_outside_a_design_element_restores_wire() {
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("strict.sv", "`default_nettype none\n"),
+        SourceFile::systemverilog("a.sv", "module a;\n`resetall\nassign x = 1; endmodule\n"),
+        SourceFile::systemverilog("b.sv", "module b; assign y = 1; endmodule : b `resetall\n"),
+        SourceFile::systemverilog("c.sv", "module c; assign z = 1; endmodule\n"),
+    ]);
+    reports(
+        &design,
+        &[
+            "a.sv:2:1: error: `resetall` is not allowed inside the module `a`",
+            "a.sv:3:8: error: `x` is not declared, and `default_nettype none` forbids an implicit net",
+            "b.sv:1:18: error: `y` is not declared, and `default_nettype none` forbids an implicit net",
+        ],
+    );
+    assert!(!design.symbols_of(body(&design, "a")).contains_key("x"));
+    assert!(!design.symbols_of(body(&design, "b")).contains_key("y"));
+    let z = design.symbols_of(body(&design, "c"))["z"];
+    assert_eq!(design.symbol(z).net_type, Some(NetType::Wire));
+}
+
+/// IEEE 1364-2005 §19.6 excludes both module and UDP definitions. A
+/// configuration is neither of them.
+#[test]
+fn resetall_in_verilog_2005_is_kept_outside_modules_and_primitives() {
+    for (before, after, element) in [
+        ("module m;", "endmodule", Some("module `m`")),
+        (
+            "primitive inv(o, i); output o; input i;",
+            "table 0 : 1; 1 : 0; endtable endprimitive",
+            Some("primitive `inv`"),
+        ),
+        ("config cfg;", "design top; endconfig", None),
+    ] {
+        let text = format!(
+            "`default_nettype tri\n{before}\n`resetall\n{after}\nmodule top; assign x = 1; endmodule\n"
+        );
+        let design = Design::resolve(vec![SourceFile::verilog2005("t.v", &text)]);
+        let expected = if let Some(element) = element {
+            assert_eq!(
+                rendered(&design),
+                [format!(
+                    "t.v:3:1: error: `resetall` is not allowed inside the {element}"
+                )]
+            );
+            NetType::Tri
+        } else {
+            clean(&design);
+            NetType::Wire
+        };
+        let x = design.symbols_of(body(&design, "top"))["x"];
+        assert_eq!(design.symbol(x).net_type, Some(expected), "{text}");
     }
 }
 
