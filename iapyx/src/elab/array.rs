@@ -12,7 +12,7 @@ use iapyx_syntax::{ast, SyntaxKind::SELECT, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use super::plan::{self, ArrayElement};
-use super::{Ctx, DefId, Elaborator};
+use super::{Ctx, DefId, Elaborator, PortExpression};
 use crate::design::{
     Callee, Code, Const, Dim, Expr, ExprId, ExprKind, Loc, ObjectId, Port, Section, Select,
 };
@@ -21,7 +21,8 @@ use crate::typing::{ArrayDimension, ArrayType, DataType, Range};
 
 /// The type the bound port expression receives from each instance's share.
 pub(super) enum PortShape {
-    Packed(u64),
+    /// No unpacked dimensions, even when the value has no integral width.
+    NonArray(Option<u64>),
     Unpacked(ArrayType),
 }
 
@@ -543,8 +544,8 @@ impl Elaborator<'_> {
             return None;
         }
         if low.is_multiple_of(element) && width.is_multiple_of(element) {
-            let left = declared_index(*range, end / element - 1)?;
-            let right = declared_index(*range, low / element)?;
+            let left = range.index_from_right(end / element - 1)?;
+            let right = range.index_from_right(low / element)?;
             return Some(self.connection_slice(value, left, right, loc));
         }
         // The elements the share reaches, the least significant first.
@@ -553,7 +554,7 @@ impl Elaborator<'_> {
             let offset = position * element;
             let from = low.max(offset);
             let to = end.min(offset + element);
-            let index = declared_index(*range, position)?;
+            let index = range.index_from_right(position)?;
             let word = self.connection_slice(value, index, index, loc);
             found.push(self.dims_share(word, inner, element, from - offset, to - from, loc)?);
         }
@@ -674,8 +675,8 @@ impl Elaborator<'_> {
             return None;
         }
         let range = self.bit_range(object)?;
-        let left = declared_index(range, low + width - 1)?;
-        let right = declared_index(range, low)?;
+        let left = range.index_from_right(low + width - 1)?;
+        let right = range.index_from_right(low)?;
         Some(self.connection_slice(base, left, right, loc))
     }
 
@@ -695,7 +696,7 @@ impl Elaborator<'_> {
         })
     }
 
-    /// A non-ANSI select or concatenation receives a packed value of the
+    /// A header select or concatenation receives a packed value of the
     /// bound expression's width, even if its object has a different width.
     pub(super) fn port_shape(
         &self,
@@ -708,8 +709,7 @@ impl Elaborator<'_> {
             return self
                 .design()
                 .port_select(ctx.instance, index)
-                .and_then(|select| self.connection_width(select))
-                .map(PortShape::Packed)
+                .map(|select| PortShape::NonArray(self.connection_width(select)))
                 .ok_or("whose selected width is unknown");
         }
         let object = self
@@ -723,9 +723,7 @@ impl Elaborator<'_> {
                 _ => Err("with unpacked dimensions"),
             };
         }
-        ty.width()
-            .map(PortShape::Packed)
-            .ok_or("without a packed integral width")
+        Ok(PortShape::NonArray(ty.width()))
     }
 
     /// Use the stored type for the dimensions and element type of a name,
@@ -887,7 +885,7 @@ impl Elaborator<'_> {
     ) -> Share {
         let dims = &supplied.ty.dims;
         let taken = match &formal {
-            PortShape::Packed(_) => &[][..],
+            PortShape::NonArray(_) => &[][..],
             PortShape::Unpacked(array) => array.dims.as_slice(),
         };
         // The dimensions before the port's are those of the instance array,
@@ -1038,6 +1036,11 @@ impl Elaborator<'_> {
                 self.builder.set_connection(ctx.instance, index, None);
                 continue;
             }
+            // A port that binds nothing, `.E()`, has no width to hold its
+            // actual to: each element keeps the actual whole.
+            if let Some(PortExpression::Empty) = self.port_selects.get(&(def, index)) {
+                continue;
+            }
             let formal = self.port_shape(ctx, def, index, port);
             let Some(element) = &element else {
                 let share = match (formal, unpacked) {
@@ -1063,7 +1066,7 @@ impl Elaborator<'_> {
                     self.no_array_for_port(port, actual, loc);
                     Share::Unconnected
                 }
-                (Ok(PortShape::Packed(width)), None) => {
+                (Ok(PortShape::NonArray(Some(width))), None) => {
                     let share = self.array_share(actual, width, element, loc);
                     // A destination was checked where it was written: the
                     // width of one in error says nothing more.
@@ -1085,7 +1088,11 @@ impl Elaborator<'_> {
                     share
                 }
                 (formal, _) => {
-                    let reason = formal.err().unwrap_or("with unpacked dimensions");
+                    let reason = match formal {
+                        Err(reason) => reason,
+                        Ok(PortShape::NonArray(_)) => "without a packed integral width",
+                        Ok(PortShape::Unpacked(_)) => "with unpacked dimensions",
+                    };
                     let what = format!(
                         "binding an instance-array actual to {} {reason}",
                         port_description(port)
@@ -1103,19 +1110,6 @@ impl Elaborator<'_> {
             }
         }
     }
-}
-
-/// The index of `range` that is `above` places from its declared right
-/// bound, stepping towards the left one.
-fn declared_index(range: Dim, above: u64) -> Option<i64> {
-    let right = i128::from(range.right);
-    let above = i128::from(above);
-    i64::try_from(if range.is_ascending() {
-        right - above
-    } else {
-        right + above
-    })
-    .ok()
 }
 
 fn port_description(port: &Port) -> String {

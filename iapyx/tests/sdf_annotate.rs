@@ -1446,6 +1446,178 @@ fn nochange_annotates_each_offset_with_its_own_value() {
     }
 }
 
+fn sv_design(text: &str) -> SdfElaboration {
+    let parse = iapyx_syntax::Language::SystemVerilog.parse(text);
+    assert!(parse.is_ok(), "{}", parse.render("t.sv"));
+    let input = elaborate_for_sdf(vec![SourceFile::new("t.sv", parse)], None);
+    assert!(!input.has_errors(), "{}", input.render());
+    input
+}
+
+fn explicit_ports() -> SdfElaboration {
+    sv_design(concat!(
+        "`timescale 1ps/1ps\n",
+        "module gate(input .A(x[0]), input .B(x[1]), input .C({p,q}), output y);\n",
+        "  wire [1:0] x; wire p, q;\n",
+        "  specify (x[0] => y) = 1; (x[1] => y) = 2; endspecify endmodule\n",
+        "module top; wire a, b, y; gate u(a, b, {a,b}, y); endmodule\n",
+    ))
+}
+
+#[test]
+fn explicit_ansi_port_delays_keep_the_bits_of_each_alias() {
+    let input = explicit_ports();
+    let top = instance(&input, "top");
+    let delays = file(
+        r#"(CELLTYPE "top") (INSTANCE)"#,
+        "(PORT u.A (5)) (PORT u.B (8))",
+        "",
+    );
+    let found = annotate(&input, &delays, top, Corner::Typ);
+    assert_eq!(found.warnings, []);
+    assert_eq!(found.interconnects.len(), 2);
+    for (delay, bit) in [(5_000, 0), (8_000, 1)] {
+        let entry = found
+            .interconnects
+            .iter()
+            .find(|entry| entry.delay[T] == Some(delay))
+            .unwrap();
+        assert_eq!(input.design.object(entry.load.object).name, "x");
+        assert_eq!(entry.load.select, Some((bit, bit)));
+    }
+}
+
+#[test]
+fn explicit_ansi_port_iopath_only_updates_the_aliased_bit() {
+    let input = explicit_ports();
+    let top = instance(&input, "top");
+    let u = instance(&input, "top.u");
+    let found = annotate(
+        &input,
+        &file(GATE_U, "(IOPATH A y (9))", ""),
+        top,
+        Corner::Typ,
+    );
+    assert_eq!(found.warnings, []);
+    assert_eq!(found.path(path(&input, u, "(x[0]")).delay[T], Some(9_000));
+    assert_eq!(found.path(path(&input, u, "(x[1]")).delay[T], Some(2_000));
+}
+
+#[test]
+fn explicit_ansi_port_path_entries_require_the_named_direction() {
+    let input = sv_design(concat!(
+        "`timescale 1ps/1ps\n",
+        "module gate(input .A(x), output .B(x), input .C(y), output .Y(y));\n",
+        "  wire x,y; specify (x => y) = 1; endspecify endmodule\n",
+        "module top; wire a,b,c,d; gate u(a,b,c,d); endmodule",
+    ));
+    let top = instance(&input, "top");
+    let id = path(&input, instance(&input, "top.u"), "(x => y)");
+    for entry in ["(IOPATH B Y (8))", "(IOPATH A C (8))", "(DEVICE C (4))"] {
+        let found = annotate(&input, &file(GATE_U, entry, ""), top, Corner::Typ);
+        assert_eq!(found.path(id).delay[T], Some(1_000), "{entry}");
+        assert_eq!(found.warnings.len(), 1, "{entry}");
+        assert_eq!(found.counts.iopath + found.counts.device, 0);
+    }
+    for entry in ["(IOPATH A Y (5))", "(DEVICE Y (5))", "(IOPATH x y (5))"] {
+        let found = annotate(&input, &file(GATE_U, entry, ""), top, Corner::Typ);
+        assert_eq!(found.warnings, [], "{entry}");
+        assert_eq!(found.path(id).delay[T], Some(5_000), "{entry}");
+    }
+    let pulses = read_clean(&format!(
+        "(DELAYFILE (SDFVERSION \"3.0\") (TIMESCALE 1ps) (CELL {GATE_U}\n\
+         (DELAY (PATHPULSE A Y (2)) (PATHPULSE B Y (3)) (PATHPULSEPERCENT A C (40)))))"
+    ));
+    let found = annotate(&input, &pulses, top, Corner::Typ);
+    assert_eq!(found.warnings.len(), 2, "{:?}", warnings(&found));
+    assert_eq!(found.path(id).reject[T], Some(2_000));
+    assert_eq!(found.path(id).reject_percent[T], None);
+}
+
+#[test]
+fn explicit_ansi_port_timing_checks_exclude_ref_aliases() {
+    let input = sv_design(concat!(
+        "`timescale 1ps/1ps\n",
+        "module gate(input a, output logic y, ref .R(y));\n",
+        "  specify $setup(y, posedge a, 2); endspecify endmodule\n",
+        "module top; logic b; wire a,c; gate u(a,c,b); endmodule",
+    ));
+    let id = check(&input, instance(&input, "top.u"), "$setup");
+    let found = annotate(
+        &input,
+        &file(
+            GATE_U,
+            "",
+            "(SETUP y (posedge a) (3)) (SETUP R (posedge a) (4))",
+        ),
+        instance(&input, "top"),
+        Corner::Typ,
+    );
+    assert_eq!(found.warnings.len(), 1, "{:?}", warnings(&found));
+    assert_eq!(found.check(id).limits, [Some(3_000)]);
+}
+
+#[test]
+fn explicit_ansi_port_subscripts_distinguish_a_slice_from_a_row() {
+    let input = sv_design(concat!(
+        "module gate(input .A(x[3:3]), input .B(x[2])); wire [3:0][1:0] x; endmodule\n",
+        "module top; wire [1:0] w; gate u(w,w); endmodule",
+    ));
+    let found = annotate(
+        &input,
+        &file(
+            GATE_U,
+            "(PORT A[0] (5)) (PORT A[1] (6)) (PORT B[0] (7))",
+            "",
+        ),
+        instance(&input, "top"),
+        Corner::Typ,
+    );
+    assert_eq!(found.warnings.len(), 2, "{:?}", warnings(&found));
+    assert_eq!(found.counts.port, 1);
+    assert_eq!(found.interconnects[0].load.select, Some((3, 3)));
+    assert_eq!(found.interconnects[0].delay[T], Some(5_000));
+}
+
+#[test]
+fn explicit_ansi_port_subscripts_are_relative_to_the_selected_part() {
+    let input = sv_design(concat!(
+        "module gate(input .A(x[6:4]), output .Y(x[2:0]), input .p(p[2:4]));\n",
+        "  wire [6:0] x; wire [0:7] p; endmodule\n",
+        "module top; wire [2:0] a, b, c; gate u(a, b, c); endmodule\n",
+    ));
+    let top = instance(&input, "top");
+    let found = annotate(
+        &input,
+        &file(
+            GATE_U,
+            "(PORT A[1] (1)) (PORT p[1] (2)) (PORT Y (3)) (PORT x[2] (4)) (PORT A[3] (5))",
+            "",
+        ),
+        top,
+        Corner::Typ,
+    );
+    assert_eq!(found.warnings.len(), 3, "{:?}", warnings(&found));
+    assert_eq!(found.counts.port, 2);
+    assert_eq!(found.interconnects[0].load.select, Some((5, 5)));
+    assert_eq!(found.interconnects[1].load.select, Some((3, 3)));
+}
+
+#[test]
+fn explicit_ansi_port_delays_skip_unrepresentable_bindings() {
+    let input = explicit_ports();
+    let top = instance(&input, "top");
+    let found = annotate(
+        &input,
+        &file(GATE_U, "(PORT C (5)) (PORT A[1] (8))", ""),
+        top,
+        Corner::Typ,
+    );
+    assert_eq!(found.warnings.len(), 2);
+    assert_eq!(found.counts.port, 0);
+    assert!(found.interconnects.is_empty());
+}
+
 /// SDF 3.0 §3-22: an `INTERCONNECT` joins two ports of one net, a wire
 /// starts with no delay, and a `NETDELAY` names a net.
 #[test]

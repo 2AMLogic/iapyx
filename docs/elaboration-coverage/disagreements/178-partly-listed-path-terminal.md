@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| `module top(a[1], y)` with `input [1:0] a`, `output [1:0] y` and the path `(a => y) = 1` | Compiles the path with `-gspecify`. | Accepts the module and ignores the specify block (`SPECIFYIGN`). | Rejects the whole-vector source because no input port connects to `a[0]`. | IEEE 1800-2017 §30.4.1 requires a connection to an input or inout port at the source. Under §30.4.5 a parallel path includes a connection from each source bit, so iapyx checks each bit. Measured in both language modes on 2027-01-02 by `tests/elaboration_differential/non_ansi_ports.rs::a_path_requires_a_port_for_every_bit_of_the_terminal`. |

@@ -2720,6 +2720,17 @@ pub(crate) fn reversed_part_select(ty: &DataType, msb: i128, lsb: i128) -> Optio
         )
 }
 
+/// The result of an already checked packed index or slice. Header ports
+/// fold the bounds in the instance before asking for the type (§7.4.6).
+pub(crate) fn packed_select_type(ty: &DataType, slice: Option<Range>) -> Option<DataType> {
+    let layout = PackedLayout::of(ty);
+    let width = slice
+        .map_or(1, |range| range.width())
+        .checked_mul(layout.element_width)?;
+    checked_width(width, "the select").ok()?;
+    Some(layout.selected(slice))
+}
+
 /// How the first packed dimension of an integral type is laid out in its
 /// bits: the declared range, the element of one index, and what follows.
 struct PackedLayout {

@@ -143,6 +143,20 @@ impl Const {
         }
     }
 
+    /// The integer a known literal represents, respecting its signedness.
+    pub(crate) fn to_i128(&self) -> Option<i128> {
+        let Self::Int { value, signed } = self else {
+            return None;
+        };
+        let bits = value.to_u128()?;
+        if *signed {
+            let spare = 128u32.saturating_sub(value.width()).min(127);
+            Some(((bits << spare) as i128) >> spare)
+        } else {
+            i128::try_from(bits).ok()
+        }
+    }
+
     /// An integer's bits, or `None` for any other constant.
     pub fn bits(&self) -> Option<&Vec4> {
         match self {

@@ -78,6 +78,7 @@ pub mod clocking;
 pub mod diagnostic;
 pub mod expr;
 pub mod gate;
+mod ports;
 pub mod source;
 pub mod specify;
 pub mod stmt;
@@ -98,6 +99,7 @@ pub use diagnostic::{render_all, Code, Diagnostic, Note, Section, Severity};
 pub use expr::{
     BinaryOp, Callee, CastForm, CastTarget, Const, Expr, ExprKind, PatternElement, Select, UnaryOp,
 };
+pub(crate) use ports::{PortBinding, PortSelect};
 pub use source::{Expansion, Loc, Place, Position, SourceUnit, Sources};
 pub use specify::{
     DataSource, EdgeTransition, ModulePath, PathCondition, PathConnection, Polarity, PulseLimits,
@@ -295,10 +297,11 @@ pub struct Port {
     /// 1364-2005 §12.3.2). `.SEL(bus[1])` names the port `SEL`.
     pub name: String,
     /// The local object name, such as `sig` in `.EXT(sig)` or `bus` in
-    /// `bus[1]` (IEEE 1364-2005 §12.3.2). An explicit ANSI port whose
-    /// binding is unread has an empty object name, and so has a port of a
-    /// non-ANSI header whose concatenation elaboration reported and does
-    /// not bind.
+    /// `bus[1]` (IEEE 1364-2005 §12.3.2), and in `input .EXT(sig)` of an
+    /// ANSI-style header (IEEE 1800 §23.2.2.2). A port written with an empty
+    /// pair of parentheses, `.E()`, binds nothing and has an empty object
+    /// name, and so has a port whose expression or concatenation
+    /// elaboration reported and does not bind.
     pub object: Option<String>,
     /// The objects a concatenation in the header binds the port to, one
     /// per reference and in order: `b` and `c` for `.CX({b, c})` or
@@ -367,7 +370,7 @@ pub struct Def {
 pub struct Connection {
     /// The port, by its index in the definition's list.
     pub port: Option<u32>,
-    /// The expression; `None` for an unconnected port or a rejected ref actual.
+    /// The expression, or `None` for an open or disconnected port.
     /// Where the elements of an instance array reach one [`ExprId`] that
     /// calls a function, it is one evaluation, whose result they share.
     pub expr: Option<ExprId>,
@@ -511,7 +514,10 @@ pub struct Object {
     pub scope: ScopeId,
     pub kind: ObjKind,
     pub ty: TypeId,
-    /// The direction, when the object is a port.
+    /// The direction, when the object is a port. An object the explicit
+    /// ports of an ANSI-style header bind, `input .EXT(sig)`, has the
+    /// direction they give it: `Inout` where some are inputs and some are
+    /// outputs, and `Ref` where one is a `ref`.
     pub port: Option<Direction>,
     /// Whether the rules for implicit nets declared the object.
     pub implicit: bool,
@@ -615,11 +621,10 @@ pub struct Design {
     names: HashMap<(ScopeId, Box<str>), ObjectId>,
     /// Bound ref port declarations, each mapped to the ultimate variable.
     ref_bindings: HashMap<ObjectId, ObjectId>,
-    /// What each port a non-ANSI header binds to part of its object,
-    /// `bus[1]`, or to a concatenation of its objects, `{b, c}` (IEEE
-    /// 1364-2005 §12.3.2), by instance and by the index of the port in the
-    /// ports of its definition: an lvalue in the scope of the instance.
-    port_selects: HashMap<(InstanceId, u32), ExprId>,
+    /// Exceptions to a whole-object binding, by instance and header slot.
+    /// A rejected expression has an entry with no lvalue. It must never
+    /// fall back to the whole object named by the definition.
+    port_selects: HashMap<(InstanceId, u32), Option<ExprId>>,
     /// The hierarchical name each expression was written as, `u[1].x`, with
     /// its indexes evaluated: the text of the reference.
     reference_names: HashMap<ExprId, Box<str>>,
@@ -936,10 +941,20 @@ impl Builder {
         self.design.instances[instance.index()].connections[port].expr = expr;
     }
 
-    /// Gives a port of one instance what the header binds it to besides
-    /// the whole of one object: the select of part of it, or a
-    /// concatenation of its objects (IEEE 1364-2005 §12.3.2).
-    pub fn bind_port_select(&mut self, instance: InstanceId, port: usize, select: ExprId) {
+    /// Combines an explicit port's direction with those already given to
+    /// the object, including by an ordinary ANSI declaration. A reference
+    /// determines storage even when another port also uses the object.
+    pub fn add_port_direction(&mut self, object: ObjectId, direction: Direction) {
+        let port = &mut self.design.objects[object.index()].port;
+        *port = Some(match (*port, direction) {
+            (Some(Direction::Ref), _) | (_, Direction::Ref) => Direction::Ref,
+            (Some(previous), _) if previous != direction => Direction::Inout,
+            _ => direction,
+        });
+    }
+
+    /// Records a select or concatenation, or a failed binding.
+    pub fn bind_port_select(&mut self, instance: InstanceId, port: usize, select: Option<ExprId>) {
         self.design
             .port_selects
             .insert((instance, port as u32), select);
@@ -1053,15 +1068,18 @@ impl Design {
         }
     }
 
-    /// What a port of the definition binds in this instance when a
-    /// non-ANSI header does not bind it to the whole of one object: the
+    /// What a port of the definition binds in this instance when the
+    /// header does not bind it to the whole of one object: the
     /// select of part of one, `bus[1]` or `bus[3:0]`, or the concatenation
     /// of its references, `{b, c[1]}` (IEEE 1364-2005 §12.3.2), as an
     /// lvalue in the scope of the instance, read with the parameters of
     /// the instance. `None` for a port that binds the whole object
-    /// `Port::object_name` names.
+    /// `Port::object_name` names or a port without a valid binding.
     pub fn port_select(&self, instance: InstanceId, port: usize) -> Option<ExprId> {
-        self.port_selects.get(&(instance, port as u32)).copied()
+        self.port_selects
+            .get(&(instance, port as u32))
+            .copied()
+            .flatten()
     }
 
     pub(crate) fn specify_facts(&self) -> &SpecifyFacts {

@@ -417,6 +417,8 @@ pub(super) enum Check {
     Edge { edge: Edge, expr: ExprId, loc: Loc },
     /// A gate or primitive terminal cannot take an unpacked array.
     Terminal { instance: InstanceId, index: usize },
+    /// An inout port can only connect to a net.
+    Inout { ctx: Ctx, index: usize },
     /// A weight of a `randcase` is an integral expression.
     Weight { expr: ExprId, loc: Loc },
     /// An event trigger, or an event of a `wait_order`, names a named event.
@@ -2320,15 +2322,15 @@ impl Elaborator<'_> {
                     .and_then(|module| module.header())
                     .is_some_and(|header| {
                         header.syntax().descendants().any(|node| {
-                            ast::PortDecl::cast(node.clone()).is_some_and(|port| {
-                                super::interface_port(&port) || super::explicit_port(&port)
-                            }) && names(&node)
+                            ast::PortDecl::cast(node.clone())
+                                .is_some_and(|port| super::interface_port(&port))
+                                && names(&node)
                         })
                     })
     }
 
     /// What a scope declares under a name that is no object.
-    fn non_value(&self, scope: ScopeId, name: &str) -> Option<NonValueName> {
+    pub(super) fn non_value(&self, scope: ScopeId, name: &str) -> Option<NonValueName> {
         self.non_value_names
             .get(&scope)?
             .get(identifier_key(name))
@@ -2495,6 +2497,7 @@ impl Elaborator<'_> {
                 }
             }
             Check::Terminal { instance, index } => self.check_terminal(instance, index, None),
+            Check::Inout { ctx, index } => self.check_inout_actual(ctx, index),
             Check::Weight { expr, loc } => {
                 if let Some(ty) = self.stored_type(expr) {
                     self.check_weight_type(loc, &ty);
