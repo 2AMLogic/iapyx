@@ -923,7 +923,12 @@ impl<'a> Evaluator<'a> {
         if self.diags.unread_values_met() != unread {
             return Self::poison();
         }
+        // A type reference (§6.23) needs only the call's signature, even
+        // when elaboration reads it alongside constant bounds. The type
+        // pass above checks the arguments and evaluates required values
+        // such as replication counts through the ordinary constant call.
         if self.in_elaboration_constant
+            && !self.in_type_reference
             && operand.ty != DataType::Error
             && !self.check_call_bodies(validate::typed_call_tree(node, self.scope, None, true))
         {

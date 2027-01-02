@@ -1223,8 +1223,8 @@ impl Elaborator<'_> {
     /// Declares the arguments of one port of the body, whose types the
     /// typing layer read as `types`, and gives what the port after it in the
     /// same declaration inherits. Elaboration reads the written type itself,
-    /// and reports what is wrong with it, unless a dimension names what the
-    /// body declares, which is not declared yet.
+    /// and reports what is wrong with it, unless a dimension or type reference
+    /// names a declaration of the body that is not installed yet.
     fn read_port(
         &mut self,
         ctx: Ctx,
@@ -1293,7 +1293,13 @@ impl Elaborator<'_> {
                 formals
                     .unchecked
                     .push((syntax.clone(), decl.clone(), direction));
-                let ty = self.typed_argument(types.declared.as_ref());
+                // A deferred unpacked dimension must not replace a base
+                // type elaboration already rejected, as in `type(a) [1:0] b[D]`.
+                let ty = if header.evaluated && self.design().r#type(header.view.ty).is_error() {
+                    header.view.ty
+                } else {
+                    self.typed_argument(types.declared.as_ref())
+                };
                 View {
                     ty,
                     ..header.view.clone()
@@ -1379,7 +1385,8 @@ impl Elaborator<'_> {
             .filter_map(|item| {
                 let name_node = item.child_node(NAME)?;
                 let name = name_node.first_token_text()?;
-                let base = base.get_or_insert_with(|| self.view(ctx, decl, &self.scan(decl), None));
+                let base =
+                    base.get_or_insert_with(|| self.variable_view(ctx, decl, &self.scan(decl)));
                 let view = self.with_unpacked(ctx, base, &item);
                 let loc = self.loc(&name_node);
                 Some((name.to_owned(), View { loc, ..view }))

@@ -46,6 +46,22 @@ pub(super) enum HierarchicalNames {
 }
 
 impl Ctx {
+    /// Begin lowering an instance or generate block in its own scope.
+    pub(super) fn new(instance: InstanceId, scope: ScopeId, plan_scope: plan::ScopeId) -> Self {
+        Self {
+            instance,
+            scope,
+            plan_scope,
+            in_process: false,
+            array_actual: false,
+            fold_selects: false,
+            implicit_nets: ImplicitNets::None,
+            initializer: None,
+            names: HierarchicalNames::Read,
+            body: crate::body_rules::Body::Process,
+        }
+    }
+
     /// The same place, where a hierarchical name is read as `names` says.
     pub(super) fn with_names(self, names: HierarchicalNames) -> Ctx {
         Ctx { names, ..self }

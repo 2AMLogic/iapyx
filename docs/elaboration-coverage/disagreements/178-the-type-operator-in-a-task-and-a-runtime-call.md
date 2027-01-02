@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| A task declares `event a [2];` before `input type(a) c;`, hiding an eight-bit module variable. A module variable `var type(f(index)) result;` takes its type from a byte function that returns `$random`. | refuses the type operator with a syntax error | prints `size=2 bits=8` for `$size(c)` and `$bits(result)` | stores an array of two events for `c` and a signed byte for `result` | IEEE 1800-2017 §6.23, §13.3, §13.4. Measured on 2027-01-02 in `tests/elaboration_differential/declarations_typed_by_the_type_operator.rs::the_type_operator_reads_a_task_event_and_a_runtime_function_result`. |

@@ -394,7 +394,7 @@ endmodule\n"
 fn operand_call_module(ty: &str, value: &str, declaration: &str) -> String {
     format!(
         "module top;
-  typedef byte b_t[4];
+  typedef byte b_t[4]; typedef b_t c_t;
   int runtime_value;
   function automatic {ty} g();
     return {value};
@@ -418,6 +418,10 @@ fn a_bit_stream_cast_under_an_operator_reports_what_its_value_shows() {
         ("localparam b_t X = 1'bx ? z : b_t'(g());", 33),
         ("localparam int X = b_t'(g()) == z;", 22),
         ("localparam int X = z !== b_t'(g());", 28),
+        // An equivalent array cast or a const cast reads the inner cast.
+        // Only the inner cast or the offending read in g is reported.
+        ("localparam c_t X = c_t'(b_t'(g()));", 27),
+        ("localparam b_t X = const'(b_t'(g()));", 29),
         // The type of the parameter is read first, and its value after it.
         ("localparam X = b_t'(g()) == z;", 18),
         ("localparam int X = (1 ? b_t'(g()) : z) == z;", 27),
@@ -473,6 +477,8 @@ fn a_bit_stream_cast_that_is_not_run_reads_no_operand() {
         ("localparam int X = 1 || b_t'(g()) == z;", "8:27"),
         ("localparam int X = $bits(b_t'(g()));", "8:28"),
         ("localparam int X = $bits(1 ? b_t'(g()) : z);", "8:32"),
+        ("localparam int X = $bits(c_t'(b_t'(g())));", "8:33"),
+        ("localparam b_t X = 0 ? const'(b_t'(g())) : z;", "8:33"),
     ] {
         for value in ["\"abc\"", "\"abcd\""] {
             sources.write(
