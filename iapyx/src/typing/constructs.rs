@@ -1329,13 +1329,7 @@ impl Evaluator<'_> {
             }
         }
         let (true, Some(Value::Array(elements))) = (want, &read.value) else {
-            let width = match self.unread_range_width(&element, &bounds, operator, declared, queue) {
-                Ok(width) => width,
-                Err(range) => return self.error(
-                    select.text_range(),
-                    format!("the `with` range of a fixed-size array shall lie within its bounds `{range}`"),
-                ),
-            };
+            let width = self.unread_range_width(&element, &bounds, operator, declared, queue);
             return Evaluated {
                 state: OperandState::OpenStream(Box::new(width)),
                 ..Evaluated::new(ranged, None)
@@ -1439,9 +1433,9 @@ impl Evaluator<'_> {
     /// indexed range with a constant count name as many as they write.
     /// Any other `[left:right]` names at least one, but for a queue, where
     /// a left bound above the right one names none (§7.10.1). The declared
-    /// bounds and any known endpoint limit the count. A bound that holds a
-    /// call is not read, as no call runs for a type alone. An error gives
-    /// the declared bounds that the selection cannot stay within.
+    /// bounds and any known endpoint limit an unknown count. Only the value
+    /// pass checks the selected indices, since the range may never be read.
+    /// A bound that holds a call is not read for a type alone.
     fn unread_range_width(
         &mut self,
         element: &DataType,
@@ -1449,7 +1443,7 @@ impl Evaluator<'_> {
         operator: Option<SyntaxKind>,
         declared: Option<Range>,
         queue: bool,
-    ) -> Result<StreamWidth, Range> {
+    ) -> StreamWidth {
         let mut constant = |bound: &SyntaxNode| {
             if contains_call(bound) {
                 return None;
@@ -1461,10 +1455,10 @@ impl Evaluator<'_> {
             }
         };
         let Some(element) = StreamWidth::of_type(element) else {
-            return Ok(StreamWidth::any());
+            return StreamWidth::any();
         };
         let [first, second] = bounds else {
-            return Ok(element);
+            return element;
         };
         let (first, second) = (constant(first), constant(second));
         let ascending = declared.is_none_or(|range| range.is_ascending());
@@ -1476,18 +1470,16 @@ impl Evaluator<'_> {
             (Some(_), None, Some(_)) if queue => Some(0),
             _ => None,
         };
-        if let Some(range) = declared {
-            if count != Some(0)
-                && (first.is_some_and(|i| range.position(i).is_none())
-                    || (operator.is_none() && second.is_some_and(|i| range.position(i).is_none())))
-            {
-                return Err(range);
-            }
+        if let Some(count) = count {
+            return element
+                .repeated(count, count)
+                .unwrap_or_else(StreamWidth::any);
         }
-        // A fixed-size range must stay in the declaration. A dynamic array
-        // or queue can supply absent elements but cannot use negative indices.
+        // A nonempty indexed range includes its base. Outside the array
+        // only a count of zero is possible, for either indexed operator.
         let span = |a: i128, b: i128| a.abs_diff(b).saturating_add(1);
         let maximum = match (declared, first, operator, second) {
+            (Some(range), Some(base), Some(_), _) if range.position(base).is_none() => 0,
             (Some(range), Some(base), Some(op), _) => {
                 let end = if op == SyntaxKind::PLUS_COLON {
                     range.left.max(range.right)
@@ -1499,19 +1491,15 @@ impl Evaluator<'_> {
             (Some(range), Some(left), None, _) => span(left, range.right),
             (Some(range), _, None, Some(right)) => span(range.left, right),
             (Some(range), ..) => range.checked_len().unwrap_or(u128::MAX),
+            (None, Some(base), Some(_), _) if base < 0 => 0,
             (None, Some(base), Some(SyntaxKind::DASH_COLON), _) => span(0, base),
             (None, _, None, Some(right)) => span(0, right),
             _ => u128::MAX,
         };
-        if let Some(range) = declared {
-            if count.is_some_and(|n| n > maximum) {
-                return Err(range);
-            }
-        }
         let minimum = u128::from(operator.is_none() && !queue);
-        Ok(element
-            .repeated(count.unwrap_or(minimum), count.unwrap_or(maximum))
-            .unwrap_or_else(StreamWidth::any))
+        element
+            .repeated(minimum, maximum)
+            .unwrap_or_else(StreamWidth::any)
     }
 
     // ---- assignment patterns (IEEE 1800-2017 §10.9) ------------------------------

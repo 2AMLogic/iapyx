@@ -1515,7 +1515,8 @@ fn bit_stream_casts_take_the_size_of_a_stream_from_its_value() {
 fn a_bit_stream_cast_checks_known_widths_without_reading_operands() {
     let scope = scope_of_sv(&format!(
         "{STREAM_TARGETS} string s; shortint h; int i; byte a[4]; byte more[]; int words[]; \
-         byte list[$]; byte down[7:4]; shortint pair[1]; bit [23:0] triple[1]; int j; \
+         byte list[$]; byte down[7:4]; localparam shortint pair[1] = '{{1}}; \
+         bit [23:0] triple[1]; int j; \
          localparam int LAST = 3; \
          typedef byte triple_t[3]; typedef bit [3:0] nibbles_t[3]; \
          typedef bit [3:0] many_nibbles_t[]; \
@@ -1559,6 +1560,13 @@ fn a_bit_stream_cast_checks_known_widths_without_reading_operands() {
         "b_t'({>>{32'h1234, list with [i:0]}})",
         "b_t'({>>{32'h1234, list with [1:0]}})",
         "b_t'({>>{32'h1234, a with [0+:0]}})",
+        // Only an empty selection can start outside the array.
+        "b_t'({>>{32'h1234, a with [4+:i]}})",
+        "b_t'({>>{32'h1234, a with [-1-:i]}})",
+        "b_t'({>>{32'h1234, more with [-1+:i]}})",
+        "b_t'({>>{32'h1234, list with [-1-:i]}})",
+        // Two shortints fill the target. Reading the range checks its bounds.
+        "b_t'({>>{pair with [i+:2]}})",
     ] {
         let mut diagnostics = Diagnostics::new();
         // The cast writes its type, which an operator around it reads.
@@ -1613,6 +1621,10 @@ fn a_bit_stream_cast_checks_known_widths_without_reading_operands() {
         "b_t'({>>{down with [i:5]}})",
         "b_t'({>>{a with [1+:place()]}})",
         "b_t'({>>{a with [2-:i]}})",
+        "b_t'({>>{16'h1234, a with [4+:i]}})",
+        "b_t'({>>{16'h1234, a with [-1-:i]}})",
+        "b_t'({>>{16'h1234, more with [-1+:i]}})",
+        "b_t'({>>{16'h1234, list with [-1-:i]}})",
         "b_t'({>>{a with [2+:i], a with [0-:j]}})",
         // The combined maximum is 40 bits, but neither selection can
         // supply more than one element. 32 is between possible sizes.
@@ -1639,19 +1651,16 @@ fn a_bit_stream_cast_checks_known_widths_without_reading_operands() {
         );
         assert_eq!(reported_text(expression, error.range), expression);
     }
-    // No choice of the unread base puts all four bytes within this array.
-    let expression = "b_t'({>>{pair with [i+:2]}})";
+    // Reading two elements from the one-element array fails at the range.
+    let expression = "b_t'({>>{pair with [0+:2]}})";
     let mut diagnostics = Diagnostics::new();
-    assert_eq!(
-        typed_sv_diags(&scope, expression, &mut diagnostics),
-        DataType::Error
-    );
+    assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
     let [error] = diagnostics.errors() else {
         panic!("{expression}: {diagnostics:?}");
     };
     assert!(diagnostics.unsupported_constructs().is_empty());
-    assert!(error.message.contains("shall lie within its bounds"));
-    assert_eq!(reported_text(expression, error.range), "[i+:2]");
+    assert!(error.message.contains("this one names `[0:1]`"));
+    assert_eq!(reported_text(expression, error.range), "[0+:2]");
 }
 
 /// The value of a cast is read after its type, and replaces what its type
@@ -15716,6 +15725,28 @@ fn a_with_range_names_as_many_elements_as_it_counts() {
             eval_sv(&scope, same).to_string(),
             "{expression}"
         );
+    }
+}
+
+/// A zero count names no index, even when the base lies outside the array.
+/// An unselected arm never reads its range (§11.4.14.4).
+#[test]
+fn a_with_range_checks_bounds_only_when_elements_are_read() {
+    let scope = scope_of_sv(&format!(
+        "{RANGED} parameter int N = 6; \
+         function automatic int up(int n); return int'({{>>{{16'h5, A with [4+:n]}}}}); endfunction \
+         function automatic int down(int n); return int'({{>>{{16'h5, A with [-1-:n]}}}}); endfunction"
+    ));
+    for (expression, expected) in [
+        ("up(0)", "5"),
+        ("down(0)", "5"),
+        ("N < 4 ? int'({>>{A with [0:N]}}) : 9", "9"),
+        ("N <= 4 ? int'({>>{A with [0+:N]}}) : 9", "9"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = eval_sv_diags(&scope, expression, &mut diagnostics);
+        assert!(diagnostics.is_empty(), "{expression}: {diagnostics:?}");
+        assert_eq!(value, Some(eval_sv(&scope, expected)), "{expression}");
     }
 }
 

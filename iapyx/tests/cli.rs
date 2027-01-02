@@ -422,6 +422,38 @@ endmodule\n"
     }
 }
 
+/// An indexed range starting outside the array can contribute zero elements.
+/// A nonzero count fails at the range before the cast can be reported.
+#[test]
+fn a_bit_stream_cast_checks_the_selected_elements_of_a_with_range() {
+    let sources = Sources::new("bit-stream-cast-empty-range");
+    for (range, indices) in [("4+:n", "[4:4]"), ("-1-:n", "[-1:-1]")] {
+        let module = |count| {
+            format!(
+                "module top;
+  function automatic int f(int n);
+    typedef byte b_t[2];
+    byte a[4] = '{{1, 2, 3, 4}};
+    b_t b = b_t'({{>>{{16'h5, a with [{range}]}}}});
+    return b[0];
+  endfunction
+  localparam int P = f({count});
+endmodule\n"
+            )
+        };
+        sources.write("empty.sv", &module(0));
+        assert_only_the_cast_is_unsupported(&sources, "empty.sv", "5:13");
+        let run = sources.write("bad.sv", &module(1)).iapyx(&["bad.sv"]);
+        assert_eq!(run.status, REJECTED, "{}", run.stderr);
+        assert_eq!(run.lines().len(), 1, "{}", run.stderr);
+        assert!(
+            run.stderr.contains(&format!("this one names `{indices}`")),
+            "{}",
+            run.stderr
+        );
+    }
+}
+
 /// A module with a cast of the call `g()` in a constant expression, where
 /// `g` returns `value` of type `ty`. The declaration stands on line 8.
 fn operand_call_module(ty: &str, value: &str, declaration: &str) -> String {
