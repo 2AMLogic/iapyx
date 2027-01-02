@@ -3244,13 +3244,12 @@ Before this was read, `{r, q} = a;` in a constant function was reported as
 `an assignment to a concatenation in a constant function is not supported
 yet`, in Verilog-2005 as in IEEE 1800, and no row listed it.
 
-Measured on 2027-01-02 with Icarus Verilog 13.0 (`iverilog -g2012`, `vvp
--n`), which is the pin, and with the Verilator 5.050 on the host
-(`verilator --binary -Wno-fatal`), which is older than the pinned 5.054;
-the check of the pinned pair runs the differential tests named here. Each
-form is a statement of a constant function a `localparam` calls:
+Measured on 2027-01-02 with the pinned pair, Icarus Verilog 13.0
+(`iverilog -g2012`, `vvp -n`) and Verilator 5.054 (`verilator --binary
+-Wno-fatal`). Each form is a statement of a constant function a
+`localparam` calls:
 
-| Form | Icarus Verilog 13.0 | Verilator 5.050 | iapyx |
+| Form | Icarus Verilog 13.0 | Verilator 5.054 | iapyx |
 |---|---|---|---|
 | `{r, q} = a`, a narrower or a wider right-hand side, a signed one, `{c, s} = a + b`, `{v[5:2], {n, b}} = ...`, the name of the function as an operand, `x` and `z` bits, `{hi, lo} = {lo, hi}` | the value | the same value | the same value |
 | an element of an array, a member of a packed struct, an enum, `byte` and `shortint`, `int` and `integer` as operands | the value | the same value | the same value |
@@ -3302,16 +3301,36 @@ evaluates the form where a constant is needed:
 - the operands are resolved, each index read, before the right-hand side
   is, as the left-hand side of any assignment is here, and an index
   computed from `$` is fitted to the queue a pop on the right-hand side
-  leaves (§7.10.1, §7.10.2);
-- an index that is the size of a queue appends the element (§7.10.1), an
-  element of a dynamic array or a key of an associative array is written
-  as an assignment to it alone writes it, and so is a byte of a string.
+  leaves (§7.10.1, §7.10.2). An operator and a step read the operands when
+  every index has been evaluated, so an element the index of a later
+  operand pops, as in `{q[1], d[q.pop_back()]} += 1`, reads the default of
+  its type. No call in an index runs twice;
+- an index that is the size of a queue appends the element (§7.10.1), and
+  an operand after it that names the same index writes that element:
+  `{q[1][7:4], q[1][3:0]} = 8'hab` appends one element to a queue of one,
+  as it does in Verilator 5.054 at run time. Icarus Verilog 13.0 aborts on
+  a select of an element of a queue there. `$` names the element that is
+  last before the first operand is written. An element of a dynamic array
+  or a key of an associative array is written as an assignment to it alone
+  writes it, and so is a byte of a string.
+
+An operand can hold no bits, as a packed tagged union of one `void` member
+does (§7.3.2). It takes none, and the other operands take theirs.
+
+`concatenation_targets_that_append_an_element_match_verilator` compares the
+operands that append with Verilator 5.054 at run time.
+
+What a concatenation may not name is an error in a statement that does not
+run too: a literal or a replication among the operands, a replication
+`{2{a}}` in place of the concatenation, a constant of the scope, and the
+value of a method, as `q.size`. Both references refuse `{2{a}} = 1;`.
 
 An assignment pattern on the right-hand side is one for a vector of the
 width of the concatenation (§10.9), as Verilator reads it.
 
 A streaming concatenation on the left-hand side (§11.4.14.3) is not read,
-alone or as an operand of a concatenation; the §11.4.14 row lists it.
+alone or as an operand of a concatenation; the §11.4.14 row lists it. The
+variables beside a stream are checked as those of any concatenation are.
 
 ### An assignment to a member of a struct in a constant function
 

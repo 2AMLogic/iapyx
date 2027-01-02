@@ -9,7 +9,7 @@
 //! operand takes the most significant bits and each one after it the bits
 //! below, converted to its own type as an assignment to it converts them.
 
-use super::{report, whole_expression, Flow, Frame, Ran, Target};
+use super::{report, whole_expression, Flow, Frame, Part, Ran, Target};
 use crate::typing::{
     evaluator::Unwrapped, literal::MAX_WIDTH, operators::Operand, DataType, Evaluator, Sign, Value,
 };
@@ -27,48 +27,50 @@ pub(super) const STREAM_TARGET: &str =
 
 /// An operand of a concatenation that is assigned which names no variable,
 /// and a replication that stands where the concatenation would.
-pub(super) const NO_VARIABLE: &str = "what a concatenation assigns shall be a variable, a select \
+pub(crate) const NO_VARIABLE: &str = "what a concatenation assigns shall be a variable, a select \
                                       of one or a concatenation of these";
 
-/// An operand of a concatenation that is assigned which no operand of one
-/// can be, and how it is reported.
-pub(crate) enum Refused {
-    /// An error of the language at the operand.
-    Error(TextRange, &'static str),
-    /// A construct that is not read yet.
-    Unsupported(TextRange, &'static str),
+/// What a concatenation on the left-hand side names.
+#[derive(Default)]
+pub(crate) struct Operands {
+    /// The variables it assigns, in source order.
+    pub(crate) variables: Vec<ast::PathExpr>,
+    /// The first streaming concatenation among its operands, which is not
+    /// read yet. It is reported where the statement runs; the variables
+    /// beside it are checked wherever the statement stands.
+    pub(crate) stream: Option<TextRange>,
 }
 
-/// The variables a concatenation on the left-hand side names, in source
-/// order, a concatenation among its operands giving its own (Annex A.8.5).
-/// A replication, a literal, a call or any other expression names no
-/// variable to assign.
-pub(crate) fn concat_target_operands(concat: &ast::Concat) -> Result<Vec<ast::PathExpr>, Refused> {
-    let mut operands = Vec::new();
+/// The variables a concatenation on the left-hand side names, a
+/// concatenation among its operands giving its own (Annex A.8.5). A
+/// replication, a literal, a call or any other expression names no variable
+/// to assign, and is the error given with its place.
+pub(crate) fn concat_target_operands(concat: &ast::Concat) -> Result<Operands, TextRange> {
+    let mut operands = Operands::default();
     let mut pending: Vec<SyntaxNode> = concat.operands().collect();
     if pending.is_empty() {
-        return Err(Refused::Error(concat.syntax().text_range(), NO_VARIABLE));
+        return Err(concat.syntax().text_range());
     }
     pending.reverse();
     while let Some(operand) = pending.pop() {
         // The operand as it is written: parentheses around a name are no
         // part of a left-hand side (Annex A.8.5).
         let Unwrapped::Node(inner) = Evaluator::unwrap(&operand) else {
-            return Err(Refused::Error(operand.text_range(), NO_VARIABLE));
+            return Err(operand.text_range());
         };
         if let Some(path) = ast::PathExpr::cast(inner.clone()) {
-            operands.push(path);
+            operands.variables.push(path);
         } else if let Some(nested) = ast::Concat::cast(inner.clone()) {
             let start = pending.len();
             pending.extend(nested.operands());
             if pending.len() == start {
-                return Err(Refused::Error(operand.text_range(), NO_VARIABLE));
+                return Err(operand.text_range());
             }
             pending[start..].reverse();
         } else if inner.kind() == SyntaxKind::STREAM_CONCAT {
-            return Err(Refused::Unsupported(operand.text_range(), STREAM_TARGET));
+            operands.stream.get_or_insert(operand.text_range());
         } else {
-            return Err(Refused::Error(operand.text_range(), NO_VARIABLE));
+            return Err(operand.text_range());
         }
     }
     Ok(operands)
@@ -129,6 +131,12 @@ impl Frame<'_> {
     /// the left, each operand written in turn: where two operands name the
     /// same bits, the one written later in the source holds them.
     ///
+    /// No call in an index runs twice, and the position the index gave is
+    /// judged against the elements the array holds when the operand is read
+    /// or written: an index of a later operand can pop the queue an earlier one
+    /// selects from, and the write of an earlier operand can append the
+    /// element a later one names.
+    ///
     /// An operand whose index names no element takes nothing, and the bits
     /// that were its own are dropped: a write through an invalid index does
     /// nothing (IEEE 1800-2017 §7.4.6). For an operator or a step it reads
@@ -142,12 +150,13 @@ impl Frame<'_> {
         let at = concat.syntax().text_range();
         let operands = match concat_target_operands(concat) {
             Ok(operands) => operands,
-            Err(Refused::Error(range, message)) => return report(evaluator, range, message),
-            Err(Refused::Unsupported(range, construct)) => {
-                evaluator.diags.unsupported(range, construct);
-                return Err(());
-            }
+            Err(range) => return report(evaluator, range, NO_VARIABLE),
         };
+        if let Some(stream) = operands.stream {
+            evaluator.diags.unsupported(stream, STREAM_TARGET);
+            return Err(());
+        }
+        let operands = operands.variables;
         // Without an operator nothing reads what an operand names, so a
         // member that is not active or a `$` that names no element is an
         // error only if it is still so at the write.
@@ -178,13 +187,16 @@ impl Frame<'_> {
             _ => return report(evaluator, at, too_wide(total)),
         };
         let whole = concat_target_type(total);
+        if !plain {
+            self.refit_pieces(evaluator, &mut pieces)?;
+        }
         let new = match update {
             Update::Plain(value) => self.value_of(evaluator, value, Some(&whole))?,
             Update::Operator(operator, value) => {
                 // The concatenation is read before a pop that is the whole
                 // right-hand side removes an element (§7.10.2), as the
                 // left-hand side of any compound assignment is.
-                let current = self.concat_value(evaluator, &pieces)?;
+                let current = self.concat_value(evaluator, &pieces, &whole)?;
                 let popped = match whole_expression::<ast::Call>(value) {
                     Some(call) => self.pop_call(evaluator, &call)?,
                     None => None,
@@ -211,8 +223,8 @@ impl Frame<'_> {
                 }
             }
             Update::Step(operator) => {
-                let current = self.concat_value(evaluator, &pieces)?;
-                let one = Value::from_bits(Vec4::from_u64(total, 1), Sign::Unsigned);
+                let current = self.concat_value(evaluator, &pieces, &whole)?;
+                let one = Value::int(1, whole.bit_width().unwrap_or(total), Sign::Unsigned);
                 evaluator
                     .assignment_operator(
                         operator,
@@ -229,17 +241,25 @@ impl Frame<'_> {
         let new = new.convert_to(&whole);
         let bits = new.bits().ok_or(())?;
         // A pop on the right-hand side can change the element an index
-        // computed from `$` names (§7.10.1).
+        // computed from `$` names (§7.10.1). What `$` names is settled
+        // before the first write, which can append an element.
+        self.refit_pieces(evaluator, &mut pieces)?;
         for piece in &mut pieces {
-            self.read(evaluator, |inner| {
-                self.refit(inner, &piece.name, &piece.steps, &mut piece.path)
-            })?;
+            self.settle(evaluator, &piece.name, &mut piece.path)?;
         }
         let mut above = total;
-        for piece in &pieces {
+        for piece in &mut pieces {
             let low = above - piece.width;
-            let taken = bits.part_select(above - 1, low).ok_or(())?;
+            // An operand can hold no bits, as a tagged union of one `void`
+            // member does (§7.3.2), and then takes none.
+            let taken = if piece.width == 0 {
+                Vec4::zero(0)
+            } else {
+                bits.part_select(above - 1, low).ok_or(())?
+            };
             above = low;
+            // The write before this one can have given the element a place.
+            self.fit(evaluator, &piece.name, &piece.steps, &mut piece.path, false)?;
             if !piece.path.reaches() {
                 continue;
             }
@@ -249,12 +269,53 @@ impl Frame<'_> {
         Ok(Flow::Next)
     }
 
+    /// Fits every operand to the arrays the variables hold now.
+    fn refit_pieces(&self, evaluator: &mut Evaluator<'_>, pieces: &mut [Piece]) -> Result<(), ()> {
+        for piece in pieces {
+            self.read(evaluator, |inner| {
+                self.refit(inner, &piece.name, &piece.steps, &mut piece.path)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Gives each `$` of the path that is an index alone the position of
+    /// the last element the queue holds now, which the writes of the other
+    /// operands do not change.
+    fn settle(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        name: &str,
+        path: &mut Target,
+    ) -> Result<(), ()> {
+        for depth in 0..path.parts.len() {
+            let Part::Last { ty, .. } = &path.parts[depth] else {
+                continue;
+            };
+            let ty = ty.clone();
+            let len = self.variable_array_len(evaluator, name, &path.parts[..depth])?;
+            path.parts[depth] = match len.and_then(|len| len.checked_sub(1)) {
+                Some(last) => Part::Element(last),
+                None => Part::Missing(None, ty),
+            };
+        }
+        Ok(())
+    }
+
     /// The value the operands hold, joined as the concatenation reads them:
     /// one unsigned vector, the first operand in its most significant bits.
-    fn concat_value(&self, evaluator: &mut Evaluator<'_>, pieces: &[Piece]) -> Result<Value, ()> {
+    fn concat_value(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        pieces: &[Piece],
+        whole: &DataType,
+    ) -> Result<Value, ()> {
         let mut parts = Vec::with_capacity(pieces.len());
         for piece in pieces {
-            let value = if piece.path.reaches() {
+            let value = if piece.width == 0 {
+                // An operand that holds no bits gives none.
+                continue;
+            } else if piece.path.reaches() {
                 self.selected_value(evaluator, &piece.name, &piece.path, piece.range)?
             } else if let Some(default) = Value::initial(&piece.ty) {
                 // An invalid array index reads the element type's default.
@@ -274,6 +335,7 @@ impl Frame<'_> {
             parts.push(bits);
         }
         let references: Vec<&Vec4> = parts.iter().collect();
-        Ok(Value::from_bits(Vec4::concat(&references), Sign::Unsigned))
+        let joined = Value::from_bits(Vec4::concat(&references), Sign::Unsigned);
+        Ok(joined.convert_to(whole))
     }
 }

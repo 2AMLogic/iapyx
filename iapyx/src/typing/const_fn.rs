@@ -1100,20 +1100,18 @@ impl<'a> Evaluator<'a> {
     fn concat_target(&mut self, concat: &ast::Concat) -> Option<DataType> {
         let operands = match concat_target::concat_target_operands(concat) {
             Ok(operands) => operands,
-            Err(concat_target::Refused::Error(range, message)) => {
-                self.diags.error(range, message);
+            Err(range) => {
+                self.diags.error(range, concat_target::NO_VARIABLE);
                 return None;
             }
-            // A stream among the operands is reported where the statement
-            // runs, as a stream that is the whole target is.
-            Err(concat_target::Refused::Unsupported(..)) => return None,
         };
         let mut total = 0u64;
-        for operand in &operands {
+        for operand in &operands.variables {
             if !self.check_writable(operand) {
                 return None;
             }
-            let ty = self.type_of(operand.syntax());
+            // The value of a method, as `q.size`, is no variable.
+            let ty = self.type_of_write_target(operand);
             if ty == DataType::Error {
                 return None;
             }
@@ -1125,6 +1123,12 @@ impl<'a> Evaluator<'a> {
                 return None;
             };
             total += u64::from(width);
+        }
+        // A stream among the operands is reported where the statement runs,
+        // as a stream that is the whole target is. The width it takes is
+        // not known, so the right-hand side has no type to be checked in.
+        if operands.stream.is_some() {
+            return None;
         }
         match u32::try_from(total) {
             Ok(total) if total <= MAX_WIDTH => Some(concat_target::concat_target_type(total)),
@@ -6019,6 +6023,20 @@ impl Frame<'_> {
         steps: &[SyntaxNode],
         path: &mut Target,
     ) -> Result<(), ()> {
+        self.fit(evaluator, name, steps, path, true)
+    }
+
+    /// Fit every position of the destination to the arrays the variable
+    /// holds, as `refit` does. An index computed from `$` is read again
+    /// only where `recount` is set, and otherwise keeps the position it has.
+    fn fit(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        name: &str,
+        steps: &[SyntaxNode],
+        path: &mut Target,
+        recount: bool,
+    ) -> Result<(), ()> {
         let mut ty = self.declared(name).ok_or(())?;
         let mut counts = path.counted.iter_mut().peekable();
         for (depth, step) in steps.iter().take(path.parts.len()).enumerate() {
@@ -6045,6 +6063,10 @@ impl Frame<'_> {
             let len = self.variable_array_len(evaluator, name, &path.parts[..depth])?;
             let part = &mut path.parts[depth];
             while let Some(count) = counts.next_if(|count| count.depth == depth) {
+                if !recount {
+                    count.len = len;
+                    continue;
+                }
                 if count.len.is_some() && count.len == len {
                     // The first read stands, and so does what it reported.
                     if let Some(failure) = count.failure.take() {

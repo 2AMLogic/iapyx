@@ -38658,6 +38658,259 @@ fn a_concatenation_target_takes_an_operator_and_a_step() {
     );
 }
 
+/// An operand of a concatenation that is assigned can hold no bits, as a
+/// packed tagged union of one `void` member does (IEEE 1800-2017 §7.3.2),
+/// and then takes none wherever it stands: the other operands take theirs,
+/// under an operator and a step too. An element it appends to a queue is
+/// appended all the same.
+#[test]
+fn a_concatenation_target_takes_an_operand_that_holds_no_bits() {
+    for (body, expected) in [
+        ("{a, t} = 5; return a;", 5),
+        ("{t, a} = 5; return a;", 5),
+        ("{a[3:2], t, a[1:0]} = 5; return a;", 5),
+        ("a = 5; {a, t} += 1; return a;", 6),
+        ("a = 5; {t, a} += 1; return a;", 6),
+        ("a = 5; {a, t}++; return a;", 6),
+        ("a = 5; --{t, a}; return a;", 4),
+        (
+            "empty_t q[$]; {a, q[0]} = 5; return 16 * q.size() + a;",
+            0x15,
+        ),
+        ("{t} = 1; {t} += 1; {t}++; return 7;", 7),
+    ] {
+        let (value, diagnostics) = concat_target_call(
+            "typedef union tagged packed { void Empty; } empty_t;",
+            "int",
+            &format!("empty_t t; logic [3:0] a; {body}"),
+        );
+        assert!(
+            diagnostics.is_empty(),
+            "{body}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(
+            value.and_then(|value| value.to_i128()),
+            Some(expected),
+            "{body}"
+        );
+    }
+}
+
+/// The operands of a concatenation that is assigned are written in turn,
+/// and the position each index gave is judged against the queue the writes
+/// before it leave: two operands that name the next element of a queue
+/// name one element, the first write appending it (IEEE 1800-2017
+/// §7.10.1). The index is not evaluated again, and `$` names the element
+/// that is last when the first write happens.
+#[test]
+fn concatenation_target_operands_see_the_element_an_earlier_one_appends() {
+    for (body, expected) in [
+        (
+            "bit [7:0] q[$:1] = '{1}; {q[1][7:4], q[1][3:0]} = 8'hab; \
+             return 256 * q.size() + q[1];",
+            0x2ab,
+        ),
+        (
+            "bit [7:0] q[$:1] = '{1}; {q[1], q[1]} = 16'habcd; return 256 * q.size() + q[1];",
+            0x2cd,
+        ),
+        // The element reads as `0` twice, and the sum is given out twice.
+        (
+            "bit [7:0] q[$:1] = '{1}; {q[1], q[1]} += 16'h0102; return 256 * q.size() + q[1];",
+            0x202,
+        ),
+        (
+            "bit [7:0] q[$:1] = '{1}; {q[1], q[1]}++; return 256 * q.size() + q[1];",
+            0x201,
+        ),
+        (
+            "bit [7:0] q[$] = '{1}; {q[$+1][7:4], q[$+1][3:0]} = 8'hab; \
+             return 256 * q.size() + q[1];",
+            0x2ab,
+        ),
+        (
+            "bit [7:0] q[$] = '{1}; {q[1], q[2]} = 16'habcd; \
+             return 65536 * q.size() + {q[1], q[2]};",
+            0x3abcd,
+        ),
+        // `$` is settled before the first write appends an element.
+        (
+            "bit [7:0] q[$] = '{1}; {q[1], q[$]} = 16'habcd; \
+             return 65536 * q.size() + {q[0], q[1]};",
+            0x2cdab,
+        ),
+        (
+            "bit [7:0] q[$]; {q[0], q[$]} = 16'habcd; return 256 * q.size() + q[0];",
+            0x1ab,
+        ),
+        // The index has one side effect for each time it is written.
+        (
+            "int n[$] = '{1, 1, 1}; bit [7:0] q[$] = '{1}; \
+             {q[n.pop_back()], q[n.pop_back()]} = 16'habcd; \
+             return 65536 * n.size() + 256 * q.size() + q[1];",
+            0x102cd,
+        ),
+        // The elements of a row an earlier operand appends.
+        (
+            "bit [7:0] q[$][2]; {q[0][0], q[0][1]} = 16'habcd; \
+             return 65536 * q.size() + {q[0][0], q[0][1]};",
+            0x1abcd,
+        ),
+    ] {
+        let (value, diagnostics) = concat_target_call("", "int", body);
+        assert!(
+            diagnostics.is_empty(),
+            "{body}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(
+            value.and_then(|value| value.to_i128()),
+            Some(expected),
+            "{body}"
+        );
+    }
+}
+
+/// An index of a later operand can pop the queue an earlier operand of the
+/// same concatenation selects from (IEEE 1800-2017 §7.10.2). The operands
+/// are read and written when every index has been evaluated, each of them
+/// once: an element that is gone reads the default of its type, and a write
+/// appends it again where its index is the size the queue has left, and
+/// does nothing beyond that (§7.10.1).
+#[test]
+fn a_later_index_can_pop_the_element_an_earlier_operand_names() {
+    for (body, expected) in [
+        // `q[1]` is gone and reads 0, and 1 is added to `d[2]`. The write
+        // appends the 0, 1 being the size of the queue.
+        (
+            "byte q[$] = '{1, 2}; byte d[4]; {q[1], d[q.pop_back()]} += 1; \
+             return 256 * q.size() + 16 * q[0] + d[2];",
+            0x211,
+        ),
+        (
+            "byte q[$] = '{1, 2}; byte d[4]; {q[1], d[q.pop_back()]}++; \
+             return 256 * q.size() + 16 * q[0] + d[2];",
+            0x211,
+        ),
+        // `q[0]` is still there and takes the carry out of `d[2]`.
+        (
+            "byte q[$] = '{1, 2}; byte d[4]; d[2] = 8'hff; {q[0], d[q.pop_back()]} += 1; \
+             return 256 * q.size() + 16 * q[0] + d[2];",
+            0x120,
+        ),
+        (
+            "byte q[$] = '{1, 2}; byte d[4]; {q[1], d[q.pop_back()]} = 16'h0304; \
+             return 256 * q.size() + 16 * q[0] + d[2];",
+            0x214,
+        ),
+        // Two pops leave one element, and `q[2]` names none to write.
+        (
+            "byte q[$] = '{1, 2, 3}; byte d[8]; {q[2], d[q.pop_back() + q.pop_back()]} += 1; \
+             return 256 * q.size() + 16 * q[0] + d[5];",
+            0x111,
+        ),
+        // `$` counts from the queue the pop leaves.
+        (
+            "byte q[$] = '{1, 2}; byte d[4]; {q[$], d[q.pop_back()]} += 16'h0101; \
+             return 256 * q.size() + 16 * q[0] + d[2];",
+            0x121,
+        ),
+    ] {
+        let (value, diagnostics) = concat_target_call("", "int", body);
+        assert!(
+            diagnostics.is_empty(),
+            "{body}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(
+            value.and_then(|value| value.to_i128()),
+            Some(expected),
+            "{body}"
+        );
+    }
+}
+
+/// A function the initializer of a runtime variable calls can assign a
+/// concatenation of the variables of the module, which is typed and not run
+/// (IEEE 1800-2017 §6.21, §10.4.1).
+#[test]
+fn a_runtime_function_assigns_a_concatenation_of_module_variables() {
+    let (_, diagnostics) = module_reporting_sv(
+        "module m; logic [3:0] v = 1, w; logic [3:0] mem[4]; \
+         function automatic int f(); {v, w, mem[1]} = 12'h123; {v, w}++; return v; endfunction \
+         int x = f(); endmodule",
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+}
+
+/// What a concatenation that is assigned may not name is an error in a
+/// statement the function never reaches: a replication, a constant of the
+/// scope beside a stream, which is itself not read, and the value of a
+/// method, in the branch of the function that is called and in a function
+/// that is typed and not run (IEEE 1364-2005 Annex A.8.5; IEEE 1800-2017
+/// §13.4.3, Annex A.8.5).
+#[test]
+fn a_skipped_concatenation_target_reports_what_it_may_not_name() {
+    const NO_VARIABLE: &str = "what a concatenation assigns shall be a variable, a select of one \
+                               or a concatenation of these";
+    const NOT_ITS_OWN: &str = "a constant function shall only assign its own variables, its \
+                               arguments and its name, and `P` is none of them";
+    for (statement, at, message) in [
+        ("{2{a}} = 1;", "{2{a}}", NO_VARIABLE),
+        ("{2{a}} += 1;", "{2{a}}", NO_VARIABLE),
+        ("{2{a}}++;", "{2{a}}", NO_VARIABLE),
+        ("{b, {2{a}}} = 1;", "{2{a}}", NO_VARIABLE),
+        ("{P, {>>{a}}} = 1;", "P, {>>", NOT_ITS_OWN),
+        ("{{>>{a}}, P} = 1;", "P} = 1", NOT_ITS_OWN),
+        ("{{>>{a}}, 2'b00} = 1;", "2'b00", NO_VARIABLE),
+    ] {
+        for (body, call) in [
+            (format!("if (0) {statement}"), "f()"),
+            (statement.to_owned(), "0 && f()"),
+        ] {
+            let source = format!(
+                "module m; localparam int P = 3; function automatic int f(); \
+                 logic [3:0] a, b; {body} return 1; endfunction endmodule"
+            );
+            let (scope, mut diagnostics) = module_reporting_sv(&source);
+            assert_eq!(
+                eval_sv_diags(&scope, call, &mut diagnostics),
+                None,
+                "{source}"
+            );
+            assert_eq!(diagnostics.messages(), [message], "{source}");
+            let start = source.find(at).expect("the operand");
+            assert_eq!(
+                diagnostics.errors()[0].range.start.as_usize(),
+                start,
+                "{source}"
+            );
+        }
+    }
+    for operand in ["q.size", "s.len", "e.num"] {
+        for call in ["0 && g()", "g()"] {
+            let source = format!(
+                "module m; typedef enum logic [1:0] {{ A, B }} e_t; \
+                 function automatic int g(); byte q[$]; string s; e_t e; logic b; \
+                 {{{operand}, b}} = 1; return b; endfunction endmodule"
+            );
+            let (scope, mut diagnostics) = module_reporting_sv(&source);
+            assert_eq!(
+                eval_sv_diags(&scope, call, &mut diagnostics),
+                None,
+                "{operand} {call}"
+            );
+            assert_eq!(
+                diagnostics.messages().len(),
+                1,
+                "{operand} {call}: {:?}",
+                diagnostics.messages()
+            );
+        }
+    }
+}
+
 /// An operand of a concatenation that is assigned shall be of an integral
 /// type: a real, a string, an unpacked array or struct and a slice of a
 /// queue have no bits for it to take (IEEE 1800-2017 §11.4.12), and a
@@ -38800,6 +39053,13 @@ fn a_concatenation_target_is_typed_in_a_function_that_does_not_run() {
         ("{a, b} = '{default: 1};", None),
         ("{a, {>>{b}}} = 8'h12;", None),
         ("{>>{a, b}} = 8'h12;", None),
+        // Each kind of variable a concatenation may name.
+        (
+            "logic [3:0] m[2]; byte q[$]; byte aa[int]; string s; \
+             struct { logic [3:0] x; } r; struct packed { logic [3:0] y; } p; \
+             {m[1], q[$], q[0][3:0], aa[3], s[0], r.x, p.y, g[3:0], a[0]} = 8'h12;",
+            None,
+        ),
     ] {
         for (outer, result) in [("if (0) return g(); return 1;", 1), ("return 0 && g();", 0)] {
             let source = format!(

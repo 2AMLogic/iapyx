@@ -10914,6 +10914,31 @@ fn concatenation_targets_under_an_operator_match_verilator() {
     );
 }
 
+/// Two operands of a concatenation that is assigned can name the next
+/// element of a queue (IEEE 1800-2017 §7.10.1): the first write appends it
+/// and the second writes the same element. Verilator reads the same function
+/// bodies at run time. Icarus Verilog 13.0 aborts on a select of an element
+/// of a queue on the left-hand side.
+#[test]
+fn concatenation_targets_that_append_an_element_match_verilator() {
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: "function automatic int cq_halves(); bit [7:0] q[$]; q.push_back(1); {q[1][7:4], q[1][3:0]} = 8'hab; return 256 * q.size() + q[1]; endfunction \
+                    function automatic int cq_twice(); bit [7:0] q[$]; q.push_back(1); {q[1], q[1]} = 16'habcd; return 256 * q.size() + q[1]; endfunction \
+                    function automatic int cq_bound(); bit [7:0] q[$:1]; q.push_back(1); {q[1][7:4], q[1][3:0]} = 8'hab; return 256 * q.size() + q[1]; endfunction \
+                    function automatic int cq_next(); bit [7:0] q[$]; q.push_back(1); {q[1], q[2]} = 16'habcd; return 65536 * q.size() + 256 * q[1] + q[2]; endfunction",
+    };
+    let cases = cases_of(&["cq_halves()", "cq_twice()", "cq_bound()", "cq_next()"]);
+    compare_at_runtime(
+        &["verilator"],
+        "concat-appends",
+        "concatenation targets that append an element",
+        &fixture,
+        &cases,
+    );
+}
+
 /// Where two operands of a concatenation that is assigned name the same
 /// bits, the references give two values: Verilator writes the operands in
 /// source order, so the one written later holds the bits, and Icarus
