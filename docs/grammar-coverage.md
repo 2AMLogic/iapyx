@@ -38,6 +38,7 @@ totals below disagree with the table.
 | A.1.3 | `module_declaration` including `extern module` and `extern macromodule` headers, with its lifetime, `package_import_declaration`, `module_parameter_port_list`, `list_of_port_declarations`, `ansi_port_declaration`, `interface_port_header` | done | | `description`, `extern_declaration`, `sv_port_or_decl` | `tests/systemverilog.rs::a_module_header_in_systemverilog`, `tests/systemverilog.rs::inherited_ansi_ports_keep_their_declarators`, `tests/systemverilog.rs::parameter_kind_is_local_to_each_header_list`, `tests/systemverilog.rs::extern_design_headers_end_at_their_semicolon` |
 | A.1.3 | `module_declaration` without the forms IEEE 1800 adds, `list_of_port_declarations` with the several names of one direction | done | | `description`, `port_or_decl` | `tests/syntax.rs::a_module_header_its_ports_and_parameters_read_through_the_typed_view`, `tests/syntax.rs::ansi_port_declarations_of_verilog_2005_keep_the_names_after_the_first`, `tests/syntax.rs::verilog_2005_port_initializers_follow_the_declaration` |
 | A.1.4 | `program_declaration`, with an `extern program` header or a body closed by `endprogram` (§24.3) | done | | `description`, `extern_declaration` | `tests/systemverilog.rs::program_blocks_are_read_like_modules`, `tests/systemverilog.rs::extern_design_headers_in_module_and_interface_bodies` |
+| A.1.4, A.1.6 | `non_port_module_item` and `non_port_interface_item`: a `module_declaration` and an `interface_declaration` declared in a module (§23.4), and an `interface_declaration` declared in an interface (§25.3), each read through its own closing keyword, with the attribute instances of its item. A module in an interface, and either in a program, a package or a generate construct, ends the body around it, which the grammar gives no such item. One that lacks its closing keyword is reported where the body around it closes | done | | `nested_declaration_at`, `nested_declaration`, `description` | `tests/systemverilog.rs::a_module_and_an_interface_are_declared_inside_a_module`, `tests/systemverilog.rs::nested_declarations_stand_beside_programs_and_external_headers`, `tests/systemverilog.rs::a_declaration_nests_only_where_the_grammar_holds_it`, `tests/systemverilog.rs::a_nested_declaration_without_its_closer_ends_where_the_body_around_it_does`, `tests/systemverilog.rs::deeply_nested_modules_are_reported_not_a_crash`, `tests/syntax.rs::an_item_body_ends_only_at_a_description_it_cannot_hold` |
 | A.1.4 | `clocking_declaration`: a block, `default clocking`, `global clocking`; `default disable iff` (§16.15); `clocking_item`, `clocking_direction`, `clocking_skew` (§14) | done | | `clocking_decl`, `clocking_item`, `default_disable_decl` | `tests/systemverilog.rs::clocking_blocks_and_their_statements`, `tests/systemverilog.rs::an_omitted_end_label_is_not_the_declared_name`, `tests/systemverilog.rs::a_clocking_block_holds_assertion_item_declarations`, `tests/systemverilog.rs::a_default_clocking_reference_ends_at_its_semicolon`, `tests/systemverilog.rs::default_disable_and_assertion_are_sibling_module_items` |
 | A.1.5 | `attribute_instance` in every position a description, an item, a statement or an operand takes one: an operand after a unary operator, a binary operator or the `?` of a conditional, the argument list of a call, and a declaration at the start of the body of a task, a function or a block, which Icarus Verilog 13.0 refuses and Verilator 5.054 reads. Before a bare operand, as in `{(* k *) b, c}`, it is a syntax error, which Icarus Verilog 13.0 makes and Verilator 5.054 does not | done | | `attributes`, `tf_items`, `block_items` | `tests/syntax.rs::items_of_a_module_body_and_their_parts`, `tests/syntax.rs::an_attribute_instance_after_an_operator_is_read_and_dropped`, `tests/syntax.rs::a_call_takes_an_attribute_instance_before_its_argument_list`, `tests/syntax.rs::an_attribute_instance_before_an_operand_is_reported_and_the_operand_kept`, `tests/syntax.rs::an_attribute_instance_before_a_declaration_of_a_body_belongs_to_the_declaration`, `tests/systemverilog.rs::attributes_follow_the_operators_of_ieee_1800_and_stand_before_the_arguments_of_a_call`, `tests/systemverilog.rs::an_attribute_instance_before_a_declaration_of_a_body_belongs_to_the_declaration` |
 | A.1.5 | `config_declaration` and its clauses: `design_statement`, `default_clause`, `inst_clause`, `cell_clause`, `liblist_clause`, and `use_clause`, which IEEE 1364-2005 ends after the cell and an optional `: config` and IEEE 1800-2017 gives `named_parameter_assignment { , ... }` before the `: config`, with or without a cell; the local parameter declarations before the design statement and the label of `endconfig`, of IEEE 1800 only | done | | `config_decl`, `config_use_clause`, `config_named_params` | `tests/syntax.rs::a_configuration_use_clause_takes_a_library_and_the_config_suffix`, `tests/syntax.rs::a_configuration_declares_local_parameters_overrides_parameters_and_ends_with_its_name`, `tests/syntax.rs::a_use_clause_of_ieee_1364_takes_no_parameter_list`, `tests/syntax.rs::an_entry_of_a_named_parameter_list_without_its_dot_is_reported` |
@@ -97,7 +98,7 @@ totals below disagree with the table.
 
 ## Totals
 
-64 rows: 59 done, 5 partial, 0 not started.
+65 rows: 60 done, 5 partial, 0 not started.
 
 No construct of the verification half is left unread. A covergroup, a
 checker and the direct programming interface are read without a test of the
@@ -158,6 +159,36 @@ A row gains probes with an entry in the test's
 `PROBED_ROWS`: the section and the production that find the row, what
 the probe of a read alternative must parse into, and each alternative as
 the table writes it and as the text of its probe.
+
+## Nested modules and interfaces against the pinned simulators
+
+IEEE 1800-2017 A.1.4 lists `module_declaration` and
+`interface_declaration` among the alternatives of `non_port_module_item`,
+and A.1.6 lists `interface_declaration` among those of
+`non_port_interface_item`. §23.4 says what a nested module is: a name of
+the module that declares it, which sees the names around it, and which is
+instantiated once under its own name when it has no ports and nothing
+instantiates it. The parser reads each declaration through its own closing
+keyword, so the items after it stay items of the body around it. The
+references disagree on all three probes of
+`tests/conformance.rs::nested_modules_and_interfaces_against_the_references`,
+which holds each to its verdict:
+
+| Probe | Icarus Verilog 13.0 | Verilator 5.054 | iapyx |
+|---|---|---|---|
+| `module top; module inner; initial $display("inner"); endmodule endmodule` | reads it, and prints `inner` once | parses it and reports it as unsupported: `module decls within module decls` | parses it |
+| the same with `inner i();` after the nested module | parses it, and its elaboration finds no module: `Unknown module type: inner` | parses it and reports it as unsupported | parses it |
+| `module top; interface inner; endinterface endmodule` | reads it | parses it and reports it as unsupported: `interface decls within module decls` | parses it |
+
+Neither reference refuses the syntax, and neither reads the second probe
+as §23.4 does. What the declarations mean is outside this table: name
+resolution gives each its scope and its instance
+([`name-resolution-coverage.md`](name-resolution-coverage.md), §23.4), and
+elaboration reports each once, by name and at its keyword, as not
+elaborated yet
+([`elaboration-coverage.md`](elaboration-coverage.md#modules-instances-and-the-top-level-modules)).
+IEEE 1364-2005 nests no module (its A.1.4), and a file read as Verilog-2005
+reports the inner `module` as no module item.
 
 ## Out of the table
 

@@ -1539,7 +1539,7 @@ impl Builder {
                     &ty,
                     &member.name,
                     member.selects.indices,
-                    member.file,
+                    (member.scope, member.file),
                     &member.node,
                     &member.text,
                 );

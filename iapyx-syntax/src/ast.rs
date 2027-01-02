@@ -845,6 +845,11 @@ pub enum Item {
     Dpi(SyntaxNode),
     /// An external design-unit header nested in a module or interface.
     ExternHeader(SyntaxNode),
+    /// A module declared in a module (IEEE 1800 §23.4, §A.1.4).
+    Module(ModuleDecl),
+    /// An interface declared in a module or in an interface (IEEE 1800
+    /// §25.3, §A.1.4, §A.1.6).
+    Interface(InterfaceDecl),
     /// The parser could not read this item.
     Error(SyntaxNode),
 }
@@ -893,6 +898,8 @@ impl Item {
             CONCURRENT_ASSERTION | IMMEDIATE_ASSERTION => Item::Assertion(inner),
             DPI_IMPORT_DECL | DPI_EXPORT_DECL => Item::Dpi(inner),
             _ if extern_header_keyword(&inner).is_some() => Item::ExternHeader(inner),
+            MODULE_DECL => Item::Module(ModuleDecl::from_syntax(inner)),
+            INTERFACE_DECL => Item::Interface(InterfaceDecl::from_syntax(inner)),
             _ => Item::Error(node),
         }
     }
@@ -931,6 +938,8 @@ impl Item {
             Item::Checker(node) => node.syntax(),
             Item::Assertion(node) => node,
             Item::Dpi(node) | Item::ExternHeader(node) => node,
+            Item::Module(node) => node.syntax(),
+            Item::Interface(node) => node.syntax(),
             Item::Error(node) => node,
         }
     }
@@ -973,6 +982,8 @@ impl Item {
             Item::Checker(_) => CHECKER_DECL,
             Item::Assertion(node) => node.kind(),
             Item::Dpi(node) | Item::ExternHeader(node) => node.kind(),
+            Item::Module(_) => MODULE_DECL,
+            Item::Interface(_) => INTERFACE_DECL,
             Item::Error(_) => ERROR,
         }
     }
