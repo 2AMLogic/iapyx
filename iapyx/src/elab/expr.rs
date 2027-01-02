@@ -226,14 +226,8 @@ impl Elaborator<'_> {
                 // destinations even though the write cannot be lowered yet
                 // (§6.10, §10.9, §11.4.14.3).
                 let driven = ctx.implicit_nets == ImplicitNets::Target;
-                if driven && matches!(kind, STREAM_CONCAT | ASSIGN_PATTERN | TYPED_ASSIGN_PATTERN) {
-                    let mut paths = Vec::new();
-                    crate::names::assigned_net_names(node, &mut paths);
-                    for path in paths {
-                        if let Some(name) = implicit_name(&path) {
-                            self.expression_object(ctx, name, self.loc(&path), true);
-                        }
-                    }
+                if matches!(kind, STREAM_CONCAT | ASSIGN_PATTERN | TYPED_ASSIGN_PATTERN) {
+                    self.declare_assigned_nets(ctx, node);
                 }
                 let (section, what) = unread_expression(kind, driven || ctx.destination);
                 self.unsupported(section, loc, what);
@@ -1778,22 +1772,30 @@ impl Elaborator<'_> {
     }
 
     /// Whether an error was reported inside `loc`, held back for a call or
-    /// not, apart from a reversed part select lowering reported
-    /// ([`Self::refuse_reversed_part_select`]): that one is the typing
-    /// layer's own finding in the value of an assignment, at the same
+    /// not.
+    pub(super) fn reported_in(&self, loc: Loc) -> bool {
+        self.errors_in(loc).next().is_some()
+    }
+
+    /// [`Self::reported_in`] apart from a reversed part select lowering
+    /// reported ([`Self::refuse_reversed_part_select`]): that one is the
+    /// typing layer's own finding in the value of an assignment, at the same
     /// place, so it is neither reported again from there nor a reason to
     /// hold back the rest of what the layer found.
     pub(super) fn reported_in_apart_from_selects(&self, loc: Loc) -> bool {
-        let within = |diagnostic: &Diagnostic| {
-            diagnostic.severity == Severity::Error
-                && diagnostic.loc.is_some_and(|at| loc.contains(at))
-                && !self.is_reversed_part_select(diagnostic)
-        };
-        self.diagnostics.iter().any(within)
-            || self
-                .deferring
-                .as_ref()
-                .is_some_and(|deferred| deferred.iter().any(within))
+        self.errors_in(loc)
+            .any(|diagnostic| !self.is_reversed_part_select(diagnostic))
+    }
+
+    /// The errors reported inside `loc`, with those held back for a call.
+    fn errors_in(&self, loc: Loc) -> impl Iterator<Item = &Diagnostic> {
+        self.diagnostics
+            .iter()
+            .chain(self.deferring.iter().flatten())
+            .filter(move |diagnostic| {
+                diagnostic.severity == Severity::Error
+                    && diagnostic.loc.is_some_and(|at| loc.contains(at))
+            })
     }
 
     /// Whether lowering reported an error inside `loc`, held back for a call
@@ -1802,19 +1804,12 @@ impl Elaborator<'_> {
     /// is read again by the check of the assignment it stands in, which
     /// finds that error again and what stands beside it.
     pub(super) fn reported_by_lowering_in(&self, loc: Loc) -> bool {
-        let within = |diagnostic: &Diagnostic| {
-            diagnostic.severity == Severity::Error
-                && diagnostic.loc.is_some_and(|at| loc.contains(at))
-                && !self.is_reversed_part_select(diagnostic)
+        self.errors_in(loc).any(|diagnostic| {
+            !self.is_reversed_part_select(diagnostic)
                 && !diagnostic
                     .loc
                     .is_some_and(|at| self.typed_errors.contains(&at))
-        };
-        self.diagnostics.iter().any(within)
-            || self
-                .deferring
-                .as_ref()
-                .is_some_and(|deferred| deferred.iter().any(within))
+        })
     }
 
     /// Whether `diagnostic` is a reversed part select lowering reported.
