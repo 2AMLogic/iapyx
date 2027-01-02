@@ -15,6 +15,7 @@ use alloc::format;
 
 use crate::diagnostics::Diagnostic;
 use crate::syntax_kind::SyntaxKind::{self, *};
+use crate::text::TextRange;
 
 use super::{is_compound_assignment, ConcatContext, Event, ExprContext, Parser, PathStart};
 
@@ -458,18 +459,22 @@ impl<'s> Parser<'s> {
     /// Whether a parameter value assignment `#( ... )` follows the scoped
     /// name that starts here, making the type a class type.
     fn sv_at_class_type(&self) -> bool {
-        let mut n = self.unit_scope_prefix();
+        let mut index = self.ahead(self.unit_scope_prefix());
         loop {
-            if !matches!(self.nth(n), IDENT | ESCAPED_IDENT) {
+            if !matches!(self.tokens[index].kind, IDENT | ESCAPED_IDENT) {
                 return false;
             }
-            n += 1;
-            if self.nth(n) != COLON2 {
-                break;
+            index = self.after(index);
+            if self.tokens[index].kind != COLON2 {
+                return self.at_param_values(index);
             }
-            n += 1;
+            index = self.after(index);
         }
-        self.nth(n) == HASH && self.nth(n + 1) == LPAREN
+    }
+
+    /// Whether a parameter value assignment `#( ... )` starts at `index`.
+    fn at_param_values(&self, index: usize) -> bool {
+        self.tokens[index].kind == HASH && self.tokens[self.after(index)].kind == LPAREN
     }
 
     /// A `virtual` class type or a `virtual interface` as a type (§A.2.2.1
@@ -541,7 +546,7 @@ impl<'s> Parser<'s> {
             IDENT | ESCAPED_IDENT | COLON2 => true,
             HASH | LBRACKET => self
                 .after_named_type()
-                .is_some_and(|(n, _)| matches!(self.nth(n), IDENT | ESCAPED_IDENT)),
+                .is_some_and(|(end, _)| matches!(self.tokens[end].kind, IDENT | ESCAPED_IDENT)),
             _ => false,
         }
     }
@@ -603,26 +608,34 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// `struct [packed [signing]] { member }` or `union [tagged] [packed
-    /// [signing]] { member }` (§A.2.2.1, §7.2, §7.3). The keyword alone is
-    /// the forward declaration of a type (§6.18).
+    /// `struct [packed [signing]] { member {member} }` or `union [tagged]
+    /// [packed [signing]] { member {member} }` (§A.2.2.1, §7.2, §7.3). The
+    /// keyword alone is no data type: `typedef_decl` reads the forward
+    /// declaration of one.
     fn struct_union(&mut self, kind: SyntaxKind) {
         let mark = self.start(kind);
         self.bump();
-        while self.at(KW_tagged) || self.at(KW_packed) {
-            if self.eat(KW_packed) {
+        // Only a union is tagged; the typing of a struct reports one that is.
+        self.eat(KW_tagged);
+        if self.eat(KW_packed) {
+            self.opt_signing();
+        }
+        if self.at_any(&[KW_tagged, KW_packed]) {
+            // Out of its place or written twice: reported once, and read.
+            self.expect(LBRACE);
+            while self.eat(KW_tagged) || self.eat(KW_packed) {
                 self.opt_signing();
-            } else {
-                self.bump();
             }
         }
         if !self.at(LBRACE) {
-            // `typedef struct name;`: the keyword alone names a type that
-            // is defined later (§6.18).
+            self.expect(LBRACE);
             self.complete(mark);
             return;
         }
         self.bump();
+        if self.at(RBRACE) {
+            self.error("expected a member in the braces of a struct or a union");
+        }
         while !self.at_any(&[RBRACE, EOF]) {
             let before = self.raw();
             self.struct_member();
@@ -654,26 +667,37 @@ impl<'s> Parser<'s> {
     }
 
     /// `enum [base_type] { name [ [range] ] [= value] {, ...} }`
-    /// (§A.2.2.1, §6.19).
+    /// (§A.2.2.1, §6.19), with at least one name and one after each comma.
     fn enum_decl(&mut self) {
         let mark = self.start(ENUM_DECL);
         self.bump();
-        if !self.at(LBRACE) {
-            if self.at_any(&[IDENT, ESCAPED_IDENT]) && self.nth(1) == SEMI {
-                // `typedef enum name;`: a type that is defined later (§6.18).
-                self.complete(mark);
-                return;
-            }
+        // A name that neither `{` nor the rest of a type follows is the
+        // declared one, in an enum without its braces.
+        let declared = self.at_any(&[IDENT, ESCAPED_IDENT])
+            && self.nth(1) != LBRACE
+            && !self.sv_at_type_name()
+            && self.nth(1) != LBRACKET;
+        if !self.at(LBRACE) && !declared {
             let base = self.start(DATA_TYPE);
             self.sv_data_type();
             self.complete(base);
         }
-        self.expect(LBRACE);
+        if !self.at(LBRACE) {
+            self.expect(LBRACE);
+            self.complete(mark);
+            return;
+        }
+        self.bump();
+        if self.at(RBRACE) {
+            self.error("expected a name in the braces of an enum");
+        }
         while !self.at_any(&[RBRACE, EOF]) {
-            let before = self.raw();
             self.enum_name();
-            if !self.eat(COMMA) || self.raw() == before {
+            if !self.eat(COMMA) {
                 break;
+            }
+            if self.at(RBRACE) {
+                self.error("expected an enum name after `,`");
             }
         }
         self.expect(RBRACE);
@@ -726,11 +750,34 @@ impl<'s> Parser<'s> {
             self.complete(mark);
             return;
         }
-        self.sv_data_type();
+        if self.at_any(&[KW_struct, KW_union, KW_enum])
+            && matches!(self.nth(1), IDENT | ESCAPED_IDENT)
+            && self.nth(2) == SEMI
+        {
+            self.forward_struct_union_or_enum();
+        } else {
+            self.sv_data_type();
+        }
         self.name();
         self.unpacked_dimensions();
         self.expect(SEMI);
         self.complete(mark);
+    }
+
+    /// The `struct`, `union` or `enum` of `typedef struct name ;`, the
+    /// forward declaration of a type that is defined later (§6.18). Only a
+    /// `typedef` has this form (§A.2.1.3), with the keyword alone, in the
+    /// nodes of a type without a body.
+    fn forward_struct_union_or_enum(&mut self) {
+        let ty = self.start(DATA_TYPE);
+        let mark = self.start(match self.kind() {
+            KW_struct => STRUCT_DECL,
+            KW_union => UNION_DECL,
+            _ => ENUM_DECL,
+        });
+        self.bump();
+        self.complete(mark);
+        self.complete(ty);
     }
 
     /// Whether a forward declaration of a class stands after `typedef`:
@@ -755,7 +802,9 @@ impl<'s> Parser<'s> {
     /// The data declaration without the `;` that ends it. A `var` may
     /// stand without a data type, which is then implicit (§A.2.1.1
     /// `var_data_type`), in a body. The header of a `for` requires a data
-    /// type and an expression for the initializer (§12.7.1, Annex A.6.8).
+    /// type, and an expression as the initializer of each name, gives its
+    /// names no dimensions, and its list of names ends before a comma that
+    /// the next declaration of the header follows (§12.7.1, Annex A.6.8).
     pub(super) fn sv_data_declaration_body(&mut self, in_body: bool) {
         let mut var = false;
         while self.at_any(&[KW_const, KW_var]) || self.kind().is_lifetime() {
@@ -767,11 +816,14 @@ impl<'s> Parser<'s> {
         } else {
             self.sv_data_type();
         }
-        self.decl_items(if in_body {
-            Self::variable_initializer
+        if in_body {
+            self.decl_items(Self::variable_initializer);
         } else {
-            Self::expr
-        });
+            self.decl_items_until(
+                Self::for_variable_initializer,
+                Self::at_comma_before_for_variable_declaration,
+            );
+        }
     }
 
     /// A declaration whose type is named by an identifier: `pkg::type
@@ -793,29 +845,29 @@ impl<'s> Parser<'s> {
     /// instantiation is read so: its instance name is followed by `(`. A
     /// delay written `#( ... )` is read as the parameter values of a type.
     fn sv_at_delayed_declaration(&self) -> bool {
-        let Some((n, _)) = self.after_named_type() else {
+        let Some((hash, _)) = self.after_named_type() else {
             return false;
         };
-        if self.nth(n) != HASH || self.nth(n + 1) == LPAREN {
+        let mut index = self.after(hash);
+        if self.tokens[hash].kind != HASH || self.tokens[index].kind == LPAREN {
             return false;
         }
         // The delay: a number with its time unit, or a name, in a package or
         // the compilation unit.
-        let mut n = n + 1;
-        if matches!(self.nth(n), INT_NUMBER | REAL_NUMBER) {
-            n += 1;
-            if self.nth(n) == TIME_UNIT {
-                n += 1;
+        if matches!(self.tokens[index].kind, INT_NUMBER | REAL_NUMBER) {
+            index = self.after(index);
+            if self.tokens[index].kind == TIME_UNIT {
+                index = self.after(index);
             }
         } else {
-            n += 1;
-            while self.nth(n) == COLON2 {
-                n += 2;
+            index = self.after(index);
+            while self.tokens[index].kind == COLON2 {
+                index = self.after(self.after(index));
             }
         }
-        matches!(self.nth(n), IDENT | ESCAPED_IDENT)
+        matches!(self.tokens[index].kind, IDENT | ESCAPED_IDENT)
             && matches!(
-                self.nth(self.after_balanced_brackets(n + 1)),
+                self.tokens[self.after_brackets(self.after(index))].kind,
                 SEMI | COMMA | EQ
             )
     }
@@ -879,7 +931,7 @@ impl<'s> Parser<'s> {
                 self.tf_header_ports();
             } else if self
                 .after_type_path()
-                .is_some_and(|(n, _)| self.nth(n) == SEMI)
+                .is_some_and(|(end, _)| self.tokens[end].kind == SEMI)
             {
                 // `[package_scope | class_scope] tf_identifier`.
                 self.named_type();
@@ -1200,7 +1252,7 @@ impl<'s> Parser<'s> {
             // by the method name. With an implicit return, the path here is
             // the method name itself, as in `function $unit::C::f();`.
             if self.after_named_type().is_some_and(|(end, _)| {
-                matches!(self.nth(end), IDENT | ESCAPED_IDENT | SYSTEM_IDENT)
+                matches!(self.tokens[end].kind, IDENT | ESCAPED_IDENT | SYSTEM_IDENT)
             }) {
                 self.sv_data_type();
             }
@@ -1373,15 +1425,15 @@ impl<'s> Parser<'s> {
     /// instantiation's second name is followed by its array and its
     /// connections; a statement's name by an operator.
     pub(super) fn sv_at_declaration(&self) -> bool {
-        let Some((n, _)) = self.after_named_type() else {
+        let Some((name, _)) = self.after_named_type() else {
             return false;
         };
-        if !matches!(self.nth(n), IDENT | ESCAPED_IDENT) {
+        if !matches!(self.tokens[name].kind, IDENT | ESCAPED_IDENT) {
             return false;
         }
         // The declared name's own dimensions precede what ends the item.
-        let after = self.after_balanced_brackets(n + 1);
-        !matches!(self.nth(after), LPAREN | HASH)
+        let after = self.after_brackets(self.after(name));
+        !matches!(self.tokens[after].kind, LPAREN | HASH)
     }
 
     /// A parameter argument is a type when its final name is specialized.
@@ -1389,85 +1441,36 @@ impl<'s> Parser<'s> {
     /// expression, as in `C#(int)::N + 1`.
     pub(super) fn sv_at_parameterized_type_argument(&self) -> bool {
         self.sv_at_class_type()
-            && self.after_named_type().is_some_and(|(n, specialized)| {
-                specialized && matches!(self.nth(n), COMMA | RPAREN)
+            && self.after_named_type().is_some_and(|(end, specialized)| {
+                specialized && matches!(self.tokens[end].kind, COMMA | RPAREN)
             })
     }
 
-    /// The token after a scoped type name and its packed dimensions, and
-    /// whether its final name has a parameter value assignment. The name
-    /// may open with `$unit ::` (§A.1.9).
+    /// The index of the token after a scoped type name and its packed
+    /// dimensions, and whether its final name has a parameter value
+    /// assignment. The name may open with `$unit ::` (§A.1.9).
     fn after_named_type(&self) -> Option<(usize, bool)> {
-        let (n, specialized) = self.after_type_path()?;
-        Some((self.after_balanced_brackets(n), specialized))
+        let (end, specialized) = self.after_type_path()?;
+        Some((self.after_brackets(end), specialized))
     }
 
     /// The end of the name itself, before any dimensions or selects.
     fn after_type_path(&self) -> Option<(usize, bool)> {
-        let mut n = self.unit_scope_prefix();
+        let mut index = self.ahead(self.unit_scope_prefix());
         loop {
-            if !matches!(self.nth(n), IDENT | ESCAPED_IDENT) {
+            if !matches!(self.tokens[index].kind, IDENT | ESCAPED_IDENT) {
                 return None;
             }
-            n += 1;
-            let specialized = self.nth(n) == HASH && self.nth(n + 1) == LPAREN;
+            index = self.after(index);
+            let specialized = self.at_param_values(index);
             if specialized {
-                n = self.after_balanced_parens(n + 1);
+                index = self.after_parens(self.after(index));
             }
-            if self.nth(n) != COLON2 {
-                return Some((n, specialized));
+            if self.tokens[index].kind != COLON2 {
+                return Some((index, specialized));
             }
-            n += 1;
+            index = self.after(index);
         }
-    }
-
-    /// The index of the first token after the balanced `( ... )` that
-    /// starts at `n`, or `n` itself when none does.
-    pub(super) fn after_balanced_parens(&self, n: usize) -> usize {
-        let mut kinds = self.tokens[self.pos..]
-            .iter()
-            .filter(|token| !token.kind.is_trivia())
-            .map(|token| token.kind);
-        if kinds.nth(n) != Some(LPAREN) {
-            return n;
-        }
-        let mut depth = 1usize;
-        let mut next = n + 1;
-        for kind in kinds {
-            match kind {
-                LPAREN => depth += 1,
-                RPAREN => depth -= 1,
-                EOF => break,
-                _ => {}
-            }
-            next += 1;
-            if depth == 0 {
-                break;
-            }
-        }
-        next
-    }
-
-    /// The index of the first token after the balanced `[ ... ]` groups
-    /// that start at `n`, or `n` itself when none does.
-    pub(super) fn after_balanced_brackets(&self, n: usize) -> usize {
-        let mut n = n;
-        while self.nth(n) == LBRACKET {
-            let mut depth = 0usize;
-            loop {
-                match self.nth(n) {
-                    LBRACKET => depth += 1,
-                    RBRACKET => depth -= 1,
-                    EOF => return n,
-                    _ => {}
-                }
-                n += 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-        }
-        n
     }
 
     // ---- generate ---------------------------------------------------------------
@@ -1800,28 +1803,114 @@ impl<'s> Parser<'s> {
     /// The first clause of a `for` header (§A.6.8, §12.7.1): variable
     /// declarations or a list of `variable_lvalue = expression` assignments.
     pub(super) fn for_init(&mut self) {
-        if self.at(KW_var) || self.kind().is_data_type_keyword() || self.sv_at_declaration() {
-            // Several declarations, each with its own type: `for (int i =
-            // 0, bit c = 1; ...)` (§A.6.8 `for_variable_declaration`).
-            loop {
-                let mark = self.start(VAR_DECL);
-                self.sv_data_declaration_body(false);
-                self.complete(mark);
-                if !self.at(COMMA) || !(self.nth(1) == KW_var || self.nth(1).is_data_type_keyword())
-                {
-                    break;
-                }
-                self.bump();
-            }
+        if self.at_for_variable_declaration() {
+            self.for_variable_declarations(VAR_DECL);
             return;
         }
         self.for_assignment_list(ForClause::Initialization);
     }
 
+    /// `for_variable_declaration { , for_variable_declaration }` (§A.6.8):
+    /// several declarations, each with its own type and each a node of
+    /// `kind`, as in `for (int i = 0, bit c = 1, word_t w = 2; ...)`. The
+    /// comma between two of them stands between their nodes.
+    fn for_variable_declarations(&mut self, kind: SyntaxKind) {
+        loop {
+            let mark = self.start(kind);
+            self.sv_data_declaration_body(false);
+            self.complete(mark);
+            if !self.at(COMMA) || !self.at_comma_before_for_variable_declaration() {
+                break;
+            }
+            self.bump();
+        }
+    }
+
+    /// Whether a `for_variable_declaration` starts here (§A.6.8): `[ var ]
+    /// data_type variable_identifier`. The data type is any of §A.2.2.1: one
+    /// that a keyword opens, `type ( ... )`, or a name, scoped or
+    /// specialized, which is a type only when the declared name stands after
+    /// it. Alone, a name is the target of an assignment or the next variable
+    /// of the declaration before it.
+    fn at_for_variable_declaration(&self) -> bool {
+        match self.kind() {
+            KW_var => true,
+            IDENT | ESCAPED_IDENT | SYSTEM_IDENT => self.sv_at_declaration(),
+            _ => self.sv_at_data_type(),
+        }
+    }
+
+    /// Whether the comma here separates two declarations of a `for` header
+    /// rather than two variables of one: `, word_t k = 2` declares with a
+    /// type of its own, and `, m = 3` goes on with the type before it
+    /// (§A.6.8).
+    pub(super) fn at_comma_before_for_variable_declaration(&mut self) -> bool {
+        debug_assert!(self.at(COMMA));
+        let saved = self.pos;
+        self.pos = self.raw() + 1;
+        let declares = self.at_for_variable_declaration();
+        self.pos = saved;
+        declares
+    }
+
+    /// What follows `name` in a `for_variable_declaration`: `= expression`
+    /// (§A.6.8). A name without it is reported here, and not where the loop
+    /// is lowered, because a constant function runs the loop without
+    /// lowering it and a generate branch that is not taken does neither. At
+    /// the `,` or the `;` only the initializer is missing, so what a later
+    /// name or the condition gets wrong is reported too, unless the header
+    /// had its error before this name.
+    fn for_variable_initializer(&mut self, name: TextRange) {
+        let reported = self.suppress;
+        self.for_variable_dimensions();
+        if self.eat(EQ) {
+            self.expr();
+            return;
+        }
+        self.error_at(
+            name,
+            "a variable declared in a `for` header requires an initializer (IEEE 1800 §12.7.1)",
+        );
+        if !reported && self.at_any(&[COMMA, SEMI]) {
+            self.reset_suppress();
+        }
+    }
+
+    /// A `for_variable_declaration` is `variable_identifier = expression`
+    /// with no dimension after the name (§A.6.8): an array takes its type
+    /// from a typedef. Dimensions written there are reported once for the
+    /// name, at the first `[`, and still read, so that the variable keeps
+    /// the type its text gives it and its initializer is no second error.
+    /// At the `=` the header is read in its place again, so what a later
+    /// variable gets wrong is reported too.
+    fn for_variable_dimensions(&mut self) {
+        if !self.at(LBRACKET) {
+            return;
+        }
+        self.error(
+            "a variable declared in a `for` header takes no dimension after its name (IEEE 1800 Annex A.6.8)",
+        );
+        self.unpacked_dimensions();
+        if self.at(EQ) {
+            self.reset_suppress();
+        }
+    }
+
     /// Only the step list admits a function call (IEEE 1800-2017 A.6.8).
+    /// The initialization either assigns or declares: a declaration after
+    /// an assignment, `i = 0, word_t k = 2`, is reported once where it
+    /// starts and read as an error node, so that the rest of the header is
+    /// read in its place and nothing lowers it.
     pub(super) fn for_assignment_list(&mut self, clause: ForClause) {
         loop {
             let before = self.raw();
+            if clause == ForClause::Initialization && self.at_for_variable_declaration() {
+                self.error(
+                    "a declaration cannot follow an assignment in the initialization of a `for` header (IEEE 1800 Annex A.6.8)",
+                );
+                self.for_variable_declarations(ERROR);
+                break;
+            }
             if clause == ForClause::Step && !self.at_any(&[PLUS2, DASH2, LBRACE]) {
                 self.for_step_or_call();
             } else {
@@ -2039,18 +2128,18 @@ impl<'s> Parser<'s> {
     /// form. A parenthesis after the apostrophe belongs to a cast.
     fn at_pattern_type(&self) -> bool {
         let end = match self.kind() {
-            kind if kind.is_integer_atom_type() => 1,
-            KW_type if self.nth(1) == LPAREN => self.after_balanced_parens(1),
+            kind if kind.is_integer_atom_type() => self.ahead(1),
+            KW_type if self.nth(1) == LPAREN => self.after_parens(self.ahead(1)),
             IDENT | ESCAPED_IDENT | SYSTEM_IDENT if matches!(self.nth(1), COLON2 | HASH) => {
                 let Some((end, false)) = self.after_type_path() else {
                     return false;
                 };
                 end
             }
-            IDENT | ESCAPED_IDENT => 1,
+            IDENT | ESCAPED_IDENT => self.ahead(1),
             _ => return false,
         };
-        self.nth(end) == APOSTROPHE && self.nth(end + 1) == LBRACE
+        self.tokens[end].kind == APOSTROPHE && self.tokens[self.after(end)].kind == LBRACE
     }
 
     fn typed_assign_pattern(&mut self) {
@@ -2196,7 +2285,7 @@ impl<'s> Parser<'s> {
             // either name belongs to the index expression.
             _ if self.nth(1) == COLON2
                 && self.after_type_path().is_some_and(|(end, specialized)| {
-                    self.nth(end) == COLON && (!self.at_unit_scope() || specialized)
+                    self.tokens[end].kind == COLON && (!self.at_unit_scope() || specialized)
                 }) =>
             {
                 self.sv_data_type()
@@ -2253,7 +2342,7 @@ impl<'s> Parser<'s> {
         }
         let mark = self.start(WITH_CLAUSE);
         self.bump();
-        if self.at(LPAREN) && self.nth(self.after_balanced_parens(0)) == LBRACE {
+        if self.at(LPAREN) && self.tokens[self.after_parens(self.ahead(0))].kind == LBRACE {
             self.bump();
             if !self.at(RPAREN) {
                 loop {

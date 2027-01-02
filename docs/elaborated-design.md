@@ -1635,7 +1635,26 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   opens a scope without a name for the loop. Its declared indices have automatic
   lifetime [even inside a static scope](elaboration-coverage/disagreements/178-for-variable-lifetime.md), and each initializer is the
   blocking assignment it stands for, the first statement of the loop, made
-  on each entry (IEEE 1800 §12.7.1). Two or more assignments of the
+  on each entry (IEEE 1800 §12.7.1). A header holds several declarations,
+  each with a data type of its own, one named by a typedef as one that is
+  a keyword: a type with its name after a comma starts the next
+  declaration, and a name alone is the next variable of the one before it
+  (IEEE 1800 Annex A.6.8). Every variable is declared once in the scope of
+  the loop, in the order written and with the type of its own declaration,
+  and the initializers are lowered in that order. Verilator 5.054 runs
+  such a loop as written, and Icarus Verilog 13.0 refuses every header
+  that declares more than one variable
+  ([the record](elaboration-coverage/disagreements/1510-a-second-type-in-a-for-header.md)).
+  A dimension after the name of a variable, `word_t k[2] = src`, is an
+  error at the `[`, here as in both references: an array takes its type
+  from a typedef. A variable without an initializer, `word_t k`, is an
+  error at its name, which the parser reports wherever the loop stands, and
+  the loop is lowered without an assignment for it.
+  A declaration after an assignment, `i = 0, word_t k = 2`, is no
+  initialization of the grammar: it is an error where the declaration
+  starts and declares nothing, where Verilator reads it
+  ([the record](elaboration-coverage/disagreements/1510-a-declaration-after-an-assignment-in-a-for-header.md)).
+  Two or more assignments of the
   initialization or of the step of a `for` header are lowered in the order
   they are written, as the statements of a block without a name that opens
   no scope (IEEE 1800 Annex A.6.8), each an operator assignment or an
