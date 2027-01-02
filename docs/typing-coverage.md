@@ -1579,7 +1579,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - A constant function checks unpacked concatenations even in a branch it skips. Each argument takes its own port's type. A vector concatenation alone triggers no such check, so a width guard can leave a reversed part select in it ([#1071](elaboration-coverage/disagreements/1071-reversed-select-untaken-branch.md)).
 - Each item is read once at its own width. A value assignable to one element gives one element, including an entire row or associative array. An array of compatible elements gives its elements in order. Conversion follows evaluation.
 - An associative source contributes its stored entries in index order (§7.8). A wildcard index orders keys as unsigned. Neither the keys nor a `default` value contribute elements.
-- An empty list gives zero elements. Queue slices can supply the parts before and after an insertion or deletion. A bounded queue keeps the leading elements that fit (§7.10.3). Each conditional arm uses the destination bound before comparison (§11.4.11), even in a replicated or type-keyed pattern entry.
+- An empty list gives zero elements. Queue slices can supply the parts before and after an insertion or deletion. A bounded queue keeps the leading elements that fit (§7.10.3).
+- Each concatenation in a conditional arm converts its elements and applies the destination bound before comparison, even in a replicated or type-keyed pattern entry. Under an ambiguous condition, arms of equal length combine element by element and queues of different lengths give an empty queue (§11.4.11).
 - An associative target, a replication, an item without a self-determined type, an incompatible item and a wrong count for a fixed-size target are errors. Retained values count against the constant width limit.
 
 **Implemented by**
@@ -1752,8 +1753,11 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 **Rules**
 
 - A conditional with equivalent unpacked branch types keeps the aggregate type and reads the branch selected by a known condition.
-- Under an ambiguous condition both arms are read, as the arms of a real or a string conditional are, and compared for logical equality (§11.4.5): two arms of an unpacked type that agree give their common value, and two that differ give what Table 7-1 gives an aggregate, the default of each of its members and elements (Table 6-7), a dynamic array, a queue or an associative array holding none;
-- an arm with an unknown bit compares unknown, which is not equal, so two arms of one value that holds one give the default.
+- Under an ambiguous condition both arms are read, as the arms of a real or a string conditional are, and compared for logical equality (§11.4.5): two arms of an unpacked type that agree give their common value;
+- two arrays that differ, neither associative and both holding the same number of elements, are combined element by element: an element that agrees with the one at its position is kept, and one that does not takes what Table 7-1 gives the type of the element;
+- the elements correspond by position, whatever bounds each array was declared with (§6.22.2), and the element is what one index reads (§7.4.5), so a row of a matrix and a vector are each kept or defaulted as a whole;
+- every other pair of arms that differ gives what Table 7-1 gives the type itself: the default of each member of a struct (Table 6-7), and no element for an associative array and for two dynamic arrays or two queues of different lengths;
+- a part with an unknown bit compares unknown, which is not equal, so two arms of one value that holds one differ, and the element that holds it takes its default.
 - Under an ambiguous condition two string arms give their common value if equal and `""` otherwise (Table 7-1).
 - As an extension, iapyx also converts a bare packed integral arm beside a string before applying this rule.
 - A real that is no number takes the branch a nonzero real takes
@@ -1762,6 +1766,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 - `conditional`
 - `ambiguous_branches`
+- `differing_arms`
 - `arms_agree`
 - `string_branches`
 - `truth`
@@ -1770,6 +1775,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 - `tests/typing_sv.rs::conditional_of_array_values_keeps_the_array_type_in_patterns`
 - `tests/typing_sv.rs::an_ambiguous_condition_with_unpacked_branches_gives_the_common_value_or_the_default`
+- `tests/typing_sv.rs::an_ambiguous_condition_combines_arrays_of_one_length_element_by_element`
+- `tests/typing_sv.rs::an_ambiguous_condition_combines_the_arrays_of_a_constant_function_element_by_element`
 - `tests/typing_sv.rs::an_ambiguous_condition_with_unpacked_branches_is_read_in_a_constant_function`
 - `tests/typing_sv.rs::an_ambiguous_condition_with_unpacked_branches_reads_both_arms`
 - `tests/typing_sv.rs::a_branch_of_the_string_type_makes_a_conditional_a_string`
@@ -2841,23 +2848,53 @@ Measured on 2026-12-20 with `iverilog -g2012` and `vvp -n`, and with
 IEEE 1800-2017 §11.4.11 applies the rule of the string arms to arms of an
 unpacked type: under a predicate that is `x` or `z` both arms are evaluated
 and compared for logical equality (§11.4.5). Arms that agree give their
-common value. Arms that differ give the value Table 7-1 gives an aggregate,
-its default members and elements, which Table 6-7 gives each part: `x` in a
-four-state integral part, 0 in a two-state one, 0.0 in a real, the empty
-string and the first name of an enumeration; a dynamic array, a queue and an
-associative array hold no element. Each pair of parts compares under `==`, so
-an `x` or a `z` bit in either is not equal: for `logic [2]` holding
-`'{1'bx, 1'b0}`, two arms of that value give the default `'{1'bx, 1'bx}`,
-not the value itself. Two associative arrays agree when each key of one
-names an entry of the other whose element agrees, whatever the order of the
-entries.
+common value. What arms that differ give depends on their type.
+
+Two arrays that are not associative and hold the same number of elements
+are combined element by element. An element that matches the one at its
+position is returned, and one that does not gives the value Table 7-1 gives
+the type of the element. For `int D[2]` holding `'{1, 2}` and `E[2]` holding
+`'{1, 4}`, `1'bx ? D : E` is `'{1, 0}`: the first element is kept and the
+second is the default of an `int`. A dynamic array and a queue of those
+values keep both elements too, and two that differ in both positions give
+`'{0, 0}`, of size 2.
+
+The elements correspond by position, whatever bounds each array was
+declared with (§6.22.2). For `logic [3:0] A[2:1]` holding `'{4'hc, 4'ha}`
+and `B[-1:0]` holding `'{4'hd, 4'ha}`, `A[2]` stands beside `B[-1]`, and
+`1'bx ? A : B` is `'{4'hx, 4'ha}`. The element is what one index of the
+array reads (§7.4.5), and it is kept or defaulted as a whole. The vectors
+`4'hc` and `4'hd` differ in one bit and give `4'hx`, not the `4'b110x` that
+Table 11-20 gives two integral arms. Of the matrices `'{'{1, 2}, '{3, 4}}`
+and `'{'{1, 2}, '{3, 5}}` the second row differs, and the result is
+`'{'{1, 2}, '{0, 0}}`: the 3 that agrees is not kept.
+
+Every other pair of arms that differ gives the value Table 7-1 gives the
+type itself. A struct takes the default of each member, which Table 6-7
+gives each part: `x` in a four-state integral part, 0 in a two-state one,
+0.0 in a real, the empty string and the first name of an enumeration. Its
+members are not combined one by one, so two structs that differ in one
+member give the default of every member. An associative array holds no
+element, and neither do two dynamic arrays or two queues of different
+lengths.
+
+Each pair of parts compares under `==`, so an `x` or a `z` bit in either is
+not equal, and two arms of one value that holds such a bit differ. For
+`logic [3:0] W[2]` holding `'{4'b1x00, 4'ha}`, `1'bx ? W : W` is
+`'{4'hx, 4'ha}`: the element with the unknown bit takes its default and the
+other is kept. For `logic U[2]` holding `'{1'bx, 1'b0}` the result is
+`'{1'bx, 1'b0}`: the first element is the default of a `logic` and the
+second is the bit both arms hold. Two associative arrays agree when each key
+of one names an entry of the other whose element agrees, whatever the order
+of the entries.
 
 Both arms are evaluated, as the arms of a real or a string conditional are,
 so an arm that reads a variable, or pops a queue through its index, runs: for
 `int a[2][2]` and `idx` holding `{0, 1}`, `1'bx ? a[idx.pop_front()] :
-a[idx.pop_front()]` leaves `idx` empty and gives two rows that differ, so
-the default, and `1'b1 ? ... : ...` pops once and gives the first row. A
-known predicate reads the arm it selects and types the other alone.
+a[idx.pop_front()]` leaves `idx` empty and gives two rows that differ in
+each element, so `'{0, 0}`, and `1'b1 ? ... : ...` pops once and gives the
+first row. A known predicate reads the arm it selects and types the other
+alone.
 
 | Conditional, of `int D[2] = '{5, 6}` and `E[2] = '{7, 8}` | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
 |---|---|---|---|
@@ -2867,6 +2904,7 @@ known predicate reads the arm it selects and types the other alone.
 | `F = 1'bz ? E : D;` | `error: Array E needs an array index here.` | `%Error-UNSUPPORTED: Unsupported: don't know how to deal with tristate logic in the conditional expression` | `0 0` |
 | the same with a `localparam logic X = 1'bx` for the condition | `error: Array D needs an array index here.` | the same unsupported error | `0 0` |
 | `G = 1'bx ? S : T;`, `s_t` an unpacked struct | `sorry: Unpacked structs not supported.` | the same unsupported error | the default of `s_t` |
+| `g = c ? d : e;` in an initial block, of `logic c = 1'bx`, `int d[2] = '{1, 2}` and `e[2] = '{1, 4}` | `error: Array d needs an array index here.` | `g` is `1 4`, the false arm | `1 0` in a constant function: the element that agrees, and the default of the other |
 
 Verilator 5.054 treats `x` as 0 where both arms are names, as it does for a
 string conditional, and refuses the other forms. For `1'bx ?
@@ -2875,10 +2913,14 @@ row, `5 6`. For arms of a variable-size type it takes the false arm too:
 with `d` a dynamic array of two elements and `e` one of one element,
 `f = 1'bx ? d : e;` gives `f.size()` 1, where this crate gives 0. So the
 values are checked against the standard in `tests/typing_sv.rs` alone, and
-no differential case reads the form.
+no differential case reads the form. The constant function of the last row
+is read through elaboration too, in
+`tests/elaboration.rs::an_ambiguous_array_conditional_keeps_the_elements_that_agree`.
 
 Measured on 2026-12-21 with `iverilog -g2012` and `vvp -n`, and with
-`verilator --binary -Wno-fatal -Wno-lint -Wno-style --Mdir obj_dir`.
+`verilator --binary -Wno-fatal -Wno-lint -Wno-style --Mdir obj_dir`. The row
+of `d` and `e` was measured on 2027-01-01 with `iverilog -g2012` and with
+`verilator --binary -Wno-fatal`.
 
 ### Unpacked tagged unions
 
