@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| A continuous assignment to a stream of undeclared names, `assign {>>{a, b, d}} = c;`, followed by `wire z = a & b;`. Only the three-bit wire `c` is declared beforehand. | Rejects a streaming concatenation as an assignment target. | Accepts the assignment and reports creating `a`, `b` and `d` implicitly. | Declares all three scalar wires and resolves both reads. Reports the stream itself as unsupported. | IEEE 1800-2017 §6.10 and §11.4.14.3 apply the implicit net rule to each simple destination. Tested on 2027-01-02 in `tests/elaboration_differential/streaming_target.rs::a_streaming_target_declares_implicit_nets_as_verilator_reports`. |

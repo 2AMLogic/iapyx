@@ -83,11 +83,12 @@ impl Context<'_> {
             let start = pending.len();
             match node.kind() {
                 PATH_EXPR => {
-                    if let Some(name) =
-                        expr::simple_name(&node).filter(|name| !name.starts_with('$'))
-                    {
+                    if let Some(name) = expr::implicit_name(&node) {
                         self.declare_implicit(name, &node);
                     }
+                }
+                STREAM_CONCAT if context == ImplicitNets::Target => {
+                    crate::names::assigned_net_names(&node, &mut pending);
                 }
                 CALL => {
                     if let Some(args) = ast::Call::from_syntax(node.clone()).args() {

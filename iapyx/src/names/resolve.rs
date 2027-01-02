@@ -2089,7 +2089,7 @@ fn import_parts(item: &SyntaxNode) -> (Option<String>, Option<String>, bool) {
 /// of a streaming concatenation (IEEE 1800 §6.10, §11.4.14.3). The index of a
 /// select and the slice size of a stream are constants there (§10.3.1,
 /// §11.4.14.2), which no net is.
-fn assigned_net_names(written: &SyntaxNode, names: &mut Vec<SyntaxNode>) {
+pub(crate) fn assigned_net_names(written: &SyntaxNode, names: &mut Vec<SyntaxNode>) {
     match ast::expr_kind(written.clone()) {
         Some(ast::ExprKind::Path(path)) => names.push(path.syntax().clone()),
         Some(ast::ExprKind::Concat(concat)) => {

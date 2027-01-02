@@ -60,10 +60,12 @@ impl ImplicitNets {
         }
     }
 
-    /// Parentheses preserve a destination. Only a concatenation contains
-    /// further lvalues (IEEE 1800 A.8.5), so f(x) and {2{x}} cannot declare x.
+    /// Parentheses preserve a destination. Ordinary and streaming
+    /// concatenations contain further destinations (§11.4.14.3, A.8.5).
     pub(super) fn operand(self, kind: SyntaxKind) -> Self {
-        if self == Self::Target && !matches!(kind, EXPR | PAREN_EXPR | CONCAT | PATH_EXPR) {
+        if self == Self::Target
+            && !matches!(kind, EXPR | PAREN_EXPR | CONCAT | STREAM_CONCAT | PATH_EXPR)
+        {
             Self::None
         } else {
             self
@@ -195,6 +197,18 @@ impl Elaborator<'_> {
                 self.builder.add_expr(Expr { kind, loc })
             }
             kind => {
+                // The stream itself stays unread. Resolve just the scalar
+                // destinations it can declare (§6.10, §11.4.14.3), including
+                // those of nested streams, without lowering their expressions.
+                if kind == STREAM_CONCAT && ctx.implicit_nets == ImplicitNets::Target {
+                    let mut paths = Vec::new();
+                    crate::names::assigned_net_names(node, &mut paths);
+                    for path in paths {
+                        if let Some(name) = implicit_name(&path) {
+                            self.expression_object(ctx, name, self.loc(&path), true);
+                        }
+                    }
+                }
                 let (section, what) = unread_expression(kind);
                 self.unsupported(section, loc, what);
                 self.unread_expr(loc)
@@ -2116,6 +2130,11 @@ fn is_operation(node: &SyntaxNode) -> bool {
         ungrouped(node).kind(),
         UNARY_EXPR | BINARY_EXPR | CONDITIONAL_EXPR
     )
+}
+
+/// Only a simple, non-system name can declare an implicit net (§6.10).
+pub(super) fn implicit_name(node: &SyntaxNode) -> Option<&str> {
+    simple_name(node).filter(|name| !name.starts_with('$'))
 }
 
 /// The simple identifier a node is, when it is one: a name with no select.
