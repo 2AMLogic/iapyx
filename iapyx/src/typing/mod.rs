@@ -77,6 +77,7 @@ pub use data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, EnumName, EnumType, Member, PackedArrayType,
     Range, RealType, StructType, VectorType,
 };
+pub(crate) use declaration::TYPE_OPERATOR_RANGE;
 pub use diagnostics::Diagnostics;
 pub(crate) use evaluator::{Context as EvaluationContext, LookupSite, SELF};
 pub use evaluator::{Evaluator, Options};
