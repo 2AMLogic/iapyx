@@ -65,15 +65,17 @@ pub(super) fn named_block(bodies: &[SyntaxNode], key: &str) -> Option<Vec<Syntax
 }
 
 impl super::Scope {
-    /// An instance name is reserved even before its array bounds can be
-    /// read. A path through it cannot fall through to an enclosing scope.
+    /// Both implicit nested instances (§23.4, §24.3) and explicit instances
+    /// reserve their names, even before array bounds can be read. A path
+    /// through either cannot fall through to an enclosing scope.
     pub(in crate::elab) fn declares_instance(&self, key: &str) -> bool {
-        self.items.iter().any(|item| match item {
-            GenerateKind::Item(Item::Instantiation(inst)) => inst
-                .instances()
-                .any(|instance| instance.name().map(identifier_key) == Some(key)),
-            _ => false,
-        })
+        self.implicit_nested_instances.contains(key)
+            || self.items.iter().any(|item| match item {
+                GenerateKind::Item(Item::Instantiation(inst)) => inst
+                    .instances()
+                    .any(|instance| instance.name().map(identifier_key) == Some(key)),
+                _ => false,
+            })
     }
 
     /// A same-scope declaration that is not lowered to a design object.

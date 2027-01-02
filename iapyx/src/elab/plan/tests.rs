@@ -1578,26 +1578,29 @@ fn a_defparam_distinguishes_skipped_instances_from_nested_declarations() {
         "  module local_leaf #(parameter P = 1); endmodule\n",
         "  module with_ports(input a); parameter P = 1; endmodule\n",
         "  interface bus; parameter P = 1; endinterface\n",
+        "  program p #(parameter P = 1); endprogram\n",
+        "  program q #(parameter P = 1); endprogram q i();\n",
         "  if (1) begin : g bus b(); end\n",
         "  defparam u.P = 2, top.v.P = 2, g.b.P = 2;\n",
+        "  defparam p.P = 2, i.P = 2, q.P = 2;\n",
         "  defparam local_leaf.P = 2, with_ports.P = 2, bus.P = 2;\n",
         "endmodule\n",
     ));
     let rendered = plan.render_diagnostics();
     assert_eq!(
         rendered
-            .matches("a defparam through an instance of a nested module")
+            .matches("a defparam through an instance of a nested declaration")
             .count(),
-        3,
+        5,
         "{rendered}"
     );
-    for name in ["local_leaf", "with_ports", "bus"] {
+    for name in ["local_leaf", "with_ports", "bus", "q"] {
         assert!(
             rendered.contains(&format!("no instance named `{name}.P`")),
             "{rendered}"
         );
     }
-    assert_eq!(plan.diagnostics.len(), 6, "{rendered}");
+    assert_eq!(plan.diagnostics.len(), 9, "{rendered}");
 }
 
 #[test]
@@ -1641,7 +1644,7 @@ fn only_active_instances_suppress_an_implicit_nested_module_in_their_parent() {
     assert_eq!(plan.diagnostics.len(), 3, "{rendered}");
     assert_eq!(
         rendered
-            .matches("a defparam through an instance of a nested module")
+            .matches("a defparam through an instance of a nested declaration")
             .count(),
         2,
         "{rendered}"

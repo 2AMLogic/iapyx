@@ -833,6 +833,30 @@ fn directives_for_later_stages_pass_through_unchanged_and_are_checked() {
 }
 
 #[test]
+fn preprocessing_for_elaboration_defers_only_resetall_placement() {
+    let text = "module m;\n`resetall\n`default_nettype bogus\nendmodule\n";
+    let loader = Memory::new(&[("top.sv", text)]);
+    let files = [PathBuf::from("top.sv")];
+    let options = Options::default();
+    let standalone = preprocess_with(&loader, &files, &options);
+    let deferred = iapyx_preproc::preprocess_for_elaboration(&loader, &files, &options);
+    assert_eq!(standalone.diagnostics.len(), 2);
+    assert_eq!(deferred.text, standalone.text);
+    assert_eq!(
+        deferred.malformed_directives,
+        standalone.malformed_directives
+    );
+    assert_eq!(deferred.diagnostics.len(), 1);
+    assert_eq!(
+        deferred.diagnostics[0].to_string(),
+        standalone.diagnostics[1].to_string()
+    );
+    assert!(deferred.diagnostics[0]
+        .message
+        .contains("malformed `default_nettype`"));
+}
+
+#[test]
 fn malformed_directive_offsets_belong_to_the_emitted_text() {
     // The selected branch inserts a space before the first expansion.
     // The second expansion goes into a temporary buffer for the file name.
