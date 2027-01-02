@@ -102,6 +102,10 @@ impl Context<'_> {
         if self.design.default_nettype_at(file, at.start).is_none() {
             return;
         }
+        // So does a name the scope imports (IEEE 1800-2017 §26.3).
+        if self.builder.reads_package(self.design, self.scope, key, at) {
+            return;
+        }
         // A previous declaration of any kind stands for the name. One that
         // an enclosing scope makes later does not (IEEE 1800 §6.10).
         let mut around = state.scope.lexical_parent();

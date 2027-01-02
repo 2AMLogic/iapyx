@@ -536,12 +536,15 @@ impl Evaluator<'_> {
                     None => self
                         .hierarchical_type_reference(callee.syntax())
                         .unwrap_or_else(|| {
+                            let error = self.scope.qualified_name_error(callee.syntax());
                             self.error(
                                 node.text_range(),
-                                format!(
-                                    "`{}` is not a function this scope knows",
-                                    segments.join(".")
-                                ),
+                                error.unwrap_or_else(|| {
+                                    format!(
+                                        "`{}` is not a function this scope knows",
+                                        segments.join(".")
+                                    )
+                                }),
                             )
                         }),
                 }

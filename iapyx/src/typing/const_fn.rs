@@ -295,7 +295,9 @@ impl Resolver for Locals<'_> {
                 | Local::ReadOnly(binding),
             ) if !self.read_values => binding.ty().cloned().map(Binding::variable),
             Some(local) => Some(local.binding().clone()),
-            None if rest.is_empty() || !self.constant_function => self.parent.lookup(path),
+            None if rest.is_empty() || !self.constant_function || self.is_package(name) => {
+                self.parent.lookup(path)
+            }
             None => None,
         }
     }
@@ -330,7 +332,7 @@ impl Resolver for Locals<'_> {
     /// still a call of the function.
     fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
         let (name, rest) = path.split_first()?;
-        if self.constant_function && !rest.is_empty() {
+        if self.constant_function && !rest.is_empty() && !self.is_package(name) {
             return None;
         }
         let is_result = matches!(

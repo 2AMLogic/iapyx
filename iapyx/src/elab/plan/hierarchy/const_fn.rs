@@ -40,11 +40,12 @@ use iapyx_value::Sign;
 use super::{Builder, Context, GenerateKind, Item, Scope, ScopeId, ScopeKind};
 use crate::design::{Code, Diagnostic, Dim, Element, Loc, Section, TimeScale, Type};
 use crate::elab::interface_port;
+use crate::elab::plan::packages::Imported;
 use crate::elab::plan::param::{
     declared_at, design_element, early_typedef, real_element, recursive_reference,
     typedef_order_error, Declared, ResolvedType,
 };
-use crate::elab::plan::{block_names, loc, Parameter, Plan, Value};
+use crate::elab::plan::{block_names, loc, qualified, Parameter, Plan, Value};
 use crate::typing::const_fn::ArgumentType;
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, Range, VectorType,
@@ -111,6 +112,9 @@ pub(in crate::elab) enum Declaration {
     /// generate block, an instance, or a parameter of a block whose value the
     /// lowered design does not hold. The string is the error of reading it.
     NoValue(String),
+    /// A name several wildcard imports supply, which a use makes an error
+    /// (IEEE 1800-2017 §26.3). The string is that error.
+    Ambiguous(String),
     /// A name of the scope outside the values and types: a block, an
     /// instance, a task. It holds where the name is declared; `None` for a
     /// name visible throughout the scope.
@@ -137,16 +141,31 @@ impl Declaration {
     }
 
     pub(in crate::elab::plan) fn is_value_name(&self) -> bool {
-        !matches!(self, Self::Other(_) | Self::NoValue(_) | Self::Typedef)
+        !matches!(
+            self,
+            Self::Other(_) | Self::NoValue(_) | Self::Ambiguous(_) | Self::Typedef
+        )
     }
 }
 
-fn definition(plan: &Plan, scope: &Scope) -> Option<usize> {
+pub(in crate::elab::plan) fn definition(plan: &Plan, scope: &Scope) -> Option<usize> {
     match scope.kind {
         ScopeKind::Top => plan.definition(&scope.name),
-        ScopeKind::Instance { definition } => Some(definition),
+        ScopeKind::Instance { definition } | ScopeKind::Package { definition } => Some(definition),
         _ => None,
     }
+}
+
+/// What the item of a package declares under `name` besides its parameters
+/// and its typedefs.
+pub(in crate::elab::plan) fn package_item(item: &Item, name: &str) -> Option<Declaration> {
+    if let Item::Task(task) = item {
+        return task
+            .name()
+            .filter(|task| identifier_key(task) == name)
+            .map(|_| Declaration::Other(Some(task.syntax().text_range())));
+    }
+    item_declaration(item, name, false)
 }
 
 fn named_declarator(node: &SyntaxNode, name: &str) -> Option<ast::DeclItem> {
@@ -235,7 +254,7 @@ fn header_declaration(ports: &ast::PortList, name: &str) -> Option<Declaration> 
     None
 }
 
-fn generate_item_declaration(
+pub(in crate::elab::plan) fn generate_item_declaration(
     item: &GenerateKind,
     name: &str,
     in_generate: bool,
@@ -286,7 +305,7 @@ pub(super) fn named_constant<'a>(
 }
 
 /// A declaration and the scope that holds it.
-pub(super) type Located = (ScopeId, Declaration);
+pub(in crate::elab::plan) type Located = (ScopeId, Declaration);
 
 /// Finds the nearest declaration before deciding how a name can be used.
 /// An instance is a lexical boundary even when it is inside a generate block.
@@ -384,7 +403,26 @@ pub(super) fn find_declaration<'a>(
         {
             return (Some((id, declared)), later);
         }
-        let Some(parent) = scope.lexical_parent() else {
+        let parent = scope.lexical_parent();
+        // Imports come after the declarations of the scope and before those
+        // around it (IEEE 1800-2017 §26.3).
+        match plan.imported(id, name, reference, parent.is_none(), &scope_and_constant) {
+            Some(Imported::Found(located)) => return (Some(located), later),
+            Some(Imported::Ambiguous(packages)) => {
+                let error = format!(
+                    "`{name}` is ambiguous: wildcard imports of the packages {} supply it \
+                     (IEEE 1800 §26.3)",
+                    packages
+                        .iter()
+                        .map(|package| format!("`{package}`"))
+                        .collect::<Vec<_>>()
+                        .join(" and ")
+                );
+                return (Some((id, Declaration::Ambiguous(error))), later);
+            }
+            None => {}
+        }
+        let Some(parent) = parent else {
             return (None, later);
         };
         id = parent;
@@ -399,14 +437,7 @@ impl Plan {
         reference: Option<Loc>,
     ) -> Option<(ScopeId, Declaration)> {
         let (visible, later) = find_declaration(self, id, name, reference, |id| {
-            let scope = &self.scopes[id];
-            let constant = named_constant(
-                name,
-                scope.file,
-                reference,
-                scope.params.iter().map(|p| &p.declared),
-                scope.specparams.iter().map(|p| &p.declared),
-            );
+            let (scope, constant) = self.named(id, name, reference);
             // An unnamed generate block has no label in the syntax. After
             // hierarchy construction its assigned name also hides outer names.
             let implicit_block = || {
@@ -420,6 +451,25 @@ impl Plan {
             (scope, constant.or_else(implicit_block))
         });
         visible.or(later)
+    }
+
+    /// A scope, and the parameter, the typedef or the specparam it declares
+    /// under `name`.
+    pub(in crate::elab::plan) fn named(
+        &self,
+        id: ScopeId,
+        name: &str,
+        reference: Option<Loc>,
+    ) -> (&Scope, Option<Declaration>) {
+        let scope = &self.scopes[id];
+        let constant = named_constant(
+            name,
+            scope.file,
+            reference,
+            scope.params.iter().map(|p| &p.declared),
+            scope.specparams.iter().map(|p| &p.declared),
+        );
+        (scope, constant)
     }
 }
 
@@ -498,16 +548,35 @@ impl Scopes<'_, '_> {
             time_scale,
             evaluation,
             declared_in: None,
+            packages: None,
         };
-        declared.within(&blocks, |declared| {
-            let site = ScopeView {
-                scopes: self,
-                id,
-                declared_in: Some(declared),
-                ..*declared
-            };
-            site.with_evaluator(diagnostics, evaluate)
+        let packages = self.plan.packages_with_functions().collect::<Vec<_>>();
+        declared.beside(&packages, |declared| {
+            declared.within(&blocks, |declared| {
+                let site = ScopeView {
+                    scopes: self,
+                    id,
+                    declared_in: Some(declared),
+                    ..*declared
+                };
+                site.with_evaluator(diagnostics, evaluate)
+            })
         })
+    }
+
+    /// The declaration a name qualified by a package refers to (IEEE
+    /// 1800-2017 §26.3), read at `at`.
+    fn package_declaration(&self, package: &str, name: &str, at: Option<Loc>) -> Option<Located> {
+        let key = identifier_key(name);
+        let scope = self.plan.package_scope(package, at)?;
+        if let Some(builder) = self.building {
+            let builder = builder.borrow();
+            self.plan
+                .package_declaration(scope, key, &|id| builder.named(id, key, None))
+        } else {
+            self.plan
+                .package_declaration(scope, key, &|id| self.plan.named(id, key, None))
+        }
     }
 
     /// Resolve a name in a written data type once. Check the declaration
@@ -520,13 +589,28 @@ impl Scopes<'_, '_> {
         at: &SyntaxNode,
     ) -> Result<Option<Value>, Diagnostic> {
         let name = identifier_key(name);
-        let Some((owner, declared)) = self.declaration(id, name) else {
+        let used = loc(self.with_scope(id, |scope| scope.file), at.text_range());
+        let found = match qualified(at) {
+            Some((package, name)) => {
+                let found = self.package_declaration(package, name, Some(used));
+                if found.is_none() {
+                    if let Some(error) = self.plan.package_error(package, name, used) {
+                        return Err(Diagnostic::error(Code::Undeclared, used, error));
+                    }
+                }
+                found
+            }
+            None => self.declaration(id, name),
+        };
+        let Some((owner, declared)) = found else {
             return Ok(None);
         };
         Ok(match declared {
+            Declaration::Ambiguous(error) => {
+                return Err(Diagnostic::error(Code::Undeclared, used, error))
+            }
             Declaration::Parameter { index, typedef } => {
                 if let Some(declared) = typedef {
-                    let used = loc(self.with_scope(id, |scope| scope.file), at.text_range());
                     if let Some(error) = typedef_order_error(name, declared, used) {
                         return Err(early_typedef(used, error));
                     }
@@ -671,9 +755,38 @@ struct ScopeView<'a, 'b> {
     /// first: this scope without what the site adds to it, then each scope
     /// around it, out to the module, which has `None`.
     declared_in: Option<&'a ScopeView<'a, 'b>>,
+    /// The last package that declares a function, which holds the one before
+    /// it: a function called from here may be one of theirs (§26.3).
+    packages: Option<&'a ScopeView<'a, 'b>>,
 }
 
 impl<'b> ScopeView<'_, 'b> {
+    /// Reads under this scope with the scopes of `packages` beside it. Each
+    /// sees those before it, which are the ones it can name.
+    fn beside<T>(&self, packages: &[ScopeId], read: impl FnOnce(&ScopeView<'_, 'b>) -> T) -> T {
+        let Some((&id, packages)) = packages.split_first() else {
+            return read(self);
+        };
+        let plan = self.scopes.plan;
+        let (file, time_scale) = self
+            .scopes
+            .with_scope(id, |scope| (scope.file, definition(plan, scope)));
+        let package = ScopeView {
+            id,
+            file,
+            time_scale: time_scale
+                .and_then(|package| plan.definitions[package].time_scale)
+                .unwrap_or(TimeScale::DEFAULT),
+            declared_in: None,
+            ..*self
+        };
+        ScopeView {
+            packages: Some(&package),
+            ..*self
+        }
+        .beside(packages, read)
+    }
+
     /// Reads under this declaring scope and those of `blocks`, the generate
     /// blocks inside it, innermost first: `read` is given the innermost.
     fn within<T>(&self, blocks: &[ScopeId], read: impl FnOnce(&ScopeView<'_, 'b>) -> T) -> T {
@@ -837,17 +950,20 @@ impl ScopeView<'_, '_> {
         };
         scopes.declaration(self.id, name).or_else(|| {
             // Declaration bounds and parameter queries can refer forward
-            // to an explicit type. Never look ahead for an implicit net.
+            // to an explicit type. Never look ahead for an implicit net, nor
+            // for an import, which supplies its names from where it stands on
+            // (IEEE 1800-2017 §26.3).
             if self.scopes.reference.is_some() || reference.is_none() {
                 return None;
             }
             self.scopes
                 .declaration(self.id, name)
-                .filter(|(_, declaration)| {
-                    matches!(
-                        declaration,
-                        Declaration::Object { .. } | Declaration::Parameter { .. }
-                    )
+                .filter(|(owner, declaration)| {
+                    (*owner == self.id || !self.scopes.plan.is_package_scope(*owner))
+                        && matches!(
+                            declaration,
+                            Declaration::Object { .. } | Declaration::Parameter { .. }
+                        )
                 })
         })
     }
@@ -927,7 +1043,7 @@ impl Resolver for ScopeView<'_, '_> {
             Declaration::Specparam { declared, .. } => {
                 crate::elab::plan::specparam_order_error(name, declared, loc(self.file, at))
             }
-            Declaration::NoValue(error) => Some(error),
+            Declaration::NoValue(error) | Declaration::Ambiguous(error) => Some(error),
             _ => None,
         }
     }
@@ -984,16 +1100,28 @@ impl Resolver for ScopeView<'_, '_> {
     }
 
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
-        let [name] = path else {
-            return None;
+        let (package, name) = match *path {
+            [name] => (None, name),
+            [package, name] => (Some(package), name),
+            _ => return None,
         };
         let name = identifier_key(name);
-        let (site, type_reference) = self
+        let (site, type_reference, dotted) = self
             .evaluation
             .lookup_site
             .borrow()
             .as_ref()
-            .map(|site| (site.path.child_node(PATH_NAME), site.type_reference))
+            .map(|site| {
+                (
+                    site.path.child_node(PATH_NAME),
+                    site.type_reference,
+                    // The site can be a path around this one, as `v` is where
+                    // the type of `v` names `pkg::T`.
+                    package.is_some()
+                        && site.path.child_text(PATH_NAME) == package
+                        && qualified(&site.path).is_none(),
+                )
+            })
             .unwrap_or_default();
         // An operand can itself declare a net. Resolve it at its own
         // position even when typing a larger expression such as {~x, x}.
@@ -1005,7 +1133,14 @@ impl Resolver for ScopeView<'_, '_> {
             read_at: site.as_ref().or(self.scopes.read_at),
             ..self.scopes
         };
-        let (id, declared) = self.declaration_read_at(name, scopes.reference)?;
+        let (id, declared) = match package {
+            // `a.b` is a name of the hierarchy, and no name of a package.
+            Some(_) if dotted => return None,
+            Some(package) => self
+                .scopes
+                .package_declaration(package, name, scopes.reference)?,
+            None => self.declaration_read_at(name, scopes.reference)?,
+        };
         let binding = match declared {
             Declaration::Index(value) => index_binding(value),
             Declaration::Parameter { index, .. } => scopes.parameter(id, index),
@@ -1027,9 +1162,9 @@ impl Resolver for ScopeView<'_, '_> {
                 let ty = self.object_type(id, &base, &declarator);
                 Some(Binding::variable(ty))
             }
-            Declaration::DefiningParameter | Declaration::NoValue(_) => {
-                Some(Binding::variable(DataType::Error))
-            }
+            Declaration::DefiningParameter
+            | Declaration::NoValue(_)
+            | Declaration::Ambiguous(_) => Some(Binding::variable(DataType::Error)),
             // A declaration outside the value/type namespace has no binding.
             // No diagnostic has been reported for this use yet, so leave the
             // lookup site undiagnosed even when only its type is needed.
@@ -1045,12 +1180,37 @@ impl Resolver for ScopeView<'_, '_> {
     }
 
     fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
-        let [name] = path else {
-            return None;
+        let declared = match *path {
+            [name] => self.callable_declaration(name)?,
+            // The caller has refused a name that is separated by a dot.
+            [package, name] => {
+                let found =
+                    self.scopes
+                        .package_declaration(package, name, self.scopes.reference)?;
+                found.1
+            }
+            _ => return None,
         };
-        match self.callable_declaration(name)? {
+        match declared {
             Declaration::Function { function, .. } => Some(function),
             _ => None,
+        }
+    }
+
+    fn is_package(&self, name: &str) -> bool {
+        self.scopes.plan.declares_package(name)
+    }
+
+    fn qualified_name_error(&self, path: &SyntaxNode) -> Option<String> {
+        let (package, name) = qualified(path)?;
+        let at = loc(self.file, path.text_range());
+        match self.scopes.package_declaration(package, name, Some(at)) {
+            Some((_, Declaration::Ambiguous(error))) => Some(error),
+            Some((_, Declaration::Other(_))) => Some(format!(
+                "`{package}::{name}` does not name a parameter, a type or a function"
+            )),
+            Some(_) => None,
+            None => self.scopes.plan.package_error(package, name, at),
         }
     }
 
@@ -1085,9 +1245,19 @@ impl Resolver for ScopeView<'_, '_> {
                 .scopes
                 .with_scope(scope.id, |block| block.items.iter().any(is_function))
             {
-                break;
+                return Some(scope);
             }
             scope = outer;
+        }
+        // Outside the blocks the function is the module's or a package's.
+        if let Some((package, _)) = self.scopes.plan.package_of_function(function) {
+            let mut packages = self.packages;
+            while let Some(view) = packages {
+                if view.id == package {
+                    return Some(view);
+                }
+                packages = view.packages;
+            }
         }
         Some(scope)
     }
@@ -1098,8 +1268,8 @@ impl Resolver for ScopeView<'_, '_> {
                 self.callable_declaration(name),
                 Some(Declaration::Function {
                     in_generate: true,
-                    ..
-                })
+                    function: declared,
+                }) if declared == *function
             )
         }) {
             return Err(GENERATED_FUNCTION);
@@ -1112,10 +1282,15 @@ impl Resolver for ScopeView<'_, '_> {
     /// block declares: §13.4.3 rules the functions a constant expression
     /// calls. Elaboration reads the declaration either way.
     fn enter_queried_function(&self, function: &ast::FunctionDecl) {
+        let file = self
+            .scopes
+            .plan
+            .package_of_function(function)
+            .map_or(self.file, |(_, package)| package.file);
         self.evaluation
             .ran
             .borrow_mut()
-            .insert(loc(self.file, function.syntax().text_range()));
+            .insert(loc(file, function.syntax().text_range()));
     }
 
     fn time_scale(&self) -> TimeScale {
@@ -1272,7 +1447,7 @@ fn type_read<T>(
     let evaluation = Evaluation::default();
     let mut diagnostics = Diagnostics::new();
     let found = scopes.with_evaluator(id, &evaluation, &mut diagnostics, read);
-    let mut reported = reports(file, &evaluation, &diagnostics);
+    let mut reported = reports(file, node.text_range(), &evaluation, &diagnostics);
     // As a value does, a type that is not read reports why, unless the
     // report of a parameter it reads already stands.
     if found.is_err() && reported.is_empty() && !evaluation.unnamed_value.get() {
@@ -1599,7 +1774,13 @@ pub(super) fn case_of_types(
         })?
     };
     let file = cx.builder.file(cx.scope);
-    let mut reported = reports(file, &evaluation, &diagnostics);
+    let case = expressions
+        .iter()
+        .map(|expression| expression.text_range())
+        .fold(selector.text_range(), |range, next| {
+            TextRange::new(range.start, next.end)
+        });
+    let mut reported = reports(file, case, &evaluation, &diagnostics);
     // A read that gives no type and reports nothing reports it, unless the
     // value it could not read is a parameter's own, whose report stands.
     if selected.is_err()
@@ -1676,7 +1857,7 @@ fn read_name(
     let evaluated = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
         evaluator.path_name(path)
     });
-    let mut reported = reports(file, &evaluation, &diagnostics);
+    let mut reported = reports(file, path.text_range(), &evaluation, &diagnostics);
     let typedef = matches!(
         declared,
         Some((
@@ -1784,7 +1965,32 @@ pub(in crate::elab) fn lookup_resolved(
 /// escape a string literal writes that no standard defines under
 /// `Code::Literal`, and a construct iapyx does not read yet under
 /// `Code::Unsupported`.
-fn reports(file: usize, evaluation: &Evaluation, diagnostics: &Diagnostics) -> Vec<Diagnostic> {
+fn reports(
+    file: usize,
+    at: TextRange,
+    evaluation: &Evaluation,
+    diagnostics: &Diagnostics,
+) -> Vec<Diagnostic> {
+    // A function of a package can stand in another file than the expression
+    // at `at` that calls it. A range outside the expression is then one of
+    // the function's.
+    let ran = evaluation.ran.borrow();
+    let loc = |file: usize, range: TextRange| {
+        let found = loc(file, range);
+        if at.contains_range(range) {
+            return found;
+        }
+        ran.iter()
+            .find(|function| {
+                function.unit != found.unit
+                    && function.start <= found.start
+                    && found.end <= function.end
+            })
+            .map_or(found, |function| Loc {
+                unit: function.unit,
+                ..found
+            })
+    };
     let mut reported: Vec<_> = diagnostics
         .errors()
         .iter()
@@ -2116,7 +2322,17 @@ pub(in crate::elab) fn inspect_expression_resolved<T>(
         },
     );
     let found = if diagnostics.has_errors() {
-        reports(plan.scopes[scope].file, &evaluation, &diagnostics)
+        let file = plan.scopes[scope].file;
+        let at = site.reference.map_or_else(
+            || plan.files[file].parse.syntax().text_range(),
+            |at| {
+                TextRange::new(
+                    iapyx_syntax::TextSize::new(at.start),
+                    iapyx_syntax::TextSize::new(at.end),
+                )
+            },
+        );
+        reports(file, at, &evaluation, &diagnostics)
     } else {
         Vec::new()
     };
@@ -2378,7 +2594,7 @@ fn finish(
 ) -> ExpressionResult {
     let file = scopes.with_scope(id, |scope| scope.file);
     let location = loc(file, at);
-    let mut reported = reports(file, evaluation, diagnostics);
+    let mut reported = reports(file, at, evaluation, diagnostics);
     let value = value
         .map(|value| {
             value_of(&ty, value).unwrap_or_else(|what| {

@@ -249,7 +249,7 @@ impl Plan {
                 super::ScopeKind::Instance { .. } | super::ScopeKind::Gate { .. } => {
                     NonValueName::Instance(at(node))
                 }
-                super::ScopeKind::Top => continue,
+                super::ScopeKind::Top | super::ScopeKind::Package { .. } => continue,
             };
             names.entry(simple_name(child.identifier())).or_insert(kind);
         }

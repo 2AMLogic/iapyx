@@ -1607,6 +1607,8 @@ impl Evaluator<'_> {
             // resolution to find; the flat scopes here do not read it.
             return if let Some(error) = self.hierarchical_type_reference(node) {
                 error
+            } else if let Some(error) = self.scope.qualified_name_error(node) {
+                self.error(node.text_range(), error)
             } else if self.scope.is_constant_function() {
                 self.error(
                     node.text_range(),
@@ -1695,7 +1697,10 @@ impl Evaluator<'_> {
             }
             Binding::Value { ty, value } => {
                 if let Some(key) = scope_key.filter(|_| value.is_none() && want) {
-                    let name = key.join(".");
+                    let qualified = node
+                        .children_with_tokens()
+                        .any(|child| child.kind() == SyntaxKind::COLON2);
+                    let name = key.join(if qualified { "::" } else { "." });
                     if self.scope.constant_name(&name) == ConstantName::Specparam {
                         return self.error(node.text_range(), specparam_read(&name));
                     }

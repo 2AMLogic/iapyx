@@ -524,6 +524,8 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
         })
         .collect();
     design.roots = builder.roots;
+    let errors = design.import_errors();
+    design.diagnostics.extend(errors);
     // Instances can evaluate the same literal. After the final defparam pass,
     // report each undefined escape once at its source location.
     let mut reported_escapes = HashSet::new();
@@ -949,16 +951,66 @@ impl Builder {
         reference: Option<Loc>,
     ) -> (Option<const_fn::Located>, Option<const_fn::Located>) {
         const_fn::find_declaration(design, scope, name, reference, |id| {
-            let state = &self.scopes[id];
-            let constant = const_fn::named_constant(
-                name,
-                state.scope.file,
-                reference,
-                state.params.iter().map(|p| &p.declared),
-                state.specparams.iter().map(|p| &p.declared),
-            );
-            (&state.scope, constant)
+            self.named(id, name, reference)
         })
+    }
+
+    /// A scope, and the parameter, the typedef or the specparam it declares
+    /// under `name`.
+    fn named(
+        &self,
+        id: ScopeId,
+        name: &str,
+        reference: Option<Loc>,
+    ) -> (&Scope, Option<const_fn::Declaration>) {
+        let state = &self.scopes[id];
+        let constant = const_fn::named_constant(
+            name,
+            state.scope.file,
+            reference,
+            state.params.iter().map(|p| &p.declared),
+            state.specparams.iter().map(|p| &p.declared),
+        );
+        (&state.scope, constant)
+    }
+
+    /// Whether a package supplies `name` where `at` reads it in `scope`.
+    fn reads_package(&self, design: &Plan, scope: ScopeId, name: &str, at: Loc) -> bool {
+        design.package_definitions().next().is_some()
+            && self
+                .declaration(design, scope, name, Some(at))
+                .0
+                .is_some_and(|(owner, _)| {
+                    matches!(self.scopes[owner].scope.kind, ScopeKind::Package { .. })
+                })
+    }
+
+    /// Builds the scope of each package before the instances that read it,
+    /// so that the scope of a package is its position among the packages.
+    fn build_packages(&mut self, design: &Plan) {
+        for definition in design.package_definitions() {
+            let package = &design.definitions[definition];
+            let id = self.push_scope(Scope {
+                items: super::body_items(&package.items).collect(),
+                node: Some(package.node.clone()),
+                ..Scope::new(
+                    ScopeSegment::new(package.name.clone(), []),
+                    ScopeKind::Package { definition },
+                    None,
+                    package.file,
+                )
+            });
+            self.scopes[id].definition = Some(definition);
+            self.scopes[id].params = package
+                .params
+                .iter()
+                .cloned()
+                .map(ParamState::new)
+                .collect();
+        }
+        for id in 0..self.scopes.len() {
+            self.resolve_all(design, id);
+        }
     }
 
     /// A rebuild reads the counts of hierarchical strings at their source
@@ -1045,6 +1097,7 @@ impl Builder {
         self.applied.clear();
         self.defparam_items.clear();
         self.awaited_counts.clear();
+        self.build_packages(design);
         for &definition in roots {
             let name = design.definitions[definition].name.clone();
             self.instantiate(

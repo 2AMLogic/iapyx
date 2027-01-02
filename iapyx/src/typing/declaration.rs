@@ -974,6 +974,9 @@ impl Evaluator<'_> {
                 .ty
             }
             Ok(None) if node.child_nodes(SyntaxKind::PATH_NAME).nth(1).is_some() => {
+                if let Some(error) = self.scope.qualified_name_error(node) {
+                    return self.error(range, error).ty;
+                }
                 self.unsupported(range, "a type in another scope").ty
             }
             Ok(None) => {

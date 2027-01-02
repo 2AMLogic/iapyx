@@ -1039,7 +1039,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   a hierarchical name from a member select (§23.7): where it is a constant
   of the scope, the path selects a member of it or calls a method on it,
   which is reported as not elaborated yet, as a name that `::` qualifies
-  with a package or a class scope is. Within a concatenation, a
+  with a class scope is. A name qualified with a package is the parameter
+  or the function of that package (§26.3). Within a concatenation, a
   replication or the select after them, which the typing layer reads for
   elaboration (#519), the name is refused in that layer's words: `u.W` and
   `g.G` as a variable a constant expression may not read, `top.P0` as a

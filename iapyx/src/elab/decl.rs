@@ -110,14 +110,6 @@ impl Elaborator<'_> {
         let Some(header) = module.header() else {
             return;
         };
-        for import in header.imports() {
-            let loc = self.loc(import.syntax());
-            self.unsupported(
-                Section::Packages,
-                loc,
-                "a package import in a module header",
-            );
-        }
         let Some(list) = header.ports() else {
             return;
         };
@@ -1281,10 +1273,21 @@ impl Elaborator<'_> {
         loc: Loc,
     ) -> Option<TypeId> {
         let path = named.child_node(PATH_EXPR)?;
-        let name = super::expr::simple_name(&path)?;
         let at = self.loc(&path);
-        let ty = match self.visible_declaration(ctx, name, at).0? {
-            LexicalDeclaration::Object(id) => {
+        let packaged = self
+            .is_package_type(ctx, named)
+            .then(|| self.package_type(ctx, &path, at));
+        let name = match packaged {
+            Some(_) => "",
+            None => super::expr::simple_name(&path)?,
+        };
+        let visible = match packaged {
+            Some(_) => None,
+            None => Some(self.visible_declaration(ctx, name, at).0?),
+        };
+        let ty = match visible {
+            None => packaged?,
+            Some(LexicalDeclaration::Object(id)) => {
                 let object = self.design().object(id);
                 match &object.kind {
                     ObjKind::Param {
@@ -1301,9 +1304,9 @@ impl Elaborator<'_> {
                     _ => return None,
                 }
             }
-            LexicalDeclaration::NonValue(super::NonValueName::Typedef {
+            Some(LexicalDeclaration::NonValue(super::NonValueName::Typedef {
                 read: Some(binding),
-            }) => self.typedef_type(name, binding, at),
+            })) => self.typedef_type(name, binding, at),
             _ => return None,
         };
         if signing.is_some() {
@@ -1337,6 +1340,31 @@ impl Elaborator<'_> {
             Err(()) => Type::ERROR,
         };
         Some(self.builder.add_type(array))
+    }
+
+    /// The type a typedef of a package names (IEEE 1800-2017 §26.3).
+    fn package_type(&mut self, ctx: Ctx, path: &SyntaxNode, at: Loc) -> TypeId {
+        let mut constants = RangeConstants {
+            elaborator: self,
+            ctx,
+            at,
+            site: ConstantSite::Range,
+            defining: None,
+        };
+        let name = path.child_text(PATH_NAME).unwrap_or_default();
+        let ty = match constants.lookup_at(name, path) {
+            Some(Value::Type(ty)) => ty,
+            Some(Value::Error) | None => Type::ERROR,
+            Some(_) => {
+                let message = format!(
+                    "`{}` is a value parameter and does not name a type",
+                    path.text()
+                );
+                self.error(Code::Parameter, at, message);
+                Type::ERROR
+            }
+        };
+        self.builder.add_type(ty)
     }
 
     /// The view with the unpacked dimensions a name of the declaration
@@ -1399,7 +1427,8 @@ impl Elaborator<'_> {
                                 .is_some();
                             scan.complex = scan.complex || unread || named;
                             let one_name = node.child_node(PATH_EXPR).is_some_and(|path| {
-                                path.child_nodes(PATH_NAME).count() == 1
+                                let scoped = super::plan::qualified(&path).is_some();
+                                path.child_nodes(PATH_NAME).count() == 1 + usize::from(scoped)
                                     && path.child_nodes(SELECT).next().is_none()
                             });
                             if one_name {
@@ -1942,6 +1971,11 @@ impl Elaborator<'_> {
         name: &str,
         at: Loc,
     ) -> Option<super::plan::Declaration> {
+        // The plan reads an import, which can hide a declaration around the
+        // scope that writes it.
+        if self.imported(ctx, name, at).is_some() {
+            return None;
+        }
         let (visible, later) = self.visible_declaration(ctx, name, at);
         let later = later
             .filter(|&id| self.reads_later_parameter(ctx, id))

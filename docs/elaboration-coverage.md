@@ -64,7 +64,7 @@ table, under a heading that names the row: `What is not elaborated` and
 | User-defined primitives | IEEE 1364-2005 clause 8; IEEE 1800 clause 29 | partial |
 | Specify blocks, specparams, paths and timing checks | IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5, clause 30, clause 31 | partial |
 | `timescale`, `timeunit` and `timeprecision` | IEEE 1364-2005 clause 19; IEEE 1800 §3.14.2 | done |
-| Packages and imports | IEEE 1800 clause 26 | not started |
+| Packages and imports | IEEE 1800 clause 26 | partial |
 | Interfaces and modports | IEEE 1800 clause 25 | partial |
 | Program blocks | IEEE 1800 clause 24 | partial |
 | Classes | IEEE 1800 clause 8 | not started |
@@ -128,7 +128,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - where the typing evaluator reads it, in a concatenation, in an argument and in a select index, the words are that layer's, `` `u` is not a name this scope knows ``, an open difference in words;
 - inside a constant function, in its body or in a default of a call, a genvar is refused as one, `` `gi` names a genvar outside its generate loop and cannot be used as a value ``, and an argument a default names before its declaration as a read before it, `` `b` is used before its declaration `` (§6.5); an instance, a generate block and an event keep the words of the layer there.
 - Icarus Verilog 13.0 and Verilator 5.054 reject a type parameter, an instance and a generate block each read as a parameter (measured on 2026-12-22).
-- A hierarchical name stays an error of the design at the name, reported by elaboration and, where the typing evaluator reaches it, by it with the same words, and a name a package qualifies stays a construct not read yet (the row of the parameters says where).
+- A hierarchical name stays an error of the design at the name, reported by elaboration and, where the typing evaluator reaches it, by it with the same words, and a name a package qualifies is the parameter, the type or the function of the package (see [Packages and imports](#packages-and-imports)).
 - The typing layer's evaluator reads selects of named constants (§11.5.1).
 - A concatenation, a replication and the select after them are read by the typing layer's evaluator wherever elaboration reads a constant, in a parameter initializer, a range bound, a generate condition, an instance override, a defparam value and a probe, so both layers give the family one value (IEEE 1800 §11.4.12, §11.5.1).
 - A number, string or unbased literal is read by the same evaluator in each of those places: an unsized decimal is 32 signed bits whatever its value (IEEE 1364-2005 §5.4.1, Table 5-22), a based number is as wide as it is written (IEEE 1800 §5.7.1), an unbased literal fills the width of its context (§5.7.1), a string literal is the packed constant of its characters or the string it writes where a string is read (§5.9, §6.16), and a time literal is a real in the unit of the scale of time of its module, rounded to its precision (§5.8).
@@ -407,7 +407,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - The index of a generate loop is an implicit localparam in each iteration (§27.4). A [typedef of the same name](elaboration-coverage/disagreements/178-a-typedef-and-the-implicit-generate-index.md) in that scope is a duplicate declaration.
 - A use before the typedef is an error at the type name (IEEE 1800-2017 §6.18). This includes declarations in functions, parameter types and initializers, overrides, casts, assignment pattern keys, and [`$bits` in expressions and ranges](elaboration-coverage/disagreements/178-a-typedef-named-by-a-data-query-before-its-declaration.md).
 - A generate block's typedef hides an outer type of the same name throughout the block. Elaboration follows Verilator in rejecting an early reference, including one in the inner typedef itself. [Icarus Verilog uses the outer type](elaboration-coverage/disagreements/178-a-typedef-hidden-by-a-later-typedef.md).
-- Not read, and reported where it is written: a forward typedef; a typedef of a dynamic array, a queue or an associative array, `typedef int q_t [$];`; a typedef of a `struct`, a `union`, an `enum`, a class or `chandle`; a typedef of a type named through a scope, `typedef p::t [1:0] two_t;`; a packed array of a signed type, `typedef logic signed [3:0] s_t; s_t [1:0] x;` and a range after an `int`, an unsigned array of signed elements that both references read and the design, which holds one signing for a value, does not, in a typedef, a declaration, a parameter and the value of a type parameter; and a typedef of the compilation unit, of a package, of a block, and of a task or a function whose body is lowered.
+- Not read, and reported where it is written: a forward typedef; a typedef of a dynamic array, a queue or an associative array, `typedef int q_t [$];`; a typedef of a `struct`, a `union`, an `enum`, a class or `chandle`; a packed array of a signed type, `typedef logic signed [3:0] s_t; s_t [1:0] x;` and a range after an `int`, an unsigned array of signed elements that both references read and the design, which holds one signing for a value, does not, in a typedef, a declaration, a parameter and the value of a type parameter; and a typedef of the compilation unit, of a block, and of a task or a function whose body is lowered.
 
 **Tests**
 
@@ -935,7 +935,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - The typing evaluator reports the same words where elaboration reads through it, in a concatenation, in a method of a string and in an argument of a constant function, in a taken arm and in an untaken one, for a receiver it reads through a module instance, upward or into a generate block and for a call through a hierarchy, and it never names its `error` placeholder as the receiver of a member select.
 - A parameter read by its simple name from an enclosing scope, and a defparam that names its target through the hierarchy, are unchanged.
 - For a simple string parameter, `len`, `getc`, `tolower`, `toupper`, `compare`, `icompare` and `substr` are read in a constant expression through the typing evaluator: `S.len()` and `S.len` give its byte count as a signed 32-bit `int` (IEEE 1800-2017 §6.16.1 and Annex A.8.2), a method that needs an argument is an error without its parentheses, and a method of a string called on a value that is not a string is an error (§6.16).
-- Package and class qualification, other member selections and other method calls in parameter initializers remain open.
+- Class qualification, other member selections and other method calls in parameter initializers remain open.
 
 **Tests**
 
@@ -1044,7 +1044,7 @@ table, under a heading that names the row: `What is not elaborated` and
 
 - A hierarchical name in the connection of an instance array or of a gate array, as the actual of a `ref` port, as the array of a `foreach` and in a specify block, each reported under the section of the construct; a call through a hierarchy as the actual of an instance array, `and g[1:0] (y, top.f(a), a);`, is reported once at the name, where the connection was reported as not elaborated as well, and both references read it.
 - A member of a structure, a class or an interface, and a method of a string, an array or an event, `s.f`.
-- A name through what is not elaborated: a package or a class scope, a port of an interface, a modport, an instance of a module nothing defines, and a block of a task or a function no call reaches.
+- A name through what is not elaborated: a variable, a net or a task of a package, a class scope, a port of an interface, a modport, an instance of a module nothing defines, and a block of a task or a function no call reaches.
 - Elaborated: a clocking block is a segment of a path, as an instance and a block are (IEEE 1800 clause 14; §23.6): `@(u.cb)`, `u[0].cb.q <= 7;`, `g.cb.q` and `top.cb.a` name the block, and its signal, of the instance, the element of an instance array or the generate block the path leads to, by the search every hierarchical name goes through. A block named outside an event control and on the left of nothing is no value, `` `u.cb` names a clocking block and cannot be used as a value ``; a name after a signal of one is no member, and a `disable` of a block is refused, as of an instance; each is an error at the name. The row of the clocking blocks gives the rest.
 - Elaborated: a hierarchical name in an expression, a target of an assignment, an event control, a trigger, a delay and a connection refers to the net, the variable, the constant or the event its path leads to, wherever the design declares it: down through instances, elements of an instance array, generate blocks, named blocks, tasks and functions, and up by the name of an enclosing module or instance, from `$root` or from another top-level module (IEEE 1364-2005 §12.5 to §12.7; IEEE 1800 §23.6 to §23.9).
 - A path that starts at `$root` is read as the target of each assignment, as the event of a trigger, in the clauses of a `for` header, as the callee of a call and as the target of a `disable`, as a path that starts with an identifier is, read as IEEE 1800 alone (IEEE 1800-2017 A.9.3 in the A.8.5 `variable_lvalue`, A.6.5 and A.6.8); Icarus Verilog 13.0 has no `$root`.
@@ -1808,13 +1808,37 @@ table, under a heading that names the row: `What is not elaborated` and
 
 ### Packages and imports
 
+- The parameters, the typedefs and the constant functions of a package are read by `pkg::name` and through an import, wherever a constant expression or a declaration reads one: a parameter, an override, a `defparam` value, a dimension, a generate construct, a port, an argument and the value of a type parameter. A process and a continuous assignment read a parameter of a package as its value; the design has no object for it. A parameter of a package is a localparam (IEEE 1800-2017 §6.20.4).
+- An import, explicit or wildcard, stands in a module header, in a module body, in a generate block, in a package or in the compilation unit, and supplies its names from there on (§26.3). A scope is searched for its own declarations, then its explicit imports, then its wildcard imports, then the scope around it. A package exports what it imports by `export p::x`, `export p::*` and `export *::*` (§26.6), the last two the names it uses alone.
+- A constant function of a package reads the names of its package and never those of the caller, and an error in its body is reported in the file of the package.
+- Errors of the design, each where it stands: a package nothing declares or declared after the use, a name the package does not declare or export, a name two wildcard imports supply, an explicit import of a name the scope declares or imports from elsewhere, a declaration of a name after a use of it imported it, an export of a name the package does not import, and a write to a parameter of a package.
+- The references disagree on eight of these. See [the comparison](elaboration-coverage/disagreements/178-packages.md).
+
 **What is not elaborated**
 
-- `package`, `import` and `export`.
+- The variables, the nets, the events and the tasks of a package, and every other item that is no parameter, typedef or function: reported where the package declares one and where a name of one is used.
+- A call, as the design runs, of a function of a package.
+- A typedef of a `struct`, a `union` or an `enum` of a package, and the names of the `enum`.
+- In a process, an array parameter of a package, and a select of a parameter of a package by an index that is not constant.
+- An `import` in a block, in a task or in a function.
+- The parameters and the typedefs of the compilation unit, `$unit`.
+- A declaration after a use that imported its name, when the use stands in a process, a subroutine, an instance or a nested generate block: it is not reported, and the declaration is the one read.
 
 **Tests**
 
 - `tests/elaboration_coverage.rs::packages`
+- `tests/elaboration.rs::a_package_publishes_what_it_exports_of_what_it_imports`
+- `tests/elaboration.rs::an_import_supplies_its_names_from_where_it_stands`
+- `tests/elaboration.rs::a_parameter_of_a_package_is_a_constant_of_a_process`
+- `tests/elaboration.rs::what_of_a_package_is_not_elaborated_is_reported`
+- `tests/elaboration.rs::an_error_of_a_function_of_a_package_is_in_the_file_of_the_package`
+- `tests/name_resolution.rs::a_parameter_of_a_package_controls_a_generate_construct`
+- `tests/elaboration_differential/packages.rs::a_parameter_of_a_package_is_read_by_its_name_and_by_an_import`
+- `tests/elaboration_differential/packages.rs::a_typedef_of_a_package_is_a_type_by_its_name_and_by_an_import`
+- `tests/elaboration_differential/packages.rs::a_constant_function_of_a_package_reads_the_names_of_its_package`
+- `tests/elaboration_differential/packages.rs::an_import_is_searched_after_the_scope_and_before_what_is_around_it`
+- `tests/elaboration_differential/packages.rs::what_a_package_does_not_supply_is_refused_where_it_is_named`
+- `tests/elaboration_differential/packages.rs::what_the_references_disagree_on_in_a_package_follows_the_standard`
 
 ### Interfaces and modports
 
@@ -2095,7 +2119,7 @@ table, under a heading that names the row: `What is not elaborated` and
 
 ## Totals
 
-43 rows: 11 done, 22 partial, 10 not started.
+43 rows: 11 done, 23 partial, 9 not started.
 
 ## How the table is kept true
 

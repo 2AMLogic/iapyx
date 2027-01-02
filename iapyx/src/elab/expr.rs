@@ -11,6 +11,7 @@ use iapyx_syntax::{SyntaxNode, SyntaxToken};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use super::hierarchical::{Braces, Check, HierarchicalNames, Retype, Typed};
+use super::packages::PackageName;
 use super::subroutine::CallSite;
 use super::{plan, Ctx, Elaborator, ImplicitNets};
 use crate::design::{
@@ -744,6 +745,9 @@ impl Elaborator<'_> {
     fn path(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
         let path = ast::PathExpr::from_syntax(node.clone());
         let loc = self.loc(node);
+        if let Some(expr) = self.package_constant(ctx, node, loc) {
+            return expr;
+        }
         let segments: Vec<String> = path.segments().collect();
         if segments.len() > 1 {
             return self.dotted_name(ctx, node, loc);
@@ -1163,6 +1167,16 @@ impl Elaborator<'_> {
             );
             return self.unread_expr(loc);
         }
+        if let Some(PackageName::Subroutine | PackageName::Unread) =
+            self.package_name(ctx, callee.syntax())
+        {
+            self.unsupported(
+                Section::TasksFunctions,
+                loc,
+                &format!("a call of `{name}`, declared in a package, as the design runs"),
+            );
+            return self.unread_expr(loc);
+        }
         if callee.segments().nth(1).is_some() || name == "$root" {
             return self.call_through_hierarchy(ctx, callee.syntax(), call, loc, site);
         }
@@ -1228,6 +1242,9 @@ impl Elaborator<'_> {
             return false;
         };
         let node = path.syntax();
+        if self.names_package_type(ctx, node) {
+            return true;
+        }
         if path.is_system() || node.child_nodes(PATH_NAME).count() != 1 {
             return false;
         }
