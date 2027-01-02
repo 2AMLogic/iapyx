@@ -114,40 +114,52 @@ impl End {
         self.site().code()
     }
 
-    /// What the object is, when it is not what the signal can be.
-    fn refuses(
+    /// An unread binding can leave a terminal's coverage unknown. In that
+    /// case skip the terminal without a second diagnostic at its use.
+    fn check(
         self,
         design: &Design,
         object: ObjectId,
         select: Option<Dim>,
-    ) -> Option<&'static str> {
+    ) -> Result<(), Option<&'static str>> {
         let found = design.object(object);
         match found.kind {
-            ObjKind::Param { local: false, .. } => return Some("a parameter"),
-            ObjKind::Param { local: true, .. } => return Some("a localparam"),
-            ObjKind::Specparam { .. } => return Some("a specparam"),
-            ObjKind::Event => return Some("a named event"),
-            _ if self == End::Delayed => return None,
+            ObjKind::Param { local: false, .. } => return Err(Some("a parameter")),
+            ObjKind::Param { local: true, .. } => return Err(Some("a localparam")),
+            ObjKind::Specparam { .. } => return Err(Some("a specparam")),
+            ObjKind::Event => return Err(Some("a named event")),
+            _ if self == End::Delayed => return Ok(()),
             _ => {}
         }
         // The storage summary can be Ref even for an output, or Inout
         // because the inputs and outputs cover disjoint bits.
-        if design.port_covers(object, select, |direction| match self {
+        let coverage = design.port_coverage(object, select);
+        if coverage.covers(|direction| match self {
             End::Source => matches!(direction, Direction::Input | Direction::Inout),
             End::Destination | End::Styled => direction.is_driven(),
             End::Event | End::Delayed => direction != Direction::Ref,
         }) {
-            return (self == End::Source && found.kind.is_variable()).then_some("a variable");
+            if self == End::Source && found.kind.is_variable() {
+                return Err(Some("a variable"));
+            }
+            return Ok(());
         }
-        if design.port_covers(object, select, |d| d == Direction::Output) {
-            Some("an output port")
-        } else if design.port_covers(object, select, |d| d == Direction::Input) {
-            Some("an input port")
-        } else if design.port_covers(object, select, |d| d == Direction::Ref) {
-            Some("a ref port")
+        // A valid binding still establishes a wrong direction even if
+        // another alias was rejected. Only missing coverage is uncertain.
+        let wrong = if coverage.covers(|d| d == Direction::Output) {
+            "an output port"
+        } else if coverage.covers(|d| d == Direction::Input) {
+            "an input port"
+        } else if coverage.covers(|d| d == Direction::Ref) {
+            "a ref port"
+        } else if coverage.failed {
+            return Err(None);
+        } else if found.port.is_some() {
+            "not fully connected to ports of the required direction"
         } else {
-            Some("no port of the module")
-        }
+            "no port of the module"
+        };
+        Err(Some(wrong))
     }
 }
 
@@ -699,8 +711,8 @@ impl Elaborator<'_> {
     }
 
     /// The bits of an object that can be the signal, or what the object is
-    /// instead, as a diagnostic says it: `None` for a type that was not read,
-    /// which is reported where it is declared.
+    /// instead, as a diagnostic says it. A failed binding or type has
+    /// already been reported at the port or declaration.
     pub(super) fn signal_width(
         &self,
         object: ObjectId,
@@ -710,9 +722,8 @@ impl Elaborator<'_> {
     ) -> Result<u64, Option<String>> {
         let found = self.design().object(object);
         let ty = self.design().r#type(found.ty);
-        if let Some(wrong) = end.refuses(self.design(), object, select) {
-            return Err(Some(format!("{}: `{name}` is {wrong}", end.rule())));
-        }
+        end.check(self.design(), object, select)
+            .map_err(|wrong| wrong.map(|wrong| format!("{}: `{name}` is {wrong}", end.rule())))?;
         if ty.is_error() {
             return Err(None);
         }

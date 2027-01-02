@@ -1632,10 +1632,9 @@ impl Annotator<'_> {
         // an object whose storage summary covers several different ports.
         let direction = if port_only && external.is_none() {
             let range = select.map(|(left, right)| Dim::new(left, right));
-            let input = self.design.port_covers(object, range, |d| {
-                matches!(d, Direction::Input | Direction::Inout)
-            });
-            let output = self.design.port_covers(object, range, Direction::is_driven);
+            let coverage = self.design.port_coverage(object, range);
+            let input = coverage.covers(|d| matches!(d, Direction::Input | Direction::Inout));
+            let output = coverage.covers(Direction::is_driven);
             match (input, output) {
                 (true, true) => Some(Direction::Inout),
                 (true, false) => Some(Direction::Input),

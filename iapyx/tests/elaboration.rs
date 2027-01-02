@@ -25035,6 +25035,68 @@ fn explicit_ansi_port_with_an_empty_ref_has_no_storage_to_alias() {
 }
 
 #[test]
+fn non_ansi_port_references_can_repeat_without_redeclaring_the_object() {
+    for direction in ["input", "inout"] {
+        let source = format!(
+            "module leaf(a, a); {direction} a; endmodule\n\
+             module top; wire p, q; leaf u(p, q), v(.a(p)); endmodule"
+        );
+        for found in [plain(&source), systemverilog(&source)] {
+            assert!(found.diagnostics.is_empty(), "{}", found.render());
+            assert!(found.design.is_complete());
+            assert_eq!(
+                connections(&found, "top.u"),
+                [Some("p".into()), Some("q".into())]
+            );
+            assert_eq!(connections(&found, "top.v"), [Some("p".into()), None]);
+            for path in ["top.u", "top.v"] {
+                let id = instance(&found, path);
+                assert_eq!(
+                    found.design.objects_of(id),
+                    &[object(&found, &format!("{path}.a"))]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn non_ansi_port_references_connect_by_position_under_a_wildcard() {
+    let found = systemverilog(concat!(
+        "module leaf(a, y, \\a ); input a; output y; endmodule\n",
+        "module top; wire a, p, y; leaf u(.*), v(.a, .y), w(.a(p), .*), z(.*, .a()); endmodule",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let a = Some("a".to_owned());
+    let y = Some("y".to_owned());
+    assert_eq!(
+        connections(&found, "top.u"),
+        [a.clone(), y.clone(), a.clone()]
+    );
+    assert_eq!(connections(&found, "top.v"), [a.clone(), y.clone(), None]);
+    assert_eq!(
+        connections(&found, "top.w"),
+        [Some("p".into()), y.clone(), a.clone()]
+    );
+    assert_eq!(connections(&found, "top.z"), [None, y, a]);
+}
+
+#[test]
+fn non_ansi_port_definitions_still_require_distinct_names() {
+    for (header, inputs) in [
+        (".A(a), .A(b)", "a, b"),
+        (".A(a), A", "a, A"),
+        ("A, .A(A)", "A"),
+        (".A(A), .A(A)", "A"),
+    ] {
+        let source = format!("module leaf({header}); input {inputs}; endmodule");
+        let found = systemverilog(&source);
+        assert_eq!(found.diagnostics.len(), 1, "{header}: {}", found.render());
+        assert_eq!(found.diagnostics[0].code, Code::Duplicate, "{header}");
+    }
+}
+
+#[test]
 fn explicit_ansi_ports_require_distinct_external_names() {
     for header in [
         "input .A(s), output .A(t)",
@@ -25063,6 +25125,62 @@ fn explicit_ansi_ports_require_distinct_external_names() {
             );
         }
     }
+}
+
+#[test]
+fn failed_header_ports_do_not_report_their_members_as_missing_from_specify_paths() {
+    for (header, declarations, path, message) in [
+        (
+            "a, e",
+            "wire a; output e;",
+            "a => e",
+            "has no input, output or inout declaration",
+        ),
+        (
+            ".p({a,e})",
+            "input a; output e;",
+            "a => e",
+            "different directions",
+        ),
+        (
+            "a[5], e",
+            "input [1:0] a; output e;",
+            "a[0] => e",
+            "out of range",
+        ),
+        (
+            "a[5], a[1], e",
+            "input [1:0] a; output e;",
+            "a[0] => e",
+            "out of range",
+        ),
+    ] {
+        let source = format!(
+            "module m({header}); {declarations} specify ({path}) = 1; endspecify endmodule"
+        );
+        for found in [plain(&source), systemverilog(&source)] {
+            let [diagnostic] = found.diagnostics.as_slice() else {
+                panic!("{source}: {}", found.render());
+            };
+            assert!(diagnostic.message.contains(message), "{}", found.render());
+            assert!(paths(&found, "m").is_empty());
+        }
+    }
+}
+
+#[test]
+fn failed_header_ports_leave_other_specify_terminals_checkable() {
+    let found = plain(concat!(
+        "module m(a[5], a[1], b[1], y); input [1:0] a, b; output y; wire w;\n",
+        "  specify (a[1] => y) = 1; (a[0] => y) = 2;\n",
+        "    (b[0] => y) = 3; (w => y) = 4; endspecify endmodule",
+    ));
+    assert_eq!(paths(&found, "m"), ["(a[1] => y) = (1)"]);
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 3, "{}", found.render());
+    assert!(has(&errors, "out of range"));
+    assert!(has(&errors, "`b` is not fully connected"));
+    assert!(has(&errors, "`w` is no port of the module"));
 }
 
 #[test]

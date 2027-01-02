@@ -828,9 +828,12 @@ impl Elaborator<'_> {
                 None if port.default => port.loc,
                 None => continue,
             };
+            let Some(parts) = self.design().port_parts(instance, slot) else {
+                continue;
+            };
             inserted.clear();
             let mut conflict = None;
-            for (id, selected) in self.design().port_parts(instance, slot) {
+            for (id, selected) in parts {
                 let object = self.design().object(id);
                 if !object.kind.is_variable() && object.kind != ObjKind::Net(NetType::Uwire) {
                     continue;

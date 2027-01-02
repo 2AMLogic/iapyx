@@ -1127,7 +1127,7 @@ impl DeclarationReader<'_> {
         // the declaration before it.
         let ansi = nodes.iter().any(|node| node.kind() == PORT_DECL);
         let mut direction = Some(Direction::Inout);
-        for node in nodes {
+        for node in &nodes {
             match node.kind() {
                 PORT_DECL => {
                     let decl = ast::PortDecl::from_syntax(node.clone());
@@ -1149,10 +1149,10 @@ impl DeclarationReader<'_> {
                             members: Vec::new(),
                             direction,
                             default: false,
-                            loc: self.loc(&node),
+                            loc: self.loc(node),
                         };
                         // Every reference takes the direction of the port.
-                        let taken = match port_object(&node) {
+                        let taken = match port_object(node) {
                             PortObject::Concatenation(concat) => concat
                                 .children()
                                 .filter_map(|operand| selected_path(&operand))
@@ -1162,8 +1162,7 @@ impl DeclarationReader<'_> {
                                 .collect(),
                             _ => HashMap::new(),
                         };
-                        if let Some(expression) =
-                            self.explicit_port_object(&node, &mut port, &taken)
+                        if let Some(expression) = self.explicit_port_object(node, &mut port, &taken)
                         {
                             written.push((ports.len(), expression));
                         }
@@ -1200,14 +1199,14 @@ impl DeclarationReader<'_> {
                     // header of names; here each is reported where it
                     // stands and the design is incomplete.
                     let path = node.child_node(PATH_EXPR);
-                    let at = self.loc(&node);
+                    let at = self.loc(node);
                     let mut name = path
                         .as_ref()
                         .and_then(|path| path.child_text(PATH_NAME))
                         .unwrap_or_default()
                         .to_owned();
                     let mut direction = direction;
-                    match header_port(&node) {
+                    match header_port(node) {
                         HeaderPort::Name | HeaderPort::Empty => {}
                         HeaderPort::Select => self.unsupported(
                             Section::Ports,
@@ -1251,7 +1250,7 @@ impl DeclarationReader<'_> {
                     // the one the body declares as `internal`. A select or
                     // a concatenation in the parentheses is read as it is
                     // in a port that is a plain name.
-                    let loc = self.loc(&node);
+                    let loc = self.loc(node);
                     let name = node.child_text(NAME).unwrap_or_default().to_owned();
                     let mut port = Port {
                         name,
@@ -1262,7 +1261,7 @@ impl DeclarationReader<'_> {
                         loc,
                     };
                     if let Some(expression) =
-                        self.explicit_port_object(&node, &mut port, &directions)
+                        self.explicit_port_object(node, &mut port, &directions)
                     {
                         written.push((ports.len(), expression));
                     }
@@ -1275,8 +1274,8 @@ impl DeclarationReader<'_> {
                     // position, as Icarus Verilog reads it. `{b, c}` is one
                     // port for the concatenation of its references, without
                     // a name: an instance connects it by position alone.
-                    let at = self.loc(&node);
-                    match (selected_path(&node), node.child_node(CONCAT)) {
+                    let at = self.loc(node);
+                    match (selected_path(node), node.child_node(CONCAT)) {
                         (Some((name, path)), _) => {
                             let path_selects = path.child_nodes(SELECT).collect::<Vec<_>>();
                             if path_selects.is_empty() {
@@ -1336,18 +1335,26 @@ impl DeclarationReader<'_> {
                 _ => {}
             }
         }
-        // Named connections and .* address the external names, even when
-        // several different ports bind the same object. Unnamed slots
-        // are reached by position alone (IEEE 1800 §23.3.2).
+        // A non-ANSI list has one node per slot. Repeating a plain
+        // reference ties the slots to one object (§23.2.2.1, example 6).
+        // An explicit name or an ANSI declaration defines a new port.
         let mut external = HashMap::new();
-        for port in &mut ports {
+        for (slot, port) in ports.iter_mut().enumerate() {
             if !port.name.is_empty() {
-                let first = external
-                    .entry(identifier_key(&port.name))
-                    .or_insert(port.loc);
-                if *first != port.loc {
-                    self.diagnostics
-                        .push(duplicate_declaration(&port.name, port.loc, *first));
+                let implicit = !ansi && matches!(header_port(&nodes[slot]), HeaderPort::Name);
+                if let Some(&(first, was_implicit)) = external.get(identifier_key(&port.name)) {
+                    if !(implicit && was_implicit) {
+                        self.diagnostics
+                            .push(duplicate_declaration(&port.name, port.loc, first));
+                        // Keep the local binding and position for recovery.
+                        // Only the first definition is reachable by name.
+                        if port.object.is_none() && port.members.is_empty() {
+                            port.object = Some(port.name.clone());
+                        }
+                        port.name.clear();
+                    }
+                } else {
+                    external.insert(identifier_key(&port.name), (port.loc, implicit));
                 }
             }
             // Only a header of names takes directions from the body.

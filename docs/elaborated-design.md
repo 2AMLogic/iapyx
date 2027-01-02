@@ -214,6 +214,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `ref .E()` has no variable to alias, so elaboration reports it as
   unsupported and leaves the slot unconnected. A port of the header that
   nothing declares is reported.
+  A header of names can [repeat a reference](elaboration-coverage/disagreements/178-repeated-port-references.md).
+  In `module m(a, a)`, one declaration of `a` serves both positions
+  (IEEE 1800-2017 §23.2.2.1, example 6). A named connection reaches the
+  first position. A wildcard fills every remaining named position.
+  Declaring two ANSI ports or [defining two explicit ports](elaboration-coverage/disagreements/178-duplicate-explicit-port.md)
+  with the same name is an error.
   A port of a header of names may be written `.EXT(sig)`, which names the
   port apart from the object it binds (IEEE 1364-2005 §12.3.2): the
   definition's port is `EXT`, `Port::object_name` is `sig`, and the body
@@ -1224,6 +1230,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   indexed one has a positive width and a scalar takes no select (§11.5.1).
   A select outside the range of the port is an error too: it names no net
   connected to a port, where the same select in an expression reads `x`.
+  When a header [lists only part of a vector](elaboration-coverage/disagreements/178-partly-listed-path-terminal.md),
+  every bit the path uses must have a port of the required direction.
+  If a failed header binding leaves coverage uncertain, elaboration skips
+  the path without reporting a missing port. Other valid bindings still
+  establish the directions of the bits they cover.
   A parallel connection `=>` joins one source and one destination of the
   same number of bits, and a full connection `*>` joins lists of any
   (§30.4.5, §30.4.6). An edge-sensitive path gives its destination a data

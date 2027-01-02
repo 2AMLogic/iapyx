@@ -91,67 +91,92 @@ impl Design {
 
     /// Each whole object or selected range bound by the slot, including
     /// repeated references within a concatenation, in written order.
+    /// Keep a missing binding distinct from a range that covers no
+    /// part of a particular terminal.
     pub(crate) fn port_parts(
         &self,
         instance: InstanceId,
         slot: usize,
-    ) -> impl Iterator<Item = (ObjectId, PortSelect)> + '_ {
+    ) -> Option<impl Iterator<Item = (ObjectId, PortSelect)> + '_> {
         let mut parts = &[][..];
-        let single = match self.port_binding(instance, slot) {
-            Some(PortBinding::Whole(object)) => Some((object, PortSelect::Whole)),
-            Some(PortBinding::Expression(expr)) => match &self.expr(expr).kind {
+        let single = match self.port_binding(instance, slot)? {
+            PortBinding::Whole(object) => Some((object, PortSelect::Whole)),
+            PortBinding::Expression(expr) => match &self.expr(expr).kind {
                 ExprKind::Concat(members) => {
                     parts = members.as_ref();
                     None
                 }
                 _ => self.port_reference(expr),
             },
-            None => None,
         };
-        single
-            .into_iter()
-            .chain(parts.iter().filter_map(|&part| self.port_reference(part)))
+        Some(
+            single
+                .into_iter()
+                .chain(parts.iter().filter_map(|&part| self.port_reference(part))),
+        )
     }
 
-    /// Whether ports of the requested directions cover every index of a
-    /// terminal. Check the union of ranges, without enumerating vector bits.
-    pub(crate) fn port_covers(
-        &self,
-        object: ObjectId,
-        select: Option<Dim>,
-        accepts: impl Fn(Direction) -> bool,
-    ) -> bool {
+    /// Collect the bindings once for all directions a terminal may need.
+    /// A failed slot has no usable range, even if its object was declared.
+    pub(crate) fn port_coverage(&self, object: ObjectId, select: Option<Dim>) -> PortCoverage {
         let declared = self.object(object);
-        if declared.port.is_none() {
-            return false;
-        }
         let instance = self.scope(declared.scope).instance;
         let ports = &self.def(self.instance(instance).def).ports;
         let key = identifier_key(&declared.name);
-        let mut spans = Vec::new();
+        let wanted = select
+            .or_else(|| self.r#type(declared.ty).select_range())
+            .map_or((0, 0), |range| range.range().into_inner());
+        let mut coverage = PortCoverage {
+            wanted,
+            spans: Vec::new(),
+            failed: false,
+        };
+        if self.instance(instance).scope != Some(declared.scope) {
+            return coverage;
+        }
         for (slot, port) in ports.iter().enumerate() {
-            if !port.direction.is_some_and(&accepts)
-                || !port.objects().any(|name| identifier_key(name) == key)
-            {
+            if !port.objects().any(|name| identifier_key(name) == key) {
                 continue;
             }
-            for (id, selected) in self.port_parts(instance, slot) {
+            // In particular, a mixed-direction concatenation has no
+            // direction for the slot as a whole (§23.2.2.1, example 7).
+            let Some((direction, parts)) = port.direction.zip(self.port_parts(instance, slot))
+            else {
+                coverage.failed = true;
+                continue;
+            };
+            for (id, selected) in parts {
                 if id == object {
-                    let Some(range) = selected.bounds() else {
-                        return true;
-                    };
-                    spans.push(range.range().into_inner());
+                    let span = selected
+                        .bounds()
+                        .map_or(wanted, |range| range.range().into_inner());
+                    coverage.spans.push((span, direction));
                 }
             }
         }
-        let Some(wanted) = select.or_else(|| self.r#type(declared.ty).select_range()) else {
-            return false;
-        };
-        let (mut next, last) = wanted.range().into_inner();
-        spans.sort_unstable();
-        for (low, high) in spans {
+        coverage.spans.sort_unstable_by_key(|&(span, _)| span);
+        coverage
+    }
+}
+
+pub(crate) struct PortCoverage {
+    wanted: (i64, i64),
+    spans: Vec<((i64, i64), Direction)>,
+    /// A slot naming this object failed to bind in this instance.
+    pub(crate) failed: bool,
+}
+
+impl PortCoverage {
+    /// Do successfully bound ports of these directions cover every index?
+    /// Walk the union of their ranges without enumerating vector bits.
+    pub(crate) fn covers(&self, accepts: impl Fn(Direction) -> bool) -> bool {
+        let (mut next, last) = self.wanted;
+        for &((low, high), direction) in &self.spans {
             if low > next {
                 break;
+            }
+            if !accepts(direction) {
+                continue;
             }
             if high >= last {
                 return true;

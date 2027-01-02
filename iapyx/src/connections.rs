@@ -156,11 +156,10 @@ pub(crate) fn match_connections(
     let wildcard = wildcard.map(|index| {
         let mut implicit = Vec::new();
         for (port, name) in ports.iter().enumerate() {
-            // Recover a duplicate header name at its first slot, just as
-            // an explicit named connection does.
-            if name.is_some_and(|name| {
-                positions.get(name) == Some(&port) && !seen_names.contains(name)
-            }) {
+            // A name reaches its first slot. A wildcard connects every
+            // remaining named slot, including repeated references in a
+            // non-ANSI list (§23.2.2.1, §23.3.2.4).
+            if name.is_some() && !by_port[port].is_some_and(|i| matched[i].connection.is_named()) {
                 implicit.push(port);
                 // A refused positional actual cannot displace an accepted .*.
                 if !matched[index].mixed || by_port[port].is_none() {
@@ -355,6 +354,21 @@ mod tests {
                 .collect();
             assert_eq!(repeated, expected, "{written}");
         }
+    }
+
+    #[test]
+    fn a_wildcard_fills_the_remaining_positions_of_a_repeated_port_name() {
+        let ports = [Some("a"), Some("y"), Some("a")];
+        for (written, by_port) in [
+            (".a(p)", [Some(0), None, None]),
+            (".*", [Some(0), Some(0), Some(0)]),
+            (".*, .a(p)", [Some(1), Some(0), Some(0)]),
+            (".a(), .*", [Some(0), Some(1), Some(1)]),
+        ] {
+            assert_eq!(matched(&ports, written).by_port, by_port, "{written}");
+        }
+        let twice = matched(&ports, ".a(p), .a(q)");
+        assert_eq!(twice.connections[1].refusal(), Some(Refusal::Twice));
     }
 
     #[test]
