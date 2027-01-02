@@ -970,6 +970,26 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// Reads `operand`, one of the operands of a constant expression that
+    /// nests past the depth limit, as constant on its own, and gives its
+    /// type. One that need not run is held to constant reads and is not
+    /// evaluated, as in an expression within the limit.
+    pub(crate) fn check_constant_operand(&mut self, operand: &SyntaxNode, runs: bool) -> DataType {
+        let met = self.diags.undetermined_met();
+        let read = self.query(|this| {
+            if runs {
+                this.eval(operand, SELF, true)
+            } else {
+                this.skipped_logical_operand(&SyntaxElement::Node(operand.clone()))
+            }
+        });
+        if self.diags.undetermined_met() != met {
+            self.check_parameter_reads(operand, None, true);
+            return DataType::Error;
+        }
+        read.ty
+    }
+
     /// Keep the expression's other properties for checks on assignment targets.
     pub(super) fn type_with_array_target(
         &mut self,
