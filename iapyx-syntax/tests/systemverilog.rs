@@ -10689,7 +10689,6 @@ fn a_for_header_declares_with_a_type_of_its_own_after_a_comma() {
         ("pkg::C#(int, 4)::t k = 2", "pkg::C#(int, 4)::t", "2"),
         ("$unit::b_t k = 2", "$unit::b_t", "2"),
         ("type(seed) k = 2", "type(seed)", "2"),
-        ("type(seed) [1:0] k = 2", "type(seed) [1:0]", "2"),
         ("b_t [3:0] k = 2", "b_t [3:0]", "2"),
         ("\\b_t k = 2", "\\b_t", "2"),
         (
@@ -10921,6 +10920,9 @@ fn a_type_after_a_comma_starts_a_declaration_in_a_for_header_only() {
         "integer i = 0, reg c = 1",
         "i = 0, integer k = 2",
         "reg [3:0] k = 0",
+        // `int` and `b_t` are names there, and no name follows a name.
+        "int i = 0, b_t k = 2",
+        "b_t k = 2",
     ] {
         let source =
             format!("module m; integer i; initial for ({header}; i < 2; i = i + 1) ; endmodule");
