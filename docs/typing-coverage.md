@@ -1195,6 +1195,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::dynamic_arrays_and_queues_have_values`
 - `tests/typing_sv.rs::constant_functions_read_and_write_elements_of_dynamic_arrays_and_queues`
 - `tests/typing_differential.rs::dynamic_arrays_and_queues_match_verilator_at_runtime`
+- `tests/typing_sv.rs::queue_bounds_apply_on_assignment`
+- `tests/typing_sv.rs::queue_bounds_inside_an_array_do_not_change_element_equivalence`
+- `tests/typing_differential.rs::queue_bounds_match_verilator_at_runtime`
 - `tests/typing_sv.rs::methods_write_a_queue_and_a_dynamic_array_in_a_constant_function`
 - `tests/typing_sv.rs::methods_that_write_an_array_report_what_is_not_read`
 - `tests/typing_sv.rs::methods_that_write_an_array_do_not_write_a_const_variable`
@@ -3047,9 +3050,10 @@ Measured on 2027-01-01 with `iverilog -g2012` and `vvp -n`, and with
 
 ### Equality of unpacked values
 
-IEEE 1800-2017 §11.2.2 lets the equality operators, `==`, `!=`, `===` and
-`!==`, compare two values of one unpacked type, and the operands shall be of equivalent types (§6.22.2), as
-Verilator 5.054 requires. Each pair of elements or members compares under
+IEEE 1800-2017 §11.2.2 lets the equality operators `==`, `!=`, `===` and
+`!==` compare unpacked values of equivalent types (§6.22.2). Queue bounds
+do not affect equivalence, even when the queues are array elements.
+Each pair of elements or members compares under
 `==`, and the results combine as `&&` combines them: a pair that differs
 gives `0`, and otherwise a pair that is ambiguous gives `x`, so an `x` or a
 `z` bit in either operand is not equal to itself. A fixed dimension
@@ -3072,14 +3076,15 @@ and wildcard operators take no unpacked operand.
 | `L === Z` and `L !== Z`, `Z[2] = '{1'b0, 1'b0}` | the same as the arrays | `1` and `0`: it reads `x` as 0 | `0` and `1` |
 | `D < F` | the same | `%Error: Operator LTS expects a numeric LHS operand, but it has data type 'int$[0:1]'` | an error: `` `<` needs integral or real operands `` |
 | `int d[] = '{1, 2}`, `e[] = '{1, 2}`, `f[] = '{1}`, `q[$] = '{1, 2}`, `r[$] = '{1, 2}` and `a[string]`, `b[string]` each holding `k` in an initial block: `d == e`, `d == f`, `q == r`, `a == b`, and `a == b` after `b["j"] = 2` | not measured: it stops on the dynamic array declarations, `error: Type names are not valid expressions here.` | `1`, `0`, `1`, `1`, `0` | the same |
-| `d == D`, `d == q`, `L == bit G[2]`, `D == byte G[2]`, `D == 5`, `D == S`, `int q[$:3] == r[$:5]` | not measured: it stops on the declarations, as in the rows above | `Comparison requires matching data types` for each but the last; for the last the C++ build fails, no `operator==` for `VlQueue<unsigned int, 4>` and `VlQueue<unsigned int, 6>` | an error at the comparison for each |
+| `d == D`, `d == q`, `L == bit G[2]`, `D == byte G[2]`, `D == 5`, `D == S` | it stops on the declarations, as in the rows above | `Comparison requires matching data types` | an error at the comparison for each |
+| `q == r` for `int q[$:3]` and `int r[$:5]` both holding `'{1, 2}`, also for `[$:1]` and `[$]` alone or inside `[2]` | the compiler aborts on queue equality and rejects a queue as an array element | the C++ build fails for all three comparisons because it has no matching `operator==` | `1` for equal contents under both `==` and `===` (§6.22.2, §11.2.2). Queues of different lengths differ. |
 | `$typename(D == F)`, `$typename(l == l)` of two `logic` arrays | not measured | `bit`, `logic` | `bit`, `logic` |
 
-Verilator 5.054 reads the form with the rules of a two-state simulator, and
-this crate follows it on the values and on the types it requires; where it
-holds `x`, the standard's rule decides here. The case equality is read on
-unpacked values, their string and real parts comparing as under `==`. The rows
-of `===` and `!==` were measured on 2026-12-28.
+Verilator 5.054 reads the form with the rules of a two-state simulator.
+This crate follows the four-state rules above for `x` and `z`. Case equality
+compares string and real parts of unpacked values as under `==`. The rows
+of `===` and `!==` were measured on 2026-12-28. The comparisons across
+queue bounds were checked on 2027-01-02.
 
 The regressions are
 `tests/typing_sv.rs::equality_of_unpacked_values_compares_each_part`,
@@ -3750,6 +3755,31 @@ bound, whichever bounds it declares, as a matching type takes an assignment
 (`tests/typing_sv.rs::a_constant_function_reads_an_element_of_an_array`).
 That copy is not in the differential test, which passes an array to a port
 of its own bounds and compares the element read alone.
+
+### Queues with different bounds
+
+A queue's bound limits writes (§7.10.5). Two queue dimensions match and
+are equivalent regardless of the bound (§6.22.1(f), §6.22.2(a) and (e)).
+For `int a[2][$:1]` and `int b[2][$]` with `b[0]` holding `'{1, 2, 3}`,
+`a = b` keeps `'{1, 2}` in `a[0]`. So does passing `b` to an
+`input int x[2][$:1]`. Copying back to an unbounded queue leaves room for
+a third element. The conditional `c ? a : b` preserves all three elements
+when it selects `b`. Only a bounded destination drops the third.
+
+Measured on 2027-01-02 with `iverilog -g2012` and
+`verilator --binary -Wno-fatal`. Icarus Verilog 13.0 rejects queues as
+array elements. Verilator 5.054 agrees on the fixed arrays above at run
+time and warns on overflow. It differs in two cases, in addition to
+[queue equality](#equality-of-unpacked-values).
+
+- With `int b[2][]`, Verilator accepts `a = b`. This crate rejects it.
+  Only the outer dimension can change array kind on assignment (§7.6).
+  A dynamic array and a queue are different kinds (§6.22.2(e)).
+  Both tools reject `byte b[2][$]` because the element widths differ.
+- With `[$]` or `[int]` in place of `[2]` on both sides, Verilator's C++
+  build fails for lack of a matching `operator=`. The queue elements
+  remain equivalent (§6.22.2(e), §7.6), so this crate keeps the first two
+  elements in each bounded queue (§7.10.5).
 
 ### Unknown bits assigned to an array of two-state packed structs
 
