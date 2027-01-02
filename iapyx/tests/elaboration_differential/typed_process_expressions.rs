@@ -140,7 +140,12 @@ fn assert_verdicts(work: &Scratch, tag: &str, source: &str, recorded: Verdicts, 
 /// of its own, as `v` is declared for it here.
 const POSITIONS: &[(&str, &str, Code, [Verdicts; 2])] = &[
     // (name, item, code, [the `real` operand, the empty braces])
-    ("if", "initial if (E) x = 1;", Code::Assignment, [BOTH_REFUSE; 2]),
+    (
+        "if",
+        "initial if (E) x = 1;",
+        Code::Assignment,
+        [BOTH_REFUSE; 2],
+    ),
     (
         "while",
         "initial while (E) x = 1;",
@@ -183,7 +188,12 @@ const POSITIONS: &[(&str, &str, Code, [Verdicts; 2])] = &[
         Code::Assignment,
         [BOTH_REFUSE; 2],
     ),
-    ("delay", "initial #(E) x = 1;", Code::Assignment, [BOTH_REFUSE; 2]),
+    (
+        "delay",
+        "initial #(E) x = 1;",
+        Code::Assignment,
+        [BOTH_REFUSE; 2],
+    ),
     (
         "event control",
         "initial @(E) x = 1;",
@@ -202,7 +212,12 @@ const POSITIONS: &[(&str, &str, Code, [Verdicts; 2])] = &[
         Code::Assignment,
         [BOTH_REFUSE; 2],
     ),
-    ("target index", "initial v[E] = 1;", Code::Range, [BOTH_REFUSE, verdicts(Refuses, Faults)]),
+    (
+        "target index",
+        "initial v[E] = 1;",
+        Code::Range,
+        [BOTH_REFUSE, verdicts(Refuses, Faults)],
+    ),
     (
         "display",
         "initial $display(E);",
