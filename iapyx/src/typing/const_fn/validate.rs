@@ -9,7 +9,9 @@ use iapyx_syntax::{SyntaxElement, SyntaxKind::*, SyntaxNode};
 use crate::body_rules::{self, Body, Refusal, Refusals, Rule, Timing};
 use crate::typing::const_fn::case_matches::predicate_terms;
 use crate::typing::data_type::DataType;
-use crate::typing::declaration::{declares_enum, enum_member_names, name_range};
+use crate::typing::declaration::{
+    declares_enum, enum_member_names, name_range, TYPE_OPERATOR_RANGE,
+};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::SkippedReads;
 use crate::typing::methods::{dotted_method_name, writing_method, ArrayMethod, EnumMethod};
@@ -1099,6 +1101,16 @@ fn walk_on(
                     .map(|value| Visit::Node(value, access)),
             ),
             DATA_TYPE => {
+                // A rule of the grammar, so it holds in a statement the call
+                // does not reach as well.
+                if node.child_node(TYPE_EXPR).is_some() {
+                    if let Some(dimension) = node.child_node(DIMENSION) {
+                        return Err(BodyError::Invalid(
+                            dimension.text_range(),
+                            TYPE_OPERATOR_RANGE.to_owned(),
+                        ));
+                    }
+                }
                 // The name of a type is read as a type: a block of the scope
                 // named the same keeps it a type, as Verilator 5.054 reads
                 // a declaration before the block. The rest of the type, its

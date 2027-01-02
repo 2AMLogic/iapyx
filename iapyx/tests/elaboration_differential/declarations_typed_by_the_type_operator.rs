@@ -241,6 +241,20 @@ fn a_range_after_the_type_operator_and_an_operand_of_no_type_are_refused() {
                 "syntax error",
             ),
             (
+                "module top;\n  byte seed;\n  function automatic int f();\n    if (0) for (var type(seed) [1:0] k = 2; k > 0; k--) begin end\n    return 1;\n  endfunction\n  localparam int P = f();\nendmodule\n",
+                "[1:0]",
+                "the type operator takes no range",
+                "syntax error",
+                "syntax error",
+            ),
+            (
+                "module top;\n  byte seed;\n  function automatic int f();\n    if (0) begin var type(seed) [1:0] z; z = 1; end\n    return 1;\n  endfunction\n  localparam int P = f();\nendmodule\n",
+                "[1:0]",
+                "the type operator takes no range",
+                "syntax error",
+                "syntax error",
+            ),
+            (
                 "module top;\n  logic [3:0] x;\n  var type(nope) v;\nendmodule\n",
                 "nope",
                 "`nope` is not a name this scope knows",

@@ -56913,6 +56913,93 @@ fn the_type_operator_takes_no_range_in_a_constant_function() {
     );
 }
 
+/// The range is an error of the grammar, so a constant function that holds
+/// one is refused whether or not the call reaches the declaration.
+#[test]
+fn the_type_operator_takes_no_range_in_an_untaken_branch_of_a_constant_function() {
+    for (statement, column) in [
+        (
+            "if (0) for (var type(seed) [1:0] k = 2; k > 0; k--) begin end",
+            32,
+        ),
+        (
+            "if (1) for (var type(seed) [1:0] k = 2; k > 0; k--) begin end",
+            32,
+        ),
+        ("if (0) begin var type(seed) [1:0] z; z = 1; end", 33),
+        (
+            "if (1) begin end else begin var type(seed) [1:0] z; end",
+            48,
+        ),
+        ("if (0) begin localparam type(seed) [1:0] z = 3; end", 40),
+        ("if (0) begin typedef type(seed) [1:0] t; var t z; end", 37),
+        (
+            "case (0) 1: begin var type(seed) [1:0] z; end default: ; endcase",
+            38,
+        ),
+        ("return 1; begin var type(seed) [1:0] z; end", 36),
+    ] {
+        let source = |statement: &str, process: &str| {
+            format!(
+                "module top;\n  byte seed;\n  function automatic int f();\n    {statement}\n    \
+                 return 1;\n  endfunction\n  localparam int P = f();\n{process}endmodule\n"
+            )
+        };
+        for process in ["", "  initial $display(\"%0d\", f());\n"] {
+            // The lowering of a body a process calls reads no typedef yet.
+            if statement.contains("typedef") && !process.is_empty() {
+                continue;
+            }
+            let found = systemverilog(&source(statement, process));
+            assert_eq!(
+                problems(&found, Severity::Error),
+                [format!(
+                    "top.sv:4:{column}: the type operator takes no range"
+                )],
+                "{statement}"
+            );
+            let found = systemverilog(&source(&statement.replace(" [1:0]", ""), process));
+            assert!(found.diagnostics.is_empty(), "{}", found.render());
+            assert_eq!(parameter_value(&found, "top.P"), int_const(1));
+        }
+    }
+}
+
+/// The typing layer and the lowering both find the range in a function that a
+/// constant expression and a process call. One report stands, whichever of
+/// them reads the function first.
+#[test]
+fn a_range_after_the_type_operator_is_reported_once_in_either_order() {
+    let source = |range: &str, items: &str| {
+        format!(
+            "module top;\n  byte seed;\n  function automatic int f();\n    \
+             var type(seed){range} z;\n    return $bits(z);\n  endfunction\n{items}endmodule\n"
+        )
+    };
+    for items in [
+        "  initial begin localparam int P = f(); $display(\"%0d\", f()); end\n",
+        "  initial begin $display(\"%0d\", f()); begin localparam int P = f(); end end\n",
+        "  initial $display(\"%0d\", f());\n  localparam int P = f();\n",
+        "  localparam int P = f();\n  initial begin localparam int Q = f(); $display(\"%0d\", f()); end\n",
+    ] {
+        let found = systemverilog(&source(" [1:0]", items));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            ["top.sv:4:20: the type operator takes no range"],
+            "{items}"
+        );
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.code == Code::Syntax),
+            "{items}"
+        );
+        let found = systemverilog(&source("", items));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+    }
+}
+
 /// A failed conversion leaves the error type and points to the operand.
 #[test]
 fn the_type_operator_reports_an_unrepresentable_or_void_operand() {

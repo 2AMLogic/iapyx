@@ -50,6 +50,7 @@ use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, Range, VectorType,
 };
 use crate::typing::scope::{identifier_key, Binding, ConstantName, DelayCorner, Resolver};
+use crate::typing::TYPE_OPERATOR_RANGE;
 use crate::typing::{
     Diagnostics, EvaluationContext, Evaluator, Index, LookupSite, Value as Typed, SELF,
 };
@@ -1719,7 +1720,8 @@ pub(in crate::elab) fn lookup_resolved(
 /// The diagnostics of one read through the typing layer, as elaboration
 /// reports them: an error of the language under `Code::Parameter`, a name a
 /// constant function declares twice under `Code::Duplicate` in the section
-/// of the typing layer, which tells it from what the hierarchy reports, an
+/// of the typing layer, which tells it from what the hierarchy reports, a
+/// range after the type operator under `Code::Syntax`, an
 /// escape a string literal writes that no standard defines under
 /// `Code::Literal`, and a construct iapyx does not read yet under
 /// `Code::Unsupported`.
@@ -1743,8 +1745,15 @@ fn reports(file: usize, evaluation: &Evaluation, diagnostics: &Diagnostics) -> V
                 )
                 .in_section(Section::Typing);
             }
+            // The code elaboration gives the same error, so that one of the
+            // two is reported.
+            let code = if diagnostic.message == TYPE_OPERATOR_RANGE {
+                Code::Syntax
+            } else {
+                Code::Parameter
+            };
             Diagnostic::error(
-                Code::Parameter,
+                code,
                 loc(file, diagnostic.range),
                 diagnostic.message.clone(),
             )

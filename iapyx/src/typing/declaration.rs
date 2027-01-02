@@ -34,6 +34,12 @@ const TYPE_COMPARISONS: &str = "`==`, `!=`, `===` or `!==`";
 /// The report of a type reference that stands where a value is read.
 pub(super) const TYPE_AS_VALUE: &str = "`type ( expression )` is a type, not a value: it is compared with another `type ( expression )` by `==`, `!=`, `===` or `!==`, or in a `case`";
 
+/// The report of a packed dimension after a type reference, which the grammar
+/// does not give it (IEEE 1800-2017 §6.23, Annex A.2.2.1). Elaboration and the
+/// typing layer read the same declarations, so both say it in these words and
+/// under one code, and it is reported once whichever reads it first.
+pub(crate) const TYPE_OPERATOR_RANGE: &str = "the type operator takes no range";
+
 /// The parts of a type as a declaration writes them, before the names.
 #[derive(Default)]
 struct TypeParts {
@@ -540,7 +546,7 @@ impl Evaluator<'_> {
             // first one is reported, and no bound is read.
             SyntaxKind::DIMENSION if parts.type_operator => {
                 if parts.record != Some(DataType::Error) {
-                    self.error(child.text_range(), "the type operator takes no range");
+                    self.error(child.text_range(), TYPE_OPERATOR_RANGE);
                     parts.record = Some(DataType::Error);
                 }
                 TypeStep::More
