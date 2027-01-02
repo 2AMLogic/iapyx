@@ -3945,6 +3945,27 @@ fn connection_counts_indices_and_bounds_require_integers() {
             }
         }
     }
+    // A bare hierarchical index still needs its resolved type, even
+    // though a bare name as an assignment source needs no second query.
+    for (index, integral) in [("u.i", true), ("u.r", false)] {
+        let found = systemverilog(&format!(
+            "module sink(input wire v); endmodule
+             module leaf; real r; int i; endmodule
+             module top; leaf u(); wire [3:0] p;
+               sink v(p[{index}]);
+             endmodule"
+        ));
+        if integral {
+            assert!(found.diagnostics.is_empty(), "{}", found.render());
+        } else {
+            let [error] = &found.diagnostics[..] else {
+                panic!("{}", found.render());
+            };
+            assert_eq!(error.code, Code::Range);
+            assert_eq!(error.message, "`real` is not an integer");
+            assert_eq!(found.design.sources().text(error.loc.unwrap()), Some(index));
+        }
+    }
     // The evaluator cannot run this function's assignment yet, but its
     // return type still rules out the call as a packed count.
     let function = UNREAD_FUNCTION.replace("function integer", "function real");
@@ -10700,6 +10721,610 @@ fn a_select_after_a_concatenation_or_a_replication_is_read() {
     }
 }
 
+const EMPTY_FIXED_ARRAY: &str =
+    "the unpacked array concatenation gives 0 elements, and `int $ [0:1]` has 2 elements";
+const EMPTY_BRACES: &str = "`{}` is an empty unpacked array concatenation, which only an \
+                            assignment to an unpacked array takes: a vector or a string \
+                            concatenation has at least one operand";
+
+/// The empty braces `{}` that no unpacked array takes are one error of the
+/// design, at the braces, over a design read whole: they are the unpacked
+/// array concatenation of no elements, which stands only as the source of
+/// an assignment-like context whose target is an unpacked array (IEEE
+/// 1800-2017 §10.8, §10.10; Annex A.8.1, footnote 35), and a vector or a
+/// string concatenation has at least one operand (§11.4.12). A `@` marks
+/// the braces reported. The first three programs are the rows of #1473,
+/// which were read with no diagnostic, `$bits({})` as 1; Icarus Verilog
+/// 13.0 and Verilator 5.054 refuse each but the third, which Icarus Verilog
+/// reads as 0 (`tests/typing_differential.rs`). Where an unpacked array
+/// does take the braces, its shape determines whether it accepts them.
+#[test]
+fn empty_braces_that_no_unpacked_array_takes_are_one_error_at_the_braces() {
+    let function = |body: &str| {
+        format!(
+            "  function automatic int f();\n    int x;\n    {body}\n  endfunction\n  \
+             localparam int P = f();\n"
+        )
+    };
+    for body in [
+        "  int z = @{};\n".to_owned(),
+        function("x = @{};\n    return x + 1;"),
+        function("return $bits(@{});"),
+        // A packed vector, and an operand of a concatenation that has one.
+        "  logic [7:0] z = @{};\n".to_owned(),
+        "  logic [7:0] x;\n  var type(x) z = @{};\n".to_owned(),
+        function("return {1'b1, @{}};"),
+        // A slice in one operand must not silence another operand.
+        "  int a[2];\n  int z = {$bits(a[0:1]), @{}};\n".to_owned(),
+        "  int a[2];\n  int z = $bits(a[0:1]) + $bits(@{});\n".to_owned(),
+        "  int a[2];\n  int z = a[@{} +: 1];\n".to_owned(),
+        // The other targets that are no unpacked array, and an operand.
+        "  string s = @{};\n".to_owned(),
+        "  real r = @{};\n".to_owned(),
+        "  localparam int P = @{};\n".to_owned(),
+        "  localparam P = @{};\n".to_owned(),
+        "  localparam int P = $bits(@{});\n".to_owned(),
+        "  localparam int P = {3@{}};\n".to_owned(),
+        "  localparam int P = 1 ? @{} : 2;\n".to_owned(),
+        function("return @{};"),
+        function("int y = @{};\n    return y;"),
+        function("int q[$];\n    return q == @{};"),
+        // What a process and a net take, and what an instance is given.
+        "  int x;\n  initial x = @{};\n".to_owned(),
+        "  int x;\n  initial x <= @{};\n".to_owned(),
+        "  int x;\n  initial x = x + @{};\n".to_owned(),
+        "  wire [3:0] w;\n  assign w = @{};\n".to_owned(),
+        "  wire [3:0] w = @{};\n".to_owned(),
+        "  if (@{}) begin : g end\n".to_owned(),
+        "  logic [@{}:0] v;\n".to_owned(),
+    ] {
+        let marked = format!("module top;\n{body}endmodule\n");
+        let at = marked.find('@').expect("a mark");
+        let text = marked.replacen('@', "", 1);
+        let line = text[..at].matches('\n').count() + 1;
+        let column = at - text[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
+        let found = systemverilog(&text);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{body}: {}", found.render());
+        };
+        assert_ne!(diagnostic.code, Code::Unsupported, "{body}");
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:{line}:{column}: {EMPTY_BRACES}")],
+            "{body}"
+        );
+        assert!(found.design.is_complete(), "{body}");
+    }
+
+    // A parameter an instance overrides, at the braces of the override.
+    let overridden = "module leaf #(parameter int P = 1) ();\nendmodule\nmodule top;\n  \
+                      leaf #(.P({})) u();\nendmodule\n";
+    assert_eq!(
+        problems(&systemverilog(overridden), Severity::Error),
+        [format!("top.sv:4:13: {EMPTY_BRACES}")]
+    );
+
+    // At runtime an array concatenation is still unsupported. A fixed
+    // parameter checks its element count (§10.10).
+    let not_elaborated = "an unpacked array concatenation (IEEE 1800 clause 10, §11.4.1) is not \
+                          elaborated yet";
+    for (body, expected) in [
+        (
+            "  int a[2] = {};\n",
+            format!("top.sv:2:14: {not_elaborated}"),
+        ),
+        (
+            "  int a[2];\n  var type(a) z = {};\n",
+            format!("top.sv:3:19: {not_elaborated}"),
+        ),
+        (
+            "  int a[2];\n  initial a = {};\n",
+            format!("top.sv:3:15: {not_elaborated}"),
+        ),
+        (
+            "  int a[2];\n  int c;\n  initial a = c ? {} : {};\n",
+            format!("top.sv:4:15: {not_elaborated}"),
+        ),
+        (
+            "  localparam int A[2] = {};\n",
+            format!("top.sv:2:25: {EMPTY_FIXED_ARRAY}"),
+        ),
+        (
+            "  localparam int B[2] = '{1, 2};\n  localparam int A[2] = 1 ? {} : B;\n",
+            format!("top.sv:3:29: {EMPTY_FIXED_ARRAY}"),
+        ),
+    ] {
+        let found = systemverilog(&format!("module top;\n{body}endmodule\n"));
+        assert_eq!(problems(&found, Severity::Error), [expected], "{body}");
+    }
+
+    // A queue or dynamic array can have zero elements (§7.10.4).
+    for dimension in ["[$]", "[]"] {
+        let found = systemverilog(&format!(
+            "module top;
+               function automatic int f();
+                 int a{dimension};
+                 a = {{}};
+                 return a.size();
+               endfunction
+               localparam int P = f();
+             endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(top_parameter(&found, "P"), Some(Const::int(0, 32, true)));
+    }
+
+    // A concatenation that has an operand is read as it was (§11.4.12.1).
+    let found = systemverilog(
+        "module top;\n  localparam int P = $bits({4'hA, 4'hB});\n  \
+         localparam logic Q = {1'b1, {0{1'b0}}};\nendmodule\n",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        top_parameter(&found, "P").and_then(|value| match value {
+            Const::Int { value, .. } => value.to_u128(),
+            _ => None,
+        }),
+        Some(8)
+    );
+}
+
+/// The first type query can stop at a hierarchical name. Once it resolves,
+/// a later operand must get the same diagnostic as an earlier one, once
+/// and at its own braces, even when the name leads to another file.
+#[test]
+fn empty_braces_beside_a_hierarchical_operand_are_reported_once() {
+    let read = |value: &str| {
+        let top = format!(
+            "module top;\n  leaf u();\n  function int f(int x); return x; endfunction\n  \
+             logic [7:0] z = {value};\nendmodule\n"
+        );
+        let leaf = "module leaf; logic [7:0] x; int a[2]; endmodule";
+        let file = |name, text: &str| SourceFile::new(name, Language::SystemVerilog.parse(text));
+        elaborate(vec![file("top.sv", &top), file("leaf.sv", leaf)], None)
+    };
+    for (value, column) in [
+        ("{u.x, {}}", 25),
+        ("{{}, u.x}", 20),
+        ("{u.x, {}} + 1", 25),
+        ("int'(u.x) + {u.x, {}}", 37),
+        ("f({u.x, {}})", 27),
+        ("u.x[{}]", 23),
+        ("{$bits(u.a[0:1]), {}}", 37),
+    ] {
+        let found = read(value);
+        assert_eq!(
+            found.render(),
+            format!("top.sv:4:{column}: error: {EMPTY_BRACES}\n"),
+            "{value}"
+        );
+        assert_eq!(found.diagnostics[0].code, Code::Assignment);
+        let valid = read(&value.replace("{}", "1'b0"));
+        assert!(valid.diagnostics.is_empty(), "{value}: {}", valid.render());
+    }
+    assert_eq!(
+        read("{u.missing, 1'b0}").render(),
+        "top.sv:4:22: error: the module `leaf` declares no `missing`\n"
+    );
+    // Once both names resolve, report the unsupported array cast once
+    // and still check the empty operand on the other side of the sum.
+    let found = read("int'(u.a) + {u.x, {}}");
+    let [cast, braces] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render());
+    };
+    let sources = found.design.sources();
+    assert_eq!(cast.section, Some(Section::Typing));
+    assert_eq!(cast.code, Code::Unsupported);
+    assert_eq!(sources.text(cast.loc.unwrap()), Some("int'(u.a)"));
+    assert_eq!(braces.message, EMPTY_BRACES);
+    assert_eq!(sources.text(braces.loc.unwrap()), Some("{}"));
+
+    // The first query sees only the second pair. Rechecking must add
+    // the first without reporting the second again.
+    let both = read("{u.x, {}} + $bits({})");
+    let mut columns = Vec::new();
+    for diagnostic in &both.diagnostics {
+        assert!(
+            diagnostic.message.starts_with("`{}` is an empty"),
+            "{}",
+            both.render()
+        );
+        let at = both.design.position(diagnostic.loc.unwrap()).unwrap();
+        columns.push(at.column);
+    }
+    columns.sort_unstable();
+    assert_eq!(columns, [25, 37], "{}", both.render());
+    let slice = read("u.a[{} +: 1]");
+    assert_eq!(slice.diagnostics.len(), 1, "{}", slice.render());
+    assert!(slice
+        .render()
+        .starts_with("top.sv:4:23: error: `{}` is an empty"));
+}
+
+/// A subroutine initializer is checked in its own scope even when an
+/// operand needs the instance hierarchy. An automatic initializer waits
+/// for a call, while a static one runs at startup.
+#[test]
+fn empty_braces_in_a_subroutine_initializer_wait_for_hierarchical_operands() {
+    let read = |body: &str, call: &str| {
+        systemverilog(&format!(
+            "module leaf;\n  logic [7:0] x;\nendmodule\nmodule top;\n  \
+             leaf u();\n  real v;\n  {body}\n  {call}\nendmodule\n"
+        ))
+    };
+    for (value, column) in [("{u.x, {}}", 19), ("{{}, u.x}", 14), ("{u.x, v, {}}", 22)] {
+        for (header, end, call) in [
+            ("task automatic t();", "endtask", "initial t();"),
+            (
+                "function automatic int f();",
+                "return z; endfunction",
+                "int y = f();",
+            ),
+        ] {
+            let body = format!("{header} bit v;\n    int z = {value};\n  {end}");
+            let found = read(&body, call);
+            assert_eq!(
+                found.render(),
+                format!("top.sv:8:{column}: error: {EMPTY_BRACES}\n"),
+                "{body}"
+            );
+            assert_eq!(found.diagnostics[0].code, Code::Assignment);
+            assert_eq!(read(&body, "").render(), "", "{body}");
+            assert_eq!(
+                read(&body.replace("{}", "1'b0"), call).render(),
+                "",
+                "{body}"
+            );
+        }
+    }
+    let startup = "task static t();\n    int z = {u.x, {}};\n  endtask";
+    assert_eq!(
+        read(startup, "").render(),
+        format!("top.sv:8:19: error: {EMPTY_BRACES}\n")
+    );
+}
+
+/// Supplied inputs are typed in the caller with the formal types of the
+/// resolved instance, including calls inside a larger expression (§13.5).
+#[test]
+fn empty_braces_in_inputs_of_hierarchical_functions_take_the_formal_type() {
+    let read = |value: &str| {
+        systemverilog(&format!(
+            "module leaf;\n  logic [7:0] x; real v;\n  \
+             function automatic int f(input int a); return a; endfunction\n  \
+             function int g(input int a[2], input int b = 0); return b; endfunction\n\
+             endmodule\nmodule top;\n  leaf u();\n  int arr[2];\n  \
+             bit v;\n  function int h(int a); return a; endfunction\n  \
+             int y = {value};\nendmodule\n"
+        ))
+    };
+    for value in [
+        "u.f({1'b1, {}})",
+        "u.f({1'b1, {}}) + 1",
+        "u.f({u.x, {}})",
+        "u.f({{}, u.x})",
+        "h(u.f({v, {}}))",
+        "u.f(u.f({v, {}}))",
+        "u.f(.a({}))",
+        "u.g(.b({}), .a(arr))",
+        "u.g(arr, $bits({}))",
+        "u.g({1, $bits({})})",
+        "u.g($bits({}) ? arr : {1, 2})",
+    ] {
+        let column = 11 + value.find("{}").unwrap();
+        let found = read(value);
+        assert_eq!(
+            found.render(),
+            format!("top.sv:11:{column}: error: {EMPTY_BRACES}\n"),
+            "{value}"
+        );
+        assert_eq!(found.diagnostics[0].code, Code::Assignment);
+        assert_eq!(read(&value.replace("{}", "1'b0")).render(), "", "{value}");
+    }
+    // A fixed array formal checks the count, including named arguments
+    // and both arms of a conditional (§10.10).
+    for value in ["u.g({})", "u.g(.b(1), .a({}))", "u.g(v ? {} : {})"] {
+        let expected: Vec<_> = value
+            .match_indices("{}")
+            .map(|(at, _)| format!("top.sv:11:{}: {EMPTY_FIXED_ARRAY}", 11 + at))
+            .collect();
+        assert_eq!(problems(&read(value), Severity::Error), expected, "{value}");
+    }
+    for value in [
+        "u.g(.b(1), .a({1, 2}))",
+        "u.g(v ? {1, 2} : arr)",
+        "u.g({1, 2})",
+        "u.g(arr)",
+        "u.f(u.g(arr))",
+    ] {
+        assert_eq!(read(value).render(), "", "{value}");
+    }
+    assert_eq!(
+        read("u.f(arr)").render(),
+        "top.sv:11:15: error: `arr` is a value of type `int $ [0:1]`, and the target has type `int`\n"
+    );
+    // An invalid binding has no formal order to check against.
+    assert_eq!(
+        read("u.g(.b(1), .a(arr), .a(arr))").render(),
+        "top.sv:11:31: error: the argument `a` of the function `u.g` is given twice\n"
+    );
+    // The target decides only the braces in the branch. The predicate
+    // still checks the call's input after both paths resolve.
+    let found = systemverilog(
+        "module leaf; int x; function int f(int a); return a; endfunction endmodule\n\
+         module top; leaf u(); initial u.x = u.f({}) ? {} : 1; endmodule\n",
+    );
+    assert_eq!(
+        found.render(),
+        format!("top.sv:2:41: error: {EMPTY_BRACES}\ntop.sv:2:47: error: {EMPTY_BRACES}\n")
+    );
+}
+
+/// Array arguments keep the formal type when the evaluator revisits an
+/// expression after resolving a name or function (§10.8, §10.10, §5.9).
+#[test]
+fn array_arguments_keep_the_formal_type_after_hierarchical_resolution() {
+    let read = |statement: &str| {
+        systemverilog(&format!(
+            "module leaf;
+               logic [7:0] x;
+               function automatic int g(int n); return n; endfunction
+               function automatic int bytes(input byte a[2]); return a[0]; endfunction
+             endmodule
+             module top;
+               leaf u();
+               logic [7:0] x;
+               bit c;
+               int arr[2];
+               function automatic int f(input int a[2]); return a[0]; endfunction
+               function automatic int bytes(input byte a[2]); return a[0]; endfunction
+               {statement}
+             endmodule"
+        ))
+    };
+    for statement in [
+        "int z = f({u.x, x});",
+        "int z = f({u.g(1), 8'h1});",
+        "int z = f(c ? {u.x, x} : arr);",
+        "int z; initial z = bytes({u.x, x});",
+        "wire [31:0] z; assign z = f({u.x, x});",
+        "task automatic t(); int z = f({u.x, x}); endtask initial t();",
+        r#"int z = u.bytes("ab");"#,
+        r#"int z = u.bytes(.a(("ab")));"#,
+        r#"int z = bytes("ab");"#,
+    ] {
+        let found = read(statement);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{statement}: {}",
+            found.render()
+        );
+        assert!(found.design.is_complete(), "{statement}");
+    }
+    // A packed number of the same width is not a string literal. An
+    // array formal does not give its context to an individual item.
+    for (statement, expected) in [
+        (
+            "int z = u.bytes(16'h6162);",
+            "the target has type `byte $ [0:1]`",
+        ),
+        (r#"int z = f("ab");"#, "the port has type `int $ [0:1]`"),
+        ("int z = f({u.x, {}});", EMPTY_BRACES),
+        ("int z = f({});", EMPTY_FIXED_ARRAY),
+    ] {
+        let found = read(statement);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{statement}: {}", found.render());
+        };
+        assert!(
+            diagnostic.message.ends_with(expected),
+            "{statement}: {}",
+            found.render()
+        );
+    }
+}
+
+/// A formal whose type could not be elaborated gives no vector sizing
+/// rules to its actual. The items themselves are still expressions.
+#[test]
+fn an_unresolved_array_formal_does_not_require_sized_items() {
+    for dimension in ["[]", "[$]"] {
+        for value in ["{1, 2}", "{1, $bits({})}"] {
+            let found = systemverilog(&format!(
+                "module leaf;
+                   function automatic int f(input int a{dimension}); return 1; endfunction
+                 endmodule
+                 module top; leaf u(); int z = u.f({value}); endmodule"
+            ));
+            let (first, rest) = found.diagnostics.split_first().expect("unsupported array");
+            assert_eq!(first.code, Code::Unsupported, "{}", found.render());
+            if value.contains("{}") {
+                let [error] = rest else {
+                    panic!("{}", found.render())
+                };
+                assert_eq!(error.message, EMPTY_BRACES);
+                assert_eq!(found.design.sources().text(error.loc.unwrap()), Some("{}"));
+            } else {
+                assert!(rest.is_empty(), "{}", found.render());
+            }
+        }
+    }
+}
+
+/// A zero-element concatenation for a fixed array is a count error. Check
+/// each independent error beside it too, including an empty operand that
+/// has no array target. Each `@` marks the independent error.
+#[test]
+fn what_stands_beside_the_empty_braces_of_an_array_parameter_is_still_read() {
+    const UNKNOWN: &str = "`missing` is not a name this scope knows";
+    for (value, expected) in [
+        ("1 ? {} : @missing", UNKNOWN),
+        ("0 ? @missing : {}", UNKNOWN),
+        ("@missing ? {} : {}", UNKNOWN),
+        ("({} : @missing : {})", UNKNOWN),
+        ("$bits(@{}) ? {} : {}", EMPTY_BRACES),
+        ("1 ? {} : {1'b1, @{}}", EMPTY_BRACES),
+        ("{1'b1, @{}}", EMPTY_BRACES),
+    ] {
+        for (before, after) in [
+            ("module top;\n  localparam int A[2] = ", ";\nendmodule\n"),
+            (
+                "module top;\n  if (1) begin : g\n    localparam int A[2] = ",
+                ";\n  end\nendmodule\n",
+            ),
+            (
+                "module top;\n  task t;\n    localparam int A[2] = ",
+                ";\n  endtask\n  initial t;\nendmodule\n",
+            ),
+            (
+                "module leaf #(parameter int A[2] = '{1, 2}) ();\nendmodule\n\
+                 module top;\n  leaf #(.A(",
+                ")) u();\nendmodule\n",
+            ),
+            (
+                "module leaf #(parameter int A[2] = '{1, 2}) ();\nendmodule\n\
+                 module top;\n  leaf u();\n  defparam u.A = ",
+                ";\nendmodule\n",
+            ),
+        ] {
+            let marked = format!("{before}{value}{after}");
+            let at = marked.find('@').expect("a mark");
+            let text = marked.replacen('@', "", 1);
+            let line = text[..at].matches('\n').count() + 1;
+            let start = text[..at].rfind('\n').map_or(0, |newline| newline + 1);
+            let mut errors = vec![format!("top.sv:{line}:{}: {expected}", at - start + 1)];
+            for (other, _) in text.match_indices("{}").filter(|(pos, _)| *pos != at) {
+                errors.push(format!(
+                    "top.sv:{line}:{}: {EMPTY_FIXED_ARRAY}",
+                    other - start + 1
+                ));
+            }
+            let mut actual = problems(&systemverilog(&text), Severity::Error);
+            errors.sort();
+            actual.sort();
+            assert_eq!(actual, errors, "{text}");
+        }
+    }
+}
+
+/// A target named through a hierarchy is known once its path resolves (IEEE
+/// 1800-2017 §23.6), and says only then whether an unpacked array takes the
+/// empty braces of the value (§10.8, §10.10). An array takes them, in a
+/// branch of a conditional and in each corner of a `min:typ:max` too, and
+/// reports what the same assignment to an array of the module reports. Any
+/// other target gives one error for each pair of braces, at the braces, as
+/// a target of the module gives. A path that leads nowhere says nothing of
+/// the braces. Braces the target does not take are in error whatever it is.
+#[test]
+fn a_hierarchical_target_decides_what_its_empty_braces_are_once_it_resolves() {
+    const NOT_ELABORATED: &str = "an unpacked array concatenation (IEEE 1800 clause 10, §11.4.1) \
+                                  is not elaborated yet";
+    let read = |statement: &str| {
+        let text = format!(
+            "module leaf;\n  int a[2];\n  int x;\n  string s;\nendmodule\nmodule top;\n  \
+             leaf u();\n  int a[2];\n  int x;\n  string s;\n  logic c;\n{statement}\nendmodule\n"
+        );
+        problems(&systemverilog(&text), Severity::Error)
+    };
+    // Each value, with the columns in it of the braces the target takes.
+    let values: [(&str, &[usize]); 9] = [
+        ("{}", &[0]),
+        ("({})", &[1]),
+        ("c ? {} : {}", &[4, 9]),
+        ("c ? {} : a", &[4]),
+        ("({} : a : a)", &[1]),
+        ("(a : {} : a)", &[5]),
+        ("(a : a : {})", &[9]),
+        ("(1 : {} : 1)", &[5]),
+        ("c ? ({} : a : a) : a", &[5]),
+    ];
+    for (value, braces) in values {
+        for operator in ["=", "<="] {
+            let error = |statement: &str, at: usize, message: &str| {
+                let column = statement.find(operator).unwrap() + operator.len() + 2 + at;
+                format!("top.sv:12:{column}: {message}")
+            };
+            for target in ["a", "u.a"] {
+                let statement = format!("  initial {target} {operator} {value};");
+                assert_eq!(
+                    read(&statement),
+                    [error(&statement, 0, NOT_ELABORATED)],
+                    "{statement}"
+                );
+            }
+            for target in ["x", "u.x", "u.s", "u.a[1]", "{u.x, x}"] {
+                let statement = format!("  initial {target} {operator} {value};");
+                let expected: Vec<_> = braces
+                    .iter()
+                    .map(|at| error(&statement, *at, EMPTY_BRACES))
+                    .collect();
+                assert_eq!(read(&statement), expected, "{statement}");
+            }
+            for target in ["u.nosuch", "{u.nosuch, x}"] {
+                let statement = format!("  initial {target} {operator} {value};");
+                let column = statement.find("u.").unwrap() + 3;
+                assert_eq!(
+                    read(&statement),
+                    [format!(
+                        "top.sv:12:{column}: the module `leaf` declares no `nosuch`"
+                    )],
+                    "{statement}"
+                );
+            }
+        }
+    }
+
+    // The condition is an operand of its own, and a name that is not
+    // declared is the one error of its value.
+    assert_eq!(
+        read("  initial u.a = $bits({}) ? {} : {};"),
+        [
+            format!("top.sv:12:23: {EMPTY_BRACES}"),
+            format!("top.sv:12:17: {NOT_ELABORATED}"),
+        ]
+    );
+    for target in ["x", "u.x"] {
+        let statement = format!("  initial {target} = c ? missing : {{}};");
+        let column = statement.find("missing").unwrap() + 1;
+        assert_eq!(
+            read(&statement),
+            [format!("top.sv:12:{column}: nothing declares `missing`")],
+            "{statement}"
+        );
+    }
+
+    // A net, and a declaration whose value is a `min:typ:max`.
+    assert_eq!(
+        read("  int b[2] = (a : {} : a);"),
+        [format!("top.sv:12:14: {NOT_ELABORATED}")]
+    );
+    assert_eq!(
+        read("  int b = (1 : {} : 1);"),
+        [format!("top.sv:12:16: {EMPTY_BRACES}")]
+    );
+    assert_eq!(
+        read("  assign u.x = {};"),
+        [format!("top.sv:12:16: {EMPTY_BRACES}")]
+    );
+    assert_eq!(
+        read("  assign u.a = {};"),
+        [format!("top.sv:12:16: {NOT_ELABORATED}")]
+    );
+
+    // The statement of a module two instances hold, and of a task two
+    // statements call, reports its braces once.
+    let twice = "module leaf;\n  int x;\nendmodule\nmodule mid;\n  leaf u();\n  task t;\n    \
+                 u.x = {};\n  endtask\n  initial begin\n    t;\n    t;\n    u.x = {};\n  end\n\
+                 endmodule\nmodule top;\n  mid a();\n  mid b();\nendmodule\n";
+    assert_eq!(
+        problems(&systemverilog(twice), Severity::Error),
+        [
+            format!("top.sv:12:11: {EMPTY_BRACES}"),
+            format!("top.sv:7:11: {EMPTY_BRACES}"),
+        ]
+    );
+}
+
 /// The one error of a program that holds a single reversed part select: at
 /// the `[` of the select, read by each `readers` entry as its file, over a
 /// design read whole. A select is written after what it selects,
@@ -10971,7 +11596,9 @@ fn a_reversed_part_select_is_refused_in_every_position_lowering_reads_it() {
 /// with no diagnostic and a complete design.
 #[test]
 fn a_reversed_part_select_of_a_statement_that_cannot_run_is_read_as_a_target_too() {
-    const READ: [&str; 20] = [
+    const READ: [&str; 21] = [
+        "module leaf; reg [3:0] a; endmodule\nmodule top; leaf u(); reg [1:0] y;\n  \
+         initial if (1'b0) y = {u.a[1:2]};\nendmodule\n",
         "module top(input [3:0] a);\n  reg [3:0] r;\n  always @* if (1'b0) r[1:2] = a;\n\
          endmodule\n",
         "module top(input [3:0] a);\n  reg [3:0] r;\n  always @* if (1'b0) r[1:2] <= \
@@ -11028,6 +11655,57 @@ fn a_reversed_part_select_of_a_statement_that_cannot_run_is_read_as_a_target_too
         let found = systemverilog(text);
         assert!(found.diagnostics.is_empty(), "{}", found.render());
         assert!(found.design.is_complete(), "{}", found.render());
+    }
+}
+
+/// A fixed unpacked slice follows the same direction rule as a packed
+/// select in an untaken branch (#1071). Resolving a hierarchical name
+/// later must preserve the branch, and other errors must still be reported.
+#[test]
+fn a_reversed_unpacked_slice_is_allowed_only_in_an_untaken_branch() {
+    let read = |statement: &str| {
+        systemverilog(&format!(
+            "module leaf; logic [7:0] m [0:3]; endmodule\n\
+             module top #(parameter N = 2);\n  \
+             leaf u(); logic [7:0] m [0:3], b [0:1]; int x;\n  {statement}\nendmodule\n"
+        ))
+    };
+    for statement in [
+        "initial if (N > 2) b = m[2:N-1];",
+        "initial if (N > 2) b <= u.m[2:N-1];",
+        "initial if (N == 2) b = m[0:1]; else b = u.m[2:N-1];",
+        "initial if (N > 2) x = m[2:N-1] == u.m[2:N-1];",
+        "task t; if (N > 2) x = $bits(m[2:N-1]); endtask initial t;",
+    ] {
+        let found = read(statement);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{statement}: {}",
+            found.render()
+        );
+        assert!(found.design.is_complete(), "{statement}");
+    }
+
+    let reversed = "the slice reverses the declared array direction";
+    for (statement, column, message) in [
+        ("initial if (N == 2) b = m[2:N-1];", 28, reversed),
+        ("initial if (x) b = u.m[2:N-1];", 25, reversed),
+        (
+            "initial if (N > 2) b = m[x +: 0];",
+            27,
+            "the width of an indexed slice shall be positive",
+        ),
+        (
+            "initial if (N > 2) x = {$bits(u.m[2:N-1]), {}};",
+            46,
+            EMPTY_BRACES,
+        ),
+    ] {
+        assert_eq!(
+            problems(&read(statement), Severity::Error),
+            [format!("top.sv:4:{column}: {message}")],
+            "{statement}"
+        );
     }
 }
 
@@ -50123,6 +50801,228 @@ fn a_continuous_assignment_of_a_long_binary_chain_elaborates_on_a_small_stack() 
         .unwrap()
         .join();
     assert!(elaborated.is_ok(), "the chain did not elaborate");
+}
+
+/// The evaluator must reach its depth limit without overflowing the stack.
+/// The net's per-operand check then finds the empty braces (§10.10).
+#[test]
+fn a_long_binary_chain_reports_empty_braces_on_a_small_stack() {
+    on_small_stack(|| {
+        let head = "module top(input d, output q); assign q = ";
+        let text = format!("{head}{{}}{}; endmodule", "^d".repeat(256));
+        let found = systemverilog(&text);
+        assert_eq!(
+            found.render(),
+            format!("top.sv:1:{}: error: {EMPTY_BRACES}\n", head.len() + 1)
+        );
+    });
+}
+
+/// A hierarchical name in a net's value is typed once it resolves, and that
+/// read can reach the depth limit too, alone or after the first one. The
+/// length of a chain decides neither whether a legal call is accepted
+/// (§13.5) nor whether the empty braces beside a name are found (§10.10).
+#[test]
+fn a_long_binary_chain_checks_hierarchical_operands_on_a_small_stack() {
+    on_small_stack(|| {
+        let head = concat!(
+            "module leaf;\n",
+            "  logic x; real r; logic a [2];\n",
+            "  function automatic logic f(input logic b); return b; endfunction\n",
+            "endmodule\n",
+            "module top(input d, output wire q);\n",
+            "  leaf u();\n",
+        );
+        let start = "  assign q = ";
+        // The operand, and where in it its one error stands.
+        let operands = [
+            ("u.f(d)", None),
+            ("u.f(u.x)", None),
+            ("{u.x, {}}", Some(("{}", EMPTY_BRACES))),
+            ("{{}, u.x}", Some(("{}", EMPTY_BRACES))),
+            ("u.f({})", Some(("{}", EMPTY_BRACES))),
+            ("u.f({u.x, {}})", Some(("{}", EMPTY_BRACES))),
+        ];
+        for (operand, error) in operands {
+            // The evaluator reads 200 levels.
+            for operators in [0, 198, 199, 200, 256] {
+                for before in [0, operators / 2, operators] {
+                    let (left, right) = ("d^".repeat(before), "^d".repeat(operators - before));
+                    let found = systemverilog(&format!(
+                        "{head}{start}{left}{operand}{right};\nendmodule\n"
+                    ));
+                    let expected = error.map_or_else(String::new, |(at, message)| {
+                        let column = start.len() + left.len() + operand.find(at).unwrap() + 1;
+                        format!("top.sv:7:{column}: error: {message}\n")
+                    });
+                    assert_eq!(
+                        found.render(),
+                        expected,
+                        "`{operand}` after {before} of {operators} operators"
+                    );
+                }
+            }
+        }
+        // The read that stops inside the call still refuses an operator
+        // above it, and an array is no operand at any length (§11.2.2).
+        for (operand, operators) in [("u.r", 199), ("u.a", 199), ("u.a", 256)] {
+            let right = "^d".repeat(operators - 1);
+            let found = systemverilog(&format!(
+                "{head}{start}u.f(d)^{operand}{right};\nendmodule\n"
+            ));
+            assert_eq!(
+                problems(&found, Severity::Error).len(),
+                1,
+                "`{operand}` among {operators} operators: {}",
+                found.render()
+            );
+        }
+    });
+}
+
+/// The target of a net assignment can be a hierarchical name, and the
+/// predicate of `?:` can reach the depth limit before that name resolves.
+/// The results of `?:` still take the target (§10.8, §10.10), and the
+/// predicate does not.
+#[test]
+fn a_long_predicate_leaves_empty_braces_to_a_hierarchical_target() {
+    on_small_stack(|| {
+        let head = concat!(
+            "module leaf;\n",
+            "  wire [7:0] a [2]; wire x;\n",
+            "endmodule\n",
+            "module top(input d);\n",
+            "  leaf u(); wire [7:0] a [2];\n",
+        );
+        let array =
+            "an unpacked array concatenation (IEEE 1800 clause 10, §11.4.1) is not elaborated yet";
+        // The target, the results of `?:` and the error at a marked place:
+        // `None` marks the whole value.
+        let rows = [
+            ("u.a", "{} : a", vec![(None, array)]),
+            ("u.a", "a : {}", vec![(None, array)]),
+            ("u.a", "({}) : a", vec![(None, array)]),
+            ("u.a", "(d ? {} : a) : a", vec![(None, array)]),
+            ("u.a", "({} : a : a) : a", vec![(None, array)]),
+            ("u.missing", "{} : a", vec![]),
+            ("u.x", "{} : d", vec![(Some("{}"), EMPTY_BRACES)]),
+            ("u.x", "d : ({})", vec![(Some("{}"), EMPTY_BRACES)]),
+            ("u.x", "d : {d, {}}", vec![(Some("{}"), EMPTY_BRACES)]),
+        ];
+        for (target, results, errors) in rows {
+            for operators in [0, 198, 199, 200, 256] {
+                // Braces inside the predicate never take the target.
+                for first in ["d", "$bits({})"] {
+                    let start = format!("  assign {target} = ");
+                    let predicate = format!("{first}{}", "^d".repeat(operators));
+                    let found = systemverilog(&format!(
+                        "{head}{start}{predicate} ? {results};\nendmodule\n"
+                    ));
+                    let results_at = start.len() + predicate.len() + " ? ".len();
+                    let mut expected: Vec<String> = errors
+                        .iter()
+                        .map(|&(at, message)| {
+                            let column =
+                                at.map_or(start.len(), |at| results_at + results.find(at).unwrap());
+                            format!("top.sv:6:{}: error: {message}", column + 1)
+                        })
+                        .collect();
+                    if first != "d" {
+                        let column = start.len() + first.find("{}").unwrap() + 1;
+                        expected.push(format!("top.sv:6:{column}: error: {EMPTY_BRACES}"));
+                    }
+                    expected.sort();
+                    let rendered = found.render();
+                    let mut lines: Vec<&str> = rendered.lines().collect();
+                    if target == "u.missing" {
+                        let count = lines.len();
+                        lines.retain(|line| !line.contains("missing"));
+                        assert_eq!(lines.len() + 1, count, "{rendered}");
+                    }
+                    lines.sort_unstable();
+                    assert_eq!(
+                        lines, expected,
+                        "`{target}` = `{first}` and {operators} operators ? `{results}`"
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// A string literal is a token of the `?:` it is the predicate of, and it
+/// still stands before the two results. Past the depth limit of a net's
+/// value the results stay results: an array is no operand of an operator
+/// there, and braces take the target (§10.8, §11.4.11).
+#[test]
+fn a_literal_predicate_is_not_taken_for_a_result_past_the_depth_limit() {
+    on_small_stack(|| {
+        let head = concat!(
+            "module leaf;\n",
+            "  wire [7:0] a [2]; wire x;\n",
+            "endmodule\n",
+            "module top(input d);\n",
+            "  leaf u(); wire [7:0] q [2], a [2], b [2];\n",
+        );
+        let array =
+            "an unpacked array concatenation (IEEE 1800 clause 10, §11.4.1) is not elaborated yet";
+        let missing = "the module `leaf` declares no `missing`";
+        let numeric =
+            "`u.a` is a value of type `logic [7:0] $ [0:1]`, which no numeric operator takes";
+        // `COND` is the long predicate. Each error is at the first place
+        // its text is written.
+        let rows = [
+            ("q", "\"x\" ? u.a : COND ? a : b", vec![]),
+            ("q", "\"x\" ? a : COND ? u.a : b", vec![]),
+            ("q", "COND ? u.a : \"x\" ? a : b", vec![]),
+            ("q", "(\"x\" ? u.a : COND ? a : b)", vec![]),
+            (
+                "u.a",
+                "\"x\" ? {} : COND ? a : b",
+                vec![("\"x\" ? {}", array)],
+            ),
+            ("u.a", "COND ? a : \"x\" ? {} : b", vec![("COND", array)]),
+            (
+                "u.missing",
+                "\"x\" ? {} : COND ? a : b",
+                vec![("missing", missing)],
+            ),
+            (
+                "u.x",
+                "\"x\" ? {} : COND ? d : d",
+                vec![("{}", EMPTY_BRACES)],
+            ),
+            // The long predicate itself still takes no array.
+            (
+                "q",
+                "\"x\" ? a : u.a ^ COND ? a : b",
+                vec![("u.a", numeric)],
+            ),
+        ];
+        for (target, value, errors) in rows {
+            for operators in [197, 198, 199, 256] {
+                let line = format!("  assign {target} = {value};");
+                let chain = format!("d{}", "^d".repeat(operators));
+                let found = systemverilog(&format!(
+                    "{head}{}\nendmodule\n",
+                    line.replace("COND", &chain)
+                ));
+                let expected: Vec<String> = errors
+                    .iter()
+                    .map(|&(at, message)| {
+                        let column = line.find(at).unwrap() + 1;
+                        format!("top.sv:6:{column}: error: {message}")
+                    })
+                    .collect();
+                let rendered = found.render();
+                let lines: Vec<&str> = rendered.lines().collect();
+                assert_eq!(
+                    lines, expected,
+                    "`{target}` = `{value}` with {operators} operators"
+                );
+            }
+        }
+    });
 }
 
 /// A chain keeps the grouping it is written with, and what elaboration does
