@@ -12,3 +12,7 @@
   refuses the directive inside a module, an interface or a program and
   accepts it inside a package or a primitive; Verilator 5.054 accepts it
   inside each.
+- The label after a SystemVerilog closing keyword is one identifier (IEEE
+  1800-2017 A.1.2, A.5.1). `endmodule : m::other`, and the keyword in
+  `endmodule : new`, were read as a label and are now syntax errors. The
+  label of a constructor is still `new` (A.1.9).

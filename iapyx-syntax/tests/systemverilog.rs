@@ -7502,6 +7502,68 @@ fn an_omitted_end_label_is_not_the_declared_name() {
     assert_eq!(groups, [None, Some("g2".to_owned())]);
 }
 
+/// The label after a closing keyword is one identifier (A.1.2, A.1.5,
+/// A.2.6, A.2.7, A.2.10, A.2.11, A.4.2, A.5.1). A scoped name is reported
+/// at its `::` and a keyword where the name belongs. An escaped identifier
+/// spells either as a name. Only a constructor ends in `: new` (A.1.9).
+#[test]
+fn a_closing_label_is_one_identifier() {
+    for (opening, closing) in [
+        ("module NAME;", "endmodule"),
+        ("interface NAME;", "endinterface"),
+        ("program NAME;", "endprogram"),
+        ("package NAME;", "endpackage"),
+        ("class NAME;", "endclass"),
+        ("checker NAME;", "endchecker"),
+        (
+            "primitive NAME(output o, input i); table 0 : 1; 1 : 0; endtable",
+            "endprimitive",
+        ),
+        ("config NAME; design m;", "endconfig"),
+        ("module m; function void NAME();", "endfunction"),
+        ("module m; task NAME();", "endtask"),
+        ("module m; if (1) begin : NAME", "end"),
+        ("module m; sequence NAME; 1;", "endsequence"),
+        ("module m; property NAME; 1;", "endproperty"),
+        ("module m; covergroup NAME;", "endgroup"),
+        (
+            "module m(input c); clocking NAME @(posedge c);",
+            "endclocking",
+        ),
+    ] {
+        let tail = if opening.starts_with("module m") {
+            "endmodule\n"
+        } else {
+            ""
+        };
+        let source = |name: &str, label: &str| {
+            let opening = opening.replace("NAME", name);
+            format!("{opening}\n{closing} : {label}\n{tail}")
+        };
+        for name in ["a", "\\new ", "\\a::b "] {
+            ok(&source(name, name));
+        }
+
+        let scoped = source("a", "a::b");
+        let parsed = parse_systemverilog(&scoped);
+        let at = format!("m.sv:2:{}: error: expected a ", closing.len() + 5);
+        let rendered = parsed.render("m.sv");
+        assert!(rendered.starts_with(&at), "{scoped}{rendered}");
+        assert!(rendered.contains("found `::`"), "{scoped}{rendered}");
+        assert_eq!(parsed.syntax().text(), scoped);
+
+        if closing != "endfunction" {
+            let keyword = source("\\new ", "new");
+            let parsed = parse_systemverilog(&keyword);
+            let at = format!("m.sv:2:{}: error: expected a name\n", closing.len() + 4);
+            assert_eq!(parsed.render("m.sv"), at, "{keyword}");
+            assert_eq!(parsed.syntax().text(), keyword);
+        }
+    }
+    ok("class c; function new(); endfunction : new endclass");
+    ok("class c; extern function new(); endclass function c::new(); endfunction : new");
+}
+
 #[test]
 fn deeply_nested_sequence_prefixes_are_reported_not_a_crash() {
     let delays = "##1 ".repeat(5000);

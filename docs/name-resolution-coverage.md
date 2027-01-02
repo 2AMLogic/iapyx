@@ -5232,6 +5232,8 @@ A.4.2, A.5.1, A.6.11).
 | `package p; int x; endpackage : other` | `endpackage [ : package_identifier ]` (A.1.2). | Reject, `package end label other doesn't match package name p` | Reject |
 | `class c; endclass : other` | `endclass [ : class_identifier ]` (A.1.2). | Reject, `class end label other doesn't match class name c` | Reject |
 | `primitive p (output o, input a, input b); … endprimitive : other` | `endprimitive [ : udp_identifier ]` (A.5.1). | Reject, `primitive end label other doesn't match primitive name p` | Reject, `End label 'other' does not match begin label 'p'` |
+| `module top; endmodule : top::other` and `endprimitive : p::other` | The label is one identifier, which a scoped name is not (A.1.2, A.5.1): the parser refuses it after every closing keyword. | Reject, `syntax error` | Reject, `syntax error, unexpected IDENTIFIER-::` |
+| `primitive \new (output o, input a, input b); … endprimitive : new` | `new` is a keyword, and only the label of a constructor is one (A.1.9): refuse it, and accept `: \new`. | Reject `: new`, `syntax error`; accept `: \new` | Accept both |
 | `module top; function void f(); endfunction : other endmodule` | `endfunction [ : function_identifier ]` (A.2.3). | Reject, `function end label other doesn't match function name f` | Reject |
 | `module top; task t(); endtask : other endmodule` | `endtask [ : task_identifier ]` (A.2.4). | Reject, `task end label other doesn't match task name t` | Reject |
 | `class c; task t(); endtask : other endclass` | A method of a class is a task. | Reject | Reject |
@@ -5251,7 +5253,10 @@ A.4.2, A.5.1, A.6.11).
 | `default clocking name;` naming a later clocking block, a variable, or nothing | The name is that of a clocking block (§14.11): accept the first, refuse the others. | Reject all three, `syntax error` | Accept the first; reject the others, `'c' is not a clocking identifier` and `Can't find definition of clocking` |
 
 `user_defined_primitives_are_read_as_both_references_read_them` checks
-the primitive label against both references during elaboration.
+the primitive labels against both references during elaboration.
+`a_closing_label_is_one_identifier_as_the_references_part` in
+`iapyx-syntax/tests/conformance.rs` holds the parser and both references to
+the scoped and the keyword labels.
 `end_labels_match_the_references` holds all three to the verdicts they share,
 and `end_labels_a_reference_does_not_read_follow_the_standard` each to its
 own, as is `end_labels_of_verification_constructs_follow_the_standard` for the

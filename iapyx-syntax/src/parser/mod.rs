@@ -2538,7 +2538,7 @@ impl<'s> Parser<'s> {
         self.block_statements(&[KW_endfunction]);
         self.expect(KW_endfunction);
         if self.is_sv() {
-            self.end_label();
+            self.function_end_label();
         }
         self.complete(mark);
     }
@@ -4011,7 +4011,7 @@ impl<'s> Parser<'s> {
                 self.bump();
                 if closer && self.is_sv() {
                     // The closer of a body around the list keeps its name.
-                    self.end_label();
+                    self.function_end_label();
                 }
                 self.complete(error);
             }
