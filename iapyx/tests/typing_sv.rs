@@ -6028,6 +6028,8 @@ fn a_constant_function_iterates_with_foreach() {
          function automatic int fe_long(); longint v; int n = 0; foreach (v[i]) n++; return n; endfunction \
          function automatic int fe_vec(); logic [3:0] v; int n = 0; foreach (v[i]) n = n * 10 + i; return n; endfunction \
          function automatic int fe_enum(); e2_t e; int n = 0; foreach (e[i]) n = n * 10 + i; return n; endfunction \
+         function automatic int fe_packed_enum(); e2_t [2:1] a[2]; int n = 0; \
+         foreach (a[, i, j]) n = n * 100 + i * 10 + j; return n; endfunction \
          function automatic int fe_empty_body(); int L[3]; int n = 0; foreach (L[i]) ; foreach (L[i]) n++; return n; endfunction \
          function automatic int fe_one(); int L[2:2]; int n = 0; \
          foreach (L[i]) begin L[i] = i * 3; n = n * 10 + i; end return n * 10 + L[2]; endfunction \
@@ -6082,6 +6084,7 @@ fn a_constant_function_iterates_with_foreach() {
         ("fe_long()", 64),
         ("fe_vec()", 3_210),
         ("fe_enum()", 10),
+        ("fe_packed_enum()", 21_201_110),
         ("fe_empty_body()", 3),
         ("fe_one()", 26),
         ("fe_no_variable()", 7),
@@ -25841,6 +25844,12 @@ fn foreach_headers_are_checked_without_executing_the_loop_or_call() {
             "nested after an empty loop variable",
             "k",
         ),
+        (
+            "typedef int row_t[string]; row_t a[2];",
+            "a[, j]",
+            "associative array, nested after an empty loop variable",
+            "j",
+        ),
         ("int a[2][int];", "a[i, a]", "hides the array name", "a"),
         ("int a[2][];", "a[i, a]", "hides the array name", "a"),
         ("int a[2];", "a[a]", "hides the array name", "a"),
@@ -31714,6 +31723,12 @@ fn the_wildcard_index_type_takes_no_key_iterator_and_no_foreach() {
         (
             "int a[2][*]; int n = 0;",
             "foreach (a[i, j]) n++;",
+            "j",
+            foreach.clone(),
+        ),
+        (
+            "typedef int row_t[*]; row_t a[2]; int n = 0;",
+            "foreach (a[, j]) n++;",
             "j",
             foreach.clone(),
         ),
