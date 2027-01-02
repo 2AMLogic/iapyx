@@ -1322,6 +1322,51 @@ fn every_module_nobody_instantiates_is_a_root_and_a_named_top_is_the_only_one() 
 }
 
 #[test]
+fn nested_names_hide_definitions_only_in_their_body_and_its_descendants() {
+    // Only the instantiation of sibling_name names a definition. The
+    // declaration inside b is invisible in a. Both a.deep and the generate
+    // block see the later declaration in top (IEEE 1800 §23.4).
+    let design = design(concat!(
+        "module outer_name; endmodule\n",
+        "module inner_name; endmodule\n",
+        "module sibling_name; endmodule\n",
+        "module top;\n",
+        "  if (1) begin : g outer_name early(); end\n",
+        "  module a;\n",
+        "    module deep; outer_name u(); sibling_name v(); endmodule\n",
+        "  endmodule\n",
+        "  module b;\n",
+        "    inner_name i();\n",
+        "    interface inner_name; endinterface\n",
+        "    module sibling_name; endmodule\n",
+        "  endmodule\n",
+        "  module \\outer_name ; endmodule\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(paths(&design), ["outer_name", "inner_name", "top", "top.g"]);
+}
+
+#[test]
+fn a_flat_body_with_many_instances_keeps_every_instance() {
+    // Looking up a nested declaration by scanning the body for each
+    // instance made even a module without such declarations quadratic.
+    let mut source = String::from("module leaf; endmodule\nmodule top;\n");
+    for i in 0..4096 {
+        source.push_str(&format!("leaf u{i}();\n"));
+    }
+    source.push_str("endmodule\n");
+    let plan = design(&source);
+    assert!(plan.diagnostics.is_empty(), "{}", plan.render_diagnostics());
+    assert_eq!(plan.scopes().count(), 4097);
+    assert!(plan.find("top.u4095").is_some());
+}
+
+#[test]
 fn generate_regions_share_the_enclosing_scope_and_genvar_steps_build_each_iteration() {
     let design = design(concat!(
         "module legacy; parameter N = 3; endmodule\n",

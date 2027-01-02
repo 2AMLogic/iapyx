@@ -255,6 +255,51 @@ fn a_nested_module_or_interface_parses_and_is_unsupported_once() {
     assert_eq!(verilog.status, REJECTED, "{}", verilog.stderr);
 }
 
+#[test]
+fn malformed_nested_declarations_keep_the_parser_error() {
+    let sources = Sources::new("malformed-nested");
+    // One missing endmodule makes all following declarations siblings
+    // inside the first module. They should not bury the syntax error.
+    let mut unclosed = String::from("module first;\n");
+    for i in 0..1500 {
+        unclosed.push_str(&format!("module m{i}; endmodule\n"));
+    }
+    for (source, error) in [
+        (unclosed.as_str(), "expected `endmodule`"),
+        (
+            "module top; interface bus; endmodule",
+            "expected `endinterface`",
+        ),
+        (
+            "module top; module ; endmodule endmodule",
+            "expected a module name",
+        ),
+        (
+            "module top; interface ; endinterface endmodule",
+            "expected a module name",
+        ),
+    ] {
+        let run = sources.write("bad.sv", source).iapyx(&["bad.sv"]);
+        assert_eq!(run.status, REJECTED);
+        assert_eq!(run.lines().len(), 1, "{}", run.stderr);
+        assert!(run.stderr.contains(error), "{}", run.stderr);
+    }
+
+    // A complete body in the same file still gets its own report.
+    let mixed = "module ok; module inner; endmodule endmodule : ok\n\
+                 module bad; module last; endmodule\n";
+    let run = sources.write("mixed.sv", mixed).iapyx(&["mixed.sv"]);
+    assert_eq!(run.status, UNSUPPORTED, "{}", run.stderr);
+    let lines = run.lines();
+    assert_eq!(lines.len(), 2, "{}", run.stderr);
+    assert!(
+        lines[0].contains("the nested module `inner`"),
+        "{}",
+        run.stderr
+    );
+    assert!(lines[1].contains("expected `endmodule`"), "{}", run.stderr);
+}
+
 fn cast_module(declaration: &str, operand: &str) -> String {
     format!(
         "module top;

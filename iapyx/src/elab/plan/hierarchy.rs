@@ -169,6 +169,9 @@ struct ScopeState {
     /// scope, named or not (IEEE 1800 §27.5, §27.6).
     generate_counter: u32,
     declared_names: HashSet<String>,
+    /// Modules and interfaces declared here, indexed before any instance
+    /// is built so that forward references see them too (IEEE 1800 §23.4).
+    nested_names: HashSet<String>,
 }
 
 /// A `defparam` assignment as it was first encountered: its target, relative
@@ -298,8 +301,11 @@ pub(super) fn root_definitions(design: &mut super::Plan, top: Option<&str>) -> V
 /// instantiates. The stack is explicit: the walk passes through
 /// expressions, which nest as deep as an operator chain is long.
 fn instantiated_definitions(definition: &super::Definition, instantiated: &mut HashSet<String>) {
-    // The names each body hides, the body of the definition first.
-    let mut hidden = vec![nested_names(definition.items.iter().cloned())];
+    // Keep one set of local names per body on the current path. The depth
+    // saved with a node restores the enclosing bodies when the depth-first
+    // walk reaches a sibling, without copying any of their names.
+    let names = definition.items.iter().filter_map(nested_name).collect();
+    let mut hidden: Vec<HashSet<String>> = vec![names];
     let mut pending: Vec<(SyntaxNode, usize)> = definition
         .items
         .iter()
@@ -307,43 +313,41 @@ fn instantiated_definitions(definition: &super::Definition, instantiated: &mut H
         // (IEEE 1800 §23.11), not into the definition the directive is
         // written in, and elaboration does not read a bind yet.
         .filter(|item| !matches!(item, Item::Bind(_)))
-        .map(|item| (item.syntax().clone(), 0))
+        .map(|item| (item.syntax().clone(), hidden.len()))
         .collect();
-    while let Some((node, mut body)) = pending.pop() {
+    while let Some((node, depth)) = pending.pop() {
+        hidden.truncate(depth);
         match node.kind() {
             INSTANTIATION => {
                 let target = instantiation_target(&ast::Instantiation::from_syntax(node.clone()));
                 if let Some(target) = target {
-                    if target != definition.name && !hidden[body].contains(&target) {
+                    if target != definition.name
+                        && !hidden.iter().rev().any(|names| names.contains(&target))
+                    {
                         instantiated.insert(target);
                     }
                 }
             }
-            // A body declared in this one hides its own names as well.
             MODULE_DECL | INTERFACE_DECL => {
-                let mut names = hidden[body].clone();
-                names.extend(nested_names(
-                    node.child_nodes(MODULE_ITEM).map(Item::from_node),
-                ));
-                hidden.push(names);
-                body = hidden.len() - 1;
+                hidden.push(
+                    node.child_nodes(MODULE_ITEM)
+                        .filter_map(|item| nested_name(&Item::from_node(item)))
+                        .collect(),
+                );
             }
             _ => {}
         }
-        pending.extend(node.children().map(|child| (child, body)));
+        pending.extend(node.children().map(|child| (child, hidden.len())));
     }
 }
 
-/// The names of the modules and the interfaces that the items of a body
-/// declare in it (IEEE 1800 §23.4, §25.3).
-fn nested_names(items: impl Iterator<Item = Item>) -> HashSet<String> {
-    items
-        .filter_map(|item| match &item {
-            Item::Module(module) => module.name().map(super::simple_name),
-            Item::Interface(interface) => interface.name().map(super::simple_name),
-            _ => None,
-        })
-        .collect()
+/// The identifier key of a nested declaration (IEEE 1800 §23.4, §25.3).
+fn nested_name(item: &Item) -> Option<String> {
+    match item {
+        Item::Module(module) => module.name().map(super::simple_name),
+        Item::Interface(interface) => interface.name().map(super::simple_name),
+        _ => None,
+    }
 }
 
 pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
@@ -959,6 +963,7 @@ impl Builder {
             specparams: Vec::new(),
             generate_counter: 0,
             declared_names: HashSet::new(),
+            nested_names: HashSet::new(),
         });
         id
     }
@@ -1542,6 +1547,9 @@ impl Builder {
             }
             if let GenerateKind::Item(item) = item {
                 self.check_specparam_names(scope, &specparam_names, item);
+                if let Some(name) = nested_name(item) {
+                    self.scopes[scope].nested_names.insert(name);
+                }
             }
             let state = &mut self.scopes[scope];
             match item {
@@ -2381,24 +2389,9 @@ impl Builder {
     /// Whether the body `scope` is in declares a module or an interface
     /// under `name` (IEEE 1800 §23.4, §25.3): in the instance the scope is,
     /// or in the one around the generate blocks it is in.
-    fn declared_in_body(&self, mut scope: ScopeId, name: &str) -> bool {
-        loop {
-            let declares = self.scopes[scope].scope.items.iter().any(|item| {
-                let declared = match item {
-                    GenerateKind::Item(Item::Module(module)) => module.name(),
-                    GenerateKind::Item(Item::Interface(interface)) => interface.name(),
-                    _ => None,
-                };
-                declared.map(super::simple_name).as_deref() == Some(name)
-            });
-            if declares {
-                return true;
-            }
-            match self.scopes[scope].scope.lexical_parent() {
-                Some(parent) => scope = parent,
-                None => return false,
-            }
-        }
+    fn declared_in_body(&self, scope: ScopeId, name: &str) -> bool {
+        std::iter::successors(Some(scope), |&id| self.scopes[id].scope.lexical_parent())
+            .any(|id| self.scopes[id].nested_names.contains(name))
     }
 
     /// Whether `name` is, in `scope`, an instance that is not built: one
