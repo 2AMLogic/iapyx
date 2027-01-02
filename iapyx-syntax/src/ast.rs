@@ -2900,9 +2900,9 @@ impl Lvalue {
     }
 
     /// Whether the target, or a target inside a concatenation, is the value
-    /// of a call or a select of one (IEEE 1800-2017 §A.8.5). The parser of
-    /// SystemVerilog has reported such a write as an error, and leaves no
-    /// error node in the tree.
+    /// of a call or a select of one (IEEE 1364-2005 and IEEE 1800-2017
+    /// §A.8.5). The parser has reported such a write as an error in either
+    /// language, and leaves no error node in the tree.
     pub fn writes_call_result(&self) -> bool {
         let mut pending: Vec<_> = self.0.children().collect();
         while let Some(node) = pending.pop() {

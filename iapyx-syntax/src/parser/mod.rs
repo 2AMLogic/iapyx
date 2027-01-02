@@ -4613,8 +4613,10 @@ impl<'s> Parser<'s> {
         }
     }
 
+    /// Reports a write to the value of a call. Neither language has one among
+    /// its targets (IEEE 1364-2005 and IEEE 1800-2017 §A.8.5).
     fn check_write_target(&mut self, start: Mark, at: TextRange) {
-        if self.is_sv() && writes_call_result(&self.events[start..]) {
+        if writes_call_result(&self.events[start..]) {
             self.error_at(at, "a call result is not a variable");
         }
     }

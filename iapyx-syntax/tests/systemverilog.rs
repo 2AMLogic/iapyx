@@ -12303,6 +12303,44 @@ fn a_write_through_a_call_requires_a_member_that_can_name_a_variable() {
     ));
 }
 
+/// A call is no target in IEEE 1364-2005 §A.8.5 either. One in an index of
+/// the target is read.
+#[test]
+fn a_write_to_a_call_is_an_error_in_both_languages() {
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        for (item, writes) in [
+            ("initial f(1) = 1;", true),
+            ("initial f(1) <= 1;", true),
+            ("initial {a, {f(1), b}} = 1;", true),
+            ("initial for (f(1) = 0; a; a = 0) ;", true),
+            ("initial force f(1) = 1;", true),
+            ("initial release f(1);", true),
+            ("assign f(1) = 1;", true),
+            ("initial v[f(1)] = 1;", false),
+            ("initial {a, v[f(1)]} <= 1;", false),
+            ("assign v[f(1)] = 1;", false),
+        ] {
+            let parsed = language.parse(&format!("module m; {item} endmodule"));
+            let errors: Vec<_> = parsed
+                .diagnostics()
+                .iter()
+                .map(|error| error.message.as_str())
+                .collect();
+            let expected: &[&str] = if writes {
+                &["a call result is not a variable"]
+            } else {
+                &[]
+            };
+            assert_eq!(errors, expected, "{language:?} {item}");
+            assert_eq!(
+                ast::Lvalue::from_syntax(node(&parsed, LVALUE)).writes_call_result(),
+                writes,
+                "{language:?} {item}"
+            );
+        }
+    }
+}
+
 #[test]
 fn only_builtin_method_keywords_can_name_a_member_after_a_call() {
     for receiver in ["make()", "obj", "$root.top", "$root.top.make()"] {

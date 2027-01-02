@@ -6760,6 +6760,58 @@ fn a_write_to_a_method_result_in_a_constant_function_is_one_error() {
     }
 }
 
+/// A write to a call is one error in both languages, whether it runs or
+/// not, and a call in an index of the target is read (IEEE 1364-2005 and
+/// IEEE 1800-2017 Annex A.8.5).
+#[test]
+fn a_write_to_a_call_in_a_constant_function_is_one_error_in_both_languages() {
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        for (statement, rejected) in [
+            ("g(i) = 3;", true),
+            ("{a, g(i)} = 3;", true),
+            ("{a, {g(i), a}} = 3;", true),
+            ("for (g(i) = 0; a < 1; a = a + 1) ;", true),
+            ("for (a = 0; a < 1; g(i) = 1) a = 1;", true),
+            ("v[g(i)] = 1;", false),
+            ("{a, v[g(i)]} = 3;", false),
+        ] {
+            for (guard, call) in [("", "f(1)"), ("if (0) ", "f(1)"), ("", "1 ? 1 : f(1)")] {
+                let text = format!(
+                    "module top;
+                       function integer g(input integer i);
+                         g = i;
+                       endfunction
+                       function integer f(input integer i);
+                         integer a;
+                         reg [7:0] v;
+                         begin
+                           {guard}{statement}
+                           f = i;
+                         end
+                       endfunction
+                       localparam integer P = {call};
+                       if (P == 1) begin : selected wire w; end
+                     endmodule"
+                );
+                let unit = SourceUnit::file("top.v", Arc::from(text.as_str()));
+                let source = SourceFile::with_source(language.parse(&text), unit);
+                let found = elaborate(vec![source], None);
+                let messages: Vec<_> = found
+                    .diagnostics
+                    .iter()
+                    .map(|diagnostic| diagnostic.message.as_str())
+                    .collect();
+                let expected: &[&str] = if rejected {
+                    &["a call result is not a variable"]
+                } else {
+                    &[]
+                };
+                assert_eq!(messages, expected, "{language:?} {guard}{statement} {call}");
+            }
+        }
+    }
+}
+
 /// An optional fold of a port expression can fail even when its operand
 /// is constant. An array needs the actual width, so its evaluator reports
 /// the unsupported construct. A failed parameter has its own diagnostic.
