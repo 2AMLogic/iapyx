@@ -640,33 +640,31 @@ impl Plan {
                                 // `sig` of `.EXT(sig)`, and the references of
                                 // a concatenation, `{b, c}` or `.CX({b, c})`;
                                 // the name `CX` is not.
-                                let names = if let Some(concat) = port.child_node(CONCAT) {
-                                    ast::exprs(&concat)
-                                        .filter_map(|operand| super::selected_name(&operand))
-                                        .map(|(name, _)| simple_name(&name))
-                                        .collect::<Vec<_>>()
+                                let concat = if let Some(concat) = port.child_node(CONCAT) {
+                                    Some(concat)
                                 } else if port.child_node(ARG_LIST).is_some() {
                                     match super::port_object(&port) {
                                         super::PortObject::Name(name)
                                         | super::PortObject::Select { name, .. } => {
-                                            vec![simple_name(&name)]
+                                            definition.port_names.push(simple_name(&name));
+                                            None
                                         }
-                                        super::PortObject::Concatenation(concat) => {
-                                            ast::exprs(&concat)
-                                                .filter_map(|operand| {
-                                                    super::selected_name(&operand)
-                                                })
-                                                .map(|(name, _)| simple_name(&name))
-                                                .collect()
-                                        }
-                                        _ => Vec::new(),
+                                        super::PortObject::Concatenation(concat) => Some(concat),
+                                        super::PortObject::Empty | super::PortObject::Other => None,
                                     }
                                 } else {
-                                    super::selected_name(&port)
-                                        .map(|(name, _)| vec![simple_name(&name)])
-                                        .unwrap_or_default()
+                                    if let Some((name, _)) = super::selected_path(&port) {
+                                        definition.port_names.push(simple_name(&name));
+                                    }
+                                    None
                                 };
-                                definition.port_names.extend(names);
+                                definition.port_names.extend(
+                                    concat
+                                        .iter()
+                                        .flat_map(ast::exprs)
+                                        .filter_map(|operand| super::selected_path(&operand))
+                                        .map(|(name, _)| simple_name(&name)),
+                                );
                             }
                             definition.port_names.extend(
                                 port.child_nodes(DECL_ITEM)

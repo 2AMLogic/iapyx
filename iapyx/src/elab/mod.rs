@@ -2955,25 +2955,23 @@ enum PortObject {
 /// The object a port of a non-ANSI header written `.external(expression)`
 /// names, by the form of its expression.
 fn port_object(port: &SyntaxNode) -> PortObject {
-    let arguments = port
-        .child_node(ARG_LIST)
-        .map(|list| list.child_nodes(ARG).collect::<Vec<_>>())
-        .unwrap_or_default();
-    let [argument] = arguments.as_slice() else {
-        return if arguments.is_empty() {
-            PortObject::Empty
-        } else {
-            PortObject::Other
-        };
+    let Some(list) = port.child_node(ARG_LIST) else {
+        return PortObject::Empty;
     };
-    let expressions = ast::exprs(argument).collect::<Vec<_>>();
-    let [written] = expressions.as_slice() else {
+    let mut arguments = list.child_nodes(ARG);
+    let argument = match (arguments.next(), arguments.next()) {
+        (Some(argument), None) => argument,
+        (None, _) => return PortObject::Empty,
+        (Some(_), Some(_)) => return PortObject::Other,
+    };
+    let mut expressions = ast::exprs(&argument);
+    let (Some(written), None) = (expressions.next(), expressions.next()) else {
         return PortObject::Other;
     };
     if let Some(ast::ExprKind::Concat(concat)) = ast::expr_kind(written.clone()) {
         return PortObject::Concatenation(concat.syntax().clone());
     }
-    match selected_path(written) {
+    match selected_path(&written) {
         Some((name, path)) if path.child_nodes(SELECT).next().is_some() => {
             PortObject::Select { name, path }
         }
@@ -2982,19 +2980,12 @@ fn port_object(port: &SyntaxNode) -> PortObject {
     }
 }
 
-/// The identifier a port expression names, and whether a select follows
-/// it: `sig`, or `bus[1]`. `None` for any other expression.
-fn selected_name(written: &SyntaxNode) -> Option<(String, bool)> {
-    let (name, path) = selected_path(written)?;
-    Some((name, path.child_nodes(SELECT).next().is_some()))
-}
-
 /// The identifier a port expression names and the path it begins, `sig`
 /// or `bus[3:0]`: one identifier that selects alone may follow. `None` for
 /// any other expression.
 fn selected_path(written: &SyntaxNode) -> Option<(String, SyntaxNode)> {
-    let children = written.children().collect::<Vec<_>>();
-    let [path] = children.as_slice() else {
+    let mut children = written.children();
+    let (Some(path), None) = (children.next(), children.next()) else {
         return None;
     };
     if path.kind() != PATH_EXPR {
@@ -3008,7 +2999,7 @@ fn selected_path(written: &SyntaxNode) -> Option<(String, SyntaxNode)> {
     if parts.any(|part| part.kind() != SELECT) {
         return None;
     }
-    Some((name, path.clone()))
+    Some((name, path))
 }
 
 /// A direction keyword.
