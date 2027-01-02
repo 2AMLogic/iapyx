@@ -1203,27 +1203,17 @@ impl<'a> Evaluator<'a> {
 
     /// Check a write and its operator in a function body without running it.
     /// Gives the expressions whose calls are still to be checked: those of a
-    /// write the parser rejected, and those of a write to a concatenation
-    /// that were not typed, because an operand is not read yet or because a
-    /// `guarded` statement may not run (see [`Self::concat_target`]).
+    /// write to a concatenation that were not typed, because an operand is
+    /// not read yet or because a `guarded` statement may not run (see
+    /// [`Self::concat_target`]).
     fn check_update(&mut self, node: &SyntaxNode, guarded: bool) -> Vec<SyntaxNode> {
         use SyntaxKind::*;
-        let Some(lvalue) = node.child_node(LVALUE).map(ast::Lvalue::from_syntax) else {
+        let Some(target) = node
+            .child_node(LVALUE)
+            .and_then(|lvalue| ast::Lvalue::from_syntax(lvalue).expr())
+        else {
             return Vec::new();
         };
-        let Some(target) = lvalue.expr() else {
-            return Vec::new();
-        };
-        let value = ast::BlockingAssign::cast(node.clone()).and_then(|assign| assign.value());
-        if lvalue.writes_call_result() {
-            // The parser has reported the target. The calls in it and in
-            // the right-hand side are still checked.
-            let indices = concat_target::index_expressions(&target);
-            let mut untyped = indices.patterned;
-            untyped.extend(indices.plain);
-            untyped.extend(value.filter(|value| !has_pattern_or_tagged(value)));
-            return untyped;
-        }
         if ast::PathExpr::cast(target.clone()).is_some_and(|path| !self.check_writable(&path)) {
             return Vec::new();
         }
@@ -1234,6 +1224,7 @@ impl<'a> Evaluator<'a> {
                 DASH2 => Some(DASH),
                 kind => kind.compound_assignment_operator(),
             });
+        let value = ast::BlockingAssign::cast(node.clone()).and_then(|assign| assign.value());
         // A pattern deconstructs the value (§10.9), and has no type for an
         // operator to read.
         if let Some(pattern) = PatternTarget::cast(&target) {
@@ -3117,6 +3108,14 @@ impl Frame<'_> {
                     self.check_expression_type(evaluator, mode, &node, false);
                     continue;
                 }
+                BLOCKING_ASSIGN | INC_DEC_STMT
+                    if node.child_node(LVALUE).is_some_and(|lvalue| {
+                        ast::Lvalue::from_syntax(lvalue).writes_call_result()
+                    }) =>
+                {
+                    self.check_rejected_write(evaluator, &node);
+                    continue;
+                }
                 // Check a pattern or an unpacked concatenation in its
                 // assignment context. Other sources still have their calls
                 // checked below, each in its own context.
@@ -3127,14 +3126,7 @@ impl Frame<'_> {
                 // A void member or a method result has no storage. Check
                 // the target without reading a tag or running the method.
                 LVALUE if mode == FrameMode::CheckDeclarations => {
-                    let lvalue = ast::Lvalue::from_syntax(node.clone());
-                    if let Some(target) = lvalue.expr() {
-                        if lvalue.writes_call_result() {
-                            // The parser has reported the target.
-                            let indices = concat_target::index_expressions(&target).plain;
-                            pending.extend(indices.into_iter().rev().map(Visit::Node));
-                            continue;
-                        }
+                    if let Some(target) = ast::Lvalue::from_syntax(node.clone()).expr() {
                         if matches!(target.kind(), MEMBER_EXPR | SELECT_EXPR)
                             || dotted_method(&target).is_some()
                         {
@@ -3208,6 +3200,27 @@ impl Frame<'_> {
             pending[start..].reverse();
         }
         Ok(())
+    }
+
+    /// Checks the method calls in a write whose target the parser rejected.
+    /// The target gives no type, so a `$` in an index and braces on the
+    /// right-hand side have no context to be typed in, and no expression is
+    /// typed whole. One with a pattern is left alone, as its methods can
+    /// read a member of the pattern. The names in the write and the bodies
+    /// of the functions it calls are checked apart from this.
+    fn check_rejected_write(&self, evaluator: &mut Evaluator<'_>, write: &SyntaxNode) {
+        let target = write
+            .child_node(SyntaxKind::LVALUE)
+            .and_then(|lvalue| ast::Lvalue::from_syntax(lvalue).expr());
+        let value = ast::BlockingAssign::cast(write.clone()).and_then(|assign| assign.value());
+        let indices = target.map(|target| concat_target::index_expressions(&target).plain);
+        for expression in indices.into_iter().flatten().chain(value) {
+            if !has_pattern_or_tagged(&expression)
+                && self.check_method_arguments(evaluator, &expression, false)
+            {
+                self.check_bare_writes(evaluator, &expression);
+            }
+        }
     }
 
     /// A width guard can leave a reversed vector select on either side

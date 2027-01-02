@@ -6710,8 +6710,12 @@ fn a_write_to_a_method_result_in_a_constant_function_is_one_error() {
                  q.size = 3;
                  return 1;
                endfunction
+               function automatic int total(int items[]);
+                 return items.sum();
+               endfunction
                function automatic int f();
                  int q[$], a;
+                 int nested[$][$] = '{{'{{1, 2}}}};
                  string s;
                  {guard}{statement}
                  return 1;
@@ -6735,6 +6739,15 @@ fn a_write_to_a_method_result_in_a_constant_function_is_one_error() {
         ("{>>{a, q.size()[0]}} = 3;", parsed),
         ("for (a = 0; a < 1; q.size()[0] = 1) a++;", parsed),
         ("for (q.size()[0] = 1; a < 1; a++) ;", parsed),
+        ("nested.pop_front()[$] = 1;", parsed),
+        ("nested.pop_front()[$:$] = {};", parsed),
+        ("nested.pop_front()[$] += 1;", parsed),
+        ("++nested.pop_front()[$];", parsed),
+        ("{a, nested.pop_front()[$]} = 3;", parsed),
+        ("for (a = 0; a < 1; nested.pop_front()[$] = 1) a++;", parsed),
+        ("nested.pop_front()[total({1, $})] = 1;", parsed),
+        ("nested.pop_front() = {};", parsed),
+        ("nested.pop_front() = {1, 2};", parsed),
         ("q.size[0] = 1;", "`q.size[0]` is not a variable"),
         (
             "s.toupper().len[0] = 1;",
@@ -6749,7 +6762,16 @@ fn a_write_to_a_method_result_in_a_constant_function_is_one_error() {
             );
         }
     }
-    for statement in ["q.size()[bad()] = 1;", "q.size()[0] = bad();"] {
+    for statement in [
+        "q.size()[bad()] = 1;",
+        "q.size()[0] = bad();",
+        "nested.pop_front()[0] = bad();",
+        "nested.pop_front()[$] = bad();",
+        "nested.pop_front()[$ - bad()] = 1;",
+        "nested.pop_front() = {1, bad()};",
+        "nested.pop_front() = '{1, bad()};",
+        "{a, nested.pop_front()[$]} = bad();",
+    ] {
         for (guard, call) in [("if (0) ", "f()"), ("", "1 ? 0 : f()")] {
             assert_eq!(
                 errors(guard, statement, call),

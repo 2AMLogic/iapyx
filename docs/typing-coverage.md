@@ -3636,7 +3636,10 @@ The parser already rejects a target that ends in a call with an argument
 list or a select of one, such as `q.size()[0]` or `s.toupper().len()`. It
 does so for a call such as `g(i)` in Verilog-2005 too (IEEE 1364-2005
 A.8.5). That error stands alone: the typing layer does not report the
-target again, in a concatenation either
+target again, in a concatenation either. Such a target gives no type, so
+the typing layer checks only the calls in its indices and in the
+right-hand side, and not a `$` or braces that need the target for their
+meaning
 (`tests/elaboration.rs::a_write_to_a_method_result_in_a_constant_function_is_one_error`,
 `tests/elaboration.rs::a_write_to_a_call_in_a_constant_function_is_one_error_in_both_languages`).
 
