@@ -120,6 +120,10 @@ fn the_next_token_means_the_same_on_either_line() {
         "`default_nettype wire ;",
         "`default_nettype none\nmodule a; endmodule\n`default_nettype wire ;",
         "`default_nettype none\nmodule a; endmodule : a\n`default_nettype wire ;",
+        concat!(
+            "`default_nettype none\nprimitive inv(output o, input i);\n",
+            "table 0 : 1; 1 : 0; endtable endprimitive : inv\n`default_nettype wire ;",
+        ),
         "`resetall ;",
         "`default_nettype none `resetall",
     ] {

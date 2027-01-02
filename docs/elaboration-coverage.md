@@ -448,7 +448,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::implicit_nets_are_declared_where_a_connection_or_an_assignment_needs_one`
 - `tests/elaboration.rs::timescale_and_default_nettype_apply_from_where_they_stand`
 - `tests/elaboration.rs::a_default_nettype_inside_a_module_is_reported_and_changes_nothing`
-- `tests/elaboration.rs::a_default_nettype_inside_a_module_without_a_name_is_reported`
+- `tests/elaboration.rs::a_default_nettype_inside_an_element_without_a_name_is_reported`
 - `tests/elaboration.rs::a_default_nettype_inside_a_primitive_is_reported_in_systemverilog_alone`
 - `tests/elaboration.rs::the_plan_and_connection_use_the_directives_of_their_compilation_unit`
 - `tests/elaboration.rs::an_operand_of_a_connection_or_of_a_driven_concatenation_declares_an_implicit_net`
@@ -1467,6 +1467,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - A user-defined primitive (IEEE 1364-2005 clause 8; IEEE 1800 clause 29) is held by the design, `Udp`, where its body was reported as not elaborated yet: the name of its output, which is the first port, whether that output is declared `reg`, which makes a sequential primitive, the names of its inputs in order, the first value its `initial` statement gives the output, and the rows of its table, each with a symbol per input, the current state of a sequential row and what the row gives the output, a level or `-` for no change. `Design::udps` lists the primitives, `Design::udp` gives the one a definition declares and `Design::udp_text` writes it back. An instance of one connects its terminals by position, with its delay and its drive strength, or by the primitive's own port names, `.o(o)` and `.o`, which the grammar of `udp_instance` does not write and both pinned references read.
 - The delay of an instance, its `delay2` (IEEE 1800 A.2.2.3, A.5.4), is held on the instance, `design::Instance::delay`, resolved in the instantiating scope, and is no parameter override, whether the parser read it as a delay or, `#(5)` and `#(3, 4)`, as the values of a parameter value assignment. It is one value, or the rise and fall values; `#()` gives none. Three values or more, a named entry, a data type and a second `#` are errors with the code `udp`, reported once for the statement. Where the references disagree on a form, five files named `1118-*` under `docs/elaboration-coverage/disagreements/` record it.
 - Both headers are read: `output [reg] name` and `input name` in the list of the header, and a list of port names followed by `output [reg] name ;`, `input name {, name} ;` and `reg name ;`, in any order.
+- In SystemVerilog the optional label after `endprimitive` must repeat the primitive's name (A.5.1). Only the header determines the order of its terminals.
 - The rules of the clause are errors with the code `udp`, where they stand, and a primitive a rule leaves without a known output or input is held by none; another is held with the rows that could be read. A rule is not a gap: the design stays complete and is not run for the errors.
   - A primitive has an output and at least one input: an empty list of ports, which Verilator 5.054 reads, and an output alone.
   - The output is the first port and the only one: a first port declared `input`, a second `output` and an `input reg`.
@@ -1490,6 +1491,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_coverage.rs::udps`
 - `tests/elaboration.rs::a_user_defined_primitive_is_held_with_its_ports_its_initial_value_and_its_table`
 - `tests/elaboration.rs::the_rules_of_a_user_defined_primitive_are_errors_with_the_code_udp`
+- `tests/elaboration_differential/user_defined_primitives.rs::user_defined_primitives_are_read_as_both_references_read_them`
 - `tests/elaboration.rs::the_rows_of_a_user_defined_primitive_that_disagree_are_errors_with_the_code_udp`
 - `tests/elaboration_differential/user_defined_primitives.rs::rows_that_disagree_are_read_by_both_references_and_reported_here`
 - `tests/elaboration.rs::udp_arrays_bind_terminals_in_the_instantiating_scope`

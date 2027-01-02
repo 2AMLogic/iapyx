@@ -938,9 +938,6 @@ impl<'s> Parser<'s> {
             self.body_item(kind);
         }
         self.expect(end);
-        if self.is_sv() {
-            self.end_label();
-        }
         self.complete_definition(mark);
     }
 
@@ -948,6 +945,9 @@ impl<'s> Parser<'s> {
     /// trailing semicolon and any directives before it in the enclosing scope
     /// (IEEE 1800 §22.8, IEEE 1364-2005 §19.2).
     fn complete_definition(&mut self, mark: Mark) {
+        if self.is_sv() {
+            self.end_label();
+        }
         self.complete(mark);
         self.eat(SEMI);
     }
@@ -3308,7 +3308,8 @@ impl<'s> Parser<'s> {
 
     // ---- user-defined primitives ---------------------------------------------
 
-    /// `primitive name ( ports ) ; body endprimitive` (§8).
+    /// `primitive name ( ports ) ; body endprimitive` (§8), with an optional
+    /// `: name` in SystemVerilog (IEEE 1800 A.5.1).
     fn udp_decl(&mut self) {
         let mark = self.start(UDP_DECL);
         self.attributes();
@@ -3505,9 +3506,6 @@ impl<'s> Parser<'s> {
             self.recover_stuck(before);
         }
         self.expect(KW_endconfig);
-        if self.is_sv() {
-            self.end_label();
-        }
         self.complete_definition(mark);
     }
 

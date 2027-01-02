@@ -137,6 +137,7 @@ fn design_element_at(root: &SyntaxNode, offset: TextSize) -> Option<String> {
         CONFIG_DECL => ast::ConfigDecl::from_syntax(element)
             .name()
             .map(str::to_owned),
+        UDP_DECL => ast::UdpDecl::from_syntax(element).name().map(str::to_owned),
         _ => element.child_text(NAME).map(str::to_owned),
     };
     Some(match name {

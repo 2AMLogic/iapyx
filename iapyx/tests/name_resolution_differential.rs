@@ -4154,6 +4154,14 @@ fn default_nettype_inside_the_other_design_elements_follows_the_standard() {
             "the primitive `inv`",
         ),
         (
+            "before_the_label_of_a_primitive",
+            concat!(
+                "primitive inv(output o, input i); table 0 : 1; 1 : 0; endtable endprimitive\n",
+                "`default_nettype none\n: inv\n",
+            ),
+            "the primitive `inv`",
+        ),
+        (
             "a_configuration",
             "config cfg;\n`default_nettype none\ndesign top;\nendconfig\n",
             "the configuration `cfg`",

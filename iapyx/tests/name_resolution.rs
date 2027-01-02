@@ -12928,9 +12928,9 @@ fn the_label_of_endconfig_names_the_configuration() {
 #[test]
 fn an_end_label_names_the_declaration_it_closes() {
     // `endmodule [ : module_identifier ]`, `endinterface`, `endprogram`,
-    // `endpackage`, `endclass` and `endchecker` (A.1.2), `endfunction [ :
-    // function_identifier ]` and `endtask [ : task_identifier ]` (A.2.3,
-    // A.2.4), and the `end` of a generate block (A.4.2): the label is the
+    // `endpackage`, `endclass` and `endchecker` (A.1.2), `endprimitive`
+    // (A.5.1), `endfunction` and `endtask` (A.2.3, A.2.4), and the `end`
+    // of a generate block (A.4.2). The label is the
     // name of what the construct declares. A label of another name is
     // reported at the label and names nothing.
     let closed = |what: &str, name: &str, rule: &str| {
@@ -12999,6 +12999,14 @@ fn an_end_label_names_the_declaration_it_closes() {
         (
             format!("checker c; endchecker : other\n{top}"),
             closed_element("checker", "c"),
+        ),
+        (
+            format!("primitive inv(output o, input i); table 0 : 1; 1 : 0; endtable endprimitive : other\n{top}"),
+            closed(
+                "primitive",
+                "inv",
+                "the label of `endprimitive` is the name of the primitive (A.5.1)",
+            ),
         ),
         (
             "module top; function void f(); endfunction : other endmodule\n".to_owned(),
@@ -13107,10 +13115,11 @@ fn an_end_label_names_the_declaration_it_closes() {
         "package pk; endpackage : pk\n",
         "class c; endclass : c\n",
         "checker k; endchecker : k\n",
+        "primitive inv(output o, input i); table 0 : 1; 1 : 0; endtable endprimitive : inv\n",
         "module top; function void f(); endfunction : f endmodule\n",
     ));
     clean(&design);
-    for name in ["m", "i", "p", "pk", "c", "k"] {
+    for name in ["m", "i", "p", "pk", "c", "k", "inv"] {
         assert_eq!(cell_of(&design, name), element(&design, name), "{name}");
     }
     assert_eq!(
@@ -17815,6 +17824,42 @@ fn default_nettype_is_inside_an_element_wherever_the_element_holds_it() {
             format!("{at} `default_nettype` is not allowed inside the {element}"),
             "{program}"
         );
+    }
+}
+
+/// The optional label is part of a SystemVerilog primitive (A.5.1).
+/// Only a directive after the label can lift the preceding `none` (§22.8).
+#[test]
+fn default_nettype_inside_a_primitive_label_leaves_none_in_effect() {
+    let read = |ending: &str| {
+        resolve(&format!(
+            "`default_nettype none\nprimitive inv(output o, input i);\n\
+             table 0 : 1; 1 : 0; endtable\nendprimitive{ending}\n\
+             module top; assign x = 1; endmodule\n"
+        ))
+    };
+    for ending in [
+        "\n`default_nettype wire\n: inv",
+        " :\n`default_nettype wire\ninv",
+    ] {
+        let design = read(ending);
+        reports(
+            &design,
+            &[
+                "t.sv:5:1: error: `default_nettype` is not allowed inside the primitive `inv`",
+                "t.sv:7:20: error: `x` is not declared, and `default_nettype none` forbids an implicit net",
+            ],
+        );
+        assert!(!design.symbols_of(body(&design, "top")).contains_key("x"));
+    }
+    for ending in [
+        " : inv\n`default_nettype wire",
+        " : inv\n`default_nettype wire ;",
+    ] {
+        let design = read(ending);
+        clean(&design);
+        let x = design.symbols_of(body(&design, "top"))["x"];
+        assert_eq!(design.symbol(x).net_type, Some(NetType::Wire));
     }
 }
 

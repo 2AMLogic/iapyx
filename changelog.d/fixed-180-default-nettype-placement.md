@@ -6,7 +6,9 @@
   1364-2005 §19.2 outside of a module definition, so a Verilog-2005 file
   still reads one inside a primitive or a configuration. Name resolution
   and elaboration make the report, and the command prints it once, in the
-  included file or the macro that writes the directive. Icarus Verilog 13.0
+  included file or the macro that writes the directive. The parser now
+  reads a SystemVerilog primitive through its optional `endprimitive` label.
+  A directive before the label is inside the primitive. Icarus Verilog 13.0
   refuses the directive inside a module, an interface or a program and
   accepts it inside a package or a primitive; Verilator 5.054 accepts it
   inside each.

@@ -65,7 +65,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §17.2, §17.3 | partial |
 | §23.11 | partial |
 | §33.2, §33.2.1, §33.3.1, §33.4.1, §33.4.2, §33.4.3 | partial |
-| A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.6.11 | partial |
+| A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.5.1, A.6.11 | partial |
 | §19.3–§19.10 | partial |
 | §15.5.3, §16.9.11, §16.13.5 | partial |
 | §11.12, §16.8, §16.12 | partial |
@@ -295,6 +295,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::default_nettype_reaches_the_files_after_it`
 - `tests/name_resolution.rs::default_nettype_inside_a_design_element_is_reported`
 - `tests/name_resolution.rs::default_nettype_is_inside_an_element_wherever_the_element_holds_it`
+- `tests/name_resolution.rs::default_nettype_inside_a_primitive_label_leaves_none_in_effect`
 - `tests/name_resolution.rs::default_nettype_outside_a_design_element_is_in_effect`
 - `tests/name_resolution.rs::default_nettype_inside_a_design_element_leaves_the_default_in_effect`
 - `tests/name_resolution.rs::default_nettype_with_a_bad_operand_inside_a_design_element_is_reported_once`
@@ -2266,7 +2267,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::an_override_only_use_clause_takes_the_configuration_suffix_of_the_cell_it_selects`
 - `tests/name_resolution.rs::the_label_of_endconfig_names_the_configuration`
 
-### A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.6.11
+### A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.5.1, A.6.11
 
 **Rules**
 
@@ -2278,7 +2279,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A signal of a clocking block, and a sequence, property or `let` it declares, is read as `cb.name` (§14.2, §14.3), through an interface port or a virtual interface too.
 - The name in `default clocking name;` is that of a clocking block, declared before or after it (§14.11).
 - The label of a method whose body a declaration outside the class gives names the method (§8.24).
-- The label of `endconfig` is the name of the configuration it closes (A.1.5), and the label of a named procedural block is compared by the parser (A.6.3).
+- The label of `endprimitive` names the primitive (A.5.1). The label of `endconfig` names the configuration (A.1.5), and the parser compares the label of a named procedural block (A.6.3).
 - A generate block and a clocking block written without a name have none for a label to repeat: the parser reports `if (1) begin end : other` and `default clocking @(posedge c); endclocking : other` at the label, as it does the label of an unnamed procedural block. The label introduces no name.
 - Icarus Verilog 13.0 and Verilator 5.054 refuse a label after an unnamed generate block. Verilator 5.054 accepts one after an unnamed default or global clocking block, which Icarus Verilog 13.0 reports as a syntax error.
 - Icarus Verilog 13.0 and Verilator 5.054 refuse a label of another name after `endmodule`, `endprogram`, `endpackage`, `endclass`, `endfunction` and `endtask` and after the `end` of a generate block; Verilator 5.054 reads no label after `endinterface`, and Icarus Verilog 13.0 reads no checker and no method declared outside its class. Verilator 5.054 refuses a label of another name after `endgroup`, `endsequence` and `endproperty` and accepts one after `endclocking`; Icarus Verilog 13.0 reports a syntax error on all four constructs. See the end label probes below.
@@ -2290,7 +2291,6 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 **Read by**
 
 - `check_end_labels`
-- `end_label`
 - `closed_label`
 - `out_of_block_label`
 
@@ -5222,7 +5222,7 @@ Each probe has the one top `top` and was run with Icarus Verilog 13.0
 --top-module top`). A label of another name after the keyword that closes a
 declaration is refused by the resolver at the label, and a label that names
 the declaration is a reference to it (A.1.2, A.2.3, A.2.4, A.2.10, A.2.11,
-A.4.2, A.6.11).
+A.4.2, A.5.1, A.6.11).
 
 | Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
 |---|---|---|---|
@@ -5231,6 +5231,7 @@ A.4.2, A.6.11).
 | `program p; endprogram : other` | `endprogram [ : program_identifier ]` (A.1.2). | Reject, `program end label other doesn't match program name p` | Reject |
 | `package p; int x; endpackage : other` | `endpackage [ : package_identifier ]` (A.1.2). | Reject, `package end label other doesn't match package name p` | Reject |
 | `class c; endclass : other` | `endclass [ : class_identifier ]` (A.1.2). | Reject, `class end label other doesn't match class name c` | Reject |
+| `primitive p (output o, input a, input b); … endprimitive : other` | `endprimitive [ : udp_identifier ]` (A.5.1). | Reject, `primitive end label other doesn't match primitive name p` | Reject, `End label 'other' does not match begin label 'p'` |
 | `module top; function void f(); endfunction : other endmodule` | `endfunction [ : function_identifier ]` (A.2.3). | Reject, `function end label other doesn't match function name f` | Reject |
 | `module top; task t(); endtask : other endmodule` | `endtask [ : task_identifier ]` (A.2.4). | Reject, `task end label other doesn't match task name t` | Reject |
 | `class c; task t(); endtask : other endclass` | A method of a class is a task. | Reject | Reject |
@@ -5249,6 +5250,8 @@ A.4.2, A.6.11).
 | A sequence and a property declared in `clocking ck @(posedge c)`, each with an end label | Each label must name its own declaration (A.2.10, A.6.11). | Reject, `syntax error` | Reject a mismatch with `ENDLABEL`. With matching labels, report unsupported assertion items in clocking blocks. |
 | `default clocking name;` naming a later clocking block, a variable, or nothing | The name is that of a clocking block (§14.11): accept the first, refuse the others. | Reject all three, `syntax error` | Accept the first; reject the others, `'c' is not a clocking identifier` and `Can't find definition of clocking` |
 
+`user_defined_primitives_are_read_as_both_references_read_them` checks
+the primitive label against both references during elaboration.
 `end_labels_match_the_references` holds all three to the verdicts they share,
 and `end_labels_a_reference_does_not_read_follow_the_standard` each to its
 own, as is `end_labels_of_verification_constructs_follow_the_standard` for the

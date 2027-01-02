@@ -2231,15 +2231,19 @@ fn a_default_nettype_inside_a_module_is_reported_and_changes_nothing() {
     }
 }
 
-/// A header the parser could not read names no module. The directive
-/// inside the module is reported all the same, beside the syntax error.
+/// A missing name in a header cannot come from a port or closing label.
+/// The directive is still reported alongside the syntax error.
 #[test]
-fn a_default_nettype_inside_a_module_without_a_name_is_reported() {
+fn a_default_nettype_inside_an_element_without_a_name_is_reported() {
     for (text, element) in [
         ("module ;\n`default_nettype none\nendmodule\n", "a module"),
         (
             "package ;\n`default_nettype none\nendpackage\n",
             "a package",
+        ),
+        (
+            "primitive (output o, input i); table 0 : 1; endtable endprimitive\n`default_nettype none\n: inv\n",
+            "a primitive",
         ),
     ] {
         let found = systemverilog(text);
@@ -3763,6 +3767,9 @@ fn the_index_of_a_named_primitive_output_declares_no_net() {
     let primitives = [
         "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive",
         "primitive inv(output o, input i); table 0 : 1; 1 : 0; endtable endprimitive",
+        // The closing label is not a port in either form of the header.
+        "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive : inv",
+        "primitive inv(output o, input i); table 0 : 1; 1 : 0; endtable endprimitive : inv",
     ];
     for primitive in primitives {
         for (connections, declares) in [

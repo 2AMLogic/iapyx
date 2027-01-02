@@ -90,6 +90,17 @@ fn user_defined_primitives_are_read_as_both_references_read_them() {
             None,
         ),
         (
+            "a closing label naming another primitive",
+            program(
+                &format!("primitive p (output o, input a, input b);\n{COMBINATIONAL}endprimitive : other\n"),
+                "p u1 (o, a, b);\n",
+            ),
+            Language::SystemVerilog,
+            Verdict::Refuses("primitive end label `other` doesn't match primitive name `p`"),
+            Verdict::Refuses("End label 'other' does not match begin label 'p'"),
+            Some("`other` does not name the primitive `p` it closes"),
+        ),
+        (
             "`reg` declared before `output`",
             program(
                 &format!(
