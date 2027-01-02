@@ -7043,6 +7043,97 @@ fn dynamic_arrays_and_queues_match_verilator_at_runtime() {
     );
 }
 
+/// IEEE 1800-2017 §10.10, §7.10.4. Verilator 5.054 folds fixed-size
+/// arrays and reads dynamic arrays and queues at run time. Icarus Verilog
+/// 13.0 cannot elaborate the fixed-size assignments or fold the queue.
+#[test]
+fn unpacked_concatenations_match_verilator() {
+    let fixed = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "localparam int A[3] = {1, 2, 3};",
+        functions: "function automatic int joined();
+                      int a[2] = {1, 2};
+                      int b[3];
+                      b = {a, 3};
+                      return b[0]*100 + b[1]*10 + b[2];
+                    endfunction
+                    function automatic int widened();
+                      byte b[2];
+                      b = {4'h6, 4'hf};
+                      return b[0]*100 + b[1];
+                    endfunction",
+    };
+    let cases = cases_of(&["A[0]*100 + A[1]*10 + A[2]", "joined()", "widened()"]);
+    compare_twin(
+        &["verilator"],
+        "fixed-concatenation",
+        "constant unpacked array concatenations",
+        &fixed,
+        &cases,
+        &module(&fixed, &cases),
+    );
+    let dynamic = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: "function automatic int ends();
+                      int q[$];
+                      q = {q, 7};
+                      q = {3, q};
+                      return q[0]*10 + q[1];
+                    endfunction
+                    function automatic int splice(input int pos);
+                      int q[$] = {1, 2, 4};
+                      int n;
+                      q = {q[0:pos-1], 3, q[pos:$]};
+                      n = q[0]*1000 + q[1]*100 + q[2]*10 + q[3];
+                      q = {q[0:1], q[3:$]};
+                      return n*1000 + q[0]*100 + q[1]*10 + q[2];
+                    endfunction
+                    function automatic int grow();
+                      int d[] = {1, 2, 3};
+                      d = {d, 5};
+                      return d.size()*1000 + d[0]*100 + d[2]*10 + d[3];
+                    endfunction
+                    function automatic int converted();
+                      int q[$] = {1'b1 + 1'b1, 8'd200 + 8'd100, 1.5, 2.5};
+                      return q[0]*10000 + q[1]*100 + q[2]*10 + q[3];
+                    endfunction
+                    function automatic int allocated();
+                      int d[];
+                      d = new[2]({1, 2});
+                      return d[0]*10 + d[1];
+                    endfunction
+                    function automatic int associative();
+                      int aa[int];
+                      int q[$];
+                      aa[3] = 1;
+                      aa[1] = 2;
+                      q = {aa};
+                      return q.size()*100 + q[0]*10 + q[1];
+                    endfunction",
+    };
+    let cases = cases_of(&[
+        "ends()",
+        "splice(2)",
+        "grow()",
+        "converted()",
+        "allocated()",
+        "associative()",
+    ]);
+    // Verilator 5.054 cannot build the direct associative splice. Its
+    // foreach visits these nonnegative keys in index order (§7.8).
+    let runtime = runtime_module(&dynamic, &cases)
+        .replace("q = {aa};", "foreach (aa[k]) q.push_back(aa[k]);");
+    compare_twin(
+        &["verilator"],
+        "variable-concatenation",
+        "queue and dynamic array concatenations",
+        &dynamic,
+        &cases,
+        &runtime,
+    );
+}
+
 /// The methods that write a dynamic array and a queue in a constant
 /// function (IEEE 1800-2017 §7.5, §7.10.2, §7.10.3): `push_back`,
 /// `push_front`, `insert`, `delete`, and `pop_front` and `pop_back` as the

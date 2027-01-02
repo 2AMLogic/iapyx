@@ -21,6 +21,9 @@ pub struct Diagnostics {
     pub(crate) encountered_syntax_error: bool,
     /// Errors caused solely by requesting the value of a runtime expression.
     runtime_value_errors: usize,
+    /// A runtime system call where the language requires a constant,
+    /// even if the enclosing expression is only being probed.
+    nonconstant_call: bool,
     errors: Vec<Diagnostic>,
     /// The errors that report a name declared twice in one scope, each one
     /// of `errors` as well.
@@ -83,6 +86,19 @@ impl Diagnostics {
     pub(super) fn runtime_value_error(&mut self, range: TextRange, message: String) {
         self.error(range, message);
         self.runtime_value_errors += 1;
+    }
+
+    /// A required constant inside an optional fold (for example a slice
+    /// width) must still fail the fold. Keep this out of the count of
+    /// errors that `failed_constant_probe` allows a type check to ignore.
+    pub(super) fn nonconstant_call(&mut self, range: TextRange, message: String) {
+        self.nonconstant_call = true;
+        self.error(range, message);
+    }
+
+    /// Whether evaluation needed a value only available at run time.
+    pub(crate) fn needs_runtime_value(&self) -> bool {
+        self.runtime_value_errors != 0 || self.nonconstant_call
     }
 
     /// An optional constant fold may fall back to type checking when its
@@ -168,6 +184,7 @@ impl Diagnostics {
         self.evaluation_limited |= other.evaluation_limited;
         self.encountered_syntax_error |= other.encountered_syntax_error;
         self.runtime_value_errors += other.runtime_value_errors;
+        self.nonconstant_call |= other.nonconstant_call;
         // Each evaluation fails independently, but two evaluations of the
         // same source read share a diagnostic in the combined list.
         other

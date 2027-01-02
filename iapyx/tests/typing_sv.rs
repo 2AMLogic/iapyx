@@ -12157,6 +12157,479 @@ fn packed_patterns_inside_aggregates_variables_and_constant_functions() {
     }
 }
 
+/// Unpacked array concatenation, IEEE 1800-2017 §7.10.4, §10.10.
+#[test]
+fn unpacked_concatenations_join_elements_and_arrays_in_order() {
+    let scope = scope_of_sv(
+        r#"function automatic int f();
+             int q[$];
+             q = {q, 7};
+             q = {3, q};
+             return q[0]*10 + q[1];
+           endfunction
+           localparam int P = f();
+           function automatic int splice(input int pos);
+             int q[$] = {};
+             int n;
+             q = {1, 2, 4};
+             q = {q[0:pos-1], 3, q[pos:$]};
+             n = q[0]*1000 + q[1]*100 + q[2]*10 + q[3];
+             q = {q[0:1], q[3:$]};
+             n = n*1000 + q[0]*100 + q[1]*10 + q[2];
+             q = {};
+             return n + q.size();
+           endfunction
+           function automatic int grow();
+             int d[] = {1, 2, 3};
+             int q[$:1];
+             d = {d, 5};
+             q = {d, 6};
+             return d.size()*10000 + d[3]*1000 + q.size()*100 + q[0]*10 + q[1];
+           endfunction
+           function automatic int rows();
+             int q[$][$];
+             int a[2][2] = '{ {1, 2}, {3, 4} };
+             q[0] = {32'd5};
+             q = {q, a[1]};
+             return q.size()*100 + q[0][0]*10 + q[1][1];
+           endfunction
+           function automatic int once();
+             int a[$] = {1, 2, 3};
+             int b[$] = {a.pop_front(), a.pop_front(), a};
+             return b[0]*1000 + b[1]*100 + b[2]*10 + a.size();
+           endfunction
+           function automatic int dynamic_row();
+             int q[$] = {32'd1, 32'd2};
+             int a[3] = {q, 3};
+             return a[0]*100 + a[1]*10 + a[2];
+           endfunction
+           localparam int A[2:1] = {1, 2};
+           localparam int B[3] = {A, 3};"#,
+    );
+    for (expression, expected) in [
+        ("P", 37),
+        ("splice(2)", 1234124),
+        ("grow()", 45212),
+        ("rows()", 254),
+        ("once()", 1231),
+        ("dynamic_row()", 123),
+        ("B[0]*100+B[1]*10+B[2]", 123),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn unpacked_concatenations_keep_queue_bounds_in_shared_pattern_entries() {
+    for entry in [
+        "2{1'bx ? {1, 2, 3} : {1, 2, 4}}",
+        "Q: 1'bx ? {1, 2, 3} : {1, 2, 4}",
+        "2{1 ? {1, 2} : a}",
+        "Q: 1 ? {1, 2} : a",
+    ] {
+        let scope = scope_of_sv(&format!(
+            "typedef int Q[$];
+             function automatic int f();
+               int a[$:1];
+               int q[2][$:1] = '{{{entry}}};
+               return 10*q[0].size() + q[1].size();
+             endfunction
+             localparam int P = f();"
+        ));
+        assert_eq!(eval_sv(&scope, "P").to_i128(), Some(22), "{entry}");
+    }
+
+    // One pop leaves {9} in `src`. Both arms for `a` retain {1, 2}.
+    // For `b`, equal lengths default only the differing element (§11.4.11).
+    // With an empty tail the lengths differ, so `b` is empty. Applying
+    // the bounds after combining would incorrectly empty `a` too.
+    for entry in [
+        "2{1'bx ? {src.pop_front(), 2, 3} : {1, 2, tail}}",
+        "Q: 1'bx ? {src.pop_front(), 2, 3} : {1, 2, tail}",
+        // Both forms inherit the bound even when one arm is a pattern.
+        "Q: 1'bx ? '{src.pop_front(), 2, 3} : {1, 2, tail}",
+    ] {
+        for fields in ["int a[$:1]; int b[$:2];", "int b[$:2]; int a[$:1];"] {
+            let scope = scope_of_sv(&format!(
+                "typedef int Q[$];
+                 function automatic Q f(input Q tail);
+                   int src[$] = {{1, 9}};
+                   struct {{ {fields} }} s = '{{{entry}}};
+                   return {{src, s.a, s.b}};
+                 endfunction"
+            ));
+            for (call, expected) in [("f({4})", "Q'{9, 1, 2, 1, 2, 0}"), ("f({})", "Q'{9, 1, 2}")] {
+                assert_eq!(
+                    eval_sv(&scope, call),
+                    eval_sv(&scope, expected),
+                    "{fields} {entry} {call}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unpacked_concatenations_splice_associative_entries_in_key_order() {
+    let scope = scope_of_sv(
+        r#"typedef int map_t[int];
+           function automatic int ordered();
+             int aa[int] = '{default: 8};
+             int empty[int];
+             int q[$];
+             int d[];
+             int a[3];
+             int b[$:1];
+             aa[3] = 1;
+             aa[1] = 2;
+             q = {aa};
+             if (q.size()*100 + q[0]*10 + q[1] != 221) return -1;
+             aa[-1] = 5;
+             a = {aa};
+             q = {q, empty, aa};
+             d = {aa, 7};
+             b = {aa, aa};
+             if (q.size() != 5 || q[2] != 5 || q[4] != 1) return -2;
+             if (d.size() != 4 || d[3] != 7 || b.size() != 2 || b[1] != 2) return -3;
+             if (0) q = {aa};
+             return 100*a[0] + 10*a[1] + a[2];
+           endfunction
+           function automatic int wildcard_keys();
+             int aa[*];
+             int q[$];
+             aa[3] = 1;
+             aa[1] = 2;
+             aa[-8'sd1] = 5;
+             q = {aa};
+             return 100*q[0] + 10*q[1] + q[2];
+           endfunction
+           function automatic int strings();
+             int aa[string];
+             byte q[$];
+             aa["z"] = 257;
+             aa["a"] = 258;
+             q = {aa, aa};
+             return q.size()*100 + q[0]*10 + q[3];
+           endfunction
+           function automatic int whole();
+             map_t aa;
+             map_t q[$];
+             aa[3] = 7;
+             q = {aa, aa};
+             return q.size()*10 + q[1][3];
+           endfunction"#,
+    );
+    for (expression, expected) in [
+        ("ordered()", 521),
+        ("wildcard_keys()", 215),
+        ("strings()", 421),
+        ("whole()", 27),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn unpacked_concatenations_convert_self_determined_items() {
+    let scope = scope_of_sv(
+        r#"localparam byte B[2] = {4'h6, 4'hf};
+           localparam int I[4] = {1'b1 + 1'b1, 8'd200 + 8'd100, 1.5, 2.5};
+           localparam int V[2] = {{4'h6, 4'hf}, {2{4'h1}}};
+           localparam int U[2] = {'1, 1'b1};
+           function automatic int unbased();
+             int q[$] = {'1, 1'b1};
+             return q[0]*10 + q[1];
+           endfunction
+           function automatic int text();
+             string s[$] = {"ab", "c"};
+             real r[$];
+             s = {s, "abc"};
+             r = {r, 1.5};
+             return s.size() == 3 && s[0] == "ab" && s[1] == "c" && s[2] == "abc" && r[0] == 1.5;
+           endfunction"#,
+    );
+    for (expression, expected) in [
+        ("B[0]*100+B[1]", 615),
+        ("I[0]", 0),
+        ("I[1]", 44),
+        ("I[2]", 2),
+        ("I[3]", 3),
+        ("V[0]", 0x6f),
+        ("V[1]", 0x11),
+        ("U[0]", 1),
+        ("U[1]", 1),
+        ("unbased()", 11),
+        ("text()", 1),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn unpacked_concatenations_take_their_assignment_context() {
+    let scope = scope_of_sv(
+        "typedef int row_t[2];
+         typedef union tagged { row_t row; void empty; } u_t;
+         function automatic row_t make(input int n);
+           return ({n, n+1});
+         endfunction
+         function automatic int read_row(input row_t a = {5, 6});
+           return a[0]*10 + a[1];
+         endfunction
+         function automatic int allocated();
+           int a[];
+           a = new[2]({1, 2});
+           return a[0]*10 + a[1];
+         endfunction
+         function automatic int choose(input int n);
+           int q[$];
+           u_t u = tagged row {7, 8};
+           q = n ? ({1, 2}) : {3};
+           return read_row(u.row)*100 + q.size()*10 + q[0];
+         endfunction
+         function automatic int cast_row(input bit n);
+           u_t u = u_t'({n} ? (tagged row {1, 2}) : (tagged row {3, 4}));
+           return read_row(u.row);
+         endfunction
+         localparam int C[2] = ({1, 2}:{3, 4}:{5, 6});
+         localparam int D[2] = 1 ? {7, 8} : {1, 2};
+         localparam row_t Rows[2] = {row_t'{1, 2}, row_t'{3, 4}};
+         localparam int ByDefault[2][2] = '{default: {4'h1, 4'h2}};",
+    );
+    for (expression, expected) in [
+        ("read_row({1, 2})", 12),
+        ("read_row(make(3))", 34),
+        ("read_row()", 56),
+        ("allocated()", 12),
+        ("read_row(C)", 34),
+        ("read_row(D)", 78),
+        ("read_row(Rows[1])", 34),
+        ("ByDefault[1][0]", 0x12),
+        ("ByDefault[1][1]", 0x12),
+        ("choose(1)", 7821),
+        ("choose(0)", 7813),
+        ("cast_row(1)", 12),
+        ("cast_row(0)", 34),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn skipped_vector_concatenations_keep_their_vector_context() {
+    let scope = scope_of_sv(
+        "localparam int W = 1;
+         function automatic int g(input int row[2], input int n);
+           return row[0] + n;
+         endfunction
+         function automatic int f(input logic [W-1:0] a);
+           int r = 5;
+           logic [3:0] v[2];
+           if (W > 1) begin
+             int b = {a[W-2:0], 1'b0};
+             r = {a[W-2:0], 1'b1};
+             v[0][1:2] = {1'b1, 1'b0};
+             r = g(.n({a[W-2:0], 1'b1}), .row({1, 2}));
+           end
+           return r;
+         endfunction
+         localparam int P = f(1'b1);",
+    );
+    assert_eq!(eval_sv(&scope, "P").to_i128(), Some(5));
+    one_error_at(
+        "function automatic int f(input logic [3:0] a);
+           if (1) return {a[1:2], 1'b0};
+           return 0;
+         endfunction localparam int P = f(1);",
+        "[1:2]",
+        "wrong side",
+    );
+}
+
+#[test]
+fn unpacked_concatenations_are_checked_without_execution() {
+    // The declaration walk checks the array target even when the enclosing
+    // statement, call or initializer never runs. A nested call supplies its
+    // own target, independently of the result of the outer call.
+    for statement in [
+        "a = (1 ? {1} : {2, 3});",
+        "begin int rows[3][2]; rows[0] = {1}; end",
+        "begin int b[3]; b[0:1] = {1}; end",
+        "begin struct { int row[2]; } s; s.row = {1}; end",
+        "begin int q[$][2]; q.push_back({1}); end",
+        "begin int b[2] = {1}; end",
+        "return first({1});",
+        "return id(first(.row({1})));",
+    ] {
+        one_error_at(
+            &format!(
+                "function automatic int first(input int row[2]); return row[0]; endfunction
+                 function automatic int id(input int n); return n; endfunction
+                 function automatic int f();
+                   int a[2];
+                   if (0) {statement}
+                   return 0;
+                 endfunction localparam int P = f();"
+            ),
+            "{1}",
+            "2 elements",
+        );
+    }
+    one_error_at(
+        "typedef int row_t[2];
+         function automatic row_t f();
+           if (0) return {1};
+           return {2, 3};
+         endfunction localparam row_t P = f();",
+        "{1}",
+        "2 elements",
+    );
+    one_error_at(
+        "function automatic int f();
+           chandle h;
+           int d[];
+           if (0) d = new[1]({h});
+           return 0;
+         endfunction localparam int P = f();",
+        "h",
+        "assignment compatible",
+    );
+    for source in ["chandle h;", "chandle h[2];"] {
+        one_error_at(
+            &format!(
+                "function automatic int f();
+                   {source} int q[$]; if (0) q = {{h}}; return 0;
+                 endfunction localparam int P = f();"
+            ),
+            "h",
+            "assignment compatible",
+        );
+    }
+    scope_of_sv(
+        "function automatic int handles();
+           chandle h, a[2], q[$];
+           if (0) q = {h, a};
+           return 0;
+         endfunction localparam int P = handles();",
+    );
+    let scope = scope_of_sv(
+        "function automatic int f(input int a[2] = {1, 2});
+           int q[$] = {a, 3};
+           if (0) q = {q, 7};
+           q = {1, 2};
+           return q[1];
+         endfunction
+         int v = f();
+         localparam int A = 1 ? 4 : f({5, 6});
+         localparam int B = f();",
+    );
+    assert_eq!(eval_sv(&scope, "A").to_i128(), Some(4));
+    assert_eq!(eval_sv(&scope, "B").to_i128(), Some(2));
+}
+
+#[test]
+fn unpacked_concatenations_diagnose_the_item_or_the_braces() {
+    for (declaration, at, message) in [
+        ("int a[int] = {1, 2};", "{1, 2}", "associative array"),
+        ("int q[$] = {9{1}};", "{9{1}}", "replication"),
+        ("string s; int a[2] = {1, s};", "s", "assignment compatible"),
+        ("int a[1][2] = {'{1, 2}};", "'{1, 2}", "self-determined"),
+        ("int a[2] = {1};", "{1}", "2 elements"),
+        ("int a[2] = {};", "{}", "0 elements"),
+        (
+            "string s; int q[$:1] = {1, 2, s};",
+            "s",
+            "assignment compatible",
+        ),
+        ("string a[int]; int q[$] = {a};", "a", "assignment compatible"),
+        ("event h; int q[$] = {h};", "h", "assignment compatible"),
+        ("int a[int]; int q[$] = a;", "a", "target"),
+        (
+            "function automatic int f(); int a[int]; int b[2]; a[0] = 1; b = {a}; return 0; endfunction localparam int P = f();",
+            "{a}",
+            "2 elements",
+        ),
+        (
+            "localparam int D[] = {1}; localparam int A[3] = {D, 2};",
+            "{D, 2}",
+            "3 elements",
+        ),
+        ("int a[2]; int b[2] = {a, 3};", "{a, 3}", "3 elements"),
+        ("int q[$]; int x = {q, 1};", "q", "shall be integral"),
+        ("real r; int x = {r, 1'b1};", "r", "shall be integral"),
+        (
+            "localparam string S = \"a\"; localparam X = {S, 5};",
+            "5",
+            "shall be sized",
+        ),
+        ("int a[1][2] = {{1, 2}};", "1", "shall be sized"),
+        ("typedef int t[2]; t a = t'({1, 2});", "1", "shall be sized"),
+        ("int a[2][2] = '{default: {1, 2}};", "1", "shall be sized"),
+    ] {
+        one_error_at(declaration, at, message);
+    }
+    one_error_at(
+        "function automatic int f(); int a[2]; if (0) a = {1}; return 0; endfunction localparam int P = f();",
+        "{1}", "2 elements",
+    );
+}
+
+#[test]
+fn unpacked_concatenations_charge_retained_elements_to_the_width_limit() {
+    one_error_at(
+        "function automatic int f();
+           int aa[int];
+           logic [65535:0] q[$];
+           for (int i = 0; i < 17; i++) aa[i] = i;
+           q = {aa};
+           return q.size();
+         endfunction localparam int P = f();",
+        "{aa}",
+        "the widest a value may be",
+    );
+    one_error_at(
+        "function automatic int f();
+           logic [65535:0] w = '0;
+           logic [65535:0] q[$] = {w};
+           for (int i = 0; i < 5; i++) q = {q, q};
+           return q.size();
+         endfunction localparam int P = f();",
+        "{q, q}",
+        "the widest a value may be",
+    );
+    let scope = scope_of_sv(
+        "function automatic int bounded();
+           logic [65535:0] w = '0;
+           logic [65535:0] q[$:15] = {w};
+           for (int i = 0; i < 5; i++) q = {q, q};
+           return q.size();
+         endfunction
+         function automatic int shared();
+           logic [65535:0] row[16] = '{default: 1};
+           logic [65535:0] q[2][$:0] = '{2{{row, row}}};
+           return q[0].size() + q[1].size();
+         endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "bounded()").to_i128(), Some(16));
+    assert_eq!(eval_sv(&scope, "shared()").to_i128(), Some(2));
+}
+
 /// IEEE 1800-2017 §10.9.1, §7.10.3. The greatest explicit index sizes a
 /// dynamic array or queue. A default fills holes and creates none by itself.
 #[test]

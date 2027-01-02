@@ -789,7 +789,7 @@ impl Elaborator<'_> {
     fn constant_condition(&self, ctx: Ctx, node: &SyntaxNode) -> Option<bool> {
         let condition = ast::exprs(node).next()?;
         let loc = self.loc(&condition);
-        self.with_procedural_site(ctx, loc, |site| {
+        self.with_expression_site(ctx, loc, |site| {
             plan::expression_resolved(self.hierarchy, ctx.plan_scope, &condition, site)
         })
         .value
@@ -1070,8 +1070,8 @@ impl Elaborator<'_> {
         // around included, and a genvar are no block or task.
         let variable = match declaration {
             Some(super::LexicalDeclaration::Object(id)) => Some(self.design().object(id).loc),
-            None => later,
-            Some(super::LexicalDeclaration::NonValue(super::NonValueName::Genvar)) => {
+            None => later.map(|id| self.design().object(id).loc),
+            Some(super::LexicalDeclaration::NonValue(super::NonValueName::Genvar(_))) => {
                 self.error(
                     Code::Undeclared,
                     loc,
@@ -1730,7 +1730,7 @@ impl Elaborator<'_> {
     /// The left side of an assignment.
     fn lvalue_of(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
         match self.lvalue_node(node) {
-            Some(target) => self.assignment_target(ctx, &target, false),
+            Some(target) => self.assignment_target(ctx, &target),
             None => self.unread_expr(self.loc(node)),
         }
     }
@@ -1740,7 +1740,7 @@ impl Elaborator<'_> {
         match self.lvalue_node(node) {
             Some(target) => match self.pattern_target(&target) {
                 Some(unread) => unread,
-                None => self.lvalue(ctx, &target, false),
+                None => self.lower_expr(ctx, &target),
             },
             None => self.unread_expr(self.loc(node)),
         }
@@ -1874,7 +1874,7 @@ impl Elaborator<'_> {
     ) -> Option<DataType> {
         let loc = self.loc(operand);
         let lowered = self.lowered();
-        let read = self.with_procedural_site(ctx, loc, |site| {
+        let read = self.with_expression_site(ctx, loc, |site| {
             plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, operand, site, lowered)
         });
         match read {

@@ -147,8 +147,10 @@ pub(crate) struct Ctx {
     in_process: bool,
     /// Read select operands and replication counts for an instance-array actual.
     array_actual: bool,
-    /// Keep the values of the constant select operands of a port connection.
-    port_actual: bool,
+    /// Fold select operands in connections and continuous assignment targets.
+    fold_selects: bool,
+    /// Which undeclared names can introduce nets in this expression.
+    implicit_nets: ImplicitNets,
     /// The enclosing subroutine while lowering a declaration initializer.
     initializer: Option<SubroutineId>,
     /// What a hierarchical name of the expression being lowered stands for.
@@ -156,6 +158,18 @@ pub(crate) struct Ctx {
     /// The body whose call restrictions apply here. Detached fork branches
     /// run as processes of their own (IEEE 1800 §13.4.4).
     body: crate::body_rules::Body,
+}
+
+/// Where a bare identifier can declare a net (IEEE 1364-2005 §4.5,
+/// IEEE 1800 §6.10). A constant operand always takes the ordinary rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImplicitNets {
+    None,
+    /// Any value operand of an input connection.
+    Input,
+    /// A continuous assignment or a driven connection can declare the
+    /// destination itself and the destinations in a concatenation.
+    Target,
 }
 
 #[derive(Clone, Copy)]
@@ -167,9 +181,10 @@ enum LexicalDeclaration {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NonValueName {
     Block(Loc),
-    GenerateBlock,
-    Instance,
-    Genvar,
+    GenerateBlock(Loc),
+    /// An instance of a module, a gate or a primitive.
+    Instance(Loc),
+    Genvar(Loc),
     /// Keep the location and type of the same declaration together (IEEE
     /// 1800-2017 §6.18). An unsupported typedef is known by name alone.
     Typedef {
@@ -182,13 +197,30 @@ enum NonValueName {
 }
 
 impl Elaborator<'_> {
+    /// Where a declaration stands, for the uses it has to precede. An
+    /// unsupported typedef is known by name alone.
+    fn declared_loc(&self, declaration: LexicalDeclaration) -> Option<Loc> {
+        match declaration {
+            LexicalDeclaration::Object(id) => Some(self.design().object(id).loc),
+            LexicalDeclaration::NonValue(kind) => match kind {
+                NonValueName::Block(loc)
+                | NonValueName::GenerateBlock(loc)
+                | NonValueName::Instance(loc)
+                | NonValueName::Genvar(loc)
+                | NonValueName::Clocking(loc) => Some(loc),
+                NonValueName::Typedef { read } => read.map(|(loc, _)| loc),
+                NonValueName::Subroutine(id) => Some(self.design().subroutine(id).loc),
+            },
+        }
+    }
+
     /// Why a name that is no value cannot be used as one.
     fn value_error(&self, kind: NonValueName, name: &str) -> String {
         let the = match kind {
             NonValueName::Block(_) => return block_value_error(name),
-            NonValueName::GenerateBlock => "a generate block".to_owned(),
-            NonValueName::Instance => "an instance".to_owned(),
-            NonValueName::Genvar => return genvar_value_error(name),
+            NonValueName::GenerateBlock(_) => "a generate block".to_owned(),
+            NonValueName::Instance(_) => "an instance".to_owned(),
+            NonValueName::Genvar(_) => return genvar_value_error(name),
             NonValueName::Typedef { .. } => "a type".to_owned(),
             NonValueName::Clocking(_) => "a clocking block".to_owned(),
             NonValueName::Subroutine(id) => match self.design().subroutine(id).kind {
@@ -221,7 +253,6 @@ pub(crate) struct Elaborator<'a> {
     defs: HashMap<String, DefId>,
     /// The module declaration of each definition, by definition index.
     modules: Vec<Option<ModuleDecl>>,
-    default_nettypes: Vec<NetTypeHistory>,
     /// What an `input`, `output` or `inout` declaration of a body says
     /// about a port, by instance and name.
     port_views: HashMap<(InstanceId, String), decl::View>,
@@ -242,6 +273,14 @@ pub(crate) struct Elaborator<'a> {
     /// Self-determined types of array operands whose layout is not in the
     /// design: operators, system functions and selects beyond a single vector.
     array_types: HashMap<ExprId, crate::typing::DataType>,
+    /// The packed replications with a count of zero, which a concatenation
+    /// ignores beside an operand of a positive size.
+    zero_replications: std::collections::HashSet<ExprId>,
+    /// The concatenations that hold replications alone, until each count is
+    /// known: their operands and their place.
+    replications_alone: Vec<(Vec<ExprId>, Loc)>,
+    /// The replications that are operands of a concatenation, by place.
+    concatenated: std::collections::HashSet<Loc>,
     /// The actual of an instance array that calls a function, by the scope
     /// the array is written in and the place of the connection, so that
     /// every element connects the one expression.
@@ -388,13 +427,15 @@ fn lower(
         diagnostics: Vec::new(),
         defs: HashMap::new(),
         modules: Vec::new(),
-        default_nettypes: Vec::new(),
         port_views: HashMap::new(),
         port_data: HashMap::new(),
         port_conflicts: std::collections::HashSet::new(),
         port_selects: HashMap::new(),
         array_constants: HashMap::new(),
         array_types: HashMap::new(),
+        zero_replications: std::collections::HashSet::new(),
+        replications_alone: Vec::new(),
+        concatenated: std::collections::HashSet::new(),
         array_calls: HashMap::new(),
         operator_operands: 0,
         fixed_slices: Vec::new(),
@@ -480,13 +521,6 @@ impl Elaborator<'_> {
                 }
                 self.report(Diagnostic::from_syntax(self.unit, found));
             }
-            let nettypes = NetTypeHistory::read(&root, None, |token, message| {
-                self.report(
-                    Diagnostic::error(Code::Syntax, self.token_loc(token), message)
-                        .in_section(Section::ImplicitNets),
-                );
-            });
-            self.default_nettypes.push(nettypes);
             self.check_design_declarations(&root);
             self.collect_definitions(&root);
         }
@@ -597,12 +631,12 @@ impl Elaborator<'_> {
         self.error(Code::Call, loc, message);
     }
 
-    /// Reports what is wrong with an actual as a whole, unless it holds a
-    /// call of a system task: the lowering of the call reported it, and the
-    /// call is the one error of the actual.
+    /// An invalid select or call already diagnosed while lowering an
+    /// actual needs no further error about the actual as a whole.
     pub(crate) fn actual_error(&mut self, actual: ExprId, code: Code, message: String) {
-        if !self.calls_a_system_task(actual) {
-            self.error(code, self.design().expr(actual).loc, message);
+        let loc = self.design().expr(actual).loc;
+        if !self.reported_in_apart_from_selects(loc) && !self.calls_a_system_task(actual) {
+            self.error(code, loc, message);
         }
     }
 
@@ -714,13 +748,46 @@ impl Elaborator<'_> {
             .is_some_and(|branch| branch.contains_range(node.text_range()))
     }
 
-    // ---- the directives -------------------------------------------------
-
-    /// The default net type at an offset, initially `wire` in each unit.
     fn default_nettype_at(&self, offset: u32) -> Option<NetType> {
-        self.default_nettypes[self.unit as usize].at(offset)
+        self.hierarchy
+            .default_nettype_at(self.unit as usize, offset)
+    }
+}
+
+/// Read once, before hierarchy construction. Planning and lowering need
+/// the same port directions and the same default net type at each use.
+struct DeclarationReader<'a> {
+    file: usize,
+    diagnostics: &'a mut Vec<Diagnostic>,
+}
+
+impl DeclarationReader<'_> {
+    fn loc(&self, node: &SyntaxNode) -> Loc {
+        plan::loc(self.file, node.text_range())
     }
 
+    fn error(&mut self, code: Code, loc: Loc, message: String) {
+        self.diagnostics.push(Diagnostic::error(code, loc, message));
+    }
+
+    fn unsupported(&mut self, section: Section, loc: Loc, what: &str) {
+        self.diagnostics
+            .push(Diagnostic::unsupported(section, loc, what));
+    }
+
+    /// Records `` `default_nettype `` and `` `resetall `` by position (IEEE 1364-2005 clause 19).
+    fn collect_default_nettypes(&mut self, root: &SyntaxNode) -> NetTypeHistory {
+        let file = self.file;
+        NetTypeHistory::read(root, None, |token, message| {
+            self.diagnostics.push(
+                Diagnostic::error(Code::Syntax, plan::loc(file, token.text_range()), message)
+                    .in_section(Section::ImplicitNets),
+            );
+        })
+    }
+}
+
+impl Elaborator<'_> {
     // ---- definitions ----------------------------------------------------
 
     /// Lists what the text defines: its modules, and every other
@@ -807,7 +874,14 @@ impl Elaborator<'_> {
             self.report(diagnostic);
             return;
         }
-        let (ports, written) = self.header_ports(&module);
+        let Some(index) = self.hierarchy.definition(&name) else {
+            return;
+        };
+        let definition = &self.hierarchy.definitions[index];
+        let (ports, written) = definition.header_ports.clone();
+        for diagnostic in &definition.port_diagnostics {
+            self.report(diagnostic.clone());
+        }
         let params = self.header_params(&module);
         let kind = match node.kind() {
             INTERFACE_DECL => DefKind::Interface,
@@ -961,7 +1035,9 @@ impl Elaborator<'_> {
             plan::DefinitionKind::Interface | plan::DefinitionKind::Program
         )
     }
+}
 
+impl DeclarationReader<'_> {
     /// The ports a module's header lists, in order, and, for each port a
     /// non-ANSI header binds to part of its object or to a concatenation
     /// of its objects, what it writes besides the name (IEEE 1364-2005
@@ -1043,7 +1119,10 @@ impl Elaborator<'_> {
                             members: Vec::new(),
                             direction,
                             default: direction == Some(Direction::Input) && item.value().is_some(),
-                            loc: self.name_loc(item.syntax()),
+                            loc: item
+                                .syntax()
+                                .child_node(NAME)
+                                .map_or_else(|| self.loc(item.syntax()), |name| self.loc(&name)),
                         });
                     }
                 }
@@ -1301,7 +1380,9 @@ impl Elaborator<'_> {
             bindable,
         }
     }
+}
 
+impl Elaborator<'_> {
     /// The parameters a module header's `#( ... )` lists, in order.
     fn header_params(&self, module: &ModuleDecl) -> Vec<Param> {
         let Some(decl) = module.header().and_then(|header| header.params()) else {
@@ -1352,7 +1433,8 @@ impl Elaborator<'_> {
                         plan_scope: id,
                         in_process: false,
                         array_actual: false,
-                        port_actual: false,
+                        fold_selects: false,
+                        implicit_nets: ImplicitNets::None,
                         initializer: None,
                         names: HierarchicalNames::Read,
                         body: crate::body_rules::Body::Process,
@@ -1446,7 +1528,8 @@ impl Elaborator<'_> {
                     plan_scope: id,
                     in_process: false,
                     array_actual: false,
-                    port_actual: false,
+                    fold_selects: false,
+                    implicit_nets: ImplicitNets::None,
                     initializer: None,
                     names: HierarchicalNames::Read,
                     body: crate::body_rules::Body::Process,
@@ -1817,7 +1900,7 @@ impl Elaborator<'_> {
         &'s self,
         ctx: Ctx,
         name: &'s str,
-    ) -> impl Iterator<Item = LexicalDeclaration> + 's {
+    ) -> impl Iterator<Item = (ScopeId, LexicalDeclaration)> + 's {
         let design = self.design();
         let key = identifier_key(name);
         std::iter::successors(Some(ctx.scope), |&scope| design.scope(scope).parent).filter_map(
@@ -1832,14 +1915,15 @@ impl Elaborator<'_> {
                             .copied()
                             .map(LexicalDeclaration::NonValue)
                     })
+                    .map(|declaration| (scope, declaration))
             },
         )
     }
 
     pub(crate) fn lookup(&self, ctx: Ctx, name: &str) -> Option<ObjectId> {
         match self.declarations_named(ctx, name).next()? {
-            LexicalDeclaration::Object(id) => Some(id),
-            LexicalDeclaration::NonValue(_) => None,
+            (_, LexicalDeclaration::Object(id)) => Some(id),
+            (_, LexicalDeclaration::NonValue(_)) => None,
         }
     }
 
@@ -1863,50 +1947,134 @@ impl Elaborator<'_> {
         }
     }
 
-    /// A later variable cannot hide an earlier, enclosing declaration at
-    /// the reference position in a procedural scope (IEEE 1800 §6.5). Nor
-    /// can a parameter of the subroutine whose body is being read in order
-    /// when a port's completing declaration has declared it ahead of its
-    /// place.
+    /// Whether a declaration stands after the use at `loc`.
+    fn follows(&self, declaration: LexicalDeclaration, loc: Loc) -> bool {
+        // A specparam in a specify block has no order constraint (§6.20.5).
+        if let LexicalDeclaration::Object(id) = declaration {
+            if let ObjKind::Specparam { ordered: false, .. } = self.design().object(id).kind {
+                return false;
+            }
+        }
+        self.declared_loc(declaration)
+            .is_some_and(|declared| declared.unit == loc.unit && declared.start > loc.start)
+    }
+
+    /// Search outwards past objects declared after the use (IEEE 1800
+    /// §23.9). Connections and procedural reads see the same declaration.
+    /// Keep the nearest skipped object for a diagnostic if none is visible.
+    /// A block, an instance or a subroutine is found in either order, as
+    /// the name of a scope or of a call can precede it.
     fn visible_declaration(
         &self,
         ctx: Ctx,
         name: &str,
         loc: Loc,
-    ) -> (Option<LexicalDeclaration>, Option<Loc>) {
+    ) -> (Option<LexicalDeclaration>, Option<ObjectId>) {
         let mut later = None;
-        let visible = self.declarations_named(ctx, name).find(|&declaration| {
-            let LexicalDeclaration::Object(id) = declaration else {
-                return true;
-            };
-            let object = self.design().object(id);
-            let later_variable = matches!(object.kind, ObjKind::Var | ObjKind::Net(_));
-            if ctx.in_process
-                && later_variable
-                && object.loc.unit == loc.unit
-                && loc.start < object.loc.start
-            {
-                later.get_or_insert(object.loc);
-                return false;
-            }
-            true
-        });
+        let visible = self
+            .declarations_named(ctx, name)
+            .map(|(_, declaration)| declaration)
+            .find(|&declaration| match declaration {
+                LexicalDeclaration::Object(id) if self.follows(declaration, loc) => {
+                    later.get_or_insert(id);
+                    false
+                }
+                _ => true,
+            });
         (visible, later)
     }
 
-    fn expression_object(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
-        let (visible, later) = self.visible_declaration(ctx, name, loc);
+    /// [`Self::visible_declaration`] for a name used as a value. In a
+    /// connection or on the left of a continuous assignment no later
+    /// declaration of any kind is a previous one: an instance or a block
+    /// named further on leaves the name to an earlier enclosing declaration
+    /// or to an implicit net (IEEE 1800 §6.10), and the planner declares its
+    /// implicit nets by the same order. Any other read of a name a later
+    /// block or instance of the scope takes is an error. The nearest
+    /// declaration skipped comes second, with the scope that holds it.
+    fn visible_value(
+        &self,
+        ctx: Ctx,
+        name: &str,
+        loc: Loc,
+    ) -> (
+        Option<LexicalDeclaration>,
+        Option<(ScopeId, LexicalDeclaration)>,
+    ) {
+        let mut later = None;
+        let visible = self
+            .declarations_named(ctx, name)
+            .find(|&(scope, declaration)| {
+                let ordered =
+                    ctx.fold_selects || matches!(declaration, LexicalDeclaration::Object(_));
+                let follows = ordered && self.follows(declaration, loc);
+                if follows {
+                    later.get_or_insert((scope, declaration));
+                }
+                !follows
+            })
+            .map(|(_, declaration)| declaration);
+        (visible, later)
+    }
+
+    /// Whether a connection or a continuous assignment target reads `id`, a
+    /// parameter its own scope declares after it, as name resolution does.
+    /// It is no net the use could declare, and both references accept the
+    /// connection.
+    fn reads_later_parameter(&self, ctx: Ctx, id: ObjectId) -> bool {
+        let object = self.design().object(id);
+        ctx.fold_selects
+            && object.scope == ctx.scope
+            && matches!(object.kind, ObjKind::Param { .. })
+    }
+
+    fn expression_object(
+        &mut self,
+        ctx: Ctx,
+        name: &str,
+        loc: Loc,
+        implicit: bool,
+    ) -> Option<ObjectId> {
+        let (visible, later) = self.visible_value(ctx, name, loc);
         if let Some(declaration) = visible {
             return self.referenced_object(declaration, name, loc);
         }
-        if let Some(declaration) = later {
+        // A later declaration in this scope would collide with an
+        // implicit net. Report the earlier use at its source position. A
+        // parameter alone is read there, as name resolution reads it.
+        match later {
+            Some((_, LexicalDeclaration::Object(id))) if self.reads_later_parameter(ctx, id) => {
+                Some(id)
+            }
+            Some((scope, _)) if scope == ctx.scope => self.missing_object(ctx, name, loc, later),
+            _ if implicit => self.implicit_net(ctx, name, loc),
+            _ => self.missing_object(ctx, name, loc, later),
+        }
+    }
+
+    fn missing_object(
+        &mut self,
+        ctx: Ctx,
+        name: &str,
+        loc: Loc,
+        later: Option<(ScopeId, LexicalDeclaration)>,
+    ) -> Option<ObjectId> {
+        let later = later.map(|(_, declaration)| declaration);
+        if let Some(declaration @ LexicalDeclaration::NonValue(_)) = later {
+            return self.referenced_object(declaration, name, loc);
+        }
+        if let Some(LexicalDeclaration::Object(id)) = later {
+            // A specparam has its own declaration-order diagnostic.
+            if !self.check_reference_order(id, loc) {
+                return None;
+            }
             self.report(
                 Diagnostic::error(
                     Code::Undeclared,
                     loc,
                     format!("`{name}` is used before its declaration"),
                 )
-                .with_note(declaration, "declared here"),
+                .with_note(self.design().object(id).loc, "declared here"),
             );
         } else if self.is_module_scope(ctx, name) {
             self.error(
@@ -1928,11 +2096,12 @@ impl Elaborator<'_> {
             let instance = self.design().instance(found.instance);
             if instance.name == name
                 || self.design().def(instance.def).name == name
-                || self
-                    .non_value_names
-                    .get(&id)
-                    .and_then(|names| names.get(identifier_key(name)))
-                    == Some(&NonValueName::Instance)
+                || matches!(
+                    self.non_value_names
+                        .get(&id)
+                        .and_then(|names| names.get(identifier_key(name))),
+                    Some(NonValueName::Instance(_))
+                )
             {
                 return true;
             }
@@ -1943,12 +2112,7 @@ impl Elaborator<'_> {
 
     /// Resolves a name, or reports that nothing declares it.
     pub(crate) fn resolve(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
-        let declaration = self.declarations_named(ctx, name).next();
-        if let Some(declaration) = declaration {
-            return self.referenced_object(declaration, name, loc);
-        }
-        self.error(Code::Undeclared, loc, format!("nothing declares `{name}`"));
-        None
+        self.expression_object(ctx, name, loc, false)
     }
 
     fn check_reference_order(&mut self, id: ObjectId, loc: Loc) -> bool {
@@ -2013,7 +2177,8 @@ impl Elaborator<'_> {
 
     /// The object an undeclared name stands for in a port connection or
     /// on the left of a continuous assignment: an implicit net (IEEE
-    /// 1364-2005 clause 3; IEEE 1800 §6.10).
+    /// 1364-2005 §4.5; IEEE 1800 §6.10), of the default net type in force
+    /// where the name is written.
     fn implicit_net(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
         let Some(net) = self.default_nettype_at(loc.start) else {
             self.error(
@@ -2063,57 +2228,61 @@ impl Elaborator<'_> {
         Some(self.unread_expr(loc))
     }
 
-    /// The expression on the left of an assignment or in a port
-    /// connection. A simple name nothing declares there is an implicit
-    /// net, but for the name of a system task or function, which is a call.
-    pub(crate) fn lvalue(&mut self, ctx: Ctx, node: &SyntaxNode, implicit: bool) -> ExprId {
-        let loc = self.loc(node);
-        let simple = expr::simple_name(node);
-        if implicit
-            && simple.is_some_and(|name| {
-                !name.starts_with('$') && self.declarations_named(ctx, name).next().is_none()
-            })
-        {
-            let name = simple.unwrap_or_default();
-            return match self.implicit_net(ctx, name, loc) {
-                Some(object) => self.builder.add_expr(crate::design::Expr {
-                    kind: ExprKind::Ref(object),
-                    loc,
-                }),
-                None => self.unread_expr(loc),
-            };
-        }
-        self.lower_expr(ctx, node)
-    }
-
-    pub(crate) fn assignment_target(
-        &mut self,
-        ctx: Ctx,
-        node: &SyntaxNode,
-        implicit: bool,
-    ) -> ExprId {
+    pub(crate) fn assignment_target(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
         if let Some(unread) = self.pattern_target(node) {
             return unread;
         }
-        let expr = self.lvalue(ctx, node, implicit);
+        // SystemVerilog diagnoses a write to a call result at the start
+        // of the target, including a call nested in a concatenation.
+        let loc = self.loc(node);
+        if ctx.implicit_nets == ImplicitNets::Target
+            && self.hierarchy.files[self.unit as usize]
+                .parse
+                .diagnostics()
+                .iter()
+                .any(|diagnostic| {
+                    diagnostic.severity == iapyx_syntax::Severity::Error
+                        && diagnostic.range.start == node.text_range().start
+                })
+        {
+            return self.unread_expr(loc);
+        }
+        let expr = self.lower_expr(ctx, node);
         self.check_writable_target(expr);
-        self.check_target_selects(expr);
+        self.check_select_dimensions(expr);
         self.check_concatenation_target(ctx, expr);
+        // The parser also reads value expressions such as a replication
+        // here. Check the whole target even when every operand resolved.
+        if ctx.implicit_nets == ImplicitNets::Target
+            && !self.is_lvalue(expr)
+            && !self.reported_in_apart_from_selects(loc)
+        {
+            self.error(
+                Code::Assignment,
+                loc,
+                "a continuous assignment requires an lvalue".to_owned(),
+            );
+        }
         expr
     }
 
-    /// Refuses a destination that applies more selects than its object has
+    fn is_scalar_object(&self, object: ObjectId) -> bool {
+        let ty = self.design().r#type(self.design().object(object).ty);
+        ty.unpacked.is_empty() && ty.is_vector() && ty.select_range().is_none()
+    }
+
+    /// Refuses an expression that applies more selects than its object has
     /// dimensions for (IEEE 1800-2017 §11.5.1): each index consumes one, an
     /// unpacked one first and a packed one next, then the bits of an integer
     /// atom (§7.4.1), or the byte of a `string` (§6.16) and then the bits of
-    /// that byte, and the select past the last names nothing to write. A hierarchical name is checked where
+    /// that byte. A hierarchical name is checked where
     /// it resolves, and unread types already have a diagnostic.
-    fn check_target_selects(&mut self, expr: ExprId) {
+    fn check_select_dimensions(&mut self, expr: ExprId) {
         match &self.design().expr(expr).kind {
             ExprKind::Concat(parts) => {
                 let parts = parts.to_vec();
                 for part in parts {
-                    self.check_target_selects(part);
+                    self.check_select_dimensions(part);
                 }
             }
             ExprKind::Select { base, .. } => {
@@ -2133,9 +2302,14 @@ impl Elaborator<'_> {
                 if indices <= selectable {
                     return;
                 }
+                let loc = self.design().expr(expr).loc;
+                // An invalid index, such as a system task used as a value,
+                // has already been diagnosed while lowering the select.
+                if self.reported_in_apart_from_selects(loc) {
+                    return;
+                }
                 // Quoted from the source, as written. A target written
                 // over several lines is joined into one.
-                let loc = self.design().expr(expr).loc;
                 let object = self.design().object(id);
                 let target = self.design().sources().text(loc).unwrap_or(&object.name);
                 let message = format!(
@@ -2211,13 +2385,15 @@ impl Elaborator<'_> {
     pub(crate) fn is_lvalue(&self, expr: ExprId) -> bool {
         match &self.design().expr(expr).kind {
             ExprKind::Concat(parts) => parts.iter().all(|part| self.is_lvalue(*part)),
-            ExprKind::Select { base, .. } => {
+            ExprKind::Select { base, select } => {
                 // Each preceding index must leave a dimension for this
                 // select. Only the outermost select may be a part-select.
                 let (object, indices) = self.trailing_indices(*base);
                 match self.design().expr(object).kind {
                     ExprKind::Select { .. } => false,
-                    ExprKind::Ref(id) => self.can_select_after(id, indices),
+                    ExprKind::Ref(id) => self
+                        .destination_select_error(id, indices, matches!(select, Select::Bit(_)))
+                        .is_none(),
                     _ => self.is_name_reference(object),
                 }
             }
@@ -2225,26 +2401,34 @@ impl Elaborator<'_> {
         }
     }
 
-    fn can_select_after(&self, object: ObjectId, indices: usize) -> bool {
+    fn destination_select_error(
+        &self,
+        object: ObjectId,
+        indices: usize,
+        single: bool,
+    ) -> Option<&'static str> {
         let ty = self.design().r#type(self.design().object(object).ty);
-        indices < Self::selectable_dimensions(ty)
+        // A range can select bits of one byte, but cannot span bytes of
+        // the string itself (IEEE 1800 §6.16).
+        if ty.element == Element::String && indices == ty.unpacked.len() && !single {
+            return Some("a string requires a single byte index");
+        }
+        (indices >= Self::value_select_dimensions(ty)?)
+            .then_some("no dimension left to select in the destination")
     }
 
     /// Each bit or element index consumes a dimension. An integer atom
     /// has one implicit packed dimension after any declared ranges (§7.4.1).
-    fn selectable_dimensions(ty: &Type) -> usize {
-        ty.unpacked.len()
-            + ty.packed.len()
-            + usize::from(ty.element.bits().is_some_and(|bits| bits > 1))
-    }
-
-    /// Value selects also reach the byte of a string and its bits (§6.16).
+    /// A string allows a byte index and a select of its bits (§6.16).
     fn value_select_dimensions(ty: &Type) -> Option<usize> {
         if ty.is_error() {
             return None;
         }
-        let string_selects = if ty.element == Element::String { 2 } else { 0 };
-        Some(Self::selectable_dimensions(ty) + string_selects)
+        let implicit = match ty.element {
+            Element::String => 2,
+            element => usize::from(element.bits().is_some_and(|bits| bits > 1)),
+        };
+        Some(ty.unpacked.len() + ty.packed.len() + implicit)
     }
 
     /// Whether an expression is the name of an object, a hierarchical one
@@ -2715,7 +2899,7 @@ fn concatenation_called(port: &Port) -> String {
 
 /// What the port expression of a non-ANSI header writes beside a plain
 /// name (IEEE 1364-2005 §12.3.2).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum PortExpression {
     /// A bit or part select of the object, `bus[1]` or `bus[3:0]`.
     Select(Vec<SyntaxNode>),
@@ -2726,7 +2910,7 @@ enum PortExpression {
     },
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct PortReference {
     path: SyntaxNode,
     direction: Option<Direction>,
