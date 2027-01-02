@@ -2069,9 +2069,9 @@ impl Elaborator<'_> {
 
     /// Reports errors inside the value at `loc`, under `code`: what a rule
     /// of the language finds in an expression it reads, reported as that
-    /// rule's. A later query can reach new operands as well as old ones.
-    /// [`Self::report`] deduplicates the individual diagnostics from the
-    /// two reads.
+    /// rule's. A later query can reach new operands as well as old ones, and
+    /// a rule can read a value inside the value another reads, an argument
+    /// in an index: what an earlier read reported stands, under its code.
     pub(super) fn report_in_value(&mut self, loc: Loc, found: &[Diagnostic], code: Code) {
         for diagnostic in found {
             // A call the evaluator reads as a constant function reports what
@@ -2085,9 +2085,25 @@ impl Elaborator<'_> {
             }
             if let Some(at) = diagnostic.loc.filter(|at| loc.contains(*at)) {
                 self.typed_errors.insert(at);
-                self.error(code, at, diagnostic.message.clone());
+                if !self.reports_already(at, &diagnostic.message) {
+                    self.error(code, at, diagnostic.message.clone());
+                }
             }
         }
+    }
+
+    /// Whether an error at `at` says `message` under any code, among what
+    /// is reported or what is held back with the subroutine being lowered.
+    /// What is held for another subroutine may never be reported.
+    fn reports_already(&self, at: Loc, message: &str) -> bool {
+        self.diagnostics
+            .iter()
+            .chain(self.deferring.iter().flatten())
+            .any(|prior| {
+                prior.severity == Severity::Error
+                    && prior.loc == Some(at)
+                    && prior.message == message
+            })
     }
 
     /// Types each operand of a chain of operators on its own, without a

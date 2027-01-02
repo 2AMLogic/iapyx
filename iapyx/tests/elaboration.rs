@@ -13211,6 +13211,139 @@ fn a_value_of_a_process_is_typed_and_typed_again_once_its_hierarchical_name_reso
     }
 }
 
+/// A value is read where it was written, whichever source unit was lowered
+/// last: an input actual, which waits for the ports of the child, and a
+/// value that waits for a hierarchical name.
+#[test]
+fn a_value_that_waits_is_typed_in_the_source_unit_it_was_written_in() {
+    let parse = |text: &str| Language::SystemVerilog.parse(text);
+    for (first, second, expected) in [
+        (
+            ("leaf.sv", "module leaf(input [3:0] a); endmodule"),
+            (
+                "top.sv",
+                "module top; leaf u(.a({1.5, 2'b10})); leaf v({}); endmodule",
+            ),
+            vec![
+                format!("top.sv:1:24: {REAL_OPERAND}"),
+                format!("top.sv:1:46: {EMPTY_BRACES}"),
+            ],
+        ),
+        (
+            (
+                "mid.sv",
+                "module child; real r; endmodule\n\
+                 module mid; child u(); int x; initial if ({u.r, 1'b0}) x = 1; endmodule",
+            ),
+            ("top.sv", "module top; mid m(); endmodule"),
+            vec![format!("mid.sv:2:44: {REAL_OPERAND}")],
+        ),
+        // The resolved call types its actual where the call stands.
+        (
+            (
+                "leaf.sv",
+                "module leaf; task automatic t(input int a); endtask endmodule",
+            ),
+            (
+                "top.sv",
+                "module top; leaf u(); initial u.t({1.5, 2'b10}); endmodule",
+            ),
+            vec![format!("top.sv:1:36: {REAL_OPERAND}")],
+        ),
+    ] {
+        for files in [[first, second], [second, first]] {
+            let files = files.map(|(name, text)| SourceFile::new(name, parse(text)));
+            let found = elaborate(files.into(), None);
+            assert_eq!(problems(&found, Severity::Error), expected);
+        }
+    }
+}
+
+/// A rule can read a value inside the value another reads: each invalid
+/// operand is one error, and two operands are two.
+#[test]
+fn an_operand_two_rules_read_is_reported_once() {
+    for (body, marks) in [
+        ("initial v[$clog2(§{})] = 1;", vec![EMPTY_BRACES]),
+        (
+            "initial @($clog2({§1.5, 2'b10})) v = 1;",
+            vec![REAL_OPERAND],
+        ),
+        (
+            "initial v[$clog2(§{}) + $clog2({§1.5, 1'b1})] = 1;",
+            vec![EMPTY_BRACES, REAL_OPERAND],
+        ),
+        (
+            "task automatic t(); v[$clog2(§{})] = 1; endtask initial t();",
+            vec![EMPTY_BRACES],
+        ),
+        // No call reaches the body, and what it holds hides nothing of the
+        // process beside it.
+        (
+            "task automatic t(); v[$clog2({})] = 1; endtask initial v[$clog2(§{})] = 1;",
+            vec![EMPTY_BRACES],
+        ),
+    ] {
+        let found = one_error_at_each_mark(body, &marks);
+        assert!(found.design.is_complete(), "{body}");
+    }
+}
+
+/// The index of a written actual is a value, as the index of any
+/// destination is (IEEE 1800-2017 §13.5.1).
+#[test]
+fn an_index_of_a_written_actual_is_typed() {
+    for direction in ["output", "inout"] {
+        let task = format!("task automatic t({direction} logic a); a = 1; endtask");
+        for (call, marks) in [
+            ("t(v[§{}]);", vec![EMPTY_BRACES]),
+            ("t(.a(v[{§1.5, 2'b10}]));", vec![REAL_OPERAND]),
+            ("t(v[$clog2(§{})]);", vec![EMPTY_BRACES]),
+            ("t(v[{1'b1, 2'b10}]);", vec![]),
+        ] {
+            one_error_at_each_mark(&format!("{task} initial {call}"), &marks);
+        }
+    }
+}
+
+/// Elaborates a module of an 8-bit `v` around `body`, which reports one
+/// error at each `§`, with the message of `marks` in its place.
+fn one_error_at_each_mark(body: &str, marks: &[&str]) -> Elaborated {
+    let marked = format!("module top; logic [7:0] v; {body} endmodule");
+    let mut text = String::new();
+    let mut expected = Vec::new();
+    for (index, part) in marked.split('§').enumerate() {
+        if index > 0 {
+            expected.push(format!("top.sv:1:{}: {}", text.len() + 1, marks[index - 1]));
+        }
+        text.push_str(part);
+    }
+    assert_eq!(expected.len(), marks.len(), "{body}");
+    let found = systemverilog(&text);
+    let mut reported = problems(&found, Severity::Error);
+    reported.sort();
+    expected.sort();
+    assert_eq!(reported, expected, "{body}");
+    found
+}
+
+/// A query of an aggregate with a part whose type failed adds nothing to
+/// the error of the declaration.
+#[test]
+fn a_query_of_an_aggregate_with_a_failed_part_reports_the_declaration_alone() {
+    for declaration in ["t m [0:1];", "t m [0:1][0:2];", "struct { int a; t b; } m;"] {
+        for query in ["$bits(m)", "$typename(m)"] {
+            let found = systemverilog(&format!(
+                "module top; typedef logic [3:0] t; if (1) begin : g\n{declaration}\n\
+                 typedef logic [7:0] t; initial $display({query});\nend endmodule"
+            ));
+            let errors = problems(&found, Severity::Error);
+            assert_eq!(errors.len(), 1, "{declaration} {query}: {errors:?}");
+            assert!(errors[0].starts_with("top.sv:2:"), "{errors:?}");
+        }
+    }
+}
+
 /// A formal whose type could not be elaborated gives no vector sizing
 /// rules to its actual. The items themselves are still expressions.
 #[test]

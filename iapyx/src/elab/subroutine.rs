@@ -2195,19 +2195,20 @@ impl Elaborator<'_> {
             // not elaborated, or whose array is not of a fixed size, says
             // nothing of its actual: the typing layer reads that type where
             // the call is resolved.
-            if argument.direction == Direction::Input && supplied.is_some() {
+            let node = actual
+                .filter(|_| supplied.is_some())
+                .and_then(|actual| actual.argument.as_ref())
+                .and_then(|arg| arg.expr())
+                .and_then(|written| written.node().cloned());
+            if argument.direction == Direction::Input {
                 let target = self.object_type(argument.object);
-                let node = actual
-                    .and_then(|actual| actual.argument.as_ref())
-                    .and_then(|arg| arg.expr())
-                    .and_then(|written| written.node().cloned());
                 let unread = target == DataType::Error
                     || matches!(
                         &target,
                         DataType::Array(array) if !matches!(array.dims.first(), Some(ArrayDimension::Fixed(_)))
                     );
-                if let (Some(node), false) = (node, unread) {
-                    self.check_value(ctx, &node, expr, Some(&target), Code::Assignment);
+                if let (Some(node), false) = (&node, unread) {
+                    self.check_value(ctx, node, expr, Some(&target), Code::Assignment);
                 }
             }
             // The actual of an `output`, an `inout` or a `ref` argument is
@@ -2216,6 +2217,10 @@ impl Elaborator<'_> {
             // default where the call leaves the argument out (§13.5.3).
             if !self.check_driven_actual(ctx, argument, expr, supplied.is_some(), the, name) {
                 valid = false;
+            } else if let (true, Some(node)) = (argument.direction != Direction::Input, &node) {
+                // The actual stands as a destination, and an index in it is
+                // a value, as the index of any destination is.
+                self.check_value(ctx, node, expr, None, Code::Range);
             }
             ordered.push(expr);
         }

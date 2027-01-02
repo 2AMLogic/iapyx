@@ -618,6 +618,20 @@ impl Elaborator<'_> {
 
     // ---- positions and diagnostics --------------------------------------
 
+    /// Runs `run` on what the source unit `unit` holds: a node carries no
+    /// unit of its own, and [`Self::loc`] reads the one being lowered.
+    pub(crate) fn in_unit<T>(&mut self, unit: u32, run: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.unit, unit);
+        let result = run(self);
+        self.unit = outer;
+        result
+    }
+
+    /// The source unit the scope of `ctx` is written in.
+    pub(crate) fn unit_of(&self, ctx: Ctx) -> u32 {
+        self.hierarchy.scopes[ctx.plan_scope].file as u32
+    }
+
     /// Where a node was written.
     pub(crate) fn loc(&self, node: &SyntaxNode) -> Loc {
         self.range(node.text_range())

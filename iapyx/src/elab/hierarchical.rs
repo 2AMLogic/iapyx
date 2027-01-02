@@ -1259,7 +1259,7 @@ impl Elaborator<'_> {
         }
     }
 
-    /// Reports what `run` finds, unless it was held back for a call of the
+    /// Reports what `run` finds in the source unit of `scope`, unless it was held back for a call of the
     /// subroutine around `scope` and none reaches it.
     fn in_scope_of(
         &mut self,
@@ -1272,8 +1272,16 @@ impl Elaborator<'_> {
             && self
                 .subroutine_around(tree, scope)
                 .is_some_and(|id| !self.called.contains(&id));
+        // What waited is read where it was written, whichever source unit
+        // was lowered last.
+        let unit = self
+            .scopes_around(scope)
+            .find_map(|scope| self.plan_scopes.get(&scope))
+            .map_or(self.unit, |&planned| {
+                self.hierarchy.scopes[planned].file as u32
+            });
         self.deferring = uncalled.then(Vec::new);
-        run(self);
+        self.in_unit(unit, run);
         self.deferring = None;
     }
 

@@ -1343,7 +1343,7 @@ impl Evaluator<'_> {
     /// §20.6.1 queries even a dynamic object's declared type without reading it.
     fn typename(&mut self, arg: &ast::Arg, want: bool) -> Evaluated {
         let ty = self.type_or_expression(arg).ty;
-        if ty == DataType::Error {
+        if ty.is_failed() {
             return Evaluated::error();
         }
         if !want {
@@ -1410,6 +1410,8 @@ impl Evaluator<'_> {
         }
         match bits_of(&evaluated.ty) {
             Some(width) => int(width as i128),
+            // The declaration of the part that failed is the one error.
+            None if evaluated.ty.is_failed() => Evaluated::error(),
             None => self.error(
                 arg.syntax().text_range(),
                 format!(

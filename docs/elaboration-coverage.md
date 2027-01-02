@@ -987,6 +987,7 @@ table, under a heading that names the row: `What is not elaborated` and
 
 **Tests**
 - `tests/elaboration.rs::a_value_of_a_process_is_typed_and_typed_again_once_its_hierarchical_name_resolves`
+- `tests/elaboration.rs::a_value_that_waits_is_typed_in_the_source_unit_it_was_written_in`
 
 - `tests/elaboration_coverage.rs::names`
 - `tests/elaboration.rs::a_hierarchical_name_refers_to_the_object_its_path_leads_to`
@@ -1373,7 +1374,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - A task or a function declared in a module, or in a generate block, is held in the design: its name in the scope, its arguments and the variables of its body in a scope of its own, the variable a function returns its result through, or none for a function declared `void`, the lifetime written and the one an `automatic` module gives, and the body a call the design lowers reaches, lowered as a process is.
 - A call in an expression or as a statement names the subroutine;
 - a named argument binds to the argument of its name and the actuals are held in the order the declaration lists them;
-- an input actual is typed as a value in the scope of the call, as the source of an assignment to its formal, and a return value as the source of an assignment to the function's result (#1475; IEEE 1800-2017 §13.5.1, §13.4.1); a default is typed once, where it is declared, however many calls use it. A `real` operand of a concatenation and the empty braces are refused at the operand, where each was read with no diagnostic, and a formal that is an unpacked array takes the braces as an unpacked array concatenation. [Icarus Verilog 13.0 reads an invalid concatenation as a task or a void function argument](elaboration-coverage/disagreements/1475-arguments-of-a-task-and-a-void-function.md) and [Verilator 5.054 reads the empty braces as a default](elaboration-coverage/disagreements/1475-a-default-and-an-event-control.md). A formal whose type is not elaborated, or whose array is not of a fixed size, says nothing of its actual. A default may read the argument declared before it, as a call binds the value; whether it is a constant expression is the typing layer's reading of a call it evaluates;
+- an input actual is typed as a value in the scope of the call, as the source of an assignment to its formal, and a return value as the source of an assignment to the function's result (#1475; IEEE 1800-2017 §13.5.1, §13.4.1); the index in the actual of an `output` or an `inout` argument is typed as the index of any destination is, `t(v[{1.5, 2'b10}]);`; a default is typed once, where it is declared, however many calls use it. A `real` operand of a concatenation and the empty braces are refused at the operand, where each was read with no diagnostic, and a formal that is an unpacked array takes the braces as an unpacked array concatenation. [Icarus Verilog 13.0 reads an invalid concatenation as an argument of a task or a void function whose body is empty](elaboration-coverage/disagreements/1475-arguments-of-a-task-and-a-void-function.md) and [Verilator 5.054 reads the empty braces as a default](elaboration-coverage/disagreements/1475-a-default-and-an-event-control.md). A formal whose type is not elaborated, or whose array is not of a fixed size, says nothing of its actual. A default may read the argument declared before it, as a call binds the value; whether it is a constant expression is the typing layer's reading of a call it evaluates;
 - a call that does not fit is an error at the call with code `call`.
 - A function only a constant expression calls is read by the constant evaluator alone and keeps its body out of the design.
 - An automatic subroutine can read a `const ref` argument declared in its header or body and pass it to another `const ref` argument. Assigning to it, passing it to a system call that writes it, or passing it to a plain `ref` argument is an error (IEEE 1800 §13.5.2).
@@ -1451,6 +1452,8 @@ table, under a heading that names the row: `What is not elaborated` and
 
 **Tests**
 - `tests/elaboration.rs::a_value_of_a_process_is_typed_and_typed_again_once_its_hierarchical_name_resolves`
+- `tests/elaboration.rs::an_index_of_a_written_actual_is_typed`
+- `tests/elaboration_differential/typed_process_expressions.rs::the_index_of_a_written_actual_refuses_a_real_operand`
 - `tests/elaboration_differential/typed_process_expressions.rs::every_position_that_reads_a_value_refuses_an_invalid_concatenation_at_the_operand`
 - `tests/elaboration_differential/typed_process_expressions.rs::an_unpacked_array_target_takes_the_braces_as_an_unpacked_concatenation`
 

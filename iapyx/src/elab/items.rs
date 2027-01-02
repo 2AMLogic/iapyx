@@ -741,8 +741,12 @@ impl Elaborator<'_> {
                 Some((node, site, expr, target))
             })
             .collect();
+        // The ports are those of the child, and each actual stands in the
+        // parent, which another source unit can hold.
         for (node, site, expr, target) in inputs {
-            self.check_value(site, &node, expr, target.as_ref(), Code::Assignment);
+            self.in_unit(self.unit_of(site), |elaborator| {
+                elaborator.check_value(site, &node, expr, target.as_ref(), Code::Assignment);
+            });
         }
     }
 
