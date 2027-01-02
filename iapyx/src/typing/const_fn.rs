@@ -4572,8 +4572,13 @@ impl Frame<'_> {
                 }
                 pattern_target::Member::Variable(path) => {
                     let (name, steps) = self.variable_of(evaluator, path)?;
-                    let (ty, target) = self.read(evaluator, |inner| {
+                    let (ty, mut target) = self.read(evaluator, |inner| {
                         self.selection_path(inner, &name, &steps, true)
+                    })?;
+                    // The value is already known. Resolve any deferred `$`
+                    // index error before skipping an out-of-range member.
+                    self.read(evaluator, |inner| {
+                        self.refit(inner, &name, &steps, &mut target)
                     })?;
                     let range = path.syntax().text_range();
                     let element = pattern_target::element_for(&ty, &element)

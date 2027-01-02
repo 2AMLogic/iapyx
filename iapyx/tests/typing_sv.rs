@@ -4696,6 +4696,51 @@ fn a_pattern_target_counts_the_elements_of_a_queue_where_it_runs() {
     assert_eq!(location, "'{a, b}");
 }
 
+/// A failed index calculation must stop the write (§7.10.1, §10.9).
+/// An out-of-range index only skips that member, and a call in the index
+/// runs once.
+#[test]
+fn a_pattern_target_checks_a_queue_index_computed_from_the_last_element() {
+    for prefix in ["", "type(c)"] {
+        let function = |offset: &str, remaining: usize| {
+            format!(
+                "function automatic int idx();
+                   int x, y;
+                   int v[$] = '{{0}};
+                   '{{x, y}} = v;
+                   return x;
+                 endfunction
+                 function automatic int f();
+                   int q[$] = '{{1, 2}};
+                   int offsets[$] = '{{1, 0}};
+                   int z = 0;
+                   int c[2] = '{{7, 8}};
+                   {prefix}'{{q[$-{offset}], z}} = c;
+                   if (offsets.size() != {remaining}) return -1;
+                   return 100*q[0] + 10*q[1] + z;
+                 endfunction
+                 localparam int P = f();"
+            )
+        };
+        let (message, location) = one_diagnostic(&function("idx()", 2));
+        assert!(message.contains("names 2 targets"), "{prefix}: {message}");
+        assert_eq!(location, "'{x, y}", "{prefix}: {message}");
+
+        for (offset, remaining, expected) in [
+            ("0", 2, 178),
+            ("2", 2, 128),
+            ("offsets.pop_front()", 1, 728),
+        ] {
+            let scope = scope_of_sv(&function(offset, remaining));
+            assert_eq!(
+                eval_sv(&scope, "P").to_i128(),
+                Some(expected),
+                "{prefix} offset {offset}"
+            );
+        }
+    }
+}
+
 /// Queue bounds do not distinguish the types of conditional arms (§6.22.1).
 /// Only a written type can impose a bound on the selected value (§10.9).
 #[test]
