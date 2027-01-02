@@ -4902,8 +4902,8 @@ impl Builder {
         self.visible_definition(scope, &name.text)
     }
 
-    /// A nested module or interface is visible throughout the enclosing
-    /// body, before a file-level definition of the same name (§23.4, §25.3).
+    /// Nested modules, programs and interfaces take precedence over a
+    /// file-level definition throughout the enclosing body (§23.4, §24.3, §25.3).
     fn visible_definition(&self, scope: ScopeId, name: &str) -> Option<SymbolId> {
         let mut next = Some(scope);
         while let Some(scope) = next {
@@ -17135,7 +17135,7 @@ impl Builder {
             self.check_bare_member(scope, file, &first.node, symbol, &first.text);
         }
         match found {
-            // A bind or a conditional instantiation of a nested module
+            // A bind or a conditional instantiation of a nested module or program
             // can leave a child of this name in only some parents. Look
             // for that child before searching upward from each reader.
             Ok(symbol)

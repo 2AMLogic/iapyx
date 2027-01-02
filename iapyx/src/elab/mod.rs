@@ -936,6 +936,7 @@ impl Elaborator<'_> {
         let mut pending = vec![(root.clone(), None, true)];
         while let Some((node, place, parent_closed)) = pending.pop() {
             let mut body_closed = true;
+            let mut programs_only = false;
             let place = match node.kind() {
                 kind @ (MODULE_DECL | INTERFACE_DECL | PROGRAM_DECL) => {
                     if let Some(keyword) = ast::extern_header_keyword(&node) {
@@ -983,13 +984,11 @@ impl Elaborator<'_> {
                     self.refuse_verilog_2005_initializers(&node);
                     place
                 }
-                // A module or an interface declared in a body (IEEE 1800
-                // §23.4, §25.3) is not elaborated yet. It is reported whole,
-                // once and at its keyword, in a definition no instance
-                // reaches too: nothing it holds is lowered, so none of the
-                // checks of this walk has anything to read in it.
+                // Report a nested declaration once at its keyword, even
+                // in a definition no instance reaches (§23.4, §24.3, §25.3).
+                // Keep walking a program for the placement checks below.
                 MODULE_ITEM => match Item::from_node(node.clone()) {
-                    item @ (Item::Module(_) | Item::Interface(_))
+                    item @ (Item::Module(_) | Item::Interface(_) | Item::Program(_))
                         if !parent_closed || !closed(item.syntax()) =>
                     {
                         continue
@@ -999,13 +998,26 @@ impl Elaborator<'_> {
                         let keyword = nested.keyword().unwrap_or("module");
                         let what = format!("the nested {keyword} `{name}`");
                         self.unsupported(Section::Hierarchy, self.loc(nested.syntax()), &what);
-                        continue;
+                        programs_only = true;
+                        place
                     }
                     Item::Interface(nested) => {
                         let Some(name) = nested.name() else { continue };
                         let what = format!("the nested interface `{name}`");
                         self.unsupported(Section::Interfaces, self.loc(nested.syntax()), &what);
-                        continue;
+                        programs_only = true;
+                        place
+                    }
+                    Item::Program(nested) => {
+                        if let Some(name) = nested.name() {
+                            let what = format!("the nested program `{name}`");
+                            self.unsupported(
+                                Section::Programs,
+                                self.word_loc(nested.syntax()),
+                                &what,
+                            );
+                        }
+                        place
                     }
                     _ => place,
                 },
@@ -1045,7 +1057,19 @@ impl Elaborator<'_> {
             // The stack visits the last child pushed first, so the children
             // are pushed in reverse.
             let before = pending.len();
-            pending.extend(node.children().map(|child| (child, place, body_closed)));
+            if programs_only {
+                // A skipped module or interface can itself contain programs.
+                // Enter just those items so each keeps its own diagnostics.
+                pending.extend(
+                    node.descendants()
+                        .filter(|child| {
+                            child.kind() == MODULE_ITEM && child.child_node(PROGRAM_DECL).is_some()
+                        })
+                        .map(|child| (child, place, body_closed)),
+                );
+            } else {
+                pending.extend(node.children().map(|child| (child, place, body_closed)));
+            }
             pending[before..].reverse();
         }
     }
@@ -2484,9 +2508,8 @@ impl Elaborator<'_> {
                 self.unsupported(Section::Macros, loc, "a text macro left unexpanded")
             }
             Item::ExternHeader(_) | Item::Error(_) => {}
-            // Reported where it is declared, once for every instance
-            // ([`Self::check_design_declarations`]).
-            Item::Module(_) | Item::Interface(_) => {}
+            // Reported once per declaration by [`Self::check_design_declarations`].
+            Item::Module(_) | Item::Interface(_) | Item::Program(_) => {}
             // The plan read the type a typedef names, in each instance.
             Item::Typedef(decl) if plan::param::reads_typedef(&decl) => {}
             _ => self.unread_item(item, loc),

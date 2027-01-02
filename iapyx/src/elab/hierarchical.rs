@@ -2183,7 +2183,12 @@ impl Elaborator<'_> {
                 });
         };
         let planned = &self.hierarchy.scopes[planned];
-        if !planned.incomplete_generates.is_empty() {
+        // A nested declaration contributes only its implicit instance
+        // here (§23.4, §24.3). Explicit instances have their own items.
+        // Names inside the body are private to its scope.
+        if !planned.incomplete_generates.is_empty()
+            || planned.implicit_nested_instances.contains(key)
+        {
             return true;
         }
         let unread = planned.items.iter().any(|item| match item {
@@ -2627,6 +2632,9 @@ fn is_unread_item(item: &Item) -> bool {
             | Item::Specify(_)
             | Item::Timeunit(_)
             | Item::ExternHeader(_)
+            | Item::Module(_)
+            | Item::Interface(_)
+            | Item::Program(_)
             | Item::Error(_)
             | Item::Clocking(_)
     )

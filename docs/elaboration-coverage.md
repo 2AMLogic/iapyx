@@ -1680,12 +1680,18 @@ table, under a heading that names the row: `What is not elaborated` and
 
 **What is not elaborated**
 
-- A program definition and its instance scopes are retained.
-- Program scheduling is reported as a gap.
+- Elaboration retains a file-level program definition and its instance scopes. It reports program scheduling as unsupported.
+- For a program declared inside a module or interface (IEEE 1800 §24.3), elaboration reports the program once by name at the `program` keyword under `programs`. It checks where `specparam` declarations and `specify` blocks appear, even in an unused body. It builds neither the implicit instance of a portless program nor any explicit instances.
+- An instantiation selects the local program before a file-level definition of the same name. Name resolution can follow a path such as `p.v` through the implicit instance. Elaboration reports the reference as unsupported under `names` because it has no instance to follow.
 
 **Tests**
 
 - `tests/elaboration_coverage.rs::programs`
+- `tests/elaboration.rs::a_nested_program_is_reported_once_even_in_an_unreached_body`
+- `tests/elaboration.rs::only_an_instance_of_a_nested_program_can_start_a_hierarchical_path`
+- `tests/elaboration.rs::a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement`
+- `tests/elaboration.rs::a_specify_block_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement`
+- `tests/cli.rs::a_nested_declaration_parses_and_is_unsupported_once`
 
 ### Classes
 

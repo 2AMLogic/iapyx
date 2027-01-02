@@ -52,7 +52,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §23.3.2, §23.10 | partial |
 | §23.6, §27.4 | partial |
 | §3.13, §23.3 | partial |
-| §23.4, §25.3 | partial |
+| §23.4, §24.3, §25.3 | partial |
 | §9.3 | done |
 | §12.6 | partial |
 | §13 | done |
@@ -863,36 +863,39 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_unit_value_and_a_module_definition_can_share_a_name`
 - `tests/name_resolution.rs::generate_dependent_recursion_reports_the_elaboration_limit`
 
-### §23.4, §25.3
+### §23.4, §24.3, §25.3
 
 **Rules**
 
-- A module declared in a module, and an interface declared in a module or in an interface (§A.1.4, §A.1.6), is a name of the body that declares it and no definition (§3.13 a, e). Two bodies each declare their own, a definition of the same name stands beside them, and the name is taken in its body as any other is: a net, an instance or another declaration of that name there is reported.
-- An instantiation names the module or the interface that a body around it declares, before a definition of the same name (§23.4), before or after the declaration, from a generate block and from another module of the same body. Its parameters and ports are those of the nested declaration. Outside the body that declares it the name is the definition's, or an unknown module type.
+- A module can declare modules, programs and interfaces. An interface can declare programs and interfaces (§A.1.4, §A.1.6). Each nested name belongs to the enclosing body (§3.13 e). Two bodies can each declare their own `p` alongside a file-level `p` (§3.13 a). A net, instance or other declaration of the same name in the same body is a redeclaration.
+- An instantiation selects a nested module, program or interface before a file-level definition of the same name, even before the declaration, from a generate block or from another module of the same body. Its parameters and ports are those of the nested declaration. Outside the enclosing body, the resolver looks for a file-level definition.
 - A nested body sees the nets, variables, parameters, types, functions, imports and instances of the enclosing body unless a local name hides them (§23.4). For a path such as `u.flag`, each reader follows `u` from the enclosing instance that declares it. An enclosing interface port uses that instance's connection both when read directly and when passed on to another instance.
-- A portless nested module has one implicit instance under its own name in each enclosing instance without an explicit instantiation (§23.4). A generate branch in the enclosing module suppresses that implicit instance only where the branch is active. A hierarchical name goes through the implicit instance by the name of the module. An empty port list and parameter declarations add no ports. Nested modules with ports and nested interfaces require an explicit instance.
+- A portless nested module (§23.4) or program (§24.3) has one implicit instance under its own name in each enclosing instance without an explicit instantiation. A generate branch suppresses that implicit instance only where the branch is active. In `program p; int v; endprogram`, the parent can read `p.v`. With `p i();` it reads `i.v`. An empty port list and parameter declarations add no ports. Nested modules and programs with ports and all nested interfaces require explicit instantiation.
 - A visible nested interface takes precedence over a file-level interface of the same name in an instance, a port header and a virtual interface declaration (§25.3). A `bind` directive can name a nested module or interface as its target scope (§23.11). The reference records the declaration selected for placement.
+- Icarus Verilog 13.0 runs a portless nested program and reports an undeclared variable in its body. It rejects `p i();` as an unknown module type, although §24.3 permits the explicit instance. Verilator 5.054 reports all three declarations as unsupported. See `nested_programs_resolve_even_where_icarus_rejects_an_explicit_instance` in `tests/name_resolution_differential.rs`.
 - `nested_modules_follow_the_standard_as_icarus_reads_them` in `tests/name_resolution_differential.rs` holds the references to these rules. Icarus Verilog 13.0 builds `top.inner` for a nested module without ports, builds nothing for one with ports, reads a name of the body around it and a hierarchical name through the instance, as the resolver does. It finds no nested module that an instantiation names, `inner i();`, which §23.4 has. Verilator 5.054 reports every nested module as unsupported.
 
 **What is not resolved**
 
-- A program declared in a module or in an interface (§24.3, §A.1.4, §A.1.6) is parsed and not read: its names are not resolved, and it has no instance (#1512).
 - §23.4 gives the names around a nested module to it "provided the module is declared and instantiated in the same scope". The resolver reads them in every instance of the module, one that a generate block or another nested module of the body writes included, which the clause does not speak of.
 - The instantiation of a `bind` directive names a definition alone (§23.11): one that names a nested module or interface, `bind target inner b();`, is reported as an unknown module type.
-- Elaboration reads no nested declaration: it reports each once where it is declared, and builds no instance of it (#1511, [`elaboration-coverage.md`](elaboration-coverage.md#modules-instances-and-the-top-level-modules)). The plan of the design therefore holds no instance of one, and every branch of a generate construct in a nested module is read as taken: `if (0) begin : g leaf dead(); end` in a nested module builds `dead`, which the same construct in a definition does not.
+- Elaboration reports [nested modules and interfaces](elaboration-coverage.md#modules-instances-and-the-top-level-modules) and [nested programs](elaboration-coverage.md#program-blocks) without building their instances (#1511). The plan therefore has no generate selections inside them. The resolver treats every branch there as active, so `if (0) begin : g leaf dead(); end` in a nested module builds `dead`.
 
 **Read by**
 
 - `declare_nested_element`
 - `is_nested`
 - `visible_definition`
-- `instantiate_nested_modules`
+- `instantiate_implicit_children`
 - `declaring_instance`
 - `target_scope`
 
 **Tests**
 
 - `tests/name_resolution.rs::a_module_declared_in_a_module_is_a_name_of_that_module`
+- `tests/name_resolution.rs::a_nested_program_reads_the_enclosing_body_unless_a_local_name_hides_it`
+- `tests/name_resolution.rs::nested_program_instances_follow_the_local_declaration`
+- `tests/name_resolution.rs::an_active_instantiation_suppresses_the_implicit_nested_program_in_its_parent`
 - `tests/name_resolution.rs::a_nested_module_reads_the_names_around_it_unless_it_hides_them`
 - `tests/name_resolution.rs::a_nested_module_reads_instances_of_its_own_enclosing_module`
 - `tests/name_resolution.rs::a_nested_module_forwards_the_interface_port_of_its_enclosing_instance`

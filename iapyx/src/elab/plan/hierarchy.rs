@@ -177,9 +177,9 @@ struct ScopeState {
 }
 
 impl ScopeState {
-    /// Skipped children still participate in path lookup (§23.4, §25.3).
+    /// Skipped children still participate in path lookup (§23.4, §24.3, §25.3).
     fn has_nested_instance(&self, name: &str) -> bool {
-        self.scope.implicit_nested_modules.contains(name)
+        self.scope.implicit_nested_instances.contains(name)
             || self.explicit_nested_instances.contains(name)
     }
 }
@@ -223,7 +223,7 @@ impl Defparam {
         Diagnostic::error(
             Code::Unsupported,
             self.name_loc(position),
-            "not supported yet: a defparam through an instance of a nested module".to_owned(),
+            "not supported yet: a defparam through an instance of a nested declaration".to_owned(),
         )
         .in_section(Section::Parameters)
     }
@@ -318,16 +318,17 @@ pub(super) fn root_definitions(design: &mut super::Plan, top: Option<&str>) -> V
 }
 
 /// Index the local headers once per definition, before any connection
-/// can name them. Only a portless module can have an implicit instance
-/// (§23.4). Check the syntax for that, as some ports are unsupported.
+/// can name them. Only a portless module or program can have an implicit
+/// instance (§23.4, §24.3). Check the syntax, as some ports are unsupported.
 pub(super) fn collect_nested(definition: &mut super::Definition) {
     let implicit = &mut definition.implicit_candidates;
     for item in &definition.items {
         let Some(name) = nested_name(item) else {
             continue;
         };
-        if let Item::Module(module) = item {
-            let ports = module.header().and_then(|header| header.ports());
+        let declaration = ast::ModuleDecl::from_syntax(item.syntax().clone());
+        if matches!(item, Item::Module(_) | Item::Program(_)) {
+            let ports = declaration.header().and_then(|header| header.ports());
             if ports.is_none_or(|list| list.ports().next().is_none()) {
                 implicit.insert(name.clone());
             }
@@ -338,16 +339,18 @@ pub(super) fn collect_nested(definition: &mut super::Definition) {
             file: definition.file,
             diagnostics: &mut Vec::new(),
         }
-        .header_ports(&ast::ModuleDecl::from_syntax(item.syntax().clone()));
+        .header_ports(&declaration);
         definition.nested_ports.insert(name, ports);
     }
     // Only scan skipped bodies here. Each enclosing instance selects
     // its own active instantiations, including those in generate blocks.
     if !implicit.is_empty() {
-        let nested = definition
-            .items
-            .iter()
-            .filter(|item| matches!(item, Item::Module(_) | Item::Interface(_)));
+        let nested = definition.items.iter().filter(|item| {
+            matches!(
+                item,
+                Item::Module(_) | Item::Interface(_) | Item::Program(_)
+            )
+        });
         visit_instantiations(nested, |target| {
             implicit.remove(&target);
         });
@@ -380,7 +383,7 @@ fn visit_instantiations<'a>(items: impl Iterator<Item = &'a Item>, mut visit: im
                     }
                 }
             }
-            MODULE_DECL | INTERFACE_DECL => {
+            MODULE_DECL | INTERFACE_DECL | PROGRAM_DECL => {
                 hidden.push(
                     node.child_nodes(MODULE_ITEM)
                         .filter_map(|item| nested_name(&Item::from_node(item)))
@@ -393,11 +396,12 @@ fn visit_instantiations<'a>(items: impl Iterator<Item = &'a Item>, mut visit: im
     }
 }
 
-/// The identifier key of a nested declaration (IEEE 1800 §23.4, §25.3).
+/// The identifier key of a nested declaration (IEEE 1800 §23.4, §24.3, §25.3).
 fn nested_name(item: &Item) -> Option<String> {
     match item {
         Item::Module(module) => module.name().map(super::simple_name),
         Item::Interface(interface) => interface.name().map(super::simple_name),
+        Item::Program(program) => program.name().map(super::simple_name),
         _ => None,
     }
 }
@@ -1424,7 +1428,7 @@ impl Builder {
             instantiation,
             node,
             element,
-            implicit_nested_modules: design.definitions[definition].implicit_candidates.clone(),
+            implicit_nested_instances: design.definitions[definition].implicit_candidates.clone(),
             ..Scope::new(segment, kind, parent, design.definitions[definition].file)
         });
         if root {
@@ -2405,7 +2409,7 @@ impl Builder {
     }
 
     /// The declaring instance and header of a local target, walking out
-    /// of any intervening generate blocks (§23.4, §25.3).
+    /// of any intervening generate blocks (§23.4, §24.3, §25.3).
     fn nested_target<'a>(
         &self,
         design: &'a Plan,
@@ -2454,7 +2458,7 @@ impl Builder {
             // names for path lookup until nested bodies are elaborated.
             self.scopes[owner]
                 .scope
-                .implicit_nested_modules
+                .implicit_nested_instances
                 .remove(&target);
             self.scopes[scope].explicit_nested_instances.extend(
                 inst.instances()
