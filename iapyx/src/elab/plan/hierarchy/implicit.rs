@@ -18,10 +18,12 @@ impl Context<'_> {
         for item in items {
             match item {
                 GenerateKind::Item(Item::Assign(assign)) => {
+                    let file = &self.design.files[self.builder.file(self.scope)];
                     for pair in assign.syntax().child_nodes(NET_ASSIGN) {
                         if let Some(target) = pair
                             .child_node(LVALUE)
                             .and_then(|lhs| lhs.children().next())
+                            .filter(|target| !file.rejects_assignment_target(target))
                         {
                             self.implicit_operands(&target, ImplicitNets::Target);
                         }

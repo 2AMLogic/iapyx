@@ -470,6 +470,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::the_plan_and_connection_use_the_directives_of_their_compilation_unit`
 - `tests/elaboration.rs::an_operand_of_a_connection_or_of_a_driven_concatenation_declares_an_implicit_net`
 - `tests/elaboration.rs::a_streaming_target_declares_implicit_nets_for_reads_and_type_queries`
+- `tests/elaboration.rs::a_rejected_assignment_target_declares_no_nets_for_reads_or_type_queries`
+- `tests/elaboration.rs::a_streaming_target_distinguishes_keywords_from_escaped_identifiers`
 - `tests/elaboration.rs::a_streaming_target_excludes_the_slice_size_selects_and_with_ranges`
 - `tests/elaboration.rs::a_streaming_target_respects_default_nettype_none`
 - `tests/elaboration_differential/streaming_target.rs::a_streaming_target_declares_implicit_nets_as_verilator_reports`
@@ -1820,7 +1822,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - A static cast in a process or a continuous assignment is held, `ExprKind::Cast` with the size, the signing, `const` or the type it writes (IEEE 1800 §6.24.1), a size read with the parameters of the instance. A cast to a type the design does not hold, including a typedef name, is reported as not elaborated yet. A cast of an unpacked array or struct to an integral type is also reported as not elaborated yet.
 - A constant expression can read a `const'` cast of an unpacked array or struct. In a process, the elaborator reports the cast as unsupported when it knows the operand's type immediately. A hierarchical name defers that check. With `int a[2], b[2];` in `top`, it reports `initial a = const'(b);` but accepts `initial a = const'(top.b);`.
 - Every other expression of IEEE 1800 in a process expression, `inside`, `matches`, patterns, streaming concatenation, `new`, tagged unions, postfix and `dist`, and `let`.
-- Elaboration reports a streaming concatenation on the left of a continuous assignment once, even for nested streams. Its simple destinations can still declare implicit scalar nets that later reads and type queries see (IEEE 1800-2017 §6.10, §11.4.14.3). A slice size, a selected name, an index and an array with a `with` range declare none. [Reference comparison](elaboration-coverage/disagreements/1536-streaming-target.md).
+- Elaboration reports a streaming concatenation on the left of a continuous assignment once, even for nested streams. A simple or escaped identifier can declare an implicit scalar net even in parentheses. Later reads and type queries see that net (IEEE 1800-2017 §6.10, §11.4.14.3). Keywords, slice sizes, selected names, indices and arrays with a `with` range declare none. If the parser rejects the target for writing to a call result, planning and lowering skip the whole target. [Reference comparison](elaboration-coverage/disagreements/1536-streaming-target.md).
 - A constant expression reads a cast, `inside` and a streaming concatenation through the typing layer (the row of the expressions says where).
 
 **Tests**

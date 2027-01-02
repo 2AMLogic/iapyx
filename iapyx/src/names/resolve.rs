@@ -2092,6 +2092,11 @@ fn import_parts(item: &SyntaxNode) -> (Option<String>, Option<String>, bool) {
 pub(crate) fn assigned_net_names(written: &SyntaxNode, names: &mut Vec<SyntaxNode>) {
     match ast::expr_kind(written.clone()) {
         Some(ast::ExprKind::Path(path)) => names.push(path.syntax().clone()),
+        Some(ast::ExprKind::Paren(paren)) => {
+            if let Some(inner) = paren.inner() {
+                assigned_net_names(&inner, names);
+            }
+        }
         Some(ast::ExprKind::Concat(concat)) => {
             for operand in concat.operands() {
                 assigned_net_names(&operand, names);

@@ -736,7 +736,7 @@ impl Elaborator<'_> {
             return self.unread_expr(loc);
         };
         let selected = path.selects().next().is_some();
-        let implicit = ctx.implicit_nets != ImplicitNets::None && !selected;
+        let implicit = ctx.implicit_nets != ImplicitNets::None && implicit_name(node).is_some();
         let Some(object) = self.expression_object(ctx, name, loc, implicit) else {
             return self.unread_expr(loc);
         };
@@ -2132,9 +2132,12 @@ fn is_operation(node: &SyntaxNode) -> bool {
     )
 }
 
-/// Only a simple, non-system name can declare an implicit net (§6.10).
+/// Only a simple or escaped identifier can declare an implicit net (§6.10).
 pub(super) fn implicit_name(node: &SyntaxNode) -> Option<&str> {
-    simple_name(node).filter(|name| !name.starts_with('$'))
+    match node.first_token()?.kind() {
+        IDENT | ESCAPED_IDENT => simple_name(node),
+        _ => None,
+    }
 }
 
 /// The simple identifier a node is, when it is one: a name with no select.

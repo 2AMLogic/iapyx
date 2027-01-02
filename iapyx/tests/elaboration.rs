@@ -3127,6 +3127,7 @@ fn an_operand_of_a_connection_or_of_a_driven_concatenation_declares_an_implicit_
 fn a_streaming_target_declares_implicit_nets_for_reads_and_type_queries() {
     for target in [
         "{>>{a, b, d}}",
+        "{>>{(a), b, d}}",
         "{<<{{>>{a, b}}, d}}",
         "{<<{{a, b}, d}}",
         "{a, b, d}",
@@ -3189,6 +3190,78 @@ fn a_streaming_target_declares_implicit_nets_for_reads_and_type_queries() {
     }
 }
 
+/// Lowering reports the read and planning reports the `$bits` argument.
+fn assert_undeclared_read_and_query(errors: &[String], name: &str) {
+    assert!(
+        has(errors, &format!("nothing declares `{name}`")),
+        "{errors:?}"
+    );
+    assert!(
+        has(errors, &format!("`{name}` is not a name this scope knows")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn a_rejected_assignment_target_declares_no_nets_for_reads_or_type_queries() {
+    for target in ["{>>{a, f(c[0])}}", "{a, f(c[0])}"] {
+        let found = systemverilog(&format!(
+            "module top;
+               wire [1:0] c;
+               function f(input x); f = x; endfunction
+               assign {target} = c;
+               wire z = a;
+               if ($bits(a) == 1) begin : one wire ok; end
+             endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 3, "{target}: {errors:?}");
+        assert!(
+            has(&errors, "a call result is not a variable"),
+            "{errors:?}"
+        );
+        assert_undeclared_read_and_query(&errors, "a");
+        assert_eq!(found.design.find("top.a"), None);
+        assert_eq!(found.design.find("top.one.ok"), None);
+    }
+}
+
+#[test]
+fn a_streaming_target_distinguishes_keywords_from_escaped_identifiers() {
+    let elaborate = |target: &str| {
+        systemverilog(&format!(
+            r"module top;
+                wire [2:0] c;
+                assign {target} = c;
+                wire z = \this & \super & d;
+                localparam A = $bits(\this ), B = $bits(\super );
+              endmodule"
+        ))
+    };
+    for target in ["{>>{this, super, d}}", "{this, super, d}"] {
+        let found = elaborate(target);
+        let errors = problems(&found, Severity::Error);
+        for name in ["this", "super"] {
+            assert_eq!(found.design.find(&format!("top.{name}")), None);
+            assert_undeclared_read_and_query(&errors, &format!("\\{name}"));
+        }
+        assert_eq!(
+            operands(&found, assigns(&found, "top")[1].1),
+            [object(&found, "top.d")]
+        );
+    }
+
+    let found = elaborate(r"{>>{\this , \super , d}}");
+    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+    assert_eq!(found.diagnostics[0].code, Code::Unsupported);
+    let nets = ["top.this", "top.super", "top.d"].map(|path| object(&found, path));
+    assert!(nets.iter().all(|&net| found.design.object(net).implicit));
+    assert_eq!(operands(&found, assigns(&found, "top")[1].1), nets);
+    for path in ["top.A", "top.B"] {
+        assert_eq!(parameter_value(&found, path), Const::int(1, 32, true));
+    }
+}
+
 #[test]
 fn a_streaming_target_excludes_the_slice_size_selects_and_with_ranges() {
     let found = systemverilog(
@@ -3209,14 +3282,7 @@ fn a_streaming_target_excludes_the_slice_size_selects_and_with_ranges() {
     assert_eq!(errors.len(), 1 + 2 * excluded.len(), "{}", found.render());
     for name in excluded {
         assert_eq!(found.design.find(&format!("top.{name}")), None);
-        assert!(
-            has(&errors, &format!("nothing declares `{name}`")),
-            "{errors:?}"
-        );
-        assert!(
-            has(&errors, &format!("`{name}` is not a name this scope knows")),
-            "{errors:?}"
-        );
+        assert_undeclared_read_and_query(&errors, name);
     }
 }
 

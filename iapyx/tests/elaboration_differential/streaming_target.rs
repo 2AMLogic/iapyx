@@ -5,11 +5,18 @@ use super::*;
 
 #[test]
 fn a_streaming_target_declares_implicit_nets_as_verilator_reports() {
-    let source = "module top;
-                    wire [2:0] c;
-                    assign {>>{a, b, d}} = c;
-                    wire z = a & b;
-                  endmodule";
+    for target in ["{>>{a, b, d}}", "{>>{(a), b, d}}"] {
+        check_target(&format!(
+            "module top;
+               wire [2:0] c;
+               assign {target} = c;
+               wire z = a & b;
+             endmodule"
+        ));
+    }
+}
+
+fn check_target(source: &str) {
     let language = Language::SystemVerilog;
     let work = Scratch::new("iapyx-elab", "streaming-target");
     let path = work.path().join("top.sv");
