@@ -828,7 +828,7 @@ impl Elaborator<'_> {
         );
     }
 
-    /// Keep constant operands for array splitting and timing checks. Return
+    /// Keep constant operands for connection and timing checks. Return
     /// whether evaluation needed a runtime value. A failed fold alone
     /// proves nothing about constancy, and a type query can read a net
     /// without needing its value (IEEE 1800 §11.2.1).
@@ -845,9 +845,7 @@ impl Elaborator<'_> {
             plan::expression_resolved(self.hierarchy, ctx.plan_scope, node, site)
         });
         if let Some(value) = evaluated.value.to_i128() {
-            if ctx.array_actual {
-                self.array_constants.insert(expr, value);
-            }
+            self.folded_operands.insert(expr, value);
             if let Ok(value) = i64::try_from(value) {
                 self.builder
                     .specify_facts()
