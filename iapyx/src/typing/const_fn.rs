@@ -2769,10 +2769,10 @@ impl Frame<'_> {
         Ok(read.value.and_then(|value| value.truth()))
     }
 
-    /// The arm of a branch not taken still has its calls' bodies
-    /// type-checked without being run, as the operand of `?:` has.
-    fn check_skipped_arm(
-        &mut self,
+    /// Check the functions called by an untaken branch or a loop body
+    /// that never runs, without executing the calls.
+    fn check_skipped_statement(
+        &self,
         evaluator: &mut Evaluator<'_>,
         skipped: Option<ast::Stmt>,
     ) -> Result<(), ()> {
@@ -3683,13 +3683,13 @@ impl Frame<'_> {
                     // and the first branch.
                     let ran = self.scoped(|frame| {
                         if !frame.predicate_holds(evaluator, &terms)? {
-                            frame.check_skipped_arm(evaluator, statement.then_branch())?;
+                            frame.check_skipped_statement(evaluator, statement.then_branch())?;
                             return Ok(None);
                         }
                         frame.body(evaluator, statement.then_branch()).map(Some)
                     })?;
                     if let Some(flow) = ran {
-                        self.check_skipped_arm(evaluator, statement.else_branch())?;
+                        self.check_skipped_statement(evaluator, statement.else_branch())?;
                         Ok(flow)
                     } else {
                         self.body(evaluator, statement.else_branch())
@@ -3703,7 +3703,7 @@ impl Frame<'_> {
                     } else {
                         (statement.else_branch(), statement.then_branch())
                     };
-                    self.check_skipped_arm(evaluator, skipped)?;
+                    self.check_skipped_statement(evaluator, skipped)?;
                     taken.map_or(Ok(Flow::Next), |branch| self.execute(evaluator, &branch))
                 }
             }
@@ -3715,18 +3715,7 @@ impl Frame<'_> {
                 let Some(condition) = statement.condition() else {
                     return report(evaluator, range, "`while` has no condition");
                 };
-                loop {
-                    match self.truth_of(evaluator, &condition)? {
-                        Some(true) => {}
-                        _ => break Ok(Flow::Next),
-                    }
-                    self.step(evaluator, range)?;
-                    match self.body(evaluator, statement.body())? {
-                        Flow::Broken => break Ok(Flow::Next),
-                        exit @ (Flow::Returned | Flow::Disabled(_)) => break Ok(exit),
-                        Flow::Next | Flow::Continued => {}
-                    }
-                }
+                self.conditional_loop(evaluator, range, Some(condition), statement.body(), &[])
             }
             ast::StmtKind::DoWhile(statement) => loop {
                 self.step(evaluator, range)?;
@@ -3755,6 +3744,9 @@ impl Frame<'_> {
                         "the count of `repeat` shall be a known integer",
                     );
                 };
+                if count <= 0 {
+                    self.check_skipped_statement(evaluator, statement.body())?;
+                }
                 let mut flow = Flow::Next;
                 for _ in 0..count.max(0).min(i32::MAX as i128) {
                     self.step(evaluator, range)?;
@@ -3975,6 +3967,20 @@ impl Frame<'_> {
                 }
             }
         }
+        self.conditional_loop(evaluator, range, condition, statement.body(), &steps)
+    }
+
+    /// A `while` or a `for` after its initializer. Only a failed first
+    /// test leaves the entire body unchecked by execution.
+    fn conditional_loop(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        range: TextRange,
+        condition: Option<SyntaxNode>,
+        body: Option<ast::Stmt>,
+        steps: &[SyntaxNode],
+    ) -> Ran {
+        let mut entered = false;
         loop {
             if let Some(condition) = &condition {
                 match self.truth_of(evaluator, condition)? {
@@ -3982,15 +3988,21 @@ impl Frame<'_> {
                     _ => break,
                 }
             }
+            entered = true;
             self.step(evaluator, range)?;
-            match self.body(evaluator, statement.body())? {
-                Flow::Broken => break,
-                exit @ (Flow::Returned | Flow::Disabled(_)) => return Ok(exit),
-                Flow::Next | Flow::Continued => {}
+            if let Some(body) = &body {
+                match self.execute(evaluator, body)? {
+                    Flow::Broken => break,
+                    exit @ (Flow::Returned | Flow::Disabled(_)) => return Ok(exit),
+                    Flow::Next | Flow::Continued => {}
+                }
             }
-            for step in &steps {
+            for step in steps {
                 self.step_of(evaluator, step)?;
             }
+        }
+        if !entered {
+            self.check_skipped_statement(evaluator, body)?;
         }
         Ok(Flow::Next)
     }

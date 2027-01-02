@@ -105,6 +105,9 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::every_reader_of_a_constant_expression_reads_a_select_through_the_typing_layer`
 - `tests/elaboration.rs::a_select_after_a_concatenation_or_a_replication_is_lowered_in_a_process_expression`
 - `tests/elaboration.rs::a_second_select_and_a_select_of_an_lvalue_are_syntax_errors`
+- `tests/elaboration_differential/typed_process_expressions.rs::every_position_that_reads_a_value_refuses_an_invalid_concatenation_at_the_operand`
+- `tests/elaboration.rs::a_value_of_a_process_is_typed_and_typed_again_once_its_hierarchical_name_resolves`
+- `tests/elaboration_differential/typed_process_expressions.rs::valid_braces_in_the_same_positions_are_diagnostic_free`
 
 ### Expression width, signedness and constant evaluation
 
@@ -285,6 +288,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - The arguments of every other system task are expressions (IEEE 1800 A.2.2.2), and a scope there is an error at the name, `` `u` names an instance and cannot be used as a value ``: `$display(u)`, `$monitor(u)` and the levels of `$dumpvars`, where Verilator 5.054 refuses it and Icarus Verilog 13.0 at run time. Which variables a dump writes for a scope and its levels, and what `$dumpports` and `$sdf_annotate` do with theirs, is the kernel's.
 - An argument of a system task left out is held in its place, `ExprKind::Omitted`, between two commas, `$display(a,,b)`, and after the comma that ends a list, `$display(a,)`, so `$display(,)` has two (IEEE 1364-2005 §17.1.1; IEEE 1800 §21.2.1, A.8.2), where each between two commas was reported as not elaborated yet and the one that ends a list was dropped. An operand the callee requires, such as the descriptor of `$fdisplay` or the operand of `$clog2`, cannot be left out, whether or not the value of the call is read: one error at the call with the code `call`. The net argument of `$countdrivers` is required. Of the four positions in `$fread`, only `start` and `count` may be empty (IEEE 1364-2005 §17.2.4.4). A system name the standard does not have takes any. A system task called where its value is read has the task's error alone. What a task prints for one is the kernel's; Verilator 5.054 and Icarus Verilog 13.0 differ on which forms they read and print, which `elaboration-coverage/disagreements/178-an-argument-of-a-system-task-left-out.md` records. A constant expression is the typing layer's reading (#179).
 - A system task called where an expression is read, `assign q = $display(d);`, `if ($display(d))` or the condition of a module path, is one error at the call, in Verilog-2005 and in SystemVerilog, with the code `call`: a system task is a statement and returns no value (IEEE 1364-2005 clause 17; IEEE 1800 clauses 20 and 21). A system timing check called where an expression is read is reported the same way. Called as a statement, with or without its parentheses, or in the step of a `for` header, a system task is read, and a system timing check called as a statement is an error at its name, as the row of the specify blocks gives it; a system function in an expression is read, and a system name the standard does not have may be a function of the user's and is held, as [elaborated-design.md](elaborated-design.md#the-rules-elaboration-follows) gives it. Where a constant expression reads the call, the constant evaluator reports it alone, and the call stays one error where a process reads it too, as in the body of a function a parameter and a process both call. An actual that holds the call is not reported as a whole as well: not for its share of an instance array, nor for the index of a select, nor as what an output cannot write. A system name in a port connection is a call and declares no implicit net.
+- An argument of a system task or function in a process is typed as a value, as the value of an assignment is (#1475): a `real` operand of a concatenation and the empty braces `{{}}` are refused at the operand, `initial $display({{1.5, 2'b10}});`, where each was read with no diagnostic. A dimension of an array query may be any expression (§20.7, Syntax 20-8): one that only a run-time value gives, `$size(q, a)` for a variable `a` or a hierarchical name, is typed without its value wherever the design runs the query, and is refused where a constant is required, `localparam int P = $size(q, a);`, as Verilator 5.054 does both. The condition of a timing check is read by the check itself, which compares named events.
 
 **Tests**
 
@@ -297,6 +301,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::an_argument_a_system_task_leaves_out_holds_its_place`
 - `tests/elaboration.rs::system_calls_check_required_and_optional_argument_slots`
 - `tests/elaboration_differential/omitted_system_task_arguments.rs::omitted_arguments_of_system_tasks_are_read_as_the_references_are_pinned`
+- `tests/elaboration_differential/typed_process_expressions.rs::the_assignment_control_refuses_each_invalid_concatenation_at_its_operand`
+- `tests/elaboration_differential/typed_process_expressions.rs::a_real_name_in_a_condition_is_refused_at_the_name`
 - `tests/elaboration_differential.rs::a_system_task_called_in_an_expression_is_reported_once_as_the_references_are_pinned`
 
 ### Net types, strengths and delays
@@ -772,6 +778,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - An instance that writes `.*` more than once in its connections is refused with one error at each `.*` after the first: that one connects nothing, and the first connects as it does alone (IEEE 1800 §23.3.2.4; Annex A, footnote 29), as Verilator 5.054 refuses it where Icarus Verilog 13.0 accepts it.
 - The connections of an instantiation are matched to the ports of its definition once, by `match_connections`, for elaboration and for name resolution.
 - A port and its actual agree on their unpacked dimensions, as many on each side and each of the same size, and on an equivalent element type (IEEE 1800-2017 §6.22, §7.6, §23.3.3.5). Another shape or element type, an unpacked array on a packed port, and a value that is no array on an unpacked port (a literal, a parameter, a variable, a word, a select or an operator expression) are each an error at the connection with the code `connection`, which leaves the port unconnected. A concatenation, a conditional, a call, a string literal, a dimension that is not fixed and a hierarchical name resolved after the ports are bound are not checked.
+- Each actual an input port connects is typed as a value once the instance's ports are bound, where the port's type is known, as the value of an assignment is (#1475): a `real` operand of a concatenation is refused at the operand, `leaf u(.a({{1.5, 2'b10}}));`, where it was read with no diagnostic. Braces for an unpacked array port are an unpacked array concatenation (§10.8, §10.10): the empty braces give no elements to a fixed array, an error at the braces, and two `int` elements are read; [the references differ on these braces](elaboration-coverage/disagreements/1475-braces-for-an-unpacked-array-argument.md). A driven concatenation with an operand no destination takes reports that operand alone, `leaf u(.y({{1.5, 2'b10}}));`, with no port error, and the empty braces are no destination, `leaf u(.y({{}}));` ([the references differ](elaboration-coverage/disagreements/1475-an-empty-operand-of-a-destination.md)).
 
 **Tests**
 
@@ -779,6 +786,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::an_input_port_default_applies_where_the_port_is_left_unconnected`
 - `tests/elaboration.rs::an_input_port_default_drives_only_the_instances_that_leave_it_unconnected`
 - `tests/elaboration.rs::a_wildcard_leaves_a_defaulted_input_to_its_default_where_no_name_matches`
+- `tests/elaboration_differential/typed_process_expressions.rs::an_output_connection_reports_a_real_operand_once_and_takes_no_empty_braces`
+- `tests/elaboration_differential/typed_process_expressions.rs::an_unpacked_array_target_takes_the_braces_as_an_unpacked_concatenation`
 - `tests/elaboration_differential.rs::input_port_defaults_drive_the_unconnected_ports_as_verilator_drives_them`
 - `tests/elaboration.rs::a_port_named_apart_from_its_object_binds_the_object`
 - `tests/elaboration.rs::a_port_named_apart_from_its_object_agrees_with_the_declarations_of_the_object`
@@ -994,8 +1003,11 @@ table, under a heading that names the row: `What is not elaborated` and
 - A name no path reaches is an error at the name that is not found.
 - The operands of a statement that shall be constant take no hierarchical name (§11.2.1).
 - A hierarchical name in a constant expression is an error at the name, as a value parameter takes none (IEEE 1800-2017 §6.20.2, §11.2.1; the row of the parameters says where).
+- An expression of a process that a rule of the language reads as a value and that holds a hierarchical name, `if ({u.p, {}})`, is typed again once the name resolves (#1475): what stands beside the name is read then, a `real` the name turns out to be is refused at the name, and a path that leads nowhere is the one error of its expression.
 
 **Tests**
+- `tests/elaboration.rs::a_value_of_a_process_is_typed_and_typed_again_once_its_hierarchical_name_resolves`
+- `tests/elaboration.rs::a_value_that_waits_is_typed_in_the_source_unit_it_was_written_in`
 
 - `tests/elaboration_coverage.rs::names`
 - `tests/elaboration.rs::a_hierarchical_name_refers_to_the_object_its_path_leads_to`
@@ -1077,6 +1089,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_reversed_unpacked_slice_is_allowed_only_in_an_untaken_branch`
 - `tests/elaboration_differential/a_reversed_unpacked_slice.rs::a_reversed_unpacked_slice_in_an_untaken_branch_agrees_with_icarus`
 - `tests/elaboration_differential.rs::assignment_types_agree_with_the_references`
+- `tests/elaboration_differential/typed_process_expressions.rs::empty_braces_are_no_destination`
+- `tests/elaboration.rs::a_value_of_a_process_is_typed_and_typed_again_once_its_hierarchical_name_resolves`
 
 ### Operator assignment and increment and decrement
 
@@ -1085,6 +1099,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - An increment or a decrement inside an expression, `y = x++`, which the row of the expressions of IEEE 1800 reports.
 - An unpacked array concatenation (IEEE 1800 §10.10), braces whose elements are assigned to an unpacked array, is reported as not elaborated yet, in an assignment and in an initializer: it is not lowered as a concatenation of bits.
 - Verilator reads it and Icarus Verilog 13.0 stops with an internal error on it, as the table of disagreements below records.
+- The operand of an operator assignment is typed as a value (#1475): `initial x += {1.5, 2'b10};` reports the operand once, as the value of an assignment does, where it was read with no diagnostic.
 
 **Tests**
 
@@ -1095,6 +1110,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential.rs::an_operator_assignment_requires_systemverilog`
 - `tests/elaboration.rs::a_statement_assignment_whose_value_does_not_fit_its_target_is_reported`
 - `tests/elaboration_differential.rs::assignment_types_agree_with_the_references`
+- `tests/elaboration_differential/typed_process_expressions.rs::every_position_that_reads_a_value_refuses_an_invalid_concatenation_at_the_operand`
 
 ### `initial`, `always`, `always_comb`, `always_ff`, `always_latch` and `final`
 
@@ -1118,6 +1134,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential.rs::an_event_trigger_on_what_is_no_named_event_is_refused_as_icarus_refuses_it`
 - `tests/elaboration.rs::an_event_trigger_holds_the_element_of_an_event_array_or_an_instance_array_it_selects`
 - `tests/elaboration_differential.rs::an_event_trigger_names_the_element_it_selects_as_the_references_do`
+- `tests/elaboration_differential/typed_process_expressions.rs::every_position_that_reads_a_value_refuses_an_invalid_concatenation_at_the_operand`
+- `tests/elaboration_differential/typed_process_expressions.rs::valid_braces_in_the_same_positions_are_diagnostic_free`
 
 ### Declarations in named blocks and loop headers
 
@@ -1380,6 +1398,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - A task or a function declared in a module, or in a generate block, is held in the design: its name in the scope, its arguments and the variables of its body in a scope of its own, the variable a function returns its result through, or none for a function declared `void`, the lifetime written and the one an `automatic` module gives, and the body a call the design lowers reaches, lowered as a process is.
 - A call in an expression or as a statement names the subroutine;
 - a named argument binds to the argument of its name and the actuals are held in the order the declaration lists them;
+- an input actual is typed as a value in the scope of the call, as the source of an assignment to its formal, and a return value as the source of an assignment to the function's result (#1475; IEEE 1800-2017 §13.5.1, §13.4.1); the index in the actual of an `output` or an `inout` argument is typed as the index of any destination is, `t(v[{1.5, 2'b10}]);`; a default is typed once, where it is declared, however many calls use it. A `real` operand of a concatenation and the empty braces are refused at the operand, where each was read with no diagnostic, and a formal that is an unpacked array takes the braces as an unpacked array concatenation. [Icarus Verilog 13.0 reads an invalid concatenation as an argument of a task or a void function whose body is empty](elaboration-coverage/disagreements/1475-arguments-of-a-task-and-a-void-function.md) and [Verilator 5.054 reads the empty braces as a default](elaboration-coverage/disagreements/1475-a-default-and-an-event-control.md). A formal whose type is not elaborated, or whose array is not of a fixed size, says nothing of its actual. A default may read the argument declared before it, as a call binds the value; whether it is a constant expression is the typing layer's reading of a call it evaluates;
 - a call that does not fit is an error at the call with code `call`.
 - A function only a constant expression calls is read by the constant evaluator alone and keeps its body out of the design.
 - An automatic subroutine can read a `const ref` argument declared in its header or body and pass it to another `const ref` argument. Assigning to it, passing it to a system call that writes it, or passing it to a plain `ref` argument is an error (IEEE 1800 §13.5.2).
@@ -1456,6 +1475,11 @@ table, under a heading that names the row: `What is not elaborated` and
 - `$value$plusargs` takes a writable variable and retains a part-select of that variable as its destination (IEEE 1800-2017 §21.6, §11.5.1). The references disagree on [nonvariable destinations](elaboration-coverage/disagreements/178-value-plusargs-destination.md) and [part-select destinations](elaboration-coverage/disagreements/178-value-plusargs-part-select.md).
 
 **Tests**
+- `tests/elaboration.rs::a_value_of_a_process_is_typed_and_typed_again_once_its_hierarchical_name_resolves`
+- `tests/elaboration.rs::an_index_of_a_written_actual_is_typed`
+- `tests/elaboration_differential/typed_process_expressions.rs::the_index_of_a_written_actual_refuses_a_real_operand`
+- `tests/elaboration_differential/typed_process_expressions.rs::every_position_that_reads_a_value_refuses_an_invalid_concatenation_at_the_operand`
+- `tests/elaboration_differential/typed_process_expressions.rs::an_unpacked_array_target_takes_the_braces_as_an_unpacked_concatenation`
 
 - `tests/elaboration_coverage.rs::tasks_functions`
 - `tests/elaboration.rs::a_task_and_a_function_are_held_in_the_design_and_their_calls_name_them`
@@ -1587,6 +1611,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::gates_check_their_terminals_and_keep_their_delay_and_strength`
 - `tests/elaboration_coverage.rs::the_gates_probe_holds_every_gate_under_the_definition_of_its_keyword`
 - `tests/elaboration_coverage.rs::a_gate_type_is_named_by_its_keyword_in_lower_case_alone`
+- `tests/elaboration_differential/typed_process_expressions.rs::every_position_that_reads_a_value_refuses_an_invalid_concatenation_at_the_operand`
 
 ### User-defined primitives
 
