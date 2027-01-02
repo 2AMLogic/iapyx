@@ -78,6 +78,7 @@ pub mod clocking;
 pub mod diagnostic;
 pub mod expr;
 pub mod gate;
+mod ports;
 pub mod source;
 pub mod specify;
 pub mod stmt;
@@ -96,6 +97,7 @@ pub use clocking::{
 };
 pub use diagnostic::{render_all, Code, Diagnostic, Note, Section, Severity};
 pub use expr::{BinaryOp, Callee, CastForm, CastTarget, Const, Expr, ExprKind, Select, UnaryOp};
+pub(crate) use ports::PortBinding;
 pub use source::{Expansion, Loc, Place, Position, SourceUnit, Sources};
 pub use specify::{
     DataSource, EdgeTransition, ModulePath, PathCondition, PathConnection, Polarity, PulseLimits,
@@ -617,11 +619,10 @@ pub struct Design {
     names: HashMap<(ScopeId, Box<str>), ObjectId>,
     /// Bound ref port declarations, each mapped to the ultimate variable.
     ref_bindings: HashMap<ObjectId, ObjectId>,
-    /// What each port a non-ANSI header binds to part of its object,
-    /// `bus[1]`, or to a concatenation of its objects, `{b, c}` (IEEE
-    /// 1364-2005 §12.3.2), by instance and by the index of the port in the
-    /// ports of its definition: an lvalue in the scope of the instance.
-    port_selects: HashMap<(InstanceId, u32), ExprId>,
+    /// Exceptions to a whole-object binding, by instance and header slot.
+    /// A rejected expression has an entry with no lvalue. It must never
+    /// fall back to the whole object named by the definition.
+    port_selects: HashMap<(InstanceId, u32), Option<ExprId>>,
     /// The hierarchical name each expression was written as, `u[1].x`, with
     /// its indexes evaluated: the text of the reference.
     reference_names: HashMap<ExprId, Box<str>>,
@@ -950,10 +951,8 @@ impl Builder {
         });
     }
 
-    /// Gives a port of one instance what the header binds it to besides
-    /// the whole of one object: the select of part of it, or a
-    /// concatenation of its objects (IEEE 1364-2005 §12.3.2).
-    pub fn bind_port_select(&mut self, instance: InstanceId, port: usize, select: ExprId) {
+    /// Records a select or concatenation, or a failed binding.
+    pub fn bind_port_select(&mut self, instance: InstanceId, port: usize, select: Option<ExprId>) {
         self.design
             .port_selects
             .insert((instance, port as u32), select);
@@ -1073,9 +1072,12 @@ impl Design {
     /// of its references, `{b, c[1]}` (IEEE 1364-2005 §12.3.2), as an
     /// lvalue in the scope of the instance, read with the parameters of
     /// the instance. `None` for a port that binds the whole object
-    /// `Port::object_name` names.
+    /// `Port::object_name` names or a port without a valid binding.
     pub fn port_select(&self, instance: InstanceId, port: usize) -> Option<ExprId> {
-        self.port_selects.get(&(instance, port as u32)).copied()
+        self.port_selects
+            .get(&(instance, port as u32))
+            .copied()
+            .flatten()
     }
 
     pub(crate) fn specify_facts(&self) -> &SpecifyFacts {

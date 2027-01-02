@@ -23236,6 +23236,160 @@ fn an_explicit_ansi_port_binds_a_part_and_a_concatenation() {
 }
 
 #[test]
+fn explicit_ansi_port_selects_keep_the_width_of_each_packed_row() {
+    let found = systemverilog(concat!(
+        "module leaf(input .A(v[1]), input .B({v[2:1], v[0]})); wire [2:0][3:0] v; endmodule\n",
+        "module top; wire [7:0] x; wire [23:0] y; leaf u[1:0](x, y); endmodule",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        connections(&found, "top.u[1]"),
+        [Some("x[7:4]".into()), Some("y[23:12]".into())]
+    );
+    assert_eq!(
+        connections(&found, "top.u[0]"),
+        [Some("x[3:0]".into()), Some("y[11:0]".into())]
+    );
+}
+
+#[test]
+fn explicit_ansi_ports_check_unpacked_shape_independently_of_packed_width() {
+    for (binding, declaration) in [
+        ("v[1]", "wire [1:0][3:0] v;"),
+        ("{v[1], v[0]}", "wire [1:0][3:0] v;"),
+        ("v", "real v;"),
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf(input .A({binding})); {declaration} endmodule\n\
+             module top; wire [3:0] x[1:0]; leaf u(x); endmodule"
+        ));
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{binding}: {}", found.render());
+        };
+        assert_eq!(error.code, Code::Connection);
+        assert!(
+            error.message.contains("no unpacked dimension"),
+            "{}",
+            found.render()
+        );
+        assert_eq!(connections(&found, "top.u"), [None]);
+    }
+}
+
+#[test]
+fn explicit_ansi_port_aliases_keep_header_directions_after_a_body_redeclaration() {
+    let found = systemverilog(concat!(
+        "module leaf(output wire s, input .A(s)); input s; endmodule\n",
+        "module top; wire a; leaf u(1'b0,a); endmodule",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert!(
+        has(&errors, "declared twice as a port"),
+        "{}",
+        found.render()
+    );
+    assert!(
+        has(&errors, "cannot take the value of the port `s`"),
+        "{}",
+        found.render()
+    );
+    let design = &found.design;
+    let def = design.instance(instance(&found, "top.u")).def;
+    let ports = &design.def(def).ports;
+    assert_eq!(ports[0].direction, Some(Direction::Output));
+    assert_eq!(ports[1].direction, Some(Direction::Input));
+    assert_eq!(
+        design.object(object(&found, "top.u.s")).port,
+        Some(Direction::Inout)
+    );
+}
+
+#[test]
+fn explicit_ansi_port_paths_can_still_target_an_output_shared_with_a_ref() {
+    let found = systemverilog(concat!(
+        "module leaf(input a, output logic b, ref .R(b));\n",
+        "  specify (a => b) = 1; endspecify endmodule",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(paths(&found, "leaf"), ["(a => b) = (1)"]);
+    assert_eq!(
+        found.design.object(object(&found, "leaf.b")).port,
+        Some(Direction::Ref)
+    );
+}
+
+#[test]
+fn explicit_ansi_port_paths_check_the_direction_of_each_selected_bit() {
+    for header in [
+        "input .A(x[0]), output .Y(x[1])",
+        "input .A({x[0], a}), output .Y({x[1], b})",
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf({header}); wire [1:0] x; wire a, b;\n\
+             specify (x[0] => x[1]) = 1; (x[1] => x[0]) = 2; endspecify endmodule"
+        ));
+        assert_eq!(paths(&found, "leaf"), ["(x[0] => x[1]) = (1)"], "{header}");
+        let errors = problems(&found, Severity::Error);
+        assert!(has(&errors, "is an output port"), "{}", found.render());
+        assert!(has(&errors, "is an input port"), "{}", found.render());
+    }
+}
+
+#[test]
+fn explicit_ansi_port_paths_require_coverage_of_the_entire_terminal() {
+    let found = systemverilog(concat!(
+        "module leaf(input .A(x[0:1]), input .B(x[1:2]), output y);\n",
+        "  wire [0:3] x; specify\n",
+        "    (x[0:2] *> y) = 1;\n",
+        "    (x[1:3] *> y) = 2;\n",
+        "    (x *> y) = 3;\n",
+        "  endspecify endmodule",
+    ));
+    assert_eq!(
+        paths(&found, "leaf"),
+        ["(x[0:2] *> y) = (1)"],
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        problems(&found, Severity::Error).len(),
+        2,
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
+fn explicit_ansi_port_paths_ignore_rejected_aliases() {
+    let found = systemverilog(concat!(
+        "module leaf(input a, input .A(x[0]), output .Y(x[2])); wire [1:0] x;\n",
+        "  specify (a => x[0]) = 1; endspecify endmodule",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert!(has(&errors, "out of range"), "{}", found.render());
+    assert!(has(&errors, "is an input port"), "{}", found.render());
+    assert!(paths(&found, "leaf").is_empty());
+}
+
+#[test]
+fn explicit_ansi_port_with_an_empty_ref_has_no_storage_to_alias() {
+    let found = systemverilog(concat!(
+        "module leaf(ref .E()); endmodule\n",
+        "module top; wire x; logic y; leaf u(1'b0), v(x), w(), z(y); endmodule",
+    ));
+    assert_eq!(
+        found.unsupported().collect::<Vec<_>>(),
+        [Section::Ports],
+        "{}",
+        found.render()
+    );
+    assert!(!found.design.is_complete());
+    for path in ["top.u", "top.v", "top.w", "top.z"] {
+        assert_eq!(connections(&found, path), [None], "{path}");
+    }
+}
+
+#[test]
 fn explicit_ansi_ports_require_distinct_external_names() {
     for header in [
         "input .A(s), output .A(t)",
@@ -23441,7 +23595,9 @@ fn an_explicit_ansi_port_that_binds_no_net_or_variable_is_reported() {
         "input .A({v[1], w})); logic [3:0] v [2]; logic w; endmodule",
         "input .A({v, {w, w}})); logic v, w; endmodule",
     ] {
-        let found = systemverilog(&format!("module leaf({source}\n"));
+        let found = systemverilog(&format!(
+            "module leaf({source}\nmodule top; wire x; leaf u(x); endmodule\n"
+        ));
         assert_eq!(
             lines(&found),
             [
@@ -23451,7 +23607,8 @@ fn an_explicit_ansi_port_that_binds_no_net_or_variable_is_reported() {
             "{source}"
         );
         assert!(!found.design.is_complete(), "{source}");
-        assert_eq!(selects(&found, "leaf"), [None], "{source}");
+        assert_eq!(selects(&found, "top.u"), [None], "{source}");
+        assert_eq!(connections(&found, "top.u"), [None], "{source}");
     }
 }
 

@@ -710,6 +710,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - A port of a non-ANSI header written `.EXT(sig)` names the port apart from the object it binds: an instance connects the port as `EXT`, by order, by name and with `.*`, and the object is the `sig` the body declares with its direction and its net or variable declaration, as for any port of a header of names (IEEE 1364-2005 §12.3.2).
 - An explicit ANSI port `input .EXT(sig)` binds the `sig` the body declares as any net or variable, without a direction there (IEEE 1800 §23.2.2.1/2). An instance connects it as `EXT`, by order, by name and with `.*`. The parentheses take a name, a constant bit or part select, `input .LO(r[3:0])`, or a concatenation of these, each read with the parameters of the instance. Several ports can bind one object, which is `Inout` where some are inputs and some are outputs. An `inout` port binds a net and a `ref` port binds a variable. A name that is no net or variable of the module is an error at the port. [The record](elaboration-coverage/disagreements/178-an-explicit-port-of-an-ansi-header.md) has the refusals of both references.
 - External port names must be distinct. Each port keeps its own direction, and the object combines the directions of its valid bindings, including an ordinary ANSI declaration. A `ref` port can share the storage of a named event. A nonintegral member of a packed port concatenation is an error at the member in each instance where its type fails the check.
+- A body declaration cannot override an ANSI port direction. A select of a packed row keeps its full width when splitting an actual across an instance array. A specify terminal needs a valid port direction for every selected bit. The SDF annotator uses the alias's selected bits and warns when a concatenation cannot be represented by a single port reference.
 - A port with an empty pair of parentheses, `.E()` in a header of names and `input .E()` in an ANSI-style one, connects to nothing inside the module (IEEE 1364-2005 §12.3.2; IEEE 1800 §23.2.2.1). An instance connects it by order or as `E`, and each element of an instance array keeps the actual whole. Both references refuse it, as [the record](elaboration-coverage/disagreements/178-a-port-with-an-empty-pair-of-parentheses.md) gives.
 - A bit or part select of a non-ANSI header port, `bus[1]`, `bus[3:0]` or `.SEL(bus[1])`, binds the port to that part of the object: the object is declared whole, and each instance reads the index or the bounds with its own parameters, as a range bound;
 - they shall be known integers within the range of the declaration, a part select shall run as the range does, and an indexed part select and a second select are errors, as both references refuse them.
@@ -719,7 +720,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - A port of the list has no name and connects by position alone;
 - `.CX({b, c})` connects by `CX`, by position and with `.*`.
 - A reference nothing gives a direction, a reference declared twice, a select of a reference outside its object and a member that is not a port reference are errors where they stand.
-- Not elaborated: a concatenation port whose references are declared with different directions, another expression in the parentheses, among them an indexed part select, a select of an array and a second select in an explicit ANSI port, a concatenation in a `ref` port of the header, a select in a `ref` formal, and binding a `ref` port to a selected element of an unpacked array.
+- Not elaborated: a concatenation port whose references are declared with different directions, another expression in the parentheses, among them an indexed part select, a select of an array and a second select in an explicit ANSI port, an empty `ref .E()`, a concatenation in a `ref` port of the header, a select in a `ref` formal, and binding a `ref` port to a selected element of an unpacked array.
 - A whole variable of equivalent type binds by reference.
 - In a header of port declarations, a port that is not a plain name is reported where it stands and the design is incomplete, where it used to be dropped without a report: a concatenation, a select before the first declaration, `bus[1], input a`, `.EXT(sig)` or another expression in place of a name (IEEE 1800 §23.2.2, A.2.1.2);
 - a leading `.EXT(sig)`, and one after a declaration, `input a, .EXT(sig)`, keeps its name in the port list and has no direction of its own.
@@ -778,6 +779,18 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential.rs::an_output_of_an_integer_or_a_time_type_is_read_as_the_references_read_it_in_verilog_2005`
 - `tests/elaboration.rs::an_explicit_ansi_port_binds_the_object_the_body_declares`
 - `tests/elaboration.rs::an_explicit_ansi_port_binds_a_part_and_a_concatenation`
+- `tests/elaboration.rs::explicit_ansi_port_selects_keep_the_width_of_each_packed_row`
+- `tests/elaboration.rs::explicit_ansi_ports_check_unpacked_shape_independently_of_packed_width`
+- `tests/elaboration.rs::explicit_ansi_port_aliases_keep_header_directions_after_a_body_redeclaration`
+- `tests/elaboration.rs::explicit_ansi_port_paths_can_still_target_an_output_shared_with_a_ref`
+- `tests/elaboration.rs::explicit_ansi_port_paths_check_the_direction_of_each_selected_bit`
+- `tests/elaboration.rs::explicit_ansi_port_paths_require_coverage_of_the_entire_terminal`
+- `tests/elaboration.rs::explicit_ansi_port_paths_ignore_rejected_aliases`
+- `tests/elaboration.rs::explicit_ansi_port_with_an_empty_ref_has_no_storage_to_alias`
+- `tests/sdf_annotate.rs::explicit_ansi_port_delays_keep_the_bits_of_each_alias`
+- `tests/sdf_annotate.rs::explicit_ansi_port_iopath_only_updates_the_aliased_bit`
+- `tests/sdf_annotate.rs::explicit_ansi_port_subscripts_are_relative_to_the_selected_part`
+- `tests/sdf_annotate.rs::explicit_ansi_port_delays_skip_unrepresentable_bindings`
 - `tests/elaboration.rs::explicit_ansi_ports_require_distinct_external_names`
 - `tests/elaboration.rs::explicit_ansi_port_concatenations_require_integral_members`
 - `tests/elaboration.rs::explicit_ansi_port_members_are_checked_in_each_instance`

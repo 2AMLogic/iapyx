@@ -1446,6 +1446,100 @@ fn nochange_annotates_each_offset_with_its_own_value() {
     }
 }
 
+fn explicit_ports() -> SdfElaboration {
+    let parse = iapyx_syntax::Language::SystemVerilog.parse(concat!(
+        "`timescale 1ps/1ps\n",
+        "module gate(input .A(x[0]), input .B(x[1]), input .C({p,q}), output y);\n",
+        "  wire [1:0] x; wire p, q;\n",
+        "  specify (x[0] => y) = 1; (x[1] => y) = 2; endspecify endmodule\n",
+        "module top; wire a, b, y; gate u(a, b, {a,b}, y); endmodule\n",
+    ));
+    assert!(parse.is_ok(), "{}", parse.render("t.sv"));
+    let input = elaborate_for_sdf(vec![SourceFile::new("t.sv", parse)], None);
+    assert!(!input.has_errors(), "{}", input.render());
+    input
+}
+
+#[test]
+fn explicit_ansi_port_delays_keep_the_bits_of_each_alias() {
+    let input = explicit_ports();
+    let top = instance(&input, "top");
+    let delays = file(
+        r#"(CELLTYPE "top") (INSTANCE)"#,
+        "(PORT u.A (5)) (PORT u.B (8))",
+        "",
+    );
+    let found = annotate(&input, &delays, top, Corner::Typ);
+    assert_eq!(found.warnings, []);
+    assert_eq!(found.interconnects.len(), 2);
+    for (delay, bit) in [(5_000, 0), (8_000, 1)] {
+        let entry = found
+            .interconnects
+            .iter()
+            .find(|entry| entry.delay[T] == Some(delay))
+            .unwrap();
+        assert_eq!(input.design.object(entry.load.object).name, "x");
+        assert_eq!(entry.load.select, Some((bit, bit)));
+    }
+}
+
+#[test]
+fn explicit_ansi_port_iopath_only_updates_the_aliased_bit() {
+    let input = explicit_ports();
+    let top = instance(&input, "top");
+    let u = instance(&input, "top.u");
+    let found = annotate(
+        &input,
+        &file(GATE_U, "(IOPATH A y (9))", ""),
+        top,
+        Corner::Typ,
+    );
+    assert_eq!(found.warnings, []);
+    assert_eq!(found.path(path(&input, u, "(x[0]")).delay[T], Some(9_000));
+    assert_eq!(found.path(path(&input, u, "(x[1]")).delay[T], Some(2_000));
+}
+
+#[test]
+fn explicit_ansi_port_subscripts_are_relative_to_the_selected_part() {
+    let parse = iapyx_syntax::Language::SystemVerilog.parse(concat!(
+        "module gate(input .A(x[6:4]), output .Y(x[2:0]), input .p(p[2:4]));\n",
+        "  wire [6:0] x; wire [0:7] p; endmodule\n",
+        "module top; wire [2:0] a, b, c; gate u(a, b, c); endmodule\n",
+    ));
+    let input = elaborate_for_sdf(vec![SourceFile::new("t.sv", parse)], None);
+    assert!(!input.has_errors(), "{}", input.render());
+    let top = instance(&input, "top");
+    let found = annotate(
+        &input,
+        &file(
+            GATE_U,
+            "(PORT A[1] (1)) (PORT p[1] (2)) (PORT Y (3)) (PORT x[2] (4)) (PORT A[3] (5))",
+            "",
+        ),
+        top,
+        Corner::Typ,
+    );
+    assert_eq!(found.warnings.len(), 3, "{:?}", warnings(&found));
+    assert_eq!(found.counts.port, 2);
+    assert_eq!(found.interconnects[0].load.select, Some((5, 5)));
+    assert_eq!(found.interconnects[1].load.select, Some((3, 3)));
+}
+
+#[test]
+fn explicit_ansi_port_delays_skip_unrepresentable_bindings() {
+    let input = explicit_ports();
+    let top = instance(&input, "top");
+    let found = annotate(
+        &input,
+        &file(GATE_U, "(PORT C (5)) (PORT A[1] (8))", ""),
+        top,
+        Corner::Typ,
+    );
+    assert_eq!(found.warnings.len(), 2);
+    assert_eq!(found.counts.port, 0);
+    assert!(found.interconnects.is_empty());
+}
+
 /// SDF 3.0 §3-22: an `INTERCONNECT` joins two ports of one net, a wire
 /// starts with no delay, and a `NETDELAY` names a net.
 #[test]

@@ -428,7 +428,15 @@ impl Elaborator<'_> {
                     loc,
                     format!("`{name}` is not in the port list of the module"),
                 );
-            } else if let Some(previous) = self.port_views.get(&key).map(|view| view.loc) {
+            } else if let Some(previous) =
+                self.port_views.get(&key).map(|view| view.loc).or_else(|| {
+                    // An ordinary ANSI declaration already declared its object
+                    // in the header, before any body declarations were read.
+                    let id = self.design().lookup(ctx.scope, name)?;
+                    let declared = self.design().object(id);
+                    declared.port.map(|_| declared.loc)
+                })
+            {
                 self.report(
                     Diagnostic::error(
                         Code::Duplicate,
@@ -511,19 +519,34 @@ impl Elaborator<'_> {
                 let expression =
                     self.concatenated_port(ctx, port, references, *bindable, explicit)?;
                 self.builder
-                    .bind_port_select(ctx.instance, index, expression);
+                    .bind_port_select(ctx.instance, index, Some(expression));
+            }
+            Some(PortExpression::Empty) if explicit == Some(Direction::Ref) => {
+                self.unsupported(
+                    Section::Ports,
+                    port.loc,
+                    &format!(
+                        "the ref port `.{}()` without a variable to alias",
+                        port.name
+                    ),
+                );
+                return None;
             }
             Some(PortExpression::Empty) => {}
             _ => {
                 let name = port.object_name();
-                if name.is_empty() || (explicit.is_none() && written.is_none()) {
+                if explicit.is_none() && written.is_none() {
                     return Some(());
+                }
+                if name.is_empty() {
+                    // An unread expression was reported at the header.
+                    return None;
                 }
                 let object = self.header_port_object(ctx, port, name, explicit)?;
                 if let Some(PortExpression::Select(selects)) = written {
                     let expression = self.selected_port(ctx, port, object, selects)?;
                     self.builder
-                        .bind_port_select(ctx.instance, index, expression);
+                        .bind_port_select(ctx.instance, index, Some(expression));
                 }
                 if let Some(direction) = explicit {
                     self.builder.add_port_direction(object, direction);
@@ -818,15 +841,30 @@ impl Elaborator<'_> {
             );
             return None;
         };
-        let (kind, ..) = self.constant_select(ctx, name, select, range, PORT)?;
+        let (kind, first, last) = self.constant_select(ctx, name, select, range, PORT)?;
+        // An index can select a whole row of a packed array. Retain its
+        // type just as for a select in the actual of an instance array.
+        let slice = matches!(kind, crate::design::Select::Part { .. })
+            .then(|| crate::typing::Range::new(first.into(), last.into()));
+        let Some(selected) = crate::typing::packed_select_type(&self.object_type(object), slice)
+        else {
+            self.unsupported(
+                Section::Ports,
+                select_loc,
+                "a port select too wide to elaborate",
+            );
+            return None;
+        };
         let base = self.builder.add_expr(Expr {
             kind: ExprKind::Ref(object),
             loc,
         });
-        Some(self.builder.add_expr(Expr {
+        let expr = self.builder.add_expr(Expr {
             kind: ExprKind::Select { base, select: kind },
             loc,
-        }))
+        });
+        self.array_types.insert(expr, selected);
+        Some(expr)
     }
 
     /// Declares what a net, variable or event declaration names, or keeps

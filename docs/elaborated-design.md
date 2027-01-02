@@ -196,15 +196,22 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   are inputs and some are outputs, and `Ref` where one is a `ref`. Each
   `Port` keeps its own direction. A constant select or a concatenation of
   integral references in the parentheses is held by `Design::port_select`,
-  as in a header of names. Inside the module,
-  a reference to `EXT` needs its own declaration. A bare port following this
-  declaration inherits its input direction and default type.
+  as in a header of names. An index into a packed array selects the entire
+  row, including when it contributes to the width of a concatenation.
+  A specify terminal needs a suitable port direction on every bit it names.
+  An SDF entry naming an alias uses the selection in that instance. If the
+  alias binds a concatenation, the annotator warns and skips the entry.
+  Inside the module, a reference to `EXT` needs its own declaration. A bare
+  port following `input .EXT(sig)` inherits its direction and default type.
+  A direction in the body cannot replace a direction in an ANSI header.
   A `ref` port aliases a connected variable of equivalent type (IEEE
   1800 §6.22.2 and §23.3.3). The port and actual keep their declaration
   IDs. Given either ID, including the `ExprKind::Ref` in a child
   assignment, `Design::variable_storage` returns the same storage owner.
-  A rejected reference connection has no storage owner. A port of the
-  header that nothing declares is reported.
+  A rejected reference connection has no storage owner. An empty
+  `ref .E()` has no variable to alias, so elaboration reports it as
+  unsupported and leaves the slot unconnected. A port of the header that
+  nothing declares is reported.
   A port of a header of names may be written `.EXT(sig)`, which names the
   port apart from the object it binds (IEEE 1364-2005 §12.3.2): the
   definition's port is `EXT`, `Port::object_name` is `sig`, and the body

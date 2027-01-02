@@ -55,8 +55,8 @@ use std::ops::Deref;
 use iapyx_value::Bit;
 
 use crate::design::{
-    Const, Design, Direction, ExprId, ExprKind, InstanceId, ModulePath, ObjKind, ObjectId,
-    PathCondition as DesignCondition, PathConnection, PathId, ScopeId, Select, TimeUnit,
+    Const, Design, Dim, Direction, ExprId, ExprKind, InstanceId, ModulePath, ObjKind, ObjectId,
+    PathCondition as DesignCondition, PathConnection, PathId, PortBinding, ScopeId, TimeUnit,
     TimingCheckEdge, TimingCheckEvent, TimingCheckId, TimingCheckKind,
 };
 use crate::elab::reevaluate::{Amount, Reevaluation};
@@ -487,14 +487,7 @@ impl Scale {
     /// The units a constant holds, before any rounding.
     fn amount_of(self, value: &Const) -> Option<Amount> {
         Some(match value {
-            Const::Int { value, signed } => {
-                let bits = value.to_u128()?;
-                if *signed {
-                    Amount::Whole(sign_extended(bits, value.width()))
-                } else {
-                    Amount::Whole(i128::try_from(bits).ok()?)
-                }
-            }
+            Const::Int { .. } => Amount::Whole(value.to_i128()?),
             Const::Real(value) => Amount::Fraction(*value),
             Const::Time { value, unit } => {
                 Amount::Fraction(value * 10f64.powi(unit.exponent() + 15) / self.unit_fs)
@@ -1108,33 +1101,30 @@ impl Annotator<'_> {
         let mut found = false;
         let mut reason = None;
         for instance in instances {
-            let load = match self.resolve_port_or_net(*instance, load, port_only) {
+            let (load, load_direction) = match self.resolve_port_or_net(*instance, load, port_only)
+            {
                 Ok(load) => load,
                 Err(why) => {
                     reason.get_or_insert(format!("{keyword}: {why}"));
                     continue;
                 }
             };
-            let source = match source {
-                Some(source) => match self.resolve_port(*instance, source) {
-                    Ok(source) => Some(source),
+            let (source, source_direction) = match source {
+                Some(source) => match self.resolve_port_or_net(*instance, source, true) {
+                    Ok((source, direction)) => (Some(source), direction),
                     Err(why) => {
                         reason.get_or_insert(format!("{keyword}: {why}"));
                         continue;
                     }
                 },
-                None => None,
+                None => (None, None),
             };
-            let direction = |port: PortRef| self.design.object(port.object).port;
             if let Some(source) = source {
                 // The source is an output or a bidirectional port, or an
                 // input port of the cell itself, which is driven from above
                 // (SDF 3.0 §3-22).
-                let output = matches!(
-                    direction(source),
-                    Some(Direction::Output | Direction::Inout)
-                ) || (direction(source) == Some(Direction::Input)
-                    && source.instance == *instance);
+                let output = matches!(source_direction, Some(Direction::Output | Direction::Inout))
+                    || (source_direction == Some(Direction::Input) && source.instance == *instance);
                 if !output {
                     reason.get_or_insert(format!(
                         "{keyword}: {} is not an output port",
@@ -1148,7 +1138,7 @@ impl Annotator<'_> {
                 reason.get_or_insert(format!("{keyword}: {} is not a net", self.port_text(load)));
                 continue;
             }
-            if port_only && !matches!(direction(load), Some(Direction::Input | Direction::Inout)) {
+            if port_only && !matches!(load_direction, Some(Direction::Input | Direction::Inout)) {
                 reason.get_or_insert(format!(
                     "{keyword}: {} is not an input port",
                     self.port_text(load)
@@ -1560,6 +1550,7 @@ impl Annotator<'_> {
 
     fn resolve_port(&self, instance: InstanceId, path: &Path) -> Result<PortRef, String> {
         self.resolve_port_or_net(instance, path, true)
+            .map(|(port, _)| port)
     }
 
     /// The port a path names: the instances it walks and the port, or the
@@ -1569,63 +1560,73 @@ impl Annotator<'_> {
         instance: InstanceId,
         path: &Path,
         port_only: bool,
-    ) -> Result<PortRef, String> {
+    ) -> Result<(PortRef, Option<Direction>), String> {
         let (last, parents) = path.0.split_last().ok_or("names no port")?;
         let (holder, scope) = resolve(self.design, instance, &Path(parents.to_vec()))?;
         let scope = scope.ok_or("names a port of a primitive")?;
-        let own = self.design.instance(holder).scope == Some(scope);
-        let name = last.name.clone();
-        let object = self
+        let instance = self.design.instance(holder);
+        let name = &last.name;
+        // Resolve an external name by slot, even if an object has the
+        // same name. A NETDELAY can also name a local net directly.
+        let local = self.design.lookup(scope, name);
+        let external = self
             .design
-            .scope(scope)
-            .objects
+            .def(instance.def)
+            .ports
             .iter()
-            .copied()
-            .find(|object| {
-                let found = self.design.object(*object);
-                same_name(&found.name, &name) && (!port_only || found.port.is_some())
-            })
-            .or_else(|| {
-                // A port the header binds to an object of another name,
-                // `.EXT(sig)`.
-                let def = self.design.def(self.design.instance(holder).def);
-                def.ports
-                    .iter()
-                    .filter(|_| own)
-                    .find(|port| !port.name.is_empty() && same_name(&port.name, &name))
-                    .and_then(|port| {
-                        port.objects()
-                            .find_map(|name| self.design.lookup(scope, name))
-                    })
-            });
-        let Some(object) = object else {
-            return Err(format!(
-                "`{}` is not {} of {}",
-                name,
-                if port_only {
-                    "a port"
-                } else {
-                    "a net or a port"
-                },
-                self.design.instance_path(holder)
-            ));
+            .enumerate()
+            .find(|(_, port)| !port.name.is_empty() && same_name(&port.name, name))
+            .filter(|_| instance.scope == Some(scope) && (port_only || local.is_none()));
+        let (object, bound, direction) = if let Some((slot, port)) = external {
+            let (object, bound) = match self.design.port_binding(holder, slot) {
+                Some(PortBinding::Whole(id)) => (id, None),
+                Some(PortBinding::Expression(expr)) => {
+                    self.design.port_reference(expr).ok_or_else(|| {
+                        format!("cannot annotate the concatenation bound to port `{name}` as a single object")
+                    })?
+                }
+                None => return Err(format!("port `{name}` has no binding")),
+            };
+            (object, bound, port.direction)
+        } else {
+            let object = local
+                .filter(|id| !port_only || self.design.object(*id).port.is_some())
+                .ok_or_else(|| {
+                    format!(
+                        "`{name}` is not {} of {}",
+                        if port_only {
+                            "a port"
+                        } else {
+                            "a net or a port"
+                        },
+                        self.design.instance_path(holder)
+                    )
+                })?;
+            (object, None, self.design.object(object).port)
         };
         let select = match last.select {
-            None => None,
+            None => bound.map(|range| (range.left, range.right)),
             Some(select) => {
                 let (left, right) = match select {
                     SdfSelect::Bit(bit) => (bit, bit),
                     SdfSelect::Range(left, right) => (left, right),
                 };
-                let found = self.design.object(object);
-                let range = self.design.r#type(found.ty).select_range();
-                let indices = i64::try_from(left).ok().zip(i64::try_from(right).ok());
-                let indices = indices.filter(|(left, right)| {
-                    range.is_some_and(|range| {
-                        range.range().contains(left) && range.range().contains(right)
-                    })
-                });
-                Some(indices.ok_or_else(|| {
+                let ty = self.design.r#type(self.design.object(object).ty);
+                let index = |index| {
+                    if let Some(bound) = bound {
+                        // An SDF subscript on a part select is relative to
+                        // its right bound. A further select within one row
+                        // cannot be expressed by a single PortRef.
+                        if bound.left == bound.right {
+                            return None;
+                        }
+                        bound.index_from_right(index)
+                    } else {
+                        let index = i64::try_from(index).ok()?;
+                        ty.select_range()?.range().contains(&index).then_some(index)
+                    }
+                };
+                Some(index(left).zip(index(right)).ok_or_else(|| {
                     format!(
                         "`{}` selects no bit of {}",
                         segment_name(last),
@@ -1634,11 +1635,29 @@ impl Annotator<'_> {
                 })?)
             }
         };
-        Ok(PortRef {
+        let port = PortRef {
             instance: holder,
             object,
             select,
-        })
+        };
+        // An internal name may denote only the input or output portion of
+        // an object whose storage summary covers several different ports.
+        let direction = if port_only && external.is_none() {
+            let range = select.map(|(left, right)| Dim::new(left, right));
+            let input = self.design.port_covers(object, range, |d| {
+                matches!(d, Direction::Input | Direction::Inout)
+            });
+            let output = self.design.port_covers(object, range, Direction::is_driven);
+            match (input, output) {
+                (true, true) => Some(Direction::Inout),
+                (true, false) => Some(Direction::Input),
+                (false, true) => Some(Direction::Output),
+                (false, false) => None,
+            }
+        } else {
+            direction
+        };
+        Ok((port, direction))
     }
 
     fn port_text(&self, port: PortRef) -> String {
@@ -2338,15 +2357,10 @@ impl PortRef {
     /// significant bit of its object, and how many.
     fn bits(self, design: &Design) -> (u64, u64) {
         let ty = design.r#type(design.object(self.object).ty);
-        let width = ty.width().unwrap_or(1);
-        let (Some((left, right)), Some(range)) = (self.select, ty.select_range()) else {
-            return (0, width);
-        };
-        let unit = u64::try_from(u128::from(width) / range.size()).unwrap_or(1);
-        let place = |index: i64| range.right.abs_diff(index);
-        let low = place(left).min(place(right));
-        let count = left.abs_diff(right) + 1;
-        (low * unit, count * unit)
+        match self.select {
+            Some((left, right)) => ty.selected_bits(Dim::new(left, right)).unwrap_or((0, 0)),
+            None => (0, ty.width().unwrap_or(1)),
+        }
     }
 
     fn overlaps(self, design: &Design, other: PortRef) -> bool {
@@ -2375,21 +2389,14 @@ impl Nets {
         };
         for (index, instance) in design.instances().iter().enumerate() {
             let id = InstanceId::from(index as u32);
-            let Some(scope) = instance.scope else {
-                continue;
-            };
-            let ports = &design.def(instance.def).ports;
             for connection in &instance.connections {
                 let (Some(port), Some(actual)) = (connection.port, connection.expr) else {
                     continue;
                 };
-                let inner = match design.port_select(id, port as usize) {
-                    Some(expr) => bits_of(design, expr),
-                    None => ports
-                        .get(port as usize)
-                        .map(|port| port.object_name())
-                        .and_then(|name| design.lookup(scope, name))
-                        .map(|object| whole(design, object)),
+                let inner = match design.port_binding(id, port as usize) {
+                    Some(PortBinding::Expression(expr)) => bits_of(design, expr),
+                    Some(PortBinding::Whole(object)) => Some(whole(design, object)),
+                    None => continue,
                 };
                 let (Some(inner), Some(outer)) = (inner, bits_of(design, actual)) else {
                     continue;
@@ -2445,68 +2452,12 @@ fn bits_of(design: &Design, expr: ExprId) -> Option<Vec<NetBit>> {
             }
             Some(bits)
         }
-        ExprKind::Select { base, select } => {
-            let ExprKind::Ref(object) = design.expr(*base).kind else {
-                return None;
-            };
-            let all = whole(design, object);
+        ExprKind::Select { .. } => {
+            let (object, selected) = design.port_reference(expr)?;
             let ty = design.r#type(design.object(object).ty);
-            let range = ty.select_range()?;
-            let unit = i64::try_from(all.len() as u128 / range.size()).ok()?;
-            let index = |expr: ExprId| constant_index(design, expr);
-            let up = if range.left >= range.right { 1 } else { -1 };
-            let place = |index: i64| (index - range.right) * up;
-            let (first, last) = match select {
-                Select::Bit(bit) => (index(*bit)?, index(*bit)?),
-                Select::Part { left, right } => (index(*left)?, index(*right)?),
-                Select::Up { base, width } => {
-                    let base = index(*base)?;
-                    (base, base.checked_add(index(*width)? - 1)?)
-                }
-                Select::Down { base, width } => {
-                    let base = index(*base)?;
-                    (base, base.checked_sub(index(*width)? - 1)?)
-                }
-            };
-            let low = place(first).min(place(last));
-            let high = place(first).max(place(last));
-            let start = usize::try_from(low.checked_mul(unit)?).ok()?;
-            let end = usize::try_from((high + 1).checked_mul(unit)?).ok()?;
-            all.get(start..end).map(<[NetBit]>::to_vec)
+            let (start, count) = ty.selected_bits(selected?)?;
+            Some((start..start + count).map(|bit| (object, bit)).collect())
         }
         _ => None,
     }
-}
-
-/// An index of a connection: what elaboration evaluated, or a literal or a
-/// parameter.
-fn constant_index(design: &Design, expr: ExprId) -> Option<i64> {
-    if let Some(&index) = design.specify_facts().select_constants.get(&expr) {
-        return Some(index);
-    }
-    let value = match &design.expr(expr).kind {
-        ExprKind::Const(value) => value,
-        ExprKind::Ref(object) => match &design.object(*object).kind {
-            ObjKind::Param {
-                value: Some(value), ..
-            } => value,
-            _ => return None,
-        },
-        _ => return None,
-    };
-    let Const::Int { value, signed } = value else {
-        return None;
-    };
-    let bits = value.to_u128()?;
-    if *signed {
-        i64::try_from(sign_extended(bits, value.width())).ok()
-    } else {
-        i64::try_from(bits).ok()
-    }
-}
-
-/// The value of the low `width` bits of `bits` in two's complement.
-fn sign_extended(bits: u128, width: u32) -> i128 {
-    let spare = 128u32.saturating_sub(width).min(127);
-    ((bits << spare) as i128) >> spare
 }

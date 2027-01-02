@@ -677,6 +677,7 @@ impl Elaborator<'_> {
                 .bind_header_port(ctx, index, port, written.as_ref())
                 .is_none()
             {
+                self.builder.bind_port_select(ctx.instance, index, None);
                 // A non-ANSI concatenation missing a direction still keeps
                 // its actual. Only a complete ref formal rejects it.
                 let ref_expression = by_ref

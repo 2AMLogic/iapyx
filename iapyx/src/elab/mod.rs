@@ -1357,9 +1357,10 @@ impl DeclarationReader<'_> {
                         .push(duplicate_declaration(&port.name, port.loc, *first));
                 }
             }
-            // An explicit port of an ANSI-style header keeps its own
-            // direction, whatever the body declares.
-            if ansi && port.object.is_some() {
+            // Only a header of names takes directions from the body.
+            // Instance connections already use these directions before
+            // the body declarations of the child are checked.
+            if ansi {
                 continue;
             }
             if let Some(direction) = directions

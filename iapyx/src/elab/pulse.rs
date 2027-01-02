@@ -280,9 +280,9 @@ impl Elaborator<'_> {
         let conforming: Vec<Ends> = declared
             .iter()
             .filter(|((from, to), (source, destination))| {
-                self.signal_width(*source, from, End::Source).is_ok()
+                self.signal_width(*source, from, End::Source, None).is_ok()
                     && self
-                        .signal_width(*destination, to, End::Destination)
+                        .signal_width(*destination, to, End::Destination, None)
                         .is_ok()
             })
             .map(|(_, ends)| *ends)
