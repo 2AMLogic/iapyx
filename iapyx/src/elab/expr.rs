@@ -2072,16 +2072,19 @@ impl Elaborator<'_> {
     /// in an index: what an earlier read reported stands, under its code.
     pub(super) fn report_in_value(&mut self, loc: Loc, found: &[Diagnostic], code: Code) {
         for diagnostic in found {
-            // A call the evaluator reads as a constant function reports what
-            // the callee declares; that is the callee's, where the callee
-            // stands.
+            // Lowering reports the callee's own declaration errors. A
+            // runtime read in its body, however, is illegal only because
+            // the caller needs a constant (§11.5.1, §13.4.3).
             if diagnostic.code == Code::Unsupported
                 || self.reads_reference_at(diagnostic.loc)
                 || self.is_reversed_part_select(diagnostic)
             {
                 continue;
             }
-            if let Some(at) = diagnostic.loc.filter(|at| loc.contains(*at)) {
+            if let Some(at) = diagnostic
+                .loc
+                .filter(|at| loc.contains(*at) || diagnostic.code == Code::Range)
+            {
                 self.typed_errors.insert(at);
                 if !self.reports_already(at, &diagnostic.message) {
                     self.error(code, at, diagnostic.message.clone());

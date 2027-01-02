@@ -818,6 +818,8 @@ pub struct Evaluator<'a> {
     /// and counts written in its indices, so one that is not written in
     /// numbers alone is typed and not read.
     pub(super) unread_bounds: bool,
+    /// A packed part-select needs the value of even a long operator chain.
+    pub(super) in_select_bound: bool,
     /// Set only while an index or a slice bound of a queue is read: what
     /// `$` stands for there, the index of the last element the queue holds,
     /// -1 for an empty one (IEEE 1800-2017 §7.10.1), and `None` inside
@@ -900,6 +902,7 @@ impl<'a> Evaluator<'a> {
             untaken: None,
             at_run_time: false,
             unread_bounds: false,
+            in_select_bound: false,
             queue_last: None,
             queue_constant: false,
             initializer_calls: None,
@@ -1340,6 +1343,7 @@ impl<'a> Evaluator<'a> {
             untaken: None,
             at_run_time: false,
             unread_bounds: false,
+            in_select_bound: false,
             queue_last: None,
             queue_constant: false,
             initializer_calls: self.initializer_calls,
@@ -1386,6 +1390,7 @@ impl<'a> Evaluator<'a> {
         let in_type_reference = self.in_type_reference;
         let pattern_origin = self.pattern_origin;
         let unread_bounds = self.unread_bounds;
+        let in_select_bound = self.in_select_bound;
         let mut inner = self.in_scope(scope);
         inner.constant_scope = constant_scope;
         inner.shared_reads = shared_reads;
@@ -1404,6 +1409,7 @@ impl<'a> Evaluator<'a> {
         inner.in_type_reference = in_type_reference;
         inner.pattern_origin = pattern_origin;
         inner.unread_bounds = unread_bounds;
+        inner.in_select_bound = in_select_bound;
         body(&mut inner)
     }
 

@@ -169,6 +169,8 @@ fn short_circuit(kind: SyntaxKind, left: &Evaluated) -> Option<bool> {
 pub(super) enum Operand<'a> {
     Expression(&'a SyntaxElement),
     Value(&'a DataType, Option<&'a Value>, TextRange),
+    /// The left operand already read in a chain of operators.
+    Computed(&'a Evaluated, TextRange),
 }
 
 impl Operand<'_> {
@@ -177,6 +179,7 @@ impl Operand<'_> {
         match self {
             Self::Expression(expression) => evaluator.value_of_element(expression, SELF, false),
             Self::Value(ty, value, _) => Evaluated::new(ty.clone(), value.cloned()),
+            Self::Computed(result, _) => result.clone(),
         }
     }
 
@@ -184,13 +187,14 @@ impl Operand<'_> {
         match self {
             Self::Expression(expression) => evaluator.eval_element(expression, ctx, true),
             Self::Value(ty, value, _) => Evaluated::new(ty.clone(), value.cloned()),
+            Self::Computed(result, _) => result.clone(),
         }
     }
 
     fn range(self) -> TextRange {
         match self {
             Self::Expression(expression) => expression.text_range(),
-            Self::Value(_, _, range) => range,
+            Self::Value(_, _, range) | Self::Computed(_, range) => range,
         }
     }
 }
@@ -388,6 +392,11 @@ impl Evaluator<'_> {
             return evaluated;
         }
         match class_of(kind) {
+            Some(Class::Arithmetic | Class::Bitwise)
+                if self.in_select_bound && lhs.kind() == SyntaxKind::BINARY_EXPR =>
+            {
+                self.arithmetic_chain(kind, lhs, rhs, ctx, want)
+            }
             Some(Class::Arithmetic | Class::Bitwise) => self.arithmetic(
                 kind,
                 Operand::Expression(lhs),
@@ -406,6 +415,90 @@ impl Evaluator<'_> {
             Some(Class::Logical) => self.logical(kind, lhs, rhs, want),
             _ => unreachable!("a binary operator is of one class"),
         }
+    }
+
+    /// Parse-time grouping to the left (§11.3.2) can make a flat bound
+    /// arbitrarily deep. Type the chain from the left, then read its values
+    /// in the width and sign of the whole integral expression (§11.6–11.8).
+    /// A real operand ends that integral part and takes it at its own size.
+    fn arithmetic_chain(
+        &mut self,
+        kind: SyntaxKind,
+        lhs: &SyntaxElement,
+        rhs: &SyntaxElement,
+        ctx: Context,
+        want: bool,
+    ) -> Evaluated {
+        let mut steps = vec![(kind, rhs.clone())];
+        let mut first = lhs.clone();
+        while let SyntaxElement::Node(node) = &first {
+            let Some(binary) = ast::BinaryExpr::cast(node.clone()) else {
+                break;
+            };
+            let Some(op) = binary.op_token().map(|token| token.kind()) else {
+                break;
+            };
+            if !matches!(class_of(op), Some(Class::Arithmetic | Class::Bitwise)) {
+                break;
+            }
+            let parts = operands(node);
+            let [left, right] = parts.as_slice() else {
+                break;
+            };
+            if let Some(error) = self.type_comparison(node, op, left, right, want) {
+                return error;
+            }
+            steps.push((op, right.clone()));
+            first = left.clone();
+        }
+        let mut at = SELF;
+        let mut integral = 0;
+        let mut range = first.text_range();
+        let mut result = self.value_of_element(&first, SELF, false);
+        for (op, right) in steps.iter().rev() {
+            result = self.arithmetic(
+                *op,
+                Operand::Computed(&result, range),
+                Operand::Expression(right),
+                SELF,
+                false,
+            );
+            range = range.cover(right.text_range());
+            if result.ty.is_integral() {
+                integral += 1;
+                at.width = result.ty.bit_width();
+                at.sign = result.ty.sign();
+            }
+        }
+        if !want || result.ty == DataType::Error {
+            return result;
+        }
+        if result.ty.is_integral() {
+            at.width = at.width.max(ctx.width);
+            at.sign = ctx.sign.or(at.sign);
+        }
+        range = first.text_range();
+        result = self.value_of_element(&first, at, true);
+        for (i, (op, right)) in steps.iter().rev().enumerate() {
+            if i == integral {
+                at = SELF;
+            }
+            // These operators evaluate both operands, even when a variable
+            // read in the left operand prevented a constant result.
+            if result.ty == DataType::Error {
+                self.eval_element(right, at, true);
+                continue;
+            }
+            result = self.arithmetic(
+                *op,
+                Operand::Computed(&result, range),
+                Operand::Expression(right),
+                at,
+                true,
+            );
+            range = range.cover(right.text_range());
+        }
+        result
     }
 
     /// Check the binary operation of a compound assignment or increment.

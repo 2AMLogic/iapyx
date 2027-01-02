@@ -997,6 +997,20 @@ impl Evaluator<'_> {
         self.index(node).into_position(node)
     }
 
+    /// In a runtime expression the packed bounds and indexed width still
+    /// require constants (§11.5.1). Keep the location of a variable read
+    /// even when the read is inside a called function (§13.4.3).
+    fn packed_bound(&mut self, node: &SyntaxNode) -> Index {
+        let start = self.diags.runtime_reads();
+        let outer = std::mem::replace(&mut self.in_select_bound, true);
+        let index = self.range_bound(node);
+        self.in_select_bound = outer;
+        if self.at_run_time {
+            self.diags.mark_select_bound_reads(start);
+        }
+        index
+    }
+
     /// Reads a constant index expression on its own.
     pub(crate) fn index(&mut self, node: &SyntaxNode) -> Index {
         let value_probe = std::mem::take(&mut self.value_probe);
@@ -2269,7 +2283,7 @@ impl Evaluator<'_> {
                 let index = self.index_for(index, want).position(recover_index)?;
                 (index.map(|number| layout.offset(number)), None)
             }
-            ([msb, lsb], None) => match (self.range_bound(msb), self.range_bound(lsb)) {
+            ([msb, lsb], None) => match (self.packed_bound(msb), self.packed_bound(lsb)) {
                 (Index::Known { number: msb, .. }, Index::Known { number: lsb, .. }) => {
                     // The bounds run in the direction the dimension was declared.
                     // The standard gives no exception for a statement that
@@ -2296,7 +2310,7 @@ impl Evaluator<'_> {
                 }
             },
             ([base, len], Some(kind)) => {
-                let written = self.range_bound(len);
+                let written = self.packed_bound(len);
                 if let Some(message) = indexed_width_error(&written) {
                     return Err(self.error(select.text_range(), message));
                 }
