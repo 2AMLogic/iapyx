@@ -2102,12 +2102,14 @@ impl Elaborator<'_> {
         }
     }
 
+    /// A real operand invalidates a concatenation even if it names a net.
+    pub(super) fn real_target_operand(&self, operand: ExprId) -> Option<DataType> {
+        self.stored_type(operand).filter(DataType::is_real)
+    }
+
     /// Reports the operand of a concatenation target if it is a `real`.
     pub(super) fn check_target_operand(&mut self, operand: ExprId) {
-        let Some(ty) = self.stored_type(operand) else {
-            return;
-        };
-        if ty.is_real() {
+        if let Some(ty) = self.real_target_operand(operand) {
             let loc = self.design().expr(operand).loc;
             self.error(
                 Code::Assignment,

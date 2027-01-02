@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| A port with an empty pair of parentheses: `module leaf(a, .E(), b); input a; output b;` and `module leaf(input a, input .E(), output b);`, connected as `.E(x)` | rejects each: `syntax error` | rejects each: `syntax error, unexpected ')'` | reads each: the port connects to nothing inside the module | The port expression is optional in the grammar of a port (IEEE 1364-2005 §12.3.2, A.1.3; IEEE 1800 §23.2.2.1, A.1.3). Elaboration follows the grammar; the text of the standard was not opened. Measured on 2027-01-02 by `tests/elaboration_differential/an_explicit_port_of_an_ansi_header.rs::a_port_with_an_empty_pair_of_parentheses_is_read_where_the_references_refuse_it`. |

@@ -872,8 +872,16 @@ impl Evaluator<'_> {
                 self.braces(braces.syntax(), ctx, want, array)
             }
             Some(ExprKind::Call(call)) => self.call_in_expression(call, ctx, want),
-            Some(ExprKind::Member(member)) => self.member_of_value(member, ctx, want, false),
-            Some(ExprKind::Select(select)) => self.select_of_value(select, ctx, want),
+            // A path holds the members and selects of a variable. These
+            // follow the value of another expression.
+            Some(ExprKind::Member(member)) => Evaluated {
+                method_result: true,
+                ..self.member_of_value(member, ctx, want, false)
+            },
+            Some(ExprKind::Select(select)) => Evaluated {
+                method_result: true,
+                ..self.select_of_value(select, ctx, want)
+            },
             Some(ExprKind::Paren(paren)) => match paren.inner() {
                 Some(inner) => self.eval_in(&inner, ctx, want, array),
                 None => self.error(paren.syntax().text_range(), "the parentheses are empty"),
@@ -2718,6 +2726,17 @@ pub(crate) fn reversed_part_select(ty: &DataType, msb: i128, lsb: i128) -> Optio
             "the left bound of a part-select is on the wrong side of its right bound for the \
              declared direction",
         )
+}
+
+/// The result of an already checked packed index or slice. Header ports
+/// fold the bounds in the instance before asking for the type (§7.4.6).
+pub(crate) fn packed_select_type(ty: &DataType, slice: Option<Range>) -> Option<DataType> {
+    let layout = PackedLayout::of(ty);
+    let width = slice
+        .map_or(1, |range| range.width())
+        .checked_mul(layout.element_width)?;
+    checked_width(width, "the select").ok()?;
+    Some(layout.selected(slice))
 }
 
 /// How the first packed dimension of an integral type is laid out in its

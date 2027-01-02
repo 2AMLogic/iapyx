@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| Two inputs `.A(r[2:1]), .B(r[1:0])` drive a shared bit of `input uwire [2:0] r`. The controls use `.B(r[0])` or a resolved `wire`. | rejects the overlap on the uwire and accepts both controls | refuses all three headers as complex ports | rejects the overlap on the uwire and accepts both controls, for the header of names and the equivalent explicit ANSI header | Each bit of a uwire permits at most one driver (IEEE 1800 §6.6.2). Measured on 2027-01-02 by `tests/elaboration_differential/an_explicit_port_of_an_ansi_header.rs::input_ports_drive_disjoint_parts_of_a_uwire`. |

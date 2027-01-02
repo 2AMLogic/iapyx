@@ -1,7 +1,7 @@
 //! The items of a body that do something: processes, continuous
 //! assignments and instantiations.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::{self, *};
@@ -16,9 +16,9 @@ use super::{Ctx, DefId, Elaborator, ImplicitNets, PortExpression};
 use crate::body_rules::{self, Body};
 use crate::connections::{match_connections, Matched, Reached, Refusal};
 use crate::design::{
-    Assign, Charge, Code, Connection, Construct, DefKind, Delay, Diagnostic, Direction, Drive,
-    Expr, ExprId, ExprKind, GateKind, Instance, InstanceId, Loc, NetProps, ObjKind, ObjectId, Port,
-    Process, ProcessKind, Section, Select, StmtId, Strength, VectorKind,
+    Assign, Charge, Code, Connection, Construct, DefKind, Delay, Diagnostic, Dim, Direction, Drive,
+    Expr, ExprId, ExprKind, GateKind, Instance, InstanceId, Loc, NetProps, NetType, ObjKind,
+    ObjectId, Port, Process, ProcessKind, Section, Select, StmtId, Strength, VectorKind,
 };
 use crate::typing::data_type::DataType;
 use crate::typing::pattern_target::PatternTarget;
@@ -420,14 +420,15 @@ impl Elaborator<'_> {
     }
 
     /// Validate an output or inout before distributing it across an array.
-    /// Single instances retain the written expression for error recovery.
+    /// A single output retains the written expression for error recovery.
+    /// An inout with an invalid destination cannot form a net connection.
     /// `written` is where the expression was written, when it has a node.
     fn driven_actual(
         &mut self,
         ctx: Ctx,
         expr: ExprId,
         written: Option<&SyntaxNode>,
-        port_name: Option<&str>,
+        port: Option<&Port>,
     ) -> Option<ExprId> {
         if self.check_writable_target(expr) {
             if self.is_lvalue(expr) {
@@ -446,13 +447,14 @@ impl Elaborator<'_> {
                 self.check_value(ctx, node, expr, None, Code::Assignment);
             }
             let text = self.design().expr_text(expr);
-            let message = match port_name {
-                Some(name) => format!("`{text}` cannot take the value of the port `{name}`"),
+            let message = match port {
+                Some(port) => format!("`{text}` cannot take the value of the port `{}`", port.name),
                 None => format!("`{text}` cannot take the output of the gate"),
             };
             self.actual_error(expr, Code::Connection, message);
         }
-        (!ctx.array_actual).then_some(expr)
+        let inout = port.is_some_and(|port| port.direction == Some(Direction::Inout));
+        (!ctx.array_actual && !inout).then_some(expr)
     }
 
     /// A terminal a gate or a user-defined primitive reads is a value (IEEE
@@ -547,7 +549,7 @@ impl Elaborator<'_> {
                 let expr = connection.expr().and_then(|written| {
                     let expr = self.connection_expr(ctx, &written, index == 0)?;
                     if index == 0 {
-                        return self.driven_actual(ctx, expr, written.node(), Some(&output?.name));
+                        return self.driven_actual(ctx, expr, written.node(), Some(output?));
                     }
                     self.input_terminal(ctx, &written, Some(expr))
                 });
@@ -639,9 +641,7 @@ impl Elaborator<'_> {
             located[index] = Some(loc);
             let written = written.as_ref().and_then(|written| written.node());
             found[index] = match expr {
-                Some(expr) if driven => {
-                    self.driven_actual(ctx, expr, written, Some(&ports[index].name))
-                }
+                Some(expr) if driven => self.driven_actual(ctx, expr, written, Some(&ports[index])),
                 expr => expr,
             };
         }
@@ -655,7 +655,7 @@ impl Elaborator<'_> {
                         loc,
                     });
                     found[index] = if port.direction.is_some_and(Direction::is_driven) {
-                        self.driven_actual(ctx, expr, None, Some(&port.name))
+                        self.driven_actual(ctx, expr, None, Some(port))
                     } else {
                         Some(expr)
                     };
@@ -771,34 +771,44 @@ impl Elaborator<'_> {
     /// Bind in the child scope once its formal types include the instance's
     /// parameter values. Connection expressions already refer to parent objects.
     pub(super) fn bind_ports(&mut self, ctx: Ctx, def: DefId, ports: &[Port]) {
+        let mut refs = Vec::new();
         for (index, port) in ports.iter().enumerate() {
-            if let Some(written) = self.port_selects.get(&(def, index)).cloned() {
-                match written {
-                    PortExpression::Select(selects) => {
-                        self.bind_selected_port(ctx, index, port, &selects);
-                    }
-                    PortExpression::Concatenation {
-                        references,
-                        bindable,
-                    } => {
-                        self.bind_concatenated_port(ctx, index, port, &references, bindable);
-                    }
+            let written = self.port_selects.get(&(def, index)).cloned();
+            let by_ref = port.direction == Some(Direction::Ref);
+            if self
+                .bind_header_port(ctx, index, port, written.as_ref())
+                .is_none()
+            {
+                self.builder.bind_port_select(ctx.instance, index, None);
+                // A non-ANSI concatenation missing a direction still keeps
+                // its actual. Only a complete ref formal rejects it.
+                let ref_expression = by_ref
+                    && matches!(
+                        written,
+                        Some(
+                            PortExpression::Select(_)
+                                | PortExpression::Concatenation { bindable: true, .. }
+                        )
+                    );
+                if (ref_expression || self.explicit_ports.contains(&port.loc))
+                    && index < self.design().instance(ctx.instance).connections.len()
+                {
+                    self.builder.set_connection(ctx.instance, index, None);
                 }
+            } else if port.direction == Some(Direction::Inout) {
+                self.check_inout_actual(ctx, index);
+            } else if by_ref && written.is_none() && !port.object_name().is_empty() {
+                refs.push((index, port));
             }
         }
         self.split_array_ports(ctx, def, ports);
+        self.check_input_drivers(ctx.instance, ports);
         self.type_inputs(ctx, def, ports);
         // Several slots can bind one formal. Publish their bindings only
         // after comparing the ultimate storage owners of all valid actuals.
         let mut owners = HashMap::new();
         let mut slots = Vec::new();
-        for (index, port) in ports.iter().enumerate() {
-            if self.port_selects.contains_key(&(def, index)) {
-                continue;
-            }
-            if port.direction != Some(Direction::Ref) || port.object_name().is_empty() {
-                continue;
-            }
+        for (index, port) in refs {
             let instance = self.design().instance(ctx.instance);
             // Roots have no parent connections, and a port whose actual was
             // reported has none.
@@ -850,6 +860,132 @@ impl Elaborator<'_> {
         }
     }
 
+    /// An inout joins nets on both sides (§23.3.3). Check the entire
+    /// destination before splitting an array actual. A select's operands
+    /// are reads, so only its base needs to be a net.
+    pub(super) fn check_inout_actual(&mut self, ctx: Ctx, index: usize) {
+        let instance = self.design().instance(ctx.instance);
+        let Some(actual) = instance.connections.get(index).and_then(|c| c.expr) else {
+            return;
+        };
+        let mut pending = vec![actual];
+        while let Some(part) = pending.pop() {
+            let base = self.select_base(part);
+            match &self.design().expr(base).kind {
+                ExprKind::Concat(parts) if !parts.is_empty() => {
+                    pending.extend(parts.iter().rev().copied());
+                    continue;
+                }
+                // The destination check already reports empty braces and
+                // real operands, including names resolved through a hierarchy.
+                ExprKind::Concat(_) => {}
+                ExprKind::Ref(_) if part != actual && self.real_target_operand(part).is_some() => {}
+                ExprKind::Ref(id) if matches!(self.design().object(*id).kind, ObjKind::Net(_)) => {
+                    continue;
+                }
+                _ if self.is_name_reference(base) => {
+                    self.check_later(ctx, Check::Inout { ctx, index });
+                    return;
+                }
+                ExprKind::Ref(id) if self.design().object(*id).kind.is_variable() => {
+                    // Several wildcard connections share a location. Give
+                    // each bad port its own diagnostic.
+                    let name = &self.design().def(instance.def).ports[index].name;
+                    let port = if name.is_empty() {
+                        format!("inout port {}", index + 1)
+                    } else {
+                        format!("inout port `{name}`")
+                    };
+                    let text = self.design().expr_text(part);
+                    self.error(
+                        Code::Connection,
+                        self.design().expr(part).loc,
+                        format!("{port} requires a net lvalue, but `{text}` is a variable"),
+                    );
+                }
+                // Resolution already diagnosed the missing or read-only name.
+                _ => {}
+            }
+            self.builder.set_connection(ctx.instance, index, None);
+            return;
+        }
+    }
+
+    /// Connected inputs drive their local bindings (§23.3.3). A variable
+    /// or uwire allows only one such driver per bit (§6.5, §6.6.2).
+    /// Header selects address entire rows of the first packed dimension,
+    /// so disjoint index ranges suffice even for multidimensional types.
+    fn check_input_drivers(&mut self, instance: InstanceId, ports: &[Port]) {
+        let mut drivers = BTreeMap::new();
+        let mut inserted = Vec::new();
+        let inputs = ports
+            .iter()
+            .enumerate()
+            .filter(|(_, port)| port.direction == Some(Direction::Input));
+        // A defaulted input has a driver even when left open. Its default
+        // has already been lowered, so disconnecting that slot cannot
+        // resolve a conflict. Consider it before any aliases.
+        let defaults = inputs.clone().filter(|(_, port)| port.default);
+        for (slot, port) in defaults.chain(inputs.filter(|(_, port)| !port.default)) {
+            let Some(connection) = self.design().instance(instance).connections.get(slot) else {
+                continue;
+            };
+            let loc = match connection.expr {
+                Some(_) => connection.loc,
+                None if port.default => port.loc,
+                None => continue,
+            };
+            let Some(parts) = self.design().port_parts(instance, slot) else {
+                continue;
+            };
+            inserted.clear();
+            let mut conflict = None;
+            for (id, selected) in parts {
+                let object = self.design().object(id);
+                if !object.kind.is_variable() && object.kind != ObjKind::Net(NetType::Uwire) {
+                    continue;
+                }
+                let declared = self.design().r#type(object.ty).select_range();
+                let range = selected.bounds().or(declared).unwrap_or(Dim::new(0, 0));
+                let (low, high) = range.range().into_inner();
+                // Accepted intervals never overlap. Only the last one
+                // starting at or before high can intersect this range.
+                let mut before = drivers.range((id, i64::MIN)..=(id, high));
+                if let Some((&(_, start), &(end, first))) = before.next_back() {
+                    if end >= low {
+                        let name = &object.name;
+                        let target = if declared.is_some() {
+                            format!("{name}[{}]", low.max(start))
+                        } else {
+                            name.clone()
+                        };
+                        conflict = Some((target, first));
+                        break;
+                    }
+                }
+                drivers.insert((id, low), (high, loc));
+                inserted.push((id, low));
+            }
+            if let Some((target, first)) = conflict {
+                // Drop the entire actual, including any earlier members
+                // of this concatenation. Other slots remain independent.
+                for key in &inserted {
+                    drivers.remove(key);
+                }
+                let mut diagnostic = Diagnostic::error(
+                    Code::Connection,
+                    loc,
+                    format!("input connections give `{target}` more than one driver"),
+                );
+                if first != loc {
+                    diagnostic = diagnostic.with_note(first, "the first driver is here");
+                }
+                self.report(diagnostic);
+                self.builder.set_connection(instance, slot, None);
+            }
+        }
+    }
+
     /// A reference connection shares variable storage without a conversion
     /// (IEEE 1800 §23.3.3). Resolve a forwarded reference to the same owner.
     fn ref_actual(&mut self, formal: ObjectId, expr: ExprId) -> Option<ObjectId> {
@@ -862,7 +998,7 @@ impl Elaborator<'_> {
                 let actual = self.design().object(id);
                 let expected = self.design().r#type(formal.ty);
                 let supplied = self.design().r#type(actual.ty);
-                if formal.kind != ObjKind::Var || expected.is_error() || supplied.is_error() {
+                if !formal.kind.is_variable() || expected.is_error() || supplied.is_error() {
                     return None; // The declaration already reported the error.
                 }
                 if expected.equivalent(supplied) {

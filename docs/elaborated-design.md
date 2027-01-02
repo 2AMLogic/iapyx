@@ -202,17 +202,37 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   with an explicit data type defaults to a variable. An explicit net
   kind or `var` selects the kind directly (IEEE 1800 §23.2.2.3).
   For an ANSI-style port written `input .EXT(sig)` (IEEE 1800 §23.2.2.1/2),
-  the port list keeps `EXT` and its input direction for instance connections.
-  Inside the module, a reference to `EXT` needs its own declaration.
-  Elaboration reports the unread binding at the header and marks the design
-  incomplete. A bare port following this declaration inherits its input
-  direction and default type.
+  the definition's port is `EXT`, `Port::object_name` is `sig`, and the
+  body declares `sig` as any net or variable, without a direction.
+  `Object::port` of `sig` combines the directions of the ports that bind it,
+  including an ordinary declaration in the header. It is `Inout` where some
+  are inputs and some are outputs, and `Ref` where one is a `ref`. Each
+  `Port` keeps its own direction. A constant select or a concatenation of
+  integral references in the parentheses is held by `Design::port_select`,
+  as in a header of names. An index into a packed array selects the entire
+  row, including when it contributes to the width of a concatenation.
+  A specify terminal needs a suitable port direction on every bit it names.
+  An SDF entry naming an alias uses its direction and selection in that
+  instance. A subscript on a slice counts from its right bound, so for
+  `input .A(x[3:3])`, `A[0]` means row 3. If the alias binds a concatenation
+  or faces the wrong way for a path, the annotator warns and skips the entry.
+  Inside the module, a reference to `EXT` needs its own declaration. A bare
+  port following `input .EXT(sig)` inherits its direction and default type.
+  A direction in the body cannot replace a direction in an ANSI header.
   A `ref` port aliases a connected variable of equivalent type (IEEE
   1800 §6.22.2 and §23.3.3). The port and actual keep their declaration
   IDs. Given either ID, including the `ExprKind::Ref` in a child
   assignment, `Design::variable_storage` returns the same storage owner.
-  A rejected reference connection has no storage owner. A port of the
-  header that nothing declares is reported.
+  A rejected reference connection has no storage owner. An empty
+  `ref .E()` has no variable to alias, so elaboration reports it as
+  unsupported and leaves the slot unconnected. A port of the header that
+  nothing declares is reported.
+  A header of names can [repeat a reference](elaboration-coverage/disagreements/178-repeated-port-references.md).
+  In `module m(a, a)`, one declaration of `a` serves both positions
+  (IEEE 1800-2017 §23.2.2.1, example 6). A named connection reaches the
+  first position. A wildcard fills every remaining named position.
+  Declaring two ANSI ports or [defining two explicit ports](elaboration-coverage/disagreements/178-duplicate-explicit-port.md)
+  with the same name is an error.
   A port of a header of names may be written `.EXT(sig)`, which names the
   port apart from the object it binds (IEEE 1364-2005 §12.3.2): the
   definition's port is `EXT`, `Port::object_name` is `sig`, and the body
@@ -232,8 +252,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   it: an instance connects it by position alone, a named connection
   `.bus(x)` is refused, and `.*` connects nothing to it. `.SEL(bus[1])`
   connects by `SEL`. A select in a `ref` formal is reported as unsupported
-  and leaves that connection unbound. An empty pair of parentheses or
-  another expression in place of `sig` is reported as unread.
+  and leaves that connection unbound. An empty pair of parentheses, `.E()`,
+  binds the port to nothing, and its `Port::object_name` is empty. Another
+  expression in place of `sig` is reported as unread.
   A concatenation of references may stand where a select does, `{b, c}` in
   the list or `.CX({b, c})` in the parentheses of a port (IEEE 1364-2005
   §12.3.2): the port binds the concatenation of its references, each whole
@@ -284,6 +305,13 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   to an `output` or `inout` port are reported, as both references report
   them. Which port a connection reaches, and each of these refusals, are
   read once for elaboration and for name resolution.
+  An [inout connection](elaboration-coverage/disagreements/178-inout-net-actual.md)
+  requires a net on both sides, including every member of a concatenation.
+  An output may drive a variable. Within one instance, two input ports may
+  drive the same bit of a resolved wire. For a variable or
+  [`uwire`](elaboration-coverage/disagreements/178-uwire-inputs.md), their
+  driven ranges must be disjoint (IEEE 1800 §6.5, §6.6.2, §23.3.3).
+  An open input contributes a driver only if it has a default.
 - **Implicit nets.** An undeclared identifier in a port connection, gate
   or user-defined primitive terminal, or continuous assignment target can
   declare a scalar net (IEEE 1364-2005 §4.5, IEEE 1800 §6.10). The net
@@ -1220,6 +1248,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   indexed one has a positive width and a scalar takes no select (§11.5.1).
   A select outside the range of the port is an error too: it names no net
   connected to a port, where the same select in an expression reads `x`.
+  When a header [lists only part of a vector](elaboration-coverage/disagreements/178-partly-listed-path-terminal.md),
+  every bit the path uses must have a port of the required direction.
+  If a failed header binding leaves coverage uncertain, elaboration skips
+  the path without reporting a missing port. Other valid bindings still
+  establish the directions of the bits they cover.
   A parallel connection `=>` joins one source and one destination of the
   same number of bits, and a full connection `*>` joins lists of any
   (§30.4.5, §30.4.6). An edge-sensitive path gives its destination a data

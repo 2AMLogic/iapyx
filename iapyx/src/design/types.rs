@@ -33,6 +33,18 @@ impl Dim {
     pub fn is_ascending(&self) -> bool {
         self.left <= self.right
     }
+
+    /// Map a zero-based position in a packed value back to the declared index.
+    pub(crate) fn index_from_right(self, position: u64) -> Option<i64> {
+        if position > self.left.abs_diff(self.right) {
+            return None;
+        }
+        if self.is_ascending() {
+            self.right.checked_sub_unsigned(position)
+        } else {
+            self.right.checked_add_unsigned(position)
+        }
+    }
 }
 
 impl fmt::Display for Dim {
@@ -238,6 +250,20 @@ impl Type {
             Element::Logic | Element::Bit => None,
             atom => Some(Dim::new(i64::from(atom.bits()?) - 1, 0)),
         }
+    }
+
+    /// The offset from the least significant bit and width of a constant
+    /// select. Each index can stand for a whole packed row (§7.4.6).
+    pub(crate) fn selected_bits(&self, selected: Dim) -> Option<(u64, u64)> {
+        let range = self.select_range()?;
+        if !range.range().contains(&selected.left) || !range.range().contains(&selected.right) {
+            return None;
+        }
+        let unit = u64::try_from(u128::from(self.width()?) / range.size()).ok()?;
+        let place = |index: i64| range.right.abs_diff(index);
+        let low = place(selected.left).min(place(selected.right));
+        let count = u64::try_from(selected.size()).ok()?;
+        Some((low.checked_mul(unit)?, count.checked_mul(unit)?))
     }
 
     /// How many elements the unpacked dimensions hold, `None` when an

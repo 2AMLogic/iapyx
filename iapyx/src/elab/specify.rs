@@ -20,8 +20,8 @@ use super::pulse::PulseControl;
 use super::select::SelectSite;
 use super::{Ctx, Elaborator};
 use crate::design::{
-    Code, DataSource, Diagnostic, Direction, Edge, Expr, ExprId, ExprKind, Loc, ModulePath,
-    ObjKind, ObjectId, PathCondition, PathConnection, Polarity,
+    Code, DataSource, Design, Diagnostic, Dim, Direction, Edge, Expr, ExprId, ExprKind, Loc,
+    ModulePath, ObjKind, ObjectId, PathCondition, PathConnection, Polarity,
 };
 
 /// What a signal a specify block names is: an end of a module path, or a
@@ -114,21 +114,52 @@ impl End {
         self.site().code()
     }
 
-    /// What the object is, when it is not what the signal can be.
-    fn refuses(self, kind: &ObjKind, port: Option<Direction>) -> Option<&'static str> {
-        match (kind, port, self) {
-            (ObjKind::Param { local: false, .. }, ..) => Some("a parameter"),
-            (ObjKind::Param { local: true, .. }, ..) => Some("a localparam"),
-            (ObjKind::Specparam { .. }, ..) => Some("a specparam"),
-            (ObjKind::Event, ..) => Some("a named event"),
-            (_, _, End::Delayed) => None,
-            (_, None, _) => Some("no port of the module"),
-            (_, Some(Direction::Ref), _) => Some("a ref port"),
-            (_, Some(Direction::Output), End::Source) => Some("an output port"),
-            (_, Some(Direction::Input), End::Destination | End::Styled) => Some("an input port"),
-            (ObjKind::Var, Some(_), End::Source) => Some("a variable"),
-            _ => None,
+    /// An unread binding can leave a terminal's coverage unknown. In that
+    /// case skip the terminal without a second diagnostic at its use.
+    fn check(
+        self,
+        design: &Design,
+        object: ObjectId,
+        select: Option<Dim>,
+    ) -> Result<(), Option<&'static str>> {
+        let found = design.object(object);
+        match found.kind {
+            ObjKind::Param { local: false, .. } => return Err(Some("a parameter")),
+            ObjKind::Param { local: true, .. } => return Err(Some("a localparam")),
+            ObjKind::Specparam { .. } => return Err(Some("a specparam")),
+            ObjKind::Event => return Err(Some("a named event")),
+            _ if self == End::Delayed => return Ok(()),
+            _ => {}
         }
+        // The storage summary can be Ref even for an output, or Inout
+        // because the inputs and outputs cover disjoint bits.
+        let coverage = design.port_coverage(object, select);
+        if coverage.covers(|direction| match self {
+            End::Source => matches!(direction, Direction::Input | Direction::Inout),
+            End::Destination | End::Styled => direction.is_driven(),
+            End::Event | End::Delayed => direction != Direction::Ref,
+        }) {
+            if self == End::Source && found.kind.is_variable() {
+                return Err(Some("a variable"));
+            }
+            return Ok(());
+        }
+        // A valid binding still establishes a wrong direction even if
+        // another alias was rejected. Only missing coverage is uncertain.
+        let wrong = if coverage.covers(|d| d == Direction::Output) {
+            "an output port"
+        } else if coverage.covers(|d| d == Direction::Input) {
+            "an input port"
+        } else if coverage.covers(|d| d == Direction::Ref) {
+            "a ref port"
+        } else if coverage.failed {
+            return Err(None);
+        } else if found.port.is_some() {
+            "not fully connected to ports of the required direction"
+        } else {
+            "no port of the module"
+        };
+        Err(Some(wrong))
     }
 }
 
@@ -599,7 +630,35 @@ impl Elaborator<'_> {
             loc,
         } = *written;
         let object = self.resolve(ctx, name, name_loc)?;
-        let width = match self.signal_width(object, name, end) {
+        let found = self.design().object(object);
+        let ty = found.ty;
+        let selected = if let Some(select) = select {
+            let select_loc = self.loc(select);
+            if matches!(found.kind, ObjKind::Net(_)) && self.is_vectored_net(object) {
+                self.refuse_vectored_select(name, select_loc);
+                return None;
+            }
+            let Some(range) = self.design().r#type(ty).select_range() else {
+                self.error(
+                    end.code(),
+                    select_loc,
+                    format!(
+                        "the {} of {} selects a bit of `{name}`, which its \
+                         declaration gives no range (IEEE 1800 §11.5.1)",
+                        end.terminal(),
+                        end.owner()
+                    ),
+                );
+                return None;
+            };
+            let (kind, first, last) =
+                self.constant_select(ctx, name, select, range, end.select())?;
+            Some((kind, Dim::new(first, last)))
+        } else {
+            None
+        };
+        let indices = selected.as_ref().map(|(_, indices)| *indices);
+        let width = match self.signal_width(object, name, end, indices) {
             Ok(width) => width,
             Err(fault) => {
                 if let Some(message) = fault {
@@ -608,14 +667,11 @@ impl Elaborator<'_> {
                 return None;
             }
         };
-        let found = self.design().object(object);
-        let ty = self.design().r#type(found.ty).clone();
-        let is_net = matches!(found.kind, ObjKind::Net(_));
         let reference = self.builder.add_expr(Expr {
             kind: ExprKind::Ref(object),
             loc: name_loc,
         });
-        let Some(select) = select else {
+        let Some((kind, range)) = selected else {
             let bits = Bits {
                 object,
                 low: 0,
@@ -624,35 +680,8 @@ impl Elaborator<'_> {
             self.record_terminal(reference, bits);
             return Some((reference, bits));
         };
-        let select_loc = self.loc(select);
-        if is_net && self.is_vectored_net(object) {
-            self.refuse_vectored_select(name, select_loc);
-            return None;
-        }
-        let Some(range) = ty.select_range() else {
-            self.error(
-                end.code(),
-                select_loc,
-                format!(
-                    "the {} of {} selects a bit of `{name}`, which its \
-                     declaration gives no range (IEEE 1800 §11.5.1)",
-                    end.terminal(),
-                    end.owner()
-                ),
-            );
-            return None;
-        };
-        let (kind, first, last) = self.constant_select(ctx, name, select, range, end.select())?;
-        // The bits of one index of the range: more than one where the
-        // object has a second packed dimension.
-        let unit = u64::try_from(u128::from(width) / range.size()).ok()?;
-        let place = |index: i64| range.right.abs_diff(index);
-        let indices = first.abs_diff(last).checked_add(1)?;
-        let bits = Bits {
-            object,
-            low: place(first).min(place(last)).checked_mul(unit)?,
-            width: indices.checked_mul(unit)?,
-        };
+        let (low, width) = self.design().r#type(ty).selected_bits(range)?;
+        let bits = Bits { object, low, width };
         let expr = self.builder.add_expr(Expr {
             kind: ExprKind::Select {
                 base: reference,
@@ -682,19 +711,19 @@ impl Elaborator<'_> {
     }
 
     /// The bits of an object that can be the signal, or what the object is
-    /// instead, as a diagnostic says it: `None` for a type that was not read,
-    /// which is reported where it is declared.
+    /// instead, as a diagnostic says it. A failed binding or type has
+    /// already been reported at the port or declaration.
     pub(super) fn signal_width(
         &self,
         object: ObjectId,
         name: &str,
         end: End,
+        select: Option<Dim>,
     ) -> Result<u64, Option<String>> {
         let found = self.design().object(object);
         let ty = self.design().r#type(found.ty);
-        if let Some(wrong) = end.refuses(&found.kind, found.port) {
-            return Err(Some(format!("{}: `{name}` is {wrong}", end.rule())));
-        }
+        end.check(self.design(), object, select)
+            .map_err(|wrong| wrong.map(|wrong| format!("{}: `{name}` is {wrong}", end.rule())))?;
         if ty.is_error() {
             return Err(None);
         }
