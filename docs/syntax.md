@@ -369,6 +369,10 @@ the file still parses.
   it. This parser accepts it, as Verilator does, rather than reject input a
   reference takes; the standard's text on macro bodies does not settle it,
   and the case is recorded here as an open disagreement.
+- A design element without its closing keyword holds the directives before
+  the token where the parser ends it, since no keyword has closed it there.
+  In `` module m; `resetall primitive ``, the `MODULE_DECL` node ends after
+  the directive. Once closed, an element holds no directive that follows it.
 - Every directive is trivia but one that changes the language:
   `` `begin_keywords `` and `` `end_keywords `` are read by the lexer for
   the keyword set they open and close, and stay in the tree as trivia.

@@ -764,6 +764,38 @@ fn a_misplaced_resetall_is_reported_once_and_keeps_none_in_effect() {
 }
 
 #[test]
+fn a_resetall_in_an_unterminated_module_is_reported_with_the_missing_keyword() {
+    let sources = Sources::new("resetall-unterminated");
+    sources.write(
+        "missing.v",
+        concat!(
+            "`default_nettype none\n",
+            "`timescale 10ns/1ps\n",
+            "module m;\n",
+            "  `resetall\n",
+            "primitive inv(o, i); output o; input i;\n",
+            "  table 0 : 1; 1 : 0; endtable\n",
+            "endprimitive\n",
+            "module top; assign x = 1; endmodule\n",
+        ),
+    );
+    let run = sources.iapyx(&["--verilog", "missing.v"]);
+    assert_eq!(run.status, REJECTED);
+    let mut lines = run.lines();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "missing.v:4:3: error: `resetall` is not allowed inside the module `m`",
+            "missing.v:5:1: error: expected `endmodule`, found `primitive`",
+            "missing.v:8:20: error: `x` is not declared, and `default_nettype none` forbids an implicit net",
+        ],
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
 fn resetall_placement_uses_the_declarations_in_each_expansion() {
     let sources = Sources::new("resetall-macro");
     sources.write(

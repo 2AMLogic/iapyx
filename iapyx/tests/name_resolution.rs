@@ -18054,6 +18054,56 @@ fn resetall_inside_a_design_element_is_reported_at_the_directive() {
     }
 }
 
+/// A declaration without its closing keyword runs to the description that
+/// ends it, so a directive before that one is still inside (§22.3, §22.8).
+/// After the closing keyword the directive is outside.
+#[test]
+fn a_directive_in_an_unterminated_design_element_is_inside_it() {
+    for (open, close, element) in [
+        ("module m;", "endmodule", "module `m`"),
+        ("interface i;", "endinterface", "interface `i`"),
+        ("program p;", "endprogram", "program `p`"),
+        ("package pk;", "endpackage", "package `pk`"),
+        ("checker c;", "endchecker", "checker `c`"),
+        (
+            "primitive inv(output o, input i); table 0 : 1; 1 : 0; endtable",
+            "endprimitive",
+            "primitive `inv`",
+        ),
+    ] {
+        for directive in ["`resetall", "`default_nettype wire"] {
+            let name = directive.split(' ').next().unwrap();
+            let text = |close: &str| {
+                format!(
+                    "`default_nettype tri\n{open}\n{close}\n{directive} // note\npackage after; endpackage\nmodule top; assign x = 1; endmodule\n"
+                )
+            };
+            let default = |design: &Design| {
+                let x = design.symbols_of(body(design, "top"))["x"];
+                design.symbol(x).net_type
+            };
+
+            let unterminated = resolve(&text(""));
+            let placement = format!("t.sv:4:1: error: {name}` is not allowed inside the {element}");
+            let found = rendered(&unterminated);
+            assert_eq!(
+                found.iter().filter(|line| **line == placement).count(),
+                1,
+                "{open} {directive}: {found:?}"
+            );
+            assert_eq!(
+                default(&unterminated),
+                Some(NetType::Tri),
+                "{open} {directive}"
+            );
+
+            let closed = resolve(&text(close));
+            clean(&closed);
+            assert_eq!(default(&closed), Some(NetType::Wire), "{open} {directive}");
+        }
+    }
+}
+
 /// A rejected reset leaves the compilation unit's default in force until
 /// a legal reset, including across files (§6.10, §22.3, §22.8).
 #[test]

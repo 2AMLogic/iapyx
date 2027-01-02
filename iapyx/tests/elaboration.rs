@@ -2326,6 +2326,62 @@ fn a_misplaced_resetall_preserves_the_net_type_and_time_scale() {
     }
 }
 
+/// A module without its `endmodule` holds the reset before the description
+/// that ends it, so both defaults reach the next module. With the
+/// `endmodule` the same reset is legal.
+#[test]
+fn a_resetall_in_an_unterminated_module_preserves_both_defaults() {
+    let text = |close: &str| {
+        format!(
+            concat!(
+                "`timescale 10ns/1ps\n",
+                "`default_nettype tri\n",
+                "module m;{}\n",
+                "  `resetall\n",
+                "primitive inv(o, i); output o; input i;\n",
+                "  table 0 : 1; 1 : 0; endtable\n",
+                "endprimitive\n",
+                "module top; assign x = 1; endmodule\n",
+            ),
+            close
+        )
+    };
+    type Run = fn(&str) -> Elaborated;
+    for (run, file) in [(plain as Run, "top.v"), (systemverilog as Run, "top.sv")] {
+        for (close, net, scale) in [
+            ("", NetType::Tri, Some("10ns/1ps")),
+            (" endmodule", NetType::Wire, None),
+        ] {
+            let found = run(&text(close));
+            let placement: Vec<_> = problems(&found, Severity::Error)
+                .into_iter()
+                .filter(|problem| problem.contains("resetall"))
+                .collect();
+            if close.is_empty() {
+                assert_eq!(
+                    placement,
+                    [format!(
+                        "{file}:4:3: `resetall` is not allowed inside the module `m`"
+                    )]
+                );
+            } else {
+                assert!(placement.is_empty(), "{placement:?}");
+            }
+            assert_eq!(
+                found.design.object(object(&found, "top.x")).kind,
+                ObjKind::Net(net),
+                "{file}: {close}"
+            );
+            let actual = found.design.instance(instance(&found, "top")).time_scale;
+            assert_eq!(
+                actual.map(|scale| scale.to_string()).as_deref(),
+                scale,
+                "{file}: {close}"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_plan_and_connection_use_the_directives_of_their_compilation_unit() {
     let leaf = "`default_nettype none\nmodule leaf(input wire p); endmodule";

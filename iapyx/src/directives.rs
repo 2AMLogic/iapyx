@@ -98,9 +98,11 @@ fn default_net_type(operand: Option<&str>) -> Result<Option<NetType>, String> {
 /// `` `default_nettype `` (§19.2) and module and UDP definitions for
 /// `` `resetall `` (§19.6).
 ///
-/// A node holds no trivia before its first token or after its last, so a
-/// directive before the keyword of an element, or after the keyword and the
-/// label that close it, is outside the element.
+/// A node holds no trivia before its first token, and an element that is
+/// closed holds none after its last, so a directive before the keyword of an
+/// element, or after the keyword and the label that close it, is outside the
+/// element. An element without its closing keyword holds the directives before
+/// the token where the parser ends it.
 pub(crate) fn design_element_at(
     root: &SyntaxNode,
     offset: TextSize,
