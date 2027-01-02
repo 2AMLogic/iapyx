@@ -56635,3 +56635,79 @@ endmodule"#,
     assert_eq!(ty("top.g.inner"), ty("top.g.x"));
     assert_eq!(ty("top.g.inner").unpacked, [Dim::new(0, 2)]);
 }
+
+/// A non-ANSI argument sees the events declared above it in the task.
+#[test]
+fn the_type_operator_in_a_non_ansi_argument_reads_local_events() {
+    let found = systemverilog(
+        r#"module top;
+  logic [7:0] a;
+  event x [2], y;
+  task automatic t;
+    localparam int D = 2;
+    event a [D], local_e;
+    input type(a) c;
+    input type(local_e) d;
+    $display("size=%0d", $size(c));
+    ->d;
+  endtask
+  initial t(x, y);
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(argument_types(&found, "t"), ["event [0:1]", "event"]);
+}
+
+/// A call contributes its declared result type without running its body.
+/// The actuals still have to match, and a replication still needs a count.
+#[test]
+fn the_type_operator_reads_a_runtime_function_return_type() {
+    let read = |operand: &str| {
+        systemverilog(&format!(
+            "module top;
+               int index;
+               function automatic byte f(input int n); return $random; endfunction
+               var type({operand}) result;
+             endmodule"
+        ))
+    };
+    let found = read("f(index)");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let result = found.design.object(object(&found, "top.result"));
+    let ty = found.design.r#type(result.ty);
+    assert_eq!(
+        (ty.element, ty.signed, ty.width()),
+        (Element::Byte, true, Some(8))
+    );
+
+    for (operand, message) in [
+        ("f()", "`f` takes 1 argument, not 0"),
+        (
+            "{f(0){1'b1}}",
+            "`$random` is not a constant system function",
+        ),
+    ] {
+        let found = read(operand);
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{operand}: {}", found.render());
+        };
+        assert_eq!(error.message, message, "{operand}");
+        let result = found.design.object(object(&found, "top.result"));
+        assert!(found.design.r#type(result.ty).is_error(), "{operand}");
+    }
+}
+
+#[test]
+fn the_type_operator_rejects_a_cycle_between_declarations() {
+    let found = systemverilog("module top; var type(b + b) a; var type(a + a) b; endmodule");
+    assert_eq!(
+        problems(&found, Severity::Error).len(),
+        2,
+        "{}",
+        found.render()
+    );
+    for name in ["top.a", "top.b"] {
+        let obj = found.design.object(object(&found, name));
+        assert!(found.design.r#type(obj.ty).is_error(), "{name}");
+    }
+}

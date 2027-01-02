@@ -622,7 +622,12 @@ struct Evaluation<'a> {
     /// already accounts for the failed read.
     unnamed_value: Cell<bool>,
     ran: RefCell<HashSet<Loc>>,
-    typing_declarations: RefCell<Vec<(ScopeId, String)>>,
+    /// Resolve the name at each use before sharing its declaration's type.
+    /// A pending entry breaks cycles. A completed one includes the bounds
+    /// in this instance and the specparam visibility of the read.
+    object_types: RefCell<HashMap<(ScopeId, TextRange, bool), DataType>>,
+    #[cfg(test)]
+    object_reads: Cell<usize>,
     /// A function may read the same literal on every iteration of a loop.
     undefined_escapes: RefCell<BTreeMap<Loc, Undefined>>,
 }
@@ -703,18 +708,22 @@ impl ScopeView<'_, '_> {
         }
     }
 
-    fn object_type(
-        &self,
-        id: ScopeId,
-        name: String,
-        base: &SyntaxNode,
-        declarator: &ast::DeclItem,
-    ) -> DataType {
-        let key = (id, name);
-        if self.evaluation.typing_declarations.borrow().contains(&key) {
-            return DataType::Error;
+    fn object_type(&self, id: ScopeId, base: &SyntaxNode, declarator: &ast::DeclItem) -> DataType {
+        let key = (
+            id,
+            declarator.syntax().text_range(),
+            self.scopes.allow_specparam_values,
+        );
+        let types = &self.evaluation.object_types;
+        if let Some(ty) = types.borrow().get(&key) {
+            return ty.clone();
         }
-        self.evaluation.typing_declarations.borrow_mut().push(key);
+        // A recursive lookup sees the error type until the read finishes.
+        types.borrow_mut().insert(key, DataType::Error);
+        #[cfg(test)]
+        self.evaluation
+            .object_reads
+            .set(self.evaluation.object_reads.get() + 1);
         // Both packed and unpacked bounds are lexical to the declaration.
         let owner = ScopeView {
             scopes: Scopes {
@@ -730,9 +739,39 @@ impl ScopeView<'_, '_> {
             let ty = evaluator.type_in(base).unwrap_or_else(DataType::logic);
             evaluator.with_dimensions(&ty, declarator)
         });
-        self.evaluation.typing_declarations.borrow_mut().pop();
+        types.borrow_mut().insert(key, ty.clone());
         ty
     }
+}
+
+/// Each declaration depends on the preceding one twice. Count the actual
+/// type reads in a single resolution independently of machine speed.
+#[test]
+fn repeated_type_operands_read_each_declaration_once() {
+    use crate::elab::{plan, SourceFile};
+    use iapyx_syntax::parse_systemverilog;
+
+    let mut source = String::from("module top; logic [3:0] x0;");
+    for i in 0..10 {
+        source.push_str(&format!("var type(x{i} + x{i}) x{};", i + 1));
+    }
+    source.push_str("endmodule");
+    let file = SourceFile::new("top.sv", parse_systemverilog(&source));
+    let plan = plan::build(vec![file], None);
+    let site = Site {
+        reference: None,
+        in_specparam: false,
+        declaration: &|_, _| None,
+    };
+    let evaluation = Evaluation::default();
+    let binding = Scopes::resolved(&plan, &site).with_evaluator(
+        plan.roots[0],
+        &evaluation,
+        &mut Diagnostics::new(),
+        |evaluator| evaluator.scope.lookup(&["x10"]).unwrap(),
+    );
+    assert_eq!(binding.ty().unwrap().bit_width(), Some(4));
+    assert_eq!(evaluation.object_reads.get(), 11);
 }
 
 /// A probe can visit a block that statement lowering skipped. Resolve the
@@ -946,7 +985,7 @@ impl Resolver for ScopeView<'_, '_> {
             // remains unavailable as a constant, even in a skipped operand.
             Declaration::Event { .. } if !type_reference => return None,
             Declaration::Object { base, declarator } | Declaration::Event { base, declarator } => {
-                let ty = self.object_type(id, name.to_owned(), &base, &declarator);
+                let ty = self.object_type(id, &base, &declarator);
                 Some(Binding::variable(ty))
             }
             Declaration::DefiningParameter | Declaration::NoValue(_) => {

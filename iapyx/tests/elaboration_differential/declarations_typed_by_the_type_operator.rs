@@ -18,6 +18,10 @@ fn as_verilator_prints(name: &str, program: &str, expected: &[&str]) {
         expected,
         "{name}"
     );
+    reference_prints(name, program, expected);
+}
+
+fn reference_prints(name: &str, program: &str, expected: &[&str]) {
     let work = Scratch::new("iapyx-elab", name);
     let path = work.path().join("top.sv");
     fs::write(&path, program).unwrap();
@@ -55,27 +59,7 @@ fn verilator_reads_and_elaboration_refuses(
         [(place(program, at), message.to_owned())],
         "{program}"
     );
-    let work = Scratch::new("iapyx-elab", name);
-    let path = work.path().join("top.sv");
-    fs::write(&path, program).unwrap();
-    for (simulator, _, version) in references() {
-        if simulator == "iverilog" {
-            let (accepted, stderr) = reference_stderr(
-                simulator,
-                &reference_flags(simulator, Language::SystemVerilog),
-                &path,
-                &work.path().join("top.vvp"),
-            );
-            assert!(
-                !accepted && stderr.contains("syntax error"),
-                "{version}: {name}: {stderr}"
-            );
-            continue;
-        }
-        let output = run_verilator(&path, work.path(), 0)
-            .unwrap_or_else(|error| panic!("{version}: {name}: {error}"));
-        assert_eq!(lines(&output), expected, "{version}: {name}: {output}");
-    }
+    reference_prints(name, program, expected);
 }
 
 /// A variable and a net typed by the type operator hold the type of the
@@ -191,6 +175,41 @@ endmodule
 "#,
         &["top P=4 f=4 size=2 event=1"],
     );
+}
+
+/// A task body is outside the process probes. Compare its formal and the
+/// variable typed by the runtime call directly with what Verilator prints.
+#[test]
+fn the_type_operator_reads_a_task_event_and_a_runtime_function_result() {
+    let program = r#"module top;
+  int index;
+  function automatic byte f(input int n);
+    return $random;
+  endfunction
+  var type(f(index)) result;
+  logic [7:0] a;
+  event x [2];
+  task automatic t;
+    event a [2];
+    input type(a) c;
+    $display("size=%0d bits=%0d", $size(c), $bits(result));
+  endtask
+  initial t(x);
+endmodule
+"#;
+    let (errors, found) = errors(program, Language::SystemVerilog).unwrap();
+    assert!(errors.is_empty(), "{}", found.render());
+    let ty = |path| {
+        let Some(Found::Object(id)) = found.design.find(path) else {
+            panic!("missing {path}");
+        };
+        found.design.r#type(found.design.object(id).ty)
+    };
+    let size = ty("top.t.c").unpacked[0].size();
+    let bits = ty("top.result").width().unwrap();
+    let line = format!("size={size} bits={bits}");
+    assert_eq!(line, "size=2 bits=8");
+    reference_prints("type-operator-task-event-and-call", program, &[&line]);
 }
 
 /// The operator takes no packed dimension, and neither an unknown
