@@ -470,7 +470,13 @@ pub(crate) struct Builder {
     pub(super) generate_sources: BTreeMap<ScopeId, TextRange>,
     /// The index that denotes an implicit local parameter inside each loop body (§27.4).
     pub(super) loop_indices: BTreeMap<ScopeId, String>,
-    pub(super) generate_names: BTreeMap<ScopeId, String>,
+    /// The generate constructs read so far directly in each scope, which
+    /// number them: a construct's number is its position among them, its
+    /// block named or not (§27.6).
+    generate_constructs: BTreeMap<ScopeId, u32>,
+    /// The number of the construct each generate block without a name
+    /// belongs to, by scope, until the block takes its implicit name.
+    implicit_generate_numbers: BTreeMap<ScopeId, u32>,
     modport_items: Vec<(ElementId, SymbolId, ModportItem)>,
     pub(super) types: Vec<Vec<PendingType>>,
     pub(super) type_bindings: BTreeMap<SymbolId, SymbolId>,
@@ -777,7 +783,8 @@ impl Builder {
             guarded_scopes: BTreeSet::new(),
             generate_sources: BTreeMap::new(),
             loop_indices: BTreeMap::new(),
-            generate_names: BTreeMap::new(),
+            generate_constructs: BTreeMap::new(),
+            implicit_generate_numbers: BTreeMap::new(),
             modport_items: Vec::new(),
             types: Vec::new(),
             type_bindings: BTreeMap::new(),
@@ -882,6 +889,7 @@ impl Builder {
         for (element, owner, item) in std::mem::take(&mut builder.modport_items) {
             builder.define_modport(element, owner, &item);
         }
+        builder.name_generate_blocks();
         builder.index_scopes();
         builder
     }
@@ -3256,7 +3264,18 @@ impl Builder {
         self.error(file, range, message);
     }
 
+    /// The number of the next generate construct directly in `scope`: each
+    /// takes the next number, a block it names as one it leaves unnamed
+    /// (§27.6), and the alternatives of one conditional and the blocks a
+    /// loop repeats share the number of their construct.
+    fn next_generate_number(&mut self, scope: ScopeId) -> u32 {
+        let number = self.generate_constructs.entry(scope).or_default();
+        *number += 1;
+        *number
+    }
+
     fn declare_generate(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
+        let number = self.next_generate_number(scope);
         match node.kind() {
             GENERATE_FOR => {
                 let generate = GenerateFor::from_syntax(node.clone());
@@ -3284,6 +3303,8 @@ impl Builder {
                     {
                         self.symbols[symbol].members = Some(inner);
                     }
+                } else {
+                    self.implicit_generate_numbers.insert(inner, number);
                 }
                 if let Some(spec) = generate.spec() {
                     let genvar = spec
@@ -3331,7 +3352,7 @@ impl Builder {
                 }
             }
             GENERATE_IF | GENERATE_CASE => {
-                self.conditional_generate(scope, file, node, &mut BTreeMap::new());
+                self.conditional_generate(scope, file, node, &mut BTreeMap::new(), number);
             }
             _ => {}
         }
@@ -3362,12 +3383,15 @@ impl Builder {
 
     // Directly nested conditionals (including else-if) form one set of
     // alternatives. Crossing a begin/end boundary starts a fresh set (§27.5).
+    // A conditional nested directly in a branch of another is part of it and
+    // keeps its number (§27.6).
     fn conditional_generate(
         &mut self,
         scope: ScopeId,
         file: FileId,
         node: &SyntaxNode,
         labels: &mut BTreeMap<String, SymbolId>,
+        number: u32,
     ) {
         let items: Vec<_> = if node.kind() == GENERATE_IF {
             let generate = GenerateIf::from_syntax(node.clone());
@@ -3386,13 +3410,15 @@ impl Builder {
         };
         for item in items {
             let inner = match item.kind() {
-                GenerateKind::Block(block) => self.generate_block(scope, file, &block, labels),
+                GenerateKind::Block(block) => {
+                    self.generate_block(scope, file, &block, labels, number)
+                }
                 GenerateKind::If(branch) => {
-                    self.conditional_generate(scope, file, branch.syntax(), labels);
+                    self.conditional_generate(scope, file, branch.syntax(), labels, number);
                     continue;
                 }
                 GenerateKind::Case(branch) => {
-                    self.conditional_generate(scope, file, branch.syntax(), labels);
+                    self.conditional_generate(scope, file, branch.syntax(), labels, number);
                     continue;
                 }
                 kind => {
@@ -3409,6 +3435,7 @@ impl Builder {
                         file,
                     );
                     self.generate_sources.insert(inner, source);
+                    self.implicit_generate_numbers.insert(inner, number);
                     self.declare_generate_item(inner, file, &item);
                     inner
                 }
@@ -3423,6 +3450,7 @@ impl Builder {
         file: FileId,
         block: &GenerateBlock,
         labels: &mut BTreeMap<String, SymbolId>,
+        number: u32,
     ) -> ScopeId {
         let node = block.syntax();
         let name = block.name().map(str::to_owned);
@@ -3448,6 +3476,8 @@ impl Builder {
                 self.symbols[symbol].members = Some(inner);
                 labels.insert(name, symbol);
             }
+        } else {
+            self.implicit_generate_numbers.insert(inner, number);
         }
         for item in block.items() {
             self.declare_generate_item(inner, file, &item);
@@ -3455,10 +3485,59 @@ impl Builder {
         inner
     }
 
+    /// Gives each generate block that declares no name its implicit name,
+    /// `genblk<n>` (§27.6; IEEE 1364-2005 §12.4): `n` is the number of its
+    /// construct among those directly in the scope around it, and a zero goes
+    /// before the number while the scope declares the name. The block is
+    /// declared in that scope under the name, as one it names itself is; the
+    /// alternatives of one conditional share a symbol (§27.5). This runs once
+    /// every scope declares its names, as a declaration after the block takes
+    /// the name as one before it does.
+    fn name_generate_blocks(&mut self) {
+        let mut shared: BTreeMap<(ScopeId, u32), SymbolId> = BTreeMap::new();
+        for (scope, number) in std::mem::take(&mut self.implicit_generate_numbers) {
+            let parent = self.scopes[scope]
+                .parent
+                .expect("a generate block is declared in a scope");
+            let file = self.scopes[scope].file;
+            let node = self.scopes[scope]
+                .node
+                .clone()
+                .expect("a generate block has a construct");
+            let mut digits = number.to_string();
+            while self.scopes[parent]
+                .symbols
+                .contains_key(&format!("genblk{digits}"))
+            {
+                digits.insert(0, '0');
+            }
+            let name = format!("genblk{digits}");
+            self.scopes[scope].name = Some(name.clone());
+            match shared.get(&(parent, number)) {
+                Some(&symbol) => {
+                    let symbol = &mut self.symbols[symbol];
+                    if let Some(first) = symbol.members.take() {
+                        symbol.kind = SymbolKind::ConditionalScope(vec![first, scope]);
+                    } else if let SymbolKind::ConditionalScope(alternatives) = &mut symbol.kind {
+                        alternatives.push(scope);
+                    }
+                }
+                None => {
+                    if let Some(symbol) = self.declare(parent, &name, SymbolKind::Scope, node, file)
+                    {
+                        self.symbols[symbol].members = Some(scope);
+                        shared.insert((parent, number), symbol);
+                    }
+                }
+            }
+        }
+    }
+
     fn declare_generate_item(&mut self, scope: ScopeId, file: FileId, item: &GenerateItem) {
         match item.kind() {
             GenerateKind::Block(block) => {
-                self.generate_block(scope, file, &block, &mut BTreeMap::new());
+                let number = self.next_generate_number(scope);
+                self.generate_block(scope, file, &block, &mut BTreeMap::new(), number);
             }
             GenerateKind::If(_) | GenerateKind::Case(_) | GenerateKind::For(_) => {
                 if let Some(node) = item.syntax().child_after_attributes() {

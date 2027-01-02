@@ -1328,6 +1328,64 @@ const ACCEPTED: &[(&str, &str)] = &[
             "module top; mid #(1, 2) a(); mid #(4, 5) b(); endmodule\n",
         ),
     ),
+    // A generate block that declares no name is reached by its implicit
+    // name, `genblk<n>` (§27.6), in an interface and in a `generate` region
+    // as in a module.
+    (
+        "an_unnamed_generate_block_is_reached_by_its_implicit_name",
+        "module top; if (1) begin wire x; assign x = 1; end initial $display(genblk1.x, top.genblk1.x); endmodule\n",
+    ),
+    (
+        "an_implicit_generate_name_in_an_interface_and_in_a_generate_region",
+        concat!(
+            "interface bus; if (1) begin logic x; end endinterface\n",
+            "module top; bus b(); generate if (1) begin logic y; end endgenerate\n",
+            "initial $display(b.genblk1.x, genblk1.y); endmodule\n",
+        ),
+    ),
+    // The number is that of the construct among those of its scope, a
+    // block it names included; the iterations of one loop and the
+    // alternatives of one conditional share it; the numbering starts again
+    // within a block; a loop that is a branch of a conditional is numbered
+    // in the branch's block; a conditional that is the whole branch of
+    // another is part of it (§27.5, §27.6).
+    (
+        "implicit_generate_names_number_the_constructs_of_their_scope",
+        concat!(
+            "module top;\n",
+            "  if (1) begin : named wire a; end\n",
+            "  if (1) begin wire b; assign b = 1; end\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin wire c; assign c = 1; end\n",
+            "  case (1) 0: begin : arm wire d; end default: begin wire e; assign e = 1; end endcase\n",
+            "  if (1) begin wire f; assign f = 1; if (1) begin wire g; assign g = 1; end end\n",
+            "  if (1) for (genvar j = 0; j < 2; j = j + 1) begin wire h; assign h = 1; end\n",
+            "  if (1) if (1) begin wire i; assign i = 1; end\n",
+            "  for (genvar k = 0; k < 2; k = k + 1) if (1) begin wire l; assign l = 1; end\n",
+            "  initial $display(genblk2.b, genblk3[1].c, genblk4.e, genblk5.f, genblk5.genblk1.g,\n",
+            "    genblk6.genblk1[1].h, genblk8[1].genblk1.l, named.a);\n",
+            "endmodule\n",
+        ),
+    ),
+    // A loop that declares no name is indexed by its implicit name, and a
+    // loop whose body is one item is a block as one with `begin` and `end`.
+    (
+        "an_unnamed_loop_generate_block_is_indexed_by_its_implicit_name",
+        concat!(
+            "module top; for (genvar i = 0; i < 2; i = i + 1) begin wire x; end\n",
+            "for (genvar j = 0; j < 2; j = j + 1) wire y = 1;\n",
+            "initial $display(genblk1[1].x, genblk1[0].x, genblk2[0].y); endmodule\n",
+        ),
+    ),
+    // One alternative named and one not: the unnamed one alone takes the name.
+    (
+        "an_unnamed_alternative_beside_a_named_one",
+        concat!(
+            "module top;\n",
+            "  if (0) begin : then wire x; assign x = 1; end else begin wire y; assign y = 1; end\n",
+            "  initial $display(genblk1.y);\n",
+            "endmodule\n",
+        ),
+    ),
 ];
 
 /// Programs both references refuse, and what name resolution says of each.
@@ -2044,6 +2102,64 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
             "index 4 of instance array `foo` is out of range",
             "in the instance `top.b`",
         ],
+    ),
+    // The implicit name of a generate block (§27.6): the number is that of
+    // the construct among those of its scope, a block it names included,
+    // and no zero is added while nothing takes the name.
+    (
+        "an_implicit_generate_name_with_the_number_of_a_construct_that_named_its_block",
+        concat!(
+            "module top; if (1) begin : named wire a; end ",
+            "if (1) begin wire b; assign b = 1; end initial $display(genblk1.b); endmodule\n",
+        ),
+        &["`genblk1` is not declared"],
+    ),
+    (
+        "an_implicit_generate_name_of_another_construct",
+        concat!(
+            "module top; if (1) begin wire x; assign x = 1; end if (1) begin wire y; assign y = 1; end ",
+            "initial $display(genblk1.y); endmodule\n",
+        ),
+        &["`y` is not declared in generate block `genblk1`"],
+    ),
+    (
+        "an_implicit_generate_name_padded_though_nothing_takes_the_name",
+        "module top; if (1) begin wire x; assign x = 1; end initial $display(genblk01.x); endmodule\n",
+        &["`genblk01` is not declared"],
+    ),
+    (
+        "a_member_an_unnamed_generate_block_does_not_declare",
+        "module top; if (1) begin wire x; assign x = 1; end initial $display(genblk1.nope); endmodule\n",
+        &["`nope` is not declared in generate block `genblk1`"],
+    ),
+    // A loop that declares no name is indexed as one that names itself
+    // (§23.6, §27.4).
+    (
+        "an_index_of_an_unnamed_loop_generate_block_out_of_range",
+        concat!(
+            "module top; for (genvar i = 0; i < 2; i = i + 1) begin wire x; end\n",
+            "initial $display(genblk1[2].x); endmodule\n",
+        ),
+        &["index 2 of loop generate block `genblk1` is out of range"],
+    ),
+    (
+        "an_unnamed_loop_generate_block_read_without_its_index",
+        concat!(
+            "module top; for (genvar i = 0; i < 2; i = i + 1) begin wire x; end\n",
+            "initial $display(genblk1.x); endmodule\n",
+        ),
+        &["index", "(genblk1.x)"],
+    ),
+    // The alternative not taken has no member to reach.
+    (
+        "a_member_of_the_alternative_not_taken_under_the_shared_implicit_name",
+        concat!(
+            "module top;\n",
+            "  if (0) begin wire w; assign w = 1; end else begin wire v; assign v = 1; end\n",
+            "  initial $display(genblk1.w);\n",
+            "endmodule\n",
+        ),
+        &["selecting the active generate block `genblk1` requires elaboration (genblk1.w)"],
     ),
 ];
 
@@ -23405,6 +23521,147 @@ fn named_bounds_in_method_prototypes() {
                 verilator: "",
                 iverilog: unpacked,
                 ours: &["`D::f` has argument `a` of type `int[8]` where the method it overrides has `int[W]` (read as `int[0:3]`)"],
+            },
+        ],
+    );
+}
+
+/// The implicit name of a generate block that declares none, `genblk<n>`
+/// (IEEE 1800 §27.6; IEEE 1364-2005 §12.4), where the references disagree
+/// with each other or with the resolver. While the scope around the block
+/// declares the name, "a zero shall be added to the front of the number"
+/// until it is free: Icarus Verilog 13.0 reads so, for a declaration before
+/// the block and for one after it, and Verilator 5.054 refuses the program
+/// instead, which the resolver follows the standard over. A conditional
+/// that is the whole branch of another is part of it and opens no block
+/// (§27.5): Icarus Verilog 13.0 reads `genblk1.x` of `if (1) if (1) begin
+/// wire x; end`, Verilator 5.054 gives the inner one a block of its own and
+/// refuses the name. The unnamed alternatives of one conditional share the
+/// name, and both references reach the one taken while the resolver reports
+/// that selecting it needs elaboration, as it does through alternatives
+/// that share a label. An implicit net (§6.10) takes the name before the
+/// block is numbered in Icarus Verilog 13.0, which pads the block; the
+/// resolver numbers the block first and binds the net's name to it, and
+/// Verilator 5.054 refuses the net. A block of an alternative no instance
+/// takes is reached as a named one is, where both references refuse it.
+#[test]
+fn implicit_generate_names_where_the_references_disagree_follow_the_standard() {
+    check_typed(
+        "implicit-generate-names",
+        &[
+            Typed {
+                name: "a_declaration_after_the_block_takes_the_implicit_name",
+                program: concat!(
+                    "module top;\n",
+                    "  localparam genblk1 = 1, genblk01 = 1;\n",
+                    "  wire genblk2;\n",
+                    "  if (1) begin wire x; assign x = 1; end\n",
+                    "  if (1) begin wire y; assign y = 1; end\n",
+                    "  initial $display(genblk001.x, genblk02.y);\n",
+                    "endmodule\n",
+                ),
+                iverilog: "",
+                verilator: "Unsupported in C: Generate block has the same name as local parameter: 'genblk1'",
+                ours: &[],
+            },
+            Typed {
+                name: "a_declaration_before_the_block_takes_the_implicit_name",
+                program: concat!(
+                    "module top;\n",
+                    "  wire genblk1, genblk01;\n",
+                    "  if (1) begin wire x; assign x = 1; end\n",
+                    "  initial $display(genblk001.x);\n",
+                    "endmodule\n",
+                ),
+                iverilog: "",
+                verilator: "Unsupported in C: Generate block has the same name as variable: 'genblk1'",
+                ours: &[],
+            },
+            Typed {
+                name: "a_declaration_of_a_block_takes_the_implicit_name_of_a_block_nested_in_it",
+                program: concat!(
+                    "module top;\n",
+                    "  if (1) begin wire genblk1; if (1) begin wire x; assign x = 1; end end\n",
+                    "  initial $display(genblk1.genblk01.x);\n",
+                    "endmodule\n",
+                ),
+                iverilog: "",
+                verilator: "Unsupported in C: Generate block has the same name as variable: 'genblk1'",
+                ours: &[],
+            },
+            Typed {
+                name: "a_conditional_that_is_the_whole_branch_of_another_opens_no_block",
+                program: concat!(
+                    "module top;\n",
+                    "  if (1) if (1) begin wire x; assign x = 1; end\n",
+                    "  initial $display(genblk1.x);\n",
+                    "endmodule\n",
+                ),
+                iverilog: "",
+                verilator: "Can't find definition of 'x' in dotted variable/method: 'genblk1.x'",
+                ours: &[],
+            },
+            Typed {
+                name: "the_unnamed_alternatives_of_an_if_and_else_share_the_name",
+                program: concat!(
+                    "module top;\n",
+                    "  if (0) begin wire w; assign w = 1; end else begin wire v; assign v = 1; end\n",
+                    "  initial $display(genblk1.v);\n",
+                    "endmodule\n",
+                ),
+                iverilog: "",
+                verilator: "",
+                ours: &["selecting the active generate block `genblk1` requires elaboration (genblk1.v)"],
+            },
+            Typed {
+                name: "the_unnamed_alternatives_of_an_else_if_chain_share_the_name",
+                program: concat!(
+                    "module top;\n",
+                    "  if (0) begin wire w; assign w = 1; end else if (1) begin wire v; assign v = 1; end\n",
+                    "  initial $display(genblk1.v);\n",
+                    "endmodule\n",
+                ),
+                iverilog: "",
+                verilator: "",
+                ours: &["selecting the active generate block `genblk1` requires elaboration (genblk1.v)"],
+            },
+            Typed {
+                name: "an_implicit_net_of_the_implicit_name",
+                program: concat!(
+                    "module top;\n",
+                    "  if (1) begin wire w; assign w = 1; end\n",
+                    "  assign genblk1 = 1;\n",
+                    "  initial $display(genblk01.w);\n",
+                    "endmodule\n",
+                ),
+                iverilog: "",
+                verilator: "Found definition of 'genblk1' as a GENBLOCK but expected a variable",
+                ours: &["`genblk01` is not declared"],
+            },
+            Typed {
+                name: "a_block_of_an_alternative_no_instance_takes",
+                program: concat!(
+                    "module top;\n",
+                    "  case (0) 1: begin wire x; assign x = 1; end endcase\n",
+                    "  initial $display(genblk1.x);\n",
+                    "endmodule\n",
+                ),
+                iverilog: "Unable to bind wire/reg/memory `genblk1.x' in `top'",
+                verilator: "Can't find definition of 'genblk1'",
+                ours: &[],
+            },
+            // A block of a conditional is no loop: an index on it selects
+            // nothing, which Verilator 5.054 reads and says nothing of.
+            Typed {
+                name: "an_index_of_an_unnamed_block_of_a_conditional",
+                program: concat!(
+                    "module top; if (1) begin wire x; assign x = 1; end\n",
+                    "  initial $display(genblk1[0].x);\n",
+                    "endmodule\n",
+                ),
+                iverilog: "Unable to bind wire/reg/memory `genblk1['sd0].x' in `top'",
+                verilator: "",
+                ours: &["`genblk1` is not a loop generate block and cannot be indexed (genblk1[0].x)"],
             },
         ],
     );

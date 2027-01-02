@@ -16470,6 +16470,279 @@ fn descending_through_a_loop_generate_requires_its_index() {
     assert!(matches!(target(&design, "blk[0].u.s"), Target::Symbol(_)));
 }
 
+// A generate block that declares no name takes an implicit one, `genblk<n>`
+// (IEEE 1800 §27.6; IEEE 1364-2005 §12.4). A hierarchical name reaches what
+// the block declares through it as through a block that names itself: from
+// the scope around the block, from `$root` and from inside the block; what
+// the block does not declare is reported in it.
+#[test]
+fn an_unnamed_generate_block_is_reached_by_its_implicit_name() {
+    let design = resolve(
+        "module top; if (1) begin wire x; assign x = 1; end initial $display(genblk1.x, top.genblk1.x); endmodule",
+    );
+    clean(&design);
+    let top = body(&design, "top");
+    let symbol = design.symbols_of(top)["genblk1"];
+    let block = design
+        .scopes()
+        .iter()
+        .position(|scope| scope.name.as_deref() == Some("genblk1"))
+        .unwrap();
+    assert_eq!(design.scopes()[block].kind, ScopeKind::GenerateBlock);
+    assert_eq!(design.scopes()[block].parent, Some(top));
+    assert_eq!(design.symbol(symbol).kind, SymbolKind::Scope);
+    assert_eq!(design.symbol(symbol).members, Some(block));
+    let x = Target::Symbol(design.symbols_of(block)["x"]);
+    assert_eq!(target(&design, "genblk1.x"), x);
+    assert_eq!(target(&design, "top.genblk1.x"), x);
+    clean(&resolve(
+        "module top; if (1) begin wire x; assign x = 1; initial $display(genblk1.x); end endmodule",
+    ));
+    one_error(
+        &resolve(
+            "module top; if (1) begin wire x; assign x = 1; end initial $display(genblk1.nope); endmodule",
+        ),
+        &["`nope` is not declared in generate block `genblk1` (genblk1.nope)"],
+    );
+    // A block of a conditional is no loop and takes no index.
+    one_error(
+        &resolve(
+            "module top; if (1) begin wire x; assign x = 1; end initial $display(genblk1[0].x); endmodule",
+        ),
+        &["`genblk1` is not a loop generate block and cannot be indexed (genblk1[0].x)"],
+    );
+    // An interface and a `generate` region name their blocks as a module does.
+    clean(&resolve(concat!(
+        "interface bus; if (1) begin logic x; end endinterface\n",
+        "module top; bus b(); generate if (1) begin logic y; end endgenerate\n",
+        "initial $display(b.genblk1.x, genblk1.y); endmodule\n",
+    )));
+}
+
+/// The `n` of an implicit name is the number of the generate construct
+/// among those directly in the scope around its block, in the order of the
+/// source: a construct that names its block takes a number as one that does
+/// not, the iterations of one loop and the alternatives of one conditional
+/// share it, and the numbering starts again inside a block (§27.6). A loop
+/// that is the whole branch of a conditional takes the branch's block and is
+/// numbered within it, and a conditional that is the whole branch of another
+/// is part of it and opens no block (§27.5).
+#[test]
+fn implicit_generate_names_number_the_constructs_of_their_scope() {
+    let design = resolve(concat!(
+        "module top;\n",
+        "  if (1) begin : named wire a; end\n",
+        "  if (1) begin wire b; assign b = 1; end\n",
+        "  for (genvar i = 0; i < 2; i = i + 1) begin wire c; assign c = 1; end\n",
+        "  case (1) 0: begin : arm wire d; end default: begin wire e; assign e = 1; end endcase\n",
+        "  if (1) begin wire f; assign f = 1; if (1) begin wire g; assign g = 1; end end\n",
+        "  if (1) for (genvar j = 0; j < 2; j = j + 1) begin wire h; assign h = 1; end\n",
+        "  if (1) if (1) begin wire i; assign i = 1; end\n",
+        "  for (genvar k = 0; k < 2; k = k + 1) if (1) begin wire l; assign l = 1; end\n",
+        "  initial $display(genblk2.b, genblk3[1].c, genblk4.e, genblk5.f, genblk5.genblk1.g,\n",
+        "    genblk6.genblk1[1].h, genblk7.i, genblk8[1].genblk1.l, named.a);\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let top = body(&design, "top");
+    let scope_of = |name: &str| {
+        design
+            .scopes()
+            .iter()
+            .position(|scope| scope.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("no scope named {name:?}"))
+    };
+    let mut directly: Vec<_> = design
+        .scopes()
+        .iter()
+        .enumerate()
+        .filter(|(_, scope)| scope.parent == Some(top))
+        .filter_map(|(_, scope)| scope.name.as_deref())
+        .collect();
+    directly.sort_unstable();
+    assert_eq!(
+        directly,
+        [
+            "arm", "genblk2", "genblk3", "genblk4", "genblk5", "genblk6", "genblk7", "genblk8",
+            "named",
+        ]
+    );
+    assert_eq!(
+        design.scopes()[scope_of("genblk3")].kind,
+        ScopeKind::GenerateLoop
+    );
+    // The branch of the sixth construct is the block the loop is numbered in.
+    let branch = scope_of("genblk6");
+    assert_eq!(design.scopes()[branch].kind, ScopeKind::GenerateBlock);
+    let looped: Vec<_> = design
+        .scopes()
+        .iter()
+        .enumerate()
+        .filter(|(_, scope)| scope.parent == Some(branch))
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(looped.len(), 1);
+    assert_eq!(design.scopes()[looped[0]].kind, ScopeKind::GenerateLoop);
+    assert_eq!(design.scopes()[looped[0]].name.as_deref(), Some("genblk1"));
+    // The first construct named its block, so no block is `genblk1`.
+    one_error(
+        &resolve("module top; if (1) begin : named wire a; end if (1) begin wire b; assign b = 1; end initial $display(genblk1.b); endmodule"),
+        &["`genblk1` is not declared"],
+    );
+}
+
+/// A loop generate block that declares no name is indexed by its implicit
+/// name, and its index is read as that of a block that names itself (§23.6,
+/// §27.4): one that selects no iteration is reported at the index, and one
+/// left out is asked for. A loop whose body is a single item is a block as
+/// one whose body is `begin` and `end`.
+#[test]
+fn an_unnamed_loop_generate_block_is_indexed_by_its_implicit_name() {
+    let program = "module top; for (genvar i = 0; i < 2; i = i + 1) begin wire x; end\ninitial $display(genblk1[1].x, genblk1[0].x, genblk1[2].x); endmodule";
+    one_error_at(
+        program,
+        2,
+        "[2]",
+        &[selects_nothing(
+            "2",
+            "loop generate block `genblk1`",
+            "its blocks are indexed from 0 to 1",
+            "genblk1[2].x",
+        )],
+    );
+    one_error(
+        &resolve("module top; for (genvar i = 0; i < 2; i = i + 1) begin wire x; end initial $display(genblk1.x); endmodule"),
+        &["`genblk1`", "index", "genblk1.x"],
+    );
+    clean(&resolve(
+        "module top; for (genvar i = 0; i < 2; i = i + 1) wire x = 1; initial $display(genblk1[1].x); endmodule",
+    ));
+}
+
+/// While the scope around a block declares the name `genblk<n>`, a zero goes
+/// before the number until the scope declares it no longer, and a name the
+/// scope declares after the block takes it as one declared before it does
+/// (§27.6). A declaration of a block's own scope takes the name of a block
+/// nested in it, and one of the scope around takes none.
+#[test]
+fn an_implicit_generate_name_gives_way_to_a_declared_name() {
+    let design = resolve(concat!(
+        "module top;\n",
+        "  localparam genblk1 = 1, genblk01 = 1;\n",
+        "  wire genblk2;\n",
+        "  if (1) begin wire x; assign x = 1; end\n",
+        "  if (1) begin wire y; assign y = 1; end\n",
+        "  initial $display(genblk001.x, genblk02.y);\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let top = body(&design, "top");
+    assert_eq!(
+        design.symbol(design.symbols_of(top)["genblk1"]).kind,
+        SymbolKind::Param { local: true }
+    );
+    assert_eq!(
+        design.symbol(design.symbols_of(top)["genblk2"]).kind,
+        SymbolKind::Net
+    );
+    assert_eq!(
+        design.symbol(design.symbols_of(top)["genblk001"]).kind,
+        SymbolKind::Scope
+    );
+    assert_eq!(
+        design.symbol(design.symbols_of(top)["genblk02"]).kind,
+        SymbolKind::Scope
+    );
+    clean(&resolve(concat!(
+        "module top;\n",
+        "  if (1) begin wire x; assign x = 1; end\n",
+        "  wire genblk1, genblk01;\n",
+        "  initial $display(genblk001.x);\n",
+        "endmodule\n",
+    )));
+    clean(&resolve(concat!(
+        "module top;\n",
+        "  wire genblk1;\n",
+        "  if (1) begin wire x; assign x = 1; end\n",
+        "  initial $display(genblk01.x);\n",
+        "endmodule\n",
+    )));
+    // The wire is declared in the first block, which numbers its own constructs.
+    clean(&resolve(concat!(
+        "module top;\n",
+        "  if (1) begin wire genblk1; if (1) begin wire x; assign x = 1; end end\n",
+        "  initial $display(genblk1.genblk01.x);\n",
+        "endmodule\n",
+    )));
+    one_error(
+        &resolve(concat!(
+            "module top;\n",
+            "  if (1) begin wire x; assign x = 1; end\n",
+            "  wire genblk1;\n",
+            "  initial $display(genblk1.x);\n",
+            "endmodule\n",
+        )),
+        &["`genblk1` is a net and has no member `x` (genblk1.x)"],
+    );
+}
+
+/// The unnamed alternatives of one conditional share its implicit name, as
+/// alternatives that share a label do (§27.5, §27.6): a name written in one
+/// of them reads that one, and one written outside them reports that
+/// selecting the active block needs elaboration.
+#[test]
+fn unnamed_alternatives_of_one_conditional_share_an_implicit_name() {
+    let design = resolve(concat!(
+        "module top #(parameter A = 0);\n",
+        "  if (A) begin wire x; assign x = 1; initial $display(genblk1.x); end\n",
+        "  else begin wire y; assign y = 1; initial $display(genblk1.y); end\n",
+        "  initial $display(genblk1.y);\n",
+        "endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["selecting the active generate block `genblk1` requires elaboration (genblk1.y)"],
+    );
+    let top = body(&design, "top");
+    let symbol = design.symbols_of(top)["genblk1"];
+    let SymbolKind::ConditionalScope(alternatives) = &design.symbol(symbol).kind else {
+        panic!("{:?}", design.symbol(symbol).kind);
+    };
+    assert_eq!(alternatives.len(), 2);
+    for (path, member) in [("genblk1.x", "x"), ("genblk1.y", "y")] {
+        let read = design
+            .references()
+            .iter()
+            .find(|reference| reference.node.text() == path && reference.scope != top)
+            .unwrap();
+        let branch = read.scope;
+        assert!(alternatives.contains(&branch));
+        assert_eq!(
+            read.target,
+            Some(Target::Symbol(design.symbols_of(branch)[member]))
+        );
+    }
+    // A conditional that is the whole branch of another is part of it: its
+    // alternatives share the name too.
+    let design = resolve(concat!(
+        "module top;\n",
+        "  if (0) begin wire x; assign x = 1; end else if (1) begin wire y; assign y = 1; end\n",
+        "  initial $display(genblk1.y);\n",
+        "endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["selecting the active generate block `genblk1` requires elaboration (genblk1.y)"],
+    );
+    // One alternative named and one not: the unnamed one alone takes the name.
+    clean(&resolve(concat!(
+        "module top;\n",
+        "  if (0) begin : then wire x; assign x = 1; end else begin wire y; assign y = 1; end\n",
+        "  initial $display(genblk1.y, then.x);\n",
+        "endmodule\n",
+    )));
+}
+
 #[test]
 fn unit_qualification_bypasses_a_shadowing_declaration() {
     let design = resolve(

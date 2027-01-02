@@ -1640,7 +1640,7 @@ impl Builder {
             .take_while(|&s| s != self.unit)
         {
             let owner = &self.scopes[id];
-            let Some(prefix) = owner.name.as_ref().or_else(|| self.generate_names.get(&id)) else {
+            let Some(prefix) = owner.name.as_ref() else {
                 // Two unnamed blocks can declare the same typedef.
                 let file = &self.files[self.scopes[scope].file];
                 let location = file

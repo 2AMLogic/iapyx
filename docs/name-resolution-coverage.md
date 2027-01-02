@@ -48,7 +48,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §23.8 | done |
 | §23.6 | done |
 | §23.6, §23.7 | done |
-| §27.4, §27.5 | partial |
+| §27.4–§27.6 | partial |
 | §23.3.2, §23.10 | partial |
 | §23.6, §27.4 | partial |
 | §3.13, §23.3 | partial |
@@ -661,7 +661,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_member_an_instance_beside_a_class_does_not_declare_is_reported_at_the_member`
 - `tests/name_resolution.rs::a_downward_name_is_read_from_each_scope_of_a_class_body`
 
-### §27.4, §27.5
+### §27.4–§27.6
 
 **Rules**
 
@@ -676,12 +676,17 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - "A genvar shall not be referenced anywhere other than in a loop generate scheme" (§27.4): a name that reaches a `genvar` declaration from outside a loop over it is reported, in a procedure, a continuous assignment, a parameter value, a dimension or an event control, simply or through a hierarchical name. In the header and the blocks of a loop the name is the loop's own genvar or localparam. `genvar_references_and_for_loop_names_match_the_references` in `tests/name_resolution_differential.rs` holds the references to it.
 - A string-literal condition is true unless every byte is zero, so it selects an arm as a vector condition does (§5.9, §11.4.7, §27.5).
 - A block that is not elaborated is in no instance, so a hierarchical name written in it is read in none and nothing of its path is checked; the same holds in an element instantiated only in such blocks (§23.8, §27.5).
+- A generate block that declares no name takes an implicit one, `genblk<n>` (§27.6; IEEE 1364-2005 §12.4): it is declared in the scope around the block under that name, and a hierarchical name reaches what it declares through it from that scope, from `$root` and from inside the block, as through a block that names itself; a loop generate block that declares no name is indexed by it, and its index is read as that of a block that names itself (§23.6, §27.4).
+- `n` is the number of the generate construct among those directly in the scope around its block, in the order of the source, a construct that names its block taking a number as one that does not; the iterations of one loop and the alternatives of one conditional share it; a loop that is the whole branch of a conditional takes the branch's block and is numbered within it; a conditional that is the whole branch of another is part of it and opens no block (§27.5); and the numbering starts again within a block. A loop whose body is one item is a block as one whose body is `begin` and `end`.
+- While the scope around a block declares the name `genblk<n>`, before the block or after it, a zero goes before the number until the scope declares it no longer, `genblk01`, then `genblk001`; a declaration of the block's own scope takes the name of a block nested in it, and one of the scope around takes none.
+- The unnamed alternatives of one conditional share its implicit name as alternatives that share a label do: a name written in one of them reads that one, and one written outside them reports that selecting the active block requires elaboration.
 
 **What is not resolved**
 
-- A reference from outside alternatives with the same label reports that choosing the active branch requires generate elaboration.
-- Implicit generate block names such as `genblk1` appear in diagnostic paths.
-- Downward lookup by an implicit name is not implemented.
+- A reference from outside alternatives with the same label, a written label or the implicit name of unnamed alternatives, reports that choosing the active branch requires generate elaboration; the references reach the alternative each instance takes, `genblk1.v` of `if (0) begin wire w; end else begin wire v; end`, and the resolver reports it. Elaboration says which generate scope is active in each instance, and reading that is the next increment.
+- A block of an alternative no instance takes is reached by its name as a named one is, `dead.x` of `if (0) begin : dead wire x; end` and `genblk1.x` of `case (0) 1: begin wire x; end endcase`; both references refuse each.
+- An implicit net (§6.10) whose name an implicit generate block would take is declared when names are resolved, after the block is numbered: `assign genblk1 = 1;` before `if (1) begin wire w; end` binds `genblk1` to the block, which stays `genblk1`, and the resolver reports nothing of the assignment and refuses `genblk01.w`. Icarus Verilog 13.0 numbers the block after the net, `genblk01`, and Verilator 5.054 refuses the net; see the probes below.
+- Verilator 5.054 adds no zero: it refuses a declaration of the name an implicit generate block would take, before the block or after it, where Icarus Verilog 13.0 and the resolver pad the number (§27.6). Verilator 5.054 also gives a conditional that is the whole branch of another a block of its own, `top.genblk1.genblk1` for `if (1) if (1) begin`, where §27.5 and Icarus Verilog 13.0 read `top.genblk1`; and it accepts an index on the block of a conditional, `genblk1[0].x`, which Icarus Verilog 13.0 and the resolver refuse.
 - A generate control whose constant expression cannot be evaluated reports its source location.
 - A loop index written as the target of an assignment, `initial g[1].i = 0;`, is not reported, in either form of the loop: the resolver judges no target of an assignment, `initial P = 0;` for a parameter included. Icarus Verilog 13.0 and Verilator 5.054 refuse each of the three programs.
 
@@ -689,6 +694,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - `declare_generate`
 - `declare_generate_item`
+- `next_generate_number`
+- `conditional_generate`
+- `generate_block`
+- `name_generate_blocks`
 - `loop_scope`
 - `enclosing_loop`
 - `check_genvar_references`
@@ -718,6 +727,11 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_name_through_a_local_instance_in_an_inactive_block_is_read_in_no_instance`
 - `tests/name_resolution.rs::an_element_instantiated_only_in_an_inactive_block_reads_its_names_in_no_instance`
 - `tests/name_resolution.rs::a_member_through_an_instance_in_an_inactive_block_is_not_checked`
+- `tests/name_resolution.rs::an_unnamed_generate_block_is_reached_by_its_implicit_name`
+- `tests/name_resolution.rs::implicit_generate_names_number_the_constructs_of_their_scope`
+- `tests/name_resolution.rs::an_unnamed_loop_generate_block_is_indexed_by_its_implicit_name`
+- `tests/name_resolution.rs::an_implicit_generate_name_gives_way_to_a_declared_name`
+- `tests/name_resolution.rs::unnamed_alternatives_of_one_conditional_share_an_implicit_name`
 
 ### §23.3.2, §23.10
 
@@ -3071,6 +3085,54 @@ accepts `initial P = 0;` for a parameter. Icarus Verilog 13.0 and Verilator
 a loop generate scheme, `genvar i; initial $display(i);`, which §27.4
 forbids, and both references refuse it. The differential test runs none of
 these four programs.
+
+## Implicit generate name probes against the pinned simulators
+
+A generate block that declares no name takes an implicit one,
+`genblk<n>`, and while the scope around it declares that name a zero goes
+before the number until the name is free (IEEE 1800-2017 §27.6; IEEE
+1364-2005 §12.4). Each probe has the one top `top` and ran with Icarus
+Verilog 13.0 (`-g2012 -s top`) and Verilator 5.054 (`--lint-only --timing
+-Wno-fatal --top-module top`), on 2027-01-02. The numbering is the one both
+references read,
+which [elaboration](elaboration-coverage.md) reads as well: the number is
+that of the construct among the generate constructs directly in the scope
+around its block, a construct that names its block included, the
+alternatives of one conditional and the iterations of one loop sharing it,
+and the numbering starting again within a block.
+`iapyx/tests/name_resolution_differential.rs` runs every program: the ones
+both references accept among the programs both references accept, the ones
+both refuse among the programs both references refuse, and the rest in
+`implicit_generate_names_where_the_references_disagree_follow_the_standard`.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `if (1) begin wire x; end`, then `genblk1.x` and `top.genblk1.x` | Accept. The block is declared under its implicit name in the scope around it (§27.6). | Accept | Accept |
+| `if (1) begin : named wire a; end if (1) begin wire b; end`, then `genblk2.b` | Accept. A construct that names its block takes a number (§27.6). | Accept | Accept |
+| The same, then `genblk1.b` | Reject. No block is `genblk1`. | Reject, `Unable to bind wire/reg/memory` | Reject, `Can't find definition of scope/variable: 'genblk1'` |
+| `for (genvar i = 0; i < 2; i = i + 1) begin wire x; end`, then `genblk1[0].x` and `genblk1[1].x`; the same loop whose body is one item, `wire x = 1;` | Accept. A loop without a name is indexed by its implicit name (§27.4, §27.6). | Accept | Accept |
+| The same loop, then `genblk1[2].x` | Reject at the index. It selects no block (§23.6, §27.4). | Reject, `Unable to bind wire/reg/memory` | Reject, `Can't find definition of 'x' in dotted signal` |
+| The same loop, then `genblk1.x` | Reject. A loop generate block takes an index. | Reject, `Unable to bind wire/reg/memory` | Reject, `Can't find definition of 'x' in dotted signal` |
+| Eight constructs in `top`: a named block; an unnamed one; an unnamed loop; a `case` with a named arm and an unnamed default; an unnamed block around an unnamed one; `if (1) for (...) begin : h`; `if (1) if (1) begin wire i; end`; a loop whose body is `if (1) begin : l`, then `genblk2.b`, `genblk3[1].c`, `genblk4.e`, `genblk5.f`, `genblk5.genblk1.g`, `genblk6.genblk1[1].h`, `genblk8[1].genblk1.l` and `named.a` | Accept. The numbers follow the constructs; the numbering starts again within a block; a loop that is a branch of a conditional is numbered in the branch's block (§27.5, §27.6). | Accept | Accept |
+| The same, then `genblk7.i` | Accept. A conditional that is the whole branch of another is part of it and opens no block (§27.5). | Accept | Reject, `Can't find definition of 'i' in dotted variable/method: 'genblk7.i'` |
+| `if (1) begin wire x; end`, then `genblk1.nope` | Reject. The block declares nothing of that name. | Reject, `Unable to bind wire/reg/memory` | Reject, `Can't find definition of 'nope'` |
+| `if (1) begin wire x; end`, then `genblk01.x` | Reject. Nothing takes `genblk1`, so no zero is added. | Reject, `Unable to bind wire/reg/memory` | Reject, `Can't find definition of scope/variable: 'genblk01'` |
+| `localparam genblk1 = 1, genblk01 = 1; wire genblk2;` after two unnamed blocks, then `genblk001.x` and `genblk02.y`; the same with `wire genblk1, genblk01;` before the block; `if (1) begin wire genblk1; if (1) begin wire x; end end`, then `genblk1.genblk01.x` | Accept. A zero goes before the number while the scope declares the name, a declaration after the block taking it as one before it does (§27.6). | Accept | Reject, `Unsupported in C: Generate block has the same name as local parameter: 'genblk1'`, `... as variable: 'genblk1'` |
+| `if (0) begin : then wire x; end else begin wire y; end`, then `genblk1.y`; `if (0) begin wire w; end else if (1) begin wire v; end`, then `genblk1.v` | The first accepts: one alternative named and one not, the unnamed one alone takes the name. The second reports that selecting the active generate block `genblk1` requires elaboration: the unnamed alternatives share it, as alternatives that share a label do (§27.5, §27.6). | Accept | Accept |
+| `if (0) begin wire w; end else begin wire v; end`, then `genblk1.v`; the same, then `genblk1.w` | The first reports that selecting the active block requires elaboration, as above. The second reports the same; the alternative taken declares no `w`. | Accept; reject `genblk1.w`, `Unable to bind wire/reg/memory` | Accept; reject `genblk1.w`, `Can't find definition of 'w'` |
+| `if (1) begin wire x; end`, then `genblk1[0].x` | Reject. A block of a conditional is no loop generate block and takes no index (§27.4). | Reject, `Unable to bind wire/reg/memory` | Accept |
+| `if (1) begin wire w; end assign genblk1 = 1;`, then `genblk01.w` | Reject `genblk01`. The block is numbered before names are resolved, so `genblk1` stays the block and the implicit net binds to it (§6.10); see what the row says is not resolved. | Accept | Reject, `Found definition of 'genblk1' as a GENBLOCK but expected a variable` |
+| `case (0) 1: begin wire x; end endcase`, then `genblk1.x` | Accept. A block no instance takes is reached as a named one is; see what the row says is not resolved. | Reject, `Unable to bind wire/reg/memory` | Reject, `Can't find definition of 'genblk1'` |
+| An interface `bus` with `if (1) begin logic x; end`, instantiated as `b`; a `generate` region in `top` with one unnamed block, then `b.genblk1.x` and `genblk1.y` | Accept. An interface and a `generate` region name their blocks as a module does. | Accept | Accept |
+
+Where the references disagree with each other, on the zero before the
+number, and where Verilator 5.054 disagrees with the standard, on a
+conditional that is the whole branch of another and on an index over the
+block of a conditional, the resolver reads as Icarus Verilog 13.0 and the
+standard do. It reports two programs both references accept, the unnamed
+alternatives of one conditional read from outside them, and accepts two
+both refuse, an implicit net under the name of a block and a block of an
+alternative no instance takes; the row says why.
 
 ## Declaration-order probes against the pinned simulators
 
