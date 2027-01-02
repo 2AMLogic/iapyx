@@ -874,6 +874,26 @@ impl<'a> Evaluator<'a> {
         self.type_with_array_target(expr, Some(ArrayTarget::Pending))
     }
 
+    /// [`Self::type_of`] of `expr` read as the source of an assignment to a
+    /// target of `target` (IEEE 1800-2017 §10.8, §10.10): an unpacked array
+    /// target makes braces an unpacked array concatenation, and a target
+    /// whose type failed gives no sizing rule. `None` reads it on its own.
+    pub(crate) fn type_in_target(
+        &mut self,
+        expr: &SyntaxNode,
+        target: Option<&DataType>,
+    ) -> DataType {
+        let array = match target {
+            Some(ty @ DataType::Array(_)) => Some(ArrayTarget::Known {
+                ty,
+                origin: PatternOrigin::Expression,
+            }),
+            Some(DataType::Error) => Some(ArrayTarget::Failed),
+            _ => None,
+        };
+        self.type_with_array_target(expr, array)
+    }
+
     fn type_with_array_target(
         &mut self,
         expr: &SyntaxNode,

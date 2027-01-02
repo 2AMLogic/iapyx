@@ -83,6 +83,10 @@ pub(in crate::elab) enum Declaration {
     },
     /// A visible variable whose type was already lowered in the caller.
     LoweredVariable(DataType),
+    /// A variable or an argument of the subroutine whose body or default is
+    /// typed: a call binds its value, so an expression that needs the value
+    /// waits for one, as in the body of a constant function.
+    Local(DataType),
     /// The enclosing function is callable even where its name denotes its result.
     FunctionResult(DataType),
     /// A parameter of a block at the call site, already read in the caller:
@@ -850,6 +854,7 @@ impl ScopeView<'_, '_> {
                 _,
                 Declaration::Object { .. }
                 | Declaration::LoweredVariable(_)
+                | Declaration::Local(_)
                 | Declaration::FunctionResult(_),
             )) => ConstantName::Variable,
             _ => ConstantName::Other,
@@ -858,6 +863,18 @@ impl ScopeView<'_, '_> {
 }
 
 impl Resolver for ScopeView<'_, '_> {
+    /// An argument or a variable of the subroutine whose body or default is
+    /// typed has its value from a call, as in the body of a constant
+    /// function: a dimension that needs it waits for the call.
+    fn is_unvalued_local(&self, name: &str) -> bool {
+        matches!(
+            self.scopes
+                .declaration(self.id, identifier_key(name))
+                .map(|(_, declaration)| declaration),
+            Some(Declaration::Local(_) | Declaration::FunctionResult(_))
+        )
+    }
+
     fn scope_name(&self) -> Option<String> {
         Some(match self.scopes.building {
             Some(builder) => builder.borrow().path(self.id),
@@ -873,7 +890,13 @@ impl Resolver for ScopeView<'_, '_> {
 
     fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
         let name = identifier_key(name);
-        match self.scopes.declaration(self.id, name)?.1 {
+        // Read the declaration at the name's own position: an operand can
+        // itself declare a net, as the lookup of the name does.
+        let scopes = Scopes {
+            reference: Some(loc(self.file, at)),
+            ..self.scopes
+        };
+        match scopes.declaration(self.id, name)?.1 {
             Declaration::DefiningParameter => Some(recursive_reference(name)),
             Declaration::Parameter {
                 typedef: Some(declared),
@@ -974,9 +997,10 @@ impl Resolver for ScopeView<'_, '_> {
             Declaration::Specparam { index, .. } => scopes.specparam(id, index),
             Declaration::Function { function, .. } => Some(Binding::Function(function)),
             Declaration::Typedef => Some(Binding::Type(DataType::Named(vec![name.to_owned()]))),
-            Declaration::LoweredVariable(ty) | Declaration::FunctionResult(ty) => {
+            Declaration::LoweredVariable(ty) | Declaration::Local(ty) => {
                 Some(Binding::variable(ty))
             }
+            Declaration::FunctionResult(ty) => Some(Binding::variable(ty)),
             Declaration::LoweredConstant { ty, value } => match value {
                 Value::Type(ty) => Some(Binding::Type(data_type(&ty))),
                 value => typed_value(&value).map(|value| Binding::constant(ty, value)),

@@ -151,8 +151,14 @@ pub(crate) struct Ctx {
     fold_selects: bool,
     /// Which undeclared names can introduce nets in this expression.
     implicit_nets: ImplicitNets,
+    /// The expression is a destination an assignment writes: its selects
+    /// are no operands of a value any rule reads, so each is typed as one.
+    destination: bool,
     /// The enclosing subroutine while lowering a declaration initializer.
     initializer: Option<SubroutineId>,
+    /// The function whose body is being lowered: its result variable hides
+    /// its own name there, and a call of it still names the function.
+    function: Option<SubroutineId>,
     /// What a hierarchical name of the expression being lowered stands for.
     names: HierarchicalNames,
     /// The body whose call restrictions apply here. Detached fork branches
@@ -285,6 +291,10 @@ pub(crate) struct Elaborator<'a> {
     /// the array is written in and the place of the connection, so that
     /// every element connects the one expression.
     array_calls: HashMap<(ScopeId, Loc), ExprId>,
+    /// The written expression of an input connection and the scope it was
+    /// lowered in, by the lowered expression: typed once the port's type is
+    /// known, when the instance's ports are bound.
+    input_sites: HashMap<ExprId, (SyntaxNode, Ctx)>,
     /// How many operands of operator expressions are being lowered, one
     /// within another: an instance array types its actual, not an operand
     /// within an operator of it.
@@ -328,6 +338,9 @@ pub(crate) struct Elaborator<'a> {
     /// typing query neither as one to report again nor as one to hold back
     /// the rest of what the layer found.
     reversed_part_selects: std::collections::HashSet<Loc>,
+    /// Where the typing layer found an error in an expression read as a
+    /// value, apart from what lowering reports itself.
+    typed_errors: std::collections::HashSet<Loc>,
     /// Where lowering refused a call or the operand of a void cast
     /// ([`Self::refuse_call`]): it is one error, from the constant
     /// evaluator, which can report the name alone, or from the lowering,
@@ -437,6 +450,7 @@ fn lower(
         replications_alone: Vec::new(),
         concatenated: std::collections::HashSet::new(),
         array_calls: HashMap::new(),
+        input_sites: HashMap::new(),
         operator_operands: 0,
         fixed_slices: Vec::new(),
         blocks: Vec::new(),
@@ -451,6 +465,7 @@ fn lower(
         reported: std::collections::HashSet::new(),
         errors_at: std::collections::HashSet::new(),
         reversed_part_selects: std::collections::HashSet::new(),
+        typed_errors: std::collections::HashSet::new(),
         refused_calls: std::collections::HashSet::new(),
         bodies: Vec::new(),
         unreached: BTreeMap::new(),
@@ -2250,7 +2265,7 @@ impl Elaborator<'_> {
         {
             return self.unread_expr(loc);
         }
-        let expr = self.lower_expr(ctx, node);
+        let expr = self.lower_expr(ctx.as_destination(), node);
         self.check_writable_target(expr);
         self.check_select_dimensions(expr);
         self.check_concatenation_target(ctx, expr);
