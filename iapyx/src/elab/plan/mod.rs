@@ -130,6 +130,8 @@ pub struct Definition {
     /// which the definitions report: a generate block, an interface and a
     /// program are no place to declare one.
     pub specparams: Vec<Declared>,
+    /// Default lifetime of subroutines and procedural blocks (IEEE 1800 §6.21).
+    automatic: bool,
     has_parameter_ports: bool,
     /// Identifier keys for the objects visible from the port list.
     port_names: Vec<String>,
@@ -633,6 +635,7 @@ impl Plan {
                 file,
                 params: Vec::new(),
                 specparams: Vec::new(),
+                automatic: false,
                 has_parameter_ports: false,
                 port_names: Vec::new(),
                 ports: None,
@@ -673,6 +676,8 @@ impl Plan {
                     _ => ast::ModuleDecl::from_syntax(node).header(),
                 };
                 if let Some(header) = header {
+                    definition.automatic =
+                        super::decl::automatic_lifetime(header.syntax()).unwrap_or(false);
                     if let Some(params) = header.params() {
                         definition.has_parameter_ports = true;
                         for declared in param::collect(&params, true) {

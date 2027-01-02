@@ -76,6 +76,19 @@ impl super::Scope {
         })
     }
 
+    /// The declaration of the task or the function `key` names here, which
+    /// opens a scope of its own (IEEE 1800 §23.6).
+    pub(super) fn subroutine(&self, key: &str) -> Option<&SyntaxNode> {
+        self.items.iter().find_map(|item| {
+            let (name, node) = match item {
+                GenerateKind::Item(Item::Function(decl)) => (decl.name(), decl.syntax()),
+                GenerateKind::Item(Item::Task(decl)) => (decl.name(), decl.syntax()),
+                _ => return None,
+            };
+            (name.map(identifier_key) == Some(key)).then_some(node)
+        })
+    }
+
     /// A same-scope declaration that is not lowered to a design object.
     /// Explicit generate labels reserve names even in unselected branches.
     pub(in crate::elab) fn other_declaration(&self, name: &str) -> Option<SyntaxNode> {

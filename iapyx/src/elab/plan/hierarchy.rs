@@ -2517,6 +2517,14 @@ impl Builder {
         self.elab_items(design, id, items);
     }
 
+    /// The definition whose body holds a scope, across any generate
+    /// blocks. A nested definition has its own defaults, so this does not
+    /// continue to the instance that declares it.
+    fn body_definition(&self, scope: ScopeId) -> Option<usize> {
+        std::iter::successors(Some(scope), |&id| self.scopes[id].scope.block_parent())
+            .find_map(|id| self.scopes[id].definition)
+    }
+
     /// Resolve a target in the lexical chain before trying the global
     /// namespace (§3.13, §23.4, §24.3, §25.3). Connections use the same header.
     fn target(

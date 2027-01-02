@@ -8,7 +8,7 @@ use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxNode};
 
-use super::decl::{Scan, View};
+use super::decl::{automatic_lifetime, Scan, View};
 use super::hierarchical::{Braces, Typed};
 use super::{direction_of, plan, Ctx, Elaborator, NonValueName};
 use crate::body_rules::{self, Body, Rule};
@@ -199,8 +199,6 @@ fn body_kind(node: &SyntaxNode) -> (&'static str, &'static str) {
 /// Whether a declaration is a task, and what its header says.
 struct Header {
     name: Option<String>,
-    /// The lifetime keyword written in the header.
-    lifetime: Option<&'static str>,
     task: bool,
     /// The arguments an ANSI-style header lists; `None` when the
     /// arguments are declared in the body.
@@ -209,20 +207,11 @@ struct Header {
 
 impl Header {
     fn read(node: &SyntaxNode) -> Self {
-        let lifetime = node
-            .children_with_tokens()
-            .take_while(|element| element.kind() != NAME)
-            .find_map(|element| match element.kind() {
-                KW_automatic => Some("automatic"),
-                KW_static => Some("static"),
-                _ => None,
-            });
         let ports = node.child_node(ARG_LIST).map(ast::ArgList::from_syntax);
         if node.kind() == TASK_DECL {
             let decl = ast::TaskDecl::from_syntax(node.clone());
             Self {
                 name: decl.name().map(str::to_owned),
-                lifetime,
                 task: true,
                 ports,
             }
@@ -230,7 +219,6 @@ impl Header {
             let decl = ast::FunctionDecl::from_syntax(node.clone());
             Self {
                 name: decl.name().map(str::to_owned),
-                lifetime,
                 task: false,
                 ports,
             }
@@ -597,18 +585,7 @@ impl Elaborator<'_> {
             in_process: true,
             ..ctx
         };
-        let def = self.design().instance(ctx.instance).def;
-        let inherited = header.lifetime.is_none()
-            && self.modules[def.index()]
-                .as_ref()
-                .and_then(ast::ModuleDecl::header)
-                .is_some_and(|header| {
-                    header
-                        .syntax()
-                        .children_with_tokens()
-                        .any(|part| part.kind() == KW_automatic)
-                });
-        let automatic = inherited || header.lifetime == Some("automatic");
+        let automatic = automatic_lifetime(node).unwrap_or_else(|| self.automatic_scope(ctx));
         let mut formals = Formals {
             automatic,
             ..Formals::default()
@@ -1416,22 +1393,6 @@ impl Elaborator<'_> {
         }
     }
 
-    /// Resolves the shared type once for the declarators of this declaration.
-    fn declaration_views(&mut self, ctx: Ctx, decl: &SyntaxNode) -> Vec<(String, View)> {
-        let mut base = None;
-        decl.child_nodes(DECL_ITEM)
-            .filter_map(|item| {
-                let name_node = item.child_node(NAME)?;
-                let name = name_node.first_token_text()?;
-                let base =
-                    base.get_or_insert_with(|| self.variable_view(ctx, decl, &self.scan(decl)));
-                let view = self.with_unpacked(ctx, base, &item);
-                let loc = self.loc(&name_node);
-                Some((name.to_owned(), View { loc, ..view }))
-            })
-            .collect()
-    }
-
     /// The variables and events the body declares. A variable declaration
     /// may complete an implicitly typed non-ANSI argument or name the return
     /// variable of a function, and its initializer is then that of the existing
@@ -1469,22 +1430,27 @@ impl Elaborator<'_> {
             match decl.kind() {
                 VAR_DECL => {
                     let initialized = initializers.len();
-                    let explicit_static = decl
-                        .children_with_tokens()
-                        .any(|part| part.kind() == KW_static);
-                    let variable_decl = ast::VarDecl::from_syntax(decl.clone());
-                    let stored = match variable_decl.lifetime() {
-                        Some("automatic") => true,
-                        Some("static") => false,
-                        _ => automatic,
-                    };
-                    let views = self.declaration_views(ctx, &decl);
-                    for (name, view) in views {
-                        let written = decl
-                            .child_nodes(DECL_ITEM)
-                            .find(|declared| declared.child_text(NAME) == Some(name.as_str()))
-                            .map(|declared| (declared.clone(), ast::exprs(&declared).next()));
-                        let previous = self.design().lookup(ctx.scope, &name);
+                    let lifetime = automatic_lifetime(&decl);
+                    // The declarators share one type, read before any of
+                    // them is declared. The dimensions of each can name the
+                    // declarators before it (IEEE 1800 §23.9).
+                    let mut base = None;
+                    for declaration in decl.child_nodes(DECL_ITEM) {
+                        let Some(name_node) = declaration.child_node(NAME) else {
+                            continue;
+                        };
+                        let Some(name) = name_node.first_token_text() else {
+                            continue;
+                        };
+                        let base = base.get_or_insert_with(|| {
+                            self.variable_view(ctx, &decl, &self.scan(&decl))
+                        });
+                        let view = View {
+                            loc: self.loc(&name_node),
+                            ..self.with_unpacked(ctx, base, &declaration)
+                        };
+                        let value = ast::exprs(&declaration).next();
+                        let previous = self.design().lookup(ctx.scope, name);
                         let object = match previous {
                             Some(object) => {
                                 let existing = self.design().object(object);
@@ -1497,7 +1463,7 @@ impl Elaborator<'_> {
                                     // call's, so it does not wait.
                                     let before = self.held_diagnostics();
                                     let (later, first) = later_of(view.loc, first);
-                                    self.duplicate_object(&name, later, first);
+                                    self.duplicate_object(name, later, first);
                                     startup.extend(self.take_diagnostics_from(before));
                                     continue;
                                 }
@@ -1506,9 +1472,7 @@ impl Elaborator<'_> {
                                     self.complete_argument(object, &direction, &view);
                                     startup.extend(self.take_diagnostics_from(before));
                                 }
-                                if let (Some(Direction::Ref), Some((_, Some(value)))) =
-                                    (port, &written)
-                                {
+                                if let (Some(Direction::Ref), Some(value)) = (port, &value) {
                                     let before = self.held_diagnostics();
                                     self.unsupported(
                                         Section::TasksFunctions,
@@ -1522,15 +1486,18 @@ impl Elaborator<'_> {
                                 Some(object)
                             }
                             None => {
-                                let object = self.declare(variable(ctx, &name, &view, stored));
+                                let object = self.declare(variable(
+                                    ctx,
+                                    name,
+                                    &view,
+                                    lifetime.unwrap_or(automatic),
+                                ));
                                 declared_variables.extend(object);
                                 object
                             }
                         };
                         if node.language().is_systemverilog() {
-                            if let (Some(object), Some((declaration, Some(value)))) =
-                                (object, written)
-                            {
+                            if let (Some(object), Some(value)) = (object, value) {
                                 initializers.push(VariableInitializer {
                                     object,
                                     declaration,
@@ -1540,7 +1507,7 @@ impl Elaborator<'_> {
                         }
                     }
                     let diagnostics = self.take_diagnostics_from(held);
-                    if explicit_static && initializers.len() > initialized {
+                    if lifetime == Some(false) && initializers.len() > initialized {
                         startup.extend(diagnostics);
                     } else {
                         declarations.extend(diagnostics);

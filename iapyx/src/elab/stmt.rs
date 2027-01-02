@@ -10,6 +10,7 @@ use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxNode, SyntaxToken};
 use iapyx_value::Vec4;
 
+use super::decl::automatic_lifetime;
 use super::expr::{binary_op, AssignmentKind};
 use super::hierarchical::{AwaitedVariable, DriveControl};
 use super::pattern_target::{pattern_written, PatternAssignment};
@@ -666,12 +667,8 @@ impl Elaborator<'_> {
         let loc = self.loc(item);
         match decl.kind() {
             VAR_DECL => {
-                let variable = ast::VarDecl::from_syntax(decl.clone());
-                let automatic = match variable.lifetime() {
-                    Some("automatic") => true,
-                    Some("static") => false,
-                    _ => self.automatic_scope(ctx),
-                };
+                let automatic =
+                    automatic_lifetime(&decl).unwrap_or_else(|| self.automatic_scope(ctx));
                 self.declare_var(ctx, None, &decl, automatic);
                 if automatic {
                     // Read as Verilog-2005 the assignment is an error
@@ -710,7 +707,7 @@ impl Elaborator<'_> {
     /// declared `automatic`. A variable a block declares in one inherits
     /// it, and a `static` task or function of an `automatic` module is
     /// static inside.
-    fn automatic_scope(&self, ctx: Ctx) -> bool {
+    pub(super) fn automatic_scope(&self, ctx: Ctx) -> bool {
         if let Some(body) = self.bodies.last() {
             return self.design().subroutine(*body).automatic;
         }
@@ -718,12 +715,8 @@ impl Elaborator<'_> {
         self.modules[def.index()]
             .as_ref()
             .and_then(ast::ModuleDecl::header)
-            .is_some_and(|header| {
-                header
-                    .syntax()
-                    .children_with_tokens()
-                    .any(|part| part.kind() == KW_automatic)
-            })
+            .and_then(|header| automatic_lifetime(header.syntax()))
+            .unwrap_or(false)
     }
 
     /// What a static variable declaration of a block initializes. Its

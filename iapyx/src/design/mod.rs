@@ -522,8 +522,9 @@ pub struct Object {
     /// Whether the rules for implicit nets declared the object.
     pub implicit: bool,
     /// Whether a variable or named event has automatic storage (IEEE 1800
-    /// §6.21): one of a block, a loop variable, or an argument, a body
-    /// variable or the return variable of an `automatic` task or function.
+    /// §6.21): one of a block, a loop variable, one a task or function
+    /// declares `automatic`, or an argument, a body variable or the return
+    /// variable of an `automatic` task or function.
     /// Each entry or call has separate storage.
     /// Forked processes extend the lifetime of their enclosing activations:
     /// after `join_any` or `join_none` a child can still use its own call's

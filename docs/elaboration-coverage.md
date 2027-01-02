@@ -531,6 +531,19 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_defparam_index_reads_the_count_of_a_hierarchical_string_replication`
 - `tests/elaboration.rs::a_defparam_index_waits_for_a_hierarchical_string_replication`
 - `tests/elaboration.rs::a_hierarchical_replication_finds_a_named_procedural_block`
+- `tests/elaboration.rs::a_hierarchical_replication_finds_a_local_of_a_subroutine`
+- `tests/elaboration.rs::a_hierarchical_replication_types_every_variable_of_a_subroutine`
+- `tests/elaboration.rs::a_hierarchical_replication_reads_a_subroutine_argument_in_source_order`
+- `tests/elaboration.rs::a_hierarchical_replication_reads_the_type_declarators_share_once`
+- `tests/elaboration.rs::a_hierarchical_replication_reads_a_dimension_after_earlier_declarators`
+- `tests/elaboration.rs::a_hierarchical_replication_reads_the_size_of_a_local_event_array`
+- `tests/elaboration.rs::a_hierarchical_replication_reads_no_signature_type_from_a_block_name`
+- `tests/elaboration.rs::a_hierarchical_replication_reads_a_local_a_block_shares_its_name_with`
+- `tests/elaboration.rs::a_hierarchical_replication_reads_the_variables_of_an_enclosing_loop`
+- `tests/elaboration.rs::a_hierarchical_replication_reads_no_type_from_a_name_without_one`
+- `tests/elaboration.rs::a_hierarchical_replication_skips_a_later_declaration_around_a_subroutine`
+- `tests/elaboration.rs::a_hierarchical_replication_cannot_read_an_automatic_local`
+- `tests/elaboration.rs::a_hierarchical_replication_searches_past_an_enclosing_subroutine`
 - `tests/elaboration.rs::a_hierarchical_replication_waits_for_the_local_instance_array`
 - `tests/elaboration.rs::a_hierarchical_replication_rechecks_an_upward_match_after_a_rebuild`
 - `tests/elaboration.rs::a_hierarchical_replication_cannot_change_its_own_operand_type`
@@ -582,6 +595,10 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::both_references_refuse_a_replication_or_call_as_a_continuous_assignment_target`
 - `tests/elaboration_differential/the_count_of_a_hierarchical_replication.rs::an_undeclared_count_of_a_hierarchical_replication_is_a_net_for_a_string_alone`
 - `tests/elaboration_differential/the_count_of_a_hierarchical_replication.rs::a_type_query_reads_the_count_of_a_hierarchical_string_replication_as_verilator_reads_it`
+- `tests/elaboration_differential/the_count_of_a_replication_of_a_subroutine_local.rs::an_undeclared_count_of_a_subroutine_local_is_a_net_for_a_string_alone`
+- `tests/elaboration_differential/the_count_of_a_replication_of_a_subroutine_local.rs::a_replication_cannot_reach_an_automatic_string_of_a_static_task`
+- `tests/elaboration_differential/the_count_of_a_replication_of_a_subroutine_local.rs::a_string_replication_reads_an_array_sized_by_a_local_event_array`
+- `tests/elaboration_differential/the_count_of_a_replication_of_a_subroutine_local.rs::a_dimension_of_a_subroutine_local_reads_the_declarators_before_it`
 
 ### Modules, instances and the top-level modules
 

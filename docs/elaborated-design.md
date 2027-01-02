@@ -375,8 +375,20 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   hierarchy gives the type of `child.s`, so elaboration reads it there and
   builds the hierarchy again with the net declared, which the parameters
   and generate conditions after the connection then read. The search
-  checks local instances and named procedural blocks before searching
-  upward for the whole path. An instance array reserves its name while
+  checks local instances, [tasks and functions](elaboration-coverage/disagreements/1552-the-count-of-a-replication-of-a-subroutine-local.md)
+  and named procedural blocks before searching upward for the whole path.
+  The type of a local or argument uses the names visible at its declaration.
+  The declarators of one declaration share its type, and the dimensions of
+  each can name [those before it](elaboration-coverage/disagreements/1552-a-dimension-of-a-local-before-the-name-it-reads.md).
+  A bound can also query a [local event array](elaboration-coverage/disagreements/1552-a-local-array-sized-by-an-event-array.md).
+  In `event e[2]; string s[$size(e)];`, both arrays have two elements.
+  The variables of an enclosing `for` or
+  `foreach` header hide outer names (§12.7.1, §12.7.3), and so does a block
+  name, also from the header of its subroutine (§3.13).
+  A non-ANSI argument has its completed type from its first declaration
+  (§13.3, §23.9). An [automatic local](elaboration-coverage/disagreements/1552-an-automatic-string-of-a-static-task.md)
+  hides an enclosing match but cannot supply a type through a hierarchical
+  name (§6.21). An instance array reserves its name while
   its bounds are unknown. A nested body searches its declaring instance
   first. A nested program reserves its instance name even though its
   body is not elaborated. Each rebuild checks the operand types again,

@@ -11,22 +11,27 @@
 //! hierarchy is built again with the net declared where it is written, so
 //! the type queries after it read it.
 
+use std::collections::{HashMap, HashSet};
+
 use iapyx_syntax::ast::{self, AstNode, GenerateKind, Item};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
 
+use super::const_fn::Declaration;
 use super::{
     const_fn, generate_construct, instantiation_target, loc, visit_generate_names, Builder,
     Context, DefinitionKind, IndexRead, Plan, Scope, ScopeId, ScopeKind, ScopeSegment,
     StringCounts,
 };
+use crate::body_rules::{loop_variables, Rule};
 use crate::connections::{match_connections, Reached};
 use crate::design::{GateKind, Loc, Port};
+use crate::elab::decl::automatic_lifetime;
 use crate::elab::hierarchical::PathStart;
 use crate::elab::{expr, items::gate_drives, ImplicitNets};
 use crate::typing::data_type::DataType;
 use crate::typing::scope::{identifier_key, Binding};
-use crate::typing::{Diagnostics, Evaluator, MapScope, Resolver, SELF};
+use crate::typing::{Evaluator, MapScope, Resolver, SELF};
 
 impl Builder {
     /// Classify all pending replications against the same built hierarchy.
@@ -292,6 +297,11 @@ impl Context<'_> {
         let key = identifier_key(object.first_token_text()?);
         let at = loc(self.builder.file(self.scope), path.text_range());
         let target = self.value_scope(from_root, &segments, key, at)?;
+        let automatic = !target.blocks.is_empty()
+            && self
+                .builder
+                .body_definition(target.id)
+                .is_some_and(|id| self.design.definitions[id].automatic);
         let mut within = Context {
             builder: &mut *self.builder,
             design: self.design,
@@ -300,7 +310,7 @@ impl Context<'_> {
         };
         const_fn::inspect_in_building(&mut within, &[], |evaluator| {
             if !target.blocks.is_empty() {
-                return block_value_type(evaluator.scope, &target.blocks, key);
+                return block_value_type(evaluator, &target.blocks, key, automatic);
             }
             match evaluator.scope.lookup(&[key])? {
                 Binding::Function(function) => Some(evaluator.function_return_type(&function)),
@@ -326,7 +336,7 @@ impl Context<'_> {
         let scope = |id: ScopeId| &builder.scopes[id].scope;
         if !from_root {
             let (visible, _) = builder.declaration(self.design, self.scope, name, Some(at));
-            if visible.is_some_and(|(_, declared)| declared.is_value_name()) {
+            if visible.is_some_and(|(_, declared)| declared.is_object_name()) {
                 return None;
             }
         }
@@ -357,7 +367,7 @@ impl Context<'_> {
             };
             for segment in rest {
                 // A member select ends the upward search too.
-                if target.declares(self, identifier_key(&segment.identifier)) {
+                if target.holds_object(self, identifier_key(&segment.identifier)) {
                     return None;
                 }
                 target = match target.child(self, segment) {
@@ -382,10 +392,13 @@ impl Context<'_> {
     }
 }
 
-/// A procedural block belongs to the hierarchy of values (IEEE 1800
-/// §9.3, §23.6), but does not create an instance or generate scope.
+/// A task, a function or a procedural block belongs to the hierarchy of
+/// values (IEEE 1800 §9.3, §23.6), but does not create an instance or
+/// generate scope.
 struct ValueScope {
     id: ScopeId,
+    /// The scopes entered inside `id`, outermost first: the declaration of
+    /// a subroutine, which can only be the first, and blocks.
     blocks: Vec<SyntaxNode>,
 }
 
@@ -447,6 +460,16 @@ impl ValueScope {
             if scope.declares_instance(key) {
                 return Child::Pending;
             }
+            if let Some(subroutine) = scope.subroutine(key) {
+                return if segment.indices.is_empty() {
+                    Child::Found(Self {
+                        id: self.id,
+                        blocks: vec![subroutine.clone()],
+                    })
+                } else {
+                    Child::Invalid
+                };
+            }
             scope.processes.as_slice()
         };
         let Some(blocks) = super::super::blocks::named_block(bodies, key) else {
@@ -463,26 +486,69 @@ impl ValueScope {
         })
     }
 
-    /// Only a declaration in this scope can complete a path through it.
+    /// Whether this scope itself declares a value under `key`. Only such a
+    /// declaration can complete a path through the scope.
     fn declares(&self, cx: &Context<'_>, key: &str) -> bool {
+        self.declares_as(cx, key, Declaration::is_value_name)
+    }
+
+    /// Whether `key` names an object here, whose members a longer path
+    /// would select. A function is a scope such a path goes through.
+    fn holds_object(&self, cx: &Context<'_>, key: &str) -> bool {
+        self.declares_as(cx, key, Declaration::is_object_name)
+    }
+
+    fn declares_as(&self, cx: &Context<'_>, key: &str, is: fn(&Declaration) -> bool) -> bool {
         if let Some(block) = self.blocks.last() {
-            return block_items(block)
-                .any(|(_, item)| item.child_text(NAME).map(identifier_key) == Some(key));
+            return block_declares(block, key);
         }
         let (visible, _) = cx.builder.declaration(cx.design, self.id, key, None);
-        visible.is_some_and(|(owner, decl)| owner == self.id && decl.is_value_name())
+        visible.is_some_and(|(owner, declared)| owner == self.id && is(&declared))
     }
 }
 
-fn block_items(block: &SyntaxNode) -> impl Iterator<Item = (SyntaxNode, SyntaxNode)> + '_ {
+/// The header of a scope that is a task or a function. A task declares its
+/// ports and its body as a function does.
+fn subroutine(block: &SyntaxNode) -> Option<ast::FunctionDecl> {
+    matches!(block.kind(), TASK_DECL | FUNCTION_DECL)
+        .then(|| ast::FunctionDecl::from_syntax(block.clone()))
+}
+
+/// The variable a function returns its result through, which its own scope
+/// declares under its name (IEEE 1800 §13.4.1). A task and a void function
+/// have none.
+fn return_variable(function: &ast::FunctionDecl) -> Option<&str> {
+    function.name().filter(|_| {
+        function.syntax().kind() == FUNCTION_DECL && function.return_type() != Some("void")
+    })
+}
+
+fn block_declares(block: &SyntaxNode, key: &str) -> bool {
+    subroutine(block)
+        .is_some_and(|function| return_variable(&function).map(identifier_key) == Some(key))
+        || block_declarations(block)
+            .flat_map(|decl| declared_items(&decl))
+            .any(|item| item.child_text(NAME).map(identifier_key) == Some(key))
+}
+
+/// The declarations of a scope in source order: those of the header of a
+/// subroutine or of a `for` loop (IEEE 1800 §12.7.1), then those of the body.
+fn block_declarations(block: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + '_ {
     block
-        .child_nodes(BLOCK_ITEM)
-        .filter_map(|item| item.child_after_attributes())
-        .flat_map(|decl| {
-            decl.child_nodes(DECL_ITEM)
-                .chain(decl.child_nodes(PARAM_ASSIGN))
-                .map(move |item| (decl.clone(), item))
-        })
+        .child_nodes(ARG_LIST)
+        .chain(block.child_nodes(FOR_SPEC))
+        .chain(block.child_nodes(BLOCK_ITEM))
+        .flat_map(|item| item.children())
+}
+
+/// The declarators of one declaration. A single direction declaration can
+/// contain several TF_PORTs. Verilog-2005 writes the name directly on the
+/// port, SystemVerilog inside its declarator.
+fn declared_items(decl: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
+    let bare = decl.kind() == TF_PORT && decl.child_node(NAME).is_some();
+    decl.child_nodes(DECL_ITEM)
+        .chain(decl.child_nodes(PARAM_ASSIGN))
+        .chain(bare.then(|| decl.clone()))
 }
 
 struct BlockNames<'a> {
@@ -500,44 +566,147 @@ impl Resolver for BlockNames<'_> {
     }
 }
 
-/// Type the block declarations in source order. An earlier local can
-/// supply a type or bound and hide an instance declaration of its name.
-fn block_value_type(outer: &dyn Resolver, blocks: &[SyntaxNode], key: &str) -> Option<DataType> {
+/// Read a local in the hierarchy evaluator so that a reference to an
+/// enclosing name uses the position of the reference (IEEE 1800 §23.9).
+/// Variables and events share a base type but have their own dimensions.
+fn local_binding(
+    evaluator: &mut Evaluator<'_>,
+    decl: &SyntaxNode,
+    base: Option<&DataType>,
+    item: &SyntaxNode,
+) -> Binding {
+    match base {
+        Some(base) => Binding::variable(
+            evaluator.with_dimensions(base, &ast::DeclItem::from_syntax(item.clone())),
+        ),
+        None if decl.kind() == PARAM_DECL => {
+            let ty = evaluator.type_in(decl);
+            let assign = ast::ParamAssign::from_syntax(item.clone());
+            evaluator
+                .parameter(
+                    &assign,
+                    ty.as_ref(),
+                    None,
+                    ast::ParamDecl::from_syntax(decl.clone()).is_type(),
+                )
+                .map(|(_, binding)| binding)
+                .unwrap_or_else(|| Binding::variable(DataType::Error))
+        }
+        None => Binding::variable(DataType::Error),
+    }
+}
+
+/// Bind the loop variables of a `foreach`, each an `int` of the scope of the
+/// loop (IEEE 1800 §12.7.3). As in lowering, one with a name of the path of
+/// the array declares nothing.
+fn bind_foreach_variables(block: &SyntaxNode, locals: &mut MapScope) {
+    let Some(written) = ast::ForeachStmt::cast(block.clone()) else {
+        return;
+    };
+    let slots = written.loop_variable_slots();
+    let refused = loop_variables(written.array().as_ref(), &slots);
+    for name in slots.iter().flatten() {
+        let of_array = refused
+            .iter()
+            .any(|(at, rule)| at == name && matches!(rule, Rule::LoopVariableOfArray));
+        if !of_array {
+            locals.insert(name.text(), Binding::variable(DataType::int()));
+        }
+    }
+}
+
+/// Type the declarations of nested scopes in source order. An earlier local
+/// can supply a type or bound and hide an instance declaration of its name.
+/// An argument has its completed type from the first of its declarations,
+/// whichever of the direction and the variable stands first (§13.3, §23.9).
+fn block_value_type(
+    outer: &mut Evaluator<'_>,
+    blocks: &[SyntaxNode],
+    key: &str,
+    mut automatic: bool,
+) -> Option<DataType> {
     let mut scope = BlockNames {
-        outer,
+        outer: outer.scope,
         locals: MapScope::new(),
     };
-    let mut diagnostics = Diagnostics::new();
     for block in blocks {
-        for (decl, item) in block_items(block) {
-            let Some(name) = item.child_text(NAME) else {
-                continue;
-            };
-            let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
-            let ty = evaluator.type_in(&decl);
-            let binding = match decl.kind() {
-                VAR_DECL => Binding::variable(evaluator.with_dimensions(
-                    &ty.unwrap_or_else(DataType::logic),
-                    &ast::DeclItem::from_syntax(item.clone()),
-                )),
-                PARAM_DECL => {
-                    let assign = ast::ParamAssign::from_syntax(item.clone());
-                    evaluator
-                        .parameter(
-                            &assign,
-                            ty.as_ref(),
-                            None,
-                            ast::ParamDecl::from_syntax(decl).is_type(),
-                        )
-                        .map(|(_, binding)| binding)
-                        .unwrap_or_else(|| Binding::variable(DataType::Error))
-                }
-                _ => Binding::variable(DataType::Error),
-            };
-            if identifier_key(name) == key && Some(block) == blocks.last() {
-                return binding.ty().cloned();
+        // The name of a block stands for the whole scope (§3.13), so it
+        // hides an enclosing object even from what is written above it,
+        // the header of a subroutine included.
+        for (_, label) in ast::block_names(block) {
+            if let Some(name) = label.first_token_text() {
+                let unread = Binding::variable(DataType::Error);
+                scope.locals.insert(name, unread);
             }
-            scope.locals.insert(name, binding);
+        }
+        let mut arguments = HashMap::new();
+        // The objects of a subroutine, which a label does not replace.
+        let mut declared = HashSet::new();
+        let routine = subroutine(block);
+        if let Some(function) = &routine {
+            // As in lowering's refuse_automatic, no hierarchical name can
+            // reach an object of an automatic task or function (§6.21).
+            automatic = automatic_lifetime(block).unwrap_or(automatic);
+            if automatic {
+                return None;
+            }
+            for (port, argument) in function.ports().zip(outer.argument_types(block)) {
+                if let Some(name) = port.name() {
+                    arguments
+                        .entry(identifier_key(name).to_owned())
+                        .or_insert(argument.ty.unwrap_or(DataType::Error));
+                }
+            }
+            if let Some(name) = return_variable(function) {
+                let ty = outer.in_scope(&scope).function_return_type(function);
+                if identifier_key(name) == key && Some(block) == blocks.last() {
+                    return Some(ty);
+                }
+                scope.locals.insert(name, Binding::variable(ty));
+                declared.insert(identifier_key(name).to_owned());
+            }
+        }
+        bind_foreach_variables(block, &mut scope.locals);
+        for decl in block_declarations(block) {
+            // The declarators share one type, read before any of them is
+            // declared: `var type(a) a[2], s;` gives `s` the type of the
+            // enclosing `a`.
+            let base = match decl.kind() {
+                VAR_DECL => Some(outer.in_scope(&scope).data_type(&decl)),
+                EVENT_DECL => Some(DataType::Event),
+                _ => None,
+            };
+            for item in declared_items(&decl) {
+                let Some(name) = item.child_text(NAME) else {
+                    continue;
+                };
+                // A second declaration completes an argument or the result.
+                // An inner block can shadow either of them.
+                if routine.is_some() && !declared.insert(identifier_key(name).to_owned()) {
+                    continue;
+                }
+                let target = identifier_key(name) == key && Some(block) == blocks.last();
+                let binding = if let Some(ty) = arguments.remove(identifier_key(name)) {
+                    Binding::variable(ty)
+                } else {
+                    if target
+                        && decl.kind() == VAR_DECL
+                        && automatic_lifetime(&decl).unwrap_or(automatic)
+                    {
+                        return None;
+                    }
+                    if decl.kind() == PARAM_DECL {
+                        // Lowering refuses a parameter its own type names.
+                        let unread = Binding::variable(DataType::Error);
+                        scope.locals.insert(name, unread);
+                    }
+                    local_binding(&mut outer.in_scope(&scope), &decl, base.as_ref(), &item)
+                };
+                if target {
+                    return binding.ty().cloned();
+                }
+                scope.locals.insert(name, binding);
+            }
         }
     }
     None
