@@ -195,6 +195,9 @@ pub(crate) struct Evaluated {
     pub is_type: bool,
     /// Whether the value was obtained by a final packed bit select.
     pub bit_selected: bool,
+    /// Whether a path names a method, as `q.size` does, or a part of what
+    /// one gives: a value that no variable holds, so nothing writes it.
+    pub method_result: bool,
     /// How the state of the type reads where the expression stands as an
     /// operand.
     pub state: OperandState,
@@ -207,6 +210,7 @@ impl Evaluated {
             value,
             is_type: false,
             bit_selected: false,
+            method_result: false,
             state: OperandState::Typed,
         }
     }
@@ -256,9 +260,10 @@ impl Evaluated {
         if target.incompatible_assignment_from(&self.ty) {
             return true;
         }
-        want && self.value.as_ref().is_some_and(|value| {
-            (target.is_aggregate() || value.is_aggregate()) && !value.fits(target)
-        })
+        want && self
+            .value
+            .as_ref()
+            .is_some_and(|value| value.misfits_aggregate(target))
     }
 
     pub(crate) fn error() -> Self {
@@ -857,13 +862,18 @@ impl<'a> Evaluator<'a> {
     /// 1800-2017 §11.6.1, Table 11-21). The expression need not be constant.
     /// [`DataType::Error`] when it reports a diagnostic.
     pub fn type_of(&mut self, expr: &SyntaxNode) -> DataType {
+        self.typed(expr).ty
+    }
+
+    /// [`Self::type_of`] with what else typing tells of the expression.
+    pub(super) fn typed(&mut self, expr: &SyntaxNode) -> Evaluated {
         let met = self.diags.undetermined_met();
-        let ty = self.query(|this| this.eval(expr, SELF, false).ty);
+        let typed = self.query(|this| this.eval(expr, SELF, false));
         if self.diags.undetermined_met() != met {
             self.check_parameter_reads(expr, None, false);
-            return DataType::Error;
+            return Self::poison();
         }
-        ty
+        typed
     }
 
     /// Whether a walk of this evaluator stopped at the depth limit.

@@ -4322,7 +4322,8 @@ impl<'s> Parser<'s> {
         let start = self.events.len();
         // Neither is the `nonrange_variable_lvalue` that takes a
         // `dynamic_array_new` (A.6.2).
-        let aggregate = self.at(LBRACE) || self.at_pattern_lvalue();
+        let pattern = self.at_pattern_lvalue();
+        let aggregate = pattern || self.at(LBRACE);
         self.lvalue_expr(path_start, true);
         match self.kind() {
             EQ => {
@@ -4361,6 +4362,16 @@ impl<'s> Parser<'s> {
                 self.wrap_lvalue(start);
                 self.bump();
                 self.expect(SEMI);
+            }
+            // A pattern calls nothing: as a statement it is the target of a
+            // write or no statement at all (A.6.2, A.6.9).
+            _ if pattern => {
+                self.retype(mark, ERROR);
+                let found = self.found();
+                self.error(format!(
+                    "expected an assignment to the assignment pattern, found {found}"
+                ));
+                self.eat(SEMI);
             }
             _ => self.end_call_statement(mark, start),
         }

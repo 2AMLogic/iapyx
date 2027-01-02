@@ -4545,6 +4545,10 @@ impl Frame<'_> {
         for (member, element) in write.members.iter().zip(elements) {
             match member {
                 pattern_target::Member::Pattern(inner) => {
+                    if element.misfits_aggregate(&inner.source) {
+                        let message = pattern_target::misfit(&inner.source, &element);
+                        return report(evaluator, inner.at, message);
+                    }
                     let element = element.convert_to(&inner.source);
                     self.store_elements(evaluator, inner, &element)?;
                 }
@@ -4553,8 +4557,12 @@ impl Frame<'_> {
                     let (ty, target) = self.read(evaluator, |inner| {
                         self.selection_path(inner, &name, &steps, true)
                     })?;
+                    let range = path.syntax().text_range();
+                    if element.misfits_aggregate(&ty) {
+                        let message = pattern_target::misfit(&ty, &element);
+                        return report(evaluator, range, message);
+                    }
                     if target.reaches() {
-                        let range = path.syntax().text_range();
                         self.store(evaluator, &name, &target, element.convert_to(&ty), range)?;
                     }
                 }

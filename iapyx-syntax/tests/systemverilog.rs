@@ -3840,9 +3840,9 @@ fn a_pattern_target_is_refused_where_the_grammar_has_none() {
             "whole right-hand side",
         ),
         // The pattern is the whole target (A.8.5): nothing selects from it.
-        ("initial a_t'{a, b}[0] = c;", "[", "expected `;`"),
-        ("initial a_t'{a, b}.x = c;", ".", "expected `;`"),
-        ("initial '{a, b}[0] = c;", "[", "expected `;`"),
+        ("initial a_t'{a, b}[0] = c;", "[", "expected an assignment"),
+        ("initial a_t'{a, b}.x = c;", ".", "expected an assignment"),
+        ("initial '{a, b}[0] = c;", "[", "expected an assignment"),
     ] {
         let source = format!("module m; {body} endmodule");
         let parsed = round_trip(&source);
@@ -3856,6 +3856,40 @@ fn a_pattern_target_is_refused_where_the_grammar_has_none() {
             first.message
         );
         assert_eq!(parsed.syntax().text_at(first.range), at, "{source}");
+    }
+}
+
+/// An assignment pattern is a statement as the target of a write alone: it
+/// is no subroutine call (IEEE 1800-2017 A.6.2, A.6.9). The statement after
+/// it is read on its own.
+#[test]
+fn a_pattern_without_an_assignment_is_no_statement() {
+    for pattern in [
+        "'{a, b}",
+        "pair_t'{a, b}",
+        "int'{a, b}",
+        "type(c)'{a, b}",
+        "'{'{a, b}, c}",
+    ] {
+        let source = format!("module m; initial begin {pattern}; a = b; end endmodule");
+        let parsed = round_trip(&source);
+        let [error] = parsed.diagnostics() else {
+            panic!("{source}: {:?}", parsed.diagnostics());
+        };
+        assert!(
+            error.message.contains("expected an assignment"),
+            "{source}: {}",
+            error.message
+        );
+        assert_eq!(parsed.syntax().text_at(error.range), ";", "{source}");
+        assert!(
+            parsed.syntax().descendant(TASK_ENABLE).is_none(),
+            "{source}"
+        );
+        assert!(
+            parsed.syntax().descendant(BLOCKING_ASSIGN).is_some(),
+            "{source}"
+        );
     }
 }
 

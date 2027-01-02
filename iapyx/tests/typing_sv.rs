@@ -4437,6 +4437,179 @@ fn a_pattern_target_counts_the_elements_of_a_queue_where_it_runs() {
     assert_eq!(location, "'{a, b}");
 }
 
+/// A fixed array takes as many elements as it has (§7.6), which a queue or
+/// a dynamic array has only where the write runs: a member that cannot hold
+/// them is an error at the member then, as in an ordinary assignment, and
+/// no error in a branch that does not run.
+#[test]
+fn a_pattern_target_member_takes_as_many_elements_as_it_has() {
+    let function = |element: &str, value: &str, write: &str| {
+        format!(
+            "typedef int row_t[2];
+             function automatic int f();
+               int b[2], x, y;
+               int d[];
+               int c[1]{element} = '{{{value}}};
+               {write}
+               return 100*b[0] + 10*b[1] + d.size;
+             endfunction
+             localparam int P = f();"
+        )
+    };
+    for element in ["[$]", "[]"] {
+        for (value, held) in [
+            ("'{1}", "holds 1 element"),
+            ("'{1, 2, 3}", "holds 3 elements"),
+        ] {
+            for (write, at) in [
+                ("'{b} = c;", "b"),
+                ("'{'{b[0], b[1]}} = c;", "'{b[0], b[1]}"),
+                ("'{row_t'{b[0], b[1]}} = c;", "'{b[0], b[1]}"),
+            ] {
+                let (message, location) = one_diagnostic(&function(element, value, write));
+                assert_eq!(location, at, "{write} {value}: {message}");
+                if write != "'{'{b[0], b[1]}} = c;" {
+                    assert!(message.contains(held), "{write} {value}: {message}");
+                }
+                let scope = scope_of_sv(&function(element, value, &format!("if (0) {write}")));
+                assert_eq!(eval_sv(&scope, "P").to_i128(), Some(0), "{write} {value}");
+            }
+            // A member of no fixed size takes any number of them.
+            let scope = scope_of_sv(&function(element, value, "'{d} = c;"));
+            let count = value.matches(',').count() as i128 + 1;
+            assert_eq!(eval_sv(&scope, "P").to_i128(), Some(count), "{value}");
+        }
+        for write in ["'{b} = c;", "'{row_t'{b[0], b[1]}} = c;"] {
+            let scope = scope_of_sv(&function(element, "'{1, 2}", write));
+            assert_eq!(eval_sv(&scope, "P").to_i128(), Some(120), "{write}");
+        }
+    }
+}
+
+/// What a method gives is no variable, with or without parentheses (§10.9,
+/// Annex A.8.2, A.8.5), and a member of a struct of the same name is one.
+#[test]
+fn a_pattern_target_member_is_no_method_result() {
+    for member in [
+        "q.size",
+        "q.pop_front",
+        "q.sum",
+        "s.len",
+        "e.next",
+        "h.size.size",
+    ] {
+        for target in ["'", "type(c)'"] {
+            for guard in ["", "if (0) "] {
+                let (message, location) = one_diagnostic(&format!(
+                    "typedef enum int {{ E0, E1 }} e_t;
+                     typedef struct {{ int size[$]; }} h_t;
+                     function automatic int f();
+                       int q[$], a;
+                       int c[2] = '{{3, 4}};
+                       string s;
+                       e_t e;
+                       h_t h;
+                       {guard}{target}{{a, {member}}} = c;
+                       return a;
+                     endfunction
+                     localparam int P = f();"
+                ));
+                let write = format!("{guard}{target}{{a, {member}}}");
+                assert!(
+                    message.contains("is what a method gives"),
+                    "{write}: {message}"
+                );
+                assert_eq!(location, member, "{write}: {message}");
+            }
+        }
+    }
+    let scope = scope_of_sv(
+        "typedef struct { int size; int len[2]; } s_t;
+         function automatic int f();
+           s_t s, r[2];
+           int c[4] = '{1, 2, 3, 4};
+           '{s.size, s.len[1], r[1].size, r[0].len[0]} = c;
+           return 1000*s.size + 100*s.len[1] + 10*r[1].size + r[0].len[0];
+         endfunction
+         localparam int P = f();",
+    );
+    assert_eq!(eval_sv(&scope, "P").to_i128(), Some(1234));
+}
+
+/// A real is no bit stream (§6.24.3), so it has no number of bits that a
+/// target could have as many of (§10.9). An ordinary assignment rounds it.
+#[test]
+fn a_pattern_target_takes_no_real() {
+    for (write, at, message) in [
+        (
+            "'{b} = c;",
+            "b",
+            "has type `real`, which is no bit-stream type",
+        ),
+        (
+            "type(c)'{b} = c;",
+            "b",
+            "has type `real`, which is no bit-stream type",
+        ),
+        (
+            "'{w} = c;",
+            "w",
+            "has type `real`, which is no bit-stream type",
+        ),
+        (
+            "'{w} = h;",
+            "w",
+            "has type `shortreal`, which is no bit-stream type",
+        ),
+        (
+            "'{b, w} = s;",
+            "b",
+            "has type `real`, which is no bit-stream type",
+        ),
+        (
+            "'{'{b}} = m;",
+            "b",
+            "has type `real`, which is no bit-stream type",
+        ),
+        (
+            "'{pair_t'{n, n}} = c;",
+            "pair_t'{n, n}",
+            "has type `real`, which is no bit-stream type",
+        ),
+        (
+            "pair_t'{n, n} = c[0];",
+            "c[0]",
+            "has type `real`, which is no bit-stream type",
+        ),
+        (
+            "pair_t'{n, n} = 3.0;",
+            "3.0",
+            "has type `real`, which is no bit-stream type",
+        ),
+    ] {
+        for guard in ["", "if (0) "] {
+            let (actual, location) = one_diagnostic(&format!(
+                "typedef logic [1:0][3:0] pair_t;
+                 typedef struct {{ real x; longint y; }} s_t;
+                 function automatic int f();
+                   byte b;
+                   longint w;
+                   logic [3:0] n;
+                   real c[1] = '{{513.0}};
+                   shortreal h[1] = '{{2.0}};
+                   real m[1][1] = '{{'{{1.0}}}};
+                   s_t s;
+                   {guard}{write}
+                   return b;
+                 endfunction
+                 localparam int P = f();"
+            ));
+            assert!(actual.contains(message), "{guard}{write}: {actual}");
+            assert_eq!(location, at, "{guard}{write}: {actual}");
+        }
+    }
+}
+
 #[test]
 fn nested_pattern_targets_check_names_in_source_order() {
     let (message, location) = one_diagnostic(

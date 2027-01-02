@@ -197,7 +197,20 @@ impl Evaluator<'_> {
         }
         // Keep the context that supplied the types of any patterns (§10.8).
         // An unbased unsized literal fills the target (§5.7.1), even though
-        // its self-determined type has only one bit.
+        // its self-determined type has only one bit. A real has no number of
+        // bits that a packed type could match (§6.24.3).
+        if ty.is_integral() && from.is_real() {
+            self.diags.error(
+                value.text_range(),
+                format!(
+                    "`{}` has type `{from}`, which is no bit-stream type, and the type `{ty}` of \
+                     the pattern takes {}",
+                    value.text(),
+                    bits(ty.bit_width().unwrap_or_default().into()),
+                ),
+            );
+            return None;
+        }
         if let (Some(have), Some(take)) = (from.bit_width(), ty.bit_width()) {
             if have != take && ty.is_integral() && from.is_integral() && !self.unbased_result(value)
             {
@@ -372,8 +385,19 @@ impl Evaluator<'_> {
         if !self.check_writable(&path) {
             return None;
         }
-        let ty = self.type_of(path.syntax());
+        let typed = self.typed(path.syntax());
+        let ty = typed.ty;
         if ty == DataType::Error {
+            return None;
+        }
+        if typed.method_result {
+            self.diags.error(
+                at,
+                format!(
+                    "`{text}` is what a method gives and not a variable, and each target of an \
+                     assignment pattern is one"
+                ),
+            );
             return None;
         }
         if !is_bit_stream(&ty) {
@@ -391,8 +415,9 @@ impl Evaluator<'_> {
 
     /// Reports a member of type `ty` that the element it takes, of type
     /// `element`, cannot be assigned to, or that has another number of bits
-    /// (§10.9). Sizes that only a value has, those of a string or of a
-    /// dynamic array, are left to the write.
+    /// (§10.9). A real is no bit stream (§6.24.3), so it has no number of
+    /// bits for a member to match. Sizes that only a value has, those of a
+    /// string or of a dynamic array, are left to the write.
     fn cannot_take_element(
         &mut self,
         at: TextRange,
@@ -404,6 +429,16 @@ impl Evaluator<'_> {
             self.diags.error(
                 at,
                 format!("`{text}` has type `{ty}`, and the element it takes has type `{element}`"),
+            );
+            return true;
+        }
+        if element.is_real() {
+            self.diags.error(
+                at,
+                format!(
+                    "`{text}` has type `{ty}`, and the element it takes has type `{element}`, \
+                     which is no bit-stream type"
+                ),
             );
             return true;
         }
@@ -452,6 +487,21 @@ fn stream_bits(ty: &DataType) -> Option<u128> {
         }
         _ => ty.bit_width().map(Into::into),
     }
+}
+
+/// The error of `element`, a value that does not fit the member of type `ty`
+/// that takes it: types that are assignment compatible leave the number of
+/// elements of a queue or a dynamic array to its value (IEEE 1800-2017 §7.6).
+pub(crate) fn misfit(ty: &DataType, element: &Value) -> String {
+    let held = match element {
+        Value::Array(elements) => format!(
+            "holds {} element{}",
+            elements.len(),
+            if elements.len() == 1 { "" } else { "s" },
+        ),
+        _ => "holds a value that does not fit it".to_owned(),
+    };
+    format!("the target has type `{ty}`, and the element it takes {held}")
 }
 
 /// The values a value of type `source` gives `count` targets by position:
