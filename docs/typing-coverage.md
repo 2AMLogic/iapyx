@@ -3028,9 +3028,10 @@ Measured on 2027-01-01 with `iverilog -g2012` and `vvp -n`, and with
 
 ### Equality of unpacked values
 
-IEEE 1800-2017 §11.2.2 lets the equality operators, `==`, `!=`, `===` and
-`!==`, compare two values of one unpacked type, and the operands shall be of equivalent types (§6.22.2), as
-Verilator 5.054 requires. Each pair of elements or members compares under
+IEEE 1800-2017 §11.2.2 lets the equality operators `==`, `!=`, `===` and
+`!==` compare unpacked values of equivalent types (§6.22.2). Queue bounds
+do not affect equivalence, even when the queues are array elements.
+Each pair of elements or members compares under
 `==`, and the results combine as `&&` combines them: a pair that differs
 gives `0`, and otherwise a pair that is ambiguous gives `x`, so an `x` or a
 `z` bit in either operand is not equal to itself. A fixed dimension
@@ -3053,14 +3054,15 @@ and wildcard operators take no unpacked operand.
 | `L === Z` and `L !== Z`, `Z[2] = '{1'b0, 1'b0}` | the same as the arrays | `1` and `0`: it reads `x` as 0 | `0` and `1` |
 | `D < F` | the same | `%Error: Operator LTS expects a numeric LHS operand, but it has data type 'int$[0:1]'` | an error: `` `<` needs integral or real operands `` |
 | `int d[] = '{1, 2}`, `e[] = '{1, 2}`, `f[] = '{1}`, `q[$] = '{1, 2}`, `r[$] = '{1, 2}` and `a[string]`, `b[string]` each holding `k` in an initial block: `d == e`, `d == f`, `q == r`, `a == b`, and `a == b` after `b["j"] = 2` | not measured: it stops on the dynamic array declarations, `error: Type names are not valid expressions here.` | `1`, `0`, `1`, `1`, `0` | the same |
-| `d == D`, `d == q`, `L == bit G[2]`, `D == byte G[2]`, `D == 5`, `D == S`, `int q[$:3] == r[$:5]` | not measured: it stops on the declarations, as in the rows above | `Comparison requires matching data types` for each but the last; for the last the C++ build fails, no `operator==` for `VlQueue<unsigned int, 4>` and `VlQueue<unsigned int, 6>` | an error at the comparison for each |
+| `d == D`, `d == q`, `L == bit G[2]`, `D == byte G[2]`, `D == 5`, `D == S` | it stops on the declarations, as in the rows above | `Comparison requires matching data types` | an error at the comparison for each |
+| `q == r` for `int q[$:3]` and `int r[$:5]` both holding `'{1, 2}`, also for `[$:1]` and `[$]` alone or inside `[2]` | the compiler aborts on queue equality and rejects a queue as an array element | the C++ build fails for all three comparisons because it has no matching `operator==` | `1` for equal contents under both `==` and `===` (§6.22.2, §11.2.2). Queues of different lengths differ. |
 | `$typename(D == F)`, `$typename(l == l)` of two `logic` arrays | not measured | `bit`, `logic` | `bit`, `logic` |
 
-Verilator 5.054 reads the form with the rules of a two-state simulator, and
-this crate follows it on the values and on the types it requires; where it
-holds `x`, the standard's rule decides here. The case equality is read on
-unpacked values, their string and real parts comparing as under `==`. The rows
-of `===` and `!==` were measured on 2026-12-28.
+Verilator 5.054 reads the form with the rules of a two-state simulator.
+This crate follows the four-state rules above for `x` and `z`. Case equality
+compares string and real parts of unpacked values as under `==`. The rows
+of `===` and `!==` were measured on 2026-12-28. The comparisons across
+queue bounds were checked on 2027-01-02.
 
 The regressions are
 `tests/typing_sv.rs::equality_of_unpacked_values_compares_each_part`,

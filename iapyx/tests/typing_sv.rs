@@ -5101,8 +5101,8 @@ fn a_compound_assignment_to_an_enum_names_the_operator_it_applies() {
 /// Two struct types of separate declarations are not equivalent, whatever
 /// their members, and a typedef of one is (§6.22.1, §6.22.2). An integer atom
 /// type and a vector of its width, signing and state are equivalent, as two
-/// fixed dimensions of one length are; two bounded queues of other bounds and
-/// two associative arrays of other index types are not.
+/// fixed dimensions of one length are. Queue bounds do not affect equivalence.
+/// Associative arrays require equivalent index types.
 #[test]
 fn equality_of_unpacked_values_takes_equivalent_types_alone() {
     let scope = scope_of_sv(
@@ -5110,13 +5110,20 @@ fn equality_of_unpacked_values_takes_equivalent_types_alone() {
          typedef int i32_t; localparam i32_t I[2] = '{5, 6}; \
          localparam s_t S = '{1, 2}, T = '{1, 2}; localparam s2_t S2 = '{1, 2}; localparam s3_t S3 = '{1, 2}; \
          localparam int D[2] = '{5, 6}; localparam bit signed [31:0] W[2] = '{5, 6}; localparam real R[2] = '{1.0, 2.0}; \
-         localparam int Q[$:3] = '{1, 2}, U[$:3] = '{1, 2}, V[$:5] = '{1, 2}; \
+         localparam int Q[$:3] = '{1, 2}, U[$:3] = '{1, 2}, V[$:5] = '{1, 2}, L[$:5] = '{1}; \
+         localparam int X[2][$:1] = '{Q, L}, Y[2][$] = '{V, L}; \
          localparam int K[string] = '{\"a\": 1}, J[int] = '{5: 1}; int runtime_pick;",
     );
     let one = Value::int(1, 1, Sign::Unsigned);
     assert_eq!(eval_sv(&scope, "S == T"), one);
     assert_eq!(eval_sv(&scope, "S == S3"), one);
     assert_eq!(eval_sv(&scope, "Q == U"), one);
+    assert_eq!(eval_sv(&scope, "Q == V"), one);
+    assert_eq!(eval_sv(&scope, "Q === V"), one);
+    assert_eq!(eval_sv(&scope, "Q != L"), one);
+    assert_eq!(eval_sv(&scope, "Q !== L"), one);
+    assert_eq!(eval_sv(&scope, "X == Y"), one);
+    assert_eq!(eval_sv(&scope, "X === Y"), one);
     assert_eq!(eval_sv(&scope, "S3 != T"), Value::int(0, 1, Sign::Unsigned));
     // `int` and `bit signed [31:0]` are of one width, signing and state.
     assert_eq!(eval_sv(&scope, "D == I"), one);
@@ -5136,7 +5143,6 @@ fn equality_of_unpacked_values_takes_equivalent_types_alone() {
         ),
         ("D == R", "int $ [0:1]", "real $ [0:1]"),
         ("S == Q", "struct { int a, byte b }", "int $ [$:3]"),
-        ("Q == V", "int $ [$:3]", "int $ [$:5]"),
         ("K == J", "int $ [string]", "int $ [int]"),
     ] {
         let operator = expression.split(' ').nth(1).unwrap();
