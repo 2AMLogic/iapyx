@@ -3674,9 +3674,9 @@ fn an_assignment_pattern_is_the_target_of_an_assignment() {
 
 /// Each type an assignment pattern expression takes (A.6.7.1
 /// `assignment_pattern_expression_type`) opens a pattern target too, as the
-/// first statement of a block, where a declaration could stand, and in the
-/// clauses of a `for` header. A pattern written as a member is a target of
-/// its own (A.8.5).
+/// first statement of a block, after another statement and in the clauses
+/// of a `for` header. A pattern written as a member is a target of its own
+/// (A.8.5).
 #[test]
 fn a_pattern_target_takes_each_type_and_stands_where_a_target_does() {
     for prefix in [
@@ -3684,19 +3684,34 @@ fn a_pattern_target_takes_each_type_and_stands_where_a_target_does() {
         "pkg::row_t",
         "$unit::row_t",
         "C#(int)::row_t",
+        "byte",
+        "shortint",
         "int",
+        "longint",
+        "integer",
+        "time",
         "type(c)",
     ] {
-        let source = format!("module m; initial begin {prefix}'{{a, b}} = c; end endmodule");
-        let parsed = ok(&source);
-        let [(kind, ty, members, value)] = &pattern_targets(&parsed)[..] else {
-            panic!("{source}");
-        };
-        assert_eq!(*kind, BLOCKING_ASSIGN, "{source}");
-        assert_eq!(ty.as_deref(), Some(prefix), "{source}");
-        assert_eq!(members, &["a", "b"], "{source}");
-        assert_eq!(value, "c", "{source}");
-        assert!(parsed.syntax().descendant(BLOCK_ITEM).is_none(), "{source}");
+        // The first statement must get past declaration lookahead. Later
+        // statements must keep their type through statement recovery.
+        for (before, end) in [
+            ("initial begin", "end"),
+            ("initial begin a = 1;", "end"),
+            ("initial fork a = 1;", "join"),
+            ("task t(); a = 1;", "endtask"),
+            ("function void f(); a = 1;", "endfunction"),
+        ] {
+            let source = format!("module m; {before} {prefix}'{{a, b}} = c; {end} endmodule");
+            let parsed = ok(&source);
+            let [(kind, ty, members, value)] = &pattern_targets(&parsed)[..] else {
+                panic!("{source}");
+            };
+            assert_eq!(*kind, BLOCKING_ASSIGN, "{source}");
+            assert_eq!(ty.as_deref(), Some(prefix), "{source}");
+            assert_eq!(members, &["a", "b"], "{source}");
+            assert_eq!(value, "c", "{source}");
+            assert!(parsed.syntax().descendant(BLOCK_ITEM).is_none(), "{source}");
+        }
         // The first clause of a `for` header stays an assignment: a type
         // there opens a declaration only before a name (A.6.8).
         let source = format!(

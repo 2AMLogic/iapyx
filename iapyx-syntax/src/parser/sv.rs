@@ -97,6 +97,7 @@ impl<'s> Parser<'s> {
                 | PLUS2
                 | DASH2
         ) || self.kind().is_verification_end()
+            || self.at_pattern_type()
     }
 
     /// Whether the keyword starts a primary of IEEE 1800 (§A.8.1):

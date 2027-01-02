@@ -3498,7 +3498,10 @@ const PATTERN_TARGETS: Fixture = Fixture {
                 function automatic int pt_fill(); logic [3:0] x, y; \
                 rows_t'{x, y} = '1; return 16*x+y; endfunction \
                 function automatic int pt_choose_fill(input bit s); logic [3:0] x, y; \
-                rows_t'{x, y} = s ? '1 : '0; return 16*x+y; endfunction",
+                rows_t'{x, y} = s ? '1 : '0; return 16*x+y; endfunction \
+                function automatic int pt_byte(); byte v; bit a, b, c, d, e, f, g, h; \
+                v = 8'h96; byte'{a, b, c, d, e, f, g, h} = v; \
+                return {a, b, c, d, e, f, g, h}; endfunction",
 };
 
 #[test]
@@ -3515,6 +3518,7 @@ fn typed_pattern_targets_match_verilator_at_runtime() {
         "pt_fill()",
         "pt_choose_fill(1)",
         "pt_choose_fill(0)",
+        "pt_byte()",
     ]);
     // The two orders of the targets give 34 and 43 here, whatever a
     // reference prints.
@@ -3522,7 +3526,7 @@ fn typed_pattern_targets_match_verilator_at_runtime() {
         read_module(&module(&PATTERN_TARGETS, &cases), PATTERN_TARGETS.language);
     for (case, expected) in cases
         .iter()
-        .zip([34, 43, 34, 43, 27, 43, -9, 10, 255, 255, 0])
+        .zip([34, 43, 34, 43, 27, 43, -9, 10, 255, 255, 0, 0x96])
     {
         let mut diagnostics = Diagnostics::new();
         let value = Evaluator::new(&scope, &mut diagnostics).evaluate(&expressions[&case.id], None);
