@@ -743,9 +743,9 @@ impl<'s> Parser<'s> {
     /// The data declaration without the `;` that ends it. A `var` may
     /// stand without a data type, which is then implicit (§A.2.1.1
     /// `var_data_type`), in a body. The header of a `for` requires a data
-    /// type and an expression for the initializer, and its list of names
-    /// ends before a comma that the next declaration of the header follows
-    /// (§12.7.1, Annex A.6.8).
+    /// type and an expression for the initializer, gives its names no
+    /// dimensions, and its list of names ends before a comma that the next
+    /// declaration of the header follows (§12.7.1, Annex A.6.8).
     pub(super) fn sv_data_declaration_body(&mut self, in_body: bool) {
         let mut var = false;
         while self.at_any(&[KW_const, KW_var]) || self.kind().is_lifetime() {
@@ -760,7 +760,11 @@ impl<'s> Parser<'s> {
         if in_body {
             self.decl_items(Self::variable_initializer);
         } else {
-            self.decl_items_until(Self::expr, Self::at_comma_before_for_variable_declaration);
+            self.decl_items_until(
+                Self::for_variable_dimensions,
+                Self::expr,
+                Self::at_comma_before_for_variable_declaration,
+            );
         }
     }
 
@@ -1439,25 +1443,36 @@ impl<'s> Parser<'s> {
     }
 
     /// The index of the first token after the balanced `[ ... ]` groups
-    /// that start at `n`, or `n` itself when none does.
+    /// that start at `n`, or `n` itself when none does. A `[` that nothing
+    /// closes starts no group, so the index is that of the `[`. Each token
+    /// of the groups is visited once.
     pub(super) fn after_balanced_brackets(&self, n: usize) -> usize {
-        let mut n = n;
-        while self.nth(n) == LBRACKET {
-            let mut depth = 0usize;
-            loop {
-                match self.nth(n) {
-                    LBRACKET => depth += 1,
-                    RBRACKET => depth -= 1,
-                    EOF => return n,
-                    _ => {}
+        let mut kinds = self
+            .tokens
+            .iter()
+            .enumerate()
+            .skip(self.pos)
+            .map(|(index, token)| (index, token.kind))
+            .filter(|(_, kind)| !kind.is_trivia())
+            .skip(n);
+        let mut next = n;
+        while let Some((index, LBRACKET)) = kinds.next() {
+            if self.unclosed_brackets.binary_search(&index).is_ok() {
+                break;
+            }
+            next += 1;
+            let mut depth = 1usize;
+            while depth > 0 {
+                match kinds.next() {
+                    Some((_, LBRACKET)) => depth += 1,
+                    Some((_, RBRACKET)) => depth -= 1,
+                    Some(_) => {}
+                    None => return next,
                 }
-                n += 1;
-                if depth == 0 {
-                    break;
-                }
+                next += 1;
             }
         }
-        n
+        next
     }
 
     // ---- generate ---------------------------------------------------------------
@@ -1838,6 +1853,26 @@ impl<'s> Parser<'s> {
         let declares = self.at_for_variable_declaration();
         self.pos = saved;
         declares
+    }
+
+    /// A `for_variable_declaration` is `variable_identifier = expression`
+    /// with no dimension after the name (§A.6.8): an array takes its type
+    /// from a typedef. Dimensions written there are reported once for the
+    /// name, at the first `[`, and still read, so that the variable keeps
+    /// the type its text gives it and its initializer is no second error.
+    /// At the `=` the header is read in its place again, so what a later
+    /// variable gets wrong is reported too.
+    fn for_variable_dimensions(&mut self) {
+        if !self.at(LBRACKET) {
+            return;
+        }
+        self.error(
+            "a variable declared in a `for` header takes no dimension after its name (IEEE 1800 Annex A.6.8)",
+        );
+        self.unpacked_dimensions();
+        if self.at(EQ) {
+            self.reset_suppress();
+        }
     }
 
     /// Only the step list admits a function call (IEEE 1800-2017 A.6.8).

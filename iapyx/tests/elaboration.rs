@@ -32271,6 +32271,53 @@ fn a_declaration_after_an_assignment_in_a_for_header_declares_nothing() {
     );
 }
 
+/// A variable of a `for` header takes no dimension after its name (IEEE
+/// 1800-2017 Annex A.6.8 `for_variable_declaration`). The parser's error at
+/// the bracket is the one error of the header: the variable is read with the
+/// dimension, so its initializer is not reported against another type. An
+/// array type named by a typedef declares the same variable without one.
+#[test]
+fn a_dimension_after_a_name_in_a_for_header_is_the_one_error() {
+    for header in [
+        "int i = 0, b_t k[2] = src",
+        "int i = 0, var b_t k[2] = src",
+        "int i = 0, b_t m = 1, k[2] = src",
+        "b_t k[2] = src, int i = 0",
+    ] {
+        let source = format!(
+            "module top;\n\
+             \x20 typedef byte b_t;\n\
+             \x20 typedef b_t row_t[2];\n\
+             \x20 row_t src;\n\
+             \x20 int s;\n\
+             \x20 initial for ({header}; i < 1; i++) s = k[0] + k[1];\n\
+             endmodule\n"
+        );
+        let column = "  initial for (".len() + header.find('[').unwrap() + 1;
+        let found = systemverilog(&source);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:6:{column}: a variable declared in a `for` header takes no dimension \
+                 after its name (IEEE 1800 Annex A.6.8)"
+            )],
+            "{header}\n{}",
+            found.render()
+        );
+    }
+
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  typedef byte b_t;\n",
+        "  typedef b_t row_t[2];\n",
+        "  row_t src;\n",
+        "  int s;\n",
+        "  initial for (int i = 0, row_t k = src; i < 1; i++) s = k[0] + k[1];\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
 /// A block without a name that declares is no segment of a path, and the
 /// named block inside it is found by the path it is rendered with.
 #[test]

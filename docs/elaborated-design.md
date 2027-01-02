@@ -1640,6 +1640,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   such a loop as written, and Icarus Verilog 13.0 refuses every header
   that declares more than one variable
   ([the record](elaboration-coverage/disagreements/1510-a-second-type-in-a-for-header.md)).
+  A dimension after the name of a variable, `word_t k[2] = src`, is an
+  error at the `[`, here as in both references: an array takes its type
+  from a typedef.
   A declaration after an assignment, `i = 0, word_t k = 2`, is no
   initialization of the grammar: it is an error where the declaration
   starts and declares nothing, where Verilator reads it

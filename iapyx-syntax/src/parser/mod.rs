@@ -68,6 +68,7 @@ pub fn parse_in(source: &str, language: Language) -> Parse {
     let lines = LineIndex::new(source);
     let mut parser = Parser {
         source,
+        unclosed_brackets: unclosed_brackets(&tokens),
         tokens,
         pos: 0,
         language,
@@ -102,10 +103,30 @@ pub fn parse_in(source: &str, language: Language) -> Parse {
     }
 }
 
+/// The index in `tokens` of each `[` that no `]` closes, in order.
+fn unclosed_brackets(tokens: &[RawToken]) -> Vec<usize> {
+    let mut open = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        match token.kind {
+            LBRACKET => open.push(index),
+            RBRACKET => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    open
+}
+
 struct Parser<'s> {
     source: &'s str,
     /// Every token, trivia included, ending with a zero-length `EOF`.
     tokens: Vec<RawToken>,
+    /// The `[` tokens that nothing closes, as indexes into `tokens` in
+    /// order. A lookahead past brackets stops at one of them, where it
+    /// would otherwise walk to the end of the file, once for each target of
+    /// a list that leaves its selects open.
+    unclosed_brackets: Vec<usize>,
     /// The index into `tokens` of the next token, which may be trivia.
     pos: usize,
     /// The language the text is read as.
@@ -1836,7 +1857,23 @@ impl<'s> Parser<'s> {
     /// `name [range] [= expression] {, ...}`: a declaration's name list
     /// (§A.2.1.2 `list_of_variable_identifiers`).
     fn decl_items(&mut self, initializer: fn(&mut Self)) {
-        self.decl_items_until(initializer, Self::at_comma_before_type_keyword);
+        self.decl_items_until(
+            Self::name_dimensions,
+            initializer,
+            Self::at_comma_before_type_keyword,
+        );
+    }
+
+    /// The dimensions after a name an ordinary declaration declares: the
+    /// unpacked dimensions of IEEE 1800, or the ranges of a memory.
+    fn name_dimensions(&mut self) {
+        if self.is_sv() {
+            self.unpacked_dimensions();
+        } else {
+            while self.at(LBRACKET) {
+                self.select();
+            }
+        }
     }
 
     /// Whether the comma here is followed by `var` or by a data type that is
@@ -1846,23 +1883,24 @@ impl<'s> Parser<'s> {
         self.is_sv() && (self.nth(1) == KW_var || self.nth(1).is_data_type_keyword())
     }
 
-    /// The name list of a declaration, which ends before a comma that
+    /// The name list of a declaration: after each name `dimensions` reads
+    /// what stands in brackets, and the list ends before a comma that
     /// `ends_list` says another declaration follows. The header of a `for`
-    /// tells that apart from the next name by more than a keyword (§A.6.8).
-    fn decl_items_until(&mut self, initializer: fn(&mut Self), ends_list: fn(&mut Self) -> bool) {
+    /// gives its names no dimensions, and tells the next declaration from
+    /// the next name by more than a keyword (§A.6.8).
+    fn decl_items_until(
+        &mut self,
+        dimensions: fn(&mut Self),
+        initializer: fn(&mut Self),
+        ends_list: fn(&mut Self) -> bool,
+    ) {
         loop {
             let before = self.raw();
             let item = self.start(DECL_ITEM);
             self.operand_attributes();
             if self.at_any(&[IDENT, ESCAPED_IDENT]) {
                 self.name();
-                if self.is_sv() {
-                    self.unpacked_dimensions();
-                } else {
-                    while self.at(LBRACKET) {
-                        self.select();
-                    }
-                }
+                dimensions(self);
                 if self.eat(EQ) {
                     initializer(self);
                 }

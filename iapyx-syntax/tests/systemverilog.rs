@@ -14,6 +14,7 @@ use iapyx_syntax::{
     SyntaxKind::{self, *},
     SyntaxNode,
 };
+use std::time::Instant;
 
 fn kinds(source: &str, language: Language) -> Vec<SyntaxKind> {
     lex_in(source, language)
@@ -10795,18 +10796,10 @@ fn a_for_header_groups_its_variables_by_the_type_before_them() {
         ]
     );
 
-    // What is no type with a declared name after it is the next variable:
-    // a name with its own dimension, and a name whose initializer is
-    // missing. The parser reads a variable without an initializer, which
-    // elaboration reports (§12.7.1).
+    // What is no type with a declared name after it is the next variable,
+    // one whose initializer is missing as well. The parser reads a variable
+    // without an initializer, which elaboration reports (§12.7.1).
     for (header, declarations) in [
-        (
-            "int i = 0, j [2] = '{1, 2}",
-            vec![(
-                "int",
-                vec![initialized("i", "0"), initialized("j", "'{1, 2}")],
-            )],
-        ),
         (
             "int i = 0, j",
             vec![("int", vec![initialized("i", "0"), ("j".to_owned(), None)])],
@@ -10909,6 +10902,167 @@ fn a_declaration_after_an_assignment_in_a_for_header_is_one_error() {
         );
         let r#for = ast::ForStmt::cast(node(&parsed, FOR_STMT)).unwrap();
         assert_eq!(r#for.body().unwrap().text(), "j = k;", "{source}");
+    }
+}
+
+/// A variable of a `for` header is `variable_identifier = expression` (IEEE
+/// 1800-2017 Annex A.6.8 `for_variable_declaration`), with no dimension
+/// after the name, in the first declaration and in a later one, for the
+/// first name of a type and for one that goes on with it. Each name with
+/// dimensions is one error, at its first `[`. The variable, its initializer
+/// and the rest of the header are still read.
+#[test]
+fn a_dimension_after_a_name_in_a_for_header_is_one_error() {
+    // The `[` of each name reported, by the text from it, and the
+    // declarations read.
+    let int = |names: &[(&str, &str)]| {
+        let names: Vec<_> = names.iter().map(|(n, v)| initialized(n, v)).collect();
+        ("int".to_owned(), names)
+    };
+    let b_t = |names: &[(&str, &str)]| ("b_t".to_owned(), int(names).1);
+    for (header, at, declarations) in [
+        ("int k[2] = src", vec!["[2]"], vec![int(&[("k", "src")])]),
+        ("b_t k[2] = src", vec!["[2]"], vec![b_t(&[("k", "src")])]),
+        (
+            "int i = 0, b_t k[2] = src",
+            vec!["[2]"],
+            vec![int(&[("i", "0")]), b_t(&[("k", "src")])],
+        ),
+        (
+            "int i = 0, j [2] = '{1, 2}",
+            vec!["[2]"],
+            vec![int(&[("i", "0"), ("j", "'{1, 2}")])],
+        ),
+        (
+            "int i = 0, b_t k = 1, m[2] = src",
+            vec!["[2]"],
+            vec![int(&[("i", "0")]), b_t(&[("k", "1"), ("m", "src")])],
+        ),
+        (
+            "int i = 0, var b_t k[2] = src",
+            vec!["[2]"],
+            vec![
+                int(&[("i", "0")]),
+                ("var b_t".to_owned(), vec![initialized("k", "src")]),
+            ],
+        ),
+        // Several dimensions of one name are one error, and each name has
+        // its own.
+        (
+            "int j[2][a[0]:0] = x, b_t k[] = y, m = 3, n[$] = z",
+            vec!["[2][", "[] =", "[$]"],
+            vec![
+                int(&[("j", "x")]),
+                b_t(&[("k", "y"), ("m", "3"), ("n", "z")]),
+            ],
+        ),
+        // A dimension that is itself wrong is no second error.
+        (
+            "int j[2 = x, b_t k = 2",
+            vec!["[2 ="],
+            vec![int(&[("j", "x")]), b_t(&[("k", "2")])],
+        ),
+    ] {
+        let source = format!("module m; initial for ({header}; i < 2; i++) j = k; endmodule");
+        let parsed = round_trip(&source);
+        let wanted: String = at
+            .iter()
+            .map(|at| {
+                format!(
+                    "test.sv:1:{}: error: a variable declared in a `for` header takes no \
+                     dimension after its name (IEEE 1800 Annex A.6.8)\n",
+                    position(&source, at).1
+                )
+            })
+            .collect();
+        assert_eq!(parsed.render("test.sv"), wanted, "{source}");
+        let spec = node(&parsed, FOR_SPEC);
+        assert_eq!(header_declarations(&spec), declarations, "{source}");
+        let kinds: Vec<_> = spec.children().map(|child| child.kind()).collect();
+        assert_eq!(
+            kinds[kinds.len() - 2..],
+            [EXPR, BLOCKING_ASSIGN],
+            "{source}"
+        );
+        let r#for = ast::ForStmt::cast(node(&parsed, FOR_STMT)).unwrap();
+        assert_eq!(r#for.body().unwrap().text(), "j = k;", "{source}");
+    }
+
+    // After an assignment the declaration is the error, and its dimension no
+    // second one.
+    let source = "module m; initial for (i = 0, b_t k[2] = src; i < 2; i++) ; endmodule";
+    let parsed = round_trip(source);
+    assert_eq!(
+        parsed.render("test.sv"),
+        format!(
+            "test.sv:1:{}: error: a declaration cannot follow an assignment in the \
+             initialization of a `for` header (IEEE 1800 Annex A.6.8)\n",
+            position(source, "b_t").1
+        )
+    );
+
+    // Brackets that are not dimensions of a declared name: those of a type,
+    // in a typedef or after its name, and the selects of a target, nested
+    // and one after another. An ordinary declaration keeps its dimensions.
+    for source in [
+        "module m; typedef b_t row_t[2]; initial for (int i = 0, row_t k = src; i < 2; i++) ; endmodule",
+        "module m; initial for (int i = 0, b_t [a[0]:0][1:0] k = 2, m = 3; i < 2; i++) ; endmodule",
+        "module m; initial for (logic [3:0][1:0] k = 2; k < 2; k++) ; endmodule",
+        "module m; initial for (i = 0, a[b[0]][c[d[1]]] = 2, a[1] = 3; i < 2; i++) ; endmodule",
+        "module m; b_t k[2], n[a[0]:0][3]; int j[2] = '{1, 2}, l[]; endmodule",
+        "module m; initial begin b_t k[2], n[a[0]:0][3]; int j[2] = '{1, 2}, l[]; end endmodule",
+    ] {
+        ok(source);
+    }
+}
+
+/// Telling a declaration from an assignment after a comma of a `for` header
+/// looks past the brackets of a select or of a dimension. Where nothing
+/// closes them, that costs no walk over the rest of the file for each token
+/// of it, nor one for each target: a header with open brackets takes about
+/// as long as one that closes them. With such walks the open ones took over
+/// a hundred times as long.
+#[test]
+fn an_open_bracket_in_a_for_header_is_read_in_linear_time() {
+    let fastest = |source: &str| {
+        (0..3)
+            .map(|_| {
+                let start = Instant::now();
+                let parsed = parse_systemverilog(source);
+                let took = start.elapsed();
+                assert_eq!(parsed.syntax().text(), source);
+                took
+            })
+            .min()
+            .unwrap()
+    };
+    let wires: String = (0..8_000).map(|n| format!("wire w{n};\n")).collect();
+    let header = |init: &str, rest: &str| {
+        format!("module m; initial for ({init}; i < 2; i++) ;\n{rest}endmodule\n")
+    };
+    for (open, closed) in [
+        // One open bracket before a long file.
+        (
+            header("i = 0, a[0 = 1", &wires),
+            header("i = 0, a[0] = 1", &wires),
+        ),
+        (
+            header("int i = 0, b_t k[0 = 1", &wires),
+            header("int i = 0, b_t k[0] = 1", &wires),
+        ),
+        // Many of them in one list.
+        (
+            header(&format!("i = 0{}", ", a[0 = 1".repeat(8_000)), ""),
+            header(&format!("i = 0{}", ", a[0] = 1".repeat(8_000)), ""),
+        ),
+    ] {
+        assert!(!parse_systemverilog(&open).is_ok());
+        let (open_took, closed_took) = (fastest(&open), fastest(&closed));
+        assert!(
+            open_took < closed_took * 10,
+            "{}...: {open_took:?} with an open bracket, {closed_took:?} with it closed",
+            &open[..50]
+        );
     }
 }
 

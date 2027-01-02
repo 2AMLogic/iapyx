@@ -755,7 +755,11 @@ the file still parses.
   variable of the declaration before it, so
   `int i = 0, j = 1, word_t k = 2, m = 3, bit c = 1` is three declarations
   of two, two and one variables. The same types start the first
-  declaration. The initialization either assigns or declares: a
+  declaration. A variable of a header takes no dimension after its name:
+  `word_t k[2] = src` is one error at the `[`, which both references
+  refuse too, and an array is declared with a type named by a typedef. The
+  dimension is still read, as an `UNPACKED_DIMENSION` of the name.
+  The initialization either assigns or declares: a
   declaration after an assignment, `i = 0, word_t k = 2`, is one error
   where the declaration starts, and is read as an `ERROR` node.
   Verilator 5.054 reads the header forms as written; it also reads a

@@ -6,4 +6,9 @@
   after it was a syntax error. `type(...)`, a struct, a union and an enum
   also start the first declaration now. A declaration after an assignment,
   `for (i = 0, word_t k = 2; ...)`, is one error where the declaration
-  starts, where it was several.
+  starts, where it was several. A dimension after the name of a variable
+  in the header, `for (int a[2] = b; ...)`, is an error, as Annex A.6.8
+  derives none: it was accepted.
+- A file with many selects or dimensions that nothing closes is read in
+  time linear in its length: looking past the brackets started over at
+  each token.

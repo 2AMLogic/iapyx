@@ -146,3 +146,74 @@ fn a_declaration_after_an_assignment_in_a_for_header_is_refused_where_verilator_
         }
     }
 }
+
+/// A variable of a `for` header is `variable_identifier = expression` (IEEE
+/// 1800-2017 Annex A.6.8 `for_variable_declaration`), so a dimension after
+/// the name is an error at its `[`, whichever declaration and whichever name
+/// of it has one. Both references refuse each header, Verilator 5.054 at the
+/// same bracket. With the array type named by a typedef the header is read
+/// here and by Verilator.
+#[test]
+fn a_dimension_after_a_name_in_a_for_header_is_refused_as_the_references_refuse_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "for-header-dimensions");
+    let path = work.path().join("top.sv");
+    for (header, control) in [
+        ("b_t k[2] = src, int i = 0", "row_t k = src, int i = 0"),
+        ("int i = 0, b_t k[2] = src", "int i = 0, row_t k = src"),
+        (
+            "int i = 0, var b_t k[2] = src",
+            "int i = 0, var row_t k = src",
+        ),
+        (
+            "int i = 0, b_t m = 1, k[2] = src",
+            "int i = 0, b_t m = 1, row_t k = src",
+        ),
+    ] {
+        for (header, valid) in [(header, false), (control, true)] {
+            let program = format!(
+                "module top;\n\
+                 \x20 typedef byte b_t;\n\
+                 \x20 typedef b_t row_t[2];\n\
+                 \x20 row_t src;\n\
+                 \x20 initial for ({header}; i < 1; i++) $display(\"%0d\", k[0]);\n\
+                 endmodule\n"
+            );
+            let parsed = Language::SystemVerilog.parse(&program);
+            assert_eq!(
+                parsed.is_ok(),
+                valid,
+                "{program}{}",
+                parsed.render("top.sv")
+            );
+            let bracket = place(&program, if valid { "src;" } else { "[2] = " });
+            if !valid {
+                assert_eq!(
+                    parsed.render("top.sv"),
+                    format!(
+                        "top.sv:{bracket}: error: a variable declared in a `for` header takes \
+                         no dimension after its name (IEEE 1800 Annex A.6.8)\n"
+                    ),
+                    "{program}"
+                );
+            }
+            fs::write(&path, &program).expect("the source");
+            for (simulator, _, version) in &references {
+                let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
+                if *simulator == "iverilog" {
+                    // It refuses each control too, for its second variable.
+                    assert!(
+                        !accepted && stderr.contains("syntax error"),
+                        "{version}: {program}{stderr}"
+                    );
+                } else {
+                    assert_eq!(accepted, valid, "{version}: {program}{stderr}");
+                    assert!(
+                        valid || stderr.contains(&format!("top.sv:{bracket}: syntax error")),
+                        "{version}: {program}{stderr}"
+                    );
+                }
+            }
+        }
+    }
+}
