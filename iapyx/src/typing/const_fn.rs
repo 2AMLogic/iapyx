@@ -1102,8 +1102,9 @@ impl<'a> Evaluator<'a> {
     /// The type of a concatenation that is assigned, in a statement that is
     /// typed and not run: each operand names a variable the function may
     /// assign, of an integral type, and the whole is one unsigned vector of
-    /// their widths. `Err` when an operand was reported, or is a stream or
-    /// a pattern, which are not read yet.
+    /// their widths. `Err` when an operand was reported. A stream or a
+    /// pattern among the operands is not read yet and leaves the width
+    /// unknown.
     ///
     /// A condition can guard the indices and the bounds of a `guarded`
     /// statement, so the declared types alone give the widths there.
@@ -1133,6 +1134,7 @@ impl<'a> Evaluator<'a> {
                 if !known {
                     // The operands after this one are still checked.
                     sized = false;
+                    total += 1;
                     two_state &= ty.is_two_state();
                     continue;
                 }
@@ -1154,15 +1156,13 @@ impl<'a> Evaluator<'a> {
             two_state &= ty.is_two_state();
         }
         // A stream or a pattern among the operands is reported where the
-        // statement runs, as a stream that is the whole target is. Its width is
-        // not known, so the right-hand side has no type to be checked in.
-        if operands.unread.is_some() {
-            return Err(());
-        }
-        if !sized {
-            return Ok(TargetType::Unsized(concat_target::concat_target_type(
-                1, two_state,
-            )));
+        // statement runs, as a stream that is the whole target is. Its width
+        // is not known, and the concatenation is integral all the same.
+        if !sized || !operands.unread.is_empty() {
+            return Ok(TargetType::Unsized {
+                bit: concat_target::concat_target_type(1, two_state),
+                at_least: u32::try_from(total).unwrap_or(u32::MAX),
+            });
         }
         match u32::try_from(total) {
             Ok(total) if total <= MAX_WIDTH => Ok(TargetType::Sized(
@@ -1178,8 +1178,8 @@ impl<'a> Evaluator<'a> {
 
     /// Check a write and its operator in a function body without running it.
     /// Gives the expressions whose calls are still to be checked: those of a
-    /// `guarded` write to a concatenation that were not typed, because the
-    /// statement may not run (see [`Self::concat_target`]).
+    /// write to a concatenation that were not typed, because an operand is
+    /// not read yet or because a `guarded` statement may not run (see [`Self::concat_target`]).
     fn check_update(&mut self, node: &SyntaxNode, guarded: bool) -> Vec<SyntaxNode> {
         use SyntaxKind::*;
         let Some(target) = node
@@ -1219,7 +1219,9 @@ impl<'a> Evaluator<'a> {
                     return untyped;
                 };
                 if guarded {
-                    untyped = concat_target::index_expressions(&target);
+                    let indices = concat_target::index_expressions(&target);
+                    self.check_patterned_indices(&indices.patterned);
+                    untyped = indices.plain;
                     // A pattern in an index is no reason to type a source
                     // that needs no target, whose bounds can be guarded too.
                     if value
@@ -1229,18 +1231,25 @@ impl<'a> Evaluator<'a> {
                         untyped.extend(value);
                         return untyped;
                     }
+                } else if let Ok(operands) = concat_target::concat_target_operands(&concat) {
+                    // The other operands were typed with their indices.
+                    for (operand, _) in &operands.unread {
+                        let indices = concat_target::index_expressions(operand);
+                        untyped.extend(indices.patterned);
+                        untyped.extend(indices.plain);
+                    }
                 }
                 match (ty, operator, &value) {
                     (TargetType::Sized(ty), ..) => ty,
-                    (TargetType::Unsized(bit), Some(operator), Some(value)) => {
+                    (TargetType::Unsized { bit, .. }, Some(operator), Some(value)) => {
                         self.check_unsized_operator(operator, &target, value, &bit);
                         return untyped;
                     }
-                    (TargetType::Unsized(bit), None, Some(value)) => {
-                        self.check_unsized_assignment(value, &bit);
+                    (TargetType::Unsized { bit, at_least }, None, Some(value)) => {
+                        self.check_unsized_assignment(value, &bit, at_least);
                         return untyped;
                     }
-                    (TargetType::Unsized(_), _, None) => return untyped,
+                    (TargetType::Unsized { .. }, _, None) => return untyped,
                 }
             }
             None => self.type_of(&target),
@@ -3090,7 +3099,8 @@ impl Frame<'_> {
                         }
                         if let Some(concat) = ast::Concat::cast(target.clone()) {
                             if self.check_concat_types(evaluator, &concat).is_ok() {
-                                let indices = concat_target::index_expressions(&target);
+                                // A statement with a pattern does not come here.
+                                let indices = concat_target::index_expressions(&target).plain;
                                 pending.extend(indices.into_iter().rev().map(Visit::Node));
                             }
                             continue;

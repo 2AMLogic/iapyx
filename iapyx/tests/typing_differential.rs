@@ -11684,7 +11684,8 @@ fn the_references_part_from_the_grammar_of_a_concatenation_target() {
 /// A condition that guards a bound in a concatenation that is assigned does
 /// so whatever index stands beside it, and a source of an unpacked type is
 /// refused though only a parameter gives the width (IEEE 1800-2017 §6.22,
-/// §11.4.12). Verilator reads both alike. Icarus Verilog 13.0 parses neither
+/// §11.4.12). So are an index of an unpacked type and a call with an argument
+/// too many beside an operand that is not read yet. Verilator reads each alike. Icarus Verilog 13.0 parses neither
 /// typed pattern.
 #[test]
 fn a_guarded_bound_beside_an_index_of_a_typed_pattern_is_not_read() {
@@ -11692,25 +11693,45 @@ fn a_guarded_bound_beside_an_index_of_a_typed_pattern_is_not_read() {
     let have_verilator = have_reference("verilator", needs_verilator);
     let dir = Scratch::new("iapyx-typing-differential", "concat-guarded-bound");
     for (name, statement, refused) in [
-        ("index", "if (W > 1) {a[W-2:0], b[idx_t'{1,0}]} = 0;", false),
-        ("source", "if (W > 1) {b[0+:W], c} = type(r)'{1,2};", true),
+        ("index", "if (W > 1) {a[W-2:0], b[idx_t'{1,0}]} = 0;", None),
+        (
+            "in_index",
+            "if (W > 1) {b[b[W-2:0] + idx_t'{1,0}], c} = 42;",
+            None,
+        ),
+        (
+            "source",
+            "if (W > 1) {b[0+:W], c} = type(r)'{1,2};",
+            Some(("is a value of type `int $ [0:1]`", "type(r)'{1,2}")),
+        ),
+        (
+            "unpacked_index",
+            "if (W > 1) {b[type(r)'{1,2}], c} = 42;",
+            Some(("`int $ [0:1]` is not an integer", "type(r)'{1,2}")),
+        ),
+        (
+            "sibling",
+            "if (W > 1) {b[q.size(1)], t'{b, c}} = 0;",
+            Some(("takes no arguments, not 1", "q.size(1)")),
+        ),
     ] {
         let items = format!(
-            "localparam int W = 1; typedef bit [1:0] idx_t; function automatic int f(); \
-             int r[2]; logic [W-1:0] a; logic [3:0] b, c; {statement} return 42; endfunction \
+            "localparam int W = 1; typedef bit [1:0] idx_t; \
+             typedef logic [1:0][3:0] t; function automatic int f(); \
+             int r[2]; int q[$]; logic [W-1:0] a; logic [3:0] b, c; {statement} return 42; endfunction \
              localparam int P = f();"
         );
-        if refused {
+        if let Some((expected, place)) = refused {
             let (message, at) = one_pattern_error(name, &items);
-            assert!(message.contains("is a value of type `int $ [0:1]`"));
-            assert_eq!(at, "type(r)'{1,2}");
+            assert!(message.contains(expected), "{name}: {message}");
+            assert_eq!(at, place, "{name}");
         } else {
             let scope = typing_common::scope_of_sv(&items);
             assert_eq!(typing_common::eval_sv(&scope, "P").to_i128(), Some(42));
         }
         if have_verilator {
             let refusal = verilator_refusal(&dir, name, &items);
-            assert_eq!(refusal.is_some(), refused, "{name}: {refusal:?}");
+            assert_eq!(refusal.is_some(), refused.is_some(), "{name}: {refusal:?}");
         }
     }
 }

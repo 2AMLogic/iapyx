@@ -3499,9 +3499,14 @@ the width of the concatenation. A width that a parameter or a call gives, and
 the bounds of a reversed select, are left to where the statement runs, with an
 assignment pattern on the right-hand side as with any other source: `if (0)
 {a[0+:width()], b} = '{default: 1};` does not call `width`. The indices and the
-bounds are checked for the calls and the patterns in them, each on its own, so
-neither `b[idx_t'{1, 0}]` among the operands nor the member in
-`p[0+:width()][0].x` has a bound read
+bounds are checked for the calls in them, each on its own, and a variable with a
+pattern in an index is typed whole, so that `v[type(r)'{1, 2}]` with an unpacked
+`r` and `v['{1, 1}]` are errors there as where the statement runs. No bound is
+read for it, in the index either: a bound, and the size of a cast or the count
+of a replication in an index, that is not written in numbers is checked for its
+type alone. So neither `b[idx_t'{1, 0}]` among the operands nor the member in
+`p[0+:width()][0].x` has a bound read, and `v[v[W-2:0] + idx_t'{1, 0}]` is no
+error where `W > 1` guards it
 (`a_guarded_bound_beside_an_index_of_a_typed_pattern_is_not_read`).
 
 The concatenation is integral whatever its width, so a source with a pattern in
@@ -3509,7 +3514,10 @@ it is checked for that where the width is not known too: `{a[0+:W], b} =
 type(r)'{1, 2};` and the same with `+=` are errors where `r` is an unpacked
 array. The values of a pattern without a type are checked as single bits, and
 so are its keys, except that how many bits it gives and whether an index is past
-the last one are left to where the statement runs. A source without a pattern
+the last one are left to where the statement runs. The value of a type key is
+checked where the indices leave a bit for it at every width the concatenation
+can have: `{a[0+:W], b} = '{0: 1, 1: 0, 2: 1, logic: x};` may have no such bit,
+and reads no `x` where `W` is 2. A source without a pattern
 has only its calls checked in such a branch, as that of any assignment has.
 
 In a call that is not evaluated, as in
@@ -3542,6 +3550,13 @@ no error: it is reported as unsupported where the statement runs, and the
 and Icarus Verilog 13.0 gives a syntax error there (2027-01-02). A pattern
 without a type has none to take from a concatenation, and is an error at the
 pattern.
+
+Neither operand keeps the rest of the statement from being checked where it does
+not run: with `t'{a, b}` or `{>>{b}}` beside it, `v[q.size(1)]` is an error, and
+so is the call in an index inside the operand or on the right-hand side. The
+width is then not known, so the right-hand side is checked as it is for a width
+that a parameter gives
+(`an_unread_operand_of_a_concatenation_target_leaves_the_others_checked`).
 
 ### An assignment to a member of a struct in a constant function
 

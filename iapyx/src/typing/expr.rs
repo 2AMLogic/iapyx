@@ -249,6 +249,17 @@ pub(super) enum DeclaredSelection {
     FixedSlice,
 }
 
+/// Whether a bound is written in numbers and operators alone.
+fn numbers_alone(bound: &SyntaxNode) -> bool {
+    use SyntaxKind::*;
+    bound.descendants().all(|inner| {
+        matches!(
+            inner.kind(),
+            NUMBER | PAREN_EXPR | UNARY_EXPR | BINARY_EXPR | CONDITIONAL_EXPR
+        )
+    })
+}
+
 /// Whether `node` holds a call, which can write a variable of the frame
 /// that reads it: a call, a postfix member with arguments, or a bare pop.
 pub(super) fn contains_call(node: &SyntaxNode) -> bool {
@@ -2158,6 +2169,15 @@ impl Evaluator<'_> {
                             return Ok(Selected::Slice(low, high));
                         }
                         Some(ArrayDimension::Fixed(declared)) if !want => {
+                            let bounds = [left, right].map(|e| SyntaxElement::Node(e.clone()));
+                            if bounds.iter().any(|bound| self.leaves_unread(bound, want)) {
+                                for bound in &bounds {
+                                    self.check_unread_bound(bound)?;
+                                }
+                                // How many elements it has is part of the
+                                // type of a slice, which is then not known.
+                                return Err(Self::poison());
+                            }
                             return self.fixed_slice_type(
                                 array,
                                 *declared,
@@ -2214,6 +2234,25 @@ impl Evaluator<'_> {
             return Err(self.error(select.text_range(), no_bits(ty)));
         }
         let layout = PackedLayout::of(ty);
+        if self.unread_bounds && !want && exprs.len() == 2 {
+            for bound in &exprs {
+                self.check_unread_bound(&SyntaxElement::Node(bound.clone()))?;
+            }
+            let selected = match self.declared_selection(ty, select)? {
+                DeclaredSelection::One(selected)
+                | DeclaredSelection::Slice(selected)
+                | DeclaredSelection::Unsized(selected) => selected,
+                DeclaredSelection::FixedSlice => return Err(Self::poison()),
+            };
+            let selection = Selection {
+                lsb: None,
+                width: selected.bit_width().unwrap_or_default(),
+                sign: selected.sign().unwrap_or_default(),
+                two_state: ty.is_two_state(),
+                tag: None,
+            };
+            return Ok(Selected::Bits(selection, selected));
+        }
         // A select of a packed array counts elements of its first dimension
         // (IEEE 1800-2017 §7.4.6), whatever its element type.
         let packed_array = !layout.bits;
@@ -2395,14 +2434,7 @@ impl Evaluator<'_> {
     /// gives none, a parameter included, since the condition that guards a
     /// statement can test it, and neither does a call.
     fn written_number(&mut self, node: &SyntaxNode) -> Option<i128> {
-        use SyntaxKind::*;
-        let numbers_alone = node.descendants().all(|inner| {
-            matches!(
-                inner.kind(),
-                NUMBER | PAREN_EXPR | UNARY_EXPR | BINARY_EXPR | CONDITIONAL_EXPR
-            )
-        });
-        if !numbers_alone {
+        if !numbers_alone(node) {
             return None;
         }
         // What is wrong with the bound is reported where it is read.
@@ -2412,6 +2444,26 @@ impl Evaluator<'_> {
         match reader.range_bound(node) {
             Index::Known { number } => Some(number),
             _ => None,
+        }
+    }
+
+    /// Whether a bound, a size or a count is typed and not read, as
+    /// [`Self::unread_bounds`] says.
+    pub(super) fn leaves_unread(&self, bound: &SyntaxElement, want: bool) -> bool {
+        self.unread_bounds
+            && !want
+            && match bound {
+                SyntaxElement::Node(node) => !numbers_alone(node),
+                SyntaxElement::Token(token) => token.kind() != SyntaxKind::NUMBER,
+            }
+    }
+
+    /// Checks a bound that is not read for being of an integral type, with
+    /// the patterns in it. `Err` when it was reported.
+    pub(super) fn check_unread_bound(&mut self, bound: &SyntaxElement) -> Result<(), Evaluated> {
+        match self.index_element_for(bound, false) {
+            Ok(Index::Broken) => Err(Self::poison()),
+            _ => Ok(()),
         }
     }
 

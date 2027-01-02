@@ -9,7 +9,10 @@
 //! operand takes the most significant bits and each one after it the bits
 //! below, converted to its own type as an assignment to it converts them.
 
-use super::{report, whole_expression, Flow, Frame, Part, Ran, Target, REPEATED_BIT_SELECT};
+use super::{
+    has_pattern_or_tagged, report, whole_expression, Flow, Frame, Part, Ran, Target,
+    REPEATED_BIT_SELECT,
+};
 use crate::typing::{
     evaluator::{PatternOrigin, Unwrapped},
     expr::{names_method, selects_one_bit, value_selections, DeclaredSelection, Selected},
@@ -48,11 +51,11 @@ const NOT_A_VARIABLE: &str = "the assignment target shall be a variable";
 pub(crate) struct Operands {
     /// The variables it assigns, in source order.
     pub(crate) variables: Vec<ast::PathExpr>,
-    /// The first operand that is not read yet, a streaming concatenation
+    /// The operands that are not read yet, each a streaming concatenation
     /// or an assignment pattern after its type, with what it is reported
-    /// as. It is reported where the statement runs; the variables beside it
-    /// are checked wherever the statement stands.
-    pub(crate) unread: Option<(TextRange, &'static str)>,
+    /// as. The first is reported where the statement runs; the variables
+    /// beside it are checked wherever the statement stands.
+    pub(crate) unread: Vec<(SyntaxNode, &'static str)>,
 }
 
 /// The variables a concatenation on the left-hand side names, a
@@ -80,13 +83,9 @@ pub(crate) fn concat_target_operands(concat: &ast::Concat) -> Result<Operands, T
             }
             pending[start..].reverse();
         } else if inner.kind() == SyntaxKind::STREAM_CONCAT {
-            operands
-                .unread
-                .get_or_insert((operand.text_range(), STREAM_TARGET));
+            operands.unread.push((operand, STREAM_TARGET));
         } else if inner.kind() == SyntaxKind::TYPED_ASSIGN_PATTERN {
-            operands
-                .unread
-                .get_or_insert((operand.text_range(), PATTERN_OPERAND));
+            operands.unread.push((operand, PATTERN_OPERAND));
         } else {
             return Err(operand.text_range());
         }
@@ -124,23 +123,42 @@ pub(crate) fn concat_target_type(width: u32, two_state: bool) -> DataType {
 /// typed and not run.
 pub(super) enum TargetType {
     Sized(DataType),
-    /// A bound that is not read gives the width. The type is that of one
-    /// of its bits.
-    Unsized(DataType),
+    /// A bound that is not read gives the width, or an operand that is not
+    /// read yet has a part in it.
+    Unsized {
+        /// The type of one bit.
+        bit: DataType,
+        /// The bits it has whatever that width is.
+        at_least: u32,
+    },
 }
 
-/// The indices and the bounds written in a left-hand side, which hold the
-/// calls and the patterns to check where the statement may not run. The
-/// selects themselves are not typed, since that reads their bounds.
-pub(super) fn index_expressions(target: &SyntaxNode) -> Vec<SyntaxNode> {
-    let mut found = Vec::new();
+/// What the indices and the bounds in a left-hand side are checked by where
+/// the statement may not run.
+#[derive(Default)]
+pub(super) struct Indices {
+    /// The variables with a pattern in an index. What is selected gives the
+    /// index its type, so these are typed whole.
+    pub(super) patterned: Vec<SyntaxNode>,
+    /// The indices and the bounds of the others, which hold the calls to
+    /// check. Their selects are not typed.
+    pub(super) plain: Vec<SyntaxNode>,
+}
+
+/// The indices and the bounds written in a left-hand side.
+pub(super) fn index_expressions(target: &SyntaxNode) -> Indices {
+    let mut found = Indices::default();
     let mut pending = vec![target.clone()];
     while let Some(node) = pending.pop() {
-        if node.kind() == SyntaxKind::SELECT {
-            found.extend(node.children());
+        if node.kind() == SyntaxKind::TYPE_EXPR {
+            // The operand of a type reference is not evaluated.
+        } else if node.kind() == SyntaxKind::PATH_EXPR && has_pattern_or_tagged(&node) {
+            found.patterned.push(node);
+        } else if node.kind() == SyntaxKind::SELECT {
+            found.plain.extend(node.children());
         } else if ast::Call::cast(node.clone()).is_some() {
             // The size of the slices of a stream can call a function.
-            found.push(node);
+            found.plain.push(node);
         } else {
             let start = pending.len();
             pending.extend(node.children());
@@ -234,12 +252,28 @@ impl Evaluator<'_> {
         Ok((ty, sized))
     }
 
+    /// Types variables with a pattern in an index, in a statement that may
+    /// not run: each index in the type its select gives it, and no bound
+    /// read that a condition can guard.
+    pub(super) fn check_patterned_indices(&mut self, variables: &[SyntaxNode]) {
+        let enclosing = std::mem::replace(&mut self.unread_bounds, true);
+        for variable in variables {
+            self.type_of(variable);
+        }
+        self.unread_bounds = enclosing;
+    }
+
     /// Checks the source of an assignment to a concatenation whose width is
     /// not read. The target is integral at every width, so a source of
     /// another kind of type is an error here too. `bit` is the type of one
-    /// bit of the target.
-    pub(super) fn check_unsized_assignment(&mut self, value: &SyntaxNode, bit: &DataType) {
-        let origin = PatternOrigin::UnreadWidth;
+    /// bit of the target, which has `at_least` that many.
+    pub(super) fn check_unsized_assignment(
+        &mut self,
+        value: &SyntaxNode,
+        bit: &DataType,
+        at_least: u32,
+    ) {
+        let origin = PatternOrigin::UnreadWidth { at_least };
         self.query(|this| {
             if this
                 .assignment_pattern_in(value, Some(bit), false, origin)
@@ -319,8 +353,10 @@ impl Frame<'_> {
             Ok(operands) => operands,
             Err(range) => return report(evaluator, range, NO_VARIABLE),
         };
-        if let Some((range, construct)) = operands.unread {
-            evaluator.diags.unsupported(range, construct);
+        if let Some((operand, construct)) = operands.unread.first() {
+            evaluator
+                .diags
+                .unsupported(operand.text_range(), *construct);
             return Err(());
         }
         let operands = operands.variables;

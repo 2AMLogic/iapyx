@@ -41152,6 +41152,187 @@ fn a_concatenation_target_of_unread_width_checks_its_source() {
     }
 }
 
+/// A type key that no bit takes is not read (IEEE 1800-2017 §10.9.2), and
+/// where only a parameter gives the width of a concatenation that is
+/// assigned, whether one does may be known only where the statement runs.
+#[test]
+fn a_type_key_for_a_target_of_unread_width_is_read_where_a_bit_takes_it() {
+    let messages_of = |declared: &str, body: &str| {
+        let declarations = format!(
+            "localparam int W = {declared}; \
+             function automatic int width_of(input int n); if (n == 0) return 2; \
+             return width_of(n - 1); endfunction"
+        );
+        let locals = "int r[2]; logic [1:0] a; logic b;";
+        let body = format!("{locals} {body} return {{a, b}};");
+        let (value, diagnostics) = concat_target_call(&declarations, "int", &body);
+        let value = value.and_then(|value| value.to_i128());
+        assert_eq!(value.is_some(), diagnostics.is_empty(), "{body}");
+        (value, diagnostics.messages())
+    };
+    let call = "logic: a[0+:width_of(65)]";
+    for target in ["{a[0+:W], b}", "{b, a[0+:W]}", "{a[0+:2], b}"] {
+        let all = format!("{target} = '{{0: 1, 1: 0, 2: 1, {call}}};");
+        let (value, messages) = messages_of("2", &all);
+        assert_eq!(messages, [""; 0], "{all}");
+        assert_eq!(value, Some(if target.starts_with("{b") { 3 } else { 5 }));
+        // Bit 2 takes the key, and the call it makes does not end.
+        let omitted = format!("{target} = '{{0: 1, 1: 0, {call}}};");
+        let (_, messages) = messages_of("2", &omitted);
+        assert_eq!(messages.len(), 1, "{omitted}: {messages:?}");
+        assert!(messages[0].contains("64"), "{omitted}: {messages:?}");
+    }
+    for (pattern, read) in [
+        // The concatenation has two bits at least, and reaches to bit 2.
+        ("'{0: 1, logic: type(r)'{1, 2}}", true),
+        ("'{2: 1, 0: 1, logic: type(r)'{1, 2}}", true),
+        ("'{logic: type(r)'{1, 2}}", true),
+        ("'{0: 1, 1: 1, logic: type(r)'{1, 2}}", false),
+        ("'{0: 1, 1: 1, logic: type(r)'{1, 2}, default: 0}", false),
+    ] {
+        let body = format!("if (0) {{a[0+:W], b}} = {pattern};");
+        let (_, messages) = messages_of("1", &body);
+        assert_eq!(messages.len(), usize::from(read), "{body}: {messages:?}");
+    }
+}
+
+/// An index with a pattern in it is read in the type its select gives it
+/// where the statement may not run too (IEEE 1800-2017 §7.4.6, §7.8, §10.9,
+/// §11.5.1), and the bounds a condition guards are left unread in it.
+#[test]
+fn a_pattern_in_an_index_of_a_guarded_concatenation_target_has_its_type_checked() {
+    let declarations = "localparam int W = 1; typedef bit [1:0] idx_t; \
+         typedef struct packed { bit [1:0] x, y; } key_t; \
+         function automatic int width_of(input int n); if (n == 0) return 2; \
+         return width_of(n - 1); endfunction";
+    let locals = "int r[2]; logic [3:0] v, c; bit a; logic [3:0] m[4]; bit [3:0] aa[key_t]; \
+                  bit [3:0] w[*]; int q[$]; struct packed { bit [3:0] x, y; } [3:0] p;";
+    let messages_of = |body: &str| {
+        let (value, diagnostics) =
+            concat_target_call(declarations, "int", &format!("{locals} {body} return 42;"));
+        let value = value.and_then(|value| value.to_i128());
+        assert_eq!(value, diagnostics.is_empty().then_some(42), "{body}");
+        diagnostics.messages()
+    };
+    let untyped = "an assignment pattern has no type of its own";
+    let unpacked = "int $ [0:1]";
+    for (operand, expected) in [
+        ("v[type(r)'{1, 2}]", unpacked),
+        ("v[type(r)'{1, 2}+:2]", unpacked),
+        ("v[0+:type(r)'{1, 2}]", unpacked),
+        ("v[type(r)'{1, 2}:0]", unpacked),
+        ("m[type(r)'{1, 2}]", unpacked),
+        ("m[1][type(r)'{1, 2}]", unpacked),
+        ("p[0+:width_of(65)][type(r)'{1, 2}].x", unpacked),
+        ("aa[type(r)'{1, 2}]", unpacked),
+        ("w[type(r)'{1, 2}]", unpacked),
+        ("v[v[W-2:0] + type(r)'{1, 2}]", unpacked),
+        ("v['{1, 1}]", untyped),
+        ("m['{1, 1}]", untyped),
+        ("w['{1, 1}]", untyped),
+        ("v[v[W-2:0] + '{1, 1}]", untyped),
+        ("aa['{1, 2}]", untyped),
+        ("aa[key_t'{1, 2, 3}]", "has 3 values"),
+    ] {
+        for update in [" = 42", " = '{default: 1}", " += 1", "++"] {
+            let body = format!("if (0) {{{operand}, a}}{update};");
+            let messages = messages_of(&body);
+            assert_eq!(messages.len(), 1, "{body}: {messages:?}");
+            assert!(messages[0].contains(expected), "{body}: {messages:?}");
+        }
+    }
+    for operand in [
+        "v[idx_t'{1, 0}]",
+        "v[idx_t'{1, 0}+:W-1]",
+        "m[idx_t'{1, 0}][W-2:0]",
+        "aa[key_t'{1, 2}]",
+        "aa[key_t'{x: 1, default: W}][W-2:0]",
+        "w[idx_t'{1, 0}]",
+        "v[v[W-2:0] + idx_t'{1, 0}]",
+        "v[v[0+:width_of(65)] + idx_t'{1, 0}]",
+        "v[m[v[W-2:0]][0+:W-1] + idx_t'{1, 0}]",
+        "v[(W-1)'(c) + idx_t'{1, 0}]",
+        "v[{(W-2){1'b1}} + idx_t'{1, 0}]",
+        "v[idx_t'{(W-2){1'b1}}]",
+        "v[idx_t'{c[W-2:0], 0}]",
+        "p[width_of(65)+:2][idx_t'{1, 0}].x",
+        "p[0+:width_of(65)][idx_t'{1, 0}].x[W-2:0]",
+    ] {
+        for update in [" = 42", " = '{default: 1}", " += 1", "++"] {
+            let body = format!("if (W > 1) {{{operand}, a}}{update};");
+            assert_eq!(messages_of(&body), [""; 0], "{body}");
+        }
+    }
+}
+
+/// An operand that is not read yet, a stream or a pattern after its type,
+/// does not keep the other indices and the source from being checked where
+/// the statement may not run.
+#[test]
+fn an_unread_operand_of_a_concatenation_target_leaves_the_others_checked() {
+    let declarations = "localparam int W = 1; typedef logic [1:0][3:0] t; \
+                        typedef bit [1:0] idx_t;";
+    let locals = "logic [3:0] a, b, c; int q[$]; int r[2];";
+    let messages_of = |body: &str| {
+        let (value, diagnostics) =
+            concat_target_call(declarations, "int", &format!("{locals} {body} return 42;"));
+        let value = value.and_then(|value| value.to_i128());
+        assert_eq!(value, diagnostics.is_empty().then_some(42), "{body}");
+        diagnostics.messages()
+    };
+    let arguments = "the `size` method of a dynamic array or a queue takes no arguments, not 1";
+    for unread in ["t'{a, b}", "{>>{b}}"] {
+        for (target, update) in [
+            ("{a[q.size(1)], @}", "= 0"),
+            ("{@, a[q.size(1)]}", "= 0"),
+            ("{a[q.size(1)], @}", "= '{default: 0}"),
+            ("{a[q.size(1)], @}", "+= 1"),
+            ("{a[q.size(1)], @}", "++"),
+            ("{c, @}", "= q.size(1)"),
+            ("{c, @}", "= '{default: q.size(1)}"),
+            ("{c, @}", "+= q.size(1)"),
+        ] {
+            let target = target.replace('@', unread);
+            let body = format!("if (0) {target} {update};");
+            assert_eq!(messages_of(&body), [arguments], "{body}");
+        }
+        for (update, expected) in [
+            ("= type(r)'{1, 2}", "has an integral type"),
+            ("+= type(r)'{1, 2}", "needs integral or real operands"),
+        ] {
+            let body = format!("if (0) {{c, {unread}}} {update};");
+            let messages = messages_of(&body);
+            assert_eq!(messages.len(), 1, "{body}: {messages:?}");
+            assert!(messages[0].contains(expected), "{body}: {messages:?}");
+        }
+        for update in ["= 0", "= '{default: 1}", "= a[W-2:0]", "+= 1", "++"] {
+            let body = format!("if (W > 1) {{c[idx_t'{{1, 0}}], a[W-2:0], {unread}}} {update};");
+            assert_eq!(messages_of(&body), [""; 0], "{body}");
+        }
+    }
+    // The indices in the operand itself are checked too.
+    for operand in ["t'{a[q.size(1)], b}", "{>>{a[q.size(1)]}}"] {
+        for update in ["= 0", "= '{default: 0}", "+= 1", "++"] {
+            let body = format!("if (0) {{c, {operand}}} {update};");
+            assert_eq!(messages_of(&body), [arguments], "{body}");
+        }
+    }
+    // A call that is not evaluated types the body as well.
+    for statement in [
+        "{a[q.size(1)], t'{a, b}} = 0;",
+        "{c, t'{a[q.size(1)], b}} = 0;",
+        "{c, {>>{b}}} = q.size(1);",
+    ] {
+        let source = format!(
+            "module m; {declarations} function automatic int f(); {locals} {statement} \
+             return 42; endfunction endmodule"
+        );
+        let (scope, mut diagnostics) = module_reporting_sv(&source);
+        eval_sv_diags(&scope, "0 && f()", &mut diagnostics);
+        assert_eq!(diagnostics.messages(), [arguments], "{statement}");
+    }
+}
+
 /// An operator and a step read an operand that names no element as an
 /// expression reads it: an unknown key of an associative array reads the
 /// `default` an assignment pattern gave the array (IEEE 1800-2017 §7.8,

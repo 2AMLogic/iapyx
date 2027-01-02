@@ -698,8 +698,10 @@ pub(super) enum PatternOrigin {
     Parameter,
     /// The source of a vector whose width is not read, where the statement
     /// may not run. The target is the type of one bit, and how many bits
-    /// the pattern shall give is not checked.
-    UnreadWidth,
+    /// the pattern shall give is not checked. It is at least `at_least`.
+    UnreadWidth {
+        at_least: u32,
+    },
 }
 
 impl PatternOrigin {
@@ -803,6 +805,11 @@ pub struct Evaluator<'a> {
     /// gives it: it lowers that branch knowing it cannot run, so what the
     /// branch selects is never read.
     pub(crate) untaken: Option<TextRange>,
+    /// Set while the target of an assignment that may not run is typed: a
+    /// condition can guard the bounds of its part selects, and the sizes
+    /// and counts written in its indices, so one that is not written in
+    /// numbers alone is typed and not read.
+    pub(super) unread_bounds: bool,
     /// Set only while an index or a slice bound of a queue is read: what
     /// `$` stands for there, the index of the last element the queue holds,
     /// -1 for an empty one (IEEE 1800-2017 §7.10.1), and `None` inside
@@ -883,6 +890,7 @@ impl<'a> Evaluator<'a> {
             skipped_call_probe: None,
             in_type_reference: false,
             untaken: None,
+            unread_bounds: false,
             queue_last: None,
             queue_constant: false,
             initializer_calls: None,
@@ -1301,6 +1309,7 @@ impl<'a> Evaluator<'a> {
             in_type_reference: false,
             // A body is read as it stands, wherever a call of it is written.
             untaken: None,
+            unread_bounds: false,
             queue_last: None,
             queue_constant: false,
             initializer_calls: self.initializer_calls,
@@ -1345,6 +1354,7 @@ impl<'a> Evaluator<'a> {
         let in_elaboration_constant = self.in_elaboration_constant;
         let in_type_reference = self.in_type_reference;
         let pattern_origin = self.pattern_origin;
+        let unread_bounds = self.unread_bounds;
         let mut inner = self.in_scope(scope);
         inner.constant_scope = constant_scope;
         inner.shared_reads = shared_reads;
@@ -1361,6 +1371,7 @@ impl<'a> Evaluator<'a> {
         inner.in_elaboration_constant = in_elaboration_constant;
         inner.in_type_reference = in_type_reference;
         inner.pattern_origin = pattern_origin;
+        inner.unread_bounds = unread_bounds;
         body(&mut inner)
     }
 
