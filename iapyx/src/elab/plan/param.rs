@@ -11,7 +11,9 @@ use super::hierarchy::const_fn;
 use super::hierarchy::MAX_ELEMENTS;
 use super::value::Value;
 use crate::design::{Code, Diagnostic, Dim, Element, Loc, Section};
-use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, RealType};
+use crate::typing::data_type::{
+    ArrayDimension, DataType, ElementType, Range, RealType, VectorType,
+};
 use crate::typing::{signing_only, writes_type, Evaluator};
 
 /// The scope a parameter's type and value are read in. A constant
@@ -288,13 +290,10 @@ pub(crate) enum ResolvedType {
     /// The parameter is a type parameter: its value is a data type.
     Type,
     Integral {
+        /// Cache the width so converting each array element need not walk
+        /// the packed dimensions again.
         width: u32,
-        sign: Sign,
-        /// The packed ranges as declared, outermost first; none for a
-        /// type written without one.
-        dims: Vec<(i128, i128)>,
-        two_state: bool,
-        element: Element,
+        vector: VectorType,
     },
     /// An unpacked array: one dimension, and the type of its elements, which
     /// is an array again for the dimensions written after this one.
@@ -339,29 +338,22 @@ impl ResolvedType {
 
     /// The parameter type a written data type makes: an integral type with
     /// its range, a real, a string or an unpacked array of these.
-    fn of_data_type(cx: &mut impl Expressions, node: &SyntaxNode, ty: &DataType) -> Self {
+    fn of_data_type(cx: &mut impl Expressions, node: &SyntaxNode, ty: DataType) -> Self {
         let what = match ty {
             DataType::Vector(vector) => {
                 return Self::Integral {
                     width: vector.width(),
-                    sign: vector.sign,
-                    dims: vector
-                        .dims
-                        .iter()
-                        .map(|range| (range.left, range.right))
-                        .collect(),
-                    two_state: vector.element.is_two_state(),
-                    element: design_element(vector.element),
+                    vector,
                 };
             }
-            DataType::Real(real) => return Self::Real(real_element(*real)),
+            DataType::Real(real) => return Self::Real(real_element(real)),
             DataType::String => return Self::String,
             DataType::Error => return Self::Error,
             // An unpacked array type a typedef names (IEEE 1800-2017 §6.18,
             // §6.20.2): an array parameter of its dimensions, the first
             // first, as one written with them after its name is.
             DataType::Array(array) => {
-                let mut ty = Self::of_data_type(cx, node, &array.element);
+                let mut ty = Self::of_data_type(cx, node, *array.element);
                 if matches!(ty, Self::Error) {
                     return Self::Error;
                 }
@@ -724,7 +716,7 @@ fn resolve_written(
         }
     };
     ty.map_or(ResolvedType::Error, |ty| {
-        ResolvedType::of_data_type(cx, node, &ty)
+        ResolvedType::of_data_type(cx, node, ty)
     })
 }
 
@@ -787,11 +779,10 @@ pub(crate) fn resolve_param_type(
             // when a signing is written.
             let mut ty = match element.as_ref() {
                 ParamType::Inferred => {
-                    let logic = DataType::vector(1, Sign::Unsigned);
-                    ResolvedType::of_data_type(cx, node, &logic)
+                    ResolvedType::of_data_type(cx, node, DataType::vector(1, Sign::Unsigned))
                 }
                 ParamType::Signing(sign) => {
-                    ResolvedType::of_data_type(cx, node, &DataType::vector(1, *sign))
+                    ResolvedType::of_data_type(cx, node, DataType::vector(1, *sign))
                 }
                 element => resolve_param_type(cx, element, node),
             };
@@ -879,10 +870,13 @@ fn evaluate_value(
     let form = inner.kind();
     match ty {
         // Still check the initializer. Where the declaration would give a
-        // tagged expression its type (§10.8, §11.9), preserve the failed
-        // target so it cannot be mistaken for an absent one.
+        // tagged expression or an assignment pattern its type (§10.8, §11.9,
+        // §10.9), preserve the failed target so it cannot be mistaken for an
+        // absent one: the type has reported why it failed, and a pattern read
+        // with no type would be reported as standing where nothing gives it
+        // one.
         ResolvedType::Error => {
-            if Evaluator::reaches_tagged(node) {
+            if Evaluator::reaches_tagged(node) || Evaluator::reaches_assignment_pattern(node) {
                 cx.expression(node, Some(&DataType::Error));
             } else {
                 cx.expression_in_width(node, None);
@@ -915,9 +909,12 @@ fn evaluate_value(
                 }
             }
         },
-        _ if form == ASSIGN_PATTERN => {
+        _ if Evaluator::reaches_assignment_pattern(node) => {
             // A pattern takes its shape from the declaration, including for
-            // an instance override read in the parent's scope (§10.9).
+            // an instance override read in the parent's scope (§10.9): at
+            // the top of the value, and in a branch of a conditional or a
+            // corner of a `min:typ:max` there, which the declaration
+            // reaches as it reaches the value (§10.8).
             let target = const_fn::declared_parameter_type(ty);
             plain(cx.expression(node, target.as_ref()).value)
         }
@@ -1105,12 +1102,14 @@ pub(crate) fn convert(
                 "incompatible unpacked array dimensions: expected an array, found",
             ),
         },
-        ResolvedType::Integral {
-            width,
-            sign,
-            two_state,
-            ..
-        } => to_integer(cx, value, *width, *sign, *two_state, node),
+        ResolvedType::Integral { width, vector } => to_integer(
+            cx,
+            value,
+            *width,
+            vector.sign,
+            vector.element.is_two_state(),
+            node,
+        ),
         ResolvedType::Real(element) => match value.real_of(*element) {
             Some(real) => Value::Real(real),
             None => mismatch(cx, value, node, "a real parameter given"),
