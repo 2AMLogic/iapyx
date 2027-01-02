@@ -10653,6 +10653,7 @@ fn empty_braces_that_no_unpacked_array_takes_are_one_error_at_the_braces() {
         function("return $bits(@{});"),
         // A packed vector, and an operand of a concatenation that has one.
         "  logic [7:0] z = @{};\n".to_owned(),
+        "  logic [7:0] x;\n  var type(x) z = @{};\n".to_owned(),
         function("return {1'b1, @{}};"),
         // A slice in one operand must not silence another operand.
         "  int a[2];\n  int z = {$bits(a[0:1]), @{}};\n".to_owned(),
@@ -10712,6 +10713,10 @@ fn empty_braces_that_no_unpacked_array_takes_are_one_error_at_the_braces() {
         (
             "  int a[2] = {};\n",
             format!("top.sv:2:14: {not_elaborated}"),
+        ),
+        (
+            "  int a[2];\n  var type(a) z = {};\n",
+            format!("top.sv:3:19: {not_elaborated}"),
         ),
         (
             "  int a[2];\n  initial a = {};\n",
@@ -10783,6 +10788,7 @@ fn empty_braces_beside_a_hierarchical_operand_are_reported_once() {
         ("{u.x, {}}", 25),
         ("{{}, u.x}", 20),
         ("{u.x, {}} + 1", 25),
+        ("int'(u.x) + {u.x, {}}", 37),
         ("f({u.x, {}})", 27),
         ("u.x[{}]", 23),
         ("{$bits(u.a[0:1]), {}}", 37),
@@ -10801,6 +10807,19 @@ fn empty_braces_beside_a_hierarchical_operand_are_reported_once() {
         read("{u.missing, 1'b0}").render(),
         "top.sv:4:22: error: the module `leaf` declares no `missing`\n"
     );
+    // Once both names resolve, report the unsupported array cast once
+    // and still check the empty operand on the other side of the sum.
+    let found = read("int'(u.a) + {u.x, {}}");
+    let [cast, braces] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render());
+    };
+    let sources = found.design.sources();
+    assert_eq!(cast.section, Some(Section::Typing));
+    assert_eq!(cast.code, Code::Unsupported);
+    assert_eq!(sources.text(cast.loc.unwrap()), Some("int'(u.a)"));
+    assert_eq!(braces.message, EMPTY_BRACES);
+    assert_eq!(sources.text(braces.loc.unwrap()), Some("{}"));
+
     // The first query sees only the second pair. Rechecking must add
     // the first without reporting the second again.
     let both = read("{u.x, {}} + $bits({})");
