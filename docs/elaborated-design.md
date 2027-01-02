@@ -283,6 +283,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   §19.2). One written inside is an error at the directive, and the type
   in force before it stays in force.
 
+  A legal `` `resetall `` restores `wire` and clears the active
+  `` `timescale ``. Inside a SystemVerilog design element (IEEE 1800 §22.3)
+  or a Verilog-2005 module or primitive definition (IEEE 1364-2005 §19.6),
+  elaboration reports the reset once and keeps both settings.
+
   An input expression can declare a net for a bare name or an operand of
   an operator, concatenation, replication, call or select index. For
   example, `leaf u(.p(~x));` declares `x` and `leaf v(.p(w[i]));` can

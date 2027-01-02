@@ -726,6 +726,88 @@ fn a_default_nettype_inside_a_module_is_reported_where_it_is_written() {
 }
 
 #[test]
+fn a_misplaced_resetall_is_reported_once_and_keeps_none_in_effect() {
+    let sources = Sources::new("resetall-placement");
+    sources
+        .write(
+            "top.sv",
+            concat!(
+                "`default_nettype none\n",
+                "module top;\n",
+                "`include \"reset.svh\"\n",
+                "  assign x = 1;\n",
+                "endmodule\n",
+                "`include \"reset.svh\"\n",
+                "module later; assign y = 1; endmodule\n",
+            ),
+        )
+        .write("reset.svh", "  `resetall\n");
+    for args in [&["top.sv"][..], &["--verilog", "top.sv"]] {
+        let run = sources.iapyx(args);
+        assert_eq!(run.status, REJECTED, "{}", run.stderr);
+        assert_eq!(
+            run.lines(),
+            [
+                "reset.svh:1:3: error: `resetall` is not allowed inside the module `top`",
+                "top.sv:4:10: error: `x` is not declared, and `default_nettype none` forbids an implicit net",
+            ],
+            "{}",
+            run.stderr
+        );
+    }
+    let parsed = sources.iapyx(&["--stop-after", "parsing", "top.sv"]);
+    assert_eq!(parsed.status, REJECTED);
+    assert_eq!(
+        parsed.lines(),
+        ["reset.svh:1:3: error: `resetall` is not allowed inside a design element"]
+    );
+}
+
+#[test]
+fn resetall_placement_uses_the_declarations_in_each_expansion() {
+    let sources = Sources::new("resetall-macro");
+    sources.write(
+        "top.sv",
+        concat!(
+            "`define CLEAR `resetall\n",
+            "`default_nettype none\n",
+            "module top; endmodule\n",
+            "`CLEAR\n",
+            ": top\n",
+            "`CLEAR\n",
+            "module later; assign x = 1; endmodule\n",
+        ),
+    );
+    let run = sources.iapyx(&["top.sv"]);
+    assert_eq!(run.status, REJECTED);
+    assert_eq!(
+        run.lines(),
+        [
+            "top.sv:1:15: error: `resetall` is not allowed inside the module `top`",
+            "top.sv:4:1: note: in this expansion of macro `CLEAR`",
+            "top.sv:1:9: note: macro `CLEAR` defined here",
+        ]
+    );
+}
+
+/// A keyword count would mistake this Verilog net for a second element.
+#[test]
+fn a_net_named_interface_does_not_block_a_verilog_resetall() {
+    let sources = Sources::new("resetall-verilog");
+    sources.write(
+        "top.v",
+        concat!(
+            "`default_nettype none\n",
+            "module a; wire interface; endmodule\n",
+            "`resetall\n",
+            "module top; assign x = 1; endmodule\n",
+        ),
+    );
+    let run = sources.iapyx(&["--verilog", "top.v"]);
+    assert_eq!((run.status, run.stderr.as_str()), (ACCEPTED, ""));
+}
+
+#[test]
 fn default_nettype_errors_in_separate_expansions_are_distinct() {
     let sources = Sources::new("default-nettype-expansions");
     // Preprocessing sees a valid `wire` in the second expansion. Only

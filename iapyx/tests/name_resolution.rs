@@ -18015,6 +18015,103 @@ fn default_nettype_in_verilog_2005_is_kept_outside_module_definitions() {
     }
 }
 
+/// IEEE 1800-2017 §22.3, §3.2. The declaration includes its attributes
+/// and closing label. A nested checker holds its own directive.
+#[test]
+fn resetall_inside_a_design_element_is_reported_at_the_directive() {
+    for (before, after, element) in [
+        ("module m;", "endmodule", "module `m`"),
+        ("macromodule m;", "endmodule", "module `m`"),
+        ("interface i;", "endinterface", "interface `i`"),
+        ("program p;", "endprogram", "program `p`"),
+        ("package pk;", "endpackage", "package `pk`"),
+        (
+            "module m; checker c;",
+            "endchecker endmodule",
+            "checker `c`",
+        ),
+        (
+            "primitive inv(output o, input i);",
+            "table 0 : 1; 1 : 0; endtable endprimitive",
+            "primitive `inv`",
+        ),
+        (
+            "config cfg;",
+            "design top; endconfig module top; endmodule",
+            "configuration `cfg`",
+        ),
+        ("(* keep *)", "module m; endmodule", "module `m`"),
+        ("module m; endmodule", ": m", "module `m`"),
+    ] {
+        let program = format!("{before}\n  `resetall\n{after}\n");
+        assert_eq!(
+            rendered(&resolve(&program)),
+            [format!(
+                "t.sv:2:3: error: `resetall` is not allowed inside the {element}"
+            )],
+            "{program}"
+        );
+    }
+}
+
+/// A rejected reset leaves the compilation unit's default in force until
+/// a legal reset, including across files (§6.10, §22.3, §22.8).
+#[test]
+fn only_a_resetall_outside_a_design_element_restores_wire() {
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("strict.sv", "`default_nettype none\n"),
+        SourceFile::systemverilog("a.sv", "module a;\n`resetall\nassign x = 1; endmodule\n"),
+        SourceFile::systemverilog("b.sv", "module b; assign y = 1; endmodule : b `resetall\n"),
+        SourceFile::systemverilog("c.sv", "module c; assign z = 1; endmodule\n"),
+    ]);
+    reports(
+        &design,
+        &[
+            "a.sv:2:1: error: `resetall` is not allowed inside the module `a`",
+            "a.sv:3:8: error: `x` is not declared, and `default_nettype none` forbids an implicit net",
+            "b.sv:1:18: error: `y` is not declared, and `default_nettype none` forbids an implicit net",
+        ],
+    );
+    assert!(!design.symbols_of(body(&design, "a")).contains_key("x"));
+    assert!(!design.symbols_of(body(&design, "b")).contains_key("y"));
+    let z = design.symbols_of(body(&design, "c"))["z"];
+    assert_eq!(design.symbol(z).net_type, Some(NetType::Wire));
+}
+
+/// IEEE 1364-2005 §19.6 excludes both module and UDP definitions. A
+/// configuration is neither of them.
+#[test]
+fn resetall_in_verilog_2005_is_kept_outside_modules_and_primitives() {
+    for (before, after, element) in [
+        ("module m;", "endmodule", Some("module `m`")),
+        (
+            "primitive inv(o, i); output o; input i;",
+            "table 0 : 1; 1 : 0; endtable endprimitive",
+            Some("primitive `inv`"),
+        ),
+        ("config cfg;", "design top; endconfig", None),
+    ] {
+        let text = format!(
+            "`default_nettype tri\n{before}\n`resetall\n{after}\nmodule top; assign x = 1; endmodule\n"
+        );
+        let design = Design::resolve(vec![SourceFile::verilog2005("t.v", &text)]);
+        let expected = if let Some(element) = element {
+            assert_eq!(
+                rendered(&design),
+                [format!(
+                    "t.v:3:1: error: `resetall` is not allowed inside the {element}"
+                )]
+            );
+            NetType::Tri
+        } else {
+            clean(&design);
+            NetType::Wire
+        };
+        let x = design.symbols_of(body(&design, "top"))["x"];
+        assert_eq!(design.symbol(x).net_type, Some(expected), "{text}");
+    }
+}
+
 /// A checker instance in procedural code declares no implicit net for the
 /// names of its connections (§6.10, §17.3), with a `begin` around it or
 /// not; a static one does.

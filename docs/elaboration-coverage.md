@@ -470,6 +470,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_default_nettype_inside_a_module_is_reported_and_changes_nothing`
 - `tests/elaboration.rs::a_default_nettype_inside_an_element_without_a_name_is_reported`
 - `tests/elaboration.rs::a_default_nettype_inside_a_primitive_is_reported_in_systemverilog_alone`
+- `tests/elaboration.rs::a_misplaced_resetall_preserves_the_net_type_and_time_scale`
 - `tests/elaboration.rs::the_plan_and_connection_use_the_directives_of_their_compilation_unit`
 - `tests/elaboration.rs::an_operand_of_a_connection_or_of_a_driven_concatenation_declares_an_implicit_net`
 - `tests/elaboration.rs::every_use_of_an_implicit_net_names_the_one_net_of_the_default_type`
@@ -1611,6 +1612,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::timeunit_and_timeprecision_override_the_directive`
 - `tests/elaboration.rs::a_timeunit_declaration_reads_an_underscore_in_its_number`
 - `tests/elaboration.rs::combined_time_declarations_and_resetall_restore_the_right_defaults`
+- `tests/elaboration.rs::a_misplaced_resetall_preserves_the_net_type_and_time_scale`
 - `tests/typing_sv.rs::a_flat_scope_and_elaboration_read_one_scale_of_time`
 - `tests/typing_differential.rs::a_timeunit_after_a_timeprecision_keeps_the_precision_like_the_references`
 - `tests/elaboration_differential.rs::the_references_part_on_a_timeunit_declaration`

@@ -22,11 +22,9 @@ pub(crate) struct NetTypeHistory {
 
 impl NetTypeHistory {
     /// Pass the previous file of the same compilation unit, if any.
-    /// A directive that is reported leaves the preceding default in effect:
-    /// one whose operand is missing or no default net type, and one written
-    /// inside a design element, where `` `default_nettype `` cannot be used
-    /// (IEEE 1800-2017 §22.8; IEEE 1364-2005 §19.2). A directive with both
-    /// faults is reported for its operand, as the preprocessor reports it.
+    /// A malformed or misplaced directive leaves the preceding default in
+    /// effect. Check the operand first so a directive with both faults is
+    /// reported once, as the preprocessor reports it.
     pub(crate) fn read(
         root: &SyntaxNode,
         previous: Option<&Self>,
@@ -43,27 +41,25 @@ impl NetTypeHistory {
             let text = strip_comments(token.text());
             let at = token.text_range().start;
             let mut words = text.split_whitespace();
-            let net = match (words.next(), words.next()) {
-                (Some("`resetall"), _) => Some(NetType::Wire),
-                (Some("`default_nettype"), operand) => {
-                    let read = default_net_type(operand).and_then(|net| {
-                        match design_element_at(root, at) {
-                            Some(element) => {
-                                Err(format!("`default_nettype` is not allowed inside {element}"))
-                            }
-                            None => Ok(net),
-                        }
-                    });
-                    match read {
-                        Ok(net) => net,
-                        Err(message) => {
-                            report(&token, message);
-                            continue;
-                        }
+            let directive = words.next().unwrap_or_default();
+            let net = match directive {
+                "`resetall" => Some(NetType::Wire),
+                "`default_nettype" => match default_net_type(words.next()) {
+                    Ok(net) => net,
+                    Err(message) => {
+                        report(&token, message);
+                        continue;
                     }
-                }
+                },
                 _ => continue,
             };
+            if let Some(element) = design_element_at(root, at, directive) {
+                report(
+                    &token,
+                    format!("{directive}` is not allowed inside {element}"),
+                );
+                continue;
+            }
             changes.push((at.as_u32(), net));
         }
         Self { changes }
@@ -96,30 +92,32 @@ fn default_net_type(operand: Option<&str>) -> Result<Option<NetType>, String> {
     Ok(Some(net))
 }
 
-/// The innermost design element that holds the source at `offset`, as a
-/// diagnostic names it: "the module `top`". `` `default_nettype `` "can be
-/// used only outside of design elements" (IEEE 1800-2017 §22.8), which are
-/// the module, the program, the interface, the checker, the package, the
-/// primitive and the configuration (§3.2). IEEE 1364-2005 §19.2 keeps it
-/// "outside of module definitions" and names nothing else, so in a
-/// Verilog-2005 file a primitive and a configuration do not count.
+/// The innermost declaration that forbids this directive at `offset`.
+/// IEEE 1800-2017 §22.3 and §22.8 keep both directives outside all design
+/// elements (§3.2). IEEE 1364-2005 excludes module definitions for
+/// `` `default_nettype `` (§19.2) and module and UDP definitions for
+/// `` `resetall `` (§19.6).
 ///
 /// A node holds no trivia before its first token or after its last, so a
 /// directive before the keyword of an element, or after the keyword and the
 /// label that close it, is outside the element.
-fn design_element_at(root: &SyntaxNode, offset: TextSize) -> Option<String> {
-    let modules_alone = root.language() == Language::Verilog2005;
+pub(crate) fn design_element_at(
+    root: &SyntaxNode,
+    offset: TextSize,
+    directive: &str,
+) -> Option<String> {
+    let verilog = root.language() == Language::Verilog2005;
     let mut found = None;
     let mut node = root.clone();
     while let Some(child) = node.child_at(offset) {
         let what = match child.kind() {
             MODULE_DECL => Some("module"),
-            _ if modules_alone => None,
+            UDP_DECL if !verilog || directive == "`resetall" => Some("primitive"),
+            _ if verilog => None,
             INTERFACE_DECL => Some("interface"),
             PROGRAM_DECL => Some("program"),
             PACKAGE_DECL => Some("package"),
             CHECKER_DECL => Some("checker"),
-            UDP_DECL => Some("primitive"),
             CONFIG_DECL => Some("configuration"),
             _ => None,
         };

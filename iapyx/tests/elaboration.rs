@@ -2284,6 +2284,48 @@ fn a_default_nettype_inside_a_primitive_is_reported_in_systemverilog_alone() {
     );
 }
 
+/// A misplaced reset cannot change either default (IEEE 1800-2017 §22.3,
+/// IEEE 1364-2005 §19.6), even in a module declared after it.
+#[test]
+fn a_misplaced_resetall_preserves_the_net_type_and_time_scale() {
+    let text = concat!(
+        "`timescale 10ns/1ps\n",
+        "`default_nettype tri\n",
+        "module a;\n",
+        "  `resetall\n",
+        "  assign x = 1;\n",
+        "endmodule\n",
+        "module b; assign y = 1; endmodule\n",
+        "`resetall\n",
+        "module c; assign z = 1; endmodule\n",
+    );
+    for (found, file) in [(plain(text), "top.v"), (systemverilog(text), "top.sv")] {
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "{file}:4:3: `resetall` is not allowed inside the module `a`"
+            )]
+        );
+        for (module, path, net, scale) in [
+            ("a", "a.x", NetType::Tri, Some("10ns/1ps")),
+            ("b", "b.y", NetType::Tri, Some("10ns/1ps")),
+            ("c", "c.z", NetType::Wire, None),
+        ] {
+            assert_eq!(
+                found.design.object(object(&found, path)).kind,
+                ObjKind::Net(net),
+                "{file}: {path}"
+            );
+            let actual = found.design.instance(instance(&found, module)).time_scale;
+            assert_eq!(
+                actual.map(|s| s.to_string()).as_deref(),
+                scale,
+                "{file}: {module}"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_plan_and_connection_use_the_directives_of_their_compilation_unit() {
     let leaf = "`default_nettype none\nmodule leaf(input wire p); endmodule";
