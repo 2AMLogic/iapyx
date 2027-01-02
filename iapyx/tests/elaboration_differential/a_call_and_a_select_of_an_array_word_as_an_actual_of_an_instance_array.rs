@@ -510,7 +510,7 @@ fn an_actual_of_an_instance_array_the_references_refuse_is_refused_as_elaboratio
             reported(
                 "buf gw[1:0] (y, words);\n",
                 "words);",
-                no_dimension("gate", "buf", "words", "[1:0]").to_owned(),
+                no_dimension("gate", "buf", "words", "[1:0]"),
             ),
             Err("Array words needs an array index here"),
             Err("Illegal assignment: types are not assignment compatible"),
@@ -521,7 +521,7 @@ fn an_actual_of_an_instance_array_the_references_refuse_is_refused_as_elaboratio
             reported(
                 "buf gp[1:0] (y, m[1]);\n",
                 "m[1]);",
-                no_dimension("gate", "buf", "m[1]", "[1:0]").to_owned(),
+                no_dimension("gate", "buf", "m[1]", "[1:0]"),
             ),
             Err("needs 2 indices, but got only 1"),
             Err("unpacked aggregate and integral type"),

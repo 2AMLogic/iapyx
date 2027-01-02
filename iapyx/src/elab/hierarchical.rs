@@ -295,6 +295,8 @@ pub(super) enum Check {
     },
     /// An edge is detected on an integral expression.
     Edge { edge: Edge, expr: ExprId, loc: Loc },
+    /// A gate or primitive terminal cannot take an unpacked array.
+    Terminal { instance: InstanceId, index: usize },
     /// A weight of a `randcase` is an integral expression.
     Weight { expr: ExprId, loc: Loc },
     /// An event trigger, or an event of a `wait_order`, names a named event.
@@ -2249,6 +2251,7 @@ impl Elaborator<'_> {
                     self.check_edge_type(edge, loc, &ty);
                 }
             }
+            Check::Terminal { instance, index } => self.check_terminal(instance, index, None),
             Check::Weight { expr, loc } => {
                 if let Some(ty) = self.stored_type(expr) {
                     self.check_weight_type(loc, &ty);

@@ -1452,7 +1452,7 @@ impl Elaborator<'_> {
                         site.expect("gate instance"),
                         &scope.name,
                         kind,
-                        scope.element.clone(),
+                        scope.element.as_ref(),
                     );
                 }
                 return;
@@ -1487,7 +1487,7 @@ impl Elaborator<'_> {
                         def,
                         node,
                         instantiation,
-                        scope.element.clone(),
+                        scope.element.is_some(),
                     ),
                     _ => (Vec::new(), None),
                 };
@@ -1509,7 +1509,11 @@ impl Elaborator<'_> {
                     time_scale: None,
                     loc,
                 });
-                if parent.is_none() {
+                if let Some(parent) = parent {
+                    if self.design().def(def).kind == DefKind::Udp {
+                        self.bind_terminals(parent, instance, scope.element.as_ref());
+                    }
+                } else {
                     self.builder.add_root(instance);
                 }
                 let Some(module) = module else { return };

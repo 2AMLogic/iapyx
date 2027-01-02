@@ -5061,6 +5061,13 @@ fn udp_arrays_leave_only_the_offending_terminal_unconnected() {
             Output,
         ),
         ("y, w", "w", Connection, "no unpacked dimension", Input),
+        (
+            "y, top.w",
+            "top.w",
+            Unsupported,
+            "a hierarchical name",
+            Input,
+        ),
     ] {
         let found = plain(&format!(
             "{PRIMITIVE_UD}module top; wire [1:0] y, b; wire [2:0] a; reg k;\n\
@@ -7347,6 +7354,78 @@ fn an_unpacked_array_as_a_terminal_of_a_gate_or_a_primitive_is_an_error() {
                 "{file}"
             );
         }
+    }
+}
+
+#[test]
+fn hierarchical_array_terminals_are_checked_after_resolution() {
+    let text = format!(
+        "{PRIMITIVE_UD}module top;
+  wire a, b, c, d, e, f, i;
+  wire [3:0] words [1:0];
+  buf h1(a, su.words);
+  buf h2(su.words, i);
+  ud u(b, su.words);
+  buf h3(c, top.words);
+  buf h4(d, g.words);
+  buf h5(e, su.words[0]);
+  buf h6(f, su.m[1]);
+  ud v(.i(i), .o(su.words));
+  sub su();
+  generate if (1) begin : g wire [3:0] words [1:0]; end endgenerate
+endmodule
+module sub;
+  wire [3:0] words [1:0];
+  wire [1:0] m [1:0][3:2];
+endmodule\n"
+    );
+    for found in [plain(&text), systemverilog(&text)] {
+        assert_eq!(found.diagnostics.len(), 7, "{}", found.render());
+        assert!(found.design.is_complete(), "{}", found.render());
+        for (instance, expected) in [
+            ("top.h1", ["a", "<unconnected>"]),
+            ("top.h2", ["<unconnected>", "i"]),
+            ("top.u", ["b", "<unconnected>"]),
+            ("top.h3", ["c", "<unconnected>"]),
+            ("top.h4", ["d", "<unconnected>"]),
+            ("top.h5", ["e", "su.words[0]"]),
+            ("top.h6", ["f", "<unconnected>"]),
+            ("top.v", ["<unconnected>", "i"]),
+        ] {
+            assert_eq!(connected(&found, instance), expected, "{instance}");
+        }
+        for (diagnostic, (path, dims)) in found.diagnostics.iter().zip([
+            ("su.words", "[1:0]"),
+            ("su.words", "[1:0]"),
+            ("su.words", "[1:0]"),
+            ("top.words", "[1:0]"),
+            ("g.words", "[1:0]"),
+            ("su.m[1]", "[3:2]"),
+            ("su.words", "[1:0]"),
+        ]) {
+            let detail = format!("`{path}` has `{dims}`");
+            assert_eq!(diagnostic.code, Code::Connection);
+            assert_eq!(diagnostic.severity, Severity::Error);
+            assert!(diagnostic.message.contains(&detail), "{}", found.render());
+        }
+    }
+}
+
+#[test]
+fn terminal_diagnostics_keep_reversed_and_out_of_range_slice_bounds() {
+    let text = "module top; wire [3:0] d [0:3]; wire a, b;
+  buf s(a, d[2:1]);
+  buf t(b, d[2:9]);
+endmodule\n";
+    for found in [plain(text), systemverilog(text)] {
+        assert_eq!(found.diagnostics.len(), 2, "{}", found.render());
+        for (diagnostic, bounds) in found.diagnostics.iter().zip(["[2:1]", "[2:9]"]) {
+            let detail = format!("`d{bounds}` has `{bounds}`");
+            assert_eq!(diagnostic.code, Code::Connection);
+            assert!(diagnostic.message.contains(&detail), "{}", found.render());
+        }
+        assert_eq!(connected(&found, "top.s"), ["a", "<unconnected>"]);
+        assert_eq!(connected(&found, "top.t"), ["b", "<unconnected>"]);
     }
 }
 
