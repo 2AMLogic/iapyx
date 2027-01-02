@@ -446,9 +446,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   two-state operands, or a nested concatenation or replication. A cast to
   a data type has that type's state. A `signed'` or `unsigned'` cast keeps
   the state its operand would give a concatenation. A call has the state
-  of its result, an `int` for `$bits`, `$clog2`, the bit counts and the
-  array query functions, an `integer` for `$rtoi` and a `time` for
-  `$realtobits`, and a constant function's declared return type. A bare number literal gives
+  of its result. `$bits`, `$clog2`, the bit counts and the two dimension
+  counts return `int`. The six queries of a single dimension and `$rtoi`
+  return `integer`, and `$realtobits` returns `time`. A constant function
+  has its declared return type. A bare number literal gives
   four-state behavior (§5.7), including when selected by a min:typ:max
   expression or kept by a signing cast. An operand is also four-state if its
   evaluation produces an unknown bit that a later operation may mask, or if
@@ -636,7 +637,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   type or of a type parameter, and of the width of another integral value
   (IEEE 1800-2017 §20.7): the unpacked dimensions first and the packed
   ones after, an integer type's implicit bit range included, and dimension
-  1 the outermost. A query of a fixed-size function result reads the
+  1 the outermost. The first six return a signed four-state `integer`.
+  An out-of-range selector or an operand with zero dimensions gives 32 X
+  bits (§20.7). Omitting the selector requests dimension 1. The two counts
+  still give zero for a scalar `bit` or a `real`.
+  A query of a fixed-size function result reads the
   return shape without executing the function. A string value is read from
   the value as the packed constant of its characters, with a minimum of
   one packed byte for an empty string, and a type parameter written with a

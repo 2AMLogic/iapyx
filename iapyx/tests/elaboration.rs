@@ -13857,18 +13857,21 @@ fn a_dimension_that_runs_is_typed_and_one_in_a_constant_is_refused() {
             assert!(found.diagnostics.is_empty(), "{item}: {}", found.render());
         }
     }
+    for query in ["$size(q, 0)", "$size(q, d + $size(q, 0))"] {
+        let found = read(&format!("initial if ({query}) x = 1;"));
+        assert!(found.diagnostics.is_empty(), "{query}: {}", found.render());
+    }
     let constant = "`d` is a variable: a constant expression may only read parameters, \
                     localparams, specparams, genvars and the members of enums";
-    let positive = "the dimension shall be a positive constant";
+    let integral = "the dimension shall be an integral expression";
     for (item, message) in [
         ("localparam int P = $size(q, §d);", constant),
         ("logic [$size(q, §d):0] w;", constant),
         ("if ($size(q, §d)) begin end", constant),
         ("initial x = {$size(q, §d){1'b1}};", constant),
         ("initial if (v[0 +: $size(q, §d)]) x = 1;", constant),
-        ("initial if ($size(q, §0)) x = 1;", positive),
-        ("initial if ($size(q, §r)) x = 1;", positive),
-        ("initial if ($size(q, d + $size(q, §0))) x = 1;", positive),
+        ("initial if ($size(q, §r)) x = 1;", integral),
+        ("initial if ($size(q, d + $size(q, §r))) x = 1;", integral),
         ("initial if ($size(q, {§1.5, 1'b1})) x = 1;", REAL_OPERAND),
         ("initial if ($size(q, {u.p, §{}})) x = 1;", EMPTY_BRACES),
     ] {
@@ -15405,13 +15408,14 @@ fn a_skipped_array_query_reads_a_formal_dimension_from_the_call() {
     }
 }
 
-/// The deferred dimension must be checked with the actual argument even
-/// when the surrounding logical operator skips the call (§20.7).
+/// A missing dimension bound through a formal gives 'x in a direct call
+/// and leaves a short-circuit result intact (§20.7, §11.4.11).
 #[test]
-fn skipped_array_queries_reject_invalid_bound_dimensions() {
+fn a_missing_dimension_in_a_constant_function_preserves_short_circuit_results() {
     for query in ["size", "left", "right", "low", "high", "increment"] {
         for (body, actual) in [
             (format!("return ${query}(data, axis);"), 0),
+            (format!("return ${query}(data, axis);"), -1),
             (format!("return ${query}(data, axis);"), 2),
             (format!("axis++; return ${query}(data, axis);"), 1),
             (
@@ -15422,53 +15426,68 @@ fn skipped_array_queries_reject_invalid_bound_dimensions() {
             let found = systemverilog(&format!(
                 "module leaf; endmodule
                  module top;
-                   function automatic int f(input int axis);
+                   function automatic integer f(input int axis);
                      logic [7:0] data;
                      {body}
                    endfunction
+                   localparam D = f({actual});
                    localparam A = 0 && f({actual}), B = 1 || f({actual}), C = 0 -> f({actual});
                    if (A == 0) begin : and_result leaf u(); end
                    if (B == 1) begin : or_result leaf u(); end
                    if (C == 1) begin : implication_result leaf u(); end
                  endmodule"
             ));
-            let errors = problems(&found, Severity::Error);
-            let message = if actual == 0 {
-                "dimension shall be a positive constant"
-            } else {
-                "has 1 dimension, not 2"
-            };
-            assert_eq!(
-                errors
-                    .iter()
-                    .filter(|error| error.contains(message))
-                    .count(),
-                1,
+            assert!(
+                found.diagnostics.is_empty(),
                 "{body} with {actual}: {}",
                 found.render()
+            );
+            assert_eq!(
+                top_parameter(&found, "D"),
+                Some(Const::Int {
+                    value: Vec4::unknown(32),
+                    signed: true
+                }),
+                "{body} with {actual}"
             );
             for (name, block) in [
                 ("A", "and_result"),
                 ("B", "or_result"),
                 ("C", "implication_result"),
             ] {
-                assert_eq!(top_parameter(&found, name), None, "{body} in {name}");
-                assert!(found.design.find(&format!("top.{block}.u")).is_none());
+                assert!(top_parameter(&found, name).is_some(), "{body} in {name}");
+                assert!(found.design.find(&format!("top.{block}.u")).is_some());
             }
         }
     }
 }
 
-/// A module-level selector has its call arguments in scope even when the
-/// logical operator skips the query. Its value must name a dimension (§20.7).
+/// The call still checks a selector that contains an unknown bit after
+/// binding the formal, even in a short-circuited operand.
+#[test]
+fn a_skipped_array_query_still_checks_for_an_unknown_selector() {
+    let found = systemverilog(
+        "module top;
+           int q[3][4];
+           function automatic integer f(input integer axis);
+             return $size(q, axis);
+           endfunction
+           localparam A = 0 && f(4'bx);
+         endmodule",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:4:30: the dimension shall be a known integer"]
+    );
+    assert_eq!(top_parameter(&found, "A"), None);
+}
+
+/// A module-level selector may return a number outside the dimensions of
+/// the operand even when a logical operator skips the query (§20.7).
 #[test]
 fn skipped_module_array_queries_check_function_valued_dimensions() {
     for query in ["size", "left", "right", "low", "high", "increment"] {
-        for (axis, diagnostic) in [
-            (0, Some("dimension shall be a positive constant")),
-            (1, None),
-            (2, Some("has 1 dimension, not 2")),
-        ] {
+        for axis in [0, 1, 2] {
             let found = systemverilog(&format!(
                 "module leaf; endmodule
                  module top;
@@ -15482,28 +15501,19 @@ fn skipped_module_array_queries_check_function_valued_dimensions() {
                    if (C == 1) begin : implication_result leaf u(); end
                  endmodule"
             ));
-            let errors = problems(&found, Severity::Error);
-            if let Some(message) = diagnostic {
-                assert_eq!(errors.len(), 3, "{query}({axis}): {}", found.render());
-                assert!(
-                    errors.iter().all(|error| error.contains(message)),
-                    "{errors:?}"
-                );
-            } else {
-                assert!(errors.is_empty(), "{query}({axis}): {}", found.render());
-            }
+            assert!(
+                found.diagnostics.is_empty(),
+                "{query}({axis}): {}",
+                found.render()
+            );
             for (parameter, block) in [
                 ("A", "and_result"),
                 ("B", "or_result"),
                 ("C", "implication_result"),
             ] {
-                assert_eq!(
-                    top_parameter(&found, parameter).is_some(),
-                    diagnostic.is_none()
-                );
-                assert_eq!(
+                assert!(top_parameter(&found, parameter).is_some());
+                assert!(
                     found.design.find(&format!("top.{block}.u")).is_some(),
-                    diagnostic.is_none(),
                     "{query}({axis}) in {block}"
                 );
             }
@@ -15524,18 +15534,14 @@ fn skipped_module_array_queries_check_function_valued_dimensions() {
                       S = 0 && $size(s, dim());
          endmodule",
     );
-    let errors = problems(&found, Severity::Error);
-    assert_eq!(errors.len(), 2, "{}", found.render());
-    assert!(
-        errors
-            .iter()
-            .all(|error| error.contains("has 1 dimension, not 2")),
-        "{errors:?}"
-    );
-    assert!(top_parameter(&found, "T").is_some());
-    assert!(top_parameter(&found, "U").is_some());
-    assert_eq!(top_parameter(&found, "V"), None);
-    assert_eq!(top_parameter(&found, "S"), None);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["T", "U", "V", "S"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(0, 1, false)),
+            "{name}"
+        );
+    }
 }
 
 /// A recursive call can reach a query through a helper. The query's value
@@ -15763,7 +15769,7 @@ fn an_untaken_constant_call_checks_its_type_without_running_its_body() {
         ),
         (
             "Y ? A : $size(A, $itor(1))",
-            "the dimension shall be a positive constant",
+            "the dimension shall be an integral expression",
         ),
         ("Y ? tally(64) : A", "deeper than 64 levels"),
         ("1'bx ? A : tally(64)", "deeper than 64 levels"),
@@ -31997,7 +32003,7 @@ fn mathematical_functions_and_conversions_are_read_where_a_constant_expression_s
 /// expression by its width. The unpacked dimensions come first and the
 /// packed ones after, an integer type's implicit bit range included;
 /// dimension 1 is the outermost, and a select of a name drops only the
-/// dimensions it consumes. The values are those Verilator 5.054 gives.
+/// dimensions it consumes. Selecting a missing dimension gives 'x.
 #[test]
 fn size_queries_read_the_declared_type_in_each_place_a_constant_expression_stands() {
     let found = systemverilog(concat!(
@@ -32107,9 +32113,6 @@ fn size_queries_read_the_declared_type_in_each_place_a_constant_expression_stand
         ("LFG", 31),
         ("SZW", 32),
         ("LFW", 31),
-        // A type with no dimension is one element.
-        ("SZB", 1),
-        ("LFB", 0),
         ("SZA", 4),
         ("LFA", 0),
         ("RTA", 3),
@@ -32146,13 +32149,11 @@ fn size_queries_read_the_declared_type_in_each_place_a_constant_expression_stand
         ("LFA13", 31),
         ("SZP", 4),
         ("LFP", 3),
-        ("SZB1", 1),
         ("SZLT", 8),
         ("LFLT", 7),
         ("SZ3", 32),
         ("LF3", 31),
         ("SZST", 16),
-        ("SZR", 1),
         // The unsized `1` makes `D + 1` 32 bits wide.
         ("SZEX", 32),
         ("SZEX8", 8),
@@ -32184,7 +32185,6 @@ fn size_queries_read_the_declared_type_in_each_place_a_constant_expression_stand
         ("VSZ", 5),
         ("NLF", 7),
         ("NSSEL", 2),
-        ("VSSEL", 1),
         ("ARRSZ", 3),
         ("ARRDIM", 2),
         ("ARRUD", 1),
@@ -32202,6 +32202,18 @@ fn size_queries_read_the_declared_type_in_each_place_a_constant_expression_stand
     ] {
         for unit in ["a", "b"] {
             param(&format!("top.{unit}.{name}"), expected);
+        }
+    }
+    for unit in ["a", "b"] {
+        for name in ["SZB", "LFB", "SZB1", "SZR", "VSSEL"] {
+            assert_eq!(
+                value_of(&found, &format!("top.{unit}.{name}")),
+                Some(Const::Int {
+                    value: Vec4::unknown(32),
+                    signed: true
+                }),
+                "{unit}.{name}"
+            );
         }
     }
     assert_eq!(
@@ -32594,10 +32606,8 @@ fn clog2_gives_one_value_in_a_parameter_and_in_a_constant_function() {
 /// 1364-2005 §17.4, §17.11; IEEE 1800-2017 §20.4, §20.8), and a string is
 /// neither (§6.16); Verilator 5.054 refuses the string where Icarus Verilog
 /// 13.0 reads its bytes, and reads `$itor(R)` not at all, where Icarus
-/// Verilog rounds it. A dimension shall be a positive constant within the
-/// type's dimensions (IEEE 1800-2017 §20.7), which Icarus Verilog 13.0
-/// cannot answer and Verilator 5.054 answers as it does dimension 1; each
-/// is an error where it is written. The array query functions are of IEEE
+/// Verilog rounds it. An array query checks the selector's type and the
+/// number of arguments (§20.7). The array query functions are of IEEE
 /// 1800 alone, and in Verilog-2005 they are an error.
 #[test]
 fn the_constant_system_functions_report_invalid_calls_at_the_source() {
@@ -32606,7 +32616,6 @@ fn the_constant_system_functions_report_invalid_calls_at_the_source() {
     };
     const NUMBER: &str = "needs an integral or a real argument";
     const INTEGER: &str = "needs an integral argument";
-    const DIMENSION: &str = "the dimension shall be a positive constant";
     let vector = "localparam [7:0] D = 8'h12;";
     let typed = "localparam type T = int;";
     let array = "localparam int M[2] = '{1, 2};";
@@ -32770,27 +32779,23 @@ fn the_constant_system_functions_report_invalid_calls_at_the_source() {
             24,
             "`$size` takes no named argument".to_owned(),
         ),
-        (vector, "$size(D, 0)", 27, DIMENSION.to_owned()),
-        (vector, "$size(D, -1)", 27, DIMENSION.to_owned()),
-        (vector, "$size(D, 4'bx)", 27, DIMENSION.to_owned()),
-        (vector, "$size(D, 2.0)", 27, DIMENSION.to_owned()),
         (
             vector,
-            "$left(D, 2)",
-            24,
-            "`logic [7:0]` has 1 dimension, not 2".to_owned(),
+            "$size(D, 4'bx)",
+            27,
+            "the dimension shall be a known integer".to_owned(),
         ),
         (
-            "localparam int A[0:1] = '{1, 2};",
-            "$right(A, 4)",
-            25,
-            "`int $ [0:1]` has 2 dimensions, not 4".to_owned(),
+            vector,
+            "$size(D, 2.0)",
+            27,
+            "the dimension shall be an integral expression".to_owned(),
         ),
         (
-            "localparam real R = 1.5;",
-            "$size(R, 1)",
-            24,
-            "`real` has 0 dimensions, not 1".to_owned(),
+            vector,
+            "$dimensions(D, 1)",
+            18,
+            "`$dimensions` takes one argument".to_owned(),
         ),
     ] {
         let found = systemverilog(&source(declarations, call));
@@ -33036,10 +33041,10 @@ fn array_query_of_a_selected_string_reads_that_string() {
     assert_eq!(packed, vec![Dim::new(31, 0)]);
 }
 
-/// An array query gives an `int` whatever the declared bounds, also in an
-/// inferred parameter.
+/// A bound query gives an `integer` whatever the declared bounds, also in
+/// an inferred parameter.
 #[test]
-fn array_query_of_large_bounds_keeps_the_int_type() {
+fn array_query_of_large_bounds_keeps_the_integer_type() {
     let found = systemverilog(concat!(
         "module top;\n",
         "  localparam logic [64'd4294967303:64'd4294967296] A = 8'h12;\n",
@@ -33400,28 +33405,58 @@ fn array_queries_read_a_fixed_width_conditional_without_running_it() {
     );
 }
 
-/// A dimension that is statically invalid is diagnosed in an untaken
-/// branch as in a taken one (IEEE 1800-2017 §20.7).
+/// §20.7 returns 'x for a missing dimension. Only a use that requires
+/// known bits, such as a range bound, diagnoses it.
 #[test]
-fn array_query_dimension_is_checked_in_an_untaken_branch() {
-    for text in [
-        "localparam [7:0] A = '1; localparam int X = 1 ? 4 : $size(A, 0);",
-        "localparam [7:0] A = '1; localparam int X = 1 ? 4 : $size(A, 2);",
-    ] {
-        let found = systemverilog(&format!("module top;\n{text}\nendmodule\n"));
-        assert!(
-            !problems(&found, Severity::Error).is_empty(),
-            "{text}: {}",
-            found.render()
-        );
-    }
+fn a_missing_dimension_is_unknown_in_constants_and_legal_in_processes() {
     let found = systemverilog(
-        "module top;\n\
-         localparam [7:0] A = '1;\n\
-         localparam int X = 1 ? 4 : $size(A, 1);\n\
-         endmodule\n",
+        r#"module top;
+             int q[3][4];
+             integer x;
+             initial x = $size(q, 7);
+             initial $display("%0d", $size(q, 7));
+             localparam integer P = $size(q, 7);
+             localparam int Converted = $size(q, 7);
+             localparam S = 1 ? 4 : $size(q, 0);
+             localparam [7:0] D = '1;
+             localparam int A[0:1] = '{1, 2};
+             localparam real R = 1.5;
+             localparam Z = $size(D, 0), N = $size(D, -1), L = $left(D, 2);
+             localparam Below = $left(D, -1), Above = $size(D, 2);
+             localparam H = $right(A, 4), U = $size(R, 1);
+             localparam T = 1 ? 4 : $size(D, 2), V = 1 ? 4 : $size(D, 1);
+           endmodule"#,
     );
     assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    for name in ["P", "Z", "N", "L", "Below", "Above", "H", "U"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::Int {
+                value: Vec4::unknown(32),
+                signed: true
+            }),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        top_parameter(&found, "Converted"),
+        Some(Const::int(0, 32, true))
+    );
+    for name in ["S", "T", "V"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(4, 32, true)),
+            "{name}"
+        );
+    }
+
+    let found = systemverilog("module top; int q[3][4];\n  wire [$size(q, 7):0] w;\nendmodule");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:2:9: a range bound must be a known 64-bit integer"]
+    );
+    assert_eq!(found.diagnostics[0].code, Code::Range);
 }
 
 #[test]
@@ -37084,7 +37119,11 @@ fn bit_query_does_not_evaluate_an_untaken_array_query_dimension() {
         r#"$display("%m %0d", 1 ? 7 : $countones($size(V, dim(70))))"#,
     );
     assert_eq!(block_probe(&probe).unwrap(), ["top 7"]);
-    for argument in ["dim(1, 2)", "v", "1.5", "0"] {
+    assert_eq!(
+        block_probe(&probe.replace("dim(70)", "0")).unwrap(),
+        ["top 7"]
+    );
+    for argument in ["dim(1, 2)", "v", "1.5"] {
         let source = format!("module top; {declarations} logic v; localparam Q = 1 ? 7 : $countones($size(V, {argument})); endmodule");
         let found = systemverilog(&source);
         assert!(found.has_errors(), "{argument}: {}", found.render());

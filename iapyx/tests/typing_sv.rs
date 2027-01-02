@@ -2560,7 +2560,7 @@ fn packed_struct_arrays_keep_their_element_and_bounds() {
             "{expression}"
         );
     }
-    assert_eq!(typed_sv(&scope, "$left(V)"), DataType::int());
+    assert_eq!(typed_sv(&scope, "$left(V)"), DataType::integer());
     assert_eq!(typed_sv(&scope, "V[3]"), *element);
     assert_eq!(eval_sv(&scope, "V[3]").to_string(), "4'b1010");
     assert_eq!(
@@ -4349,7 +4349,7 @@ fn packed_arrays_of_other_elements_keep_their_element_and_bounds() {
             "{expression}"
         );
     }
-    assert_eq!(typed_sv(&scope, "$left(ev)"), DataType::int());
+    assert_eq!(typed_sv(&scope, "$left(ev)"), DataType::integer());
     // An index gives the element in its own type, with its own signedness.
     assert_eq!(typed_sv(&scope, "ev[1]"), enumeration);
     assert_eq!(typed_sv(&scope, "tv[1]"), byte);
@@ -14861,7 +14861,7 @@ fn array_query_functions_read_the_dimensions() {
          typedef byte row_t [0:1]; row_t rows [3:0]; logic flag; logic [0:0] single; \
          typedef enum logic [0:2] { IDLE } state_t; state_t st; struct packed { bit x; } rec;",
     );
-    assert_eq!(typed_sv(&scope, "$size(a)"), DataType::int());
+    assert_eq!(typed_sv(&scope, "$size(a)"), DataType::integer());
     for (expression, expected) in [
         ("$size(a)", 4),
         ("$left(a)", 0),
@@ -14932,7 +14932,7 @@ fn array_query_functions_read_the_dimensions() {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
             typed_sv_diags(&scope, expression, &mut diagnostics),
-            DataType::int(),
+            DataType::integer(),
             "{expression}"
         );
         assert!(diagnostics.is_empty(), "{expression}: {diagnostics:?}");
@@ -14945,13 +14945,56 @@ fn array_query_functions_read_the_dimensions() {
         );
     }
     for expression in ["$size(a, 3)", "$size(a, 0)", "$size(s, 2)"] {
+        assert_eq!(
+            eval_sv(&scope, expression),
+            Value::unknown(32, Sign::Signed)
+        );
+    }
+}
+
+/// IEEE 1800-2017 §20.7 gives 'x for an out-of-range selector or an
+/// operand with no dimensions. Inspect the call before assignment.
+#[test]
+fn a_missing_dimension_returns_an_all_x_integer() {
+    let scope = scope_of_sv("int q[3][4]; real r; bit b;");
+    for query in ["size", "left", "right", "low", "high", "increment"] {
+        for args in [
+            "q, 0", "q, -1", "q, 7", "q, 3 + 4", "r", "r, 1", "b", "b, 1",
+        ] {
+            let expression = format!("${query}({args})");
+            let mut diagnostics = Diagnostics::new();
+            assert_eq!(
+                typed_sv_diags(&scope, &expression, &mut diagnostics),
+                DataType::integer(),
+                "{expression}: {diagnostics:?}"
+            );
+            assert_eq!(
+                eval_sv_diags(&scope, &expression, &mut diagnostics),
+                Some(Value::unknown(32, Sign::Signed)),
+                "{expression}: {diagnostics:?}"
+            );
+            assert!(diagnostics.is_empty(), "{expression}: {diagnostics:?}");
+        }
+    }
+    for (expression, expected) in [
+        ("$dimensions(r)", 0),
+        ("$unpacked_dimensions(r)", 0),
+        ("$dimensions(b)", 0),
+        ("$unpacked_dimensions(b)", 0),
+        ("$dimensions(q)", 3),
+        ("$unpacked_dimensions(q)", 2),
+        ("$size(q, 1)", 3),
+        ("$size(q, 2)", 4),
+        ("$size(q, 3)", 32),
+        ("$size(q, 192'd2)", 4),
+    ] {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
-            typed_sv_diags(&scope, expression, &mut diagnostics),
-            DataType::Error,
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            Some(Value::int(expected, 32, Sign::Signed)),
             "{expression}"
         );
-        assert!(!diagnostics.messages().is_empty(), "{expression}");
+        assert!(diagnostics.is_empty(), "{expression}: {diagnostics:?}");
     }
 }
 
@@ -14965,27 +15008,23 @@ fn array_query_functions_read_the_dimensions() {
 fn a_type_named_with_packed_dimensions_is_a_packed_array_of_it() {
     let scope =
         scope_of_sv("parameter type T = logic [3:0]; typedef bit [1:0] pair_t; logic [7:0] V;");
-    for (expression, expected) in [
-        ("$bits(T [1:0])", 8),
-        ("$size(T [1:0])", 2),
-        ("$left(T [1:0])", 1),
-        ("$right(T [1:0])", 0),
-        ("$dimensions(T [1:0])", 2),
-        ("$unpacked_dimensions(T [1:0])", 0),
-        ("$bits(T [1:0][0:3])", 32),
-        ("$bits(pair_t [3:0])", 8),
-        ("$size(pair_t [3:0])", 4),
-        ("$left(pair_t [3:0])", 3),
+    for (expression, expected, ty) in [
+        ("$bits(T [1:0])", 8, DataType::int()),
+        ("$size(T [1:0])", 2, DataType::integer()),
+        ("$left(T [1:0])", 1, DataType::integer()),
+        ("$right(T [1:0])", 0, DataType::integer()),
+        ("$dimensions(T [1:0])", 2, DataType::int()),
+        ("$unpacked_dimensions(T [1:0])", 0, DataType::int()),
+        ("$bits(T [1:0][0:3])", 32, DataType::int()),
+        ("$bits(pair_t [3:0])", 8, DataType::int()),
+        ("$size(pair_t [3:0])", 4, DataType::integer()),
+        ("$left(pair_t [3:0])", 3, DataType::integer()),
         // A type alone, and a value with a select, read as before.
-        ("$bits(T)", 4),
-        ("$size(V[3:0])", 4),
-        ("$bits(V[3:0])", 4),
+        ("$bits(T)", 4, DataType::int()),
+        ("$size(V[3:0])", 4, DataType::integer()),
+        ("$bits(V[3:0])", 4, DataType::int()),
     ] {
-        assert_eq!(
-            typed_sv(&scope, expression),
-            DataType::int(),
-            "{expression}"
-        );
+        assert_eq!(typed_sv(&scope, expression), ty, "{expression}");
         assert_eq!(
             eval_sv(&scope, expression).to_i128(),
             Some(expected),
@@ -15013,54 +15052,49 @@ fn a_type_named_with_packed_dimensions_is_a_packed_array_of_it() {
 /// one NUL byte for none (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9),
 /// which is how Icarus Verilog 13.0 reads it in the array query functions:
 /// `$size` 24 and `$left` 23 for `"abc"`, where Verilator 5.054 answers 24
-/// to each. The value gives the dimension, read only where a value is asked
-/// for; a string variable has none, and the call is then of type `int`
-/// with no value, as `$bits` of it is (#523).
+/// to each. A query that needs the string's runtime length has type
+/// `integer` without a constant value (#523).
 #[test]
 fn array_queries_of_a_string_value_read_its_bytes() {
     let scope = scope_of_sv(
         "localparam string S = \"abc\"; localparam string E = \"\"; localparam string A[2] = '{\"ab\", \"cdef\"}; string v;\
          function automatic int string_size(input string s); return $size(s); endfunction",
     );
-    for (expression, expected) in [
-        ("$size(S)", 24),
-        ("$left(S)", 23),
-        ("$right(S)", 0),
-        ("$high(S)", 23),
-        ("$low(S)", 0),
-        ("$increment(S)", 1),
-        ("$dimensions(S)", 1),
-        ("$unpacked_dimensions(S)", 0),
-        ("$size(S, 1)", 24),
-        ("$left(S, 1)", 23),
+    for (expression, expected, ty) in [
+        ("$size(S)", 24, DataType::integer()),
+        ("$left(S)", 23, DataType::integer()),
+        ("$right(S)", 0, DataType::integer()),
+        ("$high(S)", 23, DataType::integer()),
+        ("$low(S)", 0, DataType::integer()),
+        ("$increment(S)", 1, DataType::integer()),
+        ("$dimensions(S)", 1, DataType::int()),
+        ("$unpacked_dimensions(S)", 0, DataType::int()),
+        ("$size(S, 1)", 24, DataType::integer()),
+        ("$left(S, 1)", 23, DataType::integer()),
         // A string of no character is one NUL byte.
-        ("$size(E)", 8),
-        ("$left(E)", 7),
-        ("$dimensions(E)", 1),
+        ("$size(E)", 8, DataType::integer()),
+        ("$left(E)", 7, DataType::integer()),
+        ("$dimensions(E)", 1, DataType::int()),
         // A string literal is the packed constant it stands for.
-        ("$size(\"AB\")", 16),
-        ("$left(\"AB\")", 15),
+        ("$size(\"AB\")", 16, DataType::integer()),
+        ("$left(\"AB\")", 15, DataType::integer()),
         // An array of strings keeps its unpacked dimension first, and its
         // element's bytes after it.
-        ("$size(A)", 2),
-        ("$left(A)", 0),
-        ("$unpacked_dimensions(A)", 1),
-        ("$dimensions(A)", 2),
-        ("$size(A, 2)", 16),
-        ("$left(A, 2)", 15),
-        ("$size(A[1])", 32),
-        ("$left(A[1])", 31),
-        ("$dimensions(A[1])", 1),
+        ("$size(A)", 2, DataType::integer()),
+        ("$left(A)", 0, DataType::integer()),
+        ("$unpacked_dimensions(A)", 1, DataType::int()),
+        ("$dimensions(A)", 2, DataType::int()),
+        ("$size(A, 2)", 16, DataType::integer()),
+        ("$left(A, 2)", 15, DataType::integer()),
+        ("$size(A[1])", 32, DataType::integer()),
+        ("$left(A[1])", 31, DataType::integer()),
+        ("$dimensions(A[1])", 1, DataType::int()),
         // A character of a string is a byte.
-        ("$size(S[1])", 8),
-        ("string_size(S)", 24),
-        ("string_size(E)", 8),
+        ("$size(S[1])", 8, DataType::integer()),
+        ("string_size(S)", 24, DataType::int()),
+        ("string_size(E)", 8, DataType::int()),
     ] {
-        assert_eq!(
-            typed_sv(&scope, expression),
-            DataType::int(),
-            "{expression}"
-        );
+        assert_eq!(typed_sv(&scope, expression), ty, "{expression}");
         assert_eq!(
             eval_sv(&scope, expression).to_i128(),
             Some(expected),
@@ -15070,20 +15104,24 @@ fn array_queries_of_a_string_value_read_its_bytes() {
     assert_eq!(eval_sv(&scope, "$bits(S)").to_i128(), Some(24));
     assert_eq!(eval_sv(&scope, "$bits(E)").to_i128(), Some(0));
     assert_eq!(eval_sv(&scope, "$size(S) == $bits(S)").to_i128(), Some(1));
-    // The type `string` alone has no dimension: one element, as `$size`
-    // reads a type with none.
-    assert_eq!(eval_sv(&scope, "$size(string)").to_i128(), Some(1));
+    // The type alone has no dimension. A string value has just one.
     assert_eq!(eval_sv(&scope, "$dimensions(string)").to_i128(), Some(0));
-    // A dimension past the one the string gives is an error.
-    for expression in ["$size(S, 2)", "$size(S, 0)", "$size(S, 4'bx)"] {
-        let mut diagnostics = Diagnostics::new();
-        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
-        assert!(!diagnostics.messages().is_empty(), "{expression}");
+    for expression in ["$size(string)", "$size(S, 2)", "$size(S, 0)"] {
+        assert_eq!(
+            eval_sv(&scope, expression),
+            Value::unknown(32, Sign::Signed)
+        );
     }
-    // A string variable has no value to read: the call is typed `int`
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "$size(S, 4'bx)", &mut diagnostics),
+        None
+    );
+    assert!(!diagnostics.messages().is_empty());
+    // A string variable has no value to read: the call is typed `integer`
     // without a value, a variable's initializer type-checks, and a constant
     // expression reports the variable.
-    assert_eq!(typed_sv(&scope, "$size(v)"), DataType::int());
+    assert_eq!(typed_sv(&scope, "$size(v)"), DataType::integer());
     assert_eq!(typed_sv(&scope, "$dimensions(v)"), DataType::int());
     let mut diagnostics = Diagnostics::new();
     assert!(eval_sv_diags(&scope, "$size(v)", &mut diagnostics).is_none());
@@ -15141,18 +15179,11 @@ fn array_queries_of_strings_read_the_container_without_its_contents() {
         );
     }
     assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(321));
-    for expression in ["1 ? 4 : $size(S, 2)", "0 ? 4 : $size(S, 2)"] {
-        let mut diagnostics = Diagnostics::new();
-        let _ = typed_sv_diags(&scope, expression, &mut diagnostics);
-        assert!(
-            diagnostics
-                .messages()
-                .iter()
-                .any(|message| message.contains("dimension")),
-            "{expression}: {:?}",
-            diagnostics.messages()
-        );
-    }
+    assert_eq!(eval_sv(&scope, "1 ? 4 : $size(S, 2)").to_i128(), Some(4));
+    assert_eq!(
+        eval_sv(&scope, "0 ? 4 : $size(S, 2)"),
+        Value::unknown(32, Sign::Signed)
+    );
 }
 
 /// `$bits`, `$clog2` and the array query functions take positional
@@ -15348,22 +15379,22 @@ fn a_deferred_array_query_dimension_is_not_dimension_one() {
             diagnostics
                 .messages()
                 .iter()
-                .any(|message| message.contains("positive constant")),
+                .any(|message| message.contains("integral expression")),
             "{expression}: {:?}",
             diagnostics.messages()
         );
     }
 
-    // The dimension is still checked where a value is required.
-    for expression in ["$size(a, 0 * dim())", "$size(a, dim() - 2)", "$size(a, 1)"] {
-        let mut diagnostics = Diagnostics::new();
+    // Dimension zero needs no runtime length. Dimension one still does.
+    for expression in ["$size(a, 0 * dim())", "$size(a, dim() - 2)"] {
         assert_eq!(
-            eval_sv_diags(&scope, expression, &mut diagnostics),
-            None,
-            "{expression}"
+            eval_sv(&scope, expression),
+            Value::unknown(32, Sign::Signed)
         );
-        assert!(!diagnostics.messages().is_empty(), "{expression}");
     }
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(&scope, "$size(a, 1)", &mut diagnostics), None);
+    assert!(!diagnostics.messages().is_empty());
 }
 
 /// The bits of an integral value: `$countones`, `$onehot`, `$onehot0` and
@@ -32226,6 +32257,20 @@ fn array_queries_read_the_elements_a_dynamic_array_or_a_queue_holds() {
     ] {
         assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
     }
+    // Missing dimensions do not read the array's length, even if the
+    // selector exceeds the host index width.
+    for text in [
+        "$size(D, 0)",
+        "$size(D, 3)",
+        "$size(D, 127'sh7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF)",
+        "$size(v, (192'd1 << 150) + 1)",
+    ] {
+        assert_eq!(
+            eval_sv(&scope, text),
+            Value::unknown(32, Sign::Signed),
+            "{text}"
+        );
+    }
     // The type is read without a value, and a variable of the module still
     // has no size a constant expression may read: the type alone where no
     // value is asked for, as `size` has, and one diagnostic where one is.
@@ -32233,7 +32278,7 @@ fn array_queries_read_the_elements_a_dynamic_array_or_a_queue_holds() {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
             typed_sv_diags(&scope, text, &mut diagnostics),
-            DataType::int()
+            DataType::integer()
         );
         assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
     }
@@ -32241,7 +32286,7 @@ fn array_queries_read_the_elements_a_dynamic_array_or_a_queue_holds() {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
             typed_sv_diags(&scope, text, &mut diagnostics),
-            DataType::int(),
+            DataType::integer(),
             "{text}"
         );
         assert!(diagnostics.is_empty(), "{text}");
@@ -32272,10 +32317,9 @@ fn array_queries_read_the_elements_a_dynamic_array_or_a_queue_holds() {
 /// What breaks the rule of an array query is reported where it is written,
 /// as one diagnostic (IEEE 1800-2017 §20.6.2, §20.7): a dynamic array, a
 /// queue or a dimension nested in another whose size is asked for and that
-/// holds no value a constant expression may read, at the argument; a
-/// dimension past those of the type, at the argument, as before; a dimension
-/// number that is not positive, at the number; and `$bits` of an array of no
-/// fixed size, at the argument.
+/// holds no value a constant expression may read, at the argument.
+/// A nonintegral or unknown selector is reported at the selector and
+/// `$bits` of an array of no fixed size at the argument.
 #[test]
 fn array_queries_report_what_breaks_a_rule_where_it_is_written() {
     let prefix = "localparam int D[] = '{1, 2}; localparam int N[2][] = '{'{1}, '{2, 3}}; \
@@ -32302,19 +32346,14 @@ fn array_queries_report_what_breaks_a_rule_where_it_is_written() {
             "the size of a dimension of `int $ []` is not constant",
         ),
         (
-            "localparam int R = $size(D, 3);",
-            "D",
-            "`int $ []` has 2 dimensions, not 3",
+            "localparam int R = $size(D, 2.0);",
+            "2.0",
+            "the dimension shall be an integral expression",
         ),
         (
-            "localparam int R = $size(D, 0);",
-            "0",
-            "the dimension shall be a positive constant",
-        ),
-        (
-            "localparam int R = $size(D, 127'sh7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF);",
-            "127'sh7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
-            "the dimension shall be a positive constant",
+            "localparam int R = $size(D, 4'bx);",
+            "4'bx",
+            "the dimension shall be a known integer",
         ),
         (
             "localparam int R = $bits(D);",
@@ -32344,7 +32383,7 @@ fn array_queries_type_check_runtime_size_arguments() {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
             typed_sv_diags(&scope, text, &mut diagnostics),
-            DataType::int(),
+            DataType::integer(),
             "{text}"
         );
         assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
@@ -32384,7 +32423,7 @@ fn array_query_upper_bound_stays_unknown_without_a_length() {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
             typed_sv_diags(&scope, text, &mut diagnostics),
-            DataType::int(),
+            DataType::integer(),
             "{text}"
         );
         assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
@@ -32453,7 +32492,7 @@ fn array_queries_reject_invalid_dynamic_arguments_for_every_function() {
             let mut diagnostics = Diagnostics::new();
             assert_eq!(
                 typed_sv_diags(&scope, &text, &mut diagnostics),
-                DataType::int(),
+                DataType::integer(),
                 "{text}"
             );
             assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
