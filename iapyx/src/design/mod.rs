@@ -515,14 +515,14 @@ pub struct Object {
     pub port: Option<Direction>,
     /// Whether the rules for implicit nets declared the object.
     pub implicit: bool,
-    /// Whether a block variable, named event or loop variable has automatic
-    /// storage (IEEE 1800 §6.21). Each entry has separate storage.
+    /// Whether a variable or named event has automatic storage (IEEE 1800
+    /// §6.21): one of a block, a loop variable, or an argument, a body
+    /// variable or the return variable of an `automatic` task or function.
+    /// Each entry or call has separate storage.
     /// Forked processes extend the lifetime of their enclosing activations:
     /// after `join_any` or `join_none` a child can still use its own call's
     /// variables, including those declared outside the fork. The activation
     /// lasts through scope exit and completion of its spawned processes.
-    /// Subroutine arguments and body variables take their lifetime from
-    /// `Subroutine::automatic` and their declarations.
     pub automatic: bool,
     /// A net's strength, charge and delay.
     pub net: Option<NetProps>,

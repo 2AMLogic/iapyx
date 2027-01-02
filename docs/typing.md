@@ -656,6 +656,25 @@ or of a `for` is read once, for its type and its value together
 (`Evaluator::evaluate_whole`), so an error in it is reported once.
 An index outside the declared range, or one with an `x` or a `z`, gives no
 element a value (IEEE 1800-2017 §11.5.1).
+A concatenation on the left-hand side of an assignment gives the value out
+among its operands (IEEE 1364-2005 §9.2, Annex A.8.5; IEEE 1800-2017
+§10.4.1, §11.4.12). `Frame::assign_concat`, in
+`iapyx/src/typing/const_fn/concat_target.rs`, resolves each operand as the
+left-hand side of an assignment is resolved, a nested concatenation giving
+its own operands, and reads the right-hand side once in the type of an
+unsigned vector as wide as the sum of their widths, so `{c, s} = a + b`
+keeps the carry. The first operand takes the most significant bits, each
+converted to the type of its operand as an assignment to it alone converts
+them, and the operands are written in source order. An assignment operator,
+`++` and `--` read the operands as that one vector first. An operand that
+names no variable is an error at the operand wherever the statement stands
+(`concat_target_operands`, which the pass over a body that does not run
+calls too), and so is one that selects what is no part of its variable or
+is of a type that is not integral, which the declared types tell without
+reading an index (`Evaluator::check_concat_operand`), in either language.
+A streaming concatenation there (§11.4.14.3) is not read and is reported as
+unsupported, and so is an assignment pattern after its type among the
+operands (§10.9).
 A `foreach` gives each loop variable, in nested loops, the indices of one
 dimension of an array the function names, from the left bound of its range
 to its right bound (§12.7.3): the unpacked dimensions first, then the packed

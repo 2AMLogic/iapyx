@@ -188,8 +188,21 @@ pub(crate) fn index_number(bits: &Vec4, sign: Sign) -> Result<Option<i128>, i128
         .map(|number| number as i128))
 }
 
-fn selects_one_bit(ty: &DataType) -> bool {
+pub(super) fn selects_one_bit(ty: &DataType) -> bool {
     ty.bit_width() == Some(1) && ty.packed_dims().is_empty()
+}
+
+/// The message for a select that an array does not have.
+const ONE_INDEX: &str = "an element of an array is selected by one index";
+
+/// The message for `[$]` after what is not a queue (IEEE 1800-2017 §7.10.1).
+fn no_last_element(ty: &DataType) -> String {
+    format!("`$` selects the last element of a queue, and `{ty}` is not a queue")
+}
+
+/// The message for a select of a type without bits.
+fn no_bits(ty: &DataType) -> String {
+    format!("`{ty}` has no bits to select")
 }
 
 /// What a select of a value takes from it.
@@ -218,6 +231,33 @@ pub(crate) enum Selected {
     /// §7.8), the key read in the index type; `None` for a key that is not
     /// known, which names no entry.
     Key(Option<Value>),
+}
+
+/// What a select takes by the declared type alone, without its indices.
+pub(super) enum DeclaredSelection {
+    /// What one index selects: an element of an unpacked array, a byte of a
+    /// string, or a bit or an element of an integral type.
+    One(DataType),
+    /// A slice of a queue, a queue without a bound, or a part select of an
+    /// integral type whose width is written in numbers alone.
+    Slice(DataType),
+    /// A part select of an integral type whose width only its bounds give,
+    /// which are not read. The type is as wide as what it selects from, so
+    /// it tells what a select of it takes and not how many bits it has.
+    Unsized(DataType),
+    /// A slice of a fixed unpacked array.
+    FixedSlice,
+}
+
+/// Whether a bound is written in numbers and operators alone.
+fn numbers_alone(bound: &SyntaxNode) -> bool {
+    use SyntaxKind::*;
+    bound.descendants().all(|inner| {
+        matches!(
+            inner.kind(),
+            NUMBER | PAREN_EXPR | UNARY_EXPR | BINARY_EXPR | CONDITIONAL_EXPR
+        )
+    })
 }
 
 /// Whether `node` holds a call, which can write a variable of the frame
@@ -428,7 +468,7 @@ pub(super) fn value_selections(
 /// method of it: a name after a string, an enum value or an array does, as
 /// `e.next` (IEEE 1800-2017 §6.16, §6.19.5, §7.5.3, §7.10.2), and one after
 /// a struct is its member.
-fn names_method(ty: &DataType, step: &SyntaxNode) -> bool {
+pub(super) fn names_method(ty: &DataType, step: &SyntaxNode) -> bool {
     step.kind() == SyntaxKind::PATH_NAME
         && matches!(
             ty,
@@ -2116,12 +2156,7 @@ impl Evaluator<'_> {
                 .flatten();
             if let Some(dollar) = last {
                 if !matches!(array.dims.first(), Some(ArrayDimension::Queue { .. })) {
-                    return Err(self.error(
-                        dollar,
-                        format!(
-                            "`$` selects the last element of a queue, and `{ty}` is not a queue"
-                        ),
-                    ));
+                    return Err(self.error(dollar, no_last_element(ty)));
                 }
                 return Ok(Selected::Last);
             }
@@ -2134,6 +2169,15 @@ impl Evaluator<'_> {
                             return Ok(Selected::Slice(low, high));
                         }
                         Some(ArrayDimension::Fixed(declared)) if !want => {
+                            let bounds = [left, right].map(|e| SyntaxElement::Node(e.clone()));
+                            if bounds.iter().any(|bound| self.leaves_unread(bound, want)) {
+                                for bound in &bounds {
+                                    self.check_unread_bound(bound)?;
+                                }
+                                // How many elements it has is part of the
+                                // type of a slice, which is then not known.
+                                return Err(Self::poison());
+                            }
                             return self.fixed_slice_type(
                                 array,
                                 *declared,
@@ -2146,10 +2190,7 @@ impl Evaluator<'_> {
                         _ => {}
                     }
                 }
-                return Err(self.error(
-                    select.text_range(),
-                    "an element of an array is selected by one index",
-                ));
+                return Err(self.error(select.text_range(), ONE_INDEX));
             }
             // The key of an associative array is read in the index type of
             // a declared one and on its own for the wildcard `*` (IEEE
@@ -2182,7 +2223,7 @@ impl Evaluator<'_> {
             // outside the string, as `getc` does (IEEE 1800-2017 §6.16,
             // Table 6-9). A string has no other select.
             if exprs.len() != 1 || operator.is_some() {
-                return Err(self.error(select.text_range(), "`string` has no bits to select"));
+                return Err(self.error(select.text_range(), no_bits(ty)));
             }
             let index = self
                 .string_index_for(&exprs[0], want)
@@ -2190,9 +2231,28 @@ impl Evaluator<'_> {
             return Ok(Selected::StringByte(index));
         }
         if ty.bit_width().is_none() {
-            return Err(self.error(select.text_range(), format!("`{ty}` has no bits to select")));
+            return Err(self.error(select.text_range(), no_bits(ty)));
         }
         let layout = PackedLayout::of(ty);
+        if self.unread_bounds && !want && exprs.len() == 2 {
+            for bound in &exprs {
+                self.check_unread_bound(&SyntaxElement::Node(bound.clone()))?;
+            }
+            let selected = match self.declared_selection(ty, select)? {
+                DeclaredSelection::One(selected)
+                | DeclaredSelection::Slice(selected)
+                | DeclaredSelection::Unsized(selected) => selected,
+                DeclaredSelection::FixedSlice => return Err(Self::poison()),
+            };
+            let selection = Selection {
+                lsb: None,
+                width: selected.bit_width().unwrap_or_default(),
+                sign: selected.sign().unwrap_or_default(),
+                two_state: ty.is_two_state(),
+                tag: None,
+            };
+            return Ok(Selected::Bits(selection, selected));
+        }
         // A select of a packed array counts elements of its first dimension
         // (IEEE 1800-2017 §7.4.6), whatever its element type.
         let packed_array = !layout.bits;
@@ -2288,6 +2348,123 @@ impl Evaluator<'_> {
             tag: None,
         };
         Ok(Selected::Bits(selection, selected_type))
+    }
+
+    /// What `select` takes of a value of type `ty` by the rules of
+    /// [`Self::selection`] that need no index: where a statement may not
+    /// run, a condition can guard its indices and bounds.
+    pub(super) fn declared_selection(
+        &mut self,
+        ty: &DataType,
+        select: &SyntaxNode,
+    ) -> Result<DeclaredSelection, Evaluated> {
+        use DeclaredSelection::*;
+        if *ty == DataType::Error {
+            return Ok(One(DataType::Error));
+        }
+        let exprs: Vec<SyntaxNode> = ast::exprs(select).collect();
+        let operator = part_select_operator(select);
+        let one_index = exprs.len() == 1 && operator.is_none();
+        if let Some(array) = ty.array() {
+            return match array.dims.first() {
+                Some(ArrayDimension::Queue { .. }) if exprs.len() == 2 && operator.is_none() => {
+                    let mut slice = array.clone();
+                    slice.dims[0] = ArrayDimension::Queue { bound: None };
+                    Ok(Slice(DataType::Array(slice)))
+                }
+                Some(ArrayDimension::Fixed(_)) if exprs.len() == 2 => Ok(FixedSlice),
+                _ if !one_index => Err(self.error(select.text_range(), ONE_INDEX)),
+                Some(ArrayDimension::Queue { .. }) => Ok(One(array.element_type())),
+                _ => match last_index(&exprs[0]) {
+                    Some(dollar) => Err(self.error(dollar, no_last_element(ty))),
+                    None => Ok(One(array.element_type())),
+                },
+            };
+        }
+        if *ty == DataType::String && one_index {
+            return Ok(One(DataType::Vector(VectorType::scalar(ElementType::Byte))));
+        }
+        if ty.bit_width().is_none() {
+            return Err(self.error(select.text_range(), no_bits(ty)));
+        }
+        let layout = PackedLayout::of(ty);
+        if one_index {
+            return Ok(One(layout.selected(None)));
+        }
+        Ok(match self.written_range(&layout, &exprs, operator) {
+            Some(range) => Slice(layout.selected(Some(range))),
+            None => {
+                let range = layout.range;
+                Unsized(layout.selected(Some(range)))
+            }
+        })
+    }
+
+    /// The range a part select of the first dimension of `layout` takes,
+    /// where its width is written in numbers alone: both bounds of
+    /// `[msb:lsb]`, or the width of `[base+:width]`, whose base is not read.
+    /// `None` for any other width, and for one no part select has, which is
+    /// reported where the statement runs.
+    fn written_range(
+        &mut self,
+        layout: &PackedLayout,
+        exprs: &[SyntaxNode],
+        operator: Option<SyntaxKind>,
+    ) -> Option<Range> {
+        let [left, right] = exprs else {
+            return None;
+        };
+        let right = self.written_number(right)?;
+        let range = match operator {
+            None => {
+                let left = self.written_number(left)?;
+                if layout.part_select_reversed(left, right) {
+                    return None;
+                }
+                Range::new(left, right)
+            }
+            Some(_) if right <= 0 => return None,
+            Some(kind) => layout.indexed_range(None, right - 1, kind == SyntaxKind::PLUS_COLON),
+        };
+        let width = range.width().saturating_mul(layout.element_width);
+        checked_width(width, "the select").is_ok().then_some(range)
+    }
+
+    /// The value of a bound written in numbers and operators alone. A name
+    /// gives none, a parameter included, since the condition that guards a
+    /// statement can test it, and neither does a call.
+    fn written_number(&mut self, node: &SyntaxNode) -> Option<i128> {
+        if !numbers_alone(node) {
+            return None;
+        }
+        // What is wrong with the bound is reported where it is read.
+        let mut unreported = Diagnostics::new();
+        let mut reader = self.in_constant_scope();
+        reader.diags = &mut unreported;
+        match reader.range_bound(node) {
+            Index::Known { number } => Some(number),
+            _ => None,
+        }
+    }
+
+    /// Whether a bound, a size or a count is typed and not read, as
+    /// [`Self::unread_bounds`] says.
+    pub(super) fn leaves_unread(&self, bound: &SyntaxElement, want: bool) -> bool {
+        self.unread_bounds
+            && !want
+            && match bound {
+                SyntaxElement::Node(node) => !numbers_alone(node),
+                SyntaxElement::Token(token) => token.kind() != SyntaxKind::NUMBER,
+            }
+    }
+
+    /// Checks a bound that is not read for being of an integral type, with
+    /// the patterns in it. `Err` when it was reported.
+    pub(super) fn check_unread_bound(&mut self, bound: &SyntaxElement) -> Result<(), Evaluated> {
+        match self.index_element_for(bound, false) {
+            Ok(Index::Broken) => Err(Self::poison()),
+            _ => Ok(()),
+        }
     }
 
     /// The selected range replaces the outer dimension of a fixed array.

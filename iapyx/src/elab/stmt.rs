@@ -1356,39 +1356,30 @@ impl Elaborator<'_> {
         }
     }
 
-    /// Only the storage written by a nonblocking assignment must outlive it.
-    /// Index expressions, the RHS and the delay can read automatic variables.
-    fn check_nonblocking_target_lifetime(&mut self, target: ExprId) {
-        let mut pending = vec![target];
-        while let Some(expr) = pending.pop() {
-            let expr = self.design().expr(expr);
-            match &expr.kind {
-                ExprKind::Select { base, .. } => pending.push(*base),
-                ExprKind::Concat(parts) => pending.extend(parts.iter().rev().copied()),
-                ExprKind::PatternTarget { elements, .. } => {
-                    pending.extend(elements.iter().rev().map(|element| element.target));
-                }
-                _ => {
-                    if let Some(error) = self.automatic_operand_error(
-                        expr,
-                        Code::Assignment,
-                        "a nonblocking assignment",
-                    ) {
-                        self.report(error);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Procedural continuous assignments and monitor tasks retain their
-    /// operands (§6.21). Walk the bound expressions, including target
-    /// indices and the actual arguments of calls through the hierarchy.
-    pub(super) fn check_retained_operands(&mut self) {
+    /// Reports the automatic variables named where IEEE 1800 §6.21 forbids
+    /// one: in the storage a nonblocking assignment writes, and in any
+    /// operand of a procedural continuous assignment or a monitor task,
+    /// target indices and the actual arguments of calls included. Runs on
+    /// the bound statements, after hierarchical calls resolve and the other
+    /// errors are known. A statement that already has an error at its
+    /// start, such as one a constant function cannot contain, keeps that
+    /// error alone.
+    pub(super) fn check_automatic_operands(&mut self) {
         let design = self.design();
         let mut errors = Vec::new();
         for stmt in design.stmts() {
+            if self.errors_at.contains(&(stmt.loc.unit, stmt.loc.start)) {
+                continue;
+            }
             let (code, what) = match &stmt.kind {
+                StmtKind::Assign {
+                    blocking: false,
+                    lhs,
+                    ..
+                } => {
+                    errors.extend(self.nonblocking_target_errors(*lhs));
+                    continue;
+                }
                 StmtKind::ProceduralAssign { kind, .. } => (
                     Code::Assignment,
                     format!("a procedural `{}`", kind.keyword()),
@@ -1420,6 +1411,29 @@ impl Elaborator<'_> {
         for error in errors {
             self.report(error);
         }
+    }
+
+    /// Only the storage written by a nonblocking assignment must outlive it.
+    /// Index expressions, the RHS and the delay can read automatic variables.
+    fn nonblocking_target_errors(&self, target: ExprId) -> Vec<Diagnostic> {
+        let mut errors = Vec::new();
+        let mut pending = vec![target];
+        while let Some(expr) = pending.pop() {
+            let expr = self.design().expr(expr);
+            match &expr.kind {
+                ExprKind::Select { base, .. } => pending.push(*base),
+                ExprKind::Concat(parts) => pending.extend(parts.iter().rev().copied()),
+                ExprKind::PatternTarget { elements, .. } => {
+                    pending.extend(elements.iter().rev().map(|element| element.target));
+                }
+                _ => errors.extend(self.automatic_operand_error(
+                    expr,
+                    Code::Assignment,
+                    "a nonblocking assignment",
+                )),
+            }
+        }
+        errors
     }
 
     fn automatic_operand_error(&self, expr: &Expr, code: Code, what: &str) -> Option<Diagnostic> {
@@ -1557,7 +1571,6 @@ impl Elaborator<'_> {
                 }
             }
             self.drive_reference(lhs, drive);
-            self.check_nonblocking_target_lifetime(lhs);
         }
         let kind = StmtKind::Assign {
             blocking,

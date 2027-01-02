@@ -349,8 +349,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   and generate conditions after the connection then read. The search
   checks local instances and named procedural blocks before searching
   upward for the whole path. An instance array reserves its name while
-  its bounds are unknown, as does a nested module, whose body is not
-  elaborated. Each rebuild checks the operand types again,
+  its bounds are unknown. A nested body searches its declaring instance
+  first. A nested program reserves its instance name even though its
+  body is not elaborated. Each rebuild checks the operand types again,
   since a nearer declaration can hide an enclosing string. A count can
   itself contain a string replication. Once those counts settle, the
   pass binds new `defparam` target indices. If another override makes
@@ -1643,14 +1644,20 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   block entry. Two or more initializers of one declaration form an unnamed
   block. In a fork, `StmtKind::Parallel::entry` holds these assignments so
   they run before any branch starts (IEEE 1800 A.6.3).
-  A nonblocking assignment can read an automatic block variable in its
-  value, target index, or delay. Writing an automatic block variable this
+  The arguments, the body variables and events and the return variable of an
+  `automatic` task or function are marked the same way.
+  A nonblocking assignment can read an automatic variable in its
+  value, target index, or delay. Writing an automatic variable this
   way is an error.
   Procedural continuous assignments and monitor tasks cannot reference
-  automatic block variables, including through select indices or function
+  automatic variables, including through select indices or function
   arguments (IEEE 1800 §6.21). An immediate `$display` call can read them.
+  These uses are checked once the other errors are known, and a statement
+  with an error at its start, as one a constant function cannot contain has,
+  keeps that error alone.
   The reference records cover [procedural force](elaboration-coverage/disagreements/178-retained-automatic-operands.md),
   [monitors](elaboration-coverage/disagreements/178-monitor-automatic-argument.md),
+  [the variables of a subroutine](elaboration-coverage/disagreements/1560-the-variables-of-an-automatic-subroutine.md),
   and [overlapping calls](elaboration-coverage/disagreements/178-enclosing-fork-activation.md).
   Both references read a variable of a block in an `automatic` task or function
   so, initialized at each call, where elaboration held its declaration

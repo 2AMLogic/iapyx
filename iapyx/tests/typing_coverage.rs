@@ -119,6 +119,12 @@ const PROBES: &[Probe] = &[
                  '{{a, b}, d} = c; return d; endfunction localparam P = f();",
     },
     Probe {
+        section: "§10.9",
+        construct: "operand of a concatenation that is assigned",
+        source: "typedef logic [1:0][3:0] t; function automatic int f(); logic [3:0] a, b, c; \
+                 {t'{a, b}, c} = 12'habc; return a; endfunction localparam int P = f();",
+    },
+    Probe {
         section: "§6.24",
         construct: "bit-stream cast from an integral value",
         source: "typedef byte b_t[4]; localparam b_t X = b_t'(32'h12345678);",

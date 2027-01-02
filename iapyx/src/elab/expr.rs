@@ -1459,6 +1459,7 @@ impl Elaborator<'_> {
                         self.design().subroutine(id).kind == SubroutineKind::Task
                     }
                     super::NonValueName::Genvar(_)
+                    | super::NonValueName::LocalDefinition(_)
                     | super::NonValueName::Clocking(_)
                     | super::NonValueName::Typedef { .. } => false,
                 },
