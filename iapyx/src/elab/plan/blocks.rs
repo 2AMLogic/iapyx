@@ -27,7 +27,55 @@ pub(super) fn scoped_blocks(
     process.descendants().filter_map(|node| opened_scope(&node))
 }
 
+/// The declaration reached through a named block, with any unnamed
+/// scopes around it. As in `block_segments`, a direct declaration wins
+/// over one lifted through an anonymous parent, then source order wins.
+pub(super) fn named_block(bodies: &[SyntaxNode], key: &str) -> Option<Vec<SyntaxNode>> {
+    let mut indirect = None;
+    for body in bodies {
+        let mut parents = Vec::<SyntaxNode>::new();
+        let mut nested = None::<TextRange>;
+        for (block, label) in scoped_blocks(body) {
+            let range = block.text_range();
+            if range == body.text_range() || nested.is_some_and(|outer| outer.contains_range(range))
+            {
+                continue;
+            }
+            while parents
+                .last()
+                .is_some_and(|parent| parent.text_range().end <= range.start)
+            {
+                parents.pop();
+            }
+            let Some(label) = label else {
+                parents.push(block);
+                continue;
+            };
+            // Another named block must appear as a segment of its own.
+            nested = Some(range);
+            if label.first_token_text().map(identifier_key) == Some(key) {
+                if parents.is_empty() {
+                    return Some(vec![block]);
+                }
+                indirect.get_or_insert_with(|| parents.iter().cloned().chain([block]).collect());
+            }
+        }
+    }
+    indirect
+}
+
 impl super::Scope {
+    /// An instance name is reserved even before its array bounds can be
+    /// read. A path through it cannot fall through to an enclosing scope.
+    pub(in crate::elab) fn declares_instance(&self, key: &str) -> bool {
+        self.items.iter().any(|item| match item {
+            GenerateKind::Item(Item::Instantiation(inst)) => inst
+                .instances()
+                .any(|instance| instance.name().map(identifier_key) == Some(key)),
+            _ => false,
+        })
+    }
+
     /// A same-scope declaration that is not lowered to a design object.
     /// Explicit generate labels reserve names even in unselected branches.
     pub(in crate::elab) fn other_declaration(&self, name: &str) -> Option<SyntaxNode> {

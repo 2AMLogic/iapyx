@@ -329,11 +329,15 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   hierarchy gives the type of `child.s`, so elaboration reads it there and
   builds the hierarchy again with the net declared, which the parameters
   and generate conditions after the connection then read. The search
-  follows the same path as the connection, including the final object
-  when searching upward. A count can itself contain a string replication.
-  Only after all such counts have been read does the pass bind new
-  `defparam` target indices, so `inst[$bits(m)].P` selects the right
-  element. Grouping parentheses keep a destination writable, as in the
+  checks local instances and named procedural blocks before searching
+  upward for the whole path. An instance array reserves its name while
+  its bounds are unknown. Each rebuild checks the operand types again,
+  since a nearer declaration can hide an enclosing string. A count can
+  itself contain a string replication. Once those counts settle, the
+  pass binds new `defparam` target indices. If another override makes
+  `inst[$bits(m)].P` readable on a later pass, that index binds then.
+  Earlier bindings in the same statement keep their original indices.
+  Grouping parentheses keep a destination writable, as in the
   output connection `.p({(x), y})`.
 
   Connections, assignments and procedural reads look up objects in

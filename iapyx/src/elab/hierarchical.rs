@@ -2136,14 +2136,10 @@ impl Elaborator<'_> {
                 });
         };
         let planned = &self.hierarchy.scopes[planned];
-        if !planned.incomplete_generates.is_empty() {
+        if !planned.incomplete_generates.is_empty() || planned.declares_instance(key) {
             return true;
         }
         let unread = planned.items.iter().any(|item| match item {
-            ast::GenerateKind::Item(Item::Instantiation(inst)) => inst
-                .syntax()
-                .child_nodes(INSTANCE)
-                .any(|instance| instance.child_text(NAME).map(identifier_key) == Some(key)),
             ast::GenerateKind::Item(item) => is_unread_item(item) && names(item.syntax()),
             _ => false,
         });

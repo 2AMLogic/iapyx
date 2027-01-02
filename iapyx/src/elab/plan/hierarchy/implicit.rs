@@ -18,6 +18,7 @@ use iapyx_syntax::SyntaxNode;
 use super::{
     const_fn, generate_construct, instantiation_target, loc, visit_generate_names, Builder,
     Context, DefinitionKind, IndexRead, Plan, Scope, ScopeId, ScopeKind, ScopeSegment,
+    StringCounts,
 };
 use crate::connections::{match_connections, Reached};
 use crate::design::{GateKind, Loc};
@@ -25,32 +26,33 @@ use crate::elab::hierarchical::{path_starts, PathStart};
 use crate::elab::{expr, items::gate_drives, ImplicitNets};
 use crate::typing::data_type::DataType;
 use crate::typing::scope::{identifier_key, Binding};
-use crate::typing::SELF;
+use crate::typing::{Diagnostics, Evaluator, MapScope, Resolver, SELF};
 
 impl Builder {
-    /// Reads each replication that waited for the hierarchy of this pass.
-    /// Says whether a count declared a net this pass did not declare where
-    /// the count is written: the pass is then run again, with that
-    /// replication known to repeat a string. The parameters and functions
-    /// the reads meet are no part of what the pass read.
-    pub(super) fn settle_string_counts(&mut self, design: &Plan) -> bool {
-        let settle = |builder: &mut Self| {
-            let mut again = false;
-            // A count can contain another replication that needs this
-            // hierarchy, even when the count itself declares no net.
-            while let Some((scope, replication)) = builder.awaited_counts.pop_front() {
-                let mut cx = Context {
-                    builder,
-                    design,
-                    scope,
-                    in_specparam: false,
-                };
-                again |= cx.settle_string_count(&replication);
-            }
-            again
-        };
-        let ((again, _), _) = self.collect_reads(|builder| builder.collect_calls(settle));
-        again
+    /// Classify all pending replications against the same built hierarchy.
+    /// A query must not itself declare a net or change what a later query
+    /// sees. Only the next build visits the counts in source order.
+    pub(super) fn settle_string_counts(&mut self, design: &Plan, cyclic: &StringCounts) {
+        self.collect_reads(|builder| {
+            builder.collect_calls(|builder| {
+                for (scope, replication) in std::mem::take(&mut builder.awaited_counts) {
+                    let mut cx = Context {
+                        builder,
+                        design,
+                        scope,
+                        in_specparam: false,
+                    };
+                    if cx.repeats_string(&replication) {
+                        let at = loc(builder.file(scope), replication.text_range());
+                        let key = (builder.scope_key(scope), at);
+                        if !cyclic.contains(&key) {
+                            builder.scopes[scope].scope.string_counts.insert(at);
+                            builder.string_counts.insert(key);
+                        }
+                    }
+                }
+            })
+        });
     }
 }
 
@@ -70,7 +72,7 @@ impl Context<'_> {
                 }
                 GenerateKind::Item(Item::Instantiation(inst)) => {
                     connections(self.design, inst, &mut |node, context| {
-                        self.implicit_operands(node, context);
+                        self.implicit_operands(node, context)
                     })
                 }
                 _ => {}
@@ -78,21 +80,16 @@ impl Context<'_> {
         }
     }
 
-    fn declare_implicit(&mut self, name: &str, node: &SyntaxNode) -> bool {
+    fn declare_implicit(&mut self, name: &str, node: &SyntaxNode) {
         let file = self.builder.file(self.scope);
         let key = identifier_key(name);
-        let at = loc(file, node.text_range());
         let state = &self.builder.scopes[self.scope];
-        // The first use in the source declares the net. A count that waited
-        // for the hierarchy is read after the uses that follow it.
-        let earlier = |declared: &Loc| declared.start <= at.start;
-        if state.declared_names.contains(key)
-            || state.scope.implicit_nets.get(key).is_some_and(earlier)
-        {
-            return false;
+        if state.declared_names.contains(key) || state.scope.implicit_nets.contains_key(key) {
+            return;
         }
+        let at = loc(file, node.text_range());
         if self.design.default_nettype_at(file, at.start).is_none() {
-            return false;
+            return;
         }
         // A previous declaration of any kind stands for the name. One that
         // an enclosing scope makes later does not (IEEE 1800 §6.10).
@@ -103,7 +100,7 @@ impl Context<'_> {
                 break;
             };
             if !declared.is_later_name(self.builder.file(owner), at) {
-                return false;
+                return;
             }
             around = self.builder.scopes[owner].scope.lexical_parent();
         }
@@ -111,17 +108,14 @@ impl Context<'_> {
             .scope
             .implicit_nets
             .insert(key.to_owned(), at);
-        true
     }
 
     /// Walk value operands, skipping names of callees, selected objects and
-    /// constant operands. Return whether a net was declared or moved to
-    /// an earlier use. The order within a connection matters too.
-    fn implicit_operands(&mut self, node: &SyntaxNode, context: ImplicitNets) -> bool {
+    /// constant operands. The order within a connection matters too.
+    fn implicit_operands(&mut self, node: &SyntaxNode, context: ImplicitNets) {
         if node.contains_error_node() {
-            return false;
+            return;
         }
-        let mut changed = false;
         // Left-associative expressions can be arbitrarily deep. Visit their
         // children in source order without consuming one frame per operator.
         let mut pending = vec![node.clone()];
@@ -135,7 +129,7 @@ impl Context<'_> {
                     if let Some(name) =
                         expr::simple_name(&node).filter(|name| !name.starts_with('$'))
                     {
-                        changed |= self.declare_implicit(name, &node);
+                        self.declare_implicit(name, &node);
                     }
                 }
                 CALL => {
@@ -183,7 +177,6 @@ impl Context<'_> {
             }
             pending[start..].reverse();
         }
-        changed
     }
 }
 
@@ -232,43 +225,24 @@ impl Context<'_> {
         }
         self.builder
             .awaited_counts
-            .push_back((self.scope, replication.clone()));
+            .push((self.scope, replication.clone()));
         let at = loc(self.builder.file(self.scope), replication.text_range());
         let key = (self.builder.scope_key(self.scope), at);
         self.builder.string_counts.contains(&key)
     }
 
-    /// Reads a replication that waited for the hierarchy, now that the pass
-    /// has built it. One that repeats a string is recorded in its scope for
-    /// lowering, and its count is read as where it is written. Says whether
-    /// that declared a net, or moved one that a later use had declared to
-    /// the count: the type queries of this pass did not see it there.
-    fn settle_string_count(&mut self, node: &SyntaxNode) -> bool {
+    fn repeats_string(&mut self, node: &SyntaxNode) -> bool {
         let replication = ast::Replication::from_syntax(node.clone());
-        let (Some(count), Some(inner)) = (replication.count(), replication.operand()) else {
+        let Some(inner) = replication.operand() else {
             return false;
         };
-        let hierarchical: Vec<(SyntaxNode, DataType)> = dotted_names(inner.syntax())
+        let hierarchical: Vec<_> = dotted_names(inner.syntax())
             .filter_map(|path| Some((path.clone(), self.hierarchical_type(&path)?)))
             .collect();
-        if hierarchical.is_empty()
-            || !const_fn::inspect_in_building(self, &hierarchical, |evaluator| {
+        !hierarchical.is_empty()
+            && const_fn::inspect_in_building(self, &hierarchical, |evaluator| {
                 evaluator.allows_runtime_count(inner.syntax())
             })
-        {
-            return false;
-        }
-        let at = loc(self.builder.file(self.scope), node.text_range());
-        self.builder.scopes[self.scope]
-            .scope
-            .string_counts
-            .insert(at);
-        // Remember the outer replication even if only a nested count
-        // declares a net. On a retry the walk at the connection then
-        // reaches both counts, and neither needs a second walk here.
-        let key = (self.builder.scope_key(self.scope), at);
-        self.builder.string_counts.insert(key)
-            && self.implicit_operands(&count, ImplicitNets::Input)
     }
 
     /// The type of the object a hierarchical name leads to in the hierarchy
@@ -307,10 +281,13 @@ impl Context<'_> {
         let mut within = Context {
             builder: &mut *self.builder,
             design: self.design,
-            scope: target,
+            scope: target.id,
             in_specparam: false,
         };
         const_fn::inspect_in_building(&mut within, &[], |evaluator| {
+            if !target.blocks.is_empty() {
+                return block_value_type(evaluator.scope, &target.blocks, key);
+            }
             match evaluator.scope.lookup(&[key])? {
                 Binding::Function(function) => Some(evaluator.function_return_type(&function)),
                 binding => binding.ty().cloned(),
@@ -328,23 +305,11 @@ impl Context<'_> {
         parents: &[ScopeSegment],
         key: &str,
         at: Loc,
-    ) -> Option<ScopeId> {
+    ) -> Option<ValueScope> {
         let (first, rest) = parents.split_first()?;
         let name = identifier_key(&first.identifier);
         let builder = &*self.builder;
         let scope = |id: ScopeId| &builder.scopes[id].scope;
-        let has_child = |id, name: &str| {
-            scope(id)
-                .children
-                .iter()
-                .any(|&child| identifier_key(scope(child).identifier()) == name)
-        };
-        // A generate block can see outer declarations, but only its own
-        // objects and functions can complete a value path through it.
-        let declares = |id, name: &str| {
-            let (visible, _) = builder.declaration(self.design, id, name, None);
-            visible.is_some_and(|(owner, decl)| owner == id && decl.is_value_name())
-        };
         if !from_root {
             let (visible, _) = builder.declaration(self.design, self.scope, name, Some(at));
             if visible.is_some_and(|(_, declared)| declared.is_value_name()) {
@@ -357,21 +322,16 @@ impl Context<'_> {
             |id| scope(id).lexical_parent(),
             |id| scope(id).parent,
         );
-        for start in starts {
-            let head = match start {
+        'search: for start in starts {
+            let local = matches!(start, PathStart::Local(_));
+            let mut target = match start {
                 PathStart::Local(id) | PathStart::Enclosing(id) => {
-                    if awaits_block(scope(id), name) {
-                        return None;
+                    match ValueScope::planned(id).child(builder, first) {
+                        Child::Found(child) => child,
+                        Child::Missing => continue,
+                        Child::Invalid if !local => continue,
+                        Child::Invalid | Child::Pending => return None,
                     }
-                    let Some(child) = builder.children_named(id, first) else {
-                        // A local array of this name with no such element
-                        // still decides the path.
-                        if matches!(start, PathStart::Local(_)) && has_child(id, name) {
-                            return None;
-                        }
-                        continue;
-                    };
-                    child
                 }
                 PathStart::Module(id) => {
                     let ScopeKind::Instance { definition } = scope(id).kind else {
@@ -382,38 +342,181 @@ impl Context<'_> {
                     {
                         continue;
                     }
-                    id
+                    ValueScope::planned(id)
                 }
-                PathStart::Root => builder.top_named(first)?,
+                PathStart::Root => ValueScope::planned(builder.top_named(first)?),
             };
-            let named = |&id: &ScopeId| !scope(id).is_unnamed_generate();
-            let mut target = Some(head).filter(named);
             for segment in rest {
-                let Some(id) = target else { break };
-                let name = identifier_key(&segment.identifier);
-                if awaits_block(scope(id), name) {
-                    return None;
-                }
-                target = builder.children_named(id, segment).filter(named);
                 // A member select ends the upward search too.
-                if target.is_none() && declares(id, name) {
+                if target.declares(self, identifier_key(&segment.identifier)) {
                     return None;
                 }
+                target = match target.child(builder, segment) {
+                    Child::Found(child) => child,
+                    Child::Missing | Child::Invalid if !local => continue 'search,
+                    _ => return None,
+                };
             }
-            if let Some(id) = target {
-                if declares(id, key) {
-                    return Some(id);
-                }
-                if has_child(id, key) || awaits_block(scope(id), key) {
-                    return None;
-                }
+            if target.declares(self, key) {
+                return Some(target);
             }
-            if matches!(start, PathStart::Local(_)) {
+            if local
+                || !matches!(
+                    target.child(builder, &ScopeSegment::new(key, [])),
+                    Child::Missing
+                )
+            {
                 return None;
             }
         }
         None
     }
+}
+
+/// A procedural block belongs to the hierarchy of values (IEEE 1800
+/// §9.3, §23.6), but does not create an instance or generate scope.
+struct ValueScope {
+    id: ScopeId,
+    blocks: Vec<SyntaxNode>,
+}
+
+enum Child {
+    Found(ValueScope),
+    Missing,
+    /// A named array without the requested element, or an unnamed generate.
+    Invalid,
+    /// A generate control or instance bound is not yet known.
+    Pending,
+}
+
+impl ValueScope {
+    fn planned(id: ScopeId) -> Self {
+        Self {
+            id,
+            blocks: Vec::new(),
+        }
+    }
+
+    fn child(&self, builder: &Builder, segment: &ScopeSegment) -> Child {
+        let scope = &builder.scopes[self.id].scope;
+        let key = identifier_key(&segment.identifier);
+        let bodies = if let Some(block) = self.blocks.last() {
+            std::slice::from_ref(block)
+        } else {
+            if awaits_block(scope, key) {
+                return Child::Pending;
+            }
+            if let Some(child) = builder.children_named(self.id, segment) {
+                return if builder.scopes[child].scope.is_unnamed_generate() {
+                    Child::Invalid
+                } else {
+                    Child::Found(Self::planned(child))
+                };
+            }
+            if scope
+                .children
+                .iter()
+                .any(|&child| identifier_key(builder.scopes[child].scope.identifier()) == key)
+            {
+                return Child::Invalid;
+            }
+            if scope.declares_instance(key) {
+                return Child::Pending;
+            }
+            scope.processes.as_slice()
+        };
+        let Some(blocks) = super::super::blocks::named_block(bodies, key) else {
+            return Child::Missing;
+        };
+        if !segment.indices.is_empty() {
+            return Child::Invalid;
+        }
+        let mut child = self.blocks.clone();
+        child.extend(blocks);
+        Child::Found(Self {
+            id: self.id,
+            blocks: child,
+        })
+    }
+
+    /// Only a declaration in this scope can complete a path through it.
+    fn declares(&self, cx: &Context<'_>, key: &str) -> bool {
+        if let Some(block) = self.blocks.last() {
+            return block_items(block)
+                .any(|(_, item)| item.child_text(NAME).map(identifier_key) == Some(key));
+        }
+        let (visible, _) = cx.builder.declaration(cx.design, self.id, key, None);
+        visible.is_some_and(|(owner, decl)| owner == self.id && decl.is_value_name())
+    }
+}
+
+fn block_items(block: &SyntaxNode) -> impl Iterator<Item = (SyntaxNode, SyntaxNode)> + '_ {
+    block
+        .child_nodes(BLOCK_ITEM)
+        .filter_map(|item| item.child_after_attributes())
+        .flat_map(|decl| {
+            decl.child_nodes(DECL_ITEM)
+                .chain(decl.child_nodes(PARAM_ASSIGN))
+                .map(move |item| (decl.clone(), item))
+        })
+}
+
+struct BlockNames<'a> {
+    outer: &'a dyn Resolver,
+    locals: MapScope,
+}
+
+impl Resolver for BlockNames<'_> {
+    fn lookup(&self, path: &[&str]) -> Option<Binding> {
+        self.locals.lookup(path).or_else(|| self.outer.lookup(path))
+    }
+
+    fn enclosing(&self) -> Option<&dyn Resolver> {
+        Some(self.outer)
+    }
+}
+
+/// Type the block declarations in source order. An earlier local can
+/// supply a type or bound and hide an instance declaration of its name.
+fn block_value_type(outer: &dyn Resolver, blocks: &[SyntaxNode], key: &str) -> Option<DataType> {
+    let mut scope = BlockNames {
+        outer,
+        locals: MapScope::new(),
+    };
+    let mut diagnostics = Diagnostics::new();
+    for block in blocks {
+        for (decl, item) in block_items(block) {
+            let Some(name) = item.child_text(NAME) else {
+                continue;
+            };
+            let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
+            let ty = evaluator.type_in(&decl);
+            let binding = match decl.kind() {
+                VAR_DECL => Binding::variable(evaluator.with_dimensions(
+                    &ty.unwrap_or_else(DataType::logic),
+                    &ast::DeclItem::from_syntax(item.clone()),
+                )),
+                PARAM_DECL => {
+                    let assign = ast::ParamAssign::from_syntax(item.clone());
+                    evaluator
+                        .parameter(
+                            &assign,
+                            ty.as_ref(),
+                            None,
+                            ast::ParamDecl::from_syntax(decl).is_type(),
+                        )
+                        .map(|(_, binding)| binding)
+                        .unwrap_or_else(|| Binding::variable(DataType::Error))
+                }
+                _ => Binding::variable(DataType::Error),
+            };
+            if identifier_key(name) == key && Some(block) == blocks.last() {
+                return binding.ty().cloned();
+            }
+            scope.locals.insert(name, binding);
+        }
+    }
+    None
 }
 
 fn connections(

@@ -506,6 +506,11 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_later_use_leaves_the_net_at_the_count_of_a_hierarchical_string_replication`
 - `tests/elaboration.rs::a_defparam_keeps_the_count_of_a_hierarchical_string_replication`
 - `tests/elaboration.rs::a_defparam_index_reads_the_count_of_a_hierarchical_string_replication`
+- `tests/elaboration.rs::a_defparam_index_waits_for_a_hierarchical_string_replication`
+- `tests/elaboration.rs::a_hierarchical_replication_finds_a_named_procedural_block`
+- `tests/elaboration.rs::a_hierarchical_replication_waits_for_the_local_instance_array`
+- `tests/elaboration.rs::a_hierarchical_replication_rechecks_an_upward_match_after_a_rebuild`
+- `tests/elaboration.rs::a_hierarchical_replication_cannot_change_its_own_operand_type`
 - `tests/elaboration.rs::a_hierarchical_replication_prefers_the_local_block_to_the_enclosing_instance`
 - `tests/elaboration.rs::a_hierarchical_replication_searches_upward_for_the_whole_path`
 - `tests/elaboration.rs::a_hierarchical_string_replication_can_itself_supply_a_count`
@@ -846,6 +851,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_parameter_of_a_block_is_read_for_each_instance_and_each_iteration`
 - `tests/elaboration.rs::a_defparam_does_not_reach_a_parameter_of_a_block`
 - `tests/elaboration.rs::a_defparam_that_reads_a_parameter_another_defparam_sets_is_read_again`
+- `tests/elaboration.rs::an_unresolved_defparam_index_reports_the_failed_binding`
 - `tests/elaboration.rs::a_defparam_prefers_a_child_to_its_same_named_enclosing_instance`
 - `tests/elaboration.rs::a_defparam_can_target_its_enclosing_instance_with_a_same_named_generate_block`
 - `tests/elaboration.rs::defparam_values_settle_through_a_scope_a_loop_and_a_branch_they_create`

@@ -7,7 +7,7 @@
 pub(super) mod const_fn;
 mod implicit;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use iapyx_syntax::ast::{self, AstNode, GenerateKind, Item};
 use iapyx_syntax::syntax_kind::SyntaxKind::*;
@@ -319,7 +319,7 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
         defparams: Vec::new(),
         defparam_values: BTreeMap::new(),
         defparam_sites: BTreeMap::new(),
-        defparam_statements: Vec::new(),
+        defparam_items: Vec::new(),
         active_defparams: Vec::new(),
         collect_level: None,
         pending_defparam: None,
@@ -330,7 +330,7 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
         ran: HashSet::new(),
         reads: Vec::new(),
         string_counts: BTreeSet::new(),
-        awaited_counts: VecDeque::new(),
+        awaited_counts: Vec::new(),
     };
     builder.pass(design, roots);
     if !builder.defparams.is_empty() {
@@ -829,11 +829,16 @@ impl Expressions for Context<'_> {
 /// distinct locations, even when they instantiate the same module.
 type ScopeSites = Vec<(Loc, Vec<i128>)>;
 
-struct CollectedDefparams {
+struct CollectedDefparam {
     scope_sites: ScopeSites,
-    assignments: std::ops::Range<usize>,
+    /// An item whose index could not be read is already at a collected
+    /// level, but still needs to bind in the next hierarchy.
+    assignment: Option<usize>,
     diagnostics: Vec<Diagnostic>,
 }
+
+/// Hierarchical string replications, keyed by instance path and source site.
+type StringCounts = BTreeSet<(Vec<ScopeSegment>, Loc)>;
 
 struct Builder {
     scopes: Vec<ScopeState>,
@@ -844,10 +849,10 @@ struct Builder {
     /// source order wins (IEEE 1364-2005 §12.2.1).
     defparam_values: BTreeMap<Vec<ScopeSegment>, BTreeMap<String, DefparamValue>>,
     /// Stable assignment indices, including for scopes that leave and return.
-    defparam_sites: BTreeMap<(Vec<ScopeSegment>, Loc), CollectedDefparams>,
-    /// Statements in traversal order, waiting for the implicit nets that
+    defparam_sites: BTreeMap<(Vec<ScopeSegment>, Loc), CollectedDefparam>,
+    /// Assignments in traversal order, waiting for the implicit nets that
     /// their target indices may read.
-    defparam_statements: Vec<(ScopeId, ast::Defparam)>,
+    defparam_items: Vec<(ScopeId, SyntaxNode)>,
     /// The current hierarchy's traversal order determines override precedence.
     active_defparams: Vec<usize>,
     /// After the initial walk, collect new statements only at a settled level.
@@ -867,15 +872,12 @@ struct Builder {
     ran: HashSet<Loc>,
     /// The parameters read while the hierarchy is built, by scope and index.
     reads: Vec<(ScopeId, usize)>,
-    /// The replications found to repeat a string a hierarchical name holds,
-    /// by the scope each stands in and where it is written. Each repeat of
-    /// a pass reads the counts that the builds before it found where they
-    /// are written (`implicit`). The next pass starts with none, as a
-    /// defparam can change what the name holds.
-    string_counts: BTreeSet<(Vec<ScopeSegment>, Loc)>,
+    /// The preceding build's string operands. A defparam can change the
+    /// repeated type, so each defparam pass starts with an empty set.
+    string_counts: StringCounts,
     /// The replications of this pass whose repeated value holds a
     /// hierarchical name, each with the scope of its connection.
-    awaited_counts: VecDeque<(ScopeId, SyntaxNode)>,
+    awaited_counts: Vec<(ScopeId, SyntaxNode)>,
 }
 
 impl Builder {
@@ -899,18 +901,34 @@ impl Builder {
         })
     }
 
-    /// Builds the hierarchy, and builds it again while a replication that
-    /// waited for it declares a net through its count (`implicit`). The net
-    /// is then declared where it is written, before the type queries that
-    /// read it. Each repeat adds a replication to `string_counts`, and the
-    /// hierarchy holds only so many, which bounds the repeats.
+    /// A rebuild reads the counts of hierarchical strings at their source
+    /// positions, including any nested replication in a count. Check the
+    /// whole set again, since a newly built scope or net can hide a string.
     fn pass(&mut self, design: &super::Plan, roots: &[usize]) {
         self.string_counts.clear();
+        let mut retractions = BTreeSet::new();
+        let mut cyclic = StringCounts::new();
         loop {
             self.build(design, roots);
-            if !self.settle_string_counts(design) {
+            let previous = std::mem::take(&mut self.string_counts);
+            self.settle_string_counts(design, &cyclic);
+            if previous == self.string_counts {
                 break;
             }
+            // Growth alone is bounded by the number of replication sites.
+            // Seeing the same set lose a count twice means it depends on
+            // its own declaration. Leave that count out and settle the rest.
+            if !previous.is_subset(&self.string_counts) && !retractions.insert(previous.clone()) {
+                cyclic.extend(previous.difference(&self.string_counts).cloned());
+                retractions.clear();
+            }
+        }
+        for (_, at) in cyclic {
+            self.diagnostics.push(Diagnostic::error(
+                Code::Parameter,
+                at,
+                "the type of the repeated value depends on the implicit net of its count",
+            ));
         }
         // Bind a new site's indices only in the settled hierarchy. A
         // provisional build can lack a count net and would cache a failed
@@ -920,8 +938,8 @@ impl Builder {
         for defparam in &mut self.defparams {
             defparam.gone = true;
         }
-        for (scope, statement) in std::mem::take(&mut self.defparam_statements) {
-            self.defparam(design, scope, &statement);
+        for (scope, item) in std::mem::take(&mut self.defparam_items) {
+            self.defparam(design, scope, &item);
         }
     }
 
@@ -931,7 +949,7 @@ impl Builder {
         self.diagnostics.clear();
         self.ran.clear();
         self.applied.clear();
-        self.defparam_statements.clear();
+        self.defparam_items.clear();
         for &definition in roots {
             let name = design.definitions[definition].name.clone();
             self.instantiate(
@@ -1661,7 +1679,8 @@ impl Builder {
                     self.instantiation(design, scope, inst, &duplicates)
                 }
                 GenerateKind::Item(Item::Defparam(dp)) => {
-                    self.defparam_statements.push((scope, dp.clone()));
+                    self.defparam_items
+                        .extend(dp.items().map(|item| (scope, item)));
                 }
                 GenerateKind::Item(Item::Bind(node)) => self.unsupported(
                     node,
@@ -2661,6 +2680,7 @@ impl Builder {
         expr: &SyntaxNode,
         site: IndexSite<'_>,
     ) -> Option<i64> {
+        let before = self.diagnostics.len();
         let mut cx = Context {
             builder: self,
             design,
@@ -2674,7 +2694,11 @@ impl Builder {
             IndexRead::Unaddressable(number) => number.to_string(),
             IndexRead::Overflow => expr.text().to_string(),
             IndexRead::Unknown => {
-                if !matches!(value, Value::Error) {
+                // Reading a parameter already in error may give no new
+                // diagnostic. Still account for the unbound override.
+                if !matches!(value, Value::Error)
+                    || (matches!(site, IndexSite::Defparam) && self.diagnostics.len() == before)
+                {
                     let (at, message) = match site {
                         IndexSite::Bound(array) => (
                             array,
@@ -2783,36 +2807,42 @@ impl Builder {
         Some((segments, names))
     }
 
-    fn defparam(&mut self, design: &super::Plan, scope: ScopeId, dp: &ast::Defparam) {
-        let at = loc(self.file(scope), dp.syntax().text_range());
+    /// Each item binds independently. A failed index can become readable
+    /// after another override selects a string, even when an earlier item
+    /// of this statement has already bound its target.
+    fn defparam(&mut self, design: &super::Plan, scope: ScopeId, item: &SyntaxNode) {
+        let at = loc(self.file(scope), item.text_range());
         let site = (self.scope_key(scope), at);
         let scope_sites = self.scope_sites(scope);
-        let collected = if let Some(collected) = self
+        let previous = self
             .defparam_sites
             .get(&site)
-            .filter(|collected| collected.scope_sites == scope_sites)
-        {
-            collected
+            .filter(|collected| collected.scope_sites == scope_sites);
+        let collected = if let Some(bound) = previous.filter(|site| site.assignment.is_some()) {
+            bound
         } else {
-            if self.defer_new_defparam(scope) {
+            if previous.is_none() && self.defer_new_defparam(scope) {
                 return;
             }
-            let start = self.defparams.len();
             let before = self.diagnostics.len();
-            self.read_defparam(design, scope, dp);
-            // The same statement in a replacement instance gets fresh target
+            let assignment = self.read_defparam(design, scope, item).map(|assignment| {
+                let index = self.defparams.len();
+                self.defparams.push(assignment);
+                index
+            });
+            // The same item in a replacement instance gets fresh target
             // indices. Its old binding no longer contributes an assignment.
             self.defparam_sites
                 .entry(site)
-                .insert_entry(CollectedDefparams {
+                .insert_entry(CollectedDefparam {
                     scope_sites,
-                    assignments: start..self.defparams.len(),
+                    assignment,
                     diagnostics: self.diagnostics.split_off(before),
                 })
                 .into_mut()
         };
         self.diagnostics.extend_from_slice(&collected.diagnostics);
-        for index in collected.assignments.clone() {
+        if let Some(index) = collected.assignment {
             self.defparams[index].scope = scope;
             self.defparams[index].gone = false;
             self.active_defparams.push(index);
@@ -2855,45 +2885,44 @@ impl Builder {
             })
     }
 
-    fn read_defparam(&mut self, design: &super::Plan, scope: ScopeId, dp: &ast::Defparam) {
+    fn read_defparam(
+        &mut self,
+        design: &super::Plan,
+        scope: ScopeId,
+        item: &SyntaxNode,
+    ) -> Option<Defparam> {
         let file = self.file(scope);
-        for item in dp.items() {
-            let Some(path) = item
-                .child_node(LVALUE)
-                .and_then(|lvalue| lvalue.child_node(PATH_EXPR))
-            else {
-                self.diagnostics.push(Diagnostic::error(
-                    Code::Parameter,
-                    loc(file, item.text_range()),
-                    "a defparam whose target is not a hierarchical name".to_owned(),
-                ));
-                continue;
-            };
-            // A target from `$root` (IEEE 1800 §23.3.1) is told by the parsed
-            // path: an instance written with an escaped name is not the root.
-            let from_root =
-                ast::PathExpr::cast(path.clone()).is_some_and(|path| path.name() == Some("$root"));
-            let Some(value_node) = ast::exprs(&item).next() else {
-                continue;
-            };
-            let (segments, ran) =
-                self.collect_calls(|builder| builder.defparam_segments(design, scope, &path));
-            let Some((segments, names)) = segments else {
-                continue;
-            };
-            self.defparams.push(Defparam {
-                ran,
-                scope,
-                gone: false,
-                reads: BTreeSet::new(),
-                from_root,
-                segments,
-                names,
-                expr: value_node,
-                node: item.clone(),
+        let Some(path) = item
+            .child_node(LVALUE)
+            .and_then(|lvalue| lvalue.child_node(PATH_EXPR))
+        else {
+            self.report(
+                item,
                 file,
-            });
-        }
+                "a defparam whose target is not a hierarchical name".to_owned(),
+            );
+            return None;
+        };
+        // A target from `$root` (IEEE 1800 §23.3.1) is told by the parsed
+        // path: an instance written with an escaped name is not the root.
+        let from_root =
+            ast::PathExpr::cast(path.clone()).is_some_and(|path| path.name() == Some("$root"));
+        let expr = ast::exprs(item).next()?;
+        let (segments, ran) =
+            self.collect_calls(|builder| builder.defparam_segments(design, scope, &path));
+        let (segments, names) = segments?;
+        Some(Defparam {
+            ran,
+            scope,
+            gone: false,
+            reads: BTreeSet::new(),
+            from_root,
+            segments,
+            names,
+            expr,
+            node: item.clone(),
+            file,
+        })
     }
 
     /// The top-level instance named `segment`, if the design has one.
@@ -3051,7 +3080,7 @@ impl Builder {
         let absent: HashSet<_> = self
             .defparam_sites
             .values()
-            .flat_map(|site| site.assignments.clone())
+            .filter_map(|site| site.assignment)
             .filter(|&index| self.defparams[index].gone)
             .collect();
         found.retain(|_, params| {

@@ -4591,6 +4591,218 @@ fn a_defparam_index_reads_the_count_of_a_hierarchical_string_replication() {
     }
 }
 
+/// The first pass sees a packed operand. Once the first override selects
+/// the string, retry only the index that could not bind. The other index
+/// in the same statement must still select the original element.
+#[test]
+fn a_defparam_index_waits_for_a_hierarchical_string_replication() {
+    for index in ["W", "$bits(m)"] {
+        let found = systemverilog(&format!(
+            "module source #(parameter P = 1);
+               if (P == 2) begin : g string s; end else begin : g wire s; end
+             endmodule
+             module leaf(input var string p); endmodule
+             module sub #(parameter P = 1);
+               if (P == 2) begin : two wire y; end
+             endmodule
+             module top;
+               source child();
+               defparam child.P = 2;
+               parameter I = 0;
+               sub inst[1:0]();
+               leaf v(.p({{m{{child.g.s}}}}));
+               localparam int W = $bits(m);
+               defparam I = 1, inst[I].P = 3, inst[{index}].P = 2;
+             endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{index}: {}", found.render());
+        assert!(is_the_implicit_wire(&found, "top.m"));
+        assert_eq!(value_of(&found, "top.W"), Some(int_const(1)));
+        assert_eq!(value_of(&found, "top.I"), Some(int_const(1)));
+        assert_eq!(value_of(&found, "top.inst[0].P"), Some(int_const(3)));
+        assert_eq!(
+            value_of(&found, "top.inst[1].P"),
+            Some(int_const(2)),
+            "{index}"
+        );
+        assert!(found.design.find("top.inst[1].two.y").is_some());
+    }
+}
+
+/// Check the object selected by lowering as well as the count seen by
+/// the parameter and the generate control during planning.
+fn check_shadowed_count(found: &Elaborated, scope: &str, operand: &str, string: bool) {
+    let count = format!("{scope}.m");
+    let actual = found
+        .design
+        .instance(instance(found, &format!("{scope}.v")))
+        .connections[0]
+        .expr
+        .unwrap();
+    let target = object(found, operand);
+    let width = value_of(found, &format!("{scope}.W"));
+    let generated = found.design.find(&format!("{scope}.one.y"));
+    if string {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(is_the_implicit_wire(found, &count));
+        assert_eq!(operands(found, actual), [object(found, &count), target]);
+        assert_eq!(width, Some(int_const(1)));
+        assert!(generated.is_some());
+    } else {
+        let unknown = "`m` is not a name this scope knows";
+        assert_eq!(
+            errors_at(found),
+            [
+                ("m", "nothing declares `m`"),
+                ("m", unknown),
+                ("m", unknown)
+            ],
+            "{}",
+            found.render()
+        );
+        assert_eq!(operands(found, actual), [target]);
+        assert!(found.design.find(&count).is_none());
+        assert_eq!(width, None);
+        assert!(generated.is_none());
+    }
+}
+
+#[test]
+fn a_hierarchical_replication_finds_a_named_procedural_block() {
+    for (outer, body, string) in [
+        ("string", "begin : child logic s; end", false),
+        ("wire", "begin : child string s; end", true),
+        (
+            "wire",
+            "begin logic b; begin : child string s; end end",
+            true,
+        ),
+        ("string", "begin : child logic a; var type(a) s; end", false),
+        ("wire", "begin : child string a; var type(a) s; end", true),
+        (
+            "wire",
+            r#"begin : child localparam string t = "x"; localparam s = t; end"#,
+            true,
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module source; {outer} s; endmodule
+             module leaf(input var string p); endmodule
+             module wrap;
+               string a;
+               initial {body}
+               leaf v(.p({{m{{child.s}}}}));
+               {COUNT_QUERIES}
+             endmodule
+             module top; source child(); wrap u(); endmodule"
+        ));
+        check_shadowed_count(&found, "top.u", "top.u.child.s", string);
+    }
+}
+
+#[test]
+fn a_hierarchical_replication_waits_for_the_local_instance_array() {
+    for bound in ["1", "$bits(n)"] {
+        let found = systemverilog(&format!(
+            "module source; string s; endmodule
+             module packedsource; wire s; endmodule
+             module leaf(input var string p); endmodule
+             module wrap;
+               source r();
+               leaf w(.p({{n{{r.s}}}}));
+               packedsource child[{bound}:0]();
+               leaf v(.p({{m{{child[0].s}}}}));
+               {COUNT_QUERIES}
+             endmodule
+             module top; source child[1:0](); wrap u(); endmodule"
+        ));
+        assert!(is_the_implicit_wire(&found, "top.u.n"));
+        check_shadowed_count(&found, "top.u", "top.u.child[0].s", false);
+    }
+}
+
+/// The closer instance gains an implicit s after the first lookup. Its
+/// packed net must displace the provisional string even in type queries.
+#[test]
+fn a_hierarchical_replication_rechecks_an_upward_match_after_a_rebuild() {
+    let found = systemverilog(
+        "module source; string s; endmodule
+         module leaf(input var string p); endmodule
+         module wrap;
+           leaf v(.p({m{child.s}}));
+           localparam int W = $bits(m);
+         endmodule
+         module near_source; source r(); leaf w(.p({s{r.s}})); endmodule
+         module mid; wrap u(); near_source child(); endmodule
+         module top; source child(); mid a(); endmodule",
+    );
+    let target = object(&found, "top.a.child.s");
+    assert!(found.design.object(target).implicit);
+    let actual = found
+        .design
+        .instance(instance(&found, "top.a.u.v"))
+        .connections[0]
+        .expr
+        .unwrap();
+    assert_eq!(operands(&found, actual), [target]);
+    assert_eq!(
+        errors_at(&found),
+        [
+            ("m", "nothing declares `m`"),
+            ("m", "`m` is not a name this scope knows"),
+        ]
+    );
+    assert!(found.design.find("top.a.u.m").is_none());
+    assert_eq!(value_of(&found, "top.a.u.W"), None);
+}
+
+/// With no local m, wrap.m reaches the string in top.wrap. Introducing
+/// m would make the module name resolve to this instance's own wire.
+#[test]
+fn a_hierarchical_replication_cannot_change_its_own_operand_type() {
+    let found = systemverilog(
+        "module source; string m; endmodule
+         module leaf(input var string p); endmodule
+         module wrap;
+           leaf v(.p({m{wrap.m}}));
+           localparam int W = $bits(m);
+         endmodule
+         module top; source wrap(); wrap u(); endmodule",
+    );
+    assert!(
+        found
+            .diagnostics
+            .iter()
+            .any(|error| error.message.contains("depends on the implicit net")),
+        "{}",
+        found.render()
+    );
+    assert!(found.design.find("top.u.m").is_none());
+    assert_eq!(value_of(&found, "top.u.W"), None);
+}
+
+#[test]
+fn an_unresolved_defparam_index_reports_the_failed_binding() {
+    let found = systemverilog(
+        "module sub #(parameter P = 1); endmodule
+         module top;
+           localparam int W = $bits(m);
+           sub inst[1:0]();
+           defparam inst[0].P = 3, inst[W].P = 2;
+         endmodule",
+    );
+    assert!(
+        errors_at(&found).contains(&(
+            "W",
+            "an index of a defparam target that is not a constant integer"
+        )),
+        "{}",
+        found.render()
+    );
+    assert_eq!(value_of(&found, "top.inst[0].P"), Some(int_const(3)));
+    assert_eq!(value_of(&found, "top.inst[1].P"), Some(int_const(1)));
+}
+
 /// In a value path the local block wins over the enclosing instance of
 /// the same name (IEEE 1800 §23.8), whichever one holds a string.
 #[test]
