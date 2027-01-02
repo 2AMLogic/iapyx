@@ -70,7 +70,7 @@ impl<'v> PathDelay<'v> {
         };
         self.once(Constant::Parameter(id, index), || {
             let mut cx = self.initializer(scopes, source.scope, false);
-            let of = (param.name.as_str(), module_name(scopes, id));
+            let of = (param.name(), module_name(scopes, id));
             let (value, inferred) = if source.defparam {
                 match param::evaluate_defparam(&mut cx, &source.expr, &param.ty, of) {
                     (Value::Error, _) => return None,
@@ -106,7 +106,7 @@ impl<'v> PathDelay<'v> {
         }
         self.once(Constant::Specparam(id, index), || {
             let mut cx = self.initializer(scopes, id, true);
-            let of = (specparam.name.as_str(), module_name(scopes, id));
+            let of = (specparam.declared.name.as_str(), module_name(scopes, id));
             let (value, inferred) = param::evaluate(&mut cx, initializer, &specparam.ty, of);
             binding(&value, &specparam.ty.clone().with_value(inferred))
         })
