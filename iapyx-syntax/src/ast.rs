@@ -2920,14 +2920,22 @@ impl IfStmt {
         exprs(&self.0).next()
     }
 
-    /// The then branch.
+    /// The then branch, a null statement included.
     pub fn then_branch(&self) -> Option<Stmt> {
-        Stmt::cast(self.0.child_node(STMT)?)
+        self.branches().next()
     }
 
-    /// The else branch, when there is one.
+    /// The else branch, when there is one, a null statement included.
     pub fn else_branch(&self) -> Option<Stmt> {
-        self.0.child_nodes(STMT).nth(1).and_then(Stmt::cast)
+        self.branches().nth(1)
+    }
+
+    /// The branches in the order they are written. Each is a statement or a
+    /// null statement (IEEE 1364-2005 §9.4, Annex A.6.6; IEEE 1800-2017
+    /// §12.4), and the lone `;` of a null one holds its position: in
+    /// `if (c) ; else s`, `s` is the else branch.
+    fn branches(&self) -> impl Iterator<Item = Stmt> + use<> {
+        self.0.children().filter_map(stmt_or_null)
     }
 }
 

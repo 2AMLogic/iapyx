@@ -1295,6 +1295,59 @@ fn reported_text(expression: &str, range: iapyx_syntax::TextRange) -> String {
     node.text()[range.start.as_usize() - offset..range.end.as_usize() - offset].to_owned()
 }
 
+/// A fixed-size bit-stream cast (§6.24.3) takes the operand at its own
+/// width. An array and a struct can both receive all 32 bits.
+#[test]
+fn bit_stream_casts_from_integral_values_to_unpacked_types_are_reported() {
+    let scope = scope_of_sv(
+        "typedef byte b_t[4]; typedef struct { shortint hi; shortint lo; } s_t; \
+         typedef struct { b_t data; bit flag; } nested_t;",
+    );
+    for expression in [
+        "b_t'(32'h12345678)",
+        "s_t'(32'h12345678)",
+        "nested_t'({32'h12345678, 1'b1})",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+        assert!(
+            diagnostics.errors().is_empty(),
+            "{expression}: {diagnostics:?}"
+        );
+        let [report] = diagnostics.unsupported_constructs() else {
+            panic!("{expression}: {diagnostics:?}");
+        };
+        assert!(report.message.contains("bit-stream cast"), "{report:?}");
+        assert_eq!(reported_text(expression, report.range), expression);
+    }
+}
+
+#[test]
+fn invalid_casts_to_unpacked_types_are_language_errors() {
+    let scope = scope_of_sv(
+        "typedef byte b_t[4]; typedef real r_t[1]; typedef struct { r_t data; } s_t; \
+         typedef byte wide_t[8];",
+    );
+    for expression in [
+        "r_t'(64'h12345678)",
+        "s_t'(64'h12345678)",
+        "b_t'(16'h1234)",
+        "b_t'(1.25)",
+        "wide_t'(1.25)",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{expression}: {diagnostics:?}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {diagnostics:?}");
+        };
+        assert_eq!(reported_text(expression, error.range), expression);
+    }
+}
+
 /// A string cast to an integer type is the unsigned constant of its bytes:
 /// the type keeps its low bytes when it is narrower, with the low bits of
 /// the byte its width cuts, zeros extend it at the left when the type is
@@ -16461,6 +16514,44 @@ fn a_runtime_system_function_in_an_index_of_an_untaken_statement_is_accepted() {
     );
 }
 
+/// A null statement as the first branch of an `if` leaves the statement
+/// after `else` its side of the condition where typing folds the condition
+/// without running the function: the index in a branch the condition leaves
+/// is excused, and the index in the branch it takes is read, in a call an
+/// operand skips as in one that runs, as with `begin end` for the `;`.
+#[test]
+fn a_runtime_system_function_beside_a_null_branch_is_excused_where_the_condition_leaves_it() {
+    for null in [";", "begin end"] {
+        let scope = scope_of_sv(&format!(
+            "function automatic int left(); int c[2]; \
+               if (1) {null} else return c[$random()]; return 1; endfunction \
+             function automatic int taken(); int c[2]; \
+               if (0) {null} else return c[$random()]; return 1; endfunction"
+        ));
+        for call in ["left()", "1 || left()"] {
+            let mut diagnostics = Diagnostics::new();
+            assert_eq!(
+                eval_sv_diags(&scope, call, &mut diagnostics).and_then(|value| value.to_i128()),
+                Some(1),
+                "{call} with `{null}`"
+            );
+            assert!(
+                diagnostics.is_empty(),
+                "{call} with `{null}`: {diagnostics:?}"
+            );
+        }
+        for call in ["taken()", "1 || taken()"] {
+            let mut diagnostics = Diagnostics::new();
+            eval_sv_diags(&scope, call, &mut diagnostics);
+            assert_eq!(
+                diagnostics.messages(),
+                ["`$random` is not a constant system function"],
+                "{call} with `{null}`"
+            );
+        }
+    }
+}
+
 /// Where the statement runs, the evaluator reads the index, and a module
 /// variable there is reported as a bare read of it is. A type query reads
 /// the declared type alone.
@@ -24168,7 +24259,11 @@ fn casting_an_aggregate_is_reported() {
     let scope = scope_of_sv("typedef logic [15:0] word_t; localparam byte A[2] = '{8'h12, 8'h34};");
     let mut diagnostics = Diagnostics::new();
     assert_eq!(eval_sv_diags(&scope, "word_t'(A)", &mut diagnostics), None);
-    assert!(!diagnostics.messages().is_empty());
+    assert!(diagnostics.errors().is_empty(), "{diagnostics:?}");
+    let [report] = diagnostics.unsupported_constructs() else {
+        panic!("{diagnostics:?}");
+    };
+    assert_eq!(reported_text("word_t'(A)", report.range), "word_t'(A)");
 }
 
 #[test]
@@ -36292,6 +36387,68 @@ fn misuses_of_a_matches_condition_are_errors() {
             diagnostics.messages()
         );
         assert!(!diagnostics.errors().is_empty(), "{source}");
+    }
+}
+
+/// A null statement is the first branch of a `matches` condition as any
+/// other statement is: the `else` branch runs where the predicate does not
+/// hold, and the variables of the pattern end before it, so a name there is
+/// the one declared outside the pattern, or an error where none is, whether
+/// or not the call runs the branch (IEEE 1800-2017 §12.6.2).
+#[test]
+fn a_null_first_branch_of_a_matches_condition_leaves_the_else_branch() {
+    let scope = scope_of_sv(
+        "function automatic int f(input int c); \
+           f = 5; \
+           if (c matches 1) ; else f = 9; \
+         endfunction \
+         function automatic int g(input int c); \
+           int t = 40; \
+           g = 5; \
+           if (c matches .t &&& t == 1) ; else g = t; \
+         endfunction \
+         function automatic int h(input int c); \
+           h = 5; \
+           if (c matches .t &&& t == 1) h = t + 1; else ; \
+         endfunction",
+    );
+    for (call, expected) in [
+        ("f(1)", 5),
+        ("f(0)", 9),
+        ("g(1)", 5),
+        // The `else` branch reads the local the pattern variable shadows.
+        ("g(0)", 40),
+        ("h(1)", 2),
+        ("h(0)", 5),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+    // A call that runs the `;`, one that runs the `else` branch, and one an
+    // operand skips, whose body is checked without a frame.
+    for call in ["f(1)", "f(0)", "1 || f(1)"] {
+        let source = format!(
+            "module m; function automatic int f(input int c); f = 5; \
+             if (c matches .t &&& t == 1) ; else f = t; endfunction \
+             localparam int R = {call}; endmodule"
+        );
+        let (scope, diagnostics) = module_reporting_sv(&source);
+        let [error] = diagnostics.errors() else {
+            panic!("{call}: {diagnostics:?}");
+        };
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{call}: {diagnostics:?}"
+        );
+        assert_eq!(
+            error.message, "`t` is not a name this scope knows",
+            "{call}"
+        );
+        assert_eq!(
+            error.range.start.as_usize(),
+            source.find("f = t;").unwrap() + 4,
+            "{call}"
+        );
+        assert!(scope.get("R").and_then(Binding::value).is_none(), "{call}");
     }
 }
 
