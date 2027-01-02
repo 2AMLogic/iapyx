@@ -264,7 +264,14 @@ impl Elaborator<'_> {
         let connection = ctx.connection(element.is_some());
         if self.design().def(def).kind == DefKind::Udp {
             let terminals = self.primitive_terminals(connection, node, &instance, def);
-            let terminals = self.array_terminals(terminals, element, "primitive");
+            let name = self.design().def(def).name.clone();
+            let terminals = self.array_terminals(
+                terminals,
+                element,
+                "primitive",
+                &name,
+                "IEEE 1800 clause 29",
+            );
             (terminals, self.primitive_delay(ctx, instantiation))
         } else {
             (self.connections(connection, &instance, def), None)
@@ -867,7 +874,8 @@ impl Elaborator<'_> {
                 loc,
             });
         }
-        let terminals = self.array_terminals(terminals, element, "gate");
+        let terminals =
+            self.array_terminals(terminals, element, "gate", kind.name(), "IEEE 1800 §28.3.6");
         let gate = self.builder.add_instance(Instance {
             def,
             name: name.to_owned(),
@@ -926,14 +934,38 @@ impl Elaborator<'_> {
     }
 
     /// Gates and user-defined primitives have one-bit terminals (IEEE
-    /// 1800 §28.3.6 and clause 29). Split only after binding by position
-    /// or name, leaving the other terminals connected on a width error.
+    /// 1800 §28.3.6 and clause 29). A terminal that is an unpacked array, a
+    /// whole array, a word with a dimension left or a slice, is an error at
+    /// the terminal and the terminal is left unconnected, in a single
+    /// instance as in an array, as both references refuse a whole array. The
+    /// rest is split only after binding by position or name, leaving the
+    /// other terminals connected on a width error.
     fn array_terminals(
         &mut self,
         mut terminals: Vec<Connection>,
         element: Option<ArrayElement>,
         kind: &str,
+        name: &str,
+        clause: &str,
     ) -> Vec<Connection> {
+        for terminal in &mut terminals {
+            let Some(actual) = terminal.expr else {
+                continue;
+            };
+            let Some(dims) = self.array_dims_of(actual) else {
+                continue;
+            };
+            let text = self.design().expr_text(actual);
+            self.error(
+                Code::Connection,
+                terminal.loc,
+                format!(
+                    "a terminal of the {kind} `{name}` takes a value with no unpacked \
+                     dimension, and `{text}` has `{dims}` ({clause})"
+                ),
+            );
+            terminal.expr = None;
+        }
         let Some(element) = element else {
             return terminals;
         };

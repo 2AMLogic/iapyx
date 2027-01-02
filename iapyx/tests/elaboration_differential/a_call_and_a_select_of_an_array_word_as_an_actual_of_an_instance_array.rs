@@ -455,8 +455,6 @@ fn an_actual_of_an_instance_array_the_references_refuse_is_refused_as_elaboratio
     };
     let width = "a terminal of a gate array of 2 gates takes `1` bit, to each gate, or `2` bits, \
                  split between them, and `g(a)` has 4";
-    let section = " (IEEE 1364-2005 clauses 7, 8, §12.1; IEEE 1800 clauses 23, 28, 29) is not \
-                   elaborated yet";
     // What elaboration reports of the instance `instances`: one error,
     // `message`, where its `needle` stands.
     let reported = |instances: &str, needle: &str, message: String| {
@@ -512,7 +510,7 @@ fn an_actual_of_an_instance_array_the_references_refuse_is_refused_as_elaboratio
             reported(
                 "buf gw[1:0] (y, words);\n",
                 "words);",
-                format!("an actual of an instance array of another kind, `words`{section}"),
+                no_dimension("gate", "buf", "words", "[1:0]").to_owned(),
             ),
             Err("Array words needs an array index here"),
             Err("Illegal assignment: types are not assignment compatible"),
@@ -523,7 +521,7 @@ fn an_actual_of_an_instance_array_the_references_refuse_is_refused_as_elaboratio
             reported(
                 "buf gp[1:0] (y, m[1]);\n",
                 "m[1]);",
-                format!("an actual of an instance array of another kind, `m[1]`{section}"),
+                no_dimension("gate", "buf", "m[1]", "[1:0]").to_owned(),
             ),
             Err("needs 2 indices, but got only 1"),
             Err("unpacked aggregate and integral type"),

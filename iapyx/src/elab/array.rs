@@ -776,6 +776,29 @@ impl Elaborator<'_> {
         })
     }
 
+    /// The unpacked dimensions `actual` keeps when it is a name, a word or
+    /// a slice of an unpacked array, and `None` for a value of another type.
+    /// A slice is shown by the bounds it writes, in the range of its
+    /// declaration. A call, a concatenation and a conditional can each give
+    /// an array (IEEE 1800 §5.9, §10.10, §11.4.11), and none of them is
+    /// judged here.
+    pub(super) fn array_dims_of(&self, actual: ExprId) -> Option<String> {
+        if !matches!(
+            self.design().expr(actual).kind,
+            ExprKind::Ref(_) | ExprKind::Select { .. }
+        ) {
+            return None;
+        }
+        let dims = match self.unpacked_actual(actual) {
+            Some(supplied) => supplied.ty.dims,
+            None => match self.stored_type(actual)? {
+                DataType::Array(array) if !array.dims.is_empty() => array.dims,
+                _ => return None,
+            },
+        };
+        Some(dims.iter().map(ArrayDimension::to_string).collect())
+    }
+
     /// Whether `actual` is known to give no unpacked array. A string
     /// literal, a concatenation, a conditional and a call can each give one
     /// (IEEE 1800 §5.9, §10.10, §11.4.11), so none of them is judged here.
