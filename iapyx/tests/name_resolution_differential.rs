@@ -2249,6 +2249,91 @@ fn upward_lookup_from_a_live_generate_block_matches_icarus() {
     }
 }
 
+/// A module declared in a module (IEEE 1800 §23.4). One without ports that
+/// nothing instantiates is instantiated once under its own name, one with
+/// ports is ignored, the names around it are visible in it, and a
+/// hierarchical name goes through its instance: Icarus Verilog 13.0 reads
+/// each so, and the resolver builds the same instances. An instantiation
+/// names the nested module, which Icarus Verilog 13.0 does not find.
+/// Verilator 5.054 reports every nested module as unsupported.
+#[test]
+fn nested_modules_follow_the_standard_as_icarus_reads_them() {
+    // Each program, the instances the resolver builds, and what Icarus
+    // Verilog prints when it runs it, or the error it refuses it with.
+    let programs: [(&str, &[&str], Result<&str, &str>); 5] = [
+        (
+            "module top;\n  module inner;\n    initial $display(\"%m\");\n  endmodule\nendmodule\n",
+            &["top", "top.inner"],
+            Ok("top.inner\n"),
+        ),
+        (
+            "module top;\n  module inner(input wire a);\n    initial $display(\"%m\");\n  \
+             endmodule\nendmodule\n",
+            &["top"],
+            Ok(""),
+        ),
+        (
+            "module top;\n  wire outer = 1;\n  module inner;\n    \
+             initial #1 $display(\"%m %b\", outer);\n  endmodule\nendmodule\n",
+            &["top", "top.inner"],
+            Ok("top.inner 1\n"),
+        ),
+        (
+            "module top;\n  module inner;\n    wire x = 1;\n  endmodule\n  \
+             initial #1 $display(\"%b %b\", inner.x, top.inner.x);\nendmodule\n",
+            &["top", "top.inner"],
+            Ok("1 1\n"),
+        ),
+        (
+            "module top;\n  module inner;\n    initial $display(\"%m\");\n  endmodule\n  \
+             inner i();\nendmodule\n",
+            &["top", "top.i"],
+            Err("Unknown module type: inner"),
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "nested-modules");
+    for (index, (program, instances, icarus)) in programs.into_iter().enumerate() {
+        assert_eq!(ours(program).unwrap(), Vec::<String>::new(), "{program}");
+        let design = Design::resolve_one("top.sv", program);
+        let built: Vec<String> = (1..design.instances().len())
+            .map(|id| design.instance_path(id).join("."))
+            .collect();
+        assert_eq!(built, instances, "{program}");
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).unwrap();
+        for (name, _, version) in references() {
+            if name == "iverilog" {
+                let compiled = iverilog(&source, work.path(), index);
+                match icarus {
+                    Ok(printed) => {
+                        compiled.unwrap_or_else(|error| panic!("{version}: {program}\n{error}"));
+                        let run = Command::new("vvp")
+                            .arg("-n")
+                            .arg(work.path().join(format!("case{index}.vvp")))
+                            .output()
+                            .expect("vvp runs");
+                        assert_eq!(
+                            String::from_utf8_lossy(&run.stdout),
+                            printed,
+                            "{version}: {program}"
+                        );
+                    }
+                    Err(fragment) => {
+                        let error = compiled.expect_err("Icarus finds no nested module");
+                        assert!(error.contains(fragment), "{version}: {program}\n{error}");
+                    }
+                }
+            } else {
+                let error = verilator(&source).expect_err("Verilator reads no nested module");
+                assert!(
+                    error.contains("module decls within module decls"),
+                    "{version}: {program}\n{error}"
+                );
+            }
+        }
+    }
+}
+
 /// A hierarchical name whose first name is an instance is read in the
 /// instance of the block it is written in (IEEE 1800 §27.5). In a block
 /// that is not elaborated it is in no instance and nothing of its path is

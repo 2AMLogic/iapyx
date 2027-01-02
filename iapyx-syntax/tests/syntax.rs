@@ -3031,6 +3031,13 @@ fn an_item_body_ends_only_at_a_description_it_cannot_hold() {
         "interface i; interface class ic; endclass int z; endinterface",
         "interface i; program p; endprogram int z; endinterface",
         "interface i; program automatic p; endprogram int z; endinterface",
+        // A module holds modules and interfaces, and an interface holds
+        // interfaces (§A.1.4, §A.1.6).
+        "module m; module x; endmodule int z; endmodule",
+        "module m; (* keep *) macromodule x; endmodule int z; endmodule",
+        "module m; module automatic x; endmodule int z; endmodule",
+        "module m; interface x; endinterface int z; endmodule",
+        "interface i; (* keep *) interface x; endinterface int z; endinterface",
     ] {
         let parse = iapyx_syntax::parse_systemverilog(source);
         assert!(parse.is_ok(), "{}", parse.render("t.sv"));

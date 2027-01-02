@@ -238,6 +238,187 @@ fn expression(found: &Elaborated, id: ExprId, out: &mut Vec<iapyx::design::Objec
 
 // ---- what a design holds --------------------------------------------------
 
+/// The path of every instance of the design: each root, then what is
+/// under it.
+fn instance_paths(found: &Elaborated) -> Vec<String> {
+    let design = &found.design;
+    let mut pending: Vec<_> = design.roots().iter().rev().copied().collect();
+    let mut paths = Vec::new();
+    while let Some(instance) = pending.pop() {
+        paths.push(design.instance_path(instance));
+        pending.extend(design.children(instance).iter().rev().copied());
+    }
+    paths
+}
+
+#[test]
+fn a_nested_module_or_interface_is_reported_once_where_it_is_declared() {
+    // IEEE 1800 §23.4, §25.3: a module holds modules and interfaces.
+    // Neither is elaborated yet. Each is reported once, by its name and at
+    // its keyword, whatever instantiates it or the module around it, and
+    // nothing else is reported for it: no name of its body, no
+    // instantiation that names it and no definition of the same name.
+    for (keyword, end, section) in [
+        ("module", "endmodule", "hierarchy"),
+        ("macromodule", "endmodule", "hierarchy"),
+        ("interface", "endinterface", "interfaces"),
+    ] {
+        let declaration =
+            format!("{keyword} inner;\n    logic mine;\n    assign mine = outer;\n  {end}");
+        let report = |at: &str| {
+            format!(
+                "top.sv:{at}: error: the nested {keyword} `inner` ({}) is not elaborated yet",
+                if keyword == "interface" {
+                    "IEEE 1800 clause 25"
+                } else {
+                    "IEEE 1364-2005 §12.1; IEEE 1800 clause 23"
+                }
+            )
+        };
+        for (rest, before) in [
+            ("", ""),
+            // An instantiation that names it builds no instance, and is no
+            // unknown module either.
+            ("inner i();", ""),
+            ("if (1) begin : g inner i(); end", ""),
+            // A definition of the same name is another module (§23.4): it
+            // is not what `inner i();` instantiates in `top`.
+            (
+                "inner i();",
+                "module inner; wire of_the_definition; endmodule\n",
+            ),
+        ] {
+            let text = format!(
+                "{before}module top;\n  wire outer;\n  {declaration}\n  {rest}\n  \
+                 wire after_inner;\nendmodule\nmodule following; wire x; endmodule\n"
+            );
+            let result = systemverilog(&text);
+            let line = 3 + before.lines().count();
+            assert_eq!(lines(&result), [report(&format!("{line}:3"))], "{text}");
+            assert_eq!(result.diagnostics[0].code, Code::Unsupported, "{text}");
+            assert_eq!(
+                result.unsupported().map(Section::id).collect::<Vec<_>>(),
+                [section],
+                "{text}"
+            );
+            // What follows the declaration is the module's own, and the
+            // module after it is a top of its own.
+            object(&result, "top.after_inner");
+            object(&result, "following.x");
+            let mut paths = instance_paths(&result);
+            paths.sort();
+            let tops: &[&str] = if before.is_empty() {
+                &["following", "top"]
+            } else {
+                &["following", "inner", "top"]
+            };
+            assert_eq!(paths, tops, "{text}");
+        }
+
+        // One report for every instance of the module that declares it,
+        // and one for a declaration that holds others.
+        let text = format!(
+            "module mid;\n  {declaration}\n  wire outer;\nendmodule\n\
+             module top; mid a(); mid b(); endmodule\n"
+        );
+        assert_eq!(lines(&systemverilog(&text)), [report("2:3")], "{text}");
+        let text = format!(
+            "module top;\n  {keyword} inner;\n    interface deep; endinterface\n  {end}\nendmodule\n"
+        );
+        assert_eq!(lines(&systemverilog(&text)), [report("2:3")], "{text}");
+        // The attribute instances of the item stand before the keyword.
+        let text = format!("module top;\n  (* keep *) {keyword} inner; {end}\nendmodule\n");
+        assert_eq!(lines(&systemverilog(&text)), [report("2:14")], "{text}");
+    }
+
+    // A path through an instance that is not built is a gap where it is
+    // written, and no name that nothing declares: a defparam and a
+    // hierarchical name, through an instance and through the instance a
+    // nested module without ports is.
+    let result = systemverilog(
+        "module top;\n  module inner #(parameter int W = 2); wire x; endmodule\n  inner a();\n  \
+         defparam a.W = 4;\n  wire w;\n  assign w = a.x;\n  \
+         module lone #(parameter int W = 2); wire x; endmodule\n  defparam lone.W = 4;\n  \
+         assign w = lone.x;\nendmodule\n",
+    );
+    let found = lines(&result);
+    let expected = [
+        "top.sv:2:3: error: the nested module `inner` (",
+        "top.sv:4:12: error: a defparam through an instance of a nested module (",
+        "top.sv:6:14: error: a hierarchical reference (",
+        "top.sv:7:3: error: the nested module `lone` (",
+        "top.sv:8:12: error: a defparam through an instance of a nested module (",
+        "top.sv:9:14: error: a hierarchical reference (",
+    ];
+    assert_eq!(found.len(), expected.len(), "{}", result.render());
+    for (line, start) in found.iter().zip(expected) {
+        assert!(line.starts_with(start), "{line}");
+        assert!(line.ends_with(") is not elaborated yet"), "{line}");
+    }
+    assert!(result
+        .diagnostics
+        .iter()
+        .all(|diagnostic| diagnostic.code == Code::Unsupported));
+    // A name nothing declares is still one.
+    let result = systemverilog(
+        "module top;\n  module inner #(parameter int W = 2); endmodule\n  \
+         defparam ghost.W = 4;\nendmodule\n",
+    );
+    assert!(
+        lines(&result).contains(
+            &"top.sv:3:12: error: no instance named `ghost.W` in the scope `top`".to_owned()
+        ),
+        "{}",
+        result.render()
+    );
+
+    // An interface holds interfaces (§A.1.6), reported as one in a module.
+    let result = systemverilog(
+        "interface outer_if;\n  interface inner; endinterface\nendinterface\n\
+         module top; outer_if o(); endmodule\n",
+    );
+    assert!(
+        lines(&result).contains(
+            &"top.sv:2:3: error: the nested interface `inner` (IEEE 1800 clause 25) is not \
+              elaborated yet"
+                .to_owned()
+        ),
+        "{}",
+        result.render()
+    );
+    assert!(result
+        .diagnostics
+        .iter()
+        .all(|diagnostic| diagnostic.code == Code::Unsupported));
+}
+
+#[test]
+fn a_default_nettype_inside_a_nested_module_leaves_the_nesting_as_it_is() {
+    // The nested module is reported as it is without the directive. The
+    // directive is as misplaced there as in any module (IEEE 1800 §22.8),
+    // and until its placement is checked it is read from where it
+    // stands: the net after the nested module takes the default it names.
+    let with = |directive: &str| {
+        format!(
+            "module top;\n  module inner;\n{directive}\n  endmodule\n  assign x = 1;\nendmodule\n"
+        )
+    };
+    let nested = "top.sv:2:3: error: the nested module `inner` (IEEE 1364-2005 §12.1; IEEE 1800 \
+                  clause 23) is not elaborated yet";
+    let plain = systemverilog(&with(""));
+    assert_eq!(lines(&plain), [nested]);
+    object(&plain, "top.x");
+    let none = systemverilog(&with("`default_nettype none"));
+    assert_eq!(
+        lines(&none),
+        [
+            nested,
+            "top.sv:5:10: error: `x` is not declared, and `default_nettype none` forbids an \
+             implicit net"
+        ]
+    );
+}
+
 #[test]
 fn extern_headers_leave_the_definition_and_its_body_to_elaboration() {
     for (keyword, end) in [

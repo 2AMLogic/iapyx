@@ -898,6 +898,31 @@ impl Elaborator<'_> {
                     self.refuse_verilog_2005_initializers(&node);
                     place
                 }
+                // A module or an interface declared in a body (IEEE 1800
+                // §23.4, §25.3) is not elaborated yet. It is reported whole,
+                // once and at its keyword, in a definition no instance
+                // reaches too: nothing it holds is lowered, so none of the
+                // checks of this walk has anything to read in it.
+                MODULE_ITEM => match Item::from_node(node.clone()) {
+                    Item::Module(nested) => {
+                        let what = format!(
+                            "the nested {} `{}`",
+                            nested.keyword().unwrap_or("module"),
+                            nested.name().unwrap_or_default()
+                        );
+                        self.unsupported(Section::Hierarchy, self.loc(nested.syntax()), &what);
+                        continue;
+                    }
+                    Item::Interface(nested) => {
+                        let what = format!(
+                            "the nested interface `{}`",
+                            nested.name().unwrap_or_default()
+                        );
+                        self.unsupported(Section::Interfaces, self.loc(nested.syntax()), &what);
+                        continue;
+                    }
+                    _ => place,
+                },
                 GENERATE_IF | GENERATE_CASE | GENERATE_FOR | GENERATE_BLOCK => {
                     Some(Place::GenerateBlock)
                 }
@@ -2279,6 +2304,9 @@ impl Elaborator<'_> {
                 self.unsupported(Section::Macros, loc, "a text macro left unexpanded")
             }
             Item::ExternHeader(_) | Item::Error(_) => {}
+            // Reported where it is declared, once for every instance
+            // ([`Self::check_design_declarations`]).
+            Item::Module(_) | Item::Interface(_) => {}
             // The plan read the type a typedef names, in each instance.
             Item::Typedef(decl) if plan::param::reads_typedef(&decl) => {}
             _ => self.unread_item(item, loc),

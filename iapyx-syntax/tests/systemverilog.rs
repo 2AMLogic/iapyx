@@ -4483,7 +4483,7 @@ fn closes_with(node: &SyntaxNode, keyword: SyntaxKind) -> bool {
 fn a_list_element_that_reads_nothing_is_reported_once_with_or_without_white_space() {
     // Each pair differs only in the white space before the offending
     // token, which the element's node emits before it reads anything.
-    let cases: [(&str, &str, &str, &str); 8] = [
+    let cases: [(&str, &str, &str, &str); 9] = [
         (
             "interface i;\n  modport m ( 5 );\nendinterface\n",
             "interface i;\n  modport m (5 );\nendinterface\n",
@@ -4496,11 +4496,20 @@ fn a_list_element_that_reads_nothing_is_reported_once_with_or_without_white_spac
             "endtask",
             "expected a case item, found `endtask`",
         ),
+        // An interface is an item of a module (§A.1.4), so this one is
+        // read, and reported for its missing closer where the module ends.
         (
             "module m;\n  interface x;\nendmodule\n",
             "module m;interface x;\nendmodule\n",
-            "interface",
-            "expected a module item, found `interface`",
+            "endmodule",
+            "expected `endinterface`, found `endmodule`",
+        ),
+        // The keyword of a description no body holds, without a name.
+        (
+            "module m;\n  primitive ;\nendmodule\n",
+            "module m;primitive;\nendmodule\n",
+            "primitive",
+            "expected a module item, found `primitive`",
         ),
         (
             "package p;\n  interface x;\nendpackage\n",
@@ -9248,6 +9257,259 @@ fn a_nested_program_parses_after_other_items_and_after_another_program() {
             .filter(|n| n.kind() == PROGRAM_DECL)
             .count();
         assert_eq!(programs, source.matches("endprogram").count(), "{source}");
+    }
+}
+
+/// The declarations of a body, by kind and name, and the other items by
+/// kind alone.
+fn nested_in(body: &SyntaxNode) -> Vec<(SyntaxKind, Option<String>)> {
+    body.child_nodes(MODULE_ITEM)
+        .map(Item::from_node)
+        .map(|item| match &item {
+            Item::Module(module) => (MODULE_DECL, module.name().map(str::to_string)),
+            Item::Interface(interface) => (INTERFACE_DECL, interface.name().map(str::to_string)),
+            item => (item.kind(), None),
+        })
+        .collect()
+}
+
+#[test]
+fn a_module_and_an_interface_are_declared_inside_a_module() {
+    // §A.1.4 `non_port_module_item` holds a `module_declaration` and an
+    // `interface_declaration` (§23.4, §25.3). Each is read through its own
+    // closing keyword: the item after it is an item of the module around
+    // it, and the module after that one is a description of its own.
+    for (keyword, declaration, kind) in [
+        (
+            "module",
+            "module inner;\n    initial $display(\"inner\");\n  endmodule",
+            MODULE_DECL,
+        ),
+        (
+            "macromodule",
+            "macromodule inner;\n    wire w;\n  endmodule : inner",
+            MODULE_DECL,
+        ),
+        (
+            "module",
+            "module automatic inner #(parameter N = 1)(input wire a);\n  endmodule",
+            MODULE_DECL,
+        ),
+        (
+            "interface",
+            "interface inner; endinterface",
+            INTERFACE_DECL,
+        ),
+        (
+            "interface",
+            "interface inner(input logic clk);\n    logic v;\n    modport m(input v);\n  endinterface : inner",
+            INTERFACE_DECL,
+        ),
+    ] {
+        let top = format!("module top;\n  {declaration}\n  wire after_inner;\nendmodule");
+        let source = format!("{top}\nmodule following; endmodule\n");
+        let parsed = ok(&source);
+        let descriptions: Vec<_> = ast::SourceFile::from_syntax(parsed.syntax())
+            .descriptions()
+            .collect();
+        let [Description::Module(outer), Description::Module(following)] = descriptions.as_slice()
+        else {
+            panic!("{source}\nunexpected descriptions: {descriptions:?}");
+        };
+        assert_eq!(outer.name(), Some("top"));
+        assert_eq!(outer.syntax().text(), top);
+        assert_eq!(following.syntax().text(), "module following; endmodule");
+        assert_eq!(
+            nested_in(outer.syntax()),
+            [(kind, Some("inner".to_string())), (NET_DECL, None)],
+            "{source}"
+        );
+        let items: Vec<Item> = outer.items().collect();
+        assert_eq!(items[0].syntax().text(), declaration);
+        assert_eq!(items[0].kind(), kind);
+        assert_eq!(items[0].syntax().first_token_text(), Some(keyword));
+        assert_eq!(items[1].syntax().text(), "wire after_inner;");
+    }
+}
+
+#[test]
+fn nested_declarations_stand_beside_programs_and_external_headers() {
+    // Every design element a module holds (§A.1.4), in one body, each
+    // with the attribute instances of its item, and modules in modules.
+    let source = concat!(
+        "module top;\n",
+        "  extern module e(input a);\n",
+        "  program p; initial $display(\"p\"); endprogram\n",
+        "  (* keep *) module inner;\n",
+        "    module innermost; endmodule\n",
+        "    interface bus; endinterface\n",
+        "    wire in_inner;\n",
+        "  endmodule\n",
+        "  (* keep *) interface bus;\n",
+        "    interface leaf; endinterface\n",
+        "    program q; endprogram\n",
+        "    extern interface x;\n",
+        "  endinterface\n",
+        "  inner i();\n",
+        "  bus b();\n",
+        "endmodule\n",
+    );
+    let parsed = ok(source);
+    let top = parsed.syntax().children().next().unwrap();
+    let items: Vec<Item> = top.child_nodes(MODULE_ITEM).map(Item::from_node).collect();
+    let kinds: Vec<_> = items.iter().map(Item::kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            MODULE_DECL,
+            ERROR,
+            MODULE_DECL,
+            INTERFACE_DECL,
+            INSTANTIATION,
+            INSTANTIATION
+        ]
+    );
+    assert!(matches!(items[0], Item::ExternHeader(_)));
+    // A program in a module has no item of its own in the typed view yet.
+    assert!(items[1].syntax().child_node(PROGRAM_DECL).is_some());
+    let Item::Module(inner) = &items[2] else {
+        panic!("not a module: {:?}", items[2]);
+    };
+    assert_eq!(
+        nested_in(inner.syntax()),
+        [
+            (MODULE_DECL, Some("innermost".to_string())),
+            (INTERFACE_DECL, Some("bus".to_string())),
+            (NET_DECL, None)
+        ]
+    );
+    let Item::Interface(bus) = &items[3] else {
+        panic!("not an interface: {:?}", items[3]);
+    };
+    assert_eq!(
+        nested_in(bus.syntax())[0],
+        (INTERFACE_DECL, Some("leaf".to_string()))
+    );
+    assert!(matches!(bus.items().nth(2), Some(Item::ExternHeader(_))));
+    // The attribute instances are those of the item, as for any other.
+    for item in [2, 3] {
+        let node = top.child_nodes(MODULE_ITEM).nth(item).unwrap();
+        assert_eq!(node.child_node(ATTRIBUTE).unwrap().text(), "(* keep *)");
+    }
+}
+
+#[test]
+fn a_declaration_nests_only_where_the_grammar_holds_it() {
+    // An interface holds interfaces and no module (§A.1.6
+    // `non_port_interface_item`), a program and a package hold neither
+    // (§A.1.7, §A.1.11), and no generate construct holds a description
+    // (§A.4.2). `interface class` is a class (§A.1.2).
+    ok("interface i; interface inner; endinterface logic v; endinterface");
+    ok("module m; interface class ic; endclass endmodule");
+    for (source, message) in [
+        (
+            "interface i; module inner; endmodule endinterface",
+            "expected `endinterface`, found `module`",
+        ),
+        (
+            "program p; module inner; endmodule endprogram",
+            "expected `endprogram`, found `module`",
+        ),
+        (
+            "program p; interface inner; endinterface endprogram",
+            "expected `endprogram`, found `interface`",
+        ),
+        (
+            "package p; module inner; endmodule endpackage",
+            "expected `endpackage`, found `module`",
+        ),
+        (
+            "module m; generate module inner; endmodule endgenerate endmodule",
+            "expected `endgenerate`, found `module`",
+        ),
+        (
+            "module m; if (1) begin : g interface inner; endinterface end endmodule",
+            "expected `end`, found `interface`",
+        ),
+    ] {
+        let parsed = parse_systemverilog(source);
+        assert_eq!(parsed.syntax().text(), source);
+        assert_eq!(
+            parsed.diagnostics()[0].message,
+            message,
+            "{source}\n{}",
+            parsed.render("test.sv")
+        );
+    }
+    // IEEE 1364-2005 nests no module (§A.1.4).
+    let source = "module top; module inner; endmodule endmodule";
+    assert!(parse_systemverilog(source).is_ok());
+    let verilog = parse(source);
+    assert_eq!(
+        verilog.diagnostics()[0].message,
+        "expected a module item, found `module`"
+    );
+}
+
+#[test]
+fn a_nested_declaration_without_its_closer_ends_where_the_body_around_it_does() {
+    // The declaration lacks its own closing keyword, so it is reported
+    // where the keyword of the body around it stands, which still closes
+    // that body: one diagnostic, and the description after it is whole.
+    for (source, at, message) in [
+        (
+            "module m;\n  interface x;\n  wire w;\nendmodule\nmodule n; endmodule\n",
+            "endmodule",
+            "expected `endinterface`, found `endmodule`",
+        ),
+        (
+            "interface i;\n  interface x;\nendinterface\nmodule n; endmodule\n",
+            "module n",
+            "expected `endinterface`, found `module`",
+        ),
+        (
+            "module m;\n  module a;\n    interface x;\n  endmodule\nendmodule\nmodule n; endmodule\n",
+            "endmodule",
+            "expected `endinterface`, found `endmodule`",
+        ),
+    ] {
+        let parsed = parse_systemverilog(source);
+        assert_eq!(parsed.syntax().text(), source);
+        assert_eq!(
+            parsed.render("test.sv").lines().count(),
+            1,
+            "{source}\n{}",
+            parsed.render("test.sv")
+        );
+        assert_eq!(parsed.diagnostics()[0].message, message, "{source}");
+        let span = parsed
+            .line_index()
+            .span(source, parsed.diagnostics()[0].range.start);
+        assert_eq!(
+            (span.line, span.column),
+            position(source, at),
+            "{source}"
+        );
+        let last = parsed.syntax().children().last().unwrap();
+        assert_eq!(last.text(), "module n; endmodule", "{source}");
+    }
+}
+
+#[test]
+fn deeply_nested_modules_are_reported_not_a_crash() {
+    // Modules nest without a bound in the grammar (§A.1.4). The depth is
+    // counted as it is for statements, and the module after the deep one
+    // is read.
+    for (open, close) in [
+        ("module m; ", "endmodule "),
+        ("interface i; ", "endinterface "),
+    ] {
+        let source = format!(
+            "module top; {}wire w; {}endmodule\nmodule last; endmodule\n",
+            open.repeat(600),
+            close.repeat(600)
+        );
+        assert_nesting_reported(parse_systemverilog, source);
     }
 }
 

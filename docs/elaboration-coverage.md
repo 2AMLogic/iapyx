@@ -46,7 +46,7 @@ table, under a heading that names the row: `What is not elaborated` and
 | Dynamic arrays, queues and associative arrays | IEEE 1800 §6.7 | not started |
 | Structures, unions, enumerations, typedefs, and the `const`, `rand` and lifetime qualifiers | IEEE 1800 clause 6 | partial |
 | Implicit nets and `default_nettype` | IEEE 1364-2005 clause 3; IEEE 1800 §6.10 | done |
-| Modules, instances and the top-level modules | IEEE 1364-2005 §12.1; IEEE 1800 clause 23 | done |
+| Modules, instances and the top-level modules | IEEE 1364-2005 §12.1; IEEE 1800 clause 23 | partial |
 | Instance arrays of modules, gates and user-defined primitives | IEEE 1364-2005 clauses 7, 8, §12.1; IEEE 1800 clauses 23, 28, 29 | partial |
 | Port declarations and connections | IEEE 1364-2005 §12.3; IEEE 1800 clause 23 | partial |
 | Parameters, localparams, overrides and defparam | IEEE 1364-2005 §12.2; IEEE 1800 §6.7, §6.20, §23.10 | partial |
@@ -448,11 +448,19 @@ table, under a heading that names the row: `What is not elaborated` and
 
 ### Modules, instances and the top-level modules
 
+**What is not elaborated**
+
+- A module declared in a module (IEEE 1800 §23.4) is reported once, by its name and at its keyword, whatever instantiates the module around it: neither it nor an instance of it is built, the instance §23.4 gives a nested module without ports included (#1511). An instantiation that names it builds nothing and is no unknown module, and a definition of the same name stays a module that nothing instantiates. An interface declared in a module or in an interface (§25.3) is reported the same way under `interfaces`. Icarus Verilog 13.0 builds the instance of a nested module without ports and finds no nested module that an instantiation names; Verilator 5.054 reports each nested declaration as unsupported ([`grammar-coverage.md`](grammar-coverage.md#nested-modules-and-interfaces-against-the-pinned-simulators)).
+- An `extern module` header (§23.5) is reported where it stands, and the definition it declares is elaborated from its own declaration.
+
 **Tests**
 
 - `tests/elaboration_coverage.rs::hierarchy`
 - `tests/elaboration.rs::the_top_modules_are_the_modules_nothing_instantiates`
 - `tests/elaboration.rs::an_instance_tree_that_loops_a_module_that_is_missing_or_a_design_without_modules_is_reported`
+- `tests/elaboration.rs::a_nested_module_or_interface_is_reported_once_where_it_is_declared`
+- `tests/elaboration.rs::a_default_nettype_inside_a_nested_module_leaves_the_nesting_as_it_is`
+- `tests/elaboration.rs::extern_headers_leave_the_definition_and_its_body_to_elaboration`
 
 ### Instance arrays of modules, gates and user-defined primitives
 
@@ -1786,7 +1794,7 @@ table, under a heading that names the row: `What is not elaborated` and
 
 ## Totals
 
-43 rows: 12 done, 21 partial, 10 not started.
+43 rows: 11 done, 22 partial, 10 not started.
 
 ## How the table is kept true
 

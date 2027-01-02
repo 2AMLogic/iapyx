@@ -52,6 +52,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §23.3.2, §23.10 | partial |
 | §23.6, §27.4 | partial |
 | §3.13, §23.3 | partial |
+| §23.4, §25.3 | partial |
 | §9.3 | done |
 | §12.6 | partial |
 | §13 | done |
@@ -238,6 +239,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 **What is not resolved**
 
 - The resolver checks the operand of `default_nettype` but still applies the directive inside a module (§22.8, IEEE 1364-2005 clause 19). For `default_nettype wire` between `module top;` and `assign x = 1;`, Icarus Verilog 13.0 requires the directive outside the module. Verilator 5.054 accepts it.
+- The same holds inside a module declared in another (§23.4), which is a design element as the module around it is (§3.2): `default_nettype none` between `module inner;` and its `endmodule` in `top` is applied from where it stands, and `assign x = 1;` after the nested module is refused. `default_nettype_inside_a_nested_module_is_read_as_inside_any_module` holds that reading until the placement of the directive is checked (#180), when the directive is reported and `x` keeps the default before it.
 - The instantiation of a `bind` directive declares no implicit net in its target (§23.11); Verilator 5.054 declares it in the scope the directive is written in, which §23.11 does not read, so that form has no agreeing reference.
 - The index of a name that the scopes do not find, before the last name of a hierarchical name in a connection, `.p(a.b[x].c)`, is read as that of an instance array, and declares no net.
 - A name other than that of a net or a variable that the scope of the use itself declares later is read there and declares no net: a parameter, an enumeration name or an event, `leaf u(x); localparam x = 1;`, which Icarus Verilog 13.0 and Verilator 5.054 accept; a genvar, which is then reported as one outside its loop (§27.4), as Verilator 5.054 reports it; and an instance, a generate block, a named block, a task, a function or a type, `assign x = 1; leaf x(a);`, which Icarus Verilog 13.0 accepts and Verilator 5.054 refuses, except for the instance of a gate.
@@ -287,6 +289,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::invalid_default_nettypes_do_not_enable_implicit_nets`
 - `tests/name_resolution.rs::default_nettype_is_read_past_its_comments`
 - `tests/name_resolution.rs::default_nettype_reaches_the_files_after_it`
+- `tests/name_resolution.rs::default_nettype_inside_a_nested_module_is_read_as_inside_any_module`
 - `tests/name_resolution.rs::a_procedural_checker_instance_declares_no_implicit_net`
 - `tests/name_resolution.rs::an_implicit_net_is_declared_in_the_body_of_a_checker`
 - `tests/name_resolution.rs::no_implicit_net_is_declared_outside_the_three_positions`
@@ -848,6 +851,40 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_module_definition_and_its_instance_may_share_a_name`
 - `tests/name_resolution.rs::a_unit_value_and_a_module_definition_can_share_a_name`
 - `tests/name_resolution.rs::generate_dependent_recursion_reports_the_elaboration_limit`
+
+### §23.4, §25.3
+
+**Rules**
+
+- A module declared in a module, and an interface declared in a module or in an interface (§A.1.4, §A.1.6), is a name of the body that declares it and no definition (§3.13 a, e). Two bodies each declare their own, a definition of the same name stands beside them, and the name is taken in its body as any other is: a net, an instance or another declaration of that name there is reported.
+- An instantiation names the module or the interface that a body around it declares, before a definition of the same name (§23.4), before or after the declaration, from a generate block and from another module of the same body. Its parameters and ports are those of the nested declaration. Outside the body that declares it the name is the definition's, or an unknown module type.
+- The body of a nested declaration is a scope inside the body that declares it: a net, a variable, a parameter, a type, a function or an import of that body is visible in it unless one of its own names hides it (§23.4), and in a module it declares in turn.
+- A nested module with no ports that nothing instantiates is instantiated once where it is declared, under its own name, in each instance of the module that declares it (§23.4). A hierarchical name goes through that instance by the name of the module. An empty list of ports is no port, and a parameter is none. A nested module with ports that nothing instantiates has no instance, so a path through its name is reported as a name that is not declared. An interface is no nested module, and an instantiation alone instantiates it.
+- A nested interface is the type of an instance, of an interface port and of a virtual interface in the body that declares it (§25.3), and a `bind` directive names a nested module or interface as its target scope (§23.11).
+- `nested_modules_follow_the_standard_as_icarus_reads_them` in `tests/name_resolution_differential.rs` holds the references to these rules. Icarus Verilog 13.0 builds `top.inner` for a nested module without ports, builds nothing for one with ports, reads a name of the body around it and a hierarchical name through the instance, as the resolver does. It finds no nested module that an instantiation names, `inner i();`, which §23.4 has. Verilator 5.054 reports every nested module as unsupported.
+
+**What is not resolved**
+
+- A program declared in a module or in an interface (§24.3, §A.1.4, §A.1.6) is parsed and not read: its names are not resolved, and it has no instance (#1512).
+- §23.4 gives the names around a nested module to it "provided the module is declared and instantiated in the same scope". The resolver reads them in every instance of the module, one that a generate block or another nested module of the body writes included, which the clause does not speak of.
+- The instantiation of a `bind` directive names a definition alone (§23.11): one that names a nested module or interface, `bind target inner b();`, is reported as an unknown module type.
+- Elaboration reads no nested declaration: it reports each once where it is declared, and builds no instance of it (#1511, [`elaboration-coverage.md`](elaboration-coverage.md#modules-instances-and-the-top-level-modules)). The plan of the design therefore holds no instance of one, and every branch of a generate construct in a nested module is read as taken: `if (0) begin : g leaf dead(); end` in a nested module builds `dead`, which the same construct in a definition does not.
+
+**Read by**
+
+- `declare_nested_element`
+- `is_nested`
+- `nested_definition`
+- `instantiate_nested_modules`
+- `target_scope`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_module_declared_in_a_module_is_a_name_of_that_module`
+- `tests/name_resolution.rs::a_nested_module_reads_the_names_around_it_unless_it_hides_them`
+- `tests/name_resolution.rs::a_nested_module_without_ports_is_instantiated_once_where_it_is_declared`
+- `tests/name_resolution.rs::a_nested_declaration_is_named_wherever_its_body_reaches`
+- `tests/name_resolution.rs::default_nettype_inside_a_nested_module_is_read_as_inside_any_module`
 
 ### §9.3
 
@@ -2441,7 +2478,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 ## Totals
 
-37 rows: 16 done, 20 partial, 1 not started.
+38 rows: 16 done, 21 partial, 1 not started.
 
 ## Pattern variable probes against the pinned simulators
 

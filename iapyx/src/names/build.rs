@@ -1886,6 +1886,9 @@ impl Builder {
                 form: BindForm::Unread,
                 placed: Vec::new(),
             }),
+            Item::Module(_) | Item::Interface(_) => {
+                self.declare_nested_element(scope, file, item.syntax().clone());
+            }
             Item::Assign(_)
             | Item::Defparam(_)
             | Item::Timeunit(_)
@@ -1895,6 +1898,42 @@ impl Builder {
             | Item::ExternHeader(_)
             | Item::Error(_) => {}
         }
+    }
+
+    /// A module or an interface declared in a body (IEEE 1800 §23.4, §25.3;
+    /// §A.1.4, §A.1.6). Its name is one of the names of that body and not
+    /// of the definitions name space (§3.13 a, e), so two bodies each
+    /// declare their own. Its own body is a scope inside the one that
+    /// declares it: a name declared there is visible in it unless a local
+    /// name hides it (§23.4).
+    fn declare_nested_element(&mut self, scope: ScopeId, file: FileId, node: SyntaxNode) {
+        let (kind, name) = match node.kind() {
+            INTERFACE_DECL => {
+                let interface = ast::InterfaceDecl::from_syntax(node.clone());
+                (ElementKind::Interface, interface.name().map(str::to_owned))
+            }
+            _ => {
+                let module = ast::ModuleDecl::from_syntax(node.clone());
+                let kind = if module.keyword() == Some("macromodule") {
+                    ElementKind::Macromodule
+                } else {
+                    ElementKind::Module
+                };
+                (kind, module.name().map(str::to_owned))
+            }
+        };
+        let Some(name) = name else {
+            return;
+        };
+        let element = self.new_element(kind, &name, scope, node, file);
+        self.build_element(element);
+    }
+
+    /// Whether a module, an interface or a program is declared in the body
+    /// of another and so is no definition of the compilation unit.
+    pub(super) fn is_nested(&self, element: ElementId) -> bool {
+        self.elements[element].kind.is_instantiated()
+            && self.scopes[self.elements[element].scope].parent != Some(self.unit)
     }
 
     /// A clocking block has its own scope for assertion item declarations

@@ -1136,6 +1136,347 @@ fn extern_headers_leave_members_to_the_definition() {
     one_error(&design, &["unknown module type `missing`"]);
 }
 
+/// The paths of every instance under `$root`, in the order of the tree.
+fn instance_paths(design: &Design) -> Vec<String> {
+    (1..design.instances().len())
+        .map(|id| design.instance_path(id).join("."))
+        .collect()
+}
+
+/// The scope of the module or the interface `name` that the body of the
+/// element `around` declares.
+fn nested_body(design: &Design, around: &str, name: &str) -> usize {
+    let symbol = design.symbols_of(body(design, around))[name];
+    design
+        .elements()
+        .iter()
+        .find(|element| {
+            element.name == name
+                && design.scopes()[element.scope].parent == Some(design.symbol(symbol).scope)
+        })
+        .unwrap_or_else(|| panic!("{around} declares no element {name:?}"))
+        .scope
+}
+
+#[test]
+fn a_module_declared_in_a_module_is_a_name_of_that_module() {
+    // IEEE 1800 §3.13: the definitions name space holds the modules that
+    // are not nested (a), and a nested one is a name of the module that
+    // declares it (e). So two modules each declare their own `inner`, and
+    // neither is a definition: nothing outside them names it.
+    for (keyword, end) in [
+        ("module", "endmodule"),
+        ("macromodule", "endmodule"),
+        ("interface", "endinterface"),
+    ] {
+        let text = format!(
+            "module a; {keyword} inner; logic in_a; {end} inner i(); logic w = i.in_a; endmodule\n\
+             module b; {keyword} inner; logic in_b; {end} inner i(); logic w = i.in_b; endmodule\n"
+        );
+        let design = resolve(&text);
+        clean(&design);
+        let nested: Vec<_> = design
+            .elements()
+            .iter()
+            .filter(|element| element.name == "inner")
+            .collect();
+        assert_eq!(nested.len(), 2, "{text}");
+        for element in &nested {
+            assert_ne!(
+                design.scopes()[element.scope].parent,
+                Some(design.unit()),
+                "{text}"
+            );
+        }
+        assert_eq!(instance_paths(&design), ["a", "a.i", "b", "b.i"], "{text}");
+        for (around, member) in [("a", "in_a"), ("b", "in_b")] {
+            let Target::Symbol(symbol) = target(&design, &format!("i.{member}")) else {
+                panic!("`i.{member}` names no declaration");
+            };
+            assert_eq!(
+                design.symbol(symbol).scope,
+                nested_body(&design, around, "inner"),
+                "{text}"
+            );
+        }
+
+        let outside =
+            format!("module a; {keyword} inner; {end} endmodule module b; inner i(); endmodule");
+        one_error(&resolve(&outside), &["unknown module type `inner`"]);
+    }
+
+    // The nested module is found before a definition of the same name,
+    // which is what the name names everywhere else (§23.4).
+    let design = resolve(
+        "module inner; wire of_the_definition; endmodule\n\
+         module a; module inner; wire of_a; endmodule inner i(); wire w; assign w = i.of_a; endmodule\n\
+         module b; inner i(); wire w; assign w = i.of_the_definition; endmodule\n",
+    );
+    clean(&design);
+    assert_eq!(instance_paths(&design), ["a", "a.i", "b", "b.i"]);
+
+    // It shares the name space of the body with the nets, the variables
+    // and the instances declared there (§3.13 e).
+    for collision in [
+        "wire inner;",
+        "inner inner();",
+        "interface inner; endinterface",
+    ] {
+        let text = format!("module a;\n  module inner; endmodule\n  {collision}\nendmodule\n");
+        one_error(
+            &resolve(&text),
+            &[
+                "t.sv:3:",
+                "`inner` is already declared in this scope",
+                "2:3",
+            ],
+        );
+    }
+}
+
+#[test]
+fn a_nested_module_reads_the_names_around_it_unless_it_hides_them() {
+    // IEEE 1800 §23.4: the outer name space is visible to the inner
+    // module, unless a local name hides it, when the module is declared
+    // and instantiated in the same scope.
+    let text = "module top;\n\
+                  localparam int N = 2;\n\
+                  typedef logic [1:0] pair_t;\n\
+                  function automatic int twice(input int v); return 2 * v; endfunction\n\
+                  wire outer;\n\
+                  wire hidden;\n\
+                  module inner;\n\
+                    wire hidden;\n\
+                    pair_t p;\n\
+                    wire [N-1:0] bus;\n\
+                    int r = twice(N);\n\
+                    assign bus[0] = outer;\n\
+                    assign bus[1] = hidden;\n\
+                    module innermost; wire z; assign z = outer & hidden; endmodule\n\
+                  endmodule\n\
+                  inner i();\n\
+                endmodule\n";
+    let design = resolve(text);
+    clean(&design);
+    let top = body(&design, "top");
+    let inner = nested_body(&design, "top", "inner");
+    let scope_of = |name: &str| {
+        let scopes: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == name)
+            .map(|reference| match reference.target {
+                Some(Target::Symbol(symbol)) => design.symbol(symbol).scope,
+                other => panic!("{name:?} resolved to {other:?}"),
+            })
+            .collect();
+        assert!(!scopes.is_empty(), "no name {name:?}");
+        scopes
+    };
+    for outer in ["N", "pair_t", "twice", "outer"] {
+        assert!(scope_of(outer).iter().all(|&scope| scope == top), "{outer}");
+    }
+    // Both uses, in `inner` and in the module it declares in turn.
+    assert_eq!(scope_of("outer").len(), 2);
+    assert_eq!(scope_of("hidden"), [inner, inner]);
+
+    // A name neither declares is as undeclared there as anywhere.
+    one_error(
+        &resolve("module top; module inner; wire w; assign w = nowhere; endmodule endmodule"),
+        &["`nowhere` is not declared"],
+    );
+}
+
+#[test]
+fn a_nested_module_without_ports_is_instantiated_once_where_it_is_declared() {
+    // IEEE 1800 §23.4: a nested module with no ports that is not
+    // explicitly instantiated is instantiated once, with an instance name
+    // identical to the module name; one with ports is ignored.
+    let portless = "module top;\n  module inner;\n    wire x;\n  endmodule\nendmodule\n";
+    let design = resolve(portless);
+    clean(&design);
+    assert_eq!(instance_paths(&design), ["top", "top.inner"]);
+
+    let explicit = "module top; module inner; wire x; endmodule inner i(); endmodule";
+    let design = resolve(explicit);
+    clean(&design);
+    assert_eq!(instance_paths(&design), ["top", "top.i"]);
+
+    for header in ["(input wire a)", "(a)", "#(parameter P = 1)(input wire a)"] {
+        let text = format!("module top; module inner{header}; wire x; endmodule endmodule");
+        let design = resolve(&text);
+        assert_eq!(instance_paths(&design), ["top"], "{text}");
+    }
+    // An empty list of ports is no port, and a parameter is none.
+    for header in ["()", " #(parameter P = 1)"] {
+        let text = format!("module top; module inner{header}; wire x; endmodule endmodule");
+        let design = resolve(&text);
+        clean(&design);
+        assert_eq!(instance_paths(&design), ["top", "top.inner"], "{text}");
+    }
+
+    // The instance is in each instance of the module that declares the
+    // module, and a hierarchical name goes through it by the module's name.
+    let design = resolve(
+        "module mid;\n\
+           module inner; wire x; module innermost; wire z; endmodule endmodule\n\
+           wire w;\n\
+           assign w = inner.x;\n\
+           assign w = inner.innermost.z;\n\
+         endmodule\n\
+         module top; mid a(); mid b(); wire w; assign w = a.inner.x; endmodule\n",
+    );
+    clean(&design);
+    assert_eq!(
+        instance_paths(&design),
+        [
+            "top",
+            "top.a",
+            "top.a.inner",
+            "top.a.inner.innermost",
+            "top.b",
+            "top.b.inner",
+            "top.b.inner.innermost"
+        ]
+    );
+    for name in ["inner.x", "inner.innermost.z", "a.inner.x"] {
+        assert!(matches!(target(&design, name), Target::Symbol(_)), "{name}");
+    }
+
+    // A module with ports has no instance to go through.
+    one_error(
+        &resolve(
+            "module top; module inner(input wire a); wire x; endmodule \
+             wire w; assign w = inner.x; endmodule",
+        ),
+        &["`inner` is not declared", "inner.x"],
+    );
+
+    // An interface is no nested module: it is instantiated where an
+    // instantiation names it, and nowhere else.
+    let design = resolve("module top; interface bus; logic v; endinterface endmodule");
+    clean(&design);
+    assert_eq!(instance_paths(&design), ["top"]);
+}
+
+#[test]
+fn a_nested_declaration_is_named_wherever_its_body_reaches() {
+    // A nested module is named before and after its declaration, in a
+    // generate block and in another module of the same body, and its
+    // parameters and ports are those an instantiation is checked against.
+    let design = resolve(
+        "module top;\n\
+           inner early();\n\
+           module inner #(parameter int W = 1)(input wire [W-1:0] a); wire x; endmodule\n\
+           wire [3:0] s;\n\
+           wire w;\n\
+           assign w = early.x;\n\
+           if (1) begin : g inner #(.W(4)) in_block(.a(s)); end\n\
+           module other; inner beside(); wire y; assign y = beside.x; endmodule\n\
+         endmodule\n",
+    );
+    clean(&design);
+    assert_eq!(
+        instance_paths(&design),
+        [
+            "top",
+            "top.early",
+            "top.other",
+            "top.other.beside",
+            "top.in_block"
+        ]
+    );
+    reports(
+        &resolve(
+            "module top;\n\
+               module inner #(parameter int W = 1)(input wire a); endmodule\n\
+               wire s;\n\
+               inner #(.NOPE(4)) i(.missing(s));\n\
+             endmodule\n",
+        ),
+        &[
+            "parameter `NOPE` is not declared by `inner`",
+            "port `missing` is not declared by `inner`",
+        ],
+    );
+
+    // A `bind` directive names it as its target scope (§23.11), and binds
+    // into its instances.
+    let design = resolve(
+        "module leaf; wire x; endmodule\n\
+         module top;\n\
+           module inner; wire y; endmodule\n\
+           bind inner leaf bound();\n\
+         endmodule\n",
+    );
+    clean(&design);
+    assert_eq!(
+        instance_paths(&design),
+        ["top", "top.inner", "top.inner.bound"]
+    );
+
+    // A nested interface is the type of an instance, of an interface port
+    // and of a virtual interface of the body that declares it (§25.3).
+    let design = resolve(
+        "module top;\n\
+           interface bus; logic v; modport m(input v); endinterface\n\
+           bus b();\n\
+           module user(bus.m port); wire q; assign q = port.v; endmodule\n\
+           user u(b);\n\
+           virtual bus vb;\n\
+           wire w;\n\
+           assign w = b.v;\n\
+         endmodule\n",
+    );
+    clean(&design);
+    assert_eq!(instance_paths(&design), ["top", "top.b", "top.u"]);
+    for name in ["port.v", "b.v"] {
+        assert!(matches!(target(&design, name), Target::Symbol(_)), "{name}");
+    }
+}
+
+#[test]
+fn default_nettype_inside_a_nested_module_is_read_as_inside_any_module() {
+    // The directive is as misplaced in a nested module as in any other
+    // (IEEE 1800 §22.8), and until its placement is checked it is read
+    // from where it stands, there as in any module: the net after the
+    // nested module is refused. The nesting is what it is without the
+    // directive: `inner` is a name of `top`, instantiated once.
+    let with = |directive: &str| {
+        format!(
+            "module top;\n  module inner;\n{directive}\n  endmodule\n  assign x = 1;\nendmodule\n"
+        )
+    };
+    let plain = resolve(&with(""));
+    clean(&plain);
+    assert_eq!(design_net_type(&plain, "x"), Some(NetType::Wire));
+    let design = resolve(&with("`default_nettype none"));
+    one_error(
+        &design,
+        &[
+            "t.sv:5:10",
+            "`x` is not declared",
+            "`default_nettype none` forbids an implicit net",
+        ],
+    );
+    for design in [&plain, &design] {
+        assert_eq!(instance_paths(design), ["top", "top.inner"]);
+        assert_ne!(
+            design.scopes()[nested_body(design, "top", "inner")].parent,
+            Some(design.unit())
+        );
+    }
+    let design = resolve(&with("`default_nettype tri"));
+    clean(&design);
+    assert_eq!(design_net_type(&design, "x"), Some(NetType::Tri));
+}
+
+/// The net type of the net `name` that the module `top` declares.
+fn design_net_type(design: &Design, name: &str) -> Option<NetType> {
+    let symbol = design.symbols_of(body(design, "top"))[name];
+    design.symbol(symbol).net_type
+}
+
 #[test]
 fn a_name_declared_twice_in_a_scope_is_reported() {
     let design = resolve("module top; integer i;\n integer i; endmodule");

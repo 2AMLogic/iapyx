@@ -200,6 +200,61 @@ fn a_construct_that_is_not_read_yet_is_unsupported_under_its_section() {
     assert!(lines[0].ends_with(" [coverage]"), "{}", lines[0]);
 }
 
+/// A module and an interface declared in a module parse (IEEE 1800 §23.4,
+/// A.1.4), and the run reports each once as not elaborated yet: no error
+/// of the name, of a type or of a closing keyword follows from it.
+#[test]
+fn a_nested_module_or_interface_parses_and_is_unsupported_once() {
+    let sources = Sources::new("nested-declarations");
+    sources
+        .write(
+            "module.sv",
+            "module top;\n  module inner;\n    initial $display(\"inner\");\n  endmodule\nendmodule\n",
+        )
+        .write(
+            "instance.sv",
+            "module top;\n  module inner;\n    initial $display(\"inner\");\n  endmodule\n  \
+             inner i();\nendmodule\n",
+        )
+        .write(
+            "interface.sv",
+            "module top;\n  interface inner; endinterface\nendmodule\n",
+        );
+    for (file, what, section) in [
+        ("module.sv", "module", "hierarchy"),
+        ("instance.sv", "module", "hierarchy"),
+        ("interface.sv", "interface", "interfaces"),
+    ] {
+        let parsed = sources.iapyx(&["--stop-after", "parsing", file]);
+        assert_eq!(
+            (
+                parsed.status,
+                parsed.stdout.as_str(),
+                parsed.stderr.as_str()
+            ),
+            (ACCEPTED, "", ""),
+            "{file}"
+        );
+        let run = sources.iapyx(&[file]);
+        assert_eq!(run.status, UNSUPPORTED, "{file}: {}", run.stderr);
+        let lines = run.lines();
+        assert_eq!(lines.len(), 1, "{file}: {}", run.stderr);
+        assert!(
+            lines[0].starts_with(&format!("{file}:2:3: error: the nested {what} `inner` (")),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[0].ends_with(&format!(") is not elaborated yet [{section}]")),
+            "{}",
+            lines[0]
+        );
+    }
+    // IEEE 1364-2005 nests no module (A.1.4).
+    let verilog = sources.iapyx(&["--verilog", "--stop-after", "parsing", "module.sv"]);
+    assert_eq!(verilog.status, REJECTED, "{}", verilog.stderr);
+}
+
 /// Grammar errors are diagnosed once at their source, even without a
 /// target type or when a called constant function skips the statement.
 #[test]

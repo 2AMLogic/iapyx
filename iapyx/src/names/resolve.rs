@@ -4901,6 +4901,29 @@ impl Builder {
         self.definitions.get(&name.text).copied()
     }
 
+    /// The module or the interface a simple name names where it is declared
+    /// in a body around `scope` (IEEE 1800 §23.4, §25.3): a name of that
+    /// body (§3.13 e), found before a definition of the same name, which is
+    /// how one name stands for different modules in different parts of a
+    /// design. As a definition is, it is named before or after it is
+    /// declared.
+    fn nested_definition(&self, scope: ScopeId, path: &Path) -> Option<SymbolId> {
+        let [name] = path.segments.as_slice() else {
+            return None;
+        };
+        let mut next = Some(scope);
+        while let Some(scope) = next {
+            if let Some(&symbol) = self.scopes[scope].symbols.get(&name.text) {
+                if matches!(self.symbols[symbol].kind, SymbolKind::Element(element) if self.is_nested(element))
+                {
+                    return Some(symbol);
+                }
+            }
+            next = self.scopes[scope].parent;
+        }
+        None
+    }
+
     /// A module item can name a definition in the global namespace. A
     /// procedural statement names a lexical checker first (§3.13, §17.3).
     fn instantiation_target(
@@ -4910,7 +4933,9 @@ impl Builder {
         path: &Path,
         procedural: bool,
     ) -> Result<SymbolId, Miss> {
-        let definition = self.instance_definition(path);
+        let definition = self
+            .nested_definition(scope, path)
+            .or_else(|| self.instance_definition(path));
         if let Some(definition) = definition.filter(|_| !procedural) {
             return Ok(definition);
         }
@@ -5200,8 +5225,14 @@ impl Builder {
         file: FileId,
         node: &SyntaxNode,
     ) -> Option<ElementId> {
-        let name = path::parse(node).text();
-        match self.definitions.get(&name).copied() {
+        let path = path::parse(node);
+        let name = path.text();
+        // A module or an interface declared in a body around the directive
+        // is what its name names there (§23.4), before a definition.
+        let named = self
+            .nested_definition(scope, &path)
+            .or_else(|| self.definitions.get(&name).copied());
+        match named {
             Some(symbol) => {
                 let SymbolKind::Element(element) = self.symbols[symbol].kind else {
                     unreachable!("a definition is a design element")

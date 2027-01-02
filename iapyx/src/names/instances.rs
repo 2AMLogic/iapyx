@@ -7,8 +7,8 @@ use iapyx_syntax::SyntaxKind::{DECL_ITEM, INSTANTIATION, PATH_EXPR};
 
 use super::build::{BindForm, Builder};
 use super::{
-    path, ElementId, Instance, InstanceId, ScopeId, ScopeKind, SymbolId, SymbolKind, TextRange,
-    ROOT,
+    path, ElementId, ElementKind, Instance, InstanceId, ScopeId, ScopeKind, SymbolId, SymbolKind,
+    TextRange, ROOT,
 };
 use crate::elab::{self, plan};
 
@@ -89,6 +89,7 @@ impl Builder {
     /// program nothing else instantiates is a top-level instance, and each
     /// instance contains an instance per instantiation its element writes.
     pub(super) fn build_instances(&mut self) {
+        self.instantiate_nested_modules();
         // An element a `bind` directive instantiates is instantiated too
         // (§23.11), though its instances are placed once the tree stands.
         let instantiated: BTreeSet<ElementId> = self
@@ -103,8 +104,14 @@ impl Builder {
             })
             .chain(self.elements_a_bind_instantiates())
             .collect();
+        // A module or an interface declared in a body is no top-level
+        // instance: its instances are in the instances of that body (§23.4).
         let roots: Vec<_> = (0..self.elements.len())
-            .filter(|id| self.elements[*id].kind.is_instantiated() && !instantiated.contains(id))
+            .filter(|id| {
+                self.elements[*id].kind.is_instantiated()
+                    && !instantiated.contains(id)
+                    && !self.is_nested(*id)
+            })
             .collect();
         // An interface written as a typed declarator (bus b;) has default
         // parameters. Its declaration becomes an instance during type lookup,
@@ -144,6 +151,42 @@ impl Builder {
         self.place_bound_instances(&bodies);
         self.order_instances();
         self.read_bound_instances();
+    }
+
+    /// A module declared in a body that has no ports and that nothing
+    /// instantiates is instantiated once where it is declared, under its
+    /// own name; one that has ports is ignored (IEEE 1800 §23.4). From here
+    /// on the name is that instance, which a hierarchical name goes
+    /// through: every instantiation is resolved already, and none names
+    /// the module. An interface is no nested module, and is instantiated
+    /// where an instantiation names it alone.
+    fn instantiate_nested_modules(&mut self) {
+        let instantiated: BTreeSet<ElementId> = self
+            .symbols
+            .iter()
+            .filter_map(|symbol| match symbol.kind {
+                SymbolKind::Instance { target, .. } => target,
+                _ => None,
+            })
+            .collect();
+        for symbol in &mut self.symbols {
+            let SymbolKind::Element(element) = symbol.kind else {
+                continue;
+            };
+            let declared = &self.elements[element];
+            if matches!(
+                declared.kind,
+                ElementKind::Module | ElementKind::Macromodule
+            ) && self.scopes[declared.scope].parent != Some(self.unit)
+                && declared.port_order.is_empty()
+                && !instantiated.contains(&element)
+            {
+                symbol.kind = SymbolKind::Instance {
+                    target: Some(element),
+                    gate: false,
+                };
+            }
+        }
     }
 
     /// The elements the `bind` directives that are read instantiate (IEEE

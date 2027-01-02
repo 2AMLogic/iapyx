@@ -1237,6 +1237,52 @@ fn pattern_entries_and_dynamic_array_allocations_match_the_reference_parsers() {
     }
 }
 
+/// A module holds a module and an interface (IEEE 1800-2017 §23.4, A.1.4
+/// `non_port_module_item`), and the parser reads each. The references
+/// disagree on all three probes. Icarus Verilog reads both declarations and
+/// instantiates the module without ports once, yet names no nested module
+/// in an instantiation: `inner i();` is an unknown module type to its
+/// elaboration. Verilator parses each and reports it as a construct it does
+/// not support.
+#[test]
+fn nested_modules_and_interfaces_against_the_references() {
+    let (Some(iverilog), Some(verilator)) = (iverilog(), verilator()) else {
+        assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
+        return;
+    };
+    let scratch = Scratch::new("iapyx-syntax-conformance", "nested-declarations");
+    let file = scratch.path().join("probe.sv");
+    let module = "module inner;\n    initial $display(\"inner\");\n  endmodule";
+    for (source, icarus) in [
+        (
+            format!("module top;\n  {module}\nendmodule\n"),
+            Verdict::Clean,
+        ),
+        (
+            format!("module top;\n  {module}\n  inner i();\nendmodule\n"),
+            Verdict::Later,
+        ),
+        (
+            "module top;\n  interface inner; endinterface\nendmodule\n".to_string(),
+            Verdict::Clean,
+        ),
+    ] {
+        let parsed = iapyx_syntax::parse_systemverilog(&source);
+        assert!(parsed.is_ok(), "{source}\n{}", parsed.render("probe.sv"));
+        fs::write(&file, &source).unwrap();
+        assert_eq!(
+            probe_icarus(&iverilog, scratch.path(), &file),
+            icarus,
+            "{source}"
+        );
+        assert_eq!(
+            probe_verilator(&verilator, scratch.path(), &file),
+            Verdict::Unsupported,
+            "{source}"
+        );
+    }
+}
+
 #[test]
 fn extern_headers_against_the_references() {
     let (Some(iverilog), Some(verilator)) = (iverilog(), verilator()) else {

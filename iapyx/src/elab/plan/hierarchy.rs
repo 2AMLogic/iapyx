@@ -277,27 +277,7 @@ pub(super) fn root_definitions(design: &mut super::Plan, top: Option<&str>) -> V
     }
     let mut instantiated: HashSet<String> = HashSet::new();
     for definition in &design.definitions {
-        for item in &definition.items {
-            // The instantiation of a `bind` directive goes into its target
-            // (IEEE 1800 §23.11), not into the definition the directive is
-            // written in, and elaboration does not read a bind yet.
-            if matches!(item, Item::Bind(_)) {
-                continue;
-            }
-            let syntax = item.syntax();
-            for inner in std::iter::once(syntax.clone())
-                .chain(syntax.descendants())
-                .filter(|node| node.kind() == INSTANTIATION)
-            {
-                if let Some(target) =
-                    instantiation_target(&ast::Instantiation::from_syntax(inner.clone()))
-                {
-                    if target != definition.name {
-                        instantiated.insert(target);
-                    }
-                }
-            }
-        }
+        instantiated_definitions(definition, &mut instantiated);
     }
     design
         .definitions
@@ -307,6 +287,61 @@ pub(super) fn root_definitions(design: &mut super::Plan, top: Option<&str>) -> V
             definition.kind == DefinitionKind::Module && !instantiated.contains(&definition.name)
         })
         .map(|(index, _)| index)
+        .collect()
+}
+
+/// Adds the definitions that the instantiations written in `definition`
+/// name. A name that a module or an interface declared in a body around
+/// the instantiation gives is that declaration and no definition (IEEE
+/// 1800 §23.4), so the definition of the same name stays a module nothing
+/// instantiates. The stack is explicit: the walk passes through
+/// expressions, which nest as deep as an operator chain is long.
+fn instantiated_definitions(definition: &super::Definition, instantiated: &mut HashSet<String>) {
+    // The names each body hides, the body of the definition first.
+    let mut hidden = vec![nested_names(definition.items.iter().cloned())];
+    let mut pending: Vec<(SyntaxNode, usize)> = definition
+        .items
+        .iter()
+        // The instantiation of a `bind` directive goes into its target
+        // (IEEE 1800 §23.11), not into the definition the directive is
+        // written in, and elaboration does not read a bind yet.
+        .filter(|item| !matches!(item, Item::Bind(_)))
+        .map(|item| (item.syntax().clone(), 0))
+        .collect();
+    while let Some((node, mut body)) = pending.pop() {
+        match node.kind() {
+            INSTANTIATION => {
+                let target = instantiation_target(&ast::Instantiation::from_syntax(node.clone()));
+                if let Some(target) = target {
+                    if target != definition.name && !hidden[body].contains(&target) {
+                        instantiated.insert(target);
+                    }
+                }
+            }
+            // A body declared in this one hides its own names as well.
+            MODULE_DECL | INTERFACE_DECL => {
+                let mut names = hidden[body].clone();
+                names.extend(nested_names(
+                    node.child_nodes(MODULE_ITEM).map(Item::from_node),
+                ));
+                hidden.push(names);
+                body = hidden.len() - 1;
+            }
+            _ => {}
+        }
+        pending.extend(node.children().map(|child| (child, body)));
+    }
+}
+
+/// The names of the modules and the interfaces that the items of a body
+/// declare in it (IEEE 1800 §23.4, §25.3).
+fn nested_names(items: impl Iterator<Item = Item>) -> HashSet<String> {
+    items
+        .filter_map(|item| match &item {
+            Item::Module(module) => module.name().map(super::simple_name),
+            Item::Interface(interface) => interface.name().map(super::simple_name),
+            _ => None,
+        })
         .collect()
 }
 
@@ -2330,6 +2365,65 @@ impl Builder {
         self.elab_items(design, id, items);
     }
 
+    /// Whether the body `scope` is in declares a module or an interface
+    /// under `name` (IEEE 1800 §23.4, §25.3): in the instance the scope is,
+    /// or in the one around the generate blocks it is in.
+    fn declared_in_body(&self, mut scope: ScopeId, name: &str) -> bool {
+        loop {
+            let declares = self.scopes[scope].scope.items.iter().any(|item| {
+                let declared = match item {
+                    GenerateKind::Item(Item::Module(module)) => module.name(),
+                    GenerateKind::Item(Item::Interface(interface)) => interface.name(),
+                    _ => None,
+                };
+                declared.map(super::simple_name).as_deref() == Some(name)
+            });
+            if declares {
+                return true;
+            }
+            match self.scopes[scope].scope.lexical_parent() {
+                Some(parent) => scope = parent,
+                None => return false,
+            }
+        }
+    }
+
+    /// Whether `name` is, in `scope`, an instance that is not built: one
+    /// of a module or an interface declared in the body, or such a module
+    /// itself, which is its own instance when it has no ports (IEEE 1800
+    /// §23.4). The first name of a path is looked for in the scopes around
+    /// `scope` as well, up to the instance they are in.
+    fn names_nested_instance(&self, mut scope: ScopeId, name: &str, first: bool) -> bool {
+        loop {
+            let names = self.scopes[scope]
+                .scope
+                .items
+                .iter()
+                .any(|item| match item {
+                    GenerateKind::Item(Item::Module(module)) => {
+                        module.name().map(super::simple_name).as_deref() == Some(name)
+                    }
+                    GenerateKind::Item(Item::Instantiation(inst)) => {
+                        !inst.is_gate()
+                            && instantiation_target(inst)
+                                .is_some_and(|target| self.declared_in_body(scope, &target))
+                            && inst.syntax().child_nodes(INSTANCE).any(|instance| {
+                                instance.child_text(NAME).map(super::simple_name).as_deref()
+                                    == Some(name)
+                            })
+                    }
+                    _ => false,
+                });
+            if names {
+                return true;
+            }
+            match self.scopes[scope].scope.lexical_parent().filter(|_| first) {
+                Some(parent) => scope = parent,
+                None => return false,
+            }
+        }
+    }
+
     fn instantiation(
         &mut self,
         design: &super::Plan,
@@ -2356,6 +2450,14 @@ impl Builder {
             );
             return;
         };
+        // A module or an interface declared in the body is what its name
+        // names there, before a definition of the same name (IEEE 1800
+        // §23.4). Its declaration is reported as not elaborated, and none
+        // of its instances is built: neither as an unknown module nor as
+        // the definition, which is another module.
+        if !inst.is_gate() && self.declared_in_body(scope, &target) {
+            return;
+        }
         let definition = if inst.is_gate() {
             None
         } else {
@@ -3002,6 +3104,29 @@ impl Builder {
                 self.children_named(target, segment)
             };
             let Some(id) = candidate else {
+                // An instance of a module declared in the body (IEEE 1800
+                // §23.4) is not built, and its declaration is reported: a
+                // path through it is a gap, and no name nothing declares.
+                let written_in = if position == start {
+                    defparam.scope
+                } else {
+                    target
+                };
+                if !(defparam.from_root && position == start)
+                    && self.names_nested_instance(
+                        written_in,
+                        &segment.identifier,
+                        position == start,
+                    )
+                {
+                    return Err(Diagnostic::error(
+                        Code::Unsupported,
+                        defparam.name_loc(position),
+                        "not supported yet: a defparam through an instance of a nested module"
+                            .to_owned(),
+                    )
+                    .in_section(Section::Parameters));
+                }
                 let message = if defparam.from_root && position == start {
                     format!("`$root` has no top-level instance `{segment}`")
                 } else {
