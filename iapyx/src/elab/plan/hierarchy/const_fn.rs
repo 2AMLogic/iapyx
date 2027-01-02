@@ -134,6 +134,13 @@ impl Declaration {
     pub(in crate::elab::plan) fn is_value_name(&self) -> bool {
         !matches!(self, Self::Other(_) | Self::NoValue(_) | Self::Typedef)
     }
+
+    /// Whether a path that goes on after the name selects a member of an
+    /// object. One after the name of a function goes into its scope (IEEE
+    /// 1800 §23.6).
+    pub(in crate::elab::plan) fn is_object_name(&self) -> bool {
+        self.is_value_name() && !matches!(self, Self::Function { .. })
+    }
 }
 
 fn definition(plan: &Plan, scope: &Scope) -> Option<usize> {

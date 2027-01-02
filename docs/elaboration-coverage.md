@@ -519,6 +519,9 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_defparam_index_reads_the_count_of_a_hierarchical_string_replication`
 - `tests/elaboration.rs::a_defparam_index_waits_for_a_hierarchical_string_replication`
 - `tests/elaboration.rs::a_hierarchical_replication_finds_a_named_procedural_block`
+- `tests/elaboration.rs::a_hierarchical_replication_finds_a_local_of_a_subroutine`
+- `tests/elaboration.rs::a_hierarchical_replication_types_every_variable_of_a_subroutine`
+- `tests/elaboration.rs::a_hierarchical_replication_searches_past_an_enclosing_subroutine`
 - `tests/elaboration.rs::a_hierarchical_replication_waits_for_the_local_instance_array`
 - `tests/elaboration.rs::a_hierarchical_replication_rechecks_an_upward_match_after_a_rebuild`
 - `tests/elaboration.rs::a_hierarchical_replication_cannot_change_its_own_operand_type`
@@ -568,6 +571,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::both_references_refuse_a_replication_or_call_as_a_continuous_assignment_target`
 - `tests/elaboration_differential/the_count_of_a_hierarchical_replication.rs::an_undeclared_count_of_a_hierarchical_replication_is_a_net_for_a_string_alone`
 - `tests/elaboration_differential/the_count_of_a_hierarchical_replication.rs::a_type_query_reads_the_count_of_a_hierarchical_string_replication_as_verilator_reads_it`
+- `tests/elaboration_differential/the_count_of_a_replication_of_a_subroutine_local.rs::an_undeclared_count_of_a_subroutine_local_is_a_net_for_a_string_alone`
 
 ### Modules, instances and the top-level modules
 

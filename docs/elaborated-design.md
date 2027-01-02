@@ -329,7 +329,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   hierarchy gives the type of `child.s`, so elaboration reads it there and
   builds the hierarchy again with the net declared, which the parameters
   and generate conditions after the connection then read. The search
-  checks local instances and named procedural blocks before searching
+  checks local instances, [tasks and functions](elaboration-coverage/disagreements/1552-the-count-of-a-replication-of-a-subroutine-local.md)
+  and named procedural blocks before searching
   upward for the whole path. An instance array reserves its name while
   its bounds are unknown, as does a nested module, whose body is not
   elaborated. Each rebuild checks the operand types again,

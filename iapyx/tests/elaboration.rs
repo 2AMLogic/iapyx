@@ -5313,6 +5313,161 @@ fn a_hierarchical_replication_finds_a_named_procedural_block() {
     }
 }
 
+/// A task, a function and a named block of a called task are scopes of the
+/// hierarchy (IEEE 1800-2017 §23.6), so the count of a replication of a
+/// string one declares is a net. A packed local is nearer than the string
+/// an enclosing instance holds under the same path (§23.8), and its count
+/// is a constant expression (§11.4.12.1), which declares none (#1552).
+#[test]
+fn a_hierarchical_replication_finds_a_local_of_a_subroutine() {
+    for (path, source, local) in [
+        (
+            "child.s",
+            "string s;",
+            "task child; TYPE s; begin end endtask",
+        ),
+        (
+            "child.s",
+            "string s;",
+            "function void child; TYPE s; begin end endfunction",
+        ),
+        (
+            "t.child.s",
+            "initial begin : child string s; end",
+            "task t; begin : child TYPE s; end endtask initial t();",
+        ),
+    ] {
+        let leaf = "module leaf(input var string p); endmodule";
+        let connection = format!("leaf v(.p({{m{{{path}}}}}));");
+        let found = systemverilog(&format!(
+            "{leaf} module top; {} {connection} {COUNT_QUERIES} endmodule",
+            local.replace("TYPE", "string")
+        ));
+        check_shadowed_count(&found, "top", &format!("top.{path}"), true);
+
+        let instance_name = path.split('.').next().unwrap();
+        let packed = |before: &str, after: &str| {
+            systemverilog(&format!(
+                "module source; {source} endmodule {leaf}
+                 module wrap; {} {before} {connection} {after} endmodule
+                 module top; source {instance_name}(); wrap u(); endmodule",
+                local.replace("TYPE", "logic")
+            ))
+        };
+        let operand = format!("top.u.{path}");
+        check_shadowed_count(&packed("", COUNT_QUERIES), "top.u", &operand, false);
+
+        let found = packed("localparam int m = 1;", "");
+        assert!(found.diagnostics.is_empty(), "{path}: {}", found.render());
+        let actual = found
+            .design
+            .instance(instance(&found, "top.u.v"))
+            .connections[0]
+            .expr
+            .unwrap();
+        let read = ["top.u.m", &operand].map(|path| object(&found, path));
+        assert_eq!(operands(&found, actual), read);
+
+        let found = packed("wire m;", "");
+        assert_eq!(
+            errors_at(&found),
+            [("m", "a constant expression is required here")],
+            "{path}"
+        );
+    }
+}
+
+/// The scope of a subroutine declares its arguments, with what the body
+/// completes them with, and the variable a function returns its result
+/// through (IEEE 1800-2017 §13.3, §13.4.1). A subroutine of a generate
+/// block is reached through the block.
+#[test]
+fn a_hierarchical_replication_types_every_variable_of_a_subroutine() {
+    for (path, local) in [
+        ("child.s", "task child(input TYPE s); endtask"),
+        ("child.s", "task child(input int a, TYPE r, s); endtask"),
+        ("child.s", "task child; input s; TYPE s; begin end endtask"),
+        (
+            "child.s",
+            "task child(input TYPE a); var type(a) s; begin end endtask",
+        ),
+        (
+            "child.child",
+            "function TYPE child(input int a); child = a; endfunction",
+        ),
+        (
+            "child.s",
+            "function TYPE child(input int a); var type(child) s; child = a; endfunction",
+        ),
+        (
+            "child.f.s",
+            "if (1) begin : child function void f; TYPE s; begin end endfunction end",
+        ),
+    ] {
+        for (ty, string) in [("string", true), ("logic", false)] {
+            // The name an enclosing instance gives the path is of the other
+            // type, which shows that the nearer scope decides.
+            let outer = if string { "logic" } else { "string" };
+            let source = match path {
+                "child.f.s" => format!("task f; {outer} s; begin end endtask"),
+                _ => format!("{outer} s, child;"),
+            };
+            let found = systemverilog(&format!(
+                "module source; {source} endmodule
+                 module leaf(input var string p); endmodule
+                 module wrap;
+                   {}
+                   leaf v(.p({{m{{{path}}}}}));
+                   {COUNT_QUERIES}
+                 endmodule
+                 module top; source child(); wrap u(); endmodule",
+                local.replace("TYPE", ty)
+            ));
+            check_shadowed_count(&found, "top.u", &format!("top.u.{path}"), string);
+        }
+    }
+}
+
+/// An upward search passes a subroutine of an enclosing scope that does
+/// not declare the last name, and a local one decides the path (IEEE 1800
+/// §23.8).
+#[test]
+fn a_hierarchical_replication_searches_past_an_enclosing_subroutine() {
+    let program = |wrap: &str, mid: &str| {
+        systemverilog(&format!(
+            "module source; string s; endmodule
+             module leaf(input var string p); endmodule
+             module wrap; {wrap} leaf v(.p({{m{{child.s}}}})); endmodule
+             module mid; {mid} wrap u(); endmodule
+             module top; source child(); mid a(); endmodule"
+        ))
+    };
+    let empty = "function void child; begin end endfunction";
+    let found = program("", empty);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(is_the_implicit_wire(&found, "top.a.u.m"));
+    let actual = found
+        .design
+        .instance(instance(&found, "top.a.u.v"))
+        .connections[0]
+        .expr
+        .unwrap();
+    assert_eq!(
+        operands(&found, actual),
+        ["top.a.u.m", "top.child.s"].map(|path| object(&found, path))
+    );
+
+    let found = program(empty, "");
+    assert_eq!(
+        errors_at(&found),
+        [
+            ("m", "nothing declares `m`"),
+            ("s", "the function `child` declares no `s`")
+        ]
+    );
+    assert!(found.design.find("top.a.u.m").is_none());
+}
+
 #[test]
 fn a_hierarchical_replication_waits_for_the_local_instance_array() {
     for bound in ["1", "$bits(n)"] {
