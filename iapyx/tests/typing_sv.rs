@@ -1295,6 +1295,59 @@ fn reported_text(expression: &str, range: iapyx_syntax::TextRange) -> String {
     node.text()[range.start.as_usize() - offset..range.end.as_usize() - offset].to_owned()
 }
 
+/// A fixed-size bit-stream cast (§6.24.3) takes the operand at its own
+/// width. An array and a struct can both receive all 32 bits.
+#[test]
+fn bit_stream_casts_from_integral_values_to_unpacked_types_are_reported() {
+    let scope = scope_of_sv(
+        "typedef byte b_t[4]; typedef struct { shortint hi; shortint lo; } s_t; \
+         typedef struct { b_t data; bit flag; } nested_t;",
+    );
+    for expression in [
+        "b_t'(32'h12345678)",
+        "s_t'(32'h12345678)",
+        "nested_t'({32'h12345678, 1'b1})",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+        assert!(
+            diagnostics.errors().is_empty(),
+            "{expression}: {diagnostics:?}"
+        );
+        let [report] = diagnostics.unsupported_constructs() else {
+            panic!("{expression}: {diagnostics:?}");
+        };
+        assert!(report.message.contains("bit-stream cast"), "{report:?}");
+        assert_eq!(reported_text(expression, report.range), expression);
+    }
+}
+
+#[test]
+fn invalid_casts_to_unpacked_types_are_language_errors() {
+    let scope = scope_of_sv(
+        "typedef byte b_t[4]; typedef real r_t[1]; typedef struct { r_t data; } s_t; \
+         typedef byte wide_t[8];",
+    );
+    for expression in [
+        "r_t'(64'h12345678)",
+        "s_t'(64'h12345678)",
+        "b_t'(16'h1234)",
+        "b_t'(1.25)",
+        "wide_t'(1.25)",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{expression}: {diagnostics:?}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {diagnostics:?}");
+        };
+        assert_eq!(reported_text(expression, error.range), expression);
+    }
+}
+
 /// A string cast to an integer type is the unsigned constant of its bytes:
 /// the type keeps its low bytes when it is narrower, with the low bits of
 /// the byte its width cuts, zeros extend it at the left when the type is
@@ -24168,7 +24221,11 @@ fn casting_an_aggregate_is_reported() {
     let scope = scope_of_sv("typedef logic [15:0] word_t; localparam byte A[2] = '{8'h12, 8'h34};");
     let mut diagnostics = Diagnostics::new();
     assert_eq!(eval_sv_diags(&scope, "word_t'(A)", &mut diagnostics), None);
-    assert!(!diagnostics.messages().is_empty());
+    assert!(diagnostics.errors().is_empty(), "{diagnostics:?}");
+    let [report] = diagnostics.unsupported_constructs() else {
+        panic!("{diagnostics:?}");
+    };
+    assert_eq!(reported_text("word_t'(A)", report.range), "word_t'(A)");
 }
 
 #[test]
