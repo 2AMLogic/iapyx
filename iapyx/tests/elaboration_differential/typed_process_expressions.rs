@@ -532,6 +532,44 @@ fn valid_braces_in_the_same_positions_are_diagnostic_free() {
     }
 }
 
+/// The dimension of an array query is any expression (IEEE 1800-2017 §20.7,
+/// Syntax 20-8): one only a run-time value gives is read wherever the design
+/// runs the query, the loop over the dimensions of an array among them, and
+/// both references read each. Icarus Verilog 13.0 is compared as it compiles
+/// them; its run-time refuses the second argument of `$size`. Where a
+/// constant is required, all three refuse it.
+#[test]
+fn a_run_time_dimension_of_an_array_query_is_read_where_the_design_runs_it() {
+    let work = Scratch::new("iapyx-elab", "run-time-dimension");
+    let declared = "int q[3][4]; int n = 1; leaf u(.a(4'd1));";
+    for (index, item) in [
+        "initial for (int i = 1; i <= $dimensions(q); i++) $display(\"%0d\", $size(q, i));",
+        "initial if ($size(q, n) == 3) x = 1;",
+        "initial begin int i; i = 1; if ($left(q, i) == 0) x = 1; end",
+        "leaf y(.a($size(q, n)));",
+        "initial $display(\"%0d\", $size(q, u.a));",
+        "initial if ($size(q, u.a) == 3) x = 1;",
+        "initial x = $size(q, n);",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = module(&format!("{declared} {item}"));
+        let parsed = Language::SystemVerilog.parse(&source);
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(found.diagnostics.is_empty(), "{item}: {}", found.render());
+        assert_verdicts(&work, &format!("read{index}.sv"), &source, BOTH_READ, item);
+    }
+    let item = "localparam int P = $size(q, n);";
+    let source = module(&format!("{declared} {item}"));
+    assert_eq!(
+        reported(&source),
+        [at(&source, item, "n", Code::Parameter)],
+        "{item}"
+    );
+    assert_verdicts(&work, "constant.sv", &source, BOTH_REFUSE, item);
+}
+
 /// The index of the actual of an `output` or an `inout` argument is a value,
 /// as the index of any destination is (IEEE 1800-2017 §13.5.1, §11.4.12):
 /// both references refuse a `real` operand in it.

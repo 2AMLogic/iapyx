@@ -1065,7 +1065,11 @@ impl Elaborator<'_> {
                 }
                 (Ok(PortShape::Packed(width)), None) => {
                     let share = self.array_share(actual, width, element, loc);
-                    if let Share::Mismatch(found) = share {
+                    // A destination was checked where it was written: the
+                    // width of one in error says nothing more.
+                    let refused = port.direction.is_some_and(super::Direction::is_driven)
+                        && self.reported_in_apart_from_selects(self.design().expr(actual).loc);
+                    if let (Share::Mismatch(found), false) = (&share, refused) {
                         let text = self.design().expr_text(actual);
                         let port = port_description(port);
                         self.error(

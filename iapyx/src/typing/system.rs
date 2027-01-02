@@ -1482,7 +1482,9 @@ impl Evaluator<'_> {
     /// `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`,
     /// `$dimensions` and `$unpacked_dimensions` over a dimension of a type
     /// (IEEE 1800-2017 §20.7). Dimension 1 is the outermost, and the
-    /// dimension asked for shall be a positive constant within the type's.
+    /// dimension asked for shall be positive and within the type's. It is
+    /// constant where the query is; a query the design runs takes any
+    /// expression (Syntax 20-8).
     /// A dynamic array and a queue index their elements from 0 (IEEE
     /// 1800-2017 §7.5.1, §7.10.1): where a value is asked for and the
     /// argument is an expression, the elements it holds give the outermost
@@ -1551,15 +1553,18 @@ impl Evaluator<'_> {
                     // its formals hold no values yet. A dimension that fails
                     // only for want of a runtime value is read when a call's
                     // arguments are bound, so defer it like a call's value.
-                    // A call read for its type alone never needs it.
+                    // A call read for its type alone never needs it. Any
+                    // expression is a dimension (Syntax 20-8), so one read
+                    // as the design runs needs only its type here, and the
+                    // read of that type finds what else is wrong with it.
                     let saved = std::mem::take(self.diags);
                     let read = self.argument(dimension, true);
                     let trial = std::mem::replace(self.diags, saved);
-                    if trial.has_errors()
-                        && !trial.failed_constant_probe()
-                        && (self.skipped_reads.is_some()
-                            || self.reads_unvalued_local(dimension.syntax()))
-                    {
+                    let deferrable = self.at_run_time
+                        || (!trial.failed_constant_probe()
+                            && (self.skipped_reads.is_some()
+                                || self.reads_unvalued_local(dimension.syntax())));
+                    if trial.has_errors() && deferrable {
                         runs = false;
                     } else {
                         self.diags.extend(trial);

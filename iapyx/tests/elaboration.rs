@@ -13211,6 +13211,91 @@ fn a_value_of_a_process_is_typed_and_typed_again_once_its_hierarchical_name_reso
     }
 }
 
+/// A dimension of an array query is any expression (IEEE 1800-2017 §20.7,
+/// Syntax 20-8), so a value the design reads as it runs may take it from a
+/// variable or a hierarchical name. A constant expression may not, one
+/// written inside such a value among them, and what is wrong with the
+/// dimension itself is still one error.
+#[test]
+fn a_dimension_that_runs_is_typed_and_one_in_a_constant_is_refused() {
+    let read = |item: &str| {
+        systemverilog(&format!(
+            "module leaf(input int a); int p; endmodule\nmodule top;\n  int q[3][4]; int d = 1; \
+             int x; logic [7:0] v; wire [31:0] n; real r; leaf u();\n  {item}\nendmodule\n"
+        ))
+    };
+    for query in [
+        "$size(q, d)",
+        "$size(q, u.p)",
+        "$left(q, d + 1)",
+        "$low(q, v[d])",
+        "$increment(q, $size(q, d))",
+        "$size(q, $urandom)",
+    ] {
+        for item in [
+            "initial for (int i = 1; i <= @; i++) x = 1;",
+            "initial if (@) x = 1;",
+            "initial x = @;",
+            "initial x += @;",
+            "initial v[@] = 1;",
+            "initial #(@) $display(\"%0d\", {@, 1'b0});",
+            "assign n = @;",
+            "leaf y(.a(@));",
+            "task t(input int a); endtask initial t(@);",
+            "function automatic int g(input int a = @); return a + @; endfunction initial x = g();",
+        ] {
+            let item = item.replace('@', query);
+            let found = read(&item);
+            assert!(found.diagnostics.is_empty(), "{item}: {}", found.render());
+        }
+    }
+    let constant = "`d` is a variable: a constant expression may only read parameters, \
+                    localparams, specparams, genvars and the members of enums";
+    let positive = "the dimension shall be a positive constant";
+    for (item, message) in [
+        ("localparam int P = $size(q, §d);", constant),
+        ("logic [$size(q, §d):0] w;", constant),
+        ("if ($size(q, §d)) begin end", constant),
+        ("initial x = {$size(q, §d){1'b1}};", constant),
+        ("initial if (v[0 +: $size(q, §d)]) x = 1;", constant),
+        ("initial if ($size(q, §0)) x = 1;", positive),
+        ("initial if ($size(q, §r)) x = 1;", positive),
+        ("initial if ($size(q, d + $size(q, §0))) x = 1;", positive),
+        ("initial if ($size(q, {§1.5, 1'b1})) x = 1;", REAL_OPERAND),
+        ("initial if ($size(q, {u.p, §{}})) x = 1;", EMPTY_BRACES),
+    ] {
+        let column = item.find('§').expect("the operand") + 3;
+        let found = read(&item.replacen('§', "", 1));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:4:{column}: {message}")],
+            "{item}"
+        );
+    }
+}
+
+/// A destination an instance array splits says once that it is none.
+#[test]
+fn empty_braces_an_output_of_an_instance_array_connects_are_one_error() {
+    let found = systemverilog(
+        "module leaf(output logic [7:0] a); endmodule\n\
+         module top; leaf y[1:0](.a({})); endmodule",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!("top.sv:2:28: {EMPTY_BRACES}")]
+    );
+    let found = systemverilog(
+        "module leaf(output logic [7:0] a); endmodule\n\
+         module top; wire [2:0] w; leaf y[1:0](.a(w)); endmodule",
+    );
+    let errors = problems(&found, Severity::Error);
+    assert!(
+        matches!(&errors[..], [error] if error.contains("takes `8` bits")),
+        "{errors:?}"
+    );
+}
+
 /// A value is read where it was written, whichever source unit was lowered
 /// last: an input actual, which waits for the ports of the child, and a
 /// value that waits for a hierarchical name.

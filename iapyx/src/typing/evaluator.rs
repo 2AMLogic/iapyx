@@ -799,6 +799,12 @@ pub struct Evaluator<'a> {
     /// gives it: it lowers that branch knowing it cannot run, so what the
     /// branch selects is never read.
     pub(crate) untaken: Option<TextRange>,
+    /// The expression is read as the design runs, by a process, a
+    /// continuous assignment or a connection: a value its type does not
+    /// depend on need not be constant. Elaboration sets it for the
+    /// expression itself. A constant expression inside it, and the body or
+    /// a default of a function it calls, is read without it.
+    pub(crate) at_run_time: bool,
     /// Set only while an index or a slice bound of a queue is read: what
     /// `$` stands for there, the index of the last element the queue holds,
     /// -1 for an empty one (IEEE 1800-2017 §7.10.1), and `None` inside
@@ -879,6 +885,7 @@ impl<'a> Evaluator<'a> {
             skipped_call_probe: None,
             in_type_reference: false,
             untaken: None,
+            at_run_time: false,
             queue_last: None,
             queue_constant: false,
             initializer_calls: None,
@@ -1317,6 +1324,7 @@ impl<'a> Evaluator<'a> {
             in_type_reference: false,
             // A body is read as it stands, wherever a call of it is written.
             untaken: None,
+            at_run_time: false,
             queue_last: None,
             queue_constant: false,
             initializer_calls: self.initializer_calls,
@@ -1354,6 +1362,7 @@ impl<'a> Evaluator<'a> {
         let shared_reads = self.shared_reads.clone();
         let (queue_last, queue_constant) = (self.queue_last, self.queue_constant);
         let (value_probe, untaken) = (self.value_probe, self.untaken);
+        let at_run_time = self.at_run_time;
         let (pops, iterator) = (self.pops, self.iterator);
         let (hierarchical, fixed_slices) = (self.hierarchical, self.fixed_slices);
         let (lowered_formals, recover_index_types) =
@@ -1368,6 +1377,7 @@ impl<'a> Evaluator<'a> {
         inner.queue_constant = queue_constant;
         inner.value_probe = value_probe;
         inner.untaken = untaken;
+        inner.at_run_time = at_run_time;
         inner.pops = pops;
         inner.iterator = iterator;
         inner.hierarchical = hierarchical;

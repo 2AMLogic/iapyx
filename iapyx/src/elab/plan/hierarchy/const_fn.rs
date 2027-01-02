@@ -2083,8 +2083,15 @@ pub(in crate::elab) fn inspect_expression_resolved<T>(
         ..Evaluation::default()
     };
     let mut diagnostics = Diagnostics::new();
-    let result =
-        Scopes::resolved(plan, &site).with_evaluator(scope, &evaluation, &mut diagnostics, read);
+    let result = Scopes::resolved(plan, &site).with_evaluator(
+        scope,
+        &evaluation,
+        &mut diagnostics,
+        |evaluator| {
+            evaluator.at_run_time = true;
+            read(evaluator)
+        },
+    );
     let found = if diagnostics.has_errors() {
         reports(plan.scopes[scope].file, &evaluation, &diagnostics)
     } else {
