@@ -107,6 +107,8 @@ struct Formal {
 /// The arguments of a subroutine declared so far, in order.
 #[derive(Default)]
 struct Formals {
+    /// Whether the subroutine is `automatic`, and each argument with it.
+    automatic: bool,
     arguments: Vec<Argument>,
     /// The default values the header writes, each with the position of its
     /// argument. They are lowered once the body's variables are declared.
@@ -254,7 +256,7 @@ fn body_names(node: &SyntaxNode) -> HashSet<String> {
 }
 
 /// The variable a declaration of the body declares with the type of `view`.
-fn variable(ctx: Ctx, name: &str, view: &View) -> Object {
+fn variable(ctx: Ctx, name: &str, view: &View, automatic: bool) -> Object {
     Object {
         name: name.to_owned(),
         scope: ctx.scope,
@@ -262,7 +264,7 @@ fn variable(ctx: Ctx, name: &str, view: &View) -> Object {
         ty: view.ty,
         port: None,
         implicit: false,
-        automatic: false,
+        automatic,
         net: None,
         loc: view.loc,
     }
@@ -595,7 +597,22 @@ impl Elaborator<'_> {
             in_process: true,
             ..ctx
         };
-        let mut formals = Formals::default();
+        let def = self.design().instance(ctx.instance).def;
+        let inherited = header.lifetime.is_none()
+            && self.modules[def.index()]
+                .as_ref()
+                .and_then(ast::ModuleDecl::header)
+                .is_some_and(|header| {
+                    header
+                        .syntax()
+                        .children_with_tokens()
+                        .any(|part| part.kind() == KW_automatic)
+                });
+        let automatic = inherited || header.lifetime == Some("automatic");
+        let mut formals = Formals {
+            automatic,
+            ..Formals::default()
+        };
         let unread = match &header.ports {
             Some(list) => {
                 self.header_arguments(inner, list, &mut formals);
@@ -614,25 +631,13 @@ impl Elaborator<'_> {
                     ty: view.ty,
                     port: None,
                     implicit: false,
-                    automatic: false,
+                    automatic,
                     net: None,
                     loc,
                 })
             });
             SubroutineKind::Function { returns }
         };
-        let def = self.design().instance(ctx.instance).def;
-        let inherited = header.lifetime.is_none()
-            && self.modules[def.index()]
-                .as_ref()
-                .and_then(ast::ModuleDecl::header)
-                .is_some_and(|header| {
-                    header
-                        .syntax()
-                        .children_with_tokens()
-                        .any(|part| part.kind() == KW_automatic)
-                });
-        let automatic = inherited || header.lifetime == Some("automatic");
         let signature_diagnostics = self.held_diagnostics();
         let returns = match kind {
             SubroutineKind::Function { returns } => returns,
@@ -1095,7 +1100,7 @@ impl Elaborator<'_> {
             ty: completed.unwrap_or(view.ty),
             port: Some(direction),
             implicit: false,
-            automatic: false,
+            automatic: formals.automatic,
             net: None,
             loc,
         });
@@ -1461,6 +1466,12 @@ impl Elaborator<'_> {
                     let explicit_static = decl
                         .children_with_tokens()
                         .any(|part| part.kind() == KW_static);
+                    let variable_decl = ast::VarDecl::from_syntax(decl.clone());
+                    let stored = match variable_decl.lifetime() {
+                        Some("automatic") => true,
+                        Some("static") => false,
+                        _ => automatic,
+                    };
                     let views = self.declaration_views(ctx, &decl);
                     for (name, view) in views {
                         let written = decl
@@ -1505,7 +1516,7 @@ impl Elaborator<'_> {
                                 Some(object)
                             }
                             None => {
-                                let object = self.declare(variable(ctx, &name, &view));
+                                let object = self.declare(variable(ctx, &name, &view, stored));
                                 declared_variables.extend(object);
                                 object
                             }
@@ -1529,7 +1540,7 @@ impl Elaborator<'_> {
                         declarations.extend(diagnostics);
                     }
                 }
-                EVENT_DECL => self.declare_event(ctx, None, &decl, false),
+                EVENT_DECL => self.declare_event(ctx, None, &decl, automatic),
                 PARAM_DECL => {
                     self.declare_block_parameters(ctx, &decl);
                     declarations.extend(self.take_diagnostics_from(held));
