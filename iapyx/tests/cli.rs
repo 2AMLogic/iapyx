@@ -240,10 +240,10 @@ fn a_construct_that_is_not_read_yet_is_unsupported_under_its_section() {
     assert!(lines[0].ends_with(" [coverage]"), "{}", lines[0]);
 }
 
-/// A nested declaration parses (IEEE 1800 A.1.4) and the run reports
-/// it once, even when an instantiation names it.
+/// IEEE 1800 §23.4, §24.3, §25.3. Nested programs and full interface
+/// semantics remain unsupported.
 #[test]
-fn a_nested_declaration_parses_and_is_unsupported_once() {
+fn nested_declarations_parse_and_modules_elaborate() {
     let sources = Sources::new("nested-declarations");
     sources
         .write(
@@ -267,12 +267,12 @@ fn a_nested_declaration_parses_and_is_unsupported_once() {
             "explicit.sv",
             "module top;\n  program inner; initial $display(\"p\"); endprogram\n  inner i();\nendmodule\n",
         );
-    for (file, what, section) in [
-        ("module.sv", "module", "hierarchy"),
-        ("instance.sv", "module", "hierarchy"),
-        ("interface.sv", "interface", "interfaces"),
-        ("program.sv", "program", "programs"),
-        ("explicit.sv", "program", "programs"),
+    for file in [
+        "module.sv",
+        "instance.sv",
+        "interface.sv",
+        "program.sv",
+        "explicit.sv",
     ] {
         let parsed = sources.iapyx(&["--stop-after", "parsing", file]);
         assert_eq!(
@@ -285,11 +285,23 @@ fn a_nested_declaration_parses_and_is_unsupported_once() {
             "{file}"
         );
         let run = sources.iapyx(&[file]);
+        let (what, section) = match file {
+            "interface.sv" => (
+                "the full semantics of an interface declaration",
+                "interfaces",
+            ),
+            "program.sv" | "explicit.sv" => ("the nested program `inner`", "programs"),
+            _ => {
+                assert_eq!(run.status, ACCEPTED, "{file}: {}", run.stderr);
+                assert!(run.stderr.is_empty(), "{}", run.stderr);
+                continue;
+            }
+        };
         assert_eq!(run.status, UNSUPPORTED, "{file}: {}", run.stderr);
         let lines = run.lines();
         assert_eq!(lines.len(), 1, "{file}: {}", run.stderr);
         assert!(
-            lines[0].starts_with(&format!("{file}:2:3: error: the nested {what} `inner` (")),
+            lines[0].starts_with(&format!("{file}:2:3: error: {what} (")),
             "{}",
             lines[0]
         );
@@ -334,19 +346,17 @@ fn malformed_nested_declarations_keep_the_parser_error() {
         assert!(run.stderr.contains(error), "{}", run.stderr);
     }
 
-    // A complete body in the same file still gets its own report.
+    // A complete body in the same file still elaborates.
     let mixed = "module ok; module inner; endmodule endmodule : ok\n\
                  module bad; module last; endmodule\n";
     let run = sources.write("mixed.sv", mixed).iapyx(&["mixed.sv"]);
-    assert_eq!(run.status, UNSUPPORTED, "{}", run.stderr);
-    let lines = run.lines();
-    assert_eq!(lines.len(), 2, "{}", run.stderr);
+    assert_eq!(run.status, REJECTED, "{}", run.stderr);
+    assert_eq!(run.lines().len(), 1, "{}", run.stderr);
     assert!(
-        lines[0].contains("the nested module `inner`"),
+        run.stderr.contains("expected `endmodule`"),
         "{}",
         run.stderr
     );
-    assert!(lines[1].contains("expected `endmodule`"), "{}", run.stderr);
 }
 
 fn cast_module(declaration: &str, operand: &str) -> String {
