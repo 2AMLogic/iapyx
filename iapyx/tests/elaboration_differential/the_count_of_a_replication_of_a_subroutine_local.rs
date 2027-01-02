@@ -86,10 +86,7 @@ fn an_undeclared_count_of_a_subroutine_local_is_a_net_for_a_string_alone() {
                         "{at}"
                     );
                     if name == "block" {
-                        assert!(
-                            printed.contains("Can't find definition of 'child'"),
-                            "{at}"
-                        );
+                        assert!(printed.contains("Can't find definition of 'child'"), "{at}");
                     }
                 }
             }
