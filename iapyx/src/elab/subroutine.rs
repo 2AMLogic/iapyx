@@ -1393,22 +1393,6 @@ impl Elaborator<'_> {
         }
     }
 
-    /// Resolves the shared type once for the declarators of this declaration.
-    fn declaration_views(&mut self, ctx: Ctx, decl: &SyntaxNode) -> Vec<(String, View)> {
-        let mut base = None;
-        decl.child_nodes(DECL_ITEM)
-            .filter_map(|item| {
-                let name_node = item.child_node(NAME)?;
-                let name = name_node.first_token_text()?;
-                let base =
-                    base.get_or_insert_with(|| self.variable_view(ctx, decl, &self.scan(decl)));
-                let view = self.with_unpacked(ctx, base, &item);
-                let loc = self.loc(&name_node);
-                Some((name.to_owned(), View { loc, ..view }))
-            })
-            .collect()
-    }
-
     /// The variables and events the body declares. A variable declaration
     /// may complete an implicitly typed non-ANSI argument or name the return
     /// variable of a function, and its initializer is then that of the existing
@@ -1447,13 +1431,26 @@ impl Elaborator<'_> {
                 VAR_DECL => {
                     let initialized = initializers.len();
                     let lifetime = automatic_lifetime(&decl);
-                    let views = self.declaration_views(ctx, &decl);
-                    for (name, view) in views {
-                        let written = decl
-                            .child_nodes(DECL_ITEM)
-                            .find(|declared| declared.child_text(NAME) == Some(name.as_str()))
-                            .map(|declared| (declared.clone(), ast::exprs(&declared).next()));
-                        let previous = self.design().lookup(ctx.scope, &name);
+                    // The declarators share one type, read before any of
+                    // them is declared. The dimensions of each can name the
+                    // declarators before it (IEEE 1800 §23.9).
+                    let mut base = None;
+                    for declaration in decl.child_nodes(DECL_ITEM) {
+                        let Some(name_node) = declaration.child_node(NAME) else {
+                            continue;
+                        };
+                        let Some(name) = name_node.first_token_text() else {
+                            continue;
+                        };
+                        let base = base.get_or_insert_with(|| {
+                            self.variable_view(ctx, &decl, &self.scan(&decl))
+                        });
+                        let view = View {
+                            loc: self.loc(&name_node),
+                            ..self.with_unpacked(ctx, base, &declaration)
+                        };
+                        let value = ast::exprs(&declaration).next();
+                        let previous = self.design().lookup(ctx.scope, name);
                         let object = match previous {
                             Some(object) => {
                                 let existing = self.design().object(object);
@@ -1466,7 +1463,7 @@ impl Elaborator<'_> {
                                     // call's, so it does not wait.
                                     let before = self.held_diagnostics();
                                     let (later, first) = later_of(view.loc, first);
-                                    self.duplicate_object(&name, later, first);
+                                    self.duplicate_object(name, later, first);
                                     startup.extend(self.take_diagnostics_from(before));
                                     continue;
                                 }
@@ -1475,9 +1472,7 @@ impl Elaborator<'_> {
                                     self.complete_argument(object, &direction, &view);
                                     startup.extend(self.take_diagnostics_from(before));
                                 }
-                                if let (Some(Direction::Ref), Some((_, Some(value)))) =
-                                    (port, &written)
-                                {
+                                if let (Some(Direction::Ref), Some(value)) = (port, &value) {
                                     let before = self.held_diagnostics();
                                     self.unsupported(
                                         Section::TasksFunctions,
@@ -1493,7 +1488,7 @@ impl Elaborator<'_> {
                             None => {
                                 let object = self.declare(variable(
                                     ctx,
-                                    &name,
+                                    name,
                                     &view,
                                     lifetime.unwrap_or(automatic),
                                 ));
@@ -1502,9 +1497,7 @@ impl Elaborator<'_> {
                             }
                         };
                         if node.language().is_systemverilog() {
-                            if let (Some(object), Some((declaration, Some(value)))) =
-                                (object, written)
-                            {
+                            if let (Some(object), Some(value)) = (object, value) {
                                 initializers.push(VariableInitializer {
                                     object,
                                     declaration,

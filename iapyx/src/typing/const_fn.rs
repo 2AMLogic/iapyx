@@ -442,6 +442,78 @@ struct SignatureScope<'a> {
     default: Option<(&'a [ast::TfPort], usize)>,
 }
 
+/// The scope of a task or a function before its arguments are declared. The
+/// name of a block of the body stands for the whole of it (IEEE 1800-2017
+/// §3.13 f), §23.9), so it hides an enclosing object from the signature.
+struct LabeledScope<'a> {
+    outer: &'a dyn Resolver,
+    subroutine: &'a ast::FunctionDecl,
+    labels: HashSet<String>,
+}
+
+impl<'a> LabeledScope<'a> {
+    fn new(outer: &'a dyn Resolver, subroutine: &'a ast::FunctionDecl) -> Self {
+        let labels = ast::block_names(subroutine.syntax())
+            .into_iter()
+            .filter_map(|(_, label)| Some(identifier_key(label.first_token_text()?).to_owned()))
+            .collect();
+        Self {
+            outer,
+            subroutine,
+            labels,
+        }
+    }
+
+    fn hides(&self, name: &str) -> bool {
+        self.labels.contains(identifier_key(name))
+    }
+}
+
+impl Resolver for LabeledScope<'_> {
+    fn enclosing(&self) -> Option<&dyn Resolver> {
+        Some(self.outer)
+    }
+
+    fn lookup(&self, path: &[&str]) -> Option<Binding> {
+        match path {
+            [name] if self.hides(name) => Some(Binding::variable(DataType::Error)),
+            [name, ..] if self.hides(name) => None,
+            _ => self.outer.lookup(path),
+        }
+    }
+
+    fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
+        match path {
+            [name, ..] if self.hides(name) => self.lookup(path),
+            _ => self.outer.lookup_type(path),
+        }
+    }
+
+    fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
+        if self.hides(name) {
+            return self.non_value_error(name);
+        }
+        self.outer.reference_error(name, at)
+    }
+
+    fn non_value_error(&self, name: &str) -> Option<String> {
+        if self.hides(name) {
+            return Some(validate::block_read(name));
+        }
+        self.outer.non_value_error(name)
+    }
+
+    /// The signature reads its free names here, and those of every other
+    /// function where that one is declared.
+    fn declaring_scope_of(&self, function: &ast::FunctionDecl) -> Option<&dyn Resolver> {
+        (function != self.subroutine).then(|| {
+            self.outer
+                .declaring_scope_of(function)
+                .unwrap_or(self.outer)
+        })
+    }
+}
+
 /// The declarations of the function a signature reads by name.
 #[derive(Clone, Copy)]
 enum SignatureNames<'a> {
@@ -2041,9 +2113,10 @@ impl<'a> Evaluator<'a> {
         } else {
             formals::Asker::Function
         };
-        let scope = self.scope;
+        let scope = LabeledScope::new(self.scope, &function);
         let range = declaration.text_range();
-        formals::resolve(self, &function, &ports, scope, range, asker).0
+        let mut evaluator = self.in_scope(&scope);
+        formals::resolve(&mut evaluator, &function, &ports, &scope, range, asker).0
     }
 
     /// The argument types of `function` if `resolved` has them, with the

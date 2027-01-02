@@ -535,6 +535,9 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_hierarchical_replication_types_every_variable_of_a_subroutine`
 - `tests/elaboration.rs::a_hierarchical_replication_reads_a_subroutine_argument_in_source_order`
 - `tests/elaboration.rs::a_hierarchical_replication_reads_the_type_declarators_share_once`
+- `tests/elaboration.rs::a_hierarchical_replication_reads_a_dimension_after_earlier_declarators`
+- `tests/elaboration.rs::a_hierarchical_replication_reads_no_signature_type_from_a_block_name`
+- `tests/elaboration.rs::a_hierarchical_replication_reads_a_local_a_block_shares_its_name_with`
 - `tests/elaboration.rs::a_hierarchical_replication_reads_the_variables_of_an_enclosing_loop`
 - `tests/elaboration.rs::a_hierarchical_replication_reads_no_type_from_a_name_without_one`
 - `tests/elaboration.rs::a_hierarchical_replication_skips_a_later_declaration_around_a_subroutine`
@@ -593,6 +596,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential/the_count_of_a_hierarchical_replication.rs::a_type_query_reads_the_count_of_a_hierarchical_string_replication_as_verilator_reads_it`
 - `tests/elaboration_differential/the_count_of_a_replication_of_a_subroutine_local.rs::an_undeclared_count_of_a_subroutine_local_is_a_net_for_a_string_alone`
 - `tests/elaboration_differential/the_count_of_a_replication_of_a_subroutine_local.rs::a_replication_cannot_reach_an_automatic_string_of_a_static_task`
+- `tests/elaboration_differential/the_count_of_a_replication_of_a_subroutine_local.rs::a_dimension_of_a_subroutine_local_reads_the_declarators_before_it`
 
 ### Modules, instances and the top-level modules
 

@@ -1346,7 +1346,7 @@ fn check_header(node: &SyntaxNode, locals: &[(String, Local)]) -> Result<(), Bod
 }
 
 /// The error of a read of the name of a block as a value.
-fn block_read(name: &str) -> String {
+pub(super) fn block_read(name: &str) -> String {
     format!("`{name}` names a block, not a value")
 }
 

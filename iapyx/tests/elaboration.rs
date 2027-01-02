@@ -6145,6 +6145,123 @@ fn a_hierarchical_replication_reads_the_type_declarators_share_once() {
     }
 }
 
+/// A dimension reads the declarators before it in its own declaration, and
+/// an enclosing object where none has the name (IEEE 1800 §23.9). Lowering
+/// and the count of the replication read the same one.
+#[test]
+fn a_hierarchical_replication_reads_a_dimension_after_earlier_declarators() {
+    for outer in ["int a[4];", ""] {
+        for (locals, sizes) in [
+            ("string a[2], s[$size(a)];", Some((2, 2))),
+            ("string a[2]; string s[$size(a)];", Some((2, 2))),
+            (
+                "string s[$size(a)], a[2];",
+                (!outer.is_empty()).then_some((2, 4)),
+            ),
+        ] {
+            for block in [
+                "task child; LOCALS endtask",
+                "function void child; LOCALS endfunction",
+                "initial begin : child LOCALS end",
+            ] {
+                let found = systemverilog(&format!(
+                    "module leaf(input var string p); endmodule
+                     module top;
+                       {outer}
+                       {}
+                       leaf v(.p({{m{{child.s[0]}}}}));
+                       localparam int W = $bits(m);
+                     endmodule",
+                    block.replace("LOCALS", locals)
+                ));
+                let context = format!("{outer} {block} {locals}: {}", found.render());
+                let Some((a, s)) = sizes else {
+                    assert!(found.design.find("top.m").is_none(), "{context}");
+                    assert_eq!(value_of(&found, "top.W"), None, "{context}");
+                    continue;
+                };
+                assert!(found.diagnostics.is_empty(), "{context}");
+                for (name, size) in [("a", a), ("s", s)] {
+                    let local = object(&found, &format!("top.child.{name}"));
+                    let ty = found.design.r#type(found.design.object(local).ty);
+                    assert_eq!(ty.element, Element::String, "{name}: {context}");
+                    assert_eq!(ty.unpacked, [Dim::new(0, size - 1)], "{name}: {context}");
+                }
+                assert!(is_the_implicit_wire(&found, "top.m"), "{context}");
+                assert_eq!(value_of(&found, "top.W"), Some(int_const(1)), "{context}");
+            }
+        }
+    }
+}
+
+/// The name of a block of a subroutine hides an enclosing object from the
+/// header too, and from a declaration that completes an argument (IEEE 1800
+/// §3.13, §23.9).
+#[test]
+fn a_hierarchical_replication_reads_no_signature_type_from_a_block_name() {
+    for (declaration, operand) in [
+        ("task child(input type(a) s); LABEL endtask", "child.s"),
+        ("task child; input type(a) s; LABEL endtask", "child.s"),
+        (
+            "task child; input s; var type(a) s; LABEL endtask",
+            "child.s",
+        ),
+        (
+            "task child; input x; input type(x) s; var type(a) x; LABEL endtask",
+            "child.s",
+        ),
+        ("function type(a) child; LABEL endfunction", "child.child"),
+    ] {
+        for label in ["a", "b"] {
+            let found = systemverilog(&format!(
+                "module leaf(input var string p); endmodule
+                 module top;
+                   string a;
+                   {}
+                   leaf v(.p({{m{{{operand}}}}}));
+                   {COUNT_QUERIES}
+                 endmodule",
+                declaration.replace("LABEL", &format!("begin : {label} end"))
+            ));
+            let operand = format!("top.{operand}");
+            if label == "b" {
+                check_shadowed_count(&found, "top", &operand, true);
+                continue;
+            }
+            let context = format!("{declaration}: {}", found.render());
+            let local = found.design.object(object(&found, &operand));
+            let element = found.design.r#type(local.ty).element;
+            assert_ne!(element, Element::String, "{context}");
+            assert!(found.design.find("top.m").is_none(), "{context}");
+            assert_eq!(value_of(&found, "top.W"), None, "{context}");
+            let unknown = ("m", "`m` is not a name this scope knows");
+            let missing = ("m", "nothing declares `m`");
+            assert_eq!(errors_at(&found), [missing, unknown, unknown], "{context}");
+        }
+    }
+}
+
+/// A local has the type it declares even where a block takes its name too.
+#[test]
+fn a_hierarchical_replication_reads_a_local_a_block_shares_its_name_with() {
+    for declaration in [
+        "task child; string s; begin : s end endtask",
+        "task child(input string s); begin : s end endtask",
+        "task child; string a[2], s; begin : a end endtask",
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf(input var string p); endmodule
+             module top;
+               {declaration}
+               leaf v(.p({{m{{child.s}}}}));
+               localparam int W = $bits(m);
+             endmodule"
+        ));
+        assert!(is_the_implicit_wire(&found, "top.m"), "{declaration}");
+        assert_eq!(value_of(&found, "top.W"), Some(int_const(1)));
+    }
+}
+
 /// The header of a `for` or `foreach` loop declares its variables in a scope
 /// around the body (IEEE 1800 §12.7.1, §12.7.3), so they hide the names of
 /// the module from a named block inside the loop.

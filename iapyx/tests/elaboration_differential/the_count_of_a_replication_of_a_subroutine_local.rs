@@ -139,3 +139,50 @@ fn an_undeclared_count_of_a_subroutine_local_is_a_net_for_a_string_alone() {
         }
     }
 }
+
+/// A dimension of a local reads the declarators before it in the same
+/// declaration, as both references do. Where the local has its name after the
+/// dimension, the dimension reads the enclosing array (§23.9), as Icarus
+/// Verilog does. Verilator reads the later local.
+#[test]
+fn a_dimension_of_a_subroutine_local_reads_the_declarators_before_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "subroutine-declarators");
+    for (index, (locals, size, verilator)) in [
+        ("logic a[2], s[$size(a)];", 2, 2),
+        ("logic a[2]; logic s[$size(a)];", 2, 2),
+        ("logic s[$size(a)], a[2];", 4, 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!(
+            "module top;\n  logic a[4];\n  task child;\n    {locals}\n    \
+             $display(\"%0d\", $size(s));\n  endtask\n  initial child();\nendmodule\n"
+        );
+        let parsed = Language::SystemVerilog.parse(&source);
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(found.diagnostics.is_empty(), "{locals}: {}", found.render());
+        let Some(Found::Object(local)) = found.design.find("top.child.s") else {
+            panic!("{locals}: `top.child.s` is no object");
+        };
+        let ty = found.design.r#type(found.design.object(local).ty);
+        assert_eq!(ty.unpacked, [Dim::new(0, size - 1)], "{locals}");
+
+        let file = work.path().join(format!("{index}.sv"));
+        fs::write(&file, &source).expect("the source");
+        for (simulator, _, version) in &references {
+            let (printed, size) = if *simulator == "iverilog" {
+                (run_iverilog(&file, work.path(), index), size)
+            } else {
+                (run_verilator(&file, work.path(), index), verilator)
+            };
+            let printed = printed.expect("the reference runs");
+            assert_eq!(
+                lines(&printed),
+                [size.to_string()],
+                "{locals}: {simulator} {version}"
+            );
+        }
+    }
+}

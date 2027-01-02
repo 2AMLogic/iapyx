@@ -11,7 +11,7 @@
 //! hierarchy is built again with the net declared where it is written, so
 //! the type queries after it read it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use iapyx_syntax::ast::{self, AstNode, GenerateKind, Item};
 use iapyx_syntax::SyntaxKind::*;
@@ -630,7 +630,18 @@ fn block_value_type(
         locals: MapScope::new(),
     };
     for block in blocks {
+        // The name of a block stands for the whole scope (§3.13), so it
+        // hides an enclosing object even from what is written above it,
+        // the header of a subroutine included.
+        for (_, label) in ast::block_names(block) {
+            if let Some(name) = label.first_token_text() {
+                let unread = Binding::variable(DataType::Error);
+                scope.locals.insert(name, unread);
+            }
+        }
         let mut arguments = HashMap::new();
+        // The objects of a subroutine, which a label does not replace.
+        let mut declared = HashSet::new();
         let routine = subroutine(block);
         if let Some(function) = &routine {
             // As in lowering's refuse_automatic, no hierarchical name can
@@ -647,19 +658,12 @@ fn block_value_type(
                 }
             }
             if let Some(name) = return_variable(function) {
-                let ty = outer.function_return_type(function);
+                let ty = outer.in_scope(&scope).function_return_type(function);
                 if identifier_key(name) == key && Some(block) == blocks.last() {
                     return Some(ty);
                 }
                 scope.locals.insert(name, Binding::variable(ty));
-            }
-        }
-        // The name of a block stands for the whole scope (§3.13), so it
-        // hides an enclosing object even from what is written above it.
-        for (_, label) in ast::block_names(block) {
-            if let Some(name) = label.first_token_text() {
-                let unread = Binding::variable(DataType::Error);
-                scope.locals.insert(name, unread);
+                declared.insert(identifier_key(name).to_owned());
             }
         }
         bind_foreach_variables(block, &mut scope.locals);
@@ -679,7 +683,7 @@ fn block_value_type(
                 };
                 // A second declaration completes an argument or the result.
                 // An inner block can shadow either of them.
-                if routine.is_some() && scope.locals.get(name).is_some() {
+                if routine.is_some() && !declared.insert(identifier_key(name).to_owned()) {
                     continue;
                 }
                 let target = identifier_key(name) == key && Some(block) == blocks.last();
