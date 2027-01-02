@@ -156,6 +156,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - a cast to a real type reads the same way, and a string by its bytes, the unsigned constant it stands for (IEEE 1364-2005 §2.6.1; IEEE 1800 §6.24.1);
 - the typing layer's evaluator reads an unknown bit the same way (#524).
 - A cast to `real` or to `string` of an aggregate and a cast to `string` of a real are errors at the operand, and so is a value of the string type as the operand of a size cast, whose operand is an integral expression.
+- An explicit cast of an unpacked array or struct to a matching or equivalent type gives the value an assignment to that type would store (IEEE 1800 §6.22.2, §6.24.1). A `const'` cast preserves the operand's type and value. The evaluator reports bit-stream casts of unpacked arrays or structs and casts between kinds of array as not elaborated yet.
 - General process expression typing remains open.
 - The conversions of a `shortreal`, `$shortrealtobits` and `$bitstoshortreal`, are read by the typing layer's evaluator wherever a constant expression stands (IEEE 1800-2017 §20.4), an integral argument of the first rounded to single precision once. Neither reference reads them, so no differential case compares them; [Where the references disagree](#where-the-references-disagree) records what each does.
 - A unary and a binary operator (IEEE 1364-2005 §5.1; IEEE 1800 §11.4.2 to §11.4.10) is read by the typing layer's evaluator in each of those places as well, whole and with each operand of it (#517): the operands take the width and the signedness the context gives them (§11.8.2, Table 11-21), `!` reads the truth of a real, 0 for a NaN and an infinity and 1 for a zero real, and of a string (§11.4.9, Table 11-21), a string literal is the packed constant of its characters (§5.9), and two strings or a string and a string literal compare in lexicographic order (§6.16, Table 6-9).
@@ -201,6 +202,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential.rs::an_indexed_part_select_with_a_negative_width_is_rejected_as_verilator_rejects_it`
 - `tests/elaboration.rs::size_casts_are_read_by_the_typing_layer_where_a_constant_is_read`
 - `tests/elaboration.rs::casts_the_elaborator_did_not_read_are_read_by_the_typing_layer`
+- `tests/elaboration.rs::a_cast_to_an_equivalent_unpacked_type_is_read_where_a_constant_is_read`
 - `tests/elaboration.rs::casts_and_the_sign_functions_report_invalid_uses_as_the_typing_layer_does`
 - `tests/elaboration.rs::sign_functions_are_read_by_the_typing_layer_where_a_constant_is_read`
 - `tests/elaboration.rs::a_function_input_is_no_size_of_a_size_cast`
@@ -1812,6 +1814,7 @@ table, under a heading that names the row: `What is not elaborated` and
 **What is not elaborated**
 
 - A static cast in a process or a continuous assignment is held, `ExprKind::Cast` with the size, the signing, `const` or the type it writes (IEEE 1800 §6.24.1), a size read with the parameters of the instance. A cast to a type the design does not hold, including a typedef name, is reported as not elaborated yet. A cast of an unpacked array or struct to an integral type is also reported as not elaborated yet.
+- A constant expression can read a `const'` cast of an unpacked array or struct. In a process, the elaborator reports the cast as unsupported when it knows the operand's type immediately. A hierarchical name defers that check. With `int a[2], b[2];` in `top`, it reports `initial a = const'(b);` but accepts `initial a = const'(top.b);`.
 - Every other expression of IEEE 1800 in a process expression, `inside`, `matches`, patterns, streaming concatenation, `new`, tagged unions, postfix and `dist`, and `let`.
 - A constant expression reads a cast, `inside` and a streaming concatenation through the typing layer (the row of the expressions says where).
 

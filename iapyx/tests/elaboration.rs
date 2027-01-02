@@ -26972,6 +26972,125 @@ fn size_casts_are_read_by_the_typing_layer_where_a_constant_is_read() {
     assert!(found.design.find("top.skipped").is_none());
 }
 
+/// A cast of an unpacked array or struct to a type that matches its own or
+/// is equivalent to it is read where a constant expression stands, through
+/// the typing layer (IEEE 1800 §6.22.2, §6.24.1): the cast gives what a
+/// variable of its type holds once assigned the operand. In a constant
+/// function `type(a)` or a typedef of the function names the type; in the
+/// value of a parameter the cast's type gives the bounds, so `$left` and
+/// `$right` of the cast are its own and the elements keep their order.
+/// Neither reference reads the cast, so each value is what the plain
+/// assignment gives
+/// (`tests/typing_sv.rs::a_cast_to_an_equivalent_unpacked_type_gives_what_an_assignment_gives`
+/// records what each reference reports).
+///
+/// A cast to a type of another number of elements is no assignment, and the
+/// bit-stream cast it would be (§6.24.3) is not read yet: it is reported at
+/// the cast and the parameter takes no value. In a process, a cast to an
+/// unpacked typedef and a `const'` cast of a local array are each reported
+/// as not elaborated at the cast.
+#[test]
+fn a_cast_to_an_equivalent_unpacked_type_is_read_where_a_constant_is_read() {
+    for (body, expected) in [
+        (
+            concat!(
+                "    int b[2] = '{1, 2};\n",
+                "    int a[2];\n",
+                "    a = type(a)'(b);\n",
+                "    return a[0] * 10 + a[1];\n",
+            ),
+            12,
+        ),
+        (
+            concat!(
+                "    typedef struct { int x; int y; } s_t;\n",
+                "    s_t b = '{3, 4};\n",
+                "    s_t a;\n",
+                "    a = s_t'(b);\n",
+                "    return 10 * a.x + a.y;\n",
+            ),
+            34,
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  function automatic int f();\n{body}  endfunction\n  \
+             localparam int P = f();\nendmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{body}\n{}", found.render());
+        assert_eq!(
+            top_parameter(&found, "P"),
+            Some(int_const(expected)),
+            "{body}"
+        );
+    }
+
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  typedef int a_t[2];\n",
+        "  localparam a_t B = '{1, 2};\n",
+        "  localparam a_t A = a_t'(B);\n",
+        "  localparam int A0 = A[0], A1 = A[1];\n",
+        "  typedef int low_t[0:1];\n",
+        "  localparam int HIGH[3:2] = '{7, 9};\n",
+        "  localparam low_t LOW = low_t'(HIGH);\n",
+        "  localparam int LEFT = $left(low_t'(HIGH)), RIGHT = $right(low_t'(HIGH));\n",
+        "  localparam int LOW0 = LOW[0], LOW1 = LOW[1];\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("A0", 1),
+        ("A1", 2),
+        ("LEFT", 0),
+        ("RIGHT", 1),
+        ("LOW0", 7),
+        ("LOW1", 9),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(int_const(expected)),
+            "top.{name}"
+        );
+    }
+
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  typedef int three_t[3];\n",
+        "  localparam int B[2] = '{7, 9};\n",
+        "  localparam three_t C = three_t'(B);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        errors_of(&found),
+        [concat!(
+            "top.sv:4:26: a cast of an unpacked array or struct to a type that is not ",
+            "equivalent to its own (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not ",
+            "elaborated yet"
+        )]
+    );
+    assert_eq!(found.unsupported().collect::<Vec<_>>(), [Section::Typing]);
+    assert_eq!(top_parameter(&found, "C"), None);
+
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  typedef int a_t[2];\n",
+        "  int a[2], b[2];\n",
+        "  initial a = a_t'(b);\n",
+        "  initial a = const'(b);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        errors_of(&found),
+        [
+            "top.sv:4:15: a cast to `a_t` (IEEE 1800 clause 11, clause 16) is not elaborated yet",
+            concat!(
+                "top.sv:5:15: a `const` cast of an unpacked array or struct (IEEE 1800 ",
+                "clause 11, clause 16) is not elaborated yet"
+            ),
+        ]
+    );
+}
+
 /// A cast to an integer type of a string literal, a cast of a `string`
 /// parameter, a cast to `realtime` or to `shortreal` and a `const'` cast are
 /// read as the typing layer reads them, as Verilator 5.054 does (IEEE 1800
