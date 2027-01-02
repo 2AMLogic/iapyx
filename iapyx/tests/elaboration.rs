@@ -5877,8 +5877,9 @@ fn a_defparam_index_waits_for_a_hierarchical_string_replication() {
 }
 
 /// Check the object selected by lowering as well as the count seen by
-/// the parameter and the generate control during planning.
-fn check_shadowed_count(found: &Elaborated, scope: &str, operand: &str, string: bool) {
+/// the parameter and the generate control during planning. Return the
+/// connection expression for checks on the selected element.
+fn check_shadowed_count(found: &Elaborated, scope: &str, operand: &str, string: bool) -> ExprId {
     let count = format!("{scope}.m");
     let actual = found
         .design
@@ -5918,6 +5919,7 @@ fn check_shadowed_count(found: &Elaborated, scope: &str, operand: &str, string: 
         assert_eq!(width, None);
         assert!(generated.is_none());
     }
+    actual
 }
 
 #[test]
@@ -6190,6 +6192,67 @@ fn a_hierarchical_replication_reads_a_dimension_after_earlier_declarators() {
                 assert!(is_the_implicit_wire(&found, "top.m"), "{context}");
                 assert_eq!(value_of(&found, "top.W"), Some(int_const(1)), "{context}");
             }
+        }
+    }
+}
+
+/// An event array can supply the bound of a later local (§23.9). Selecting
+/// one element of that local must use its type, even with a string array
+/// under the same path in an enclosing instance.
+#[test]
+fn a_hierarchical_replication_reads_the_size_of_a_local_event_array() {
+    for (scope, source, declaration) in [
+        (
+            "child",
+            "string s[4];",
+            "task child; event e[2]; LOCAL endtask initial child();",
+        ),
+        (
+            "child",
+            "string s[4];",
+            "function void child; event a[3], e[$size(a)-1]; LOCAL endfunction",
+        ),
+        (
+            "child.b",
+            "initial begin : b string s[4]; end",
+            "task child; begin : b event e[2]; LOCAL end endtask initial child();",
+        ),
+    ] {
+        for (ty, element) in [("string", Element::String), ("logic", Element::Logic)] {
+            let local = format!("{ty} s[$size(e)];");
+            let found = systemverilog(&format!(
+                "module leaf(input var string p); endmodule
+                 module source; {source} endmodule
+                 module wrap;
+                   {}
+                   leaf v(.p({{m{{{scope}.s[0]}}}}));
+                   {COUNT_QUERIES}
+                 endmodule
+                 module top; source child(); wrap u(); endmodule",
+                declaration.replace("LOCAL", &local)
+            ));
+            let path = format!("top.u.{scope}");
+            for (name, expected) in [("e", Element::Event), ("s", element)] {
+                let id = object(&found, &format!("{path}.{name}"));
+                let ty = found.design.r#type(found.design.object(id).ty);
+                assert_eq!(ty.element, expected, "{path}.{name}");
+                assert_eq!(ty.unpacked, [Dim::new(0, 1)], "{path}.{name}");
+            }
+            let string = element == Element::String;
+            let actual = check_shadowed_count(&found, "top.u", &format!("{path}.s"), string);
+            let Replicate { parts, .. } = &expr(&found, actual).kind else {
+                panic!("expected a replication of {path}.s[0]");
+            };
+            let ExprKind::Select {
+                select: Select::Bit(index),
+                ..
+            } = expr(&found, parts[0]).kind
+            else {
+                panic!("expected an element of {path}.s");
+            };
+            assert_eq!(expr(&found, index).kind, Const(int_const(0)));
+            let implicit = found.design.objects().iter().filter(|o| o.implicit);
+            assert_eq!(implicit.count(), usize::from(string), "{path}");
         }
     }
 }

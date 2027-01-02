@@ -568,18 +568,18 @@ impl Resolver for BlockNames<'_> {
 
 /// Read a local in the hierarchy evaluator so that a reference to an
 /// enclosing name uses the position of the reference (IEEE 1800 §23.9).
-/// `base` is the type a variable declaration writes for all its names.
+/// Variables and events share a base type but have their own dimensions.
 fn local_binding(
     evaluator: &mut Evaluator<'_>,
     decl: &SyntaxNode,
     base: Option<&DataType>,
     item: &SyntaxNode,
 ) -> Binding {
-    match (decl.kind(), base) {
-        (VAR_DECL, Some(base)) => Binding::variable(
+    match base {
+        Some(base) => Binding::variable(
             evaluator.with_dimensions(base, &ast::DeclItem::from_syntax(item.clone())),
         ),
-        (PARAM_DECL, _) => {
+        None if decl.kind() == PARAM_DECL => {
             let ty = evaluator.type_in(decl);
             let assign = ast::ParamAssign::from_syntax(item.clone());
             evaluator
@@ -592,7 +592,7 @@ fn local_binding(
                 .map(|(_, binding)| binding)
                 .unwrap_or_else(|| Binding::variable(DataType::Error))
         }
-        _ => Binding::variable(DataType::Error),
+        None => Binding::variable(DataType::Error),
     }
 }
 
@@ -671,12 +671,11 @@ fn block_value_type(
             // The declarators share one type, read before any of them is
             // declared: `var type(a) a[2], s;` gives `s` the type of the
             // enclosing `a`.
-            let base = (decl.kind() == VAR_DECL).then(|| {
-                outer
-                    .in_scope(&scope)
-                    .type_in(&decl)
-                    .unwrap_or_else(DataType::logic)
-            });
+            let base = match decl.kind() {
+                VAR_DECL => Some(outer.in_scope(&scope).data_type(&decl)),
+                EVENT_DECL => Some(DataType::Event),
+                _ => None,
+            };
             for item in declared_items(&decl) {
                 let Some(name) = item.child_text(NAME) else {
                     continue;

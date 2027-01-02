@@ -351,7 +351,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   and named procedural blocks before searching upward for the whole path.
   The type of a local or argument uses the names visible at its declaration.
   The declarators of one declaration share its type, and the dimensions of
-  each can name [those before it](elaboration-coverage/disagreements/1552-a-dimension-of-a-local-before-the-name-it-reads.md). The variables of an enclosing `for` or
+  each can name [those before it](elaboration-coverage/disagreements/1552-a-dimension-of-a-local-before-the-name-it-reads.md).
+  A bound can also query a [local event array](elaboration-coverage/disagreements/1552-a-local-array-sized-by-an-event-array.md).
+  In `event e[2]; string s[$size(e)];`, both arrays have two elements.
+  The variables of an enclosing `for` or
   `foreach` header hide outer names (§12.7.1, §12.7.3), and so does a block
   name, also from the header of its subroutine (§3.13).
   A non-ANSI argument has its completed type from its first declaration

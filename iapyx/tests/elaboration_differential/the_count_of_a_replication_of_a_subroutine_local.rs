@@ -140,6 +140,44 @@ fn an_undeclared_count_of_a_subroutine_local_is_a_net_for_a_string_alone() {
     }
 }
 
+/// The task's event array supplies the size of the string array. Verilator
+/// reads the implicit count as one bit. Icarus refuses the event array.
+#[test]
+fn a_string_replication_reads_an_array_sized_by_a_local_event_array() {
+    let source = r#"module leaf(input var string p); endmodule
+module source; string s[4]; endmodule
+module wrap;
+  task child;
+    event e[2];
+    string s[$size(e)];
+  endtask
+  initial child();
+  leaf v(.p({m{child.s[0]}}));
+  localparam int W = $bits(m);
+  initial $display("%m W=%0d", W);
+endmodule
+module top; source child(); wrap u(); endmodule
+"#;
+    let expected = ["top.u W=1"];
+    assert_eq!(ours(source, Language::SystemVerilog).unwrap(), expected);
+
+    let work = Scratch::new("iapyx-elab", "event-array-count");
+    let file = work.path().join("top.sv");
+    fs::write(&file, source).unwrap();
+    for (simulator, _, version) in references() {
+        if simulator == "iverilog" {
+            let (accepted, error) = read_by(simulator, Language::SystemVerilog, &file);
+            assert!(
+                !accepted && error.contains("event arrays are not supported"),
+                "{version}: {error}"
+            );
+        } else {
+            let output = run_verilator(&file, work.path(), 0).unwrap();
+            assert_eq!(lines(&output), expected, "{version}: {output}");
+        }
+    }
+}
+
 /// A dimension of a local reads the declarators before it in the same
 /// declaration, as both references do. Where the local has its name after the
 /// dimension, the dimension reads the enclosing array (§23.9), as Icarus
