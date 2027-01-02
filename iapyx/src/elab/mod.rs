@@ -86,6 +86,16 @@ impl SourceFile {
             .clone()
             .unwrap_or_else(|| SourceUnit::file(&self.name, self.parse.source().into()))
     }
+
+    /// A write to a call result, even inside a concatenation, gives a parser
+    /// error at the start of the target without an error node. Planning and
+    /// lowering must both skip that target.
+    fn rejects_assignment_target(&self, target: &SyntaxNode) -> bool {
+        let start = target.text_range().start;
+        self.parse.diagnostics().iter().any(|diagnostic| {
+            diagnostic.severity == iapyx_syntax::Severity::Error && diagnostic.range.start == start
+        })
+    }
 }
 
 impl Diagnostic {
@@ -267,9 +277,9 @@ pub(crate) struct Elaborator<'a> {
     /// plain name (IEEE 1364-2005 §12.3.2), by definition and by the index
     /// of the port among the definition's ports.
     port_selects: HashMap<(DefId, usize), PortExpression>,
-    /// Self-determined values of nonliteral operands in instance-array connections.
-    /// The design keeps the original expression when a port takes it whole.
-    array_constants: HashMap<ExprId, i128>,
+    /// Nonliteral select operands and replication counts folded in their
+    /// original scope. A connection keeps its expression for later checks.
+    folded_operands: HashMap<ExprId, i128>,
     /// Self-determined types of array operands whose layout is not in the
     /// design: operators, system functions and selects beyond a single vector.
     array_types: HashMap<ExprId, crate::typing::DataType>,
@@ -431,7 +441,7 @@ fn lower(
         port_data: HashMap::new(),
         port_conflicts: std::collections::HashSet::new(),
         port_selects: HashMap::new(),
-        array_constants: HashMap::new(),
+        folded_operands: HashMap::new(),
         array_types: HashMap::new(),
         zero_replications: std::collections::HashSet::new(),
         replications_alone: Vec::new(),
@@ -1499,7 +1509,7 @@ impl Elaborator<'_> {
                         site.expect("gate instance"),
                         &scope.name,
                         kind,
-                        scope.element.clone(),
+                        scope.element.as_ref(),
                     );
                 }
                 return;
@@ -1534,7 +1544,7 @@ impl Elaborator<'_> {
                         def,
                         node,
                         instantiation,
-                        scope.element.clone(),
+                        scope.element.is_some(),
                     ),
                     _ => (Vec::new(), None),
                 };
@@ -1556,7 +1566,11 @@ impl Elaborator<'_> {
                     time_scale: None,
                     loc,
                 });
-                if parent.is_none() {
+                if let Some(parent) = parent {
+                    if self.design().def(def).kind == DefKind::Udp {
+                        self.bind_terminals(parent, instance, scope.element.as_ref());
+                    }
+                } else {
                     self.builder.add_root(instance);
                 }
                 let Some(module) = module else { return };
@@ -2255,18 +2269,9 @@ impl Elaborator<'_> {
     }
 
     pub(crate) fn assignment_target(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
-        // SystemVerilog diagnoses a write to a call result at the start
-        // of the target, including a call nested in a concatenation.
         let loc = self.loc(node);
         if ctx.implicit_nets == ImplicitNets::Target
-            && self.hierarchy.files[self.unit as usize]
-                .parse
-                .diagnostics()
-                .iter()
-                .any(|diagnostic| {
-                    diagnostic.severity == iapyx_syntax::Severity::Error
-                        && diagnostic.range.start == node.text_range().start
-                })
+            && self.hierarchy.files[self.unit as usize].rejects_assignment_target(node)
         {
             return self.unread_expr(loc);
         }

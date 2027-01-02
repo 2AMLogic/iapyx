@@ -25,6 +25,13 @@ enum PortShape {
     Unpacked(ArrayType),
 }
 
+/// A port needs a valid range to split. A gate or primitive terminal
+/// reports the range even if it falls outside the declaration.
+enum ArrayUse {
+    Port,
+    Terminal,
+}
+
 /// A slice can have a known type even when its first index varies at run time.
 struct UnpackedActual {
     ty: ArrayType,
@@ -329,7 +336,7 @@ impl Elaborator<'_> {
             .to_i128(),
             ExprKind::Const(Const::Fill(Bit::Zero)) => Some(0),
             ExprKind::Const(Const::Fill(Bit::One)) => Some(1),
-            _ => self.array_constants.get(&expr).copied(),
+            _ => self.folded_operands.get(&expr).copied(),
         }
     }
 
@@ -724,7 +731,7 @@ impl Elaborator<'_> {
     /// Use the stored type for the dimensions and element type of a name,
     /// word or slice. A slice's type gives its length, but splitting it
     /// needs the indices of the original declaration (IEEE 1800 §7.4.5).
-    fn unpacked_actual(&self, actual: ExprId) -> Option<UnpackedActual> {
+    fn unpacked_actual(&self, actual: ExprId, usage: ArrayUse) -> Option<UnpackedActual> {
         let (base, slice) = match &self.design().expr(actual).kind {
             ExprKind::Ref(_)
             | ExprKind::Select {
@@ -763,9 +770,10 @@ impl Elaborator<'_> {
             }
             Some(Select::Bit(_)) => return None,
         };
-        if declared.position(range.left).is_none()
-            || declared.position(range.right).is_none()
-            || (range.left != range.right && range.is_ascending() != declared.is_ascending())
+        if matches!(usage, ArrayUse::Port)
+            && (declared.position(range.left).is_none()
+                || declared.position(range.right).is_none()
+                || (range.left != range.right && range.is_ascending() != declared.is_ascending()))
         {
             return None;
         }
@@ -774,6 +782,43 @@ impl Elaborator<'_> {
             ty,
             indexed: Some((base, range)),
         })
+    }
+
+    /// The unpacked dimensions `actual` keeps when it is a name, a word or
+    /// a slice of an unpacked array, and `None` for a value of another type.
+    /// A constant slice keeps its bounds even if reversed or out of range.
+    /// Unknown bounds leave the slice unpacked, with the same inner dimensions.
+    /// A call, a concatenation and a conditional can each give
+    /// an array (IEEE 1800 §5.9, §10.10, §11.4.11), and none of them is
+    /// judged here.
+    pub(super) fn array_dims_of(&self, actual: ExprId) -> Option<String> {
+        let (base, unknown_bounds) = match self.design().expr(actual).kind {
+            ExprKind::Ref(_)
+            | ExprKind::Clockvar(_)
+            | ExprKind::Select {
+                select: Select::Bit(_),
+                ..
+            } => (actual, false),
+            ExprKind::Select { base, .. } => {
+                if let Some(slice) = self.unpacked_actual(actual, ArrayUse::Terminal) {
+                    let dims = slice.ty.dims;
+                    return Some(dims.iter().map(ArrayDimension::to_string).collect());
+                }
+                (base, true)
+            }
+            _ => return None,
+        };
+        let DataType::Array(array) = self.stored_type(base)? else {
+            return None;
+        };
+        let (outer, inner) = array.dims.split_first()?;
+        let mut dims = if unknown_bounds {
+            "[?:?]".to_owned()
+        } else {
+            outer.to_string()
+        };
+        dims.extend(inner.iter().map(ArrayDimension::to_string));
+        Some(dims)
     }
 
     /// Whether `actual` is known to give no unpacked array. A string
@@ -982,7 +1027,7 @@ impl Elaborator<'_> {
             if element.is_none() && port.direction == Some(super::Direction::Ref) {
                 continue;
             }
-            let unpacked = self.unpacked_actual(actual);
+            let unpacked = self.unpacked_actual(actual, ArrayUse::Port);
             if !systemverilog && unpacked.is_some() {
                 let text = self.design().expr_text(actual);
                 self.error(

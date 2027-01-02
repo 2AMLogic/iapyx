@@ -4440,7 +4440,12 @@ impl Frame<'_> {
             })
             .value
         };
+        let errors = evaluator.diags.error_count();
         let Some(selected) = value(evaluator, &selector) else {
+            // What kept the selector from having a value is the one report.
+            if evaluator.diags.error_count() != errors {
+                return Err(());
+            }
             return report(
                 evaluator,
                 selector.text_range(),

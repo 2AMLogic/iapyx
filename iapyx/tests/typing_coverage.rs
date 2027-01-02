@@ -119,6 +119,32 @@ const PROBES: &[Probe] = &[
     },
     Probe {
         section: "§6.24",
+        construct: "bit-stream cast to a dynamic array",
+        source: "function automatic int f(); typedef byte b_t[]; b_t b = b_t'(32'h12345678); \
+                 return b.size(); endfunction localparam int P = f();",
+    },
+    Probe {
+        section: "§6.24",
+        construct: "bit-stream cast to a queue",
+        source: "function automatic int f(); typedef byte b_t[$]; b_t b = b_t'(32'h12345678); \
+                 return b.size(); endfunction localparam int P = f();",
+    },
+    Probe {
+        section: "§6.24",
+        construct: "bit-stream cast to a struct with a dynamically sized member",
+        source: "function automatic int f(); \
+                 typedef struct { byte head; byte data[]; byte tail; } b_t; \
+                 b_t b = b_t'(32'h12345678); return b.data.size(); endfunction \
+                 localparam int P = f();",
+    },
+    Probe {
+        section: "§6.24",
+        construct: "bit-stream cast from a string",
+        source: "typedef byte b_t[4]; localparam string S = \"abcd\"; \
+                 localparam b_t X = b_t'(S);",
+    },
+    Probe {
+        section: "§6.24",
         construct: "bit-stream cast",
         source: "typedef logic [15:0] word_t; localparam byte A[2] = '{8'h12, 8'h34}; \
                  localparam word_t W = word_t'(A);",

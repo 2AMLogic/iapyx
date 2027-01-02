@@ -868,10 +868,7 @@ impl Evaluator<'_> {
         if !self.in_type_reference {
             return self.error(node.text_range(), TYPE_AS_VALUE);
         }
-        Evaluated {
-            is_type: true,
-            ..Evaluated::new(self.type_reference(node), None)
-        }
+        Evaluated::from_type(self.type_reference(node))
     }
 
     /// An evaluated expression that may only be a value: a type used as one
@@ -1612,10 +1609,7 @@ impl Evaluator<'_> {
                 } else {
                     ty
                 };
-                return Evaluated {
-                    is_type: true,
-                    ..Evaluated::new(ty, None)
-                };
+                return Evaluated::from_type(ty);
             }
             Binding::Type(ty) => {
                 let [member] = &names[bound_names..] else {
@@ -2492,7 +2486,10 @@ impl Evaluator<'_> {
     }
 
     /// Read a declaration-time value with the diagnostics kept apart.
-    fn probe<T>(&mut self, read: impl FnOnce(&mut Evaluator<'_>) -> T) -> (T, Diagnostics) {
+    pub(super) fn probe<T>(
+        &mut self,
+        read: impl FnOnce(&mut Evaluator<'_>) -> T,
+    ) -> (T, Diagnostics) {
         let mut diagnostics = Diagnostics::new();
         let mut probe = self.in_constant_scope();
         probe.value_probe = Some(ValueProbe::DeclarationConstant);

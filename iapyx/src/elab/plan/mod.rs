@@ -17,7 +17,7 @@ pub(super) use hierarchy::const_fn::{
     Declaration, ExpressionResult, Formals, Lowered, Site,
 };
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use iapyx_syntax::ast::{self, AstNode, Item};
@@ -294,6 +294,11 @@ pub struct Scope {
     pub(crate) implicit_nested_instances: HashSet<String>,
     /// First use declaring each implicit scalar in this scope.
     implicit_nets: BTreeMap<String, Loc>,
+    /// The replications in this scope's connections that repeat a string a
+    /// hierarchical name holds, by where each is written. The built
+    /// hierarchy gives that type, which lowering has not resolved yet where
+    /// it reads the count (IEEE 1800-2017 §6.16).
+    string_counts: BTreeSet<Loc>,
     /// Uses that can introduce nets in connections with no child to lower.
     pub(super) nested_net_uses: Vec<(String, Loc)>,
     /// The processes (`initial`, `always`, `final`) declared directly in
@@ -322,6 +327,7 @@ impl Scope {
             declared_names: HashSet::new(),
             implicit_nested_instances: HashSet::new(),
             implicit_nets: BTreeMap::new(),
+            string_counts: BTreeSet::new(),
             nested_net_uses: Vec::new(),
             processes: Vec::new(),
             items: Vec::new(),
@@ -346,6 +352,14 @@ impl Scope {
             ScopeKind::Generate { .. } => self.parent,
             _ => None,
         }
+    }
+
+    /// Whether the replication written at `at` in a connection of this
+    /// scope repeats a string that a hierarchical name holds. Its count is
+    /// then a runtime operand, which can declare an implicit net (IEEE
+    /// 1800-2017 §6.10, §6.16).
+    pub(super) fn repeats_hierarchical_string(&self, at: Loc) -> bool {
+        self.string_counts.contains(&at)
     }
 
     fn loop_index(&self, name: &str) -> Option<i128> {

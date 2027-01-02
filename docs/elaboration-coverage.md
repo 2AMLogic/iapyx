@@ -475,6 +475,12 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_default_nettype_inside_a_primitive_is_reported_in_systemverilog_alone`
 - `tests/elaboration.rs::the_plan_and_connection_use_the_directives_of_their_compilation_unit`
 - `tests/elaboration.rs::an_operand_of_a_connection_or_of_a_driven_concatenation_declares_an_implicit_net`
+- `tests/elaboration.rs::a_streaming_target_declares_implicit_nets_for_reads_and_type_queries`
+- `tests/elaboration.rs::a_rejected_assignment_target_declares_no_nets_for_reads_or_type_queries`
+- `tests/elaboration.rs::a_streaming_target_distinguishes_keywords_from_escaped_identifiers`
+- `tests/elaboration.rs::a_streaming_target_excludes_the_slice_size_selects_and_with_ranges`
+- `tests/elaboration.rs::a_streaming_target_respects_default_nettype_none`
+- `tests/elaboration_differential/streaming_target.rs::a_streaming_target_declares_implicit_nets_as_verilator_reports`
 - `tests/elaboration.rs::every_use_of_an_implicit_net_names_the_one_net_of_the_default_type`
 - `tests/elaboration.rs::implicit_nets_are_declared_for_operands_and_not_for_selects_or_constants`
 - `tests/elaboration.rs::a_later_declaration_of_an_enclosing_scope_leaves_the_name_to_an_implicit_net`
@@ -501,6 +507,27 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_runtime_variable_select_can_be_read_or_written_procedurally`
 - `tests/elaboration.rs::a_string_replication_can_declare_its_count_before_a_type_query`
 - `tests/elaboration.rs::hierarchical_replication_checks_both_count_and_operand_types`
+- `tests/elaboration.rs::a_hierarchical_string_replication_declares_its_count_before_a_type_query`
+- `tests/elaboration.rs::a_hierarchical_string_replication_binds_a_declared_count`
+- `tests/elaboration.rs::a_hierarchical_packed_replication_declares_no_count`
+- `tests/elaboration.rs::default_nettype_none_refuses_the_count_of_a_hierarchical_string_replication`
+- `tests/elaboration.rs::a_type_query_finds_no_count_that_a_hierarchical_replication_did_not_declare`
+- `tests/elaboration.rs::the_built_hierarchy_types_the_string_a_hierarchical_replication_repeats`
+- `tests/elaboration.rs::the_count_of_a_hierarchical_string_replication_is_declared_where_it_is_written`
+- `tests/elaboration.rs::a_later_use_leaves_the_net_at_the_count_of_a_hierarchical_string_replication`
+- `tests/elaboration.rs::a_defparam_keeps_the_count_of_a_hierarchical_string_replication`
+- `tests/elaboration.rs::a_defparam_index_reads_the_count_of_a_hierarchical_string_replication`
+- `tests/elaboration.rs::a_defparam_index_waits_for_a_hierarchical_string_replication`
+- `tests/elaboration.rs::a_hierarchical_replication_finds_a_named_procedural_block`
+- `tests/elaboration.rs::a_hierarchical_replication_waits_for_the_local_instance_array`
+- `tests/elaboration.rs::a_hierarchical_replication_rechecks_an_upward_match_after_a_rebuild`
+- `tests/elaboration.rs::a_hierarchical_replication_cannot_change_its_own_operand_type`
+- `tests/elaboration.rs::a_hierarchical_replication_prefers_the_local_block_to_the_enclosing_instance`
+- `tests/elaboration.rs::a_hierarchical_replication_searches_upward_for_the_whole_path`
+- `tests/elaboration.rs::a_hierarchical_replication_stops_at_a_nested_instance`
+- `tests/elaboration.rs::a_connection_of_a_nested_instance_declares_a_hierarchical_count`
+- `tests/elaboration.rs::a_hierarchical_string_replication_can_itself_supply_a_count`
+- `tests/elaboration.rs::a_defparam_that_changes_the_repeated_type_decides_the_count_of_a_hierarchical_replication`
 - `tests/elaboration.rs::a_driven_part_select_cannot_use_an_implicit_net_as_a_bound_or_width`
 - `tests/elaboration.rs::a_hierarchical_type_query_does_not_hide_a_runtime_read_in_a_driven_select`
 - `tests/elaboration.rs::an_unread_constant_function_does_not_hide_a_runtime_packed_count`
@@ -539,6 +566,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::a_constant_function_can_supply_a_connection_bound_and_count`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::a_driven_select_cannot_declare_its_index_as_icarus_reports`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::both_references_refuse_a_replication_or_call_as_a_continuous_assignment_target`
+- `tests/elaboration_differential/the_count_of_a_hierarchical_replication.rs::an_undeclared_count_of_a_hierarchical_replication_is_a_net_for_a_string_alone`
+- `tests/elaboration_differential/the_count_of_a_hierarchical_replication.rs::a_type_query_reads_the_count_of_a_hierarchical_string_replication_as_verilator_reads_it`
 
 ### Modules, instances and the top-level modules
 
@@ -607,9 +636,12 @@ table, under a heading that names the row: `What is not elaborated` and
 - In SystemVerilog, an array of module instances can take an unpacked array by name, by word (`two[1]`) or by slice (`asc[1:2]`, `desc[1-:2]`). An actual with the unpacked dimensions of the port goes to every instance whole. One extra leading dimension as long as the instance array is split left to left, whichever way the two arrays run (IEEE 1800-2017 §23.3.3.5). A packed port, including a select in a non-ANSI header such as `p[0]`, takes one element with the same width conversion as for a single instance.
 - When each instance receives an unpacked array, its element type must be equivalent to the port's (§6.22, §7.6). A mismatch of shape or element type is reported once at the connection and leaves the port empty on each instance. The language of the instantiation governs this rule. Verilog-2005 requires an array index (§3.10). [The record](elaboration-coverage/disagreements/178-an-unpacked-array-of-an-instance-array.md) distinguishes Icarus Verilog's missing-index diagnostic for a packed port from its abort on an unpacked port.
 - An input array port can take a whole slice of constant length with a variable base, such as `d[k +: 3]`. Each instance keeps the written expression. A slice with constant bounds outside the declaration is reported and left unconnected. Splitting an unpacked slice with a variable base across instances, including one scalar per instance, is reported as not elaborated yet.
-- Not elaborated: an actual whose bits the elaborator does not read, including an unpacked array as a terminal of a gate or a primitive array, `words`, reported where it stands and left unconnected. Both references refuse the whole array, Icarus Verilog 13.0 with `Array words needs an array index here.` and Verilator 5.054 as of a type no assignment takes;
-- a word with a dimension left unindexed, `m[1]` of `wire [1:0] m [1:0][1:0]`, which names an unpacked array as well; both references refuse it, Icarus Verilog 13.0 with `needs 2 indices, but got only 1.` and Verilator 5.054 as an illegal assignment between an unpacked aggregate and an integral type;
-- an operator expression or a call whose type is no integral one, `buf b[1:0] (two, q + a);` for a `real q` and `buf b[1:0] (two, fr(a));` for a function that returns a real, which gives the layer no width and is reported the same way; Verilator 5.054 refuses the connection, `Gate primitive connection expects 2 bits or 1 bit on the gate port, but the connection generates 64 bits`, and Icarus Verilog 13.0 compiles the program and stops its model on an assertion of its own; [the record](elaboration-coverage/disagreements/178-a-real-operand-of-an-actual-of-an-instance-array.md) has the row;
+- A gate or user-defined primitive rejects a whole unpacked array (`words`), a word with a dimension left (`m[1]`) or a slice (`d[1:2]`) at a terminal. Elaboration reports a `connection` error and leaves just that terminal unconnected. An instance array gets one diagnostic for all its elements. The rule applies in Verilog-2005 and SystemVerilog (IEEE 1364-2005 clauses 7 and 8, IEEE 1800 §28.3.6 and clause 29).
+- A single instance checks a hierarchical name such as `su.words` or a SystemVerilog clocking block input such as `cb.words` once the path resolves. With `localparam L = 2;`, the diagnostic for `d[1:L]` gives the evaluated range `[1:2]`. A slice with unknown bounds still has an unpacked dimension, shown as `[?:?]`.
+- On 2027-01-02, Icarus Verilog 13.0 and Verilator 5.054 both rejected a whole array **of four-bit elements** at the input or output of a single gate, at a gate array input and at a single primitive input. They also rejected `m[1]`, `d[1:2]`, `d[1:L]` and the inner input in `and s(o, words, r);`. For [an array of primitives](elaboration-coverage/disagreements/178-an-unpacked-array-as-a-terminal-of-a-gate-or-a-primitive.md), Icarus Verilog lacks support and Verilator accepts the array input with a truncation warning.
+- With one-bit elements, Icarus Verilog rejects [a gate array input](elaboration-coverage/disagreements/178-one-bit-elements-at-a-gate-array-input.md) in both modes. Verilator accepts it under `--lint-only` when the output is unused and stops with an internal error when it is a module output. At [a single gate output](elaboration-coverage/disagreements/178-one-bit-elements-at-a-gate-output.md), Verilator rejects the array in both modes. Icarus Verilog rejects it in Verilog-2005 and drives only element zero in the SystemVerilog test. Elaboration rejects both connections regardless of element width.
+- The terminal check does not inspect calls, concatenations such as `{x, words}` or conditionals such as `1'b1 ? words : words`. Hierarchical names in instance-array connections are still reported as not elaborated yet. A real, a string and a fully indexed element are handled as before.
+- Not elaborated: an actual whose bits the elaborator does not read, an operator expression or a call whose type is no integral one, `buf b[1:0] (two, q + a);` for a `real q` and `buf b[1:0] (two, fr(a));` for a function that returns a real, which gives the layer no width and is reported the same way; Verilator 5.054 refuses the connection, `Gate primitive connection expects 2 bits or 1 bit on the gate port, but the connection generates 64 bits`, and Icarus Verilog 13.0 compiles the program and stops its model on an assertion of its own; [the record](elaboration-coverage/disagreements/178-a-real-operand-of-an-actual-of-an-instance-array.md) has the row;
 - and, since 2027-01-01, no instance array of several dimensions: `leaf u[1:0][0:2]();` and `leaf v[2][2]();` of IEEE 1800 §23.3.2 elaborate an instance, a gate or a primitive for every element, each named with one index for each dimension, `top.u[1][0]`, as `%m` and a hierarchical name write it. The ports and the terminals bind as those of one dimension do, over all the elements, the rightmost dimension varying most rapidly (§23.3.3.5). An unpacked array split over the elements has a dimension of the same length for each dimension of the instance array, before those of the port, and each element takes the part at its position in each, from the left bounds as written; a flat array of as many elements is an error. A decimal integer written alone keeps its magnitude as a bound and as an index of a `defparam` target, as it does in a hierarchical name. A name with another number of indices is an error. Where the references part is in three records: [the array](elaboration-coverage/disagreements/178-an-instance-array-of-several-dimensions.md), [a vector split over it](elaboration-coverage/disagreements/178-a-vector-split-over-an-instance-array-of-several-dimensions.md) and [a `defparam` into it](elaboration-coverage/disagreements/178-a-defparam-into-an-instance-array-of-several-dimensions.md).
 
 **Tests**
@@ -659,7 +691,16 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::an_unpacked_slice_with_no_readable_bounds_of_an_instance_array_is_reported`
 - `tests/elaboration_differential.rs::instance_arrays_preserve_declared_bit_order_at_the_references`
 - `tests/elaboration.rs::an_actual_of_an_instance_array_of_another_width_is_an_error`
-- `tests/elaboration.rs::an_actual_of_an_instance_array_that_is_not_read_is_reported_once`
+- `tests/elaboration.rs::an_unpacked_array_as_a_terminal_of_a_gate_or_a_primitive_is_an_error`
+- `tests/elaboration.rs::an_unpacked_array_as_a_terminal_of_an_instance_array_is_reported_once`
+- `tests/elaboration.rs::hierarchical_array_terminals_are_checked_after_resolution`
+- `tests/elaboration.rs::single_terminals_keep_the_folded_bounds_of_unpacked_slices`
+- `tests/elaboration.rs::an_unpacked_slice_with_unknown_bounds_is_still_an_array_at_a_terminal`
+- `tests/elaboration.rs::a_clockvar_at_a_terminal_keeps_the_sampled_array_dimensions`
+- `tests/elaboration.rs::terminal_diagnostics_keep_reversed_and_out_of_range_slice_bounds`
+- `tests/elaboration_differential/an_unpacked_array_as_a_terminal_of_a_gate_or_a_primitive.rs::an_unpacked_array_as_a_terminal_is_refused_as_the_references_refuse_it`
+- `tests/elaboration_differential/an_unpacked_array_as_a_terminal_of_a_gate_or_a_primitive.rs::one_bit_elements_at_gate_terminals_follow_the_recorded_references`
+- `tests/elaboration_differential/an_unpacked_array_as_a_terminal_of_a_gate_or_a_primitive.rs::an_unpacked_array_at_a_primitive_array_follows_the_recorded_references`
 - `tests/elaboration.rs::an_operator_expression_as_an_actual_of_an_instance_array_is_split_by_bit`
 - `tests/elaboration.rs::an_operator_expression_as_an_actual_of_an_instance_array_of_another_width_is_an_error`
 - `tests/elaboration_differential.rs::an_operator_expression_as_an_actual_of_an_instance_array_binds_as_the_references_bind_it`
@@ -851,6 +892,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_parameter_of_a_block_is_read_for_each_instance_and_each_iteration`
 - `tests/elaboration.rs::a_defparam_does_not_reach_a_parameter_of_a_block`
 - `tests/elaboration.rs::a_defparam_that_reads_a_parameter_another_defparam_sets_is_read_again`
+- `tests/elaboration.rs::an_unresolved_defparam_index_reports_the_failed_binding`
 - `tests/elaboration.rs::a_defparam_prefers_a_child_to_its_same_named_enclosing_instance`
 - `tests/elaboration.rs::a_defparam_can_target_its_enclosing_instance_with_a_same_named_generate_block`
 - `tests/elaboration.rs::defparam_values_settle_through_a_scope_a_loop_and_a_branch_they_create`
@@ -1682,13 +1724,14 @@ table, under a heading that names the row: `What is not elaborated` and
 
 - Elaboration retains a file-level program definition and its instance scopes. It reports program scheduling as unsupported.
 - For a program declared inside a module or interface (IEEE 1800 §24.3), elaboration reports the program once by name at the `program` keyword under `programs`. It checks where `specparam` declarations and `specify` blocks appear, even in an unused body. It builds neither the implicit instance of a portless program nor any explicit instances.
-- An instantiation selects the local program before a file-level definition of the same name. Name resolution can follow a path such as `p.v` through the implicit instance. Elaboration reports the reference as unsupported under `names` because it has no instance to follow.
+- An instantiation selects the local program before a file-level definition of the same name. Name resolution can follow a path such as `p.v` through the implicit instance. Elaboration stops at a local program instance, implicit or explicit, even if an enclosing instance has the same name. It reports the reference as unsupported under `names`.
 
 **Tests**
 
 - `tests/elaboration_coverage.rs::programs`
 - `tests/elaboration.rs::a_nested_program_is_reported_once_even_in_an_unreached_body`
 - `tests/elaboration.rs::only_an_instance_of_a_nested_program_can_start_a_hierarchical_path`
+- `tests/elaboration.rs::a_nested_program_instance_hides_an_enclosing_instance_of_the_same_name`
 - `tests/elaboration.rs::a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement`
 - `tests/elaboration.rs::a_specify_block_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement`
 - `tests/cli.rs::a_nested_declaration_parses_and_is_unsupported_once`
@@ -1867,6 +1910,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - A static cast in a process or a continuous assignment is held, `ExprKind::Cast` with the size, the signing, `const` or the type it writes (IEEE 1800 §6.24.1), a size read with the parameters of the instance. A cast to a type the design does not hold, including a typedef name, is reported as not elaborated yet. A cast of an unpacked array or struct to an integral type is also reported as not elaborated yet.
 - A constant expression can read a `const'` cast of an unpacked array or struct. In a process, the elaborator reports the cast as unsupported when it knows the operand's type immediately. A hierarchical name defers that check. With `int a[2], b[2];` in `top`, it reports `initial a = const'(b);` but accepts `initial a = const'(top.b);`.
 - Every other expression of IEEE 1800 in a process expression, `inside`, `matches`, patterns, streaming concatenation, `new`, tagged unions, postfix and `dist`, and `let`.
+- Elaboration reports a streaming concatenation on the left of a continuous assignment once, even for nested streams. A simple or escaped identifier can declare an implicit scalar net even in parentheses. Later reads and type queries see that net (IEEE 1800-2017 §6.10, §11.4.14.3). Keywords, slice sizes, selected names, indices and arrays with a `with` range declare none. If the parser rejects the target for writing to a call result, planning and lowering skip the whole target. [Reference comparison](elaboration-coverage/disagreements/1536-streaming-target.md).
 - A constant expression reads a cast, `inside` and a streaming concatenation through the typing layer (the row of the expressions says where).
 
 **Tests**
