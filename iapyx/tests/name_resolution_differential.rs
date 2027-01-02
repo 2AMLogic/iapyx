@@ -2260,7 +2260,7 @@ fn upward_lookup_from_a_live_generate_block_matches_icarus() {
 fn nested_modules_follow_the_standard_as_icarus_reads_them() {
     // Each program, the instances the resolver builds, and what Icarus
     // Verilog prints when it runs it, or the error it refuses it with.
-    let programs: [(&str, &[&str], Result<&str, &str>); 6] = [
+    let programs: [(&str, &[&str], Result<&str, &str>); 7] = [
         (
             "module top;\n  module inner;\n    initial $display(\"%m\");\n  endmodule\nendmodule\n",
             &["top", "top.inner"],
@@ -2290,6 +2290,13 @@ fn nested_modules_follow_the_standard_as_icarus_reads_them() {
              initial #1 $display(\"%b %b\", inner.x, top.inner.x);\nendmodule\n",
             &["top", "top.inner"],
             Ok("1 1\n"),
+        ),
+        (
+            "module top;\n  module inner; wire x=1; endmodule\n  \
+             if (0) begin : g inner i(); end\n  \
+             initial #1 $display(\"%m %0d\", inner.x);\nendmodule\n",
+            &["top", "top.inner"],
+            Ok("top 1\n"),
         ),
         (
             "module top;\n  module inner;\n    initial $display(\"%m\");\n  endmodule\n  \

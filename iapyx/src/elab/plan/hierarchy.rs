@@ -172,10 +172,16 @@ struct ScopeState {
     /// Modules and interfaces declared here, indexed before any instance
     /// is built so that forward references see them too (IEEE 1800 §23.4).
     nested_names: HashSet<String>,
-    /// Instances of nested declarations that would be children of this
-    /// scope. They participate in path lookup even though we do not build
-    /// them yet (§23.4, §25.3).
-    nested_instances: HashSet<String>,
+    /// Explicit instances of nested declarations skipped in this scope.
+    explicit_nested_instances: HashSet<String>,
+}
+
+impl ScopeState {
+    /// Skipped children still participate in path lookup (§23.4, §25.3).
+    fn has_nested_instance(&self, name: &str) -> bool {
+        self.scope.implicit_nested_modules.contains(name)
+            || self.explicit_nested_instances.contains(name)
+    }
 }
 
 /// A `defparam` assignment as it was first encountered: its target, relative
@@ -295,7 +301,7 @@ pub(super) fn root_definitions(design: &mut super::Plan, top: Option<&str>) -> V
     let mut instantiated: HashSet<String> = HashSet::new();
     for definition in &design.definitions {
         let local: HashSet<_> = definition.items.iter().filter_map(nested_name).collect();
-        visit_instantiations(&definition.items, |target| {
+        visit_instantiations(definition.items.iter(), |target| {
             if target != definition.name && !local.contains(&target) {
                 instantiated.insert(target);
             }
@@ -313,9 +319,10 @@ pub(super) fn root_definitions(design: &mut super::Plan, top: Option<&str>) -> V
 }
 
 /// A portless nested module has an implicit instance under its own name
-/// unless an instantiation names it (§23.4). Check the whole definition
-/// once, including instantiations written in other skipped nested bodies.
-pub(super) fn implicit_nested_modules(items: &[Item]) -> HashSet<String> {
+/// unless an instantiation names it (§23.4). Only scan skipped nested
+/// bodies here. The enclosing body selects its own active instantiations
+/// in each instance, including those inside generate blocks.
+pub(super) fn implicit_candidates(items: &[Item]) -> HashSet<String> {
     let mut implicit = HashSet::new();
     for item in items {
         let Item::Module(module) = item else { continue };
@@ -325,7 +332,10 @@ pub(super) fn implicit_nested_modules(items: &[Item]) -> HashSet<String> {
         }
     }
     if !implicit.is_empty() {
-        visit_instantiations(items, |target| {
+        let nested = items
+            .iter()
+            .filter(|item| matches!(item, Item::Module(_) | Item::Interface(_)));
+        visit_instantiations(nested, |target| {
             implicit.remove(&target);
         });
     }
@@ -336,13 +346,12 @@ pub(super) fn implicit_nested_modules(items: &[Item]) -> HashSet<String> {
 /// declaration inside a nested body hides an outer name only within that
 /// body (§23.4). Use an explicit stack since expressions can nest as
 /// deeply as an operator chain is long.
-fn visit_instantiations(items: &[Item], mut visit: impl FnMut(String)) {
+fn visit_instantiations<'a>(items: impl Iterator<Item = &'a Item>, mut visit: impl FnMut(String)) {
     // Keep one set of local names per body on the current path. The depth
     // saved with a node restores the enclosing bodies when the depth-first
     // walk reaches a sibling, without copying any of their names.
     let mut hidden: Vec<HashSet<String>> = Vec::new();
     let mut pending: Vec<(SyntaxNode, usize)> = items
-        .iter()
         .map(|item| (item.syntax().clone(), hidden.len()))
         .collect();
     while let Some((node, depth)) = pending.pop() {
@@ -995,7 +1004,7 @@ impl Builder {
             generate_counter: 0,
             declared_names: HashSet::new(),
             nested_names: HashSet::new(),
-            nested_instances: HashSet::new(),
+            explicit_nested_instances: HashSet::new(),
         });
         id
     }
@@ -1409,6 +1418,7 @@ impl Builder {
             specparams: Vec::new(),
             genvars: Vec::new(),
             declared_names: HashSet::new(),
+            implicit_nested_modules: design.definitions[definition].implicit_candidates.clone(),
             implicit_nets: BTreeMap::new(),
             processes: Vec::new(),
             items: Vec::new(),
@@ -1444,7 +1454,6 @@ impl Builder {
         self.scopes[id]
             .declared_names
             .extend(definition.port_names.iter().cloned());
-        self.scopes[id].nested_instances = definition.implicit_nested_modules.clone();
         let items = super::body_items(&definition.items).collect::<Vec<_>>();
         self.depth += 1;
         self.elab_items(design, id, &items);
@@ -2179,6 +2188,7 @@ impl Builder {
                 specparams: Vec::new(),
                 genvars: Vec::new(),
                 declared_names: HashSet::new(),
+                implicit_nested_modules: HashSet::new(),
                 implicit_nets: BTreeMap::new(),
                 processes: Vec::new(),
                 items: Vec::new(),
@@ -2409,6 +2419,7 @@ impl Builder {
             specparams: Vec::new(),
             genvars: Vec::new(),
             declared_names: HashSet::new(),
+            implicit_nested_modules: HashSet::new(),
             implicit_nets: BTreeMap::new(),
             processes: Vec::new(),
             items: Vec::new(),
@@ -2419,12 +2430,11 @@ impl Builder {
         self.elab_items(design, id, items);
     }
 
-    /// Whether the body `scope` is in declares a module or an interface
-    /// under `name` (IEEE 1800 §23.4, §25.3): in the instance the scope is,
-    /// or in the one around the generate blocks it is in.
-    fn declared_in_body(&self, scope: ScopeId, name: &str) -> bool {
+    /// The instance that declares a nested target, walking out of any
+    /// intervening generate blocks (§23.4, §25.3).
+    fn nested_owner(&self, scope: ScopeId, name: &str) -> Option<ScopeId> {
         std::iter::successors(Some(scope), |&id| self.scopes[id].scope.lexical_parent())
-            .any(|id| self.scopes[id].nested_names.contains(name))
+            .find(|&id| self.scopes[id].nested_names.contains(name))
     }
 
     fn instantiation(
@@ -2453,20 +2463,22 @@ impl Builder {
             );
             return;
         };
-        // A module or an interface declared in the body is what its name
-        // names there, before a definition of the same name (IEEE 1800
-        // §23.4). Its declaration is reported as not elaborated, and none
-        // of its instances is built: neither as an unknown module nor as
-        // the definition, which is another module.
-        if !inst.is_gate() && self.declared_in_body(scope, &target) {
-            self.scopes[scope].nested_instances.extend(
+        let definition = if inst.is_gate() {
+            None
+        } else if let Some(owner) = self.nested_owner(scope, &target) {
+            // Nested declarations take precedence over definitions (§23.4).
+            // Only active instantiations reach this point. Suppress the
+            // implicit child in this parent and remember the explicit
+            // names for path lookup until nested bodies are elaborated.
+            self.scopes[owner]
+                .scope
+                .implicit_nested_modules
+                .remove(&target);
+            self.scopes[scope].explicit_nested_instances.extend(
                 inst.instances()
                     .filter_map(|instance| instance.name().map(super::simple_name)),
             );
             return;
-        }
-        let definition = if inst.is_gate() {
-            None
         } else {
             match design.definition(&target) {
                 Some(definition) => Some(definition),
@@ -2840,6 +2852,7 @@ impl Builder {
                     specparams: Vec::new(),
                     genvars: Vec::new(),
                     declared_names: HashSet::new(),
+                    implicit_nested_modules: HashSet::new(),
                     implicit_nets: BTreeMap::new(),
                     processes: Vec::new(),
                     items: Vec::new(),
@@ -3048,7 +3061,7 @@ impl Builder {
             let scope = &self.scopes[id].scope;
             // A skipped child takes precedence over enclosing instances
             // and roots just as a built child does (§23.8).
-            if self.scopes[id].nested_instances.contains(name) {
+            if self.scopes[id].has_nested_instance(name) {
                 return Err(defparam.through_nested_instance(0));
             }
             let child = self.children_named(id, first);
@@ -3084,6 +3097,9 @@ impl Builder {
                 }
                 match descend(Some(candidate)) {
                     Ok(target) => return Ok(target),
+                    // Reaching a skipped instance is a match. Searching
+                    // farther could apply the override to another root.
+                    Err(error) if error.code == Code::Unsupported => return Err(error),
                     Err(error) if in_declaring_module && child == Some(candidate) => {
                         return Err(error)
                     }
@@ -3095,7 +3111,12 @@ impl Builder {
             in_declaring_module &= scope.lexical_parent().is_some();
         }
         if let Some(root) = self.top_named(first) {
-            return descend(Some(root)).map_err(|error| nearest_error.unwrap_or(error));
+            return match descend(Some(root)) {
+                Err(error) if error.code != Code::Unsupported => {
+                    Err(nearest_error.unwrap_or(error))
+                }
+                result => result,
+            };
         }
         // An external generate name cannot hide a declaration. Report it at
         // the identifier if it was the only match.
@@ -3115,7 +3136,7 @@ impl Builder {
                 head
             } else {
                 let name = crate::typing::scope::identifier_key(&segment.identifier);
-                if self.scopes[target].nested_instances.contains(name) {
+                if self.scopes[target].has_nested_instance(name) {
                     return Err(defparam.through_nested_instance(position));
                 }
                 self.children_named(target, segment)

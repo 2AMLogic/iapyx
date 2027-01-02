@@ -1627,6 +1627,32 @@ fn only_an_instantiation_of_the_same_declaration_suppresses_an_implicit_instance
 }
 
 #[test]
+fn only_active_instances_suppress_an_implicit_nested_module_in_their_parent() {
+    let plan = design(concat!(
+        "module mid #(parameter ON=0);\n",
+        "  module inner #(parameter W=1); endmodule\n",
+        "  if (ON) begin : g inner i(); end\n",
+        "endmodule\n",
+        "module top; mid a(); mid #(1) b();\n",
+        "  defparam a.inner.W=7, b.inner.W=8, b.g.i.W=9;\n",
+        "endmodule\n",
+    ));
+    let rendered = plan.render_diagnostics();
+    assert_eq!(plan.diagnostics.len(), 3, "{rendered}");
+    assert_eq!(
+        rendered
+            .matches("a defparam through an instance of a nested module")
+            .count(),
+        2,
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("no instance named `b.inner.W`"),
+        "{rendered}"
+    );
+}
+
+#[test]
 fn many_defparams_through_skipped_instances_are_all_reported() {
     let mut source = String::from("module top; module local_leaf #(parameter P = 1); endmodule\n");
     for i in 0..1024 {

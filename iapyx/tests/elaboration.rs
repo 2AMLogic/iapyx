@@ -428,6 +428,59 @@ fn a_defparam_through_a_nested_instance_cannot_change_a_root_of_the_same_name() 
 }
 
 #[test]
+fn a_defparam_stops_at_a_nested_instance_after_matching_an_enclosing_name() {
+    for (path, expected) in [
+        ("h.inner", 2),
+        ("top.h.inner", 2),
+        ("$root.top.h.inner", 2),
+        ("$root.h.inner", 7),
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf #(parameter W=2); endmodule\n\
+             module h; leaf inner(); endmodule\n\
+             module mid;\n\
+               module inner #(parameter W=1); endmodule\n\
+               defparam {path}.W = 7;\n\
+             endmodule\n\
+             module top; mid h(); endmodule\n"
+        ));
+        assert_eq!(
+            value_of(&found, "h.inner.W"),
+            Some(Const::int(expected, 32, true)),
+            "{path}"
+        );
+        assert_eq!(
+            found
+                .render()
+                .contains("a defparam through an instance of a nested module"),
+            expected == 2,
+            "{path}: {}",
+            found.render()
+        );
+    }
+}
+
+#[test]
+fn an_inactive_generate_keeps_the_implicit_nested_instance_ahead_of_a_root() {
+    let found = systemverilog(concat!(
+        "module inner #(parameter W=2); endmodule\n",
+        "module top;\n",
+        "  module inner #(parameter W=1); endmodule\n",
+        "  if (0) begin : g inner i(); end\n",
+        "  defparam inner.W=7;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(value_of(&found, "inner.W"), Some(Const::int(2, 32, true)));
+    assert!(
+        found
+            .render()
+            .contains("a defparam through an instance of a nested module"),
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
 fn a_default_nettype_inside_a_nested_module_leaves_the_nesting_as_it_is() {
     // The nested module is reported as it is without the directive. The
     // directive is as misplaced there as in any module (IEEE 1800 §22.8),

@@ -89,7 +89,6 @@ impl Builder {
     /// program nothing else instantiates is a top-level instance, and each
     /// instance contains an instance per instantiation its element writes.
     pub(super) fn build_instances(&mut self) {
-        self.instantiate_nested_modules();
         // An element a `bind` directive instantiates is instantiated too
         // (§23.11), though its instances are placed once the tree stands.
         let instantiated: BTreeSet<ElementId> = self
@@ -104,6 +103,7 @@ impl Builder {
             })
             .chain(self.elements_a_bind_instantiates())
             .collect();
+        self.instantiate_nested_modules(&instantiated);
         // A module or an interface declared in a body is no top-level
         // instance: its instances are in the instances of that body (§23.4).
         let roots: Vec<_> = (0..self.elements.len())
@@ -153,22 +153,12 @@ impl Builder {
         self.read_bound_instances();
     }
 
-    /// A module declared in a body that has no ports and that nothing
-    /// instantiates is instantiated once where it is declared, under its
-    /// own name; one that has ports is ignored (IEEE 1800 §23.4). From here
-    /// on the name is that instance, which a hierarchical name goes
-    /// through: every instantiation is resolved already, and none names
-    /// the module. An interface is no nested module, and is instantiated
-    /// where an instantiation names it alone.
-    fn instantiate_nested_modules(&mut self) {
-        let instantiated: BTreeSet<ElementId> = self
-            .symbols
-            .iter()
-            .filter_map(|symbol| match symbol.kind {
-                SymbolKind::Instance { target, .. } => target,
-                _ => None,
-            })
-            .collect();
+    /// A portless nested module with no explicit instantiation anywhere
+    /// always denotes its implicit instance (§23.4), even in bodies the
+    /// plan does not elaborate. If there is an instantiation, its generate
+    /// branch can be inactive. Keep the declaration in that case and
+    /// decide for each parent in `instantiate`.
+    fn instantiate_nested_modules(&mut self, instantiated: &BTreeSet<ElementId>) {
         for symbol in &mut self.symbols {
             let SymbolKind::Element(element) = symbol.kind else {
                 continue;
@@ -332,6 +322,17 @@ impl Builder {
         bodies
     }
 
+    /// The static tree shares one declaration across the iterations or
+    /// array elements that repeat it. Include an implicit child if any
+    /// corresponding scope in the plan has one (§23.4).
+    fn has_implicit_child(&self, parent: InstanceId, name: &str) -> bool {
+        self.plan.as_ref().is_some_and(|plan| {
+            self.instance_scopes[parent]
+                .iter()
+                .any(|&scope| plan.scopes[scope].implicit_nested_modules.contains(name))
+        })
+    }
+
     pub(super) fn instantiate(
         &mut self,
         element: ElementId,
@@ -407,12 +408,17 @@ impl Builder {
             let symbols: Vec<_> = self.scopes[scope].symbols.values().copied().collect();
             for symbol in symbols {
                 let decl = &self.symbols[symbol];
-                let SymbolKind::Instance {
-                    target: Some(child),
-                    gate: false,
-                } = decl.kind
-                else {
-                    continue;
+                let child = match decl.kind {
+                    SymbolKind::Instance {
+                        target: Some(child),
+                        gate: false,
+                    } => child,
+                    SymbolKind::Element(child)
+                        if self.is_nested(child) && self.has_implicit_child(id, &decl.name) =>
+                    {
+                        child
+                    }
+                    _ => continue,
                 };
                 // An instance a bind declares is placed by its directive
                 // under the instances it is bound into, not by the element

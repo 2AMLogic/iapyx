@@ -1353,6 +1353,40 @@ fn a_nested_module_reads_instances_of_its_own_enclosing_module() {
 }
 
 #[test]
+fn a_nested_module_forwards_the_interface_port_of_its_enclosing_instance() {
+    for (ports, instance, reader) in [("(interface q)", "inner i(other);", "i"), ("", "", "inner")]
+    {
+        let design = resolve(&format!(
+            "interface left_bus; logic x; endinterface\n\
+             interface right_bus; logic x; endinterface\n\
+             module leaf(interface p); wire z = p.x; endmodule\n\
+             module mid(interface bus, interface other);\n\
+               module inner{ports}; wire y = bus.x; leaf u(bus); endmodule\n\
+               {instance}\n\
+             endmodule\n\
+             module top; left_bus a(); right_bus b(); mid m(a,b); mid n(b,a); endmodule\n"
+        ));
+        clean(&design);
+        for (path, child) in [("bus.x", ""), ("p.x", ".u")] {
+            assert_eq!(
+                resolved_in(&design, path),
+                [
+                    (
+                        format!("top.m.{reader}{child}"),
+                        Some(interface_member(&design, "left_bus", "x"))
+                    ),
+                    (
+                        format!("top.n.{reader}{child}"),
+                        Some(interface_member(&design, "right_bus", "x"))
+                    ),
+                ],
+                "{reader}: {path}"
+            );
+        }
+    }
+}
+
+#[test]
 fn deeply_nested_module_and_interface_bodies_resolve_on_the_test_stack() {
     for kind in ["module", "interface"] {
         let mut source = String::from("module top;\n");
@@ -1445,6 +1479,63 @@ fn a_nested_module_without_ports_is_instantiated_once_where_it_is_declared() {
 }
 
 #[test]
+fn only_an_active_generate_suppresses_the_implicit_nested_instance() {
+    let source = concat!(
+        "module mid #(parameter ON=0);\n",
+        "  module inner; wire x=1; endmodule\n",
+        "  if (ON) begin : g inner i(); wire y=i.x; end\n",
+        "  else begin : other wire y=inner.x; end\n",
+        "endmodule\n",
+        "module top; mid a(); mid #(1) b(); wire z=a.inner.x; endmodule\n",
+    );
+    let design = resolve(source);
+    clean(&design);
+    assert_eq!(
+        instance_paths(&design),
+        ["top", "top.a", "top.a.inner", "top.b", "top.b.i"]
+    );
+    for (path, instance) in [
+        ("inner.x", "top.a.inner"),
+        ("a.inner.x", "top.a.inner"),
+        ("i.x", "top.b.i"),
+    ] {
+        assert_eq!(
+            reference(&design, path).instance,
+            Some(instance_at(&design, instance)),
+            "{path}"
+        );
+    }
+    one_error(
+        &resolve(&source.replace("a.inner.x", "b.inner.x")),
+        &["`inner` is not an instance in `b`", "b.inner.x"],
+    );
+}
+
+#[test]
+fn a_bind_target_scope_references_the_nested_declaration_it_selects() {
+    for global in ["module inner; endmodule\n", ""] {
+        let design = resolve(&format!(
+            "{global}module leaf; endmodule\n\
+             module top;\n\
+               module inner; endmodule\n\
+               inner b();\n\
+               bind inner : b leaf bound();\n\
+             endmodule\n"
+        ));
+        clean(&design);
+        instance_at(&design, "top.b.bound");
+        let local = Target::Symbol(symbol_of(&design, "top", "inner"));
+        let uses: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|r| r.node.text() == "inner")
+            .map(|r| r.target)
+            .collect();
+        assert_eq!(uses, [Some(local), Some(local)], "{global}");
+    }
+}
+
+#[test]
 fn a_nested_declaration_is_named_wherever_its_body_reaches() {
     // A nested module is named before and after its declaration, in a
     // generate block and in another module of the same body, and its
@@ -1502,21 +1593,35 @@ fn a_nested_declaration_is_named_wherever_its_body_reaches() {
 
     // A nested interface is the type of an instance, of an interface port
     // and of a virtual interface of the body that declares it (§25.3).
-    let design = resolve(
-        "module top;\n\
-           interface bus; logic v; modport m(input v); endinterface\n\
-           bus b();\n\
-           module user(bus.m port); wire q; assign q = port.v; endmodule\n\
-           user u(b);\n\
-           virtual bus vb;\n\
-           wire w;\n\
-           assign w = b.v;\n\
-         endmodule\n",
-    );
-    clean(&design);
-    assert_eq!(instance_paths(&design), ["top", "top.b", "top.u"]);
-    for name in ["port.v", "b.v"] {
-        assert!(matches!(target(&design, name), Target::Symbol(_)), "{name}");
+    for port in ["port", "bus"] {
+        let design = resolve(&format!(
+            "interface bus; endinterface\n\
+             module top;\n\
+               interface bus; logic v; modport m(input v); endinterface\n\
+               bus b();\n\
+               module user(bus.m {port}); wire q; assign q = {port}.v; endmodule\n\
+               user u(b);\n\
+               virtual bus vb;\n\
+               wire w;\n\
+               assign w = b.v;\n\
+             endmodule\n"
+        ));
+        clean(&design);
+        assert_eq!(instance_paths(&design), ["bus", "top", "top.b", "top.u"]);
+        let local = Target::Symbol(symbol_of(&design, "top", "bus"));
+        let uses: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|r| r.node.text() == "bus")
+            .map(|r| r.target)
+            .collect();
+        assert_eq!(uses, [Some(local); 3]);
+        let member = design.symbols_of(nested_body(&design, "top", "bus"))["v"];
+        assert_eq!(
+            target(&design, &format!("{port}.v")),
+            Target::Symbol(member)
+        );
+        assert_eq!(target(&design, "b.v"), Target::Symbol(member));
     }
 }
 

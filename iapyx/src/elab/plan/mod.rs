@@ -141,8 +141,8 @@ pub struct Definition {
     pub(super) port_diagnostics: Vec<Diagnostic>,
     /// The items of the body, in order.
     pub items: Vec<Item>,
-    /// Names of implicit instances shared by all instances of this definition.
-    implicit_nested_modules: std::collections::HashSet<String>,
+    /// Portless modules that may need an implicit instance (§23.4).
+    implicit_candidates: std::collections::HashSet<String>,
     pub(super) time_scale: Option<TimeScale>,
     pub(super) time_diagnostics: Vec<Diagnostic>,
 }
@@ -282,6 +282,9 @@ pub struct Scope {
     pub genvars: Vec<String>,
     /// Names declared directly in this scope, stored by their identifier keys.
     pub declared_names: std::collections::HashSet<String>,
+    /// Portless modules left without an explicit instantiation in this
+    /// instance after selecting its generate branches (§23.4).
+    pub(crate) implicit_nested_modules: std::collections::HashSet<String>,
     /// First use declaring each implicit scalar in this scope.
     implicit_nets: BTreeMap<String, Loc>,
     /// The processes (`initial`, `always`, `final`) declared directly in
@@ -546,7 +549,7 @@ impl Plan {
                 header_ports: Default::default(),
                 port_diagnostics: Vec::new(),
                 items: Vec::new(),
-                implicit_nested_modules: Default::default(),
+                implicit_candidates: Default::default(),
                 time_scale: None,
                 time_diagnostics: Vec::new(),
             };
@@ -683,7 +686,7 @@ impl Plan {
                         _ => {}
                     }
                 }
-                definition.implicit_nested_modules = hierarchy::implicit_nested_modules(&items);
+                definition.implicit_candidates = hierarchy::implicit_candidates(&items);
                 definition.items = items;
             }
             design.definitions.push(definition);

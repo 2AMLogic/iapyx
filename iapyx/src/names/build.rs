@@ -262,6 +262,14 @@ pub(super) struct PortSlot {
     pub backing: SymbolId,
 }
 
+/// Placement needs the element, while the reference names the exact
+/// declaration selected at the directive, which can be nested (§23.11).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BindScope {
+    pub element: ElementId,
+    pub symbol: SymbolId,
+}
+
 /// How the third pass reads a `bind` directive (IEEE 1800 §23.11).
 #[derive(Clone, Debug)]
 pub(super) enum BindForm {
@@ -269,14 +277,14 @@ pub(super) enum BindForm {
     Unread,
     /// `bind scope instantiation ;` names a target scope: its instances go
     /// into every instance of that element.
-    Scope(ElementId),
+    Scope(BindScope),
     /// `bind scope : instance, ... instantiation ;`, with the target scope,
     /// and `bind instance instantiation ;`, without: the instances of the
     /// instantiation go into the instances the directive names and no
     /// others. What each name denotes is read once the instance tree
     /// stands.
     Instances {
-        scope: Option<ElementId>,
+        scope: Option<BindScope>,
         targets: Vec<BindTarget>,
     },
     /// The directive is written where the standard does not allow it, or

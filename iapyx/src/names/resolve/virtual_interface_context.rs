@@ -133,7 +133,7 @@ impl Builder {
         let Some(type_node) = instantiation.child_node(PATH_EXPR) else {
             return Some("a gate terminal connection");
         };
-        let definition = self.instance_definition(&path::parse(&type_node))?;
+        let definition = self.instance_definition(self.unit, &path::parse(&type_node))?;
         match self.symbols[definition].kind {
             SymbolKind::Element(element) => {
                 let kind = self.elements[element].kind;
