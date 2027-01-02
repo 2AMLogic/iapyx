@@ -4142,6 +4142,16 @@ fn pattern_targets_deconstruct_their_value_in_a_constant_function() {
         ("'{r[1], r[0]} = c; a = r[0]; b = r[1];", 43),
         ("'{a, b} = q;", 34),
         ("'{a, b} = c; '{a, b} = a_t'{b, a};", 43),
+        // The clauses of a `for` header write through one, the first
+        // after a type that could open a declaration there too (A.6.8).
+        (
+            "for (type(c)'{a, b} = c; a < 5; a_t'{a, b} = '{a + 1, b + 2}) ;",
+            58,
+        ),
+        (
+            "for ('{a, b} = c; b < 6; '{b, a} = a_t'{a + 1, b + 1}) ;",
+            56,
+        ),
     ] {
         let scope = scope_of_sv(&format!(
             "typedef int a_t[2];

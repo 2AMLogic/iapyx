@@ -3697,6 +3697,36 @@ fn a_pattern_target_takes_each_type_and_stands_where_a_target_does() {
         assert_eq!(members, &["a", "b"], "{source}");
         assert_eq!(value, "c", "{source}");
         assert!(parsed.syntax().descendant(BLOCK_ITEM).is_none(), "{source}");
+        // The first clause of a `for` header stays an assignment: a type
+        // there opens a declaration only before a name (A.6.8).
+        let source = format!(
+            "module m; initial for ({prefix}'{{a, b}} = c; a < 3; {prefix}'{{b, a}} = d) ; endmodule"
+        );
+        let parsed = ok(&source);
+        let targets = pattern_targets(&parsed);
+        let [(_, _, first, init), (_, _, second, step)] = &targets[..] else {
+            panic!("{source}");
+        };
+        for (kind, ty, ..) in &targets {
+            assert_eq!(*kind, BLOCKING_ASSIGN, "{source}");
+            assert_eq!(ty.as_deref(), Some(prefix), "{source}");
+        }
+        assert_eq!(
+            (first, init.as_str()),
+            (&vec!["a".to_owned(), "b".to_owned()], "c")
+        );
+        assert_eq!(
+            (second, step.as_str()),
+            (&vec!["b".to_owned(), "a".to_owned()], "d")
+        );
+        assert!(parsed.syntax().descendant(VAR_DECL).is_none(), "{source}");
+    }
+    // A declaration in that clause is still one, a pattern as its value too.
+    for declaration in ["int i = 0", "row_t r = '{1, 2}"] {
+        let source = format!("module m; initial for ({declaration}; a < 3; a++) ; endmodule");
+        let parsed = ok(&source);
+        assert!(pattern_targets(&parsed).is_empty(), "{source}");
+        assert!(parsed.syntax().descendant(VAR_DECL).is_some(), "{source}");
     }
     let parsed = ok(concat!(
         "module m;\n",

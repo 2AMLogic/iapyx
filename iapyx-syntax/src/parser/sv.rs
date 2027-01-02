@@ -1791,7 +1791,11 @@ impl<'s> Parser<'s> {
     /// The first clause of a `for` header (§A.6.8, §12.7.1): variable
     /// declarations or a list of `variable_lvalue = expression` assignments.
     pub(super) fn for_init(&mut self) {
-        if self.at(KW_var) || self.kind().is_data_type_keyword() || self.sv_at_declaration() {
+        // `for (int'{a, b} = c; ...)` assigns to a pattern of that type: a
+        // `variable_assignment`, and no declaration (A.6.8, A.8.5).
+        let declares = !self.at_pattern_type()
+            && (self.at(KW_var) || self.kind().is_data_type_keyword() || self.sv_at_declaration());
+        if declares {
             // Several declarations, each with its own type: `for (int i =
             // 0, bit c = 1; ...)` (§A.6.8 `for_variable_declaration`).
             loop {
