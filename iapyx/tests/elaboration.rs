@@ -9508,6 +9508,51 @@ fn a_typed_parameter_reaches_a_pattern_in_a_branch_or_a_corner() {
 }
 
 #[test]
+fn unpacked_concatenations_initialize_parameters_and_overrides() {
+    let found = systemverilog(
+        r#"module leaf #(parameter int A[3] = {1, 2, 3})();
+  if (A[0] * 100 + A[1] * 10 + A[2] == 123) begin : original wire ok; end
+  if (A[0] * 100 + A[1] * 10 + A[2] == 456) begin : changed wire ok; end
+endmodule
+module top;
+  function automatic int f();
+    int q[$];
+    q = {q, 7};
+    q = {3, q};
+    return q[0] * 10 + q[1];
+  endfunction
+  localparam int P = f();
+  localparam int A[3] = {257, 2, 3};
+  localparam int B[1:0] = ({4, 5});
+  localparam int C[3] = ({A}:{B, 6}:{1, 2, 3});
+  // Only the result arms take the array type. Splicing converts each
+  // int to a byte (§10.10), while the predicate stays a vector.
+  typedef byte triple_t [3];
+  localparam triple_t D = {1'b1} ? {A} : {C};
+  localparam triple_t E = 1'b1 ? '{7, 8, 9} : {A};
+  // After conversion 257 and 1 agree. Only the middle byte defaults.
+  localparam triple_t F = 1'bx ? {A} : {1, 4, 3};
+  if (P == 37 && A[0] == 257 && C[0] == 4 && C[2] == 6 &&
+      D[0] == 1 && D[1] == 2 && D[2] == 3 && E[2] == 9 &&
+      F[0] == 1 && F[1] == 0 && F[2] == 3)
+    begin : selected wire ok; end
+  leaf d();
+  leaf #(.A({B, 6})) u();
+  leaf #(.A(P == 37 ? {4, 5, 6} : {A})) v();
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for path in [
+        "top.selected.ok",
+        "top.d.original.ok",
+        "top.u.changed.ok",
+        "top.v.changed.ok",
+    ] {
+        object(&found, path);
+    }
+}
+
+#[test]
 fn assignment_patterns_initialize_large_unpacked_parameter_tables() {
     let found = systemverilog(
         r#"module leaf #(parameter logic [255:0] A[4097] = '{default: 3})();
@@ -10884,6 +10929,52 @@ fn a_reversed_part_select_of_a_statement_that_cannot_run_is_read_as_a_target_too
         let found = systemverilog(text);
         assert!(found.diagnostics.is_empty(), "{}", found.render());
         assert!(found.design.is_complete(), "{}", found.render());
+    }
+}
+
+/// A width guard can leave a reversed part select in a vector
+/// concatenation in a constant function (#1071, #1472).
+#[test]
+fn guarded_vector_concatenations_in_constant_functions() {
+    let shift = systemverilog(
+        "module top #(parameter int W = 1);
+           function automatic logic [7:0] shl(input logic [W-1:0] x);
+             if (W > 1) return {x[W-2:0], 1'b0};
+             else return 8'd0;
+           endfunction
+           localparam int P = shl(1'b1);
+         endmodule",
+    );
+    let gray = plain(
+        "module top;
+           parameter W = 1;
+           function [7:0] gray(input [W-1:0] b);
+             if (W > 1) gray = {b[W-1], b[W-1:1] ^ b[W-2:0]};
+             else gray = b;
+           endfunction
+           localparam P = gray(1'b1);
+         endmodule",
+    );
+    let argument = systemverilog(
+        "module top #(parameter int W = 1);
+           function automatic int g(input logic [W-1:0] x);
+             return x;
+           endfunction
+           function automatic int f(input logic [W-1:0] a);
+             int r = 7;
+             if (W > 1) r = g({a[W-2:0], 1'b1});
+             return r;
+           endfunction
+           localparam int P = f(1'b1);
+         endmodule",
+    );
+    for (found, expected) in [
+        (shift, Const::int(0, 32, true)),
+        (gray, Const::int(1, 8, false)),
+        (argument, Const::int(7, 32, true)),
+    ] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(top_parameter(&found, "P"), Some(expected));
     }
 }
 
@@ -21680,6 +21771,13 @@ fn an_unsupported_tagged_parameter_type_still_checks_the_override() {
         ("nope ? tagged Word 2 : tagged None", "nope", unknown),
         ("1 ? tagged Word 2 : nope", "nope", unknown),
         ("(tagged Word 1) + 2", "tagged Word 1", "write it in a cast"),
+        // The failed target reaches the first arm but gives no type to
+        // the item inside the concatenation in the other arm (§10.8).
+        (
+            "1 ? tagged Word 2 : {(tagged Word 1)}",
+            "tagged Word 1",
+            "write it in a cast",
+        ),
         (
             "(tagged None) ? tagged Word 2 : tagged None",
             "tagged None",
@@ -22079,6 +22177,14 @@ fn a_statement_assignment_whose_value_does_not_fit_its_target_is_reported() {
             Code::Assignment,
             16,
             "an operand of a concatenation shall be integral, and this is a int $ [0:3]",
+        ),
+        (
+            "int a[2];",
+            "a",
+            "{1, 2}",
+            Code::Unsupported,
+            15,
+            "an unpacked array concatenation (IEEE 1800 clause 10, §11.4.1) is not elaborated yet",
         ),
         (
             "int a[2];",
@@ -56131,13 +56237,15 @@ fn an_array_parameter_rejects_incompatible_elements_before_conversion() {
         "  leaf v ();\n",
         "  defparam v.Q = P;\n",
         "  localparam narrow_t R = wide_t'{1, 2};\n",
+        // Braces in the predicate alone leave the result a whole array.
+        "  localparam narrow_t S = {1'b1} ? P : P;\n",
         "endmodule\n",
     ));
     let mismatch = "an array of type `logic [7:0] $ [0:1]` cannot be assigned to an array \
                     parameter of type `logic [3:0] $ [0:1]`";
     let mut errors = problems(&found, Severity::Error);
     let mut expected =
-        ["9:27", "10:13", "12:18", "13:27"].map(|at| format!("top.sv:{at}: {mismatch}"));
+        ["9:27", "10:13", "12:18", "13:27", "14:27"].map(|at| format!("top.sv:{at}: {mismatch}"));
     errors.sort();
     expected.sort();
     assert_eq!(errors, expected);

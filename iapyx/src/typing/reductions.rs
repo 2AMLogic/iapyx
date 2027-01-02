@@ -411,9 +411,9 @@ impl Evaluator<'_> {
         let want = at.is_some();
         let names = clause.bindings(array, at);
         self.with_local_names(&names, |inner| {
-            // What a mixed `inside` selector keeps of a read holds for one
-            // element, and the next one reads the same expression.
-            inner.selector_reads = None;
+            // A cached read holds for one element, and the next one
+            // reads the same expression.
+            inner.shared_reads = None;
             inner.value_of_node(&clause.expression, SELF, want)
         })
     }

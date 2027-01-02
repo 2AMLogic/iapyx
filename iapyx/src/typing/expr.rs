@@ -15,10 +15,9 @@ use crate::typing::data_type::{
 };
 use crate::typing::declaration::TYPE_AS_VALUE;
 use crate::typing::diagnostics::Diagnostics;
-use crate::typing::evaluator::PatternOrigin;
 use crate::typing::evaluator::{
-    checked_width, Context, Evaluated, Evaluator, LookupSite, OperandState, SelectorRead,
-    Unwrapped, ValueProbe, SELF,
+    checked_width, ArrayTarget, Context, Evaluated, Evaluator, LookupSite, OperandState,
+    PatternOrigin, SharedRead, Unwrapped, ValueProbe, SELF,
 };
 use crate::typing::literal;
 use crate::typing::methods::{
@@ -670,6 +669,19 @@ impl Evaluator<'_> {
     /// context gives it. The depth is bounded: a deeper expression is
     /// reported, never allowed to overflow the stack.
     pub(crate) fn eval(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
+        self.eval_in(node, ctx, want, None)
+    }
+
+    /// Only parentheses, the arms of a conditional and the corners of a
+    /// min:typ:max pass on an array target (§10.8). Every ordinary operand
+    /// enters through `eval`, including the items inside the braces.
+    pub(super) fn eval_in(
+        &mut self,
+        node: &SyntaxNode,
+        ctx: Context,
+        want: bool,
+        array: Option<ArrayTarget<'_>>,
+    ) -> Evaluated {
         if let Some(error) = self.recovered_expression(node) {
             return error;
         }
@@ -680,10 +692,10 @@ impl Evaluator<'_> {
         self.spendings.depth.set(depth + 1);
         let result = match Evaluator::unwrap(node) {
             Unwrapped::Node(inner) => {
-                if self.selector_reads.is_some() {
-                    self.read_selector_node(&inner, ctx, want)
+                if self.shared_reads.is_some() {
+                    self.read_shared_node(&inner, ctx, want, array)
                 } else {
-                    self.eval_node(&inner, ctx, want)
+                    self.eval_node(&inner, ctx, want, array)
                 }
             }
             Unwrapped::Token(token) => self.token(&token, ctx),
@@ -707,11 +719,30 @@ impl Evaluator<'_> {
         )
     }
 
-    /// Reuse reads of self-determined operands of a mixed `inside` selector
-    /// while context-determined arithmetic is evaluated at each required
-    /// width and sign. In particular a function call has its declared
-    /// return type in both contexts, so its body only runs once.
-    fn read_selector_node(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
+    /// Evaluate a mixed `inside` selector at each required width and sign,
+    /// or a pattern entry at each queue bound. Reuse self-determined
+    /// operands, including calls, across those contexts.
+    fn read_shared_node(
+        &mut self,
+        node: &SyntaxNode,
+        ctx: Context,
+        want: bool,
+        array: Option<ArrayTarget<'_>>,
+    ) -> Evaluated {
+        // Braces and expressions that pass the target on (§10.8) must see
+        // the destination bounds before e.g. comparing conditional arms.
+        if array.is_some()
+            && (Self::array_braces(node)
+                || matches!(
+                    node.kind(),
+                    SyntaxKind::PAREN_EXPR
+                        | SyntaxKind::CONDITIONAL_EXPR
+                        | SyntaxKind::MIN_TYP_MAX
+                        | SyntaxKind::ASSIGN_PATTERN
+                ))
+        {
+            return self.eval_node(node, ctx, want, array);
+        }
         let context = match node.kind() {
             SyntaxKind::CALL
             | SyntaxKind::CAST_EXPR
@@ -729,7 +760,7 @@ impl Evaluator<'_> {
             }
             _ => ctx,
         };
-        let key = SelectorRead {
+        let key = SharedRead {
             range: node.text_range(),
             context,
             want,
@@ -737,7 +768,7 @@ impl Evaluator<'_> {
             value_probe: self.value_probe,
             in_type_reference: self.in_type_reference,
         };
-        let reads = self.selector_reads.as_ref().unwrap().clone();
+        let reads = self.shared_reads.as_ref().unwrap().clone();
         if let Some(value) = reads.borrow().get(&key).and_then(|entries| {
             entries
                 .iter()
@@ -747,7 +778,7 @@ impl Evaluator<'_> {
             return value;
         }
         let errors = self.diags.error_count();
-        let value = self.eval_node(node, context, want);
+        let value = self.eval_node(node, context, want, array);
         if value.ty != DataType::Error
             && (!want || value.value.is_some())
             && self.diags.error_count() == errors
@@ -761,7 +792,18 @@ impl Evaluator<'_> {
         value
     }
 
-    fn eval_node(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
+    fn eval_node(
+        &mut self,
+        node: &SyntaxNode,
+        ctx: Context,
+        want: bool,
+        array: Option<ArrayTarget<'_>>,
+    ) -> Evaluated {
+        if let Some(target) = array {
+            if Self::array_braces(node) {
+                return self.unpacked_concatenation(node, target, want);
+            }
+        }
         let kind = ast::expr_kind(node.clone());
         match &kind {
             Some(ExprKind::Number(number)) => self.number(number, ctx, want),
@@ -780,7 +822,9 @@ impl Evaluator<'_> {
             Some(ExprKind::Path(path)) => self.path(path, ctx, want),
             Some(ExprKind::Unary(unary)) => self.unary(unary, ctx, want),
             Some(ExprKind::Binary(binary)) => self.binary(binary, ctx, want),
-            Some(ExprKind::Conditional(conditional)) => self.conditional(conditional, ctx, want),
+            Some(ExprKind::Conditional(conditional)) => {
+                self.conditional(conditional, ctx, want, array)
+            }
             Some(ExprKind::Concat(concat)) => self.concat(concat.syntax(), ctx, want),
             Some(ExprKind::Replication(replication)) => self.replication(replication, ctx, want),
             Some(ExprKind::Call(call)) => match call
@@ -793,10 +837,12 @@ impl Evaluator<'_> {
             Some(ExprKind::Member(member)) => self.member_of_value(member, ctx, want, false),
             Some(ExprKind::Select(select)) => self.select_of_value(select, ctx, want),
             Some(ExprKind::Paren(paren)) => match paren.inner() {
-                Some(inner) => self.eval(&inner, ctx, want),
+                Some(inner) => self.eval_in(&inner, ctx, want, array),
                 None => self.error(paren.syntax().text_range(), "the parentheses are empty"),
             },
-            Some(ExprKind::MinTypMax(min_typ_max)) => self.min_typ_max(min_typ_max, ctx, want),
+            Some(ExprKind::MinTypMax(min_typ_max)) => {
+                self.min_typ_max(min_typ_max, ctx, want, array)
+            }
             Some(ExprKind::Cast(cast)) => self.cast(cast, want),
             Some(ExprKind::TypedPattern(typed)) => self.typed_pattern(typed, want),
             // The type of a tagged union expression shall be known from its
