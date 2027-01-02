@@ -114,6 +114,11 @@ const PROBES: &[Probe] = &[
     },
     Probe {
         section: "§6.24",
+        construct: "bit-stream cast from an integral value",
+        source: "typedef byte b_t[4]; localparam b_t X = b_t'(32'h12345678);",
+    },
+    Probe {
+        section: "§6.24",
         construct: "bit-stream cast",
         source: "typedef logic [15:0] word_t; localparam byte A[2] = '{8'h12, 8'h34}; \
                  localparam word_t W = word_t'(A);",

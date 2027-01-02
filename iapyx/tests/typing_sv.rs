@@ -1295,6 +1295,59 @@ fn reported_text(expression: &str, range: iapyx_syntax::TextRange) -> String {
     node.text()[range.start.as_usize() - offset..range.end.as_usize() - offset].to_owned()
 }
 
+/// A fixed-size bit-stream cast (§6.24.3) takes the operand at its own
+/// width. An array and a struct can both receive all 32 bits.
+#[test]
+fn bit_stream_casts_from_integral_values_to_unpacked_types_are_reported() {
+    let scope = scope_of_sv(
+        "typedef byte b_t[4]; typedef struct { shortint hi; shortint lo; } s_t; \
+         typedef struct { b_t data; bit flag; } nested_t;",
+    );
+    for expression in [
+        "b_t'(32'h12345678)",
+        "s_t'(32'h12345678)",
+        "nested_t'({32'h12345678, 1'b1})",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+        assert!(
+            diagnostics.errors().is_empty(),
+            "{expression}: {diagnostics:?}"
+        );
+        let [report] = diagnostics.unsupported_constructs() else {
+            panic!("{expression}: {diagnostics:?}");
+        };
+        assert!(report.message.contains("bit-stream cast"), "{report:?}");
+        assert_eq!(reported_text(expression, report.range), expression);
+    }
+}
+
+#[test]
+fn invalid_casts_to_unpacked_types_are_language_errors() {
+    let scope = scope_of_sv(
+        "typedef byte b_t[4]; typedef real r_t[1]; typedef struct { r_t data; } s_t; \
+         typedef byte wide_t[8];",
+    );
+    for expression in [
+        "r_t'(64'h12345678)",
+        "s_t'(64'h12345678)",
+        "b_t'(16'h1234)",
+        "b_t'(1.25)",
+        "wide_t'(1.25)",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{expression}: {diagnostics:?}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {diagnostics:?}");
+        };
+        assert_eq!(reported_text(expression, error.range), expression);
+    }
+}
+
 /// A string cast to an integer type is the unsigned constant of its bytes:
 /// the type keeps its low bytes when it is narrower, with the low bits of
 /// the byte its width cuts, zeros extend it at the left when the type is
@@ -5231,6 +5284,70 @@ fn equality_of_unpacked_values_reads_both_operands() {
     );
     assert_eq!(eval_sv(&scope, "DIFFER").to_i128(), Some(0));
     assert_eq!(eval_sv(&scope, "AGREE").to_i128(), Some(10));
+}
+
+/// The bound applies to the destination of a copy, including a function
+/// input, and never to the choice of an arm (§6.22.2, §7.6, §7.10.5).
+#[test]
+fn queue_bounds_apply_on_assignment() {
+    let scope = scope_of_sv(common::QUEUE_BOUNDS);
+    for (expr, expected) in common::QUEUE_BOUND_RESULTS {
+        assert_eq!(eval_sv(&scope, expr).to_i128(), Some(expected), "{expr}");
+    }
+
+    for expr in ["1'b0 ? A : B", "1'b1 ? B : A"] {
+        let scope = scope_of_sv(&format!(
+            "localparam int A[$:1] = '{{9}}, B[$] = '{{1, 2, 3}};
+             localparam int R[$] = {expr}, S[$:1] = {expr};"
+        ));
+        assert_eq!(eval_sv(&scope, expr), int_queue(vec![1, 2, 3]), "{expr}");
+        assert_eq!(eval_sv(&scope, "R"), int_queue(vec![1, 2, 3]), "{expr}");
+        assert_eq!(eval_sv(&scope, "S"), int_queue(vec![1, 2]), "{expr}");
+    }
+}
+
+/// Only the outer dimension may change array kind (§7.6). Each inner
+/// queue keeps the leading elements that fit its own bound (§7.10.5).
+#[test]
+fn queue_bounds_inside_an_array_do_not_change_element_equivalence() {
+    for outer in ["[2]", "[$]", "[int]"] {
+        let scope = scope_of_sv(&format!(
+            "typedef int row_t[$];
+             function automatic row_t f();
+               int b{outer}[$];
+               int a{outer}[$:1];
+               b[0] = '{{1, 2, 3}};
+               a = b;
+               return a[0];
+             endfunction"
+        ));
+        assert_eq!(eval_sv(&scope, "f()"), int_queue(vec![1, 2]), "{outer}");
+    }
+
+    // In an unpacked concatenation (§10.10), B supplies one element
+    // of A. The two queues within that element each have their own limit.
+    let scope = scope_of_sv(
+        "localparam int B[2][$] = '{'{1, 2, 3}, '{4, 5, 6}};
+         localparam int A[1][2][$:1] = {B};",
+    );
+    assert_eq!(eval_sv(&scope, "A[0][0]"), int_queue(vec![1, 2]));
+    assert_eq!(eval_sv(&scope, "A[0][1]"), int_queue(vec![4, 5]));
+
+    for (source, ty) in [
+        ("int b[2][]", "int $ [0:1] []"),
+        ("byte b[2][$]", "byte $ [0:1] [$]"),
+    ] {
+        let (message, at) = one_diagnostic(&format!(
+            "function automatic int f();
+               {source}; int a[2][$:1]; a = b; return a[0].size();
+             endfunction localparam int P = f();"
+        ));
+        assert_eq!(at, "b");
+        assert_eq!(
+            message,
+            format!("`b` is a value of type `{ty}`, and the target has type `int $ [0:1] [$:1]`")
+        );
+    }
 }
 
 #[test]
@@ -24148,6 +24265,25 @@ fn casting_an_aggregate_is_reported() {
             assert_eq!(unsupported.range, written.text_range(), "{cast}");
             assert_eq!(written.text(), cast);
         }
+    }
+}
+
+/// A cast to an equivalent type reads its operand, so an integral value cast
+/// to an unpacked array inside it, which is not read yet (IEEE 1800-2017
+/// §6.24.3), is the one thing reported, at the inner cast.
+#[test]
+fn a_cast_around_an_unread_bit_stream_cast_adds_no_report() {
+    let scope = scope_of_sv("typedef byte b_t[4]; typedef byte down_t[3:0];");
+    let inner = "b_t'(32'h12345678)";
+    for outer in ["b_t", "down_t", "const"] {
+        let expression = format!("{outer}'({inner})");
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, &expression, &mut diagnostics), None);
+        assert_eq!(diagnostics.all().len(), 1, "{expression}: {diagnostics:?}");
+        let [report] = diagnostics.unsupported_constructs() else {
+            panic!("{expression}: {diagnostics:?}");
+        };
+        assert_eq!(reported_text(&expression, report.range), inner);
     }
 }
 

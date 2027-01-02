@@ -6981,6 +6981,28 @@ fn dynamic_arrays_and_queues_match_verilator_at_runtime() {
     );
 }
 
+/// Queue bounds affect writes, including input arguments, and do not
+/// restrict the arms of a conditional (§6.22.2, §7.6, §7.10.5). Icarus
+/// Verilog 13.0 rejects a queue as an array element. Across different
+/// bounds Verilator 5.054 fails to build queue equality and assignments
+/// within queues or associative arrays.
+#[test]
+fn queue_bounds_match_verilator_at_runtime() {
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: typing_common::QUEUE_BOUNDS,
+        functions: "",
+    };
+    let cases = cases_of(&typing_common::QUEUE_BOUND_RESULTS.map(|(call, _)| call));
+    compare_at_runtime(
+        &["verilator"],
+        "queue-bounds",
+        "copies and choices between queues of different bounds",
+        &fixture,
+        &cases,
+    );
+}
+
 /// IEEE 1800-2017 §10.10, §7.10.4. Verilator 5.054 folds fixed-size
 /// arrays and reads dynamic arrays and queues at run time. Icarus Verilog
 /// 13.0 cannot elaborate the fixed-size assignments or fold the queue.

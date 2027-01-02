@@ -955,16 +955,20 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - An explicit cast of an unpacked array or struct to a matching or equivalent type (§6.22.1, §6.22.2) gives the value an assignment to that type would store (§6.24.1). In `type(a)'(b)`, the destination type is that of `a`. `$left` and `$right` give its declared bounds. The parts keep their order as each is converted to its destination type.
 - Fixed-size arrays are equivalent when each dimension has the same length and the element types are equivalent, as `int` and `bit signed [31:0]` are. An unpacked struct is equivalent only to its own type. Queue bounds do not affect equivalence. A bounded destination drops elements past its bound (§7.10.5).
 - `const'` preserves an unpacked operand's type and value (§6.24.1). In `const'(c ? a : b)` the selected queue keeps all its elements even when the other arm has a smaller bound.
+- A fixed-size bit-stream cast (§6.24.3) from an integral value requires an equal number of bits in the target. Every array element and struct member must have a bit-stream type.
 
 **What is not done**
 
+- A `bit-stream cast from an integral value` to an unpacked array or struct (§6.24.3). For a fixed-size target of the same width, the evaluator reports the cast as unsupported and gives no value.
 - A `bit-stream cast` of an unpacked array or struct (§6.24.3), to an integral type or to an unpacked type that is not equivalent to its own, two elements as three among them, which is reported at the cast.
 - A cast `between kinds of array`, a fixed-size array as a queue or as a dynamic array, which an assignment makes (§7.6), reported at the cast as well.
-- A bit-stream cast of an integral value or of a string to an unpacked type is not read either: it is refused as an error, a value that cannot be cast to the type, where §6.24.3 makes it a cast.
+- A bit-stream cast of an integral value to a dynamically sized type, or of a string to an unpacked type, is refused as an error, a value that cannot be cast to the type, where §6.24.3 makes it a cast (#1520).
 
 **Implemented by**
 
 - `cast`
+- `is_bit_stream`
+- `stream_slice_bits`
 - `cast_type`
 - `cast_size_written`
 - `cast_width`
@@ -977,6 +981,10 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 **Tests**
 
 - `tests/typing_sv.rs::casts_convert_to_the_cast_type`
+- `tests/typing_sv.rs::bit_stream_casts_from_integral_values_to_unpacked_types_are_reported`
+- `tests/typing_sv.rs::invalid_casts_to_unpacked_types_are_language_errors`
+- `tests/typing_sv.rs::casting_an_aggregate_is_reported`
+- `tests/cli.rs::a_bit_stream_cast_to_an_unpacked_type_reports_only_the_cast`
 - `tests/typing_sv.rs::the_size_of_a_size_cast_is_a_constant_expression`
 - `tests/typing_sv.rs::a_string_cast_to_an_integral_type_keeps_its_low_bytes`
 - `tests/typing_sv.rs::a_cast_to_a_real_reads_the_known_bits_and_the_bytes_of_a_string`
@@ -994,9 +1002,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::a_function_input_is_no_size_of_a_size_cast`
 - `tests/typing_sv.rs::a_cast_to_an_equivalent_unpacked_type_gives_what_an_assignment_gives`
 - `tests/typing_sv.rs::a_const_cast_preserves_the_selected_queue`
+- `tests/typing_sv.rs::a_cast_around_an_unread_bit_stream_cast_adds_no_report`
 - `tests/typing_sv.rs::nested_aggregate_casts_bound_operand_lookups`
 - `tests/typing_sv.rs::a_cast_of_an_unpacked_value_gives_a_pattern_in_its_operand_no_type`
-- `tests/typing_sv.rs::casting_an_aggregate_is_reported`
 - `tests/elaboration.rs::a_cast_to_an_equivalent_unpacked_type_is_read_where_a_constant_is_read`
 - `tests/typing_differential.rs::casts_to_an_equivalent_unpacked_type_match_the_plain_assignment`
 - `tests/typing_differential.rs::a_const_cast_of_a_queue_conditional_matches_verilator`
@@ -1216,6 +1224,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::dynamic_arrays_and_queues_have_values`
 - `tests/typing_sv.rs::constant_functions_read_and_write_elements_of_dynamic_arrays_and_queues`
 - `tests/typing_differential.rs::dynamic_arrays_and_queues_match_verilator_at_runtime`
+- `tests/typing_sv.rs::queue_bounds_apply_on_assignment`
+- `tests/typing_sv.rs::queue_bounds_inside_an_array_do_not_change_element_equivalence`
+- `tests/typing_differential.rs::queue_bounds_match_verilator_at_runtime`
 - `tests/typing_sv.rs::methods_write_a_queue_and_a_dynamic_array_in_a_constant_function`
 - `tests/typing_sv.rs::methods_that_write_an_array_report_what_is_not_read`
 - `tests/typing_sv.rs::methods_that_write_an_array_do_not_write_a_const_variable`
@@ -3773,6 +3784,31 @@ bound, whichever bounds it declares, as a matching type takes an assignment
 (`tests/typing_sv.rs::a_constant_function_reads_an_element_of_an_array`).
 That copy is not in the differential test, which passes an array to a port
 of its own bounds and compares the element read alone.
+
+### Queues with different bounds
+
+A queue's bound limits writes (§7.10.5). Two queue dimensions match and
+are equivalent regardless of the bound (§6.22.1(f), §6.22.2(a) and (e)).
+For `int a[2][$:1]` and `int b[2][$]` with `b[0]` holding `'{1, 2, 3}`,
+`a = b` keeps `'{1, 2}` in `a[0]`. So does passing `b` to an
+`input int x[2][$:1]`. Copying back to an unbounded queue leaves room for
+a third element. The conditional `c ? a : b` preserves all three elements
+when it selects `b`. Only a bounded destination drops the third.
+
+Measured on 2027-01-02 with `iverilog -g2012` and
+`verilator --binary -Wno-fatal`. Icarus Verilog 13.0 rejects queues as
+array elements. Verilator 5.054 agrees on the fixed arrays above at run
+time and warns on overflow. It differs in two cases, in addition to
+[queue equality](#equality-of-unpacked-values).
+
+- With `int b[2][]`, Verilator accepts `a = b`. This crate rejects it.
+  Only the outer dimension can change array kind on assignment (§7.6).
+  A dynamic array and a queue are different kinds (§6.22.2(e)).
+  Both tools reject `byte b[2][$]` because the element widths differ.
+- With `[$]` or `[int]` in place of `[2]` on both sides, Verilator's C++
+  build fails for lack of a matching `operator=`. The queue elements
+  remain equivalent (§6.22.2(e), §7.6), so this crate keeps the first two
+  elements in each bounded queue (§7.10.5).
 
 ### Unknown bits assigned to an array of two-state packed structs
 

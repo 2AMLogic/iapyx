@@ -375,6 +375,19 @@ impl Evaluator<'_> {
             };
             return Evaluated::new(cast_type, value);
         }
+        // A fixed-size bit-stream cast requires equal widths before conversion
+        // (§6.24.3). A real contributes to a slice size but cannot be part of
+        // the bit stream, so check the target's members as well as its width.
+        if cast_type.is_aggregate()
+            && operand_type.is_integral()
+            && super::system::is_bit_stream(&cast_type)
+            && stream_slice_bits(&cast_type) == operand_type.value_bits()
+        {
+            return self.unsupported(
+                node.text_range(),
+                "a bit-stream cast from an integral value to an unpacked array or struct",
+            );
+        }
         if !cast_type.is_integral() && !cast_type.is_real() && cast_type != DataType::String {
             return self.error(
                 node.text_range(),
