@@ -1097,6 +1097,20 @@ impl<'a> Evaluator<'a> {
         true
     }
 
+    /// A bare method call such as `q.size` and any select of its result have
+    /// a type but no storage (IEEE 1800-2017 Annex A.8.2, A.8.5).
+    fn update_target_type(&mut self, target: &SyntaxNode) -> DataType {
+        let typed = self.type_with_array_target(target, None);
+        if typed.ty != DataType::Error && typed.method_result {
+            self.diags.error(
+                target.text_range(),
+                format!("`{}` is not a variable", target.text()),
+            );
+            return DataType::Error;
+        }
+        typed.ty
+    }
+
     /// Check a write and its operator in a function body without running it.
     fn check_update(&mut self, node: &SyntaxNode) {
         use SyntaxKind::*;
@@ -1128,7 +1142,7 @@ impl<'a> Evaluator<'a> {
             }
             return;
         }
-        let ty = self.type_of(&target);
+        let ty = self.update_target_type(&target);
         if ty == DataType::Error {
             return;
         }
@@ -2962,12 +2976,14 @@ impl Frame<'_> {
                     if mode == FrameMode::CheckDeclarations
                         && !has_pattern_or_tagged(&node)
                         && !self.assigns_array_concatenation(&node) => {}
-                // A void member has no storage. Type the destination without
-                // reading the active tag, which depends on execution.
+                // A void member or a method result has no storage. Check
+                // the target without reading a tag or running the method.
                 LVALUE if mode == FrameMode::CheckDeclarations => {
                     if let Some(target) = ast::Lvalue::from_syntax(node.clone()).expr() {
                         if target.kind() == MEMBER_EXPR || dotted_method(&target).is_some() {
-                            self.read_declarations(evaluator, |inner| inner.type_of(&target));
+                            self.read_declarations(evaluator, |inner| {
+                                inner.update_target_type(&target)
+                            });
                             continue;
                         }
                     }

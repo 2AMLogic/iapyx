@@ -2114,6 +2114,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - In a default argument, an earlier formal hides a declaration of the same name in the enclosing scope (§13.5.3, §23.9, §6.5). A constant call can use the formal's type in `$bits(P)`. Reading the formal's value in the default produces a diagnostic at the name (§13.4.3, §11.2.1), in a call that supplies the argument and in the operand of `&&`, `||` or `->` that is not read as well. A call in a function body that is typed but not run checks its defaults as a direct call does.
 - an assignment to a member of a local struct, to a member of a struct that is an element of an array, to a member of a packed struct as a part select of its bits, to a member nested in either, with a select inside the member, by a compound assignment or `++`, and with a whole struct assigned before or after;
 - an index before the member that names no element gives no member a value, and the right-hand side is still read in the member's type;
+- A [method result](#a-method-result-as-a-write-target-in-a-constant-function) or a select of it cannot be written, even in a skipped branch (Annex A.8.2, A.8.5). A struct field with the same name remains writable.
 - a `foreach`: each loop variable takes, in nested loops, the indices of one dimension of an array the function names, from the left bound of its range to its right bound, over a fixed-size unpacked array of one or more dimensions, over an argument, over a constant of the scope, over a member of a struct or an element of an array a path names, and over the packed dimensions of an integral value, an integer atom type having the implicit range of its width and an enum the range of its base;
 - an empty loop variable skips its dimension, fewer loop variables than dimensions iterate the first ones only, a header that names none runs the body not at all, over a dynamic array or a queue the body runs once for each element the array holds when the loop starts, and not at all over an empty one, and so do the loops over a dynamic array, a queue or the keys of an associative array in a later dimension, at the element the loop variables before them select when each loop starts, for as many levels as the array has and under a fixed-size, a dynamic, a queue or an associative dimension alike, a loop over a dimension that follows an empty loop variable being reported as unsupported at its loop variable;
 - a loop variable is an `int` of its loop alone, or of the index type of an associative array, and its value at the end of a pass gives the next index, more loop variables than dimensions are an error, and a second loop variable of one name is an error at the second, a loop variable that hides the receiver name is an error at that variable, receiver subscripts see the implicit loop variables, and the header is checked even in an untaken statement or call;
@@ -2144,6 +2145,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `call_function`
 - `bind_arguments`
 - `frame`
+- `update_target_type`
 - `selection_path`
 - `store`
 - `member_selection`
@@ -2183,6 +2185,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::a_constant_function_assigns_a_member_of_a_struct`
 - `tests/typing_sv.rs::writes_to_struct_members_report_their_target`
 - `tests/typing_sv.rs::struct_member_writes_check_assignment_compatibility`
+- `tests/typing_sv.rs::constant_function_writes_reject_method_results`
+- `tests/typing_sv.rs::constant_function_writes_to_fields_named_like_methods`
 - `tests/typing_sv.rs::constant_array_writes_diagnose_values_above_the_allocation_limit`
 - `tests/typing_differential.rs::struct_member_assignments_match_both_references`
 - `tests/typing_sv.rs::a_constant_function_iterates_with_foreach`
@@ -3413,6 +3417,28 @@ check these against the standard; the last also checks assignment
 compatibility in the member's declared type (§6.16, §6.19.3), for a member
 reached through an index that names no element too, and that a string
 member is counted in the size of its struct.
+
+### A method result as a write target in a constant function
+
+In IEEE 1800-2017 Annex A.8.2, `q.size`, `s.len` and `e.next` call methods
+even without parentheses. Neither the result nor a select of it such as
+`q.size[0]` is a `variable_lvalue` (A.8.5). The typing layer reports one
+error at the whole target of an assignment, compound assignment, increment
+or decrement, including in a `for` header and in a branch the function
+skips. A struct field named `size`, `len` or `next` remains writable, even
+in a queue element.
+
+The tests check the diagnostics directly because neither reference
+diagnoses these writes reliably. On 2027-01-02 we tested both references
+with `initial $display("%0d", f());` in place of `localparam int P = f();`.
+Each `function automatic int f();` contained one declaration and write
+from the table followed by `return 1;`.
+
+| Local and write | Icarus Verilog 13.0 (`iverilog -g2012`) | Verilator 5.054 (`verilator --binary -Wno-fatal`) |
+|---|---|---|
+| `int q[$]; if (0) q.size = 3;` or `string s; if (0) s.len = 3;` | prints 1 | prints 1 |
+| `enum {E0, E1} e; if (0) e.next = E0;` | segmentation fault | prints 1 |
+| Each of the three writes without `if (0)` | aborts on an assertion in `elab_lval.cc` | generates C++ that fails to compile at the assignment |
 
 ### A `foreach` in a constant function
 
