@@ -938,11 +938,18 @@ impl<'s> Parser<'s> {
             self.body_item(kind);
         }
         self.expect(end);
+        self.complete_definition(mark);
+    }
+
+    /// A definition ends at its closing keyword or optional label. Keep a
+    /// trailing semicolon and any directives before it in the enclosing scope
+    /// (IEEE 1800 §22.8, IEEE 1364-2005 §19.2).
+    fn complete_definition(&mut self, mark: Mark) {
         if self.is_sv() {
             self.end_label();
         }
-        self.eat(SEMI);
         self.complete(mark);
+        self.eat(SEMI);
     }
 
     /// An external design-unit declaration (§A.1.2 of IEEE 1800). Its
@@ -2532,7 +2539,7 @@ impl<'s> Parser<'s> {
         self.block_statements(&[KW_endfunction]);
         self.expect(KW_endfunction);
         if self.is_sv() {
-            self.end_label();
+            self.function_end_label();
         }
         self.complete(mark);
     }
@@ -3302,7 +3309,8 @@ impl<'s> Parser<'s> {
 
     // ---- user-defined primitives ---------------------------------------------
 
-    /// `primitive name ( ports ) ; body endprimitive` (§8).
+    /// `primitive name ( ports ) ; body endprimitive` (§8), with an optional
+    /// `: name` in SystemVerilog (IEEE 1800 A.5.1).
     fn udp_decl(&mut self) {
         let mark = self.start(UDP_DECL);
         self.attributes();
@@ -3348,8 +3356,7 @@ impl<'s> Parser<'s> {
         self.udp_table();
         self.complete(body);
         self.expect(KW_endprimitive);
-        self.eat(SEMI);
-        self.complete(mark);
+        self.complete_definition(mark);
     }
 
     /// `output [reg] name` or `input name` of a primitive (§8.1).
@@ -3500,11 +3507,7 @@ impl<'s> Parser<'s> {
             self.recover_stuck(before);
         }
         self.expect(KW_endconfig);
-        if self.is_sv() {
-            self.end_label();
-        }
-        self.eat(SEMI);
-        self.complete(mark);
+        self.complete_definition(mark);
     }
 
     /// The `liblist ...` or `use ...` of a configuration rule.
@@ -4009,7 +4012,7 @@ impl<'s> Parser<'s> {
                 self.bump();
                 if closer && self.is_sv() {
                     // The closer of a body around the list keeps its name.
-                    self.end_label();
+                    self.function_end_label();
                 }
                 self.complete(error);
             }

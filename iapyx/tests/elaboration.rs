@@ -2188,6 +2188,102 @@ fn invalid_default_nettypes_leave_the_previous_type_in_force() {
     }
 }
 
+/// `default_nettype` can be used only outside of a module definition (IEEE
+/// 1364-2005 §19.2) and of a design element (IEEE 1800-2017 §22.8). One
+/// inside a module is reported at the directive, and the type before it
+/// stays in force there and in the modules after it.
+#[test]
+fn a_default_nettype_inside_a_module_is_reported_and_changes_nothing() {
+    let text = concat!(
+        "`default_nettype tri\n",
+        "module a;\n",
+        "  `default_nettype none\n",
+        "  assign x = 1;\n",
+        "endmodule\n",
+        "module b; assign y = 1; endmodule\n",
+        "module c; wire w; `default_nettype wand\n",
+        "endmodule `default_nettype wor\n",
+        "module d; assign z = 1; endmodule\n",
+    );
+    for (found, file) in [(plain(text), "top.v"), (systemverilog(text), "top.sv")] {
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [
+                format!("{file}:3:3: `default_nettype` is not allowed inside the module `a`"),
+                format!("{file}:7:19: `default_nettype` is not allowed inside the module `c`"),
+            ]
+        );
+        assert!(found
+            .diagnostics
+            .iter()
+            .all(|d| d.code == Code::Syntax && d.section == Some(Section::ImplicitNets)));
+        for (path, net) in [
+            ("a.x", NetType::Tri),
+            ("b.y", NetType::Tri),
+            ("d.z", NetType::Wor),
+        ] {
+            assert_eq!(
+                found.design.object(object(&found, path)).kind,
+                ObjKind::Net(net),
+                "{file}: {path}"
+            );
+        }
+    }
+}
+
+/// A missing name in a header cannot come from a port or closing label.
+/// The directive is still reported alongside the syntax error.
+#[test]
+fn a_default_nettype_inside_an_element_without_a_name_is_reported() {
+    for (text, element) in [
+        ("module ;\n`default_nettype none\nendmodule\n", "a module"),
+        (
+            "package ;\n`default_nettype none\nendpackage\n",
+            "a package",
+        ),
+        (
+            "primitive (output o, input i); table 0 : 1; endtable endprimitive\n`default_nettype none\n: inv\n",
+            "a primitive",
+        ),
+    ] {
+        let found = systemverilog(text);
+        let expected = format!("top.sv:2:1: `default_nettype` is not allowed inside {element}");
+        assert!(
+            problems(&found, Severity::Error).contains(&expected),
+            "{}",
+            found.render()
+        );
+    }
+}
+
+/// A primitive is a design element of IEEE 1800-2017 (§3.2), which keeps
+/// `default_nettype` outside of each (§22.8). IEEE 1364-2005 §19.2 names
+/// the module definition alone, so a Verilog-2005 file reads the directive
+/// inside a primitive, from where it stands.
+#[test]
+fn a_default_nettype_inside_a_primitive_is_reported_in_systemverilog_alone() {
+    let text = concat!(
+        "primitive inv(o, i); output o; input i;\n",
+        "`default_nettype none\n",
+        "table 0 : 1; 1 : 0; endtable\n",
+        "endprimitive\n",
+        "module top; assign x = 1; endmodule\n",
+    );
+    assert_eq!(
+        problems(&plain(text), Severity::Error),
+        ["top.v:5:20: `x` is not declared, and `default_nettype none` forbids an implicit net"]
+    );
+    let found = systemverilog(text);
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:2:1: `default_nettype` is not allowed inside the primitive `inv`"]
+    );
+    assert_eq!(
+        found.design.object(object(&found, "top.x")).kind,
+        ObjKind::Net(NetType::Wire)
+    );
+}
+
 #[test]
 fn the_plan_and_connection_use_the_directives_of_their_compilation_unit() {
     let leaf = "`default_nettype none\nmodule leaf(input wire p); endmodule";
@@ -3671,6 +3767,9 @@ fn the_index_of_a_named_primitive_output_declares_no_net() {
     let primitives = [
         "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive",
         "primitive inv(output o, input i); table 0 : 1; 1 : 0; endtable endprimitive",
+        // The closing label is not a port in either form of the header.
+        "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive : inv",
+        "primitive inv(output o, input i); table 0 : 1; 1 : 0; endtable endprimitive : inv",
     ];
     for primitive in primitives {
         for (connections, declares) in [

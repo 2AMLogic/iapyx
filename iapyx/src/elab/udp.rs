@@ -162,7 +162,7 @@ fn conflict(first: &UdpEntry, second: &UdpEntry) -> bool {
 /// checked: the order of the header, whose first port is the output (IEEE
 /// 1364-2005 §8.1.2; IEEE 1800 §29.3.2).
 pub(super) fn planned_ports(primitive: &ast::UdpDecl, file: usize) -> Vec<Port> {
-    let listed: Vec<_> = primitive.syntax().child_nodes(NAME).skip(1).collect();
+    let listed: Vec<_> = primitive.listed_ports().collect();
     let names = if listed.is_empty() {
         primitive
             .ports()
@@ -201,7 +201,18 @@ impl Elaborator<'_> {
     pub(super) fn add_primitive(&mut self, node: SyntaxNode) {
         let loc = self.loc(&node);
         let primitive = ast::UdpDecl::from_syntax(node.clone());
-        let name = primitive.name().unwrap_or_default().to_owned();
+        let Some(name) = primitive.name().map(str::to_owned) else {
+            return;
+        };
+        if let Some(label) = ast::end_label(&node, KW_endprimitive) {
+            let written = label.text();
+            if identifier_key(written) != identifier_key(&name) {
+                self.udp_error(
+                    self.loc(&label),
+                    format!("`{written}` does not name the primitive `{name}` it closes (A.5.1)"),
+                );
+            }
+        }
         let def = self.builder.add_def(Def {
             name: name.clone(),
             kind: DefKind::Udp,
@@ -285,9 +296,8 @@ impl Elaborator<'_> {
                 });
             }
         }
-        let listed: Vec<(String, Loc)> = node
-            .child_nodes(NAME)
-            .skip(1)
+        let listed: Vec<(String, Loc)> = primitive
+            .listed_ports()
             .map(|written| {
                 (
                     written.first_token_text().unwrap_or_default().to_owned(),
