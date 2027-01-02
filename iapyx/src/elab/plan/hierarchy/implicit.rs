@@ -185,6 +185,10 @@ impl Context<'_> {
                     }
                 }
                 CAST_EXPR => pending.extend(ast::CastExpr::from_syntax(node.clone()).expression()),
+                TYPED_ASSIGN_PATTERN => pending.extend(node.child_node(ASSIGN_PATTERN)),
+                ASSIGN_PATTERN => {
+                    pending.extend(ast::AssignPattern::from_syntax(node.clone()).values())
+                }
                 EXPR | PAREN_EXPR | UNARY_EXPR | BINARY_EXPR | CONDITIONAL_EXPR | CONCAT
                 | MIN_TYP_MAX => {
                     pending.extend(ast::exprs(&node));

@@ -473,6 +473,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_default_nettype_inside_a_module_is_reported_and_changes_nothing`
 - `tests/elaboration.rs::a_default_nettype_inside_an_element_without_a_name_is_reported`
 - `tests/elaboration.rs::a_default_nettype_inside_a_primitive_is_reported_in_systemverilog_alone`
+- `tests/elaboration.rs::a_misplaced_resetall_preserves_the_net_type_and_time_scale`
+- `tests/elaboration.rs::a_resetall_in_an_unterminated_module_preserves_both_defaults`
 - `tests/elaboration.rs::the_plan_and_connection_use_the_directives_of_their_compilation_unit`
 - `tests/elaboration.rs::an_operand_of_a_connection_or_of_a_driven_concatenation_declares_an_implicit_net`
 - `tests/elaboration.rs::a_streaming_target_declares_implicit_nets_for_reads_and_type_queries`
@@ -1697,6 +1699,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::timeunit_and_timeprecision_override_the_directive`
 - `tests/elaboration.rs::a_timeunit_declaration_reads_an_underscore_in_its_number`
 - `tests/elaboration.rs::combined_time_declarations_and_resetall_restore_the_right_defaults`
+- `tests/elaboration.rs::a_misplaced_resetall_preserves_the_net_type_and_time_scale`
+- `tests/elaboration.rs::a_resetall_in_an_unterminated_module_preserves_both_defaults`
 - `tests/typing_sv.rs::a_flat_scope_and_elaboration_read_one_scale_of_time`
 - `tests/typing_differential.rs::a_timeunit_after_a_timeprecision_keeps_the_precision_like_the_references`
 - `tests/elaboration_differential.rs::the_references_part_on_a_timeunit_declaration`
@@ -1726,12 +1730,19 @@ table, under a heading that names the row: `What is not elaborated` and
 
 **What is not elaborated**
 
-- A program definition and its instance scopes are retained.
-- Program scheduling is reported as a gap.
+- Elaboration retains a file-level program definition and its instance scopes. It reports program scheduling as unsupported.
+- For a program declared inside a module or interface (IEEE 1800 §24.3), elaboration reports the program once by name at the `program` keyword under `programs`. It checks where `specparam` declarations and `specify` blocks appear, even in an unused body. It builds neither the implicit instance of a portless program nor any explicit instances.
+- An instantiation selects the local program before a file-level definition of the same name. Name resolution can follow a path such as `p.v` through the implicit instance. Elaboration stops at a local program instance, implicit or explicit, even if an enclosing instance has the same name. It reports the reference as unsupported under `names`.
 
 **Tests**
 
 - `tests/elaboration_coverage.rs::programs`
+- `tests/elaboration.rs::a_nested_program_is_reported_once_even_in_an_unreached_body`
+- `tests/elaboration.rs::only_an_instance_of_a_nested_program_can_start_a_hierarchical_path`
+- `tests/elaboration.rs::a_nested_program_instance_hides_an_enclosing_instance_of_the_same_name`
+- `tests/elaboration.rs::a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement`
+- `tests/elaboration.rs::a_specify_block_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement`
+- `tests/cli.rs::a_nested_declaration_parses_and_is_unsupported_once`
 
 ### Classes
 
@@ -1907,6 +1918,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - A static cast in a process or a continuous assignment is held, `ExprKind::Cast` with the size, the signing, `const` or the type it writes (IEEE 1800 §6.24.1), a size read with the parameters of the instance. A cast to a type the design does not hold, including a typedef name, is reported as not elaborated yet. A cast of an unpacked array or struct to an integral type is also reported as not elaborated yet.
 - A constant expression can read a `const'` cast of an unpacked array or struct. In a process, the elaborator reports the cast as unsupported when it knows the operand's type immediately. A hierarchical name defers that check. With `int a[2], b[2];` in `top`, it reports `initial a = const'(b);` but accepts `initial a = const'(top.b);`.
 - Every other expression of IEEE 1800 in a process expression, `inside`, `matches`, patterns, streaming concatenation, `new`, tagged unions, postfix and `dist`, and `let`.
+- An assignment pattern as the target of an assignment, `'{a, b} = c;` or after its type, `a_t'{a, b} = c;` (IEEE 1800-2017 §10.9, Annex A.8.5), in a blocking, a nonblocking, a continuous and a procedural continuous assignment and in the statements of a task or function a process calls. The design does not hold the members a pattern deconstructs a value into, so each write is reported once as an assignment pattern as the target of an assignment, at the pattern: it is not dropped, and neither the braces nor the type before them are read as a concatenation of bits or as a call. The same holds for a pattern written as an operand of a concatenation that is the target, and for one in the actual of an output port. Simple names in a continuous assignment target still declare implicit nets (§6.10), including in nested patterns. A constant function writes through one in the typing layer, which checks the rules of §10.9 there ([typing coverage](typing-coverage.md#an-assignment-pattern-as-the-target-of-an-assignment)).
 - Elaboration reports a streaming concatenation on the left of a continuous assignment once, even for nested streams. A simple or escaped identifier can declare an implicit scalar net even in parentheses. Later reads and type queries see that net (IEEE 1800-2017 §6.10, §11.4.14.3). Keywords, slice sizes, selected names, indices and arrays with a `with` range declare none. If the parser rejects the target for writing to a call result, planning and lowering skip the whole target. [Reference comparison](elaboration-coverage/disagreements/1536-streaming-target.md).
 - A constant expression reads a cast, `inside` and a streaming concatenation through the typing layer (the row of the expressions says where).
 
@@ -1916,6 +1928,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_static_cast_is_held_with_the_target_it_writes`
 - `tests/elaboration.rs::a_static_cast_distinguishes_unsupported_targets_from_invalid_ones`
 - `tests/elaboration.rs::a_static_cast_reports_what_it_cannot_convert`
+- `tests/elaboration.rs::a_pattern_target_is_reported_where_it_stands_and_never_dropped`
+- `tests/elaboration.rs::a_constant_function_writes_through_a_pattern_target`
 - `tests/elaboration_differential/static_casts_in_processes.rs::static_casts_in_processes_are_read_as_the_references_read_them`
 - `tests/elaboration_differential/static_casts_in_processes.rs::static_casts_the_references_refuse_are_refused`
 - `tests/elaboration_differential/static_casts_in_processes.rs::a_cast_as_an_output_actual_is_pinned_as_the_references_read_it`

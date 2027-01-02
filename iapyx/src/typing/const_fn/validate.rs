@@ -13,6 +13,7 @@ use crate::typing::declaration::{declares_enum, enum_member_names, name_range};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::SkippedReads;
 use crate::typing::methods::{dotted_method_name, writing_method, ArrayMethod, EnumMethod};
+use crate::typing::pattern_target::PatternTarget;
 use crate::typing::reductions::{children_in_scope, iterator_expression, IteratorClause};
 use crate::typing::scope::{identifier_key, Binding, ConstantName, FunctionScope, Resolver};
 
@@ -933,6 +934,13 @@ fn walk_on(
                 if let Some(path) = node.child_node(PATH_EXPR) {
                     let checked = check_path(&path, Access::Write, &locals, scope, at_site);
                     errors.record(checked);
+                } else if let Some(pattern) = PatternTarget::of_lvalue(&node) {
+                    // Each member of a pattern is a target too (IEEE
+                    // 1800-2017 §10.9, A.8.5).
+                    for path in pattern.paths() {
+                        let checked = check_path(&path, Access::Write, &locals, scope, at_site);
+                        errors.record(checked);
+                    }
                 }
             }
             _ => {}

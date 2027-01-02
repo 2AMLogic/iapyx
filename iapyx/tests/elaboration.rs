@@ -344,10 +344,10 @@ fn a_nested_module_or_interface_is_reported_once_where_it_is_declared() {
     let found = lines(&result);
     let expected = [
         "top.sv:2:3: error: the nested module `inner` (",
-        "top.sv:4:12: error: a defparam through an instance of a nested module (",
+        "top.sv:4:12: error: a defparam through an instance of a nested declaration (",
         "top.sv:6:14: error: a hierarchical reference (",
         "top.sv:7:3: error: the nested module `lone` (",
-        "top.sv:8:12: error: a defparam through an instance of a nested module (",
+        "top.sv:8:12: error: a defparam through an instance of a nested declaration (",
         "top.sv:9:14: error: a hierarchical reference (",
     ];
     assert_eq!(found.len(), expected.len(), "{}", result.render());
@@ -393,6 +393,110 @@ fn a_nested_module_or_interface_is_reported_once_where_it_is_declared() {
 }
 
 #[test]
+fn a_nested_program_is_reported_once_even_in_an_unreached_body() {
+    let input = concat!(
+        "module unused;\n",
+        "  program dormant(input wire a); endprogram\n",
+        "endmodule\n",
+        "interface bus;\n",
+        "  program monitor; endprogram\n",
+        "endinterface\n",
+        "module mid;\n",
+        "  (* keep *) program p; initial $display(\"p\"); endprogram\n",
+        "  p i();\n",
+        "endmodule\n",
+        "module top; mid a(), b(); bus u();\n",
+        "  module inner;\n",
+        "    program deep; specparam s = 1; endprogram\n",
+        "  endmodule\n",
+        "endmodule\n",
+    );
+    let file = SourceFile::with_source(
+        Language::SystemVerilog.parse(input),
+        SourceUnit::file("top.sv", Arc::from(input)),
+    );
+    let result = elaborate(vec![file], Some("top"));
+    let reports: Vec<_> = lines(&result)
+        .into_iter()
+        .filter(|line| line.contains("the nested program"))
+        .collect();
+    let expected = [("2:3", "dormant"), ("5:3", "monitor"), ("8:14", "p"), ("13:5", "deep")]
+        .map(|(at, name)| format!(
+            "top.sv:{at}: error: the nested program `{name}` (IEEE 1800 clause 24) is not elaborated yet"
+        ));
+    assert_eq!(reports, expected, "{}", result.render());
+    assert_eq!(
+        result
+            .unsupported()
+            .filter(|s| *s == Section::Programs)
+            .count(),
+        4
+    );
+    let errors: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code != Code::Unsupported)
+        .collect();
+    assert_eq!(errors.len(), 1, "{}", result.render());
+    assert!(errors[0]
+        .message
+        .contains("a specparam may not be declared in a program"));
+    assert_eq!(instance_paths(&result), ["top", "top.a", "top.b", "top.u"]);
+}
+
+#[test]
+fn only_an_instance_of_a_nested_program_can_start_a_hierarchical_path() {
+    for (header, instantiation, path, through_instance) in [
+        ("", "", "p.v", true),
+        ("", "p i();", "i.v", true),
+        ("", "p i();", "p.v", false),
+        ("(input wire clk)", "", "p.v", false),
+        ("", "", "v.unknown", false),
+    ] {
+        let text = format!(
+            "module top; program p{header}; int v = 4; endprogram {instantiation}\n\
+             initial #1 $display(\"%0d\", {path}); endmodule"
+        );
+        let result = systemverilog(&text);
+        let [declaration, reference] = result.diagnostics.as_slice() else {
+            panic!("{text}\n{}", result.render());
+        };
+        assert_eq!(declaration.section, Some(Section::Programs), "{text}");
+        if through_instance {
+            assert_eq!(reference.code, Code::Unsupported, "{text}");
+            assert_eq!(reference.section, Some(Section::Names), "{text}");
+        } else {
+            assert_eq!(reference.code, Code::Undeclared, "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_nested_program_instance_hides_an_enclosing_instance_of_the_same_name() {
+    let found = systemverilog(
+        "module source; int v; endmodule
+         module mid #(parameter ON = 0);
+           program p; int v; endprogram
+           if (ON) begin : g
+             p i();
+             initial $display(i.v);
+           end else initial $display(p.v);
+         endmodule
+         module top; source p(), i(); mid a(); mid #(1) b(); endmodule",
+    );
+    // Neither path may fall through to the matching instance in top.
+    assert_eq!(found.diagnostics.len(), 3, "{}", found.render());
+    let mut paths: Vec<_> = found
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == Code::Unsupported && d.section == Some(Section::Names))
+        .map(|d| found.design.sources().text(d.loc.unwrap()).unwrap())
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(paths, ["i.v", "p.v"], "{}", found.render());
+}
+
+#[test]
 fn connections_to_nested_declarations_create_implicit_nets_in_the_parent() {
     // The local header determines which connections can declare nets,
     // both for generate selection and for the assignments that follow.
@@ -400,6 +504,7 @@ fn connections_to_nested_declarations_create_implicit_nets_in_the_parent() {
         for (declaration, connection) in [
             ("module inner(input wire a); endmodule", "inner i(x);"),
             ("module inner(a); input a; endmodule", "inner i(.a(~x));"),
+            ("program inner(input wire a); endprogram", "inner i(.a(x));"),
             (
                 "module inner(output wire a); endmodule",
                 r"inner i(.a({>>{(\x )}}));",
@@ -432,6 +537,31 @@ fn connections_to_nested_declarations_create_implicit_nets_in_the_parent() {
             assert_eq!(expr(&found, *lhs).kind, Ref(object(&found, "top.y")));
             assert_eq!(expr(&found, *rhs).kind, Ref(x));
         }
+    }
+}
+
+#[test]
+fn a_pattern_connected_to_a_nested_output_declares_its_implicit_nets() {
+    // The members of a pattern target are targets themselves (IEEE 1800
+    // A.8.5), also where the instance it connects is not built.
+    let body = "module top;\n  typedef logic [1:0] pair_t;\n  \
+                module inner(output pair_t o); endmodule\n  \
+                inner u(.o(pair_t'{a, b}));\n";
+    let found = systemverilog(&format!(
+        "{body}  if ($bits(a) == 1) begin : live wire w; end\n  wire y = a & b;\nendmodule\n"
+    ));
+    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+    assert!(found.render().contains("the nested module `inner`"));
+    for name in ["top.a", "top.b"] {
+        assert!(found.design.object(object(&found, name)).implicit);
+    }
+    object(&found, "top.live.w");
+
+    let found = systemverilog(&format!("`default_nettype none\n{body}endmodule\n"));
+    assert_eq!(found.diagnostics.len(), 3, "{}", found.render());
+    for (name, column) in [("a", 22), ("b", 25)] {
+        let report = format!("top.sv:5:{column}: error: `{name}` is not declared, and");
+        assert!(found.render().contains(&report), "{}", found.render());
     }
 }
 
@@ -571,7 +701,7 @@ fn a_defparam_stops_at_a_nested_instance_after_matching_an_enclosing_name() {
         assert_eq!(
             found
                 .render()
-                .contains("a defparam through an instance of a nested module"),
+                .contains("a defparam through an instance of a nested declaration"),
             expected == 2,
             "{path}: {}",
             found.render()
@@ -593,7 +723,7 @@ fn an_inactive_generate_keeps_the_implicit_nested_instance_ahead_of_a_root() {
     assert!(
         found
             .render()
-            .contains("a defparam through an instance of a nested module"),
+            .contains("a defparam through an instance of a nested declaration"),
         "{}",
         found.render()
     );
@@ -2680,6 +2810,104 @@ fn a_default_nettype_inside_a_primitive_is_reported_in_systemverilog_alone() {
     );
 }
 
+/// A misplaced reset cannot change either default (IEEE 1800-2017 §22.3,
+/// IEEE 1364-2005 §19.6), even in a module declared after it.
+#[test]
+fn a_misplaced_resetall_preserves_the_net_type_and_time_scale() {
+    let text = concat!(
+        "`timescale 10ns/1ps\n",
+        "`default_nettype tri\n",
+        "module a;\n",
+        "  `resetall\n",
+        "  assign x = 1;\n",
+        "endmodule\n",
+        "module b; assign y = 1; endmodule\n",
+        "`resetall\n",
+        "module c; assign z = 1; endmodule\n",
+    );
+    for (found, file) in [(plain(text), "top.v"), (systemverilog(text), "top.sv")] {
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "{file}:4:3: `resetall` is not allowed inside the module `a`"
+            )]
+        );
+        for (module, path, net, scale) in [
+            ("a", "a.x", NetType::Tri, Some("10ns/1ps")),
+            ("b", "b.y", NetType::Tri, Some("10ns/1ps")),
+            ("c", "c.z", NetType::Wire, None),
+        ] {
+            assert_eq!(
+                found.design.object(object(&found, path)).kind,
+                ObjKind::Net(net),
+                "{file}: {path}"
+            );
+            let actual = found.design.instance(instance(&found, module)).time_scale;
+            assert_eq!(
+                actual.map(|s| s.to_string()).as_deref(),
+                scale,
+                "{file}: {module}"
+            );
+        }
+    }
+}
+
+/// A module without its `endmodule` holds the reset before the description
+/// that ends it, so both defaults reach the next module. With the
+/// `endmodule` the same reset is legal.
+#[test]
+fn a_resetall_in_an_unterminated_module_preserves_both_defaults() {
+    let text = |close: &str| {
+        format!(
+            concat!(
+                "`timescale 10ns/1ps\n",
+                "`default_nettype tri\n",
+                "module m;{}\n",
+                "  `resetall\n",
+                "primitive inv(o, i); output o; input i;\n",
+                "  table 0 : 1; 1 : 0; endtable\n",
+                "endprimitive\n",
+                "module top; assign x = 1; endmodule\n",
+            ),
+            close
+        )
+    };
+    type Run = fn(&str) -> Elaborated;
+    for (run, file) in [(plain as Run, "top.v"), (systemverilog as Run, "top.sv")] {
+        for (close, net, scale) in [
+            ("", NetType::Tri, Some("10ns/1ps")),
+            (" endmodule", NetType::Wire, None),
+        ] {
+            let found = run(&text(close));
+            let placement: Vec<_> = problems(&found, Severity::Error)
+                .into_iter()
+                .filter(|problem| problem.contains("resetall"))
+                .collect();
+            if close.is_empty() {
+                assert_eq!(
+                    placement,
+                    [format!(
+                        "{file}:4:3: `resetall` is not allowed inside the module `m`"
+                    )]
+                );
+            } else {
+                assert!(placement.is_empty(), "{placement:?}");
+            }
+            assert_eq!(
+                found.design.object(object(&found, "top.x")).kind,
+                ObjKind::Net(net),
+                "{file}: {close}"
+            );
+            let actual = found.design.instance(instance(&found, "top")).time_scale;
+            assert_eq!(
+                actual.map(|scale| scale.to_string()).as_deref(),
+                scale,
+                "{file}: {close}"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_plan_and_connection_use_the_directives_of_their_compilation_unit() {
     let leaf = "`default_nettype none\nmodule leaf(input wire p); endmodule";
@@ -3622,6 +3850,7 @@ fn a_streaming_target_declares_implicit_nets_for_reads_and_type_queries() {
         "{>>{(a), b, d}}",
         "{<<{{>>{a, b}}, d}}",
         "{<<{{a, b}, d}}",
+        "{>>{type(c[1:0])'{a, (b)}, d}}",
         "{a, b, d}",
     ] {
         let elaborate_target = |after: &str| {
@@ -5658,14 +5887,16 @@ fn a_hierarchical_replication_searches_upward_for_the_whole_path() {
     );
 }
 
-/// A nested module is an instance of the scope around it before its body
-/// is elaborated, so an enclosing string of the same name gives the count
-/// no net (IEEE 1800 §23.4, §23.8).
+/// A nested module or program instance hides an enclosing instance even
+/// before its body is elaborated. The enclosing string therefore gives
+/// the count no net (IEEE 1800 §23.4, §23.8, §24.3).
 #[test]
 fn a_hierarchical_replication_stops_at_a_nested_instance() {
     for nested in [
         "module child; wire s; endmodule",
         "module inner(); wire s; endmodule inner child();",
+        "program child; int s; endprogram",
+        "program inner(); int s; endprogram inner child();",
     ] {
         let found = systemverilog(&format!(
             "module source; string s; endmodule
@@ -36406,6 +36637,179 @@ fn streaming_slice_size_cannot_skip_a_nonconstant_read() {
             found.render()
         );
     }
+}
+
+/// An assignment pattern as the target of an assignment, bare or after its
+/// type (IEEE 1800-2017 §10.9, Annex A.8.5), deconstructs the value into
+/// its members, which the design does not hold yet. Each write is reported
+/// once, as a pattern target, at the pattern: it is not dropped, and
+/// neither the braces nor the type before them are read as something else,
+/// a concatenation of bits or the call of a task.
+#[test]
+fn a_pattern_target_is_reported_where_it_stands_and_never_dropped() {
+    let variables = "typedef int a_t[2]; int a, b; int c[2];";
+    let nets = "typedef logic [31:0] a_t [2]; wire [31:0] a, b; wire [31:0] c[2];";
+    let pair = "typedef logic [1:0] pair_t; wire [2:0] c;";
+    for (declarations, write, target) in [
+        (variables, "initial '{a, b} = c;", "'{a, b}"),
+        (variables, "initial a_t'{a, b} = c;", "a_t'{a, b}"),
+        (variables, "initial '{a, b} <= c;", "'{a, b}"),
+        (variables, "initial a_t'{a, b} <= c;", "a_t'{a, b}"),
+        (variables, "initial begin a_t'{b, a} = c; end", "a_t'{b, a}"),
+        (variables, "always @(c[0]) '{b, a} = c;", "'{b, a}"),
+        (variables, "initial force a_t'{a, b} = c;", "a_t'{a, b}"),
+        (nets, "assign a_t'{a, b} = c;", "a_t'{a, b}"),
+        (nets, "assign '{a, b} = c;", "'{a, b}"),
+        // Later reads see the implicit nets declared by the target (§6.10).
+        (
+            "logic w[2];",
+            "assign '{a, b} = w; wire z = a & b;",
+            "'{a, b}",
+        ),
+        (
+            "typedef logic row_t[2]; row_t w[1];",
+            "assign type(w)'{row_t'{a, b}} = w; localparam N = $bits(a); wire z = a & b;",
+            "type(w)'{row_t'{a, b}}",
+        ),
+        // An operand of a concatenation is a target as the whole is.
+        (
+            "logic a, b, d; logic [2:0] c;",
+            "initial {type(c[1:0])'{a, b}, d} = c;",
+            "type(c[1:0])'{a, b}",
+        ),
+        (
+            pair,
+            "logic a, b, d; initial {pair_t'{a, b}, d} <= c;",
+            "pair_t'{a, b}",
+        ),
+        (
+            pair,
+            "logic a, b, d; initial {pair_t'{a, b}, d} += c;",
+            "pair_t'{a, b}",
+        ),
+        (
+            pair,
+            "assign {pair_t'{a, b}, d} = c; localparam W = $bits(a); wire z = a & b & d;",
+            "pair_t'{a, b}",
+        ),
+        (
+            pair,
+            "assign {d, {'{a, b}}} = c; wire z = a & b & d;",
+            "'{a, b}",
+        ),
+        (
+            pair,
+            "assign pair_t'{{>>{(a)}}, b} = c[1:0]; localparam W = $bits(a); wire z = a & b;",
+            "pair_t'{{>>{(a)}}, b}",
+        ),
+        // So is the actual of an output port (§23.3.3).
+        (
+            pair,
+            "leaf u(.o({pair_t'{a, b}, d})); wire z = a & b & d;",
+            "pair_t'{a, b}",
+        ),
+    ] {
+        let text = format!(
+            "module top;\n  {declarations}\n  {write}\nendmodule\n\
+             module leaf(output [2:0] o);\nendmodule\n"
+        );
+        let found = systemverilog(&text);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{write}: {}", found.render())
+        };
+        assert_eq!(diagnostic.code, Code::Unsupported, "{write}");
+        assert_eq!(diagnostic.section, Some(Section::SvExpressions), "{write}");
+        assert!(
+            diagnostic
+                .message
+                .starts_with("an assignment pattern as the target of an assignment "),
+            "{write}: {}",
+            diagnostic.message
+        );
+        let loc = diagnostic.loc.unwrap();
+        assert_eq!(
+            &text[loc.start as usize..loc.end as usize],
+            target,
+            "{write}"
+        );
+        for misread in ["concatenation", "packed", "call", "task", "undeclared"] {
+            assert!(
+                !found.render().contains(misread),
+                "{write}: {}",
+                found.render()
+            );
+        }
+    }
+    // A pattern in the index of a target is read for its value.
+    let found = systemverilog(
+        "module top;\n  typedef logic [1:0] pair_t;\n  logic a, b;\n  logic [3:0] m;\n  \
+         initial {m[pair_t'{a, b}], a} = 1;\nendmodule\n",
+    );
+    let [diagnostic] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render())
+    };
+    assert!(
+        diagnostic.message.starts_with("an assignment pattern ("),
+        "{}",
+        diagnostic.message
+    );
+    // The statements of a function a process calls are lowered as those of
+    // the process are, and the two targets of one body are two reports.
+    let text = "module top;\n  typedef int a_t[2];\n  int v;\n  function automatic int f(input int n);\n    \
+                int a, b;\n    int c[2];\n    c[0] = n;\n    c[1] = n + 1;\n    a_t'{a, b} = c;\n    \
+                '{b, a} = c;\n    return 10*a+b;\n  endfunction\n  initial v = f(v);\nendmodule\n";
+    let found = systemverilog(text);
+    let reported: Vec<&str> = found
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
+            let loc = diagnostic.loc.unwrap();
+            &text[loc.start as usize..loc.end as usize]
+        })
+        .collect();
+    assert_eq!(reported, ["a_t'{a, b}", "'{b, a}"], "{}", found.render());
+}
+
+/// A constant function deconstructs a value through a pattern target in
+/// the typing layer (IEEE 1800-2017 §10.9, §13.4.3), so a parameter takes
+/// the value the function returns: 34 for the targets in the order of the
+/// elements and 43 for them reversed, with the type written or without.
+#[test]
+fn a_constant_function_writes_through_a_pattern_target() {
+    for (write, expected) in [
+        ("a_t'{a, b} = c;", 34),
+        ("'{a, b} = c;", 34),
+        ("a_t'{b, a} = c;", 43),
+        ("'{b, a} = c;", 43),
+        ("a_t'{a, b} = '{3, 4};", 34),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  typedef int a_t[2];\n  function automatic int f();\n    int a, b;\n    \
+             int c[2] = '{{3, 4}};\n    {write}\n    return 10*a+b;\n  endfunction\n  \
+             localparam int P = f();\nendmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{write}: {}", found.render());
+        assert_eq!(
+            parameter_value(&found, "top.P"),
+            int_const(expected),
+            "{write}"
+        );
+    }
+    // What §10.9 refuses is an error of the design at the member.
+    let text =
+        "module top;\n  typedef int a_t[2];\n  function automatic int f();\n    int a;\n    \
+                byte b;\n    int c[2] = '{3, 4};\n    if (0) a_t'{a, b} = c;\n    return a;\n  \
+                endfunction\n  localparam int P = f();\nendmodule\n";
+    let found = systemverilog(text);
+    let reported = problems(&found, Severity::Error);
+    let [diagnostic] = reported.as_slice() else {
+        panic!("{}", found.render())
+    };
+    assert!(
+        diagnostic.starts_with("top.sv:7:20: `b` has 8 bits"),
+        "{diagnostic}"
+    );
 }
 
 /// A `matches` expression (IEEE 1800-2017 §11.4.13), an assignment pattern

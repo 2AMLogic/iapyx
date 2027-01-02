@@ -161,6 +161,9 @@ pub(crate) struct Ctx {
     fold_selects: bool,
     /// Which undeclared names can introduce nets in this expression.
     implicit_nets: ImplicitNets,
+    /// The expression is the left-hand side of an assignment, or an operand
+    /// of the concatenation that is one.
+    destination: bool,
     /// The enclosing subroutine while lowering a declaration initializer.
     initializer: Option<SubroutineId>,
     /// What a hierarchical name of the expression being lowered stands for.
@@ -946,6 +949,7 @@ impl Elaborator<'_> {
         let mut pending = vec![(root.clone(), None, true)];
         while let Some((node, place, parent_closed)) = pending.pop() {
             let mut body_closed = true;
+            let mut programs_only = false;
             let place = match node.kind() {
                 kind @ (MODULE_DECL | INTERFACE_DECL | PROGRAM_DECL) => {
                     if let Some(keyword) = ast::extern_header_keyword(&node) {
@@ -993,13 +997,11 @@ impl Elaborator<'_> {
                     self.refuse_verilog_2005_initializers(&node);
                     place
                 }
-                // A module or an interface declared in a body (IEEE 1800
-                // §23.4, §25.3) is not elaborated yet. It is reported whole,
-                // once and at its keyword, in a definition no instance
-                // reaches too: nothing it holds is lowered, so none of the
-                // checks of this walk has anything to read in it.
+                // Report a nested declaration once at its keyword, even
+                // in a definition no instance reaches (§23.4, §24.3, §25.3).
+                // Keep walking a program for the placement checks below.
                 MODULE_ITEM => match Item::from_node(node.clone()) {
-                    item @ (Item::Module(_) | Item::Interface(_))
+                    item @ (Item::Module(_) | Item::Interface(_) | Item::Program(_))
                         if !parent_closed || !closed(item.syntax()) =>
                     {
                         continue
@@ -1009,13 +1011,26 @@ impl Elaborator<'_> {
                         let keyword = nested.keyword().unwrap_or("module");
                         let what = format!("the nested {keyword} `{name}`");
                         self.unsupported(Section::Hierarchy, self.loc(nested.syntax()), &what);
-                        continue;
+                        programs_only = true;
+                        place
                     }
                     Item::Interface(nested) => {
                         let Some(name) = nested.name() else { continue };
                         let what = format!("the nested interface `{name}`");
                         self.unsupported(Section::Interfaces, self.loc(nested.syntax()), &what);
-                        continue;
+                        programs_only = true;
+                        place
+                    }
+                    Item::Program(nested) => {
+                        if let Some(name) = nested.name() {
+                            let what = format!("the nested program `{name}`");
+                            self.unsupported(
+                                Section::Programs,
+                                self.word_loc(nested.syntax()),
+                                &what,
+                            );
+                        }
+                        place
                     }
                     _ => place,
                 },
@@ -1055,7 +1070,19 @@ impl Elaborator<'_> {
             // The stack visits the last child pushed first, so the children
             // are pushed in reverse.
             let before = pending.len();
-            pending.extend(node.children().map(|child| (child, place, body_closed)));
+            if programs_only {
+                // A skipped module or interface can itself contain programs.
+                // Enter just those items so each keeps its own diagnostics.
+                pending.extend(
+                    node.descendants()
+                        .filter(|child| {
+                            child.kind() == MODULE_ITEM && child.child_node(PROGRAM_DECL).is_some()
+                        })
+                        .map(|child| (child, place, body_closed)),
+                );
+            } else {
+                pending.extend(node.children().map(|child| (child, place, body_closed)));
+            }
             pending[before..].reverse();
         }
     }
@@ -2244,6 +2271,15 @@ impl Elaborator<'_> {
         self.builder.add_type(Type::of(element))
     }
 
+    /// The left-hand side of an assignment as an expression of the design.
+    pub(crate) fn lower_destination(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        let ctx = Ctx {
+            destination: true,
+            ..ctx
+        };
+        self.lower_expr(ctx, node)
+    }
+
     pub(crate) fn assignment_target(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
         let loc = self.loc(node);
         if ctx.implicit_nets == ImplicitNets::Target
@@ -2251,7 +2287,7 @@ impl Elaborator<'_> {
         {
             return self.unread_expr(loc);
         }
-        let expr = self.lower_expr(ctx, node);
+        let expr = self.lower_destination(ctx, node);
         self.check_writable_target(expr);
         self.check_select_dimensions(expr);
         self.check_concatenation_target(ctx, expr);
@@ -2489,9 +2525,8 @@ impl Elaborator<'_> {
                 self.unsupported(Section::Macros, loc, "a text macro left unexpanded")
             }
             Item::ExternHeader(_) | Item::Error(_) => {}
-            // Reported where it is declared, once for every instance
-            // ([`Self::check_design_declarations`]).
-            Item::Module(_) | Item::Interface(_) => {}
+            // Reported once per declaration by [`Self::check_design_declarations`].
+            Item::Module(_) | Item::Interface(_) | Item::Program(_) => {}
             // The plan read the type a typedef names, in each instance.
             Item::Typedef(decl) if plan::param::reads_typedef(&decl) => {}
             _ => self.unread_item(item, loc),
@@ -2943,25 +2978,23 @@ enum PortObject {
 /// The object a port of a non-ANSI header written `.external(expression)`
 /// names, by the form of its expression.
 fn port_object(port: &SyntaxNode) -> PortObject {
-    let arguments = port
-        .child_node(ARG_LIST)
-        .map(|list| list.child_nodes(ARG).collect::<Vec<_>>())
-        .unwrap_or_default();
-    let [argument] = arguments.as_slice() else {
-        return if arguments.is_empty() {
-            PortObject::Empty
-        } else {
-            PortObject::Other
-        };
+    let Some(list) = port.child_node(ARG_LIST) else {
+        return PortObject::Empty;
     };
-    let expressions = ast::exprs(argument).collect::<Vec<_>>();
-    let [written] = expressions.as_slice() else {
+    let mut arguments = list.child_nodes(ARG);
+    let argument = match (arguments.next(), arguments.next()) {
+        (Some(argument), None) => argument,
+        (None, _) => return PortObject::Empty,
+        (Some(_), Some(_)) => return PortObject::Other,
+    };
+    let mut expressions = ast::exprs(&argument);
+    let (Some(written), None) = (expressions.next(), expressions.next()) else {
         return PortObject::Other;
     };
     if let Some(ast::ExprKind::Concat(concat)) = ast::expr_kind(written.clone()) {
         return PortObject::Concatenation(concat.syntax().clone());
     }
-    match selected_path(written) {
+    match selected_path(&written) {
         Some((name, path)) if path.child_nodes(SELECT).next().is_some() => {
             PortObject::Select { name, path }
         }
@@ -2970,19 +3003,12 @@ fn port_object(port: &SyntaxNode) -> PortObject {
     }
 }
 
-/// The identifier a port expression names, and whether a select follows
-/// it: `sig`, or `bus[1]`. `None` for any other expression.
-fn selected_name(written: &SyntaxNode) -> Option<(String, bool)> {
-    let (name, path) = selected_path(written)?;
-    Some((name, path.child_nodes(SELECT).next().is_some()))
-}
-
 /// The identifier a port expression names and the path it begins, `sig`
 /// or `bus[3:0]`: one identifier that selects alone may follow. `None` for
 /// any other expression.
 fn selected_path(written: &SyntaxNode) -> Option<(String, SyntaxNode)> {
-    let children = written.children().collect::<Vec<_>>();
-    let [path] = children.as_slice() else {
+    let mut children = written.children();
+    let (Some(path), None) = (children.next(), children.next()) else {
         return None;
     };
     if path.kind() != PATH_EXPR {
@@ -2996,7 +3022,7 @@ fn selected_path(written: &SyntaxNode) -> Option<(String, SyntaxNode)> {
     if parts.any(|part| part.kind() != SELECT) {
         return None;
     }
-    Some((name, path.clone()))
+    Some((name, path))
 }
 
 /// A direction keyword.

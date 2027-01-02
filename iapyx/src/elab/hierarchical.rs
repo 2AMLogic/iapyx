@@ -57,6 +57,7 @@ impl Ctx {
             array_actual: false,
             fold_selects: false,
             implicit_nets: ImplicitNets::None,
+            destination: false,
             initializer: None,
             names: HierarchicalNames::Read,
             body: crate::body_rules::Body::Process,
@@ -2643,6 +2644,9 @@ fn is_unread_item(item: &Item) -> bool {
             | Item::Specify(_)
             | Item::Timeunit(_)
             | Item::ExternHeader(_)
+            | Item::Module(_)
+            | Item::Interface(_)
+            | Item::Program(_)
             | Item::Error(_)
             | Item::Clocking(_)
     )

@@ -3611,6 +3611,236 @@ fn explicitly_typed_assignment_patterns_against_verilator() {
     );
 }
 
+/// A function body that writes through an assignment pattern after its
+/// type (IEEE 1800-2017 §10.9, Annex A.6.7.1): each member takes the element
+/// at its position. Verilator 5.054 runs the bodies at run time and this
+/// crate reads them as constant functions. Icarus Verilog 13.0 parses no
+/// pattern target ([`iverilog_reads_no_pattern_target`]).
+const PATTERN_TARGETS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations:
+        "typedef int pt_t[2]; typedef logic [1:0] bits_t; typedef logic [1:0][3:0] rows_t;",
+    functions: "function automatic int pt_forward(); int a, b; int c[2] = '{3, 4}; \
+                pt_t'{a, b} = c; return 10*a+b; endfunction \
+                function automatic int pt_reverse(); int a, b; int c[2] = '{3, 4}; \
+                pt_t'{b, a} = c; return 10*a+b; endfunction \
+                function automatic int pt_context(); int a, b; \
+                pt_t'{a, b} = '{3, 4}; return 10*a+b; endfunction \
+                function automatic int pt_arguments(input int x, input int y); int a, b; int c[2]; \
+                c[0] = x; c[1] = y; pt_t'{b, a} = c; return 10*a+b; endfunction \
+                function automatic int pt_elements(); int r[2]; int c[2] = '{3, 4}; \
+                pt_t'{r[1], r[0]} = c; return 10*r[0]+r[1]; endfunction \
+                function automatic int pt_conditional(); logic x, y; \
+                bits_t'{x, y} = 1 ? '{1'b1, 1'b0} : '{1'b0, 1'b1}; return 10*x+y; endfunction \
+                function automatic int pt_fill(); logic [3:0] x, y; \
+                rows_t'{x, y} = '1; return 16*x+y; endfunction \
+                function automatic int pt_choose_fill(input bit s); logic [3:0] x, y; \
+                rows_t'{x, y} = s ? '1 : '0; return 16*x+y; endfunction \
+                function automatic int pt_byte(); byte v; bit a, b, c, d, e, f, g, h; \
+                v = 8'h96; byte'{a, b, c, d, e, f, g, h} = v; \
+                return {a, b, c, d, e, f, g, h}; endfunction",
+};
+
+#[test]
+fn typed_pattern_targets_match_verilator_at_runtime() {
+    let cases = cases_of(&[
+        "pt_forward()",
+        "pt_reverse()",
+        "pt_context()",
+        "pt_arguments(3, 4)",
+        "pt_arguments(7, 2)",
+        "pt_elements()",
+        "pt_forward() - pt_reverse()",
+        "pt_conditional()",
+        "pt_fill()",
+        "pt_choose_fill(1)",
+        "pt_choose_fill(0)",
+        "pt_byte()",
+    ]);
+    // The two orders of the targets give 34 and 43 here, whatever a
+    // reference prints.
+    let (scope, expressions, _) =
+        read_module(&module(&PATTERN_TARGETS, &cases), PATTERN_TARGETS.language);
+    for (case, expected) in cases
+        .iter()
+        .zip([34, 43, 34, 43, 27, 43, -9, 10, 255, 255, 0, 0x96])
+    {
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::new(&scope, &mut diagnostics).evaluate(&expressions[&case.id], None);
+        assert_eq!(
+            value.and_then(|value| value.to_i128()),
+            Some(expected),
+            "{}: {diagnostics:?}",
+            case.text
+        );
+    }
+    compare_at_runtime(
+        &["verilator"],
+        "pattern-targets",
+        "calls that write through an assignment pattern after its type",
+        &PATTERN_TARGETS,
+        &cases,
+    );
+}
+
+/// Where Verilator 5.054 parts from IEEE 1800-2017 §10.9 on a pattern
+/// target, pinned as it reads each:
+///
+/// - a pattern without a type, `'{a, b} = c;`, is refused as unsupported,
+///   where §10.9 makes it one side of an assignment whose other side has a
+///   type of its own; this crate reads 34 and 43 for the two orders;
+/// - `pt_t'{b, a} = '{a, b};` is run member by member, each read after the
+///   write before it, and gives 33 for `a = 3` and `b = 4`; the right-hand
+///   side is a value before the assignment writes (§10.4.1, §10.9), so this
+///   crate swaps the two and gives 43;
+/// - a `byte` member that takes an `int` element is read with a width
+///   warning alone, where §10.9 requires of a member as many bits as its
+///   element has; this crate reports the member.
+#[test]
+fn verilator_parts_from_the_standard_on_a_pattern_target() {
+    if !have_reference("verilator", "pin how it reads a pattern target") {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "pattern-target-parts");
+    let module_of = |body: &str, call: &str| {
+        format!(
+            "module m;\ntypedef int pt_t[2];\n{body}\n\
+             initial begin $display(\"%0d\", {call}); $finish; end\nendmodule\n"
+        )
+    };
+    let own = |body: &str| {
+        let source = format!(
+            "module m;\ntypedef int pt_t[2];\n{body}\nlocalparam int R = f();\nendmodule\n"
+        );
+        let (scope, diagnostics) = typing_common::module_reporting_sv(&source);
+        let value = scope
+            .get("R")
+            .and_then(|binding| binding.value())
+            .and_then(|value| value.to_i128());
+        (value, diagnostics)
+    };
+    let lint = |name: &str, source: &str| {
+        let file = dir.path().join(format!("{name}.sv"));
+        std::fs::write(&file, source).unwrap();
+        std::process::Command::new("verilator")
+            .args(["--lint-only", "-Wno-fatal", "-Wall"])
+            .arg("--Mdir")
+            .arg(dir.path().join(format!("{name}_obj")))
+            .arg(&file)
+            .current_dir(dir.path())
+            .output()
+            .expect("run verilator")
+    };
+
+    for (name, order, expected) in [("bare_forward", "a, b", 34), ("bare_reverse", "b, a", 43)] {
+        let body = format!(
+            "function automatic int f(); int a, b; int c[2] = '{{3, 4}}; \
+             '{{{order}}} = c; return 10*a+b; endfunction"
+        );
+        let (value, diagnostics) = own(&body);
+        assert_eq!(value, Some(expected), "{name}: {diagnostics:?}");
+        let out = lint(name, &module_of(&body, "f()"));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{name}: Verilator reads it");
+        assert!(
+            stderr.contains("Assignment pattern member not underneath a supported construct"),
+            "{name}: {stderr}"
+        );
+    }
+
+    let swap = "function automatic int f(); int a, b; a = 3; b = 4; \
+                pt_t'{b, a} = '{a, b}; return 10*a+b; endfunction";
+    let (value, diagnostics) = own(swap);
+    assert_eq!(value, Some(43), "{diagnostics:?}");
+    let output = run_verilator(&dir, "pattern_target_swap", &module_of(swap, "f()"));
+    assert_eq!(output.lines().next(), Some("33"), "{output}");
+
+    let narrow = "function automatic int f(); int a; byte b; int c[2] = '{3, 4}; \
+                  pt_t'{a, b} = c; return 10*a+b; endfunction";
+    let (_, diagnostics) = own(narrow);
+    let [error] = diagnostics.errors() else {
+        panic!("{diagnostics:?}")
+    };
+    assert!(
+        error.message.contains("`b` has 8 bits"),
+        "{}",
+        error.message
+    );
+    let out = lint("narrow_member", &module_of(narrow, "f()"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("WIDTHEXPAND"), "{stderr}");
+}
+
+/// Verilator 5.054 parses no assignment pattern as the target of a
+/// continuous assignment, with its type or without, where IEEE 1800-2017
+/// Annex A.8.5 gives `net_lvalue` the pattern (A.6.7.1
+/// `assignment_pattern_net_lvalue`). This crate parses both.
+#[test]
+fn verilator_parses_no_pattern_target_of_a_continuous_assignment() {
+    if !have_reference("verilator", "pin that it parses no pattern net target") {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "pattern-net-target");
+    for (name, target) in [("typed", "pt_t'{a, b}"), ("bare", "'{a, b}")] {
+        let source = format!(
+            "module m;\ntypedef logic [31:0] pt_t [2];\nwire [31:0] a, b;\nwire [31:0] c[2];\n\
+             assign {target} = c;\nendmodule\n"
+        );
+        assert!(Language::SystemVerilog.parse(&source).is_ok(), "{name}");
+        let file = dir.path().join(format!("net_{name}.sv"));
+        std::fs::write(&file, &source).unwrap();
+        let out = std::process::Command::new("verilator")
+            .args(["--lint-only", "-Wno-fatal"])
+            .arg("--Mdir")
+            .arg(dir.path().join(format!("net_{name}_obj")))
+            .arg(&file)
+            .current_dir(dir.path())
+            .output()
+            .expect("run verilator");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{name}: Verilator reads it");
+        assert!(stderr.contains("syntax error"), "{name}: {stderr}");
+    }
+}
+
+/// Icarus Verilog 13.0 parses no assignment pattern as a target (IEEE
+/// 1800-2017 §10.9, Annex A.8.5): a blocking, a nonblocking and a
+/// continuous assignment to one, with its type or without, are each a
+/// syntax error, so it is no reference for what they write.
+#[test]
+fn iverilog_reads_no_pattern_target() {
+    if !have_reference("iverilog", "pin that it parses no pattern target") {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "pattern-target-iverilog");
+    for (name, write) in [
+        ("blocking_bare", "initial '{a, b} = c;"),
+        ("blocking_typed", "initial pt_t'{a, b} = c;"),
+        ("nonblocking_bare", "initial '{a, b} <= c;"),
+        ("nonblocking_typed", "initial pt_t'{a, b} <= c;"),
+        ("continuous_bare", "assign '{x, y} = z;"),
+        ("continuous_typed", "assign pn_t'{x, y} = z;"),
+    ] {
+        let source = format!(
+            "module m;\ntypedef int pt_t[2];\ntypedef logic [31:0] pn_t [2];\nint a, b;\n\
+             int c[2];\nwire [31:0] x, y;\nwire [31:0] z[2];\n{write}\nendmodule\n"
+        );
+        assert!(Language::SystemVerilog.parse(&source).is_ok(), "{name}");
+        let file = dir.path().join(format!("{name}.sv"));
+        std::fs::write(&file, &source).unwrap();
+        let out = std::process::Command::new("iverilog")
+            .args(["-g2012", "-s", "m", "-o"])
+            .arg(dir.path().join(format!("{name}.vvp")))
+            .arg(&file)
+            .output()
+            .expect("run iverilog");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{name}: Icarus Verilog reads it");
+        assert!(stderr.contains("syntax error"), "{name}: {stderr}");
+    }
+}
+
 /// A pattern in a branch of a conditional and in a corner of a
 /// `min:typ:max` (IEEE 1800-2017 §10.8, §10.9), which the target of the
 /// assignment-like context around it gives its type: in the value of a typed

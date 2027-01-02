@@ -1493,11 +1493,17 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - a pattern written as an actual argument of a call, as the default value of an omitted argument, or as an argument of a method, has the type of the formal argument it is passed to (§13.5), as an initializer has the type of what it initializes
 - a pattern in a branch of a conditional or in a corner of a `min:typ:max` takes the type of the target of the assignment-like context around it, as a pattern at the top of the right-hand side does (§10.8): in the value of a typed parameter, of an instance override and of a `defparam`, as the value of a positional or a keyed entry of another pattern and of a tagged union expression, and in a constant function in an assignment, the initializer of a local, a `return`, an argument and the default of one. A branch beside a value that has a type of its own takes the target's, and each pattern is checked in it whichever branch the condition selects;
 - a pattern that no assignment-like context gives a type has none (§10.9; §10.8 lists those contexts and admits no other), and is an error at the pattern: the value of a parameter written without a type, an operand of an operator, of `==` beside a value that has a type, of `inside`, of a concatenation, a replication or a stream, of a system function, of a select and of `type`, a condition, the selector and an item of a `case`, the right-hand side of a compound assignment, the operand of a cast, whatever the cast writes, and a branch of a conditional that is the value of a `default` entry, a default correspondence being no assignment-like context (§10.8). A pattern with its type written before it, `T'{...}`, has one wherever it stands;
-- a pattern for a union, unpacked, packed or tagged, is an error at the pattern: it gives values to the elements of an array or to the members of a structure (§10.9.1, §10.9.2), and a union is neither. A `default` that reaches a member that is a union gives it its value as an assignment does, which a packed union takes and an unpacked one does not (§10.9.2)
+- a pattern for a union, unpacked, packed or tagged, is an error at the pattern: it gives values to the elements of an array or to the members of a structure (§10.9.1, §10.9.2), and a union is neither. A `default` that reaches a member that is a union gives it its value as an assignment does, which a packed union takes and an unpacked one does not (§10.9.2);
+- an assignment pattern is the target of a blocking assignment of a function body, `'{a, b} = c;` or after its type, `T'{a, b} = c;` (§10.9, A.6.7.1, A.8.5). It uses the positional notation and names at least one member. Each member is a variable, an element, a member or a select of one, or a pattern of such, of a bit-stream type (§6.24.3) that is assignment compatible with the element it takes and has as many bits. What a method gives, as `q.size` or `s.len` without parentheses, is no variable, and a member of a struct named `size` is one. A real is no bit-stream type, so it has no number of bits for a member to match, and no member takes one;
+- a pattern target after a type takes the elements of that type. The written type applies to the whole right-hand side, including patterns in conditional branches and `min:typ:max` corners (§10.8). An unbased unsized literal such as `'1` fills the packed target (§5.7.1). An integral value with a width of its own must have as many bits as the packed type, and a real, which has no such number, is an error. A pattern target without a type takes the elements of the right-hand side, which has a type of its own.
+- a bare pattern takes the selected queue in full, even inside an array whose unselected conditional arm has a tighter queue bound. A written queue bound is checked against the selected value (§7.10.3). A stream whose width depends on a `with` range (§11.4.14.4) is checked against the packed target before narrowing. Both checks use the value from the single evaluation of the right-hand side.
+- a constant function writes through a pattern target: the right-hand side is read once, before any member is written, so `T'{b, a} = '{a, b};` swaps the two (§10.4.1), and each member then takes the element at its position, in order. The elements of a dynamic array or of a queue are counted where the write runs. A count mismatch points to the pattern that receives that array or queue, even inside another pattern, or to the member of a fixed size that takes it (§7.6). A member whose own size is in its value has as many bits as its element after the write too: elements past the bound of a queue (§7.10.3) and zero bytes of a string (§6.16) are an error at the member where an ordinary assignment drops them, and so is a value with a type of its own that the type before the pattern would shorten. Where the types alone show that no value has the size, as for a string that takes a `bit`, the error is in a statement that does not run too.
+- a queue index such as `q[$-offsets.pop_front()]` in a pattern target evaluates the call once (§7.10.1, §7.10.2). An out-of-range index skips that member. If evaluating the index fails, the write stops and reports the original error.
+- each rule a pattern target breaks is an error at the member, the pattern or the value that breaks it, in a statement that does not run too, and an assignment operator or an increment on a pattern target is an error at the pattern. A nonblocking assignment stays refused in a constant function (§13.4.3)
 
 **What is not done**
 
-- `an assignment pattern as the target` of an assignment, which takes the right-hand side apart into its members (§10.9; Annex A.8.5): the parser reads no statement that opens with a pattern and reports a syntax error there, so nothing of it reaches this layer
+- a `concatenation as a target` written as a member of a pattern target
 
 **Implemented by**
 
@@ -1528,6 +1534,15 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `pattern_in_expression`
 - `reaches_assignment_pattern`
 - `no_pattern_parts`
+- `check_pattern_target`
+- `pattern_target_source`
+- `checked_assignment_source`
+- `unbased_result`
+- `pattern_target_elements`
+- `pattern_target_member`
+- `pattern_elements`
+- `assign_to_pattern`
+- `store_elements`
 
 **Tests**
 
@@ -1542,6 +1557,25 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_differential.rs::verilator_refuses_an_assignment_pattern_for_a_union`
 - `tests/typing_differential.rs::verilator_refuses_an_assignment_pattern_that_nothing_gives_a_type`
 - `tests/typing_differential.rs::iverilog_reads_a_positional_pattern_for_a_packed_union_as_one_for_a_structure`
+- `tests/typing_sv.rs::pattern_targets_deconstruct_their_value_in_a_constant_function`
+- `tests/typing_sv.rs::pattern_targets_take_the_members_of_structs_and_of_packed_values`
+- `tests/typing_sv.rs::packed_pattern_targets_give_their_values_a_context`
+- `tests/typing_sv.rs::nested_pattern_targets_check_names_in_source_order`
+- `tests/typing_sv.rs::pattern_target_errors_locate_the_member_the_pattern_or_the_value`
+- `tests/typing_sv.rs::a_pattern_target_counts_the_elements_of_a_queue_where_it_runs`
+- `tests/typing_sv.rs::a_pattern_target_checks_a_queue_index_computed_from_the_last_element`
+- `tests/typing_sv.rs::a_pattern_target_keeps_the_queue_the_conditional_selects`
+- `tests/typing_sv.rs::a_pattern_target_preserves_selected_queues_inside_arrays`
+- `tests/typing_sv.rs::a_pattern_target_checks_the_evaluated_stream_width`
+- `tests/typing_sv.rs::a_pattern_target_member_takes_as_many_elements_as_it_has`
+- `tests/typing_sv.rs::a_pattern_target_member_keeps_every_bit_of_its_element`
+- `tests/typing_sv.rs::a_pattern_target_member_is_no_method_result`
+- `tests/typing_sv.rs::a_pattern_target_takes_no_real`
+- `tests/typing_sv.rs::a_nonblocking_assignment_to_a_pattern_stays_refused_in_a_constant_function`
+- `tests/typing_differential.rs::typed_pattern_targets_match_verilator_at_runtime`
+- `tests/typing_differential.rs::verilator_parts_from_the_standard_on_a_pattern_target`
+- `tests/typing_differential.rs::verilator_parses_no_pattern_target_of_a_continuous_assignment`
+- `tests/typing_differential.rs::iverilog_reads_no_pattern_target`
 - `tests/typing_differential.rs::keyed_dynamic_patterns_against_the_pinned_references`
 - `tests/typing_differential.rs::defaults_through_variable_size_dimensions_against_the_pinned_references`
 - `tests/typing_differential.rs::packed_struct_array_defaults_are_matched_member_by_member`
@@ -3173,11 +3207,10 @@ so `localparam logic [1:0] Q = 1 ? '{1, 0} : '{0, 1};` is `2'b10` there as
 here, in a default, an instance override and a `defparam`.
 
 A pattern as the target of an assignment, `'{a, b} = c;` (§10.9; Annex
-A.8.5), is not read: this crate's parser reports a syntax error at the
-pattern, as Icarus Verilog 13.0 does (`Syntax in assignment statement
-l-value.`). Verilator 5.054 refuses it without a type (`Assignment pattern
-member not underneath a supported construct: ASSIGN`) and reads it with
-one: `U'{a, b} = c;` gives `a` and `b` the elements of `c`.
+A.8.5), takes its type from the right-hand side, which shall have one of
+its own: `'{a, b} = '{3, 4};` is an error at the value. What the
+references make of a pattern target is under
+[An assignment pattern as the target of an assignment](#an-assignment-pattern-as-the-target-of-an-assignment).
 
 Measured on 2027-01-01 with `iverilog -g2012` and `vvp -n`, and with
 `verilator --binary -Wno-fatal`.
@@ -3803,6 +3836,48 @@ still checks the assignment to the result and the operands of its operators
 without executing the entries (§13.4.3). Both iapyx and Verilator reject
 `if (0) return type(r)'{1, 2};` and `if (0) return 2 + type(r)'{1, 2};`
 for an `int` result and `int r[2]`.
+
+### An assignment pattern as the target of an assignment
+
+IEEE 1800-2017 §10.9 and Annex A.8.5 make an assignment pattern a
+`variable_lvalue` and a `net_lvalue`, alone or after its type (A.6.7.1
+`assignment_pattern_variable_lvalue`, `assignment_pattern_net_lvalue`).
+Measured on 2027-01-01 and 2027-01-02 with Icarus Verilog 13.0
+(`iverilog -g2012`) and Verilator 5.054 (`verilator --binary -Wno-fatal`,
+and `--lint-only` for what it refuses), with `typedef int a_t[2]; int a, b; int c[2] = '{3, 4};`:
+
+| Write | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Why |
+|---|---|---|---|---|
+| `'{a, b} = c;` in a process or a function | syntax error | `Unsupported/Illegal: Assignment pattern member not underneath a supported construct: ASSIGN` | a constant function gives `a` 3 and `b` 4, `10*a+b` is 34, and 43 for `'{b, a}` | §10.9 lets a pattern be one side of an assignment whose other side has a type of its own. Neither reference reads it, so the regression checks the values §10.9 gives |
+| `a_t'{a, b} = c;` and `a_t'{b, a} = c;` | syntax error | prints `3 4`; functions called at run time return 34 and 43 | 34 and 43 | as Verilator 5.054 |
+| `a_t'{a, b} = '{3, 4};` | syntax error | 34 | 34 | the value has no type of its own and is read in the type written (§10.9) |
+| `a = 3; b = 4; a_t'{b, a} = '{a, b};` | syntax error | 33: `b` takes `a`, then `a` takes the `b` just written | 43: the two are swapped | the right-hand side is a value before the assignment writes (§10.4.1), and §10.9 gives the pattern expression on the right the value a variable initialized with it would hold |
+| `a_t'{a, y} = c;` with `byte y` | syntax error | reads it, with the warning `WIDTHEXPAND` at `y` | an error at `y`: it has 8 bits and the element it takes has 32 | §10.9 requires of each member as many bits as the element it takes has |
+| `r_t'{b} = c;` with `typedef real r_t[1]; r_t c = '{513.0}; byte b;` | syntax error | reads it, and the C++ it writes does not compile | an error at `b`: a real is no bit-stream type | §10.9 requires of `b` as many bits as its element has, and a real has no number of bits as a bit stream (§6.24.3) |
+| `pair_t'{x, y} = r;` with `typedef logic [1:0][3:0] pair_t; real r = 3.0;` | syntax error | reads it, with the warning `REALCVT`, and prints 0 and 3 | an error at `r` | §10.9 requires of a right-hand side with a type of its own as many bits as the type of the pattern has |
+| `q_t'{d} = c;` with `typedef int q_t[1][$]; int d[2];` and three elements in `c[0]` | syntax error | `ARRAYSEL is not an unpacked array, but is in an unpacked array context` | an error at `d` where the write runs; two elements are written | a fixed array takes as many elements as it has (§7.6) |
+| `q_t'{q} = c;` with `typedef int q_t[1][$]; int q[$:1];` and three elements in `c[0]` | syntax error | keeps 11 and 22 of 11, 22 and 33, with a warning that the bounded queue overflows | an error at `q` where the write runs; two elements are written | the element has 96 bits and `q` holds 64 of them (§10.9). An ordinary assignment to `q` keeps the two (§7.10.3) |
+| `b_t'{a, b} = q;` with `typedef int b_t[$:1];` and three elements in `int q[$]` | syntax error | gives `a` and `b` 0, with the same warning | an error at `q` on the right where the write runs | §10.9 requires of a right-hand side with a type of its own as many bits as the type of the pattern has |
+| `s_t'{s} = c;` with `typedef bit s_t[1]; string s;` | syntax error | reads it with the warning `WIDTHTRUNC`, and the C++ it writes does not compile | an error at `s` | a string has whole bytes (§6.16), and the element has one bit |
+| `a_t'{a, q.size} = c;` with `int q[$];` | syntax error | reads it, and the C++ it writes does not compile | an error at `q.size` | each member of the pattern is a `variable_lvalue` (A.6.7.1), and `q.size` calls a method (A.8.2) |
+| `a_t'{a, b};` and `'{a, b};` as statements | syntax error | syntax error at `;` | syntax error at `;` | a pattern calls no subroutine, so it is a statement only as the target of a write (A.6.2, A.6.9) |
+| `for (; 0; type(q)'{4, 5}.size()) ;` with `int q[$];` | syntax error | syntax error at the pattern | parsed as a method call | a step takes a `function_subroutine_call` (A.6.8), and a typed pattern is a primary a method is called on (A.8.2, A.8.4) |
+| `{pair_t'{a, b}, d} = c;` with `typedef logic [1:0] pair_t; logic a, b, d; logic [2:0] c = 3'b101;` in a process | syntax error | prints `1 0 1` | parsed; elaboration reports the pattern, as a target, as not elaborated yet | an operand of a concatenation target is a `variable_lvalue` (A.8.5) |
+| `a_t'{a, b} <= c;` | syntax error | prints `3 4` | parsed; a constant function has no nonblocking assignment (§13.4.3), and elaboration reports the target as not elaborated yet | |
+| `assign a_t'{a, b} = c;` and `assign '{a, b} = c;` for nets, `typedef logic [31:0] a_t [2]; wire [31:0] a, b; wire [31:0] c[2];` | syntax error | syntax error at the type, and at `'{` | parsed; elaboration reports the target as not elaborated yet | A.8.5 gives `net_lvalue` the pattern |
+
+On 2027-01-02, Verilator 5.054 at run time and iapyx in a constant
+function agreed on packed targets. For a two-bit target,
+`bits_t'{x, y} = 1 ? '{1'b1, 1'b0} : '{1'b0, 1'b1};` gave `10*x+y` the
+value 10. For two four-bit rows, `rows_t'{x, y} = '1;` gave `16*x+y` the
+value 255. With `s ? '1 : '0` on the right the result was 255 for
+`s = 1` and 0 for `s = 0`. Both literals take the target width (§5.7.1).
+
+The typing layer checks the rules of §10.9 where it types the statements
+of a function body. Elaboration does not lower a pattern target yet: in a
+process and in a continuous assignment it reports the target where it
+stands ([elaboration coverage](elaboration-coverage.md)), so no write is
+dropped and none is read as a concatenation of bits.
 
 ### A pattern for a packed value
 

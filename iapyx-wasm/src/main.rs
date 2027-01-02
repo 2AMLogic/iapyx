@@ -24,7 +24,7 @@ use iapyx::design::{
 };
 use iapyx::elab::{elaborate, SourceFile};
 use iapyx::names;
-use iapyx_preproc::{preprocess_with, Loader, Options};
+use iapyx_preproc::{preprocess_for_elaboration, preprocess_with, Loader, Options};
 use iapyx_syntax::{Language, Parse, SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Vec4};
 
@@ -1310,7 +1310,11 @@ pub fn run_workbench_json(stdin_json: &str) -> Result<String, String> {
         max_output: 16 << 20, // 16 MiB cap in browser WASM
     };
 
-    let preprocessed = preprocess_with(&loader, &root_paths, &options);
+    let preprocessed = if req.stop_after == Stage::Parsing {
+        preprocess_with(&loader, &root_paths, &options)
+    } else {
+        preprocess_for_elaboration(&loader, &root_paths, &options)
+    };
     let preproc_errors = preprocessed.has_errors();
     let macros = preprocessed.macros.clone();
     let preprocessed_text = preprocessed.text;
@@ -2410,6 +2414,21 @@ mod tests {
         assert_eq!(parsed.get("exit_code"), Some(&JsonVal::Num(1.0)));
         assert!(out.contains("\"file\":\"diagnostic_showcase.sv\""), "{out}");
         assert!(out.contains("\"macro_name\":\"BIND_TAP\""), "{out}");
+    }
+
+    #[test]
+    fn resetall_placement_is_reported_once_at_either_stop_stage() {
+        let source = "`default_nettype none\nmodule top;\n`resetall\nassign x = 1; endmodule\n";
+        for stage in ["parsing", "elaboration"] {
+            let req = make_request_json("systemverilog", None, stage, &[], &[("top.sv", source)]);
+            let out = run_workbench_json(&req).expect("workbench runs");
+            assert_eq!(out.matches("`resetall` is not allowed").count(), 1, "{out}");
+            assert_eq!(
+                out.contains("forbids an implicit net"),
+                stage == "elaboration",
+                "{out}"
+            );
+        }
     }
 
     #[test]
