@@ -357,6 +357,63 @@ pub fn typed_sv_diags(scope: &MapScope, text: &str, diagnostics: &mut Diagnostic
     with_scope(scope, diagnostics, |evaluator| evaluator.type_of(&node))
 }
 
+/// Copies between queues with different bounds. Verilator can run these
+/// functions when the enclosing array, if any, has a fixed size.
+pub const QUEUE_BOUNDS: &str = r#"
+    function automatic int copy_rows();
+      int b[2][$];
+      int a[2][$:1];
+      b[0].push_back(1); b[0].push_back(2); b[0].push_back(3);
+      a = b;
+      return a[0].size();
+    endfunction
+    function automatic int extend_rows();
+      int a[2][$:1];
+      int b[2][$];
+      a[0] = '{1, 2};
+      b = a;
+      b[0].push_back(3);
+      return 1000 * b[0].size() + 100 * b[0][0] + 10 * b[0][1] + b[0][2];
+    endfunction
+    function automatic int bounded_input(input int x[2][$:1]);
+      return 100 * x[0].size() + 10 * x[0][0] + x[0][1];
+    endfunction
+    function automatic int pass_rows();
+      int b[2][$];
+      b[0] = '{1, 2, 3};
+      return bounded_input(b);
+    endfunction
+    function automatic int choose_queue(input bit c);
+      int a[$:1] = '{9};
+      int b[$] = '{1, 2, 3};
+      int r[$];
+      int s[$:1];
+      r = c ? a : b;
+      s = c ? a : b;
+      return 10 * r.size() + s.size();
+    endfunction
+    function automatic int choose_rows(input bit c);
+      int a[2][$:1];
+      int b[2][$];
+      int r[2][$];
+      a[0] = '{9};
+      b[0] = '{1, 2, 3};
+      r = c ? a : b;
+      return r[0].size();
+    endfunction"#;
+
+/// `extend_rows` and `pass_rows` give the row length followed by its elements.
+/// `choose_queue` gives the lengths of the unbounded and bounded copies.
+pub const QUEUE_BOUND_RESULTS: [(&str, i128); 7] = [
+    ("copy_rows()", 2),
+    ("extend_rows()", 3123),
+    ("pass_rows()", 212),
+    ("choose_queue(0)", 32),
+    ("choose_queue(1)", 11),
+    ("choose_rows(0)", 3),
+    ("choose_rows(1)", 1),
+];
+
 /// The functions whose bodies call a method that writes a dynamic array or
 /// a queue. `fold` folds what a queue holds into one number, its size
 /// first: 41234 is four elements 1, 2, 3 and 4.
