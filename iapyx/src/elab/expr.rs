@@ -2101,7 +2101,7 @@ fn is_grouping(node: &SyntaxNode) -> bool {
 fn ungrouped(node: &SyntaxNode) -> SyntaxNode {
     let mut node = node.clone();
     while is_grouping(&node) {
-        let Some(inner) = node.children().find(|child| child.kind() != ATTRIBUTE) else {
+        let Some(inner) = node.child_after_attributes() else {
             break;
         };
         node = inner;
