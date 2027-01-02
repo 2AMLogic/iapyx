@@ -555,7 +555,8 @@ the file still parses.
   `f(1)[3:0].x` is a member of a select of a call. `MemberExpr::receiver`,
   `MemberExpr::name`, `MemberExpr::args`, `SelectExpr::receiver` and
   `SelectExpr::select` read them. A call result and a select of that
-  result are values. A write through a returned handle can target a
+  result are values, and a write to one is an error in both languages
+  (A.8.5). A write through a returned handle can target a
   property, as in `make().x[0] = 1`. An attribute instance may stand
   before the argument list of a method (A.8.2), and the chain goes on
   after a `with` clause. A repetition of a sequence, `f(1)[*2]`, is not

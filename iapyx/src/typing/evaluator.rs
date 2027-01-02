@@ -215,7 +215,9 @@ pub(crate) struct Evaluated {
     /// Whether the value was obtained by a final packed bit select.
     pub bit_selected: bool,
     /// Whether a path names a method, as `q.size` does, or a part of what
-    /// one gives: a value that no variable holds, so nothing writes it.
+    /// one gives, or a member or a select follows the value of an
+    /// expression, as in `s.toupper().len[0]`: a value that no variable
+    /// holds, so nothing writes it.
     pub method_result: bool,
     /// How the state of the type reads where the expression stands as an
     /// operand.

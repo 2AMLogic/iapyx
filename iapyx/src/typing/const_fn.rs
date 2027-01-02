@@ -1101,6 +1101,31 @@ impl<'a> Evaluator<'a> {
         true
     }
 
+    /// Stops at a write to the result of a call, which the parser has
+    /// reported.
+    fn refuse_call_result(&mut self, lvalue: &ast::Lvalue) -> Result<(), ()> {
+        if lvalue.writes_call_result() {
+            self.diags.encountered_syntax_error = true;
+            return Err(());
+        }
+        Ok(())
+    }
+
+    /// A bare method call such as `q.size` or `s.toupper().len`, and any
+    /// select or member of a call result, have a type but no storage (IEEE
+    /// 1800-2017 Annex A.8.2, A.8.5).
+    fn update_target_type(&mut self, target: &SyntaxNode) -> DataType {
+        let typed = self.type_with_array_target(target, None);
+        if typed.ty != DataType::Error && typed.method_result {
+            self.diags.error(
+                target.text_range(),
+                format!("`{}` is not a variable", target.text()),
+            );
+            return DataType::Error;
+        }
+        typed.ty
+    }
+
     /// The type of a concatenation that is assigned, in a statement that is
     /// typed and not run: each operand names a variable the function may
     /// assign, of an integral type, and the whole is one unsigned vector of
@@ -1181,7 +1206,8 @@ impl<'a> Evaluator<'a> {
     /// Check a write and its operator in a function body without running it.
     /// Gives the expressions whose calls are still to be checked: those of a
     /// write to a concatenation that were not typed, because an operand is
-    /// not read yet or because a `guarded` statement may not run (see [`Self::concat_target`]).
+    /// not read yet or because a `guarded` statement may not run (see
+    /// [`Self::concat_target`]).
     fn check_update(&mut self, node: &SyntaxNode, guarded: bool) -> Vec<SyntaxNode> {
         use SyntaxKind::*;
         let Some(target) = node
@@ -1254,7 +1280,7 @@ impl<'a> Evaluator<'a> {
                     (TargetType::Unsized { .. }, _, None) => return untyped,
                 }
             }
-            None => self.type_of(&target),
+            None => self.update_target_type(&target),
         };
         if ty == DataType::Error {
             return untyped;
@@ -3084,6 +3110,14 @@ impl Frame<'_> {
                     self.check_expression_type(evaluator, mode, &node, false);
                     continue;
                 }
+                BLOCKING_ASSIGN | INC_DEC_STMT
+                    if node.child_node(LVALUE).is_some_and(|lvalue| {
+                        ast::Lvalue::from_syntax(lvalue).writes_call_result()
+                    }) =>
+                {
+                    self.check_rejected_write(evaluator, &node);
+                    continue;
+                }
                 // Check a pattern or an unpacked concatenation in its
                 // assignment context. Other sources still have their calls
                 // checked below, each in its own context.
@@ -3091,12 +3125,16 @@ impl Frame<'_> {
                     if mode == FrameMode::CheckDeclarations
                         && !has_pattern_or_tagged(&node)
                         && !self.assigns_array_concatenation(&node) => {}
-                // A void member has no storage. Type the destination without
-                // reading the active tag, which depends on execution.
+                // A void member or a method result has no storage. Check
+                // the target without reading a tag or running the method.
                 LVALUE if mode == FrameMode::CheckDeclarations => {
                     if let Some(target) = ast::Lvalue::from_syntax(node.clone()).expr() {
-                        if target.kind() == MEMBER_EXPR || dotted_method(&target).is_some() {
-                            self.read_declarations(evaluator, |inner| inner.type_of(&target));
+                        if matches!(target.kind(), MEMBER_EXPR | SELECT_EXPR)
+                            || dotted_method(&target).is_some()
+                        {
+                            self.read_declarations(evaluator, |inner| {
+                                inner.update_target_type(&target)
+                            });
                             continue;
                         }
                         if let Some(concat) = ast::Concat::cast(target.clone()) {
@@ -3164,6 +3202,27 @@ impl Frame<'_> {
             pending[start..].reverse();
         }
         Ok(())
+    }
+
+    /// Checks the method calls in a write whose target the parser rejected.
+    /// The target gives no type, so a `$` in an index and braces on the
+    /// right-hand side have no context to be typed in, and no expression is
+    /// typed whole. One with a pattern is left alone, as its methods can
+    /// read a member of the pattern. The names in the write and the bodies
+    /// of the functions it calls are checked apart from this.
+    fn check_rejected_write(&self, evaluator: &mut Evaluator<'_>, write: &SyntaxNode) {
+        let target = write
+            .child_node(SyntaxKind::LVALUE)
+            .and_then(|lvalue| ast::Lvalue::from_syntax(lvalue).expr());
+        let value = ast::BlockingAssign::cast(write.clone()).and_then(|assign| assign.value());
+        let indices = target.map(|target| concat_target::index_expressions(&target).plain);
+        for expression in indices.into_iter().flatten().chain(value) {
+            if !has_pattern_or_tagged(&expression)
+                && self.check_method_arguments(evaluator, &expression, false)
+            {
+                self.check_bare_writes(evaluator, &expression);
+            }
+        }
     }
 
     /// A width guard can leave a reversed vector select on either side
@@ -4838,6 +4897,7 @@ impl Frame<'_> {
                 "a timing control on an assignment in a constant function",
             );
         }
+        evaluator.refuse_call_result(&lvalue)?;
         let operator = assignment
             .syntax()
             .children_with_tokens()
@@ -6449,6 +6509,7 @@ impl Frame<'_> {
         kind: SyntaxKind,
         range: TextRange,
     ) -> Ran {
+        evaluator.refuse_call_result(lvalue)?;
         if let Some(concat) = lvalue.expr().and_then(ast::Concat::cast) {
             return self.assign_concat(evaluator, &concat, concat_target::Update::Step(kind));
         }
