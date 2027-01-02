@@ -8,7 +8,7 @@ use iapyx_value::width::expression_sign;
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::design::TimeUnit;
-use crate::typing::constructs::{MISPLACED_NEW, UNTYPED_TAGGED};
+use crate::typing::constructs::MISPLACED_NEW;
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, PackedArrayType, Range, StructType,
     VectorType,
@@ -17,7 +17,7 @@ use crate::typing::declaration::TYPE_AS_VALUE;
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
     checked_width, ArrayTarget, Context, Evaluated, Evaluator, LookupSite, OperandState,
-    PatternOrigin, SharedRead, Unwrapped, ValueProbe, SELF,
+    SharedRead, Unwrapped, ValueProbe, SELF,
 };
 use crate::typing::literal;
 use crate::typing::methods::{
@@ -792,6 +792,9 @@ impl Evaluator<'_> {
         value
     }
 
+    // Keep temporaries for individual expression kinds in their own methods.
+    // Every operator in a recursive parameter initializer keeps this frame
+    // on the stack while a nested call resolves its argument types.
     fn eval_node(
         &mut self,
         node: &SyntaxNode,
@@ -827,13 +830,7 @@ impl Evaluator<'_> {
             }
             Some(ExprKind::Concat(concat)) => self.concat(concat.syntax(), ctx, want),
             Some(ExprKind::Replication(replication)) => self.replication(replication, ctx, want),
-            Some(ExprKind::Call(call)) => match call
-                .callee()
-                .and_then(|callee| self.resolved_type(callee.syntax(), want))
-            {
-                Some(ty) => self.leaf(ty, None, ctx),
-                None => self.call(call, want),
-            },
+            Some(ExprKind::Call(call)) => self.call_in_expression(call, ctx, want),
             Some(ExprKind::Member(member)) => self.member_of_value(member, ctx, want, false),
             Some(ExprKind::Select(select)) => self.select_of_value(select, ctx, want),
             Some(ExprKind::Paren(paren)) => match paren.inner() {
@@ -845,23 +842,11 @@ impl Evaluator<'_> {
             }
             Some(ExprKind::Cast(cast)) => self.cast(cast, want),
             Some(ExprKind::TypedPattern(typed)) => self.typed_pattern(typed, want),
-            // The type of a tagged union expression shall be known from its
-            // context (IEEE 1800-2017 §11.9). One that reaches here with
-            // none stands where nothing gives it: the design breaks the
-            // rule, which is an error and no gap of this crate.
-            Some(ExprKind::Tagged(tagged)) => match self.tagged_type(tagged.syntax()) {
-                Some(target) => {
-                    let evaluated =
-                        self.tagged_value(tagged, Some(&target), want, PatternOrigin::Expression);
-                    self.leaf(evaluated.ty, evaluated.value, ctx)
-                }
-                None => self.error(tagged.syntax().text_range(), UNTYPED_TAGGED),
-            },
+            Some(ExprKind::Tagged(tagged)) => self.tagged_in_expression(tagged, ctx, want),
             Some(ExprKind::Pattern(pattern)) => self.pattern_in_expression(pattern, ctx, want),
-            Some(ExprKind::Type(reference)) if self.in_type_reference => Evaluated {
-                is_type: true,
-                ..Evaluated::new(self.type_reference(reference.syntax()), None)
-            },
+            Some(ExprKind::Type(reference)) if self.in_type_reference => {
+                Evaluated::from_type(self.type_reference(reference.syntax()))
+            }
             Some(ExprKind::Type(reference)) => {
                 self.error(reference.syntax().text_range(), TYPE_AS_VALUE)
             }
@@ -892,6 +877,17 @@ impl Evaluator<'_> {
                 },
             ),
             None => self.unsupported(node.text_range(), "this expression"),
+        }
+    }
+
+    /// A hierarchical call can already have a return type from elaboration.
+    fn call_in_expression(&mut self, call: &ast::Call, ctx: Context, want: bool) -> Evaluated {
+        match call
+            .callee()
+            .and_then(|callee| self.resolved_type(callee.syntax(), want))
+        {
+            Some(ty) => self.leaf(ty, None, ctx),
+            None => self.call(call, want),
         }
     }
 
@@ -1593,10 +1589,7 @@ impl Evaluator<'_> {
                 } else {
                     ty
                 };
-                return Evaluated {
-                    is_type: true,
-                    ..Evaluated::new(ty, None)
-                };
+                return Evaluated::from_type(ty);
             }
             Binding::Type(ty) => {
                 let [member] = &names[bound_names..] else {

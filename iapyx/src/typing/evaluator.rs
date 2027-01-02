@@ -226,6 +226,14 @@ impl Evaluated {
         }
     }
 
+    /// A named type or a type reference used as an operand.
+    pub(super) fn from_type(ty: DataType) -> Self {
+        Self {
+            is_type: true,
+            ..Self::new(ty, None)
+        }
+    }
+
     /// Records the state carried forward from the operands.
     pub(crate) fn computed(mut self, two_state: bool) -> Self {
         self.state = OperandState::Computed(two_state);

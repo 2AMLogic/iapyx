@@ -1987,6 +1987,21 @@ impl Evaluator<'_> {
         ty != DataType::Error
     }
 
+    /// A tagged union expression needs its union type from the surrounding
+    /// expression (IEEE 1800-2017 §11.9).
+    pub(super) fn tagged_in_expression(
+        &mut self,
+        tagged: &ast::TaggedExpr,
+        ctx: Context,
+        want: bool,
+    ) -> Evaluated {
+        let Some(target) = self.tagged_type(tagged.syntax()) else {
+            return self.error(tagged.syntax().text_range(), UNTYPED_TAGGED);
+        };
+        let evaluated = self.tagged_value(tagged, Some(&target), want, PatternOrigin::Expression);
+        self.leaf(evaluated.ty, evaluated.value, ctx)
+    }
+
     /// A tagged union expression, `tagged Member value`, in the tagged union
     /// its context gives it (IEEE 1800-2017 §7.3.2, §11.9). Keep the active
     /// member as a typed value unless the union has a packed representation.
