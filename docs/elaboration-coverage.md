@@ -1145,6 +1145,10 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_reversed_unpacked_slice_is_allowed_only_in_an_untaken_branch`
 - `tests/elaboration_differential/a_reversed_unpacked_slice.rs::a_reversed_unpacked_slice_in_an_untaken_branch_agrees_with_icarus`
 - `tests/elaboration_differential.rs::assignment_types_agree_with_the_references`
+- `tests/elaboration_differential/constant_bounds_of_a_target.rs::a_variable_bound_or_width_of_a_target_is_refused_at_the_variable`
+- `tests/elaboration_differential/constant_bounds_of_a_target.rs::a_constant_bound_and_a_variable_position_of_a_target_are_read`
+- `tests/elaboration_differential/constant_bounds_of_a_target.rs::a_bound_of_a_target_past_the_depth_limit_is_read_as_a_constant`
+- `tests/elaboration_differential/constant_bounds_of_a_target.rs::a_variable_bound_of_a_target_in_an_untaken_branch_is_refused_where_icarus_reads_it`
 - `tests/elaboration_differential/typed_process_expressions.rs::empty_braces_are_no_destination`
 - `tests/elaboration.rs::a_value_of_a_process_is_typed_and_typed_again_once_its_hierarchical_name_resolves`
 

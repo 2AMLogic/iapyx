@@ -18,7 +18,7 @@ use iapyx_syntax::{SyntaxNode, TextRange};
 
 use super::clocking::Binding;
 use super::decl::ConstantSite;
-use super::expr::SelectOperand;
+use super::expr::{Read, SelectOperand};
 use super::pattern_target::PatternAssignment;
 use super::stmt::{
     foreach_dimensions, foreach_no_dimension, foreach_past_dimensions, EventOperand,
@@ -389,11 +389,20 @@ pub(super) enum Check {
     TargetOperand(ExprId),
     /// An expression a rule of the language reads as a value, typed again
     /// once the hierarchical names inside it resolve: what it takes to type
-    /// it, the type it is the source of an assignment to, if any, and the
-    /// code its errors are reported under.
+    /// it, the type it is the source of an assignment to, if any, whether it
+    /// is read as the constant bound of a select (§11.5.1), and the code its
+    /// errors are reported under.
     Value {
         retype: Retype,
         target: Option<DataType>,
+        constant: bool,
+        code: Code,
+    },
+    /// What a constant read finds in the bodies of the functions it calls,
+    /// reported where lowering said nothing of the same place.
+    Callees {
+        value: Loc,
+        found: Vec<Diagnostic>,
         code: Code,
     },
     /// Check a select's type and any constant requirement after its
@@ -2441,17 +2450,18 @@ impl Elaborator<'_> {
             Check::Value {
                 retype,
                 target,
+                constant,
                 code,
             } => {
                 let loc = self.loc(&retype.value);
-                self.retyped_by(
-                    retype,
-                    loc,
-                    met,
-                    |evaluator, value| evaluator.type_in_target(value, target.as_ref()),
-                    code,
-                );
+                let read = if constant {
+                    Read::Constant
+                } else {
+                    target.as_ref().map_or(Read::Alone, Read::In)
+                };
+                self.retyped_by(retype, loc, met, &read, code);
             }
+            Check::Callees { value, found, code } => self.report_callees(value, found, code),
             Check::ReplicationCount {
                 replication,
                 needs_runtime,
@@ -2594,23 +2604,17 @@ impl Elaborator<'_> {
     /// The type of a value, read with what each hierarchical name inside it
     /// turned out to hold. A name that leads nowhere leaves it unknown.
     fn retyped(&mut self, retype: Retype, loc: Loc, met: &[Reference]) -> Option<DataType> {
-        self.retyped_by(
-            retype,
-            loc,
-            met,
-            |evaluator, value| evaluator.type_of(value),
-            Code::Assignment,
-        )
+        self.retyped_by(retype, loc, met, &Read::Alone, Code::Assignment)
     }
 
-    /// [`Self::retyped`] reading the value through `read`, in the type of a
-    /// target or on its own, and reporting what it finds under `code`.
+    /// [`Self::retyped`] reading the value as `read` says, and reporting what
+    /// it finds under `code`.
     fn retyped_by(
         &mut self,
         retype: Retype,
         loc: Loc,
         met: &[Reference],
-        read: impl FnOnce(&mut Evaluator<'_>, &SyntaxNode) -> DataType,
+        read: &Read<'_>,
         code: Code,
     ) -> Option<DataType> {
         let Retype {
@@ -2638,7 +2642,7 @@ impl Elaborator<'_> {
                 site,
                 lowered,
                 |evaluator| {
-                    let ty = read(evaluator, value);
+                    let ty = read.of(evaluator, value);
                     depth_limited = evaluator.depth_limited();
                     ty
                 },
@@ -2648,12 +2652,19 @@ impl Elaborator<'_> {
             Ok(ty) => return (ty != DataType::Error).then_some(ty),
             Err(found) => found,
         };
+        let constant = matches!(read, Read::Constant);
         if !(depth_limited && by_operand) {
             self.report_resolved(loc, &found, code);
+            if constant {
+                self.report_callees(loc, found, code);
+            }
             return None;
         }
-        let (in_operands, aggregates) = self.type_operands(ctx, value, loc, lowered, false);
+        let (in_operands, aggregates) = self.type_operands(ctx, value, loc, lowered, read);
         self.report_resolved(loc, &in_operands, code);
+        if constant {
+            self.report_callees(loc, in_operands, code);
+        }
         for aggregate in aggregates {
             if !self.reported_around_or_in(aggregate.loc) {
                 self.report(aggregate);
@@ -2701,7 +2712,7 @@ impl Elaborator<'_> {
     /// Whether an error was reported at a place that holds `at`, or at one
     /// `at` holds: what the layer found of an operand says nothing new
     /// beside the error lowering reported in it.
-    fn reported_around_or_in(&self, at: Option<Loc>) -> bool {
+    pub(super) fn reported_around_or_in(&self, at: Option<Loc>) -> bool {
         self.reported_around(at) || at.is_some_and(|at| self.reported_in(at))
     }
 

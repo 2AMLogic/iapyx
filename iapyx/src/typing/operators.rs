@@ -977,6 +977,12 @@ impl Evaluator<'_> {
             .and_then(Value::truth)
     }
 
+    /// Whether the constant `condition` of a `?:` holds; `None` where it is
+    /// unknown or cannot be read. Nothing is reported.
+    pub(crate) fn condition_truth(&self, condition: &SyntaxNode) -> Option<bool> {
+        self.skipped_predicate_truth(&SyntaxElement::Node(condition.clone()))
+    }
+
     // ---- conditional (IEEE 1364-2005 §5.1.8; IEEE 1800-2017 §11.4.11) ----
 
     /// The result operands of `?:` and `min:typ:max` inherit any unpacked

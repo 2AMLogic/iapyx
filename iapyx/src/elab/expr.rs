@@ -26,16 +26,53 @@ use crate::typing::system::{
 };
 use crate::typing::{
     indexed_width_error, operands as written_operands, replication_count_error, zero_count_select,
-    Evaluator, Index, WrittenCast, EMPTY_BRACES, NO_POSITIVE_OPERAND, UNREAD_AGGREGATE_CAST,
+    Evaluator, Index, OperandUse, WrittenCast, EMPTY_BRACES, NO_POSITIVE_OPERAND,
+    UNREAD_AGGREGATE_CAST,
 };
+
+/// An operand of a chain of operators, read on its own.
+struct Operand {
+    node: SyntaxNode,
+    /// An operator takes its value, which is then no unpacked aggregate.
+    numeric: bool,
+    before_target: bool,
+    /// The innermost [`Guard`] it stands behind, by index.
+    guard: Option<usize>,
+}
+
+/// What decides whether an operand of a constant is evaluated (IEEE
+/// 1800-2017 §11.3.5), inside the guard `outer`.
+struct Guard {
+    outer: Option<usize>,
+    /// The condition of a `?:`, and whether the operand is in the arm a true
+    /// one takes. `None` for the right-hand side of a logical operator.
+    arm: Option<(SyntaxNode, bool)>,
+}
 
 /// How an expression is read as the source of an assignment (IEEE 1800
 /// §10.8, §10.10): on its own, in the type of a target, or as a value whose
-/// target has yet to resolve.
-enum Read<'a> {
+/// target has yet to resolve. A bound or a width of a select is no such
+/// source: it is read for its value, as a constant (§11.5.1).
+pub(super) enum Read<'a> {
     Alone,
+    Constant,
     BeforeTarget,
     In(&'a DataType),
+}
+
+impl Read<'_> {
+    /// The type of `value` read so. No one asks a bound for its type.
+    pub(super) fn of(&self, evaluator: &mut Evaluator<'_>, value: &SyntaxNode) -> DataType {
+        match self {
+            Self::BeforeTarget => evaluator.type_before_target(value),
+            Self::In(target) => evaluator.type_in_target(value, Some(target)),
+            Self::Alone => evaluator.type_in_target(value, None),
+            Self::Constant => {
+                evaluator.check_constant_bound(value);
+                DataType::Error
+            }
+        }
+    }
 }
 
 /// The assignment rules to apply now or once a hierarchical name resolves.
@@ -997,8 +1034,12 @@ impl Elaborator<'_> {
                         }
                         if destination {
                             // The bounds of a destination are no operand of
-                            // a value a rule reads, so each is typed here.
-                            self.check_value(ctx, &bound, expr, None, Code::Range);
+                            // a value a rule reads, so each is read here.
+                            if range || kind == SelectOperand::Width {
+                                self.check_constant_bound(ctx, &bound, expr);
+                            } else {
+                                self.check_value(ctx, &bound, expr, None, Code::Range);
+                            }
                         }
                         expr
                     }
@@ -1921,6 +1962,7 @@ impl Elaborator<'_> {
     ) -> (Result<DataType, Vec<Diagnostic>>, Option<Retype>) {
         let loc = self.loc(value);
         let lowered = self.lowered();
+        let constant = matches!(read, Read::Constant);
         let mut depth_limited = false;
         let queried = self.with_expression_site(ctx, loc, |site| {
             plan::query_expression_resolved(
@@ -1929,11 +1971,7 @@ impl Elaborator<'_> {
                 site,
                 lowered,
                 |evaluator| {
-                    let ty = match read {
-                        Read::BeforeTarget => evaluator.type_before_target(value),
-                        Read::In(target) => evaluator.type_in_target(value, Some(target)),
-                        Read::Alone => evaluator.type_in_target(value, None),
-                    };
+                    let ty = read.of(evaluator, value);
                     depth_limited = evaluator.depth_limited();
                     ty
                 },
@@ -1945,9 +1983,11 @@ impl Elaborator<'_> {
             if !self.reported_by_lowering_in(loc) {
                 retype = self.retype_assignment(ctx, expr, value, by_operand);
             }
-            let (found, aggregates) =
-                self.type_operands(ctx, value, loc, lowered, matches!(read, Read::BeforeTarget));
+            let (found, aggregates) = self.type_operands(ctx, value, loc, lowered, &read);
             self.report_in_value(loc, &found, code);
+            if constant {
+                self.check_callees_later(ctx, loc, &found, code);
+            }
             for aggregate in aggregates {
                 self.report(aggregate);
             }
@@ -1956,6 +1996,9 @@ impl Elaborator<'_> {
             // operands alongside them.
             if !self.reported_by_lowering_in(loc) {
                 self.report_in_value(loc, found, code);
+                if constant {
+                    self.check_callees_later(ctx, loc, found, code);
+                }
                 // A fallback type, such as a function's return type, says
                 // nothing about operands the query could not reach.
                 if !depth_limited {
@@ -1984,26 +2027,46 @@ impl Elaborator<'_> {
         target: Option<&DataType>,
         code: Code,
     ) {
+        let read = target.map_or(Read::Alone, Read::In);
+        self.check_read(ctx, node, lowered, read, code);
+    }
+
+    /// Reads a bound of a part-select of a destination, or the width of an
+    /// indexed one, as the constant expression it shall be (IEEE 1800-2017
+    /// §11.5.1), and reports what the typing layer finds in it, as that
+    /// layer reads the same select in a value: a variable is an error where
+    /// its value is read, inside a call too, and `$bits` of one is not.
+    fn check_constant_bound(&mut self, ctx: Ctx, node: &SyntaxNode, lowered: ExprId) {
+        self.check_read(ctx, node, lowered, Read::Constant, Code::Range);
+    }
+
+    fn check_read(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        lowered: ExprId,
+        read: Read<'_>,
+        code: Code,
+    ) {
         if matches!(self.design().expr(lowered).kind, ExprKind::Unsupported)
             && !self.is_reference(lowered)
         {
             return;
         }
-        let (_, retype) = self.type_value(
-            ctx,
-            node,
-            lowered,
-            target.map_or(Read::Alone, Read::In),
-            true,
-            code,
-        );
+        let constant = matches!(read, Read::Constant);
+        let target = match read {
+            Read::In(target) => Some(target.clone()),
+            _ => None,
+        };
+        let (_, retype) = self.type_value(ctx, node, lowered, read, true, code);
         let retype = retype.or_else(|| self.retype_later(ctx, lowered, node));
         if let Some(retype) = retype {
             self.check_later(
                 ctx,
                 Check::Value {
                     retype,
-                    target: target.cloned(),
+                    target,
+                    constant,
                     code,
                 },
             );
@@ -2090,6 +2153,37 @@ impl Elaborator<'_> {
         }
     }
 
+    /// Holds what [`Self::report_callees`] reports until every body is
+    /// lowered.
+    fn check_callees_later(&mut self, ctx: Ctx, value: Loc, found: &[Diagnostic], code: Code) {
+        let outside =
+            |diagnostic: &&Diagnostic| diagnostic.loc.is_some_and(|at| !value.contains(at));
+        let found: Vec<_> = found.iter().filter(outside).cloned().collect();
+        if !found.is_empty() {
+            self.check_later(ctx, Check::Callees { value, found, code });
+        }
+    }
+
+    /// Reports, under `code`, what the constant read of `value` found in the
+    /// bodies of the functions it calls. A body can be legal for a call at
+    /// run time and still be no constant function (IEEE 1800-2017 §13.4.3),
+    /// and only such a read says so. What lowering reported at the same
+    /// place of a body stands, so every body is lowered before this. The
+    /// depth limit alone rejects nothing.
+    pub(super) fn report_callees(&mut self, value: Loc, found: Vec<Diagnostic>, code: Code) {
+        for diagnostic in found {
+            let Some(at) = diagnostic.loc.filter(|at| !value.contains(*at)) else {
+                continue;
+            };
+            if diagnostic.code != Code::Unsupported
+                && !Evaluator::is_depth_error(&diagnostic.message)
+                && !self.reported_around_or_in(Some(at))
+            {
+                self.error(code, at, diagnostic.message);
+            }
+        }
+    }
+
     /// Whether an error at `at` says `message` under any code, among what
     /// is reported or what is held back with the subroutine being lowered.
     /// What is held for another subroutine may never be reported.
@@ -2108,24 +2202,44 @@ impl Elaborator<'_> {
     /// frame per operator. Gives what the evaluator finds in them, and the
     /// errors of the unpacked aggregates among them: one is no operand of an
     /// operator other than an equality (§11.2.2). The resolved names of
-    /// `lowered` are in the order of the source. With `before_target`, the
-    /// target has yet to resolve, and the empty braces it reaches through
-    /// the results of `?:` are left to the check that waits (§10.8).
+    /// `lowered` are in the order of the source. Before its target resolves,
+    /// the empty braces that target reaches through the results of `?:` are
+    /// left to the check that waits (§10.8). The operands of a constant are
+    /// read as constant, as far as the evaluator reads them so within its
+    /// limit ([`OperandUse`]).
     pub(super) fn type_operands(
         &self,
         ctx: Ctx,
         value: &SyntaxNode,
         loc: Loc,
         lowered: plan::Lowered<'_>,
-        before_target: bool,
+        read: &Read<'_>,
     ) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
+        let constant = matches!(read, Read::Constant);
         let mut operands = Vec::new();
-        let mut pending = vec![(value.clone(), false, before_target)];
-        while let Some((node, numeric, before_target)) = pending.pop() {
-            if !is_grouping(&node) && !is_operation(&node) {
-                operands.push((node, numeric, before_target));
+        let mut guards: Vec<Guard> = Vec::new();
+        let mut pending = vec![Operand {
+            node: value.clone(),
+            numeric: false,
+            before_target: matches!(read, Read::BeforeTarget),
+            guard: None,
+        }];
+        while let Some(operand) = pending.pop() {
+            if !is_grouping(&operand.node) && !is_operation(&operand.node) {
+                operands.push(operand);
                 continue;
             }
+            let Operand {
+                node,
+                numeric,
+                before_target,
+                guard,
+            } = operand;
+            let logical = node.kind() == BINARY_EXPR
+                && matches!(
+                    ast::BinaryExpr::from_syntax(node.clone()).op(),
+                    Some("&&" | "||" | "->")
+                );
             let numeric_operands = match node.kind() {
                 UNARY_EXPR => Some(true),
                 BINARY_EXPR => Some(!matches!(
@@ -2135,6 +2249,7 @@ impl Elaborator<'_> {
                 _ => None,
             };
             let from = pending.len();
+            let mut condition_node = None;
             // A string literal is a token. It has no type to check here, and
             // it still holds its place among the operands.
             for (position, child) in written_operands(&node).into_iter().enumerate() {
@@ -2144,11 +2259,25 @@ impl Elaborator<'_> {
                 // The condition of `?:` is numeric, and its two values are
                 // what the whole expression is. They alone take its target.
                 let condition = node.kind() == CONDITIONAL_EXPR && position == 0;
-                pending.push((
-                    child,
-                    numeric_operands.unwrap_or(condition || numeric),
-                    before_target && numeric_operands.is_none() && !condition,
-                ));
+                if condition {
+                    condition_node = Some(child.clone());
+                }
+                let arm = condition_node
+                    .clone()
+                    .filter(|_| !condition)
+                    .map(|condition| (condition, position == 1));
+                let guard = if constant && (arm.is_some() || logical && position > 0) {
+                    guards.push(Guard { outer: guard, arm });
+                    Some(guards.len() - 1)
+                } else {
+                    guard
+                };
+                pending.push(Operand {
+                    node: child,
+                    numeric: numeric_operands.unwrap_or(condition || numeric),
+                    before_target: before_target && numeric_operands.is_none() && !condition,
+                    guard,
+                });
             }
             // Diagnostics come in the order of the source.
             pending[from..].reverse();
@@ -2166,11 +2295,31 @@ impl Elaborator<'_> {
                     let hierarchical = evaluator.hierarchical;
                     let before =
                         |at| hierarchical.partition_point(|(name, _)| name.text_range().start < at);
-                    for (node, _, before_target) in &operands {
+                    // An outer guard comes before those inside it.
+                    let mut uses: Vec<OperandUse> = Vec::with_capacity(guards.len());
+                    for Guard { outer, arm } in &guards {
+                        let outer = outer.map_or(OperandUse::Evaluated, |outer| uses[outer]);
+                        uses.push(match arm {
+                            _ if outer == OperandUse::Untaken => outer,
+                            None => OperandUse::Skipped,
+                            Some((condition, then)) => match evaluator.condition_truth(condition) {
+                                Some(truth) if truth == *then => outer,
+                                Some(_) => OperandUse::Untaken,
+                                None => OperandUse::Skipped,
+                            },
+                        });
+                    }
+                    for operand in &operands {
+                        let node = &operand.node;
                         let range = node.text_range();
                         evaluator.hierarchical =
                             &hierarchical[before(range.start)..before(range.end)];
-                        types.push(if *before_target {
+                        types.push(if constant {
+                            let used = operand
+                                .guard
+                                .map_or(OperandUse::Evaluated, |guard| uses[guard]);
+                            evaluator.check_constant_operand(node, used)
+                        } else if operand.before_target {
                             evaluator.type_before_target(node)
                         } else {
                             evaluator.type_of(node)
@@ -2182,8 +2331,8 @@ impl Elaborator<'_> {
         let aggregates = operands
             .iter()
             .zip(types)
-            .filter(|((_, numeric, _), ty)| *numeric && ty.is_aggregate())
-            .map(|((node, ..), ty)| {
+            .filter(|(operand, ty)| operand.numeric && ty.is_aggregate())
+            .map(|(Operand { node, .. }, ty)| {
                 Diagnostic::error(
                     Code::Assignment,
                     self.loc(node),

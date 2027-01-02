@@ -187,6 +187,101 @@ fn an_error_in_the_source_is_rejected_at_its_file_line_and_column() {
     assert_eq!(run.stdout, "");
 }
 
+/// The bounds of a part-select and the width of an indexed one are constant
+/// in an assignment target too (IEEE 1800-2017 §11.5.1): the run is
+/// rejected with one error at the variable, marked `@` here. These were
+/// accepted (#1569). An index and an indexed base may vary.
+#[test]
+fn a_variable_bound_of_an_assignment_target_is_rejected_at_the_variable() {
+    let sources = Sources::new("target-bounds");
+    for statement in [
+        "v[@d:0] = 1;",
+        "v[7:@d] = 1;",
+        "v[$clog2(@d):0] = 1;",
+        "v[$size(q, @d):0] = 1;",
+        "v[d +: $size(q, @d)] = 1;",
+        "v[d -: @d] = 1;",
+        "v[@d:0] <= 1;",
+        "{v[@d:0], v[1]} = 1;",
+        "v[d] = 1;",
+        "v[d +: 2] = 1;",
+        "v[d -: 2] = 1;",
+        "v[3:0] = 1;",
+    ] {
+        let line = format!("  initial {statement}");
+        let source = format!(
+            "module top;\n  int q[3][4]; int d; logic [7:0] v;\n{}\nendmodule\n",
+            line.replace('@', "")
+        );
+        sources.write("top.sv", &source);
+        let run = sources.iapyx(&["top.sv"]);
+        let Some(column) = line.find('@').map(|at| at + 1) else {
+            assert_eq!(
+                (run.status, run.stderr.as_str()),
+                (ACCEPTED, ""),
+                "{statement}"
+            );
+            continue;
+        };
+        assert_eq!(run.status, REJECTED, "{statement}: {}", run.stderr);
+        let start = format!("top.sv:3:{column}: error: `d` is a variable: a constant expression");
+        assert!(
+            run.lines().len() == 1 && run.stderr.starts_with(&start),
+            "{statement}: {}",
+            run.stderr
+        );
+    }
+}
+
+/// What makes a bound of a target no constant can stand in a function it
+/// calls, or past the depth the evaluator reads whole: one error at the
+/// variable either way, marked `@` here. A call for an indexed base runs,
+/// and may read it.
+#[test]
+fn a_variable_a_bound_of_a_target_reaches_is_rejected_where_it_is_read() {
+    let sources = Sources::new("target-bound-reach");
+    let chain = "+0".repeat(200);
+    for (body, statement) in [
+        ("x + @d", "v[f(0):0] = 1;".to_owned()),
+        ("x + @d", "v[2 +: f(0)] = 1;".to_owned()),
+        ("x + @d", "v[3 -: f(0)] = 1;".to_owned()),
+        ("x + @d", format!("v[f(0){chain}:0] = 1;")),
+        ("x + d", "v[f(0) +: 2] = 1;".to_owned()),
+        ("x + 2", "v[f(0):0] = 1;".to_owned()),
+        ("x", format!("v[@d{chain}:0] = 1;")),
+        ("x", format!("v[2 +: @d{chain}] = 1;")),
+        ("x", format!("v[2{chain}:0] = 1;")),
+        ("x", format!("v[$bits(d)-30{chain}:0] = 1;")),
+        ("x", format!("v[d{chain} +: 2] = 1;")),
+    ] {
+        let marked = format!(
+            "module top;\n  int d; logic [7:0] v;\n  \
+             function automatic int f(input int x); f = {body}; endfunction\n  \
+             initial {statement}\nendmodule\n"
+        );
+        sources.write("top.sv", &marked.replace('@', ""));
+        let run = sources.iapyx(&["top.sv"]);
+        let Some(at) = marked.find('@') else {
+            assert_eq!(
+                (run.status, run.stderr.as_str()),
+                (ACCEPTED, ""),
+                "{marked}"
+            );
+            continue;
+        };
+        let line = marked[..at].matches('\n').count() + 1;
+        let column = at - marked[..at].rfind('\n').expect("a line before");
+        assert_eq!(run.status, REJECTED, "{marked}{}", run.stderr);
+        let start =
+            format!("top.sv:{line}:{column}: error: `d` is a variable: a constant expression");
+        assert!(
+            run.lines().len() == 1 && run.stderr.starts_with(&start),
+            "{marked}{}",
+            run.stderr
+        );
+    }
+}
+
 /// Empty braces that no unpacked array takes are an error of the design
 /// (IEEE 1800-2017 §10.10, §11.4.12; Annex A.8.1, footnote 35): each
 /// program parses, and the run is rejected with one error at the braces,

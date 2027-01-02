@@ -373,6 +373,20 @@ pub(super) type ArrayIterate<'a> = &'a dyn Fn(
     bool,
 ) -> Evaluated;
 
+/// What a constant expression makes of one of its operands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OperandUse {
+    /// Its value is read.
+    Evaluated,
+    /// It need not run, and its reads shall be constant all the same: the
+    /// right-hand side of a logical operator (IEEE 1800-2017 §11.4.7), and an
+    /// arm of a `?:` whose condition does not decide which one is read.
+    Skipped,
+    /// The arm a known condition leaves. It is typed, and the functions it
+    /// calls are checked (§11.4.11).
+    Untaken,
+}
+
 /// Value-dependent operands discovered while typing a skipped expression.
 #[derive(Default)]
 pub(super) struct SkippedReads {
@@ -958,6 +972,45 @@ impl<'a> Evaluator<'a> {
             _ => None,
         };
         self.type_with_array_target(expr, array).ty
+    }
+
+    /// Reads `expr` as a bound of a part-select, or as the width of an
+    /// indexed one, which is a constant expression wherever the select is
+    /// written (IEEE 1800-2017 §11.5.1), and reports what is wrong with it
+    /// as the select of a value does.
+    pub(crate) fn check_constant_bound(&mut self, expr: &SyntaxNode) {
+        let met = self.diags.undetermined_met();
+        self.query(|this| this.range_bound(expr));
+        if self.diags.undetermined_met() != met {
+            self.check_parameter_reads(expr, None, true);
+        }
+    }
+
+    /// Reads `operand`, one of the operands of a constant expression that
+    /// nests past the depth limit, as `used` says, and gives its type.
+    pub(crate) fn check_constant_operand(
+        &mut self,
+        operand: &SyntaxNode,
+        used: OperandUse,
+    ) -> DataType {
+        let met = self.diags.undetermined_met();
+        let element = SyntaxElement::Node(operand.clone());
+        let read = self.query(|this| match used {
+            OperandUse::Evaluated => this.eval(operand, SELF, true),
+            OperandUse::Skipped => this.skipped_logical_operand(&element),
+            OperandUse::Untaken => {
+                let typed = this.eval(operand, SELF, false);
+                if typed.ty != DataType::Error && !this.check_untaken_expression(&element) {
+                    return Self::poison();
+                }
+                typed
+            }
+        });
+        if self.diags.undetermined_met() != met {
+            self.check_parameter_reads(operand, None, true);
+            return DataType::Error;
+        }
+        read.ty
     }
 
     /// Keep the expression's other properties for checks on assignment targets.
