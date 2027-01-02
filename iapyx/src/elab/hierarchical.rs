@@ -120,6 +120,35 @@ struct Segment {
     loc: Loc,
 }
 
+/// Where to look for the first name of a value path (IEEE 1800 §23.8).
+/// A local child decides the path. For an upward match, try the whole
+/// path before accepting it, including the final object or subroutine.
+#[derive(Clone, Copy)]
+pub(super) enum PathStart<S> {
+    Local(S),
+    Module(S),
+    Enclosing(S),
+    Root,
+}
+
+/// Planning and lowering have different scope tables, but search them in
+/// the same order. The instance's own name is a child of its parent scope.
+pub(super) fn path_starts<S: Copy>(
+    scope: S,
+    from_root: bool,
+    lexical_parent: impl Fn(S) -> Option<S>,
+    instance_parent: impl Fn(S) -> Option<S>,
+) -> impl Iterator<Item = PathStart<S>> {
+    use PathStart::*;
+    let first = if from_root { Root } else { Local(scope) };
+    std::iter::successors(Some(first), move |&start| match start {
+        Local(id) => Some(lexical_parent(id).map_or(Module(id), Local)),
+        Module(id) => Some(instance_parent(id).map_or(Root, Enclosing)),
+        Enclosing(id) => Some(lexical_parent(id).map_or(Module(id), Enclosing)),
+        Root => None,
+    })
+}
+
 /// What a hierarchical name is lowered as.
 #[derive(Clone)]
 enum StandsFor {
@@ -1808,61 +1837,49 @@ impl Elaborator<'_> {
         let mut fault = None;
         // An object of an enclosing instance the first name is that of.
         let mut object = None;
-        // A path from a candidate for the first name: whether it ends the
-        // search, or its fault is kept and the search goes on.
-        let mut attempt = |candidate: Result<Node, Miss>| match candidate
-            .and_then(|node| self.descend(tree, node, rest))
-        {
-            Err(Miss::Fault(found)) => {
-                fault.get_or_insert(found);
-                None
-            }
-            decided => Some(decided),
-        };
-        if !reference.root {
-            let mut instance = design.scope(reference.ctx.scope).instance;
-            for scope in self.scopes_around(reference.ctx.scope) {
-                if let Some(child) = self.child(tree, scope, first) {
-                    return child.and_then(|node| self.descend(tree, node, rest));
-                }
-                if self.declares_unread(tree, scope, &first.name) {
-                    return Err(Miss::Unread);
-                }
-            }
-            loop {
-                if self.is_module_name(instance, first) {
-                    if let Some(decided) = attempt(Ok(Node::Instance(instance))) {
-                        return decided;
+        let starts = path_starts(
+            reference.ctx.scope,
+            reference.root,
+            |id| design.scope(id).parent,
+            |id| design.instance(design.scope(id).instance).parent_scope,
+        );
+        for start in starts {
+            let candidate = match start {
+                PathStart::Local(scope) | PathStart::Enclosing(scope) => {
+                    if matches!(start, PathStart::Enclosing(_)) {
+                        object = object.or_else(|| design.lookup(scope, &first.name));
                     }
-                }
-                let found = design.instance(instance);
-                let (Some(parent), Some(around)) = (found.parent, found.parent_scope) else {
-                    break;
-                };
-                for scope in self.scopes_around(around) {
-                    object = object.or_else(|| design.lookup(scope, &first.name));
-                    match self.child(tree, scope, first) {
-                        Some(child) => {
-                            if let Some(decided) = attempt(child) {
-                                return decided;
-                            }
-                        }
-                        None if self.declares_unread(tree, scope, &first.name) => {
+                    let Some(child) = self.child(tree, scope, first) else {
+                        if self.declares_unread(tree, scope, &first.name) {
                             return Err(Miss::Unread);
                         }
-                        None => {}
-                    }
+                        continue;
+                    };
+                    child
                 }
-                instance = parent;
-            }
-        }
-        if let Some(&root) = tree
-            .roots
-            .get(identifier_key(&first.name))
-            .filter(|_| first.indices.is_empty())
-        {
-            if let Some(decided) = attempt(Ok(Node::Instance(root))) {
-                return decided;
+                PathStart::Module(scope) => {
+                    let instance = design.scope(scope).instance;
+                    if !self.is_module_name(instance, first) {
+                        continue;
+                    }
+                    Ok(Node::Instance(instance))
+                }
+                PathStart::Root => {
+                    let Some(&root) = tree
+                        .roots
+                        .get(identifier_key(&first.name))
+                        .filter(|_| first.indices.is_empty())
+                    else {
+                        continue;
+                    };
+                    Ok(Node::Instance(root))
+                }
+            };
+            match candidate.and_then(|node| self.descend(tree, node, rest)) {
+                Err(Miss::Fault(found)) if !matches!(start, PathStart::Local(_)) => {
+                    fault.get_or_insert(found);
+                }
+                decided => return decided,
             }
         }
         if let Some(fault) = fault {

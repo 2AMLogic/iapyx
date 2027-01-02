@@ -7,7 +7,7 @@
 pub(super) mod const_fn;
 mod implicit;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use iapyx_syntax::ast::{self, AstNode, GenerateKind, Item};
 use iapyx_syntax::syntax_kind::SyntaxKind::*;
@@ -319,6 +319,7 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
         defparams: Vec::new(),
         defparam_values: BTreeMap::new(),
         defparam_sites: BTreeMap::new(),
+        defparam_statements: Vec::new(),
         active_defparams: Vec::new(),
         collect_level: None,
         pending_defparam: None,
@@ -329,7 +330,7 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
         ran: HashSet::new(),
         reads: Vec::new(),
         string_counts: BTreeSet::new(),
-        awaited_counts: Vec::new(),
+        awaited_counts: VecDeque::new(),
     };
     builder.pass(design, roots);
     if !builder.defparams.is_empty() {
@@ -342,9 +343,6 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
         builder.applying = true;
         let mut rounds = 0usize;
         loop {
-            builder.diagnostics.clear();
-            builder.ran.clear();
-            builder.applied.clear();
             builder.pass(design, roots);
             let recursive = builder.recursive_defparams();
             let again = builder.resolve_defparams(design);
@@ -847,6 +845,9 @@ struct Builder {
     defparam_values: BTreeMap<Vec<ScopeSegment>, BTreeMap<String, DefparamValue>>,
     /// Stable assignment indices, including for scopes that leave and return.
     defparam_sites: BTreeMap<(Vec<ScopeSegment>, Loc), CollectedDefparams>,
+    /// Statements in traversal order, waiting for the implicit nets that
+    /// their target indices may read.
+    defparam_statements: Vec<(ScopeId, ast::Defparam)>,
     /// The current hierarchy's traversal order determines override precedence.
     active_defparams: Vec<usize>,
     /// After the initial walk, collect new statements only at a settled level.
@@ -874,7 +875,7 @@ struct Builder {
     string_counts: BTreeSet<(Vec<ScopeSegment>, Loc)>,
     /// The replications of this pass whose repeated value holds a
     /// hierarchical name, each with the scope of its connection.
-    awaited_counts: Vec<(ScopeId, SyntaxNode)>,
+    awaited_counts: VecDeque<(ScopeId, SyntaxNode)>,
 }
 
 impl Builder {
@@ -910,21 +911,27 @@ impl Builder {
             if !self.settle_string_counts(design) {
                 break;
             }
-            self.diagnostics.clear();
-            self.ran.clear();
-            self.applied.clear();
+        }
+        // Bind a new site's indices only in the settled hierarchy. A
+        // provisional build can lack a count net and would cache a failed
+        // index for all subsequent passes. Earlier bindings stay fixed.
+        self.active_defparams.clear();
+        self.pending_defparam = None;
+        for defparam in &mut self.defparams {
+            defparam.gone = true;
+        }
+        for (scope, statement) in std::mem::take(&mut self.defparam_statements) {
+            self.defparam(design, scope, &statement);
         }
     }
 
     fn build(&mut self, design: &super::Plan, roots: &[usize]) {
         self.scopes.clear();
         self.roots.clear();
-        self.active_defparams.clear();
-        self.awaited_counts.clear();
-        self.pending_defparam = None;
-        for defparam in &mut self.defparams {
-            defparam.gone = true;
-        }
+        self.diagnostics.clear();
+        self.ran.clear();
+        self.applied.clear();
+        self.defparam_statements.clear();
         for &definition in roots {
             let name = design.definitions[definition].name.clone();
             self.instantiate(
@@ -1653,7 +1660,9 @@ impl Builder {
                 GenerateKind::Item(Item::Instantiation(inst)) => {
                     self.instantiation(design, scope, inst, &duplicates)
                 }
-                GenerateKind::Item(Item::Defparam(dp)) => self.defparam(design, scope, dp),
+                GenerateKind::Item(Item::Defparam(dp)) => {
+                    self.defparam_statements.push((scope, dp.clone()));
+                }
                 GenerateKind::Item(Item::Bind(node)) => self.unsupported(
                     node,
                     file,

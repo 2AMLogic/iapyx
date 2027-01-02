@@ -11,18 +11,17 @@
 //! hierarchy is built again with the net declared where it is written, so
 //! the type queries after it read it.
 
-use std::collections::{BTreeSet, HashSet};
-
 use iapyx_syntax::ast::{self, AstNode, GenerateKind, Item};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
 
 use super::{
-    const_fn, instantiation_target, loc, Builder, Context, DefinitionKind, Defparam, IndexRead,
-    Plan, ScopeSegment,
+    const_fn, generate_construct, instantiation_target, loc, visit_generate_names, Builder,
+    Context, DefinitionKind, IndexRead, Plan, Scope, ScopeId, ScopeKind, ScopeSegment,
 };
 use crate::connections::{match_connections, Reached};
 use crate::design::{GateKind, Loc};
+use crate::elab::hierarchical::{path_starts, PathStart};
 use crate::elab::{expr, items::gate_drives, ImplicitNets};
 use crate::typing::data_type::DataType;
 use crate::typing::scope::{identifier_key, Binding};
@@ -35,10 +34,11 @@ impl Builder {
     /// replication known to repeat a string. The parameters and functions
     /// the reads meet are no part of what the pass read.
     pub(super) fn settle_string_counts(&mut self, design: &Plan) -> bool {
-        let awaited = std::mem::take(&mut self.awaited_counts);
         let settle = |builder: &mut Self| {
             let mut again = false;
-            for (scope, replication) in awaited {
+            // A count can contain another replication that needs this
+            // hierarchy, even when the count itself declares no net.
+            while let Some((scope, replication)) = builder.awaited_counts.pop_front() {
                 let mut cx = Context {
                     builder,
                     design,
@@ -70,7 +70,7 @@ impl Context<'_> {
                 }
                 GenerateKind::Item(Item::Instantiation(inst)) => {
                     connections(self.design, inst, &mut |node, context| {
-                        self.implicit_operands(node, context)
+                        self.implicit_operands(node, context);
                     })
                 }
                 _ => {}
@@ -78,7 +78,7 @@ impl Context<'_> {
         }
     }
 
-    fn declare_implicit(&mut self, name: &str, node: &SyntaxNode) {
+    fn declare_implicit(&mut self, name: &str, node: &SyntaxNode) -> bool {
         let file = self.builder.file(self.scope);
         let key = identifier_key(name);
         let at = loc(file, node.text_range());
@@ -89,10 +89,10 @@ impl Context<'_> {
         if state.declared_names.contains(key)
             || state.scope.implicit_nets.get(key).is_some_and(earlier)
         {
-            return;
+            return false;
         }
         if self.design.default_nettype_at(file, at.start).is_none() {
-            return;
+            return false;
         }
         // A previous declaration of any kind stands for the name. One that
         // an enclosing scope makes later does not (IEEE 1800 §6.10).
@@ -103,7 +103,7 @@ impl Context<'_> {
                 break;
             };
             if !declared.is_later_name(self.builder.file(owner), at) {
-                return;
+                return false;
             }
             around = self.builder.scopes[owner].scope.lexical_parent();
         }
@@ -111,14 +111,17 @@ impl Context<'_> {
             .scope
             .implicit_nets
             .insert(key.to_owned(), at);
+        true
     }
 
     /// Walk value operands, skipping names of callees, selected objects and
-    /// constant operands. The order within a connection matters too.
-    fn implicit_operands(&mut self, node: &SyntaxNode, context: ImplicitNets) {
+    /// constant operands. Return whether a net was declared or moved to
+    /// an earlier use. The order within a connection matters too.
+    fn implicit_operands(&mut self, node: &SyntaxNode, context: ImplicitNets) -> bool {
         if node.contains_error_node() {
-            return;
+            return false;
         }
+        let mut changed = false;
         // Left-associative expressions can be arbitrarily deep. Visit their
         // children in source order without consuming one frame per operator.
         let mut pending = vec![node.clone()];
@@ -132,7 +135,7 @@ impl Context<'_> {
                     if let Some(name) =
                         expr::simple_name(&node).filter(|name| !name.starts_with('$'))
                     {
-                        self.declare_implicit(name, &node);
+                        changed |= self.declare_implicit(name, &node);
                     }
                 }
                 CALL => {
@@ -180,6 +183,7 @@ impl Context<'_> {
             }
             pending[start..].reverse();
         }
+        changed
     }
 }
 
@@ -190,6 +194,31 @@ impl Context<'_> {
 fn dotted_names(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
     node.descendants()
         .filter(|path| path.kind() == PATH_EXPR && path.child_nodes(PATH_NAME).nth(1).is_some())
+}
+
+/// A control that still needs a count can leave a block absent or select
+/// its else branch provisionally. Neither should decide a path through
+/// that name. Other paths can still supply the net the control needs.
+fn awaits_block(scope: &Scope, name: &str) -> bool {
+    if scope.incomplete_generates.is_empty() {
+        return false;
+    }
+    scope
+        .items
+        .iter()
+        .filter_map(generate_construct)
+        .any(|node| {
+            if !scope
+                .incomplete_generates
+                .iter()
+                .any(|&range| node.text_range().contains_range(range))
+            {
+                return false;
+            }
+            let mut found = false;
+            visit_generate_names(node, &mut |label, _| found |= identifier_key(label) == name);
+            found
+        })
 }
 
 impl Context<'_> {
@@ -203,7 +232,7 @@ impl Context<'_> {
         }
         self.builder
             .awaited_counts
-            .push((self.scope, replication.clone()));
+            .push_back((self.scope, replication.clone()));
         let at = loc(self.builder.file(self.scope), replication.text_range());
         let key = (self.builder.scope_key(self.scope), at);
         self.builder.string_counts.contains(&key)
@@ -230,37 +259,34 @@ impl Context<'_> {
             return false;
         }
         let at = loc(self.builder.file(self.scope), node.text_range());
-        let scope = &mut self.builder.scopes[self.scope].scope;
-        scope.string_counts.insert(at);
-        let declared = scope.implicit_nets.clone();
-        self.implicit_operands(&count, ImplicitNets::Input);
+        self.builder.scopes[self.scope]
+            .scope
+            .string_counts
+            .insert(at);
+        // Remember the outer replication even if only a nested count
+        // declares a net. On a retry the walk at the connection then
+        // reaches both counts, and neither needs a second walk here.
         let key = (self.builder.scope_key(self.scope), at);
-        self.builder.scopes[self.scope].scope.implicit_nets != declared
-            && self.builder.string_counts.insert(key)
+        self.builder.string_counts.insert(key)
+            && self.implicit_operands(&count, ImplicitNets::Input)
     }
 
     /// The type of the object a hierarchical name leads to in the hierarchy
     /// as the pass built it, or the type a function it leads to returns.
-    /// The names before the last are found as those of a defparam target
-    /// are (IEEE 1800 §23.6, §23.8), and the last is a declaration of the
-    /// scope they lead to. `None` for a member select, for a name that
-    /// leads to no such declaration, and for one whose instance index is no
-    /// constant: lowering reports each.
+    /// Lowering reports a member select, a missing declaration or an
+    /// instance index that is no constant.
     fn hierarchical_type(&mut self, path: &SyntaxNode) -> Option<DataType> {
-        let file = self.builder.file(self.scope);
-        let from_root =
-            ast::PathExpr::cast(path.clone()).is_some_and(|path| path.name() == Some("$root"));
+        let from_root = path.child_text(PATH_NAME) == Some("$root");
         let object = path.child_nodes(PATH_NAME).last()?;
         let mut segments = Vec::new();
-        let mut names = Vec::new();
-        for child in path.children() {
+        for child in path.children().skip(usize::from(from_root)) {
+            // A select after the last name reads the object.
+            if child.text_range().start >= object.text_range().start {
+                break;
+            }
             match child.kind() {
-                PATH_NAME => {
-                    segments.push(ScopeSegment::new(child.first_token_text()?, []));
-                    names.push(child.text_range());
-                }
-                // A select after the last name reads the object.
-                SELECT if child.text_range().start < object.text_range().start => {
+                PATH_NAME => segments.push(ScopeSegment::new(child.first_token_text()?, [])),
+                SELECT => {
                     let mut indices = ast::exprs(&child);
                     let (Some(index), None) = (indices.next(), indices.next()) else {
                         return None;
@@ -275,50 +301,9 @@ impl Context<'_> {
                 _ => {}
             }
         }
-        let first = segments.first()?;
-        if !from_root {
-            let (visible, later) = self.builder.declaration(
-                self.design,
-                self.scope,
-                identifier_key(&first.identifier),
-                None,
-            );
-            if visible
-                .or(later)
-                .is_some_and(|(_, declared)| declared.is_value_name())
-            {
-                return None;
-            }
-        }
-        let (object, parents) = segments.split_last()?;
-        if parents.len() <= usize::from(from_root) {
-            return None;
-        }
-        let name = object.identifier.clone();
-        let parents = parents.to_vec();
-        let reference = Defparam {
-            ran: HashSet::new(),
-            scope: self.scope,
-            gone: false,
-            reads: BTreeSet::new(),
-            from_root,
-            segments,
-            names,
-            expr: path.clone(),
-            node: path.clone(),
-            file,
-        };
-        let target = self
-            .builder
-            .defparam_target_scope(self.design, &reference, &parents)
-            .ok()?;
-        // A generate block reads the names around it, which are no part of
-        // the hierarchical name.
-        let key = identifier_key(&name);
-        let (visible, later) = self.builder.declaration(self.design, target, key, None);
-        if visible.or(later)?.0 != target {
-            return None;
-        }
+        let key = identifier_key(object.first_token_text()?);
+        let at = loc(self.builder.file(self.scope), path.text_range());
+        let target = self.value_scope(from_root, &segments, key, at)?;
         let mut within = Context {
             builder: &mut *self.builder,
             design: self.design,
@@ -332,6 +317,102 @@ impl Context<'_> {
             }
         })
         .filter(|ty| *ty != DataType::Error)
+    }
+
+    /// Find the scope declaring the last name by the same search as
+    /// lowering (IEEE 1800 §23.6, §23.8). Only a defparam can prefer an
+    /// enclosing instance to a local generate block of the same name.
+    fn value_scope(
+        &self,
+        from_root: bool,
+        parents: &[ScopeSegment],
+        key: &str,
+        at: Loc,
+    ) -> Option<ScopeId> {
+        let (first, rest) = parents.split_first()?;
+        let name = identifier_key(&first.identifier);
+        let builder = &*self.builder;
+        let scope = |id: ScopeId| &builder.scopes[id].scope;
+        let has_child = |id, name: &str| {
+            scope(id)
+                .children
+                .iter()
+                .any(|&child| identifier_key(scope(child).identifier()) == name)
+        };
+        // A generate block can see outer declarations, but only its own
+        // objects and functions can complete a value path through it.
+        let declares = |id, name: &str| {
+            let (visible, _) = builder.declaration(self.design, id, name, None);
+            visible.is_some_and(|(owner, decl)| owner == id && decl.is_value_name())
+        };
+        if !from_root {
+            let (visible, _) = builder.declaration(self.design, self.scope, name, Some(at));
+            if visible.is_some_and(|(_, declared)| declared.is_value_name()) {
+                return None;
+            }
+        }
+        let starts = path_starts(
+            self.scope,
+            from_root,
+            |id| scope(id).lexical_parent(),
+            |id| scope(id).parent,
+        );
+        for start in starts {
+            let head = match start {
+                PathStart::Local(id) | PathStart::Enclosing(id) => {
+                    if awaits_block(scope(id), name) {
+                        return None;
+                    }
+                    let Some(child) = builder.children_named(id, first) else {
+                        // A local array of this name with no such element
+                        // still decides the path.
+                        if matches!(start, PathStart::Local(_)) && has_child(id, name) {
+                            return None;
+                        }
+                        continue;
+                    };
+                    child
+                }
+                PathStart::Module(id) => {
+                    let ScopeKind::Instance { definition } = scope(id).kind else {
+                        continue;
+                    };
+                    if !first.indices.is_empty()
+                        || identifier_key(&self.design.definitions[definition].name) != name
+                    {
+                        continue;
+                    }
+                    id
+                }
+                PathStart::Root => builder.top_named(first)?,
+            };
+            let named = |&id: &ScopeId| !scope(id).is_unnamed_generate();
+            let mut target = Some(head).filter(named);
+            for segment in rest {
+                let Some(id) = target else { break };
+                let name = identifier_key(&segment.identifier);
+                if awaits_block(scope(id), name) {
+                    return None;
+                }
+                target = builder.children_named(id, segment).filter(named);
+                // A member select ends the upward search too.
+                if target.is_none() && declares(id, name) {
+                    return None;
+                }
+            }
+            if let Some(id) = target {
+                if declares(id, key) {
+                    return Some(id);
+                }
+                if has_child(id, key) || awaits_block(scope(id), key) {
+                    return None;
+                }
+            }
+            if matches!(start, PathStart::Local(_)) {
+                return None;
+            }
+        }
+        None
     }
 }
 

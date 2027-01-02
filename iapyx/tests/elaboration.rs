@@ -4555,6 +4555,143 @@ fn a_defparam_keeps_the_count_of_a_hierarchical_string_replication() {
     assert!(found.design.find("top.child.two.y").is_some());
 }
 
+/// A target index binds in the first hierarchy that has all the implicit
+/// nets of its pass. Both the parameter and the direct query need the
+/// count at the connection, before the defparam is collected. A later
+/// pass applies I = 1 but must keep the target bound when I was zero.
+#[test]
+fn a_defparam_index_reads_the_count_of_a_hierarchical_string_replication() {
+    for index in ["W", "$bits(m)"] {
+        let top = hierarchical_count_program(
+            "",
+            &format!(
+                "parameter I = 0;
+                 sub inst[1:0]();
+                 leaf v(.p({{m{{child.s}}}}));
+                 localparam int W = $bits(m);
+                 defparam I = 1, inst[I].P = 3, inst[{index}].P = 2;"
+            ),
+        );
+        let found = systemverilog(&format!(
+            "module sub #(parameter P = 1);
+               if (P == 2) begin : two wire y; end
+             endmodule
+             {top}"
+        ));
+        assert!(found.diagnostics.is_empty(), "{index}: {}", found.render());
+        assert_eq!(value_of(&found, "top.W"), Some(int_const(1)));
+        assert_eq!(value_of(&found, "top.I"), Some(int_const(1)));
+        assert_eq!(value_of(&found, "top.inst[0].P"), Some(int_const(3)));
+        assert_eq!(
+            value_of(&found, "top.inst[1].P"),
+            Some(int_const(2)),
+            "{index}"
+        );
+        assert!(found.design.find("top.inst[1].two.y").is_some());
+    }
+}
+
+/// In a value path the local block wins over the enclosing instance of
+/// the same name (IEEE 1800 §23.8), whichever one holds a string.
+#[test]
+fn a_hierarchical_replication_prefers_the_local_block_to_the_enclosing_instance() {
+    let program = |outer: &str, block: &str| {
+        systemverilog(&format!(
+            "module source; string s; endmodule
+             module leaf(input var string p); endmodule
+             module wrap;
+               {outer} s;
+               {block}
+               leaf v(.p({{m{{u.s}}}}));
+               localparam int W = $bits(m);
+             endmodule
+             module top; wrap u(); endmodule"
+        ))
+    };
+    let found = program("wire", "if (1) begin : u string s; end");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(is_the_implicit_wire(&found, "top.u.m"));
+    assert_eq!(value_of(&found, "top.u.W"), Some(int_const(1)));
+    let actual = found
+        .design
+        .instance(instance(&found, "top.u.v"))
+        .connections[0]
+        .expr
+        .unwrap();
+    assert_eq!(
+        operands(&found, actual),
+        ["top.u.m", "top.u.u.s"].map(|path| object(&found, path))
+    );
+
+    // When the condition itself awaits a count, neither the enclosing
+    // string nor a provisional else branch should give m a width.
+    for block in [
+        "if (1) begin : u wire s; end",
+        "source child(); leaf w(.p({n{child.s}}));
+         if ($bits(n) == 1) begin : u wire s; end",
+        "source child(); leaf w(.p({n{child.s}}));
+         if ($bits(n) == 1) begin : u wire s; end else begin : u string s; end",
+    ] {
+        let found = program("string", block);
+        assert_eq!(
+            errors_at(&found),
+            [
+                ("m", "nothing declares `m`"),
+                ("m", "`m` is not a name this scope knows")
+            ],
+            "{block}"
+        );
+        assert!(found.design.find("top.u.m").is_none());
+        assert_eq!(value_of(&found, "top.u.W"), None);
+    }
+}
+
+/// An upward candidate must supply the whole path. The nearest child
+/// lacks the final name and the next has it only in an inactive branch.
+#[test]
+fn a_hierarchical_replication_searches_upward_for_the_whole_path() {
+    let found = systemverilog(
+        "module empty; endmodule
+         module inactive; if (0) begin : s wire b; end endmodule
+         module source; string s; endmodule
+         module leaf(input var string p); endmodule
+         module wrap;
+           leaf v(.p({m{child.s}}));
+           localparam int W = $bits(m);
+         endmodule
+         module mid; empty child(); wrap w(); endmodule
+         module outer; inactive child(); mid u(); endmodule
+         module top; source child(); outer a(); endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(is_the_implicit_wire(&found, "top.a.u.w.m"));
+    assert_eq!(value_of(&found, "top.a.u.w.W"), Some(int_const(1)));
+    let actual = found
+        .design
+        .instance(instance(&found, "top.a.u.w.v"))
+        .connections[0]
+        .expr
+        .unwrap();
+    assert_eq!(
+        operands(&found, actual),
+        ["top.a.u.w.m", "top.child.s"].map(|path| object(&found, path))
+    );
+}
+
+/// Selecting a byte of a string supplies the next integral count. The
+/// outer count declares no net of its own to force another pass.
+#[test]
+fn a_hierarchical_string_replication_can_itself_supply_a_count() {
+    let found = systemverilog(&hierarchical_count_program(
+        "",
+        "leaf v(.p({ {m{child.s}}[0] {child.s} }));
+         localparam int W = $bits(m);",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(is_the_implicit_wire(&found, "top.m"));
+    assert_eq!(value_of(&found, "top.W"), Some(int_const(1)));
+}
+
 /// A defparam can change what the name holds. The count is read in the
 /// hierarchy the defparam leaves: one that repeats a bit there declares no
 /// net, though it repeated a string before, and the type queries find none,
