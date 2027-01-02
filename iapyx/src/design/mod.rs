@@ -26,6 +26,54 @@
 //! assert_eq!(design.processes_of(top).count(), 1);
 //! ```
 
+/// Declares an enum whose every variant has one spelling, once. The header
+/// gives the enum with its doc comment and derives, and names its two
+/// lookups: the first takes a variant and returns its spelling, and is
+/// public; the second takes a spelling and returns the variant it names,
+/// when it is one, with the visibility the header gives. The rows give each
+/// variant, with its doc comment and its spelling, and nothing else names a
+/// variant: the enum, the list of every variant and both lookups all come
+/// from the rows, so a variant is left out of none of them. The order of
+/// the rows is the order of the variants and of the list.
+macro_rules! spelled_enum {
+    (
+        $(#[$attr:meta])*
+        $vis:vis enum $name:ident: $spelling:ident, $from_vis:vis $from:ident
+        {
+            $($(#[$variant_doc:meta])* $variant:ident => $text:literal,)*
+        }
+    ) => {
+        $(#[$attr])*
+        $vis enum $name {
+            $($(#[$variant_doc])* $variant,)*
+        }
+
+        impl $name {
+            /// Every variant, in the order declared.
+            pub const ALL: &'static [$name] = &[$($name::$variant,)*];
+
+            /// The spelling of the variant.
+            pub fn $spelling(self) -> &'static str {
+                match self {
+                    $($name::$variant => $text,)*
+                }
+            }
+
+            /// The variant a spelling names, when it is one of them.
+            // A spelling given to two variants names the first alone, so
+            // the arm of the second can never be reached. A repeated
+            // spelling is an error here, where it is otherwise a warning.
+            #[deny(unreachable_patterns)]
+            $from_vis fn $from(spelling: &str) -> Option<$name> {
+                Some(match spelling {
+                    $($text => $name::$variant,)*
+                    _ => return None,
+                })
+            }
+        }
+    };
+}
+
 pub mod clocking;
 pub mod diagnostic;
 pub mod expr;
@@ -153,102 +201,43 @@ pub enum DefKind {
     Udp,
 }
 
-/// A gate or switch type (IEEE 1364-2005 clause 7; IEEE 1800 clause 28).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GateKind {
-    And,
-    Nand,
-    Or,
-    Nor,
-    Xor,
-    Xnor,
-    Buf,
-    Not,
-    Bufif0,
-    Bufif1,
-    Notif0,
-    Notif1,
-    Nmos,
-    Pmos,
-    Cmos,
-    Rnmos,
-    Rpmos,
-    Rcmos,
-    Tran,
-    Tranif0,
-    Tranif1,
-    Rtran,
-    Rtranif0,
-    Rtranif1,
-    Pullup,
-    Pulldown,
+spelled_enum! {
+    /// A gate or switch type (IEEE 1364-2005 clause 7; IEEE 1800 clause 28).
+    /// The order of the rows is the order of [`GateKind::ALL`], which is the
+    /// order elaboration defines the types in and so the order of their
+    /// definitions in a design.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum GateKind: name, pub from_name {
+        And => "and",
+        Nand => "nand",
+        Or => "or",
+        Nor => "nor",
+        Xor => "xor",
+        Xnor => "xnor",
+        Buf => "buf",
+        Not => "not",
+        Bufif0 => "bufif0",
+        Bufif1 => "bufif1",
+        Notif0 => "notif0",
+        Notif1 => "notif1",
+        Nmos => "nmos",
+        Pmos => "pmos",
+        Cmos => "cmos",
+        Rnmos => "rnmos",
+        Rpmos => "rpmos",
+        Rcmos => "rcmos",
+        Tran => "tran",
+        Tranif0 => "tranif0",
+        Tranif1 => "tranif1",
+        Rtran => "rtran",
+        Rtranif0 => "rtranif0",
+        Rtranif1 => "rtranif1",
+        Pullup => "pullup",
+        Pulldown => "pulldown",
+    }
 }
 
 impl GateKind {
-    /// Every gate type, by its keyword.
-    pub fn from_name(name: &str) -> Option<GateKind> {
-        Some(match name {
-            "and" => GateKind::And,
-            "nand" => GateKind::Nand,
-            "or" => GateKind::Or,
-            "nor" => GateKind::Nor,
-            "xor" => GateKind::Xor,
-            "xnor" => GateKind::Xnor,
-            "buf" => GateKind::Buf,
-            "not" => GateKind::Not,
-            "bufif0" => GateKind::Bufif0,
-            "bufif1" => GateKind::Bufif1,
-            "notif0" => GateKind::Notif0,
-            "notif1" => GateKind::Notif1,
-            "nmos" => GateKind::Nmos,
-            "pmos" => GateKind::Pmos,
-            "cmos" => GateKind::Cmos,
-            "rnmos" => GateKind::Rnmos,
-            "rpmos" => GateKind::Rpmos,
-            "rcmos" => GateKind::Rcmos,
-            "tran" => GateKind::Tran,
-            "tranif0" => GateKind::Tranif0,
-            "tranif1" => GateKind::Tranif1,
-            "rtran" => GateKind::Rtran,
-            "rtranif0" => GateKind::Rtranif0,
-            "rtranif1" => GateKind::Rtranif1,
-            "pullup" => GateKind::Pullup,
-            "pulldown" => GateKind::Pulldown,
-            _ => return None,
-        })
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            GateKind::And => "and",
-            GateKind::Nand => "nand",
-            GateKind::Or => "or",
-            GateKind::Nor => "nor",
-            GateKind::Xor => "xor",
-            GateKind::Xnor => "xnor",
-            GateKind::Buf => "buf",
-            GateKind::Not => "not",
-            GateKind::Bufif0 => "bufif0",
-            GateKind::Bufif1 => "bufif1",
-            GateKind::Notif0 => "notif0",
-            GateKind::Notif1 => "notif1",
-            GateKind::Nmos => "nmos",
-            GateKind::Pmos => "pmos",
-            GateKind::Cmos => "cmos",
-            GateKind::Rnmos => "rnmos",
-            GateKind::Rpmos => "rpmos",
-            GateKind::Rcmos => "rcmos",
-            GateKind::Tran => "tran",
-            GateKind::Tranif0 => "tranif0",
-            GateKind::Tranif1 => "tranif1",
-            GateKind::Rtran => "rtran",
-            GateKind::Rtranif0 => "rtranif0",
-            GateKind::Rtranif1 => "rtranif1",
-            GateKind::Pullup => "pullup",
-            GateKind::Pulldown => "pulldown",
-        }
-    }
-
     /// How many terminals the gate takes: the fewest, and the most when
     /// the count is fixed.
     pub fn terminals(self) -> (usize, Option<usize>) {

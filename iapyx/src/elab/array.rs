@@ -14,8 +14,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 use super::plan::{self, ArrayElement};
 use super::{Ctx, DefId, Elaborator};
 use crate::design::{
-    Callee, Code, Const, Dim, Element, Expr, ExprId, ExprKind, Loc, ObjKind, ObjectId, Port,
-    Section, Select,
+    Callee, Code, Const, Dim, Expr, ExprId, ExprKind, Loc, ObjectId, Port, Section, Select,
 };
 use crate::typing::value::convert_string_bits;
 use crate::typing::{ArrayDimension, ArrayType, DataType, Range};
@@ -97,29 +96,6 @@ impl Elaborator<'_> {
         }
     }
 
-    /// A connection reads parameters and specparams in its enclosing plan
-    /// scope. Use the lowered types for nets and variables, including implicit nets.
-    pub(super) fn with_array_operand_site<T>(
-        &self,
-        ctx: Ctx,
-        read: impl FnOnce(plan::Site<'_>) -> T,
-    ) -> T {
-        read(plan::Site {
-            reference: None,
-            in_specparam: true,
-            declaration: &|name| {
-                let design = self.design();
-                let object = design.object(self.lookup(ctx, name)?);
-                match object.kind {
-                    ObjKind::Param { .. } | ObjKind::Specparam { .. } => None,
-                    _ => Some(plan::Declaration::LoweredVariable(plan::data_type(
-                        design.r#type(object.ty),
-                    ))),
-                }
-            },
-        })
-    }
-
     /// Validate select operands before broadcasting or splitting an actual.
     /// A runtime selector is allowed on an input, but its type must be
     /// integral (IEEE 1364-2005 §5.2.1; IEEE 1800 §11.5.1).
@@ -147,7 +123,7 @@ impl Elaborator<'_> {
             .collect();
         for select in selects.iter().rev() {
             for operand in ast::exprs(select) {
-                let ty = self.with_array_operand_site(ctx, |site| {
+                let ty = self.with_expression_site(ctx, self.loc(&operand), |site| {
                     plan::expression_type_resolved(
                         self.hierarchy,
                         ctx.plan_scope,
@@ -236,11 +212,7 @@ impl Elaborator<'_> {
             let ExprKind::Ref(object) = design.expr(base).kind else {
                 continue;
             };
-            let ty = design.r#type(design.object(object).ty);
-            if ty.unpacked.is_empty()
-                && ty.packed.is_empty()
-                && matches!(ty.element, Element::Logic | Element::Bit)
-            {
+            if self.is_scalar_object(object) {
                 return Some(object);
             }
         }
@@ -264,6 +236,11 @@ impl Elaborator<'_> {
     }
 
     fn unread(&mut self, actual: ExprId, loc: Loc) -> Share {
+        // An invalid operand inside the actual already says why it cannot
+        // be split.
+        if self.reported_in_apart_from_selects(self.design().expr(actual).loc) {
+            return Share::Unconnected;
+        }
         let text = self.design().expr_text(actual);
         self.unsupported(
             Section::InstanceArrays,

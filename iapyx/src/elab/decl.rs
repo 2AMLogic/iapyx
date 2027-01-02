@@ -1770,10 +1770,10 @@ impl Elaborator<'_> {
         ty
     }
 
-    /// Hands `read` the site of a procedural expression standing at `loc`:
-    /// source order is enforced there, a specparam may be read, and a name
-    /// of a procedural scope is the declaration visible at `loc`.
-    pub(super) fn with_procedural_site<T>(
+    /// Type and evaluate an expression using the objects visible where it
+    /// was lowered. A connection can name an implicit net or a parameter
+    /// that a later declaration in an intervening scope would otherwise hide.
+    pub(super) fn with_expression_site<T>(
         &self,
         ctx: Ctx,
         loc: Loc,
@@ -1782,18 +1782,33 @@ impl Elaborator<'_> {
         read(super::plan::Site {
             reference: Some(loc),
             in_specparam: true,
-            declaration: &|name| self.procedural_declaration(ctx, name, loc),
+            declaration: &|name, at| self.expression_declaration(ctx, name, at.unwrap_or(loc)),
         })
     }
 
-    /// The declaration visible to the typing evaluator at a procedural use site.
-    fn procedural_declaration(
+    /// The declaration visible to the typing evaluator at the use site.
+    fn expression_declaration(
         &self,
         ctx: Ctx,
         name: &str,
         at: Loc,
     ) -> Option<super::plan::Declaration> {
-        match self.visible_declaration(ctx, name, at).0? {
+        let (visible, later) = self.visible_declaration(ctx, name, at);
+        let later = later
+            .filter(|&id| self.reads_later_parameter(ctx, id))
+            .map(LexicalDeclaration::Object);
+        let declaration = match visible.or(later)? {
+            // An earlier enclosing declaration is read past a later block
+            // or instance. A call finds its subroutine in either order.
+            found @ LexicalDeclaration::NonValue(
+                super::NonValueName::Block(_)
+                | super::NonValueName::GenerateBlock(_)
+                | super::NonValueName::Instance(_)
+                | super::NonValueName::Genvar(_),
+            ) => self.visible_value(ctx, name, at).0.unwrap_or(found),
+            found => found,
+        };
+        match declaration {
             LexicalDeclaration::Object(id) => {
                 let design = self.design();
                 let object = design.object(id);
@@ -1841,7 +1856,7 @@ impl RangeConstants<'_, '_> {
         if self.is_defining(name) {
             return Some(super::plan::Declaration::DefiningParameter);
         }
-        self.elaborator.procedural_declaration(self.ctx, name, at)
+        self.elaborator.expression_declaration(self.ctx, name, at)
     }
 
     fn reference_position(&self) -> Option<Loc> {
@@ -1854,7 +1869,7 @@ impl RangeConstants<'_, '_> {
         read(super::plan::Site {
             reference: self.reference_position(),
             in_specparam: self.site.allows_specparam_values(),
-            declaration: &|name| self.site_declaration(name),
+            declaration: &|name, _| self.site_declaration(name),
         })
     }
 

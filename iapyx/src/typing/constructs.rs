@@ -12,15 +12,15 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, ArrayType, DataType, Range, StructType};
 use crate::typing::evaluator::{
-    checked_width, stream_at, Context, Evaluated, Evaluator, OperandState, PatternOrigin,
-    Unwrapped, SELF,
+    checked_width, stream_at, ArrayTarget, Context, Evaluated, Evaluator, OperandState,
+    PatternOrigin, SharedReads, Unwrapped, SELF,
 };
-use crate::typing::expr::operands;
 use crate::typing::expr::{
-    contains_call, counts_from_last, index_number, integral_bits, last_index, signs_together,
-    wildcard_eq, Bound, Index, Tag, COUNT_CHANGED,
+    contains_call, counts_from_last, index_number, integral_bits, last_index, operands,
+    signs_together, whole_expression, wildcard_eq, Bound, Index, Tag, COUNT_CHANGED,
 };
 use crate::typing::literal::MAX_WIDTH;
+use crate::typing::methods::compare_assoc_keys;
 use crate::typing::operators::{
     can_order_strings, compare_strings, is_unbounded_endpoint, operands_of, string_of,
 };
@@ -178,15 +178,23 @@ impl Evaluator<'_> {
     pub(crate) fn argument(&mut self, argument: &ast::Arg, want: bool) -> Evaluated {
         match argument.expr() {
             Some(ast::Expr::Node(kind)) => self.eval(kind.syntax(), SELF, want),
-            _ => self.argument_in(argument, SELF, want),
+            _ => self.argument_in(argument, None, want),
         }
     }
 
     /// Reads one argument of a call as the source of an assignment to a
-    /// formal argument that gives `ctx` (IEEE 1800-2017 §10.8).
-    fn argument_in(&mut self, argument: &ast::Arg, ctx: Context, want: bool) -> Evaluated {
+    /// formal argument of type `target` (IEEE 1800-2017 §10.8).
+    fn argument_in(
+        &mut self,
+        argument: &ast::Arg,
+        target: Option<&DataType>,
+        want: bool,
+    ) -> Evaluated {
+        let ctx = target.map_or(SELF, Context::of_target);
         match argument.expr() {
-            Some(ast::Expr::Node(kind)) => self.assignment_source(kind.syntax(), ctx, want),
+            Some(ast::Expr::Node(kind)) => {
+                self.assignment_source(kind.syntax(), target, want, PatternOrigin::Expression)
+            }
             Some(ast::Expr::Str(token)) => self.string_literal(&token, ctx),
             Some(ast::Expr::Token(token)) => self.token(&token, ctx),
             None => self.unsupported(argument.syntax().text_range(), "an empty argument"),
@@ -208,7 +216,7 @@ impl Evaluator<'_> {
                 return evaluated;
             }
         }
-        self.argument_in(argument, Context::of_target(target), want)
+        self.argument_in(argument, Some(target), want)
     }
 
     /// An explicitly typed pattern is a self-determined expression (§10.9).
@@ -273,9 +281,8 @@ impl Evaluator<'_> {
         // A tagged union expression takes the type the cast writes (IEEE
         // 1800-2017 §11.9), which is read first. A signing cast and a
         // `const` cast write none.
-        let gives_type = size.is_none()
-            && operand_cast(node).is_none()
-            && !Self::reached_tagged(&inner).is_empty();
+        let gives_type =
+            size.is_none() && operand_cast(node).is_none() && Self::reaches_tagged(&inner);
         let written_type = if gives_type {
             match self.cast_type(cast, &DataType::Error, &expression, None) {
                 // A type that failed is the one error.
@@ -518,9 +525,9 @@ impl Evaluator<'_> {
         // of one computation cannot recover bits lost by the other. Reuse
         // self-determined reads (including function calls) in both contexts.
         let mixed = integral_comparison && saw_string;
-        let owns_reads = mixed && self.selector_reads.is_none();
+        let owns_reads = mixed && self.shared_reads.is_none();
         if owns_reads {
-            self.selector_reads = Some(Default::default());
+            self.shared_reads = Some(Default::default());
         }
         let selector_context = if integral_comparison { at } else { SELF };
         let value = self.eval_element(operand, selector_context, true).value;
@@ -530,7 +537,7 @@ impl Evaluator<'_> {
             None
         };
         if owns_reads {
-            self.selector_reads = None;
+            self.shared_reads = None;
         }
         let Some(value) = value else {
             return Err(Self::poison());
@@ -1176,7 +1183,7 @@ impl Evaluator<'_> {
             }
             let at = arg.syntax().text_range();
             let text = arg.syntax().text().to_owned();
-            let evaluated = self.argument(arg, want);
+            let evaluated = self.argument_typed(arg, ty, want);
             if evaluated.ty == DataType::Error {
                 return Self::poison();
             }
@@ -1231,6 +1238,164 @@ impl Evaluator<'_> {
             values.resize(size, default);
         }
         Evaluated::new(ty.clone(), Some(Value::Array(values)))
+    }
+
+    /// An unpacked array concatenation (§10.10, §7.10.4). An item
+    /// assignable to one element contributes exactly one, even when it
+    /// is itself an array. Otherwise splice just its outer dimension.
+    /// Read each item once, with no width or array context from outside.
+    pub(super) fn unpacked_concatenation(
+        &mut self,
+        node: &SyntaxNode,
+        target: ArrayTarget<'_>,
+        want: bool,
+    ) -> Evaluated {
+        let range = node.text_range();
+        let ty = target.ty;
+        let array = ty.array().expect("an unpacked array target");
+        let fixed =
+            match array.dims.first() {
+                Some(ArrayDimension::Fixed(bounds)) => {
+                    let Some(count) = bounds.checked_len() else {
+                        return self.error(range, "the array has too many elements");
+                    };
+                    Some(count)
+                }
+                Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => None,
+                _ => return self.error(
+                    range,
+                    "an associative array cannot be the target of an unpacked array concatenation",
+                ),
+            };
+        if node.kind() == SyntaxKind::REPLICATION {
+            return self.error(
+                range,
+                "an unpacked array concatenation cannot use replication",
+            );
+        }
+        let element = array.element_type();
+        let mut budget = AggregateSize::new(target.origin.declared_bits(ty));
+        if want {
+            if let Err(message) = budget.check() {
+                return self.error(range, message);
+            }
+        }
+        // Count all contributions, including those that exceed a bound.
+        // A fixed target need never allocate space for excess elements.
+        let capacity = fixed.unwrap_or_else(|| array_capacity(ty) as u128);
+        let mut values = Vec::new();
+        let mut count = 0u128;
+        let mut unknown_length = false;
+        for item in operands_of(node) {
+            let at = item.text_range();
+            if let SyntaxElement::Node(inner) = &item {
+                if let Some(pattern) = whole_expression::<ast::AssignPattern>(inner) {
+                    return self.error(
+                        pattern.syntax().text_range(),
+                        "an untyped assignment pattern has no self-determined type \
+                         for an item of an unpacked array concatenation",
+                    );
+                }
+            }
+            let read = self.value_of_element(&item, SELF, want);
+            if read.ty == DataType::Error {
+                if self.checking_parameter_reads {
+                    continue;
+                }
+                return Self::poison();
+            }
+            let incompatible = |this: &mut Self| {
+                this.error(
+                    at,
+                    format!(
+                        "an item of type `{}` in an unpacked array concatenation shall be \
+                         assignment compatible with `{element}` or an array of compatible elements",
+                        read.ty
+                    ),
+                )
+            };
+            let splice = if element.incompatible_assignment_from(&read.ty) {
+                let Some(source) = read.ty.array() else {
+                    return incompatible(self);
+                };
+                if source.dims.is_empty()
+                    || element.incompatible_assignment_from(&source.element_type())
+                {
+                    return incompatible(self);
+                }
+                Some(source)
+            } else {
+                None
+            };
+            if !want {
+                // Even an untaken branch has a count when every array
+                // spliced into it has a fixed outer dimension.
+                match splice.and_then(|source| source.dims.first()) {
+                    None => count = count.saturating_add(1),
+                    Some(ArrayDimension::Fixed(bounds)) => {
+                        count = count.saturating_add(bounds.checked_len().unwrap_or(u128::MAX));
+                    }
+                    Some(_) => unknown_length = true,
+                }
+                continue;
+            }
+            let Some(value) = read.value else {
+                return Evaluated::new(ty.clone(), None);
+            };
+            let mut append = |part: &Value| {
+                count = count.saturating_add(1);
+                if !part.fits(&element) {
+                    return Err(incompatible(self));
+                }
+                if matches!(target.origin, PatternOrigin::Parameter)
+                    && element == DataType::String
+                    && part.bits().is_some_and(|bits| !bits.is_two_state())
+                {
+                    return Err(self.error(at, "a string parameter given a value with x or z bits"));
+                }
+                // Check every item, but only allocate and charge the prefix
+                // retained by a bounded queue (§7.10.3).
+                if (values.len() as u128) < capacity {
+                    let value = part.convert_to(&element);
+                    budget
+                        .charge_slot(&element, &value, 1)
+                        .map_err(|message| self.error(range, message))?;
+                    values.push(value);
+                }
+                Ok(())
+            };
+            let result = match (splice, value) {
+                (None, value) => append(&value),
+                (Some(_), Value::Array(parts)) => parts.iter().try_for_each(append),
+                // Only stored entries contribute, in index order (§7.8).
+                // A wildcard index orders even signed keys as unsigned.
+                (Some(source), Value::Assoc(mut entries, _)) => {
+                    let sign = source.key_sign();
+                    entries.sort_by(|(a, _), (b, _)| compare_assoc_keys(a, b, sign));
+                    entries.iter().try_for_each(|(_, part)| append(part))
+                }
+                _ => return incompatible(self),
+            };
+            if let Err(reported) = result {
+                return reported;
+            }
+        }
+        if let Some(expected) = fixed {
+            if count > expected || (!unknown_length && count != expected) {
+                let minimum = if unknown_length { "at least " } else { "" };
+                let plural = |n| if n == 1 { "element" } else { "elements" };
+                return self.error(
+                    range,
+                    format!(
+                        "the unpacked array concatenation gives {minimum}{count} {}, \
+                         and `{ty}` has {expected} {}",
+                        plural(count),
+                        plural(expected),
+                    ),
+                );
+            }
+        }
+        Evaluated::new(ty.clone(), want.then_some(Value::Array(values)))
     }
 
     /// The expressions a type given to `node` reaches, itself aside (IEEE
@@ -1288,25 +1453,125 @@ impl Evaluator<'_> {
         found
     }
 
-    /// Every tagged union expression a type given to `operand` reaches,
-    /// whatever stands beside it.
-    fn reached_tagged(operand: &SyntaxNode) -> Vec<SyntaxNode> {
-        let mut found = Vec::new();
+    /// The expressions an assignment-like context reaches, in source order
+    /// (§10.8). In particular it reaches the results of a conditional, but
+    /// stops before its predicate or the arguments of a call.
+    fn context_leaves(operand: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
         let mut pending = vec![SyntaxElement::Node(operand.clone())];
-        while let Some(element) = pending.pop() {
-            let SyntaxElement::Node(node) = element else {
-                continue;
-            };
-            let Unwrapped::Node(node) = Self::unwrap(&node) else {
-                continue;
-            };
-            if node.kind() == SyntaxKind::TAGGED_EXPR {
-                found.push(node);
-            } else {
-                pending.extend(Self::context_parts(&node).into_iter().rev());
+        std::iter::from_fn(move || {
+            while let Some(element) = pending.pop() {
+                let SyntaxElement::Node(node) = element else {
+                    continue;
+                };
+                let Unwrapped::Node(node) = Self::unwrap(&node) else {
+                    continue;
+                };
+                let parts = Self::context_parts(&node);
+                if parts.is_empty() {
+                    return Some(node);
+                }
+                pending.extend(parts.into_iter().rev());
+            }
+            None
+        })
+    }
+
+    /// Every expression of `kind` reached by the assignment context (§10.8).
+    fn reached(operand: &SyntaxNode, kind: SyntaxKind) -> impl Iterator<Item = SyntaxNode> {
+        Self::context_leaves(operand).filter(move |node| node.kind() == kind)
+    }
+
+    /// Whether the type of an assignment or cast reaches a tagged union
+    /// expression in its operand (IEEE 1800-2017 §10.8, §11.9).
+    pub(crate) fn reaches_tagged(operand: &SyntaxNode) -> bool {
+        Self::reached(operand, SyntaxKind::TAGGED_EXPR)
+            .next()
+            .is_some()
+    }
+
+    /// A select after the closing brace selects from a vector or string,
+    /// so the braces themselves have no assignment context.
+    pub(super) fn array_braces(node: &SyntaxNode) -> bool {
+        matches!(node.kind(), SyntaxKind::CONCAT | SyntaxKind::REPLICATION)
+            && node.child_node(SyntaxKind::SELECT).is_none()
+            && node.language().is_systemverilog()
+    }
+
+    /// Whether an array parameter must supply its type before its source
+    /// can be evaluated, including for an override in the parent scope.
+    pub(crate) fn has_array_concatenation(operand: &SyntaxNode) -> bool {
+        Self::context_leaves(operand).any(|node| Self::array_braces(&node))
+    }
+
+    /// Whether an assignment-like context `expr` is the right-hand side of
+    /// reaches an assignment pattern (IEEE 1800-2017 §10.8): at its top,
+    /// in its parentheses, in a branch of a conditional or in a corner of a
+    /// `min:typ:max`. Such an expression is read in the type of its target,
+    /// which the pattern takes.
+    pub(crate) fn reaches_assignment_pattern(expr: &SyntaxNode) -> bool {
+        Self::reached(expr, SyntaxKind::ASSIGN_PATTERN)
+            .next()
+            .is_some()
+    }
+
+    /// Gives the assignment patterns of `operand` the type of the
+    /// assignment-like context it stands in (IEEE 1800-2017 §10.8, §10.9):
+    /// the right-hand side of such a context gives its type to the
+    /// expression in its parentheses, to both branches of a conditional and
+    /// to each corner of a `min:typ:max`, so a pattern that stands there is
+    /// one side of the context as a pattern at its top is. Each is read in
+    /// that type where the expression is evaluated, under the conversion
+    /// rules of `origin`, until the query being answered ends
+    /// ([`Self::query`]). A type that already failed is kept as the failed
+    /// one: the pattern it reaches fails with it, and reports nothing of its
+    /// own.
+    pub(super) fn give_pattern_type(
+        &mut self,
+        operand: &SyntaxNode,
+        ty: &DataType,
+        origin: PatternOrigin,
+    ) {
+        for node in Self::reached(operand, SyntaxKind::ASSIGN_PATTERN) {
+            let given = self.pattern_type(&node);
+            if given.as_ref().map(|(given, _)| given) != Some(ty) {
+                self.pattern_targets
+                    .borrow_mut()
+                    .push((node, ty.clone(), origin));
             }
         }
-        found
+    }
+
+    /// The type an assignment-like context gave the assignment pattern
+    /// `node` through a conditional or a `min:typ:max`, the last one where
+    /// it was given more than one, with the conversion rules it is read
+    /// under.
+    pub(super) fn pattern_type(&self, node: &SyntaxNode) -> Option<(DataType, PatternOrigin)> {
+        self.pattern_targets
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(known, _, _)| known == node)
+            .map(|(_, ty, origin)| (ty.clone(), *origin))
+    }
+
+    /// An assignment pattern met where an expression is read on its own
+    /// (IEEE 1800-2017 §10.9). One an assignment-like context reaches
+    /// through a conditional or a `min:typ:max` is read in the type that
+    /// context gave it (§10.8). Any other has no type: a pattern has no
+    /// self-determined one, and stands only as a side of an assignment-like
+    /// context or after a type, so the design breaks the rule, which is an
+    /// error and no gap of this crate.
+    pub(super) fn pattern_in_expression(
+        &mut self,
+        pattern: &ast::AssignPattern,
+        ctx: Context,
+        want: bool,
+    ) -> Evaluated {
+        let Some((target, origin)) = self.pattern_type(pattern.syntax()) else {
+            return self.error(pattern.syntax().text_range(), UNTYPED_PATTERN);
+        };
+        let evaluated = self.evaluate_pattern(pattern, Some(&target), want, origin);
+        self.leaf(evaluated.ty, evaluated.value, ctx)
     }
 
     /// Gives the tagged union expressions of `operand` the type of the
@@ -1317,8 +1582,18 @@ impl Evaluator<'_> {
     /// against it, where a branch of a conditional may still have the union
     /// of the other.
     pub(super) fn give_context_type(&mut self, operand: &SyntaxNode, ty: &DataType) {
+        // A failed target already has a diagnostic. Each expression it
+        // reaches must fail with it, even beside a branch of known type.
+        if *ty == DataType::Error {
+            self.tagged_targets.borrow_mut().extend(
+                Self::reached(operand, SyntaxKind::TAGGED_EXPR).map(|node| (node, DataType::Error)),
+            );
+            return;
+        }
         let nodes = match ty {
-            DataType::Struct(record) if record.tagged => Self::reached_tagged(operand),
+            DataType::Struct(record) if record.tagged => {
+                Self::reached(operand, SyntaxKind::TAGGED_EXPR).collect()
+            }
             _ => self.untyped_tagged(&SyntaxElement::Node(operand.clone())),
         };
         self.give_tagged_type(&nodes, ty);
@@ -1341,14 +1616,16 @@ impl Evaluator<'_> {
     }
 
     /// Answers one query, and forgets the types it gave to tagged union
-    /// expressions: the type and the value passes within it share them, and
-    /// another query of the same syntax may stand in another context or in
-    /// none (IEEE 1800-2017 §11.9). A query within another reads what the
-    /// outer one gave.
+    /// expressions and to assignment patterns: the type and the value passes
+    /// within it share them, and another query of the same syntax may stand
+    /// in another context or in none (IEEE 1800-2017 §11.9, §10.9). A query
+    /// within another reads what the outer one gave.
     pub(super) fn query<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
         let given = self.tagged_targets.borrow().len();
+        let patterns = self.pattern_targets.borrow().len();
         let result = read(self);
         self.tagged_targets.borrow_mut().truncate(given);
+        self.pattern_targets.borrow_mut().truncate(patterns);
         result
     }
 
@@ -1456,7 +1733,7 @@ impl Evaluator<'_> {
             }
             (Some(value), false) => {
                 let previous = std::mem::replace(&mut self.pattern_origin, origin);
-                let held = self.value_for(&value, &member, want);
+                let held = self.value_for(&value, &member, want, false);
                 self.pattern_origin = previous;
                 if held.ty == DataType::Error {
                     return held;
@@ -1530,10 +1807,11 @@ impl Evaluator<'_> {
     /// parts are assembled into one packed value. An associative array
     /// takes a keyed pattern, which gives each `key: value` entry's key an
     /// entry (§7.8), and the empty pattern. A pattern for a value that is
-    /// neither an array nor a structure, a `real`, a `string`, an enum or a
-    /// scalar, is an error (§10.9). A pattern for a value of another type,
-    /// and the other forms of pattern, are reported as unsupported where
-    /// they are written.
+    /// neither an array nor a structure, a `real`, a `string`, an enum, a
+    /// scalar or a union, packed, unpacked or tagged, is an error (§10.9),
+    /// and so is a pattern with no target: it has no type of its own. A
+    /// pattern for a value of a type another scope names is reported as
+    /// unsupported where it is written.
     fn assign_pattern(
         &mut self,
         pattern: &ast::AssignPattern,
@@ -1541,9 +1819,15 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         let node = pattern.syntax();
-        let Some(target) = target.filter(|target| **target != DataType::Error) else {
-            return self.unsupported(node.text_range(), "an assignment pattern");
+        // A pattern has no self-determined type (IEEE 1800-2017 §10.9):
+        // with no target it stands where no assignment-like context gives
+        // it one. A target that failed has reported why.
+        let Some(target) = target else {
+            return self.error(node.text_range(), UNTYPED_PATTERN);
         };
+        if *target == DataType::Error {
+            return Self::poison();
+        }
         let items: Vec<_> = pattern.items().collect();
         // The grammar requires all entries to use the same form.
         let keyed = items
@@ -1610,8 +1894,11 @@ impl Evaluator<'_> {
                     "an assignment pattern for an array of no dimension",
                 ),
             },
-            DataType::Struct(record) if record.union => {
-                self.unsupported(node.text_range(), "an assignment pattern for a union")
+            // A union is neither: §10.9.1 and §10.9.2 give a pattern to an
+            // array and to a structure, and a tagged union takes a `tagged`
+            // expression (§11.9). Verilator 5.054 reports the same.
+            union @ DataType::Struct(record) if record.union => {
+                self.no_pattern_parts(node.text_range(), union)
             }
             DataType::Struct(record) if keyed => {
                 self.member_pattern(pattern, target, record, &items, want)
@@ -1782,18 +2069,18 @@ impl Evaluator<'_> {
             } else {
                 match keyed
                     .cache
-                    .read(self, item, element, element, want && !missing.is_empty())
+                    .read(self, item, element, want && !missing.is_empty())
                 {
                     Ok(value) => value,
                     Err(reported) => return reported,
                 }
             };
             if let Some(value) = value {
-                if let Err(message) = keyed.budget.charge_slot(element, &value, missing.len()) {
+                if let Err(message) = keyed.budget.charge_slot(element, value, missing.len()) {
                     return self.error(node.text_range(), message);
                 }
                 for position in missing {
-                    values[position] = Some(value.as_ref().clone());
+                    values[position] = Some(value.clone());
                 }
             }
         } else if !missing.is_empty() {
@@ -1821,7 +2108,7 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         let node = pattern.syntax();
-        let capacity = pattern_capacity(target) as u128;
+        let capacity = array_capacity(target) as u128;
         let mut entries = BTreeMap::new();
         let mut default = None;
         let mut budget = AggregateSize::default();
@@ -1975,7 +2262,7 @@ impl Evaluator<'_> {
             typed: &[],
             default,
             budget,
-            cache: &mut EntryCache::default(),
+            cache: &mut EntryCache::new(element),
             count_parts: true,
             defaulted: false,
         };
@@ -2154,10 +2441,7 @@ impl Evaluator<'_> {
                 let ty = &record.members[*index].ty;
                 // Members whose queue bounds differ keep their own.
                 match groups.iter_mut().find(|(seen, _)| {
-                    seen.matches_type(ty)
-                        && (*seen == ty
-                            || seen.without_queue_bounds().is_none()
-                                && ty.without_queue_bounds().is_none())
+                    seen.matches_type(ty) && seen.queue_bounds().eq(ty.queue_bounds())
                 }) {
                     Some((_, indices)) => indices.push(*index),
                     None => groups.push((ty, vec![*index])),
@@ -2165,12 +2449,12 @@ impl Evaluator<'_> {
             }
             let mut given = Vec::new();
             for (ty, indices) in &groups {
-                match keyed.cache.read(self, item, ty, ty, want) {
+                match keyed.cache.read(self, item, ty, want) {
                     Ok(Some(value)) => {
-                        if let Err(message) = keyed.budget.charge_slot(ty, &value, indices.len()) {
+                        if let Err(message) = keyed.budget.charge_slot(ty, value, indices.len()) {
                             return self.error(node.text_range(), message);
                         }
-                        given.push((indices, value.into_owned()));
+                        given.push((indices, value.clone()));
                     }
                     Ok(None) => {}
                     Err(reported) => return reported,
@@ -2220,7 +2504,7 @@ impl Evaluator<'_> {
             values: if want { vec![None; count] } else { Vec::new() },
             default: None,
             typed: Vec::new(),
-            cache: EntryCache::default(),
+            cache: EntryCache::new(target),
             target: target.clone(),
             budget,
         };
@@ -2303,8 +2587,8 @@ impl Evaluator<'_> {
     /// Gives the slots no entry names a value from the type keys of
     /// `keyed` (IEEE 1800-2017 §10.9.2): of the keys whose type matches a
     /// slot's type under §6.22.1, the last written wins, so the keys are
-    /// read backwards and each winning entry is read once, in the type of
-    /// its key, and shared by the slots it initializes. A key no slot takes
+    /// read backwards and each winning entry is read in the destination
+    /// type and shared by the slots it initializes. A key no slot takes
     /// is not read. `Err` is what was reported.
     fn type_keyed_slots<'t>(
         &mut self,
@@ -2325,14 +2609,14 @@ impl Evaluator<'_> {
             for slot in of_type {
                 keyed.named[slot] = true;
                 let destination = slot_type(slot);
-                let Some(value) = keyed.cache.read(self, item, ty, destination, want)? else {
+                let Some(value) = keyed.cache.read(self, item, destination, want)? else {
                     continue;
                 };
                 keyed
                     .budget
-                    .charge_slot(destination, &value, 1)
+                    .charge_slot(destination, value, 1)
                     .map_err(|message| self.error(node.text_range(), message))?;
-                keyed.values[slot] = Some(value.into_owned());
+                keyed.values[slot] = Some(value.clone());
             }
         }
         Ok(())
@@ -2354,7 +2638,7 @@ impl Evaluator<'_> {
         if !has_subparts || entry_kind(&value) == Some(SyntaxKind::ASSIGN_PATTERN) {
             return Ok(Fallback::Whole(item));
         }
-        let ty = self.pattern_expr(&value, SELF, false).ty;
+        let ty = self.pattern_expr(&value, None, false).ty;
         if ty == DataType::Error {
             return Err(Self::poison());
         }
@@ -2450,15 +2734,13 @@ impl Evaluator<'_> {
         accepts_default: fn(&DataType, &DataType) -> bool,
         want: bool,
     ) -> Result<Filled, Evaluated> {
-        if let Some((key, item)) = keys
+        if let Some((_, item)) = keys
             .typed
             .iter()
             .rev()
             .find(|(key, _)| ty.matches_type(key))
         {
-            return Ok(Filled::Given(
-                self.read_entry(node, item, key, ty, keys, want)?,
-            ));
+            return Ok(Filled::Given(self.read_entry(node, item, ty, keys, want)?));
         }
         if ty.has_pattern_subparts() && !keys.takes_whole(ty, accepts_default) {
             // A recursively assembled value occupies one slot in addition
@@ -2477,9 +2759,7 @@ impl Evaluator<'_> {
         match keys.default {
             Fallback::Whole(item) | Fallback::Typed(item, _) => {
                 keys.defaulted = true;
-                Ok(Filled::Given(
-                    self.read_entry(node, item, ty, ty, keys, want)?,
-                ))
+                Ok(Filled::Given(self.read_entry(node, item, ty, keys, want)?))
             }
             Fallback::None => Ok(Filled::Missing),
         }
@@ -2617,25 +2897,22 @@ impl Evaluator<'_> {
         Ok(Filled::Given(value))
     }
 
-    /// An entry read in the type `ty` for a destination of type
-    /// `destination`: once for all the types that match `ty`, and each copy
-    /// of its value is charged. `Err` is what was reported.
+    /// Read an entry in its destination type and charge each retained copy.
     fn read_entry<'i>(
         &mut self,
         node: &SyntaxNode,
         item: &'i ast::PatternItem,
-        ty: &DataType,
         destination: &DataType,
         keys: &mut Keys<'_, 'i>,
         want: bool,
     ) -> Result<Option<Value>, Evaluated> {
-        let value = keys.cache.read(self, item, ty, destination, want)?;
-        if let Some(value) = &value {
+        let value = keys.cache.read(self, item, destination, want)?;
+        if let Some(value) = value {
             keys.budget
                 .charge(destination, value, 1, keys.count_parts)
                 .map_err(|message| self.error(node.text_range(), message))?;
         }
-        Ok(value.map(Cow::into_owned))
+        Ok(value.cloned())
     }
 
     /// The error of a pattern without a `default` for the slot `slot`, of
@@ -2710,9 +2987,9 @@ impl Evaluator<'_> {
         if let Err(message) = budget.check() {
             return self.error(node.text_range(), message);
         }
-        let mut copies = EntryCache::default();
+        let mut copies = EntryCache::new(target);
         let mut values = Vec::new();
-        let capacity = pattern_capacity(target);
+        let capacity = array_capacity(target);
         for (placed, part) in placed.iter().zip(parts) {
             let value = match placed {
                 Placed::Entry(item) => {
@@ -2722,10 +2999,14 @@ impl Evaluator<'_> {
                     }
                     evaluated.value.map(Cow::Owned)
                 }
-                Placed::Copy(value) => match copies.copy(self, value, part, want) {
-                    Ok(value) => value,
-                    Err(reported) => return reported,
-                },
+                Placed::Copy(value) => {
+                    match copies.get(self, value.text_range(), part, want, |this| {
+                        this.value_for(value, part, want, false)
+                    }) {
+                        Ok(value) => value.map(Cow::Borrowed),
+                        Err(reported) => return reported,
+                    }
+                }
             };
             // Check every entry, but charge and copy only the values kept
             // by a bounded queue (§7.10.3).
@@ -2897,7 +3178,7 @@ impl Evaluator<'_> {
                 "an element of an assignment pattern has no value",
             );
         };
-        self.value_for(&value, ty, want)
+        self.value_for(&value, ty, want, item.is_default())
     }
 
     /// One value of an assignment pattern, the value of an entry or one of
@@ -2905,17 +3186,29 @@ impl Evaluator<'_> {
     /// the member it is written for. A pattern of its own is typed by that
     /// element or member and gives it a value part by part (IEEE 1800-2017
     /// §10.9.2).
-    fn value_for(&mut self, value: &ast::Expr, ty: &DataType, want: bool) -> Evaluated {
+    fn value_for(
+        &mut self,
+        value: &ast::Expr,
+        ty: &DataType,
+        want: bool,
+        default: bool,
+    ) -> Evaluated {
         // When checking an already failed initializer, the destination still
         // supplies this entry's type. Its siblings can be checked in theirs.
-        let evaluated = self.pattern_entry(value, ty, want);
+        let evaluated = self.pattern_entry(value, ty, want, default);
         if self.checking_parameter_reads && !want && evaluated.ty == DataType::Error {
             return Evaluated::new(ty.clone(), None);
         }
         evaluated
     }
 
-    fn pattern_entry(&mut self, value: &ast::Expr, ty: &DataType, want: bool) -> Evaluated {
+    fn pattern_entry(
+        &mut self,
+        value: &ast::Expr,
+        ty: &DataType,
+        want: bool,
+        default: bool,
+    ) -> Evaluated {
         if let Some(inner) = value.node() {
             if let Some(evaluated) =
                 self.assignment_pattern_in(inner, Some(ty), want, self.pattern_origin)
@@ -2929,7 +3222,9 @@ impl Evaluator<'_> {
             ast::Expr::Node(kind) => (kind.syntax().text_range(), kind.syntax().text()),
             ast::Expr::Str(token) | ast::Expr::Token(token) => (token.text_range(), token.text()),
         };
-        let evaluated = self.pattern_expr(value, Context::of_target(ty), want);
+        // A default key gives braces no unpacked array context (§10.8).
+        let target = (!(default && ty.array().is_some())).then_some(ty);
+        let evaluated = self.pattern_expr(value, target, want);
         if evaluated.ty == DataType::Error {
             return Self::poison();
         }
@@ -2975,10 +3270,17 @@ impl Evaluator<'_> {
         Evaluated::new(ty.clone(), Some(converted))
     }
 
-    fn pattern_expr(&mut self, value: &ast::Expr, ctx: Context, want: bool) -> Evaluated {
+    fn pattern_expr(
+        &mut self,
+        value: &ast::Expr,
+        target: Option<&DataType>,
+        want: bool,
+    ) -> Evaluated {
+        let ctx = target.map_or(SELF, Context::of_target);
         match value {
             ast::Expr::Node(kind) => {
-                let evaluated = self.assignment_source(kind.syntax(), ctx, want);
+                let evaluated =
+                    self.assignment_source(kind.syntax(), target, want, self.pattern_origin);
                 self.only_value(evaluated, kind.syntax().text_range())
             }
             ast::Expr::Str(token) => self.string_literal(token, ctx),
@@ -3012,6 +3314,16 @@ impl Evaluator<'_> {
 /// width alone: a target of another type names no union either.
 pub(super) const UNTYPED_TAGGED: &str = "`tagged` makes a value of a tagged union, and nothing \
      around it gives the type of the union: write it in a cast";
+
+/// An assignment pattern that nothing gives a type: it has no
+/// self-determined one, and stands as a side of an assignment-like context
+/// whose other side has a type, or after a type of its own (IEEE 1800-2017
+/// §10.9, §10.8). An operand of an operator, of a comparison, of a cast or
+/// of a system function, a condition, a `case` item and the initializer of
+/// a parameter written without a type are no such context. The words hold
+/// where a reader passes no target too.
+pub(super) const UNTYPED_PATTERN: &str = "an assignment pattern has no type of its own, and \
+     nothing here gives it one: write the type before it, as in `T'{...}`";
 
 /// The one place the grammar gives `new[...]` (IEEE 1800-2017 §7.5.1).
 pub(super) const MISPLACED_NEW: &str = "`new[...]` stands only as the whole right-hand side of a \
@@ -3052,97 +3364,102 @@ enum ResolvedKey<'a> {
     Type(DataType),
 }
 
-/// Converted values of winning entries, shared by all slots of one pattern,
-/// and of the values of the lists of replications, shared by their copies.
-/// A value is held without queue bounds, and each destination applies its
-/// own.
-#[derive(Default)]
-struct EntryCache<'i> {
-    entries: Vec<(&'i ast::PatternItem, Evaluated)>,
-    /// The values of the lists of replications, by where each is written.
-    copies: Vec<(TextRange, Evaluated)>,
+/// Winning keyed entries and expressions in replicated lists are shared
+/// by source location within one pattern (§10.9). Matching queue types can
+/// retain different prefixes, so cache the result for each set of bounds.
+struct EntryCache {
+    entries: Vec<CachedEntry>,
+    has_members: bool,
 }
 
-impl<'i> EntryCache<'i> {
-    /// Borrow a cached entry until the budget admits its copy. A bounded
-    /// destination needs the converted value to count only what it keeps.
-    fn for_slot<'a>(value: &'a Value, destination: &DataType) -> Cow<'a, Value> {
-        if destination.without_queue_bounds().is_some() {
-            Cow::Owned(value.convert_to(destination))
-        } else {
-            Cow::Borrowed(value)
+struct CachedEntry {
+    at: TextRange,
+    evaluated: Evaluated,
+    reads: Option<SharedReads>,
+}
+
+impl EntryCache {
+    fn new(target: &DataType) -> Self {
+        // Only distinct struct members can give the same entry different
+        // queue bounds. For homogeneous arrays, keep just the final value,
+        // so a bounded queue need not hold on to discarded input arrays.
+        let base = target.array().map_or(target, ArrayType::base_element);
+        Self {
+            entries: Vec::new(),
+            has_members: matches!(base, DataType::Struct(_)),
         }
     }
 
-    /// The value of `value`, of the list of a replication, read in the
-    /// type `ty` of the element or member its copy gives a value to: once
-    /// for each such type, and shared by every copy of that type. `Err` is
-    /// what was reported.
-    fn copy(
-        &mut self,
-        evaluator: &mut Evaluator<'_>,
-        value: &ast::Expr,
-        ty: &DataType,
-        want: bool,
-    ) -> Result<Option<Cow<'_, Value>>, Evaluated> {
-        let at = value.text_range();
-        let index = self
-            .copies
-            .iter()
-            .position(|(seen, evaluated)| *seen == at && evaluated.ty.matches_type(ty));
-        let index = match index {
-            Some(index) => index,
-            None => {
-                let unbounded = ty.without_queue_bounds();
-                let evaluated = evaluator.value_for(value, unbounded.as_ref().unwrap_or(ty), want);
-                if evaluated.ty == DataType::Error {
-                    return Err(evaluated);
-                }
-                let index = self.copies.len();
-                self.copies.push((at, evaluated));
-                index
-            }
-        };
-        Ok(self.copies[index]
-            .1
-            .value
-            .as_ref()
-            .map(|value| Self::for_slot(value, ty)))
-    }
-
-    /// The value of the entry `item`, read in the type `ty` once for all
-    /// the types that match it, for a destination of type `destination`.
     fn read(
         &mut self,
         evaluator: &mut Evaluator<'_>,
-        item: &'i ast::PatternItem,
+        item: &ast::PatternItem,
         ty: &DataType,
-        destination: &DataType,
         want: bool,
-    ) -> Result<Option<Cow<'_, Value>>, Evaluated> {
-        // A converted value also proves the entry type-checks. A type check
-        // alone cannot supply a value when a later slot needs one.
-        let index = self.entries.iter().position(|(entry, evaluated)| {
-            std::ptr::eq(*entry, item)
-                && evaluated.ty.matches_type(ty)
-                && (!want || evaluated.value.is_some())
+    ) -> Result<Option<&Value>, Evaluated> {
+        self.get(evaluator, item.syntax().text_range(), ty, want, |this| {
+            this.pattern_value(item, ty, want)
+        })
+    }
+
+    /// Borrow the result until the budget admits its copy. An earlier
+    /// type check alone cannot supply a value to a later slot.
+    fn get(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        at: TextRange,
+        ty: &DataType,
+        want: bool,
+        evaluate: impl FnOnce(&mut Evaluator<'_>) -> Evaluated,
+    ) -> Result<Option<&Value>, Evaluated> {
+        let matches = |entry: &CachedEntry| entry.at == at && entry.evaluated.ty.matches_type(ty);
+        let index = self.entries.iter().position(|entry| {
+            matches(entry)
+                && entry.evaluated.ty.queue_bounds().eq(ty.queue_bounds())
+                && (!want || entry.evaluated.value.is_some())
         });
         let index = match index {
             Some(index) => index,
             None => {
-                let unbounded = ty.without_queue_bounds();
-                let evaluated =
-                    evaluator.pattern_value(item, unbounded.as_ref().unwrap_or(ty), want);
+                // Rebuild the contextual result for a different bound, but
+                // read the same items and predicates only once. A surrounding
+                // entry already sharing its reads covers nested patterns.
+                let share = want
+                    && self.has_members
+                    && ty.queue_bounds().next().is_some()
+                    && evaluator.shared_reads.is_none();
+                if share {
+                    let reads = self
+                        .entries
+                        .iter()
+                        .filter(|entry| matches(entry))
+                        .find_map(|entry| entry.reads.clone())
+                        .unwrap_or_default();
+                    evaluator.shared_reads = Some(reads);
+                }
+                let evaluated = evaluate(evaluator);
+                let reads = if share {
+                    evaluator.shared_reads.take()
+                } else {
+                    None
+                };
                 if evaluated.ty == DataType::Error {
                     return Err(evaluated);
                 }
                 let index = self.entries.len();
-                self.entries.push((item, evaluated));
+                self.entries.push(CachedEntry {
+                    at,
+                    evaluated,
+                    reads,
+                });
                 index
             }
         };
-        let value = self.entries[index].1.value.as_ref().filter(|_| want);
-        Ok(value.map(|value| Self::for_slot(value, destination)))
+        Ok(self.entries[index]
+            .evaluated
+            .value
+            .as_ref()
+            .filter(|_| want))
     }
 }
 
@@ -3157,7 +3474,7 @@ struct Keyed<'a> {
     default: Option<&'a ast::PatternItem>,
     /// Type keys in source order.
     typed: Vec<(DataType, &'a ast::PatternItem)>,
-    cache: EntryCache<'a>,
+    cache: EntryCache,
     /// The type the pattern gives a value to.
     target: DataType,
     budget: AggregateSize,
@@ -3291,7 +3608,7 @@ struct Keys<'k, 'i> {
     typed: &'k [(DataType, &'i ast::PatternItem)],
     default: Fallback<'i>,
     budget: &'k mut AggregateSize,
-    cache: &'k mut EntryCache<'i>,
+    cache: &'k mut EntryCache,
     /// Whether the slot is retained separately in a variable-size value.
     count_parts: bool,
     /// Whether the `default` has given a part its value.
@@ -3323,8 +3640,8 @@ impl Keys<'_, '_> {
     }
 }
 
-/// The number of leading elements a pattern's target can retain (§7.10.3).
-fn pattern_capacity(target: &DataType) -> usize {
+/// The number of leading elements an array target can retain (§7.10.3).
+fn array_capacity(target: &DataType) -> usize {
     match target.array().and_then(|array| array.dims.first()) {
         Some(ArrayDimension::Queue { bound: Some(bound) }) => {
             ArrayDimension::bounded_queue_capacity(*bound)

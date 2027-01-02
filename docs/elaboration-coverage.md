@@ -45,7 +45,7 @@ table, under a heading that names the row: `What is not elaborated` and
 | Packed and unpacked array dimensions | IEEE 1364-2005 clause 3; IEEE 1800 §6.7 | done |
 | Dynamic arrays, queues and associative arrays | IEEE 1800 §6.7 | not started |
 | Structures, unions, enumerations, typedefs, and the `const`, `rand` and lifetime qualifiers | IEEE 1800 clause 6 | partial |
-| Implicit nets and `default_nettype` | IEEE 1364-2005 clause 3; IEEE 1800 §6.10 | done |
+| Implicit nets and `default_nettype` | IEEE 1364-2005 §4.5, IEEE 1800 §6.10 | done |
 | Modules, instances and the top-level modules | IEEE 1364-2005 §12.1; IEEE 1800 clause 23 | done |
 | Instance arrays of modules, gates and user-defined primitives | IEEE 1364-2005 clauses 7, 8, §12.1; IEEE 1800 clauses 23, 28, 29 | partial |
 | Port declarations and connections | IEEE 1364-2005 §12.3; IEEE 1800 clause 23 | partial |
@@ -135,6 +135,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - The methods `len`, `getc`, `tolower`, `toupper`, `compare`, `icompare` and `substr` of a string parameter are read through the typing evaluator (IEEE 1800 §6.16.1, §6.16.3 to §6.16.8) in a parameter initializer, a range bound, a generate condition, an instance override and a `$display` probe.
 - A conditional expression is read by the typing layer's evaluator with the names of the scope, as a constant function is run: the arm a known condition selects is evaluated and the other is typed and not run (IEEE 1800 §11.4.11), and the arms are read in the width and the signedness of the expression around them, their context (§11.8.2);
 - an ambiguous condition with string arms returns the common string if they agree and the empty string if they differ (§11.4.11, Table 7-1), a bare integral arm beside a string is converted to a string as an iapyx extension, and a parameter with no written type takes the state of its type from the typing layer.
+- An ambiguous condition with two array arms of one length that differ returns them combined element by element, in a parameter initializer and in a constant function: each element that agrees, and what Table 7-1 gives the type of each that does not (§11.4.11).
 - The bit-vector queries and `$countbits` (IEEE 1800 §20.9), and `$bits`, `$clog2` and the array query functions (§20.6, §20.7, §20.8; #523), are read through the typing layer's evaluator, in a parameter initializer, a range bound, a generate condition, an instance override, a defparam value and a `$display` probe alike, as a constant function is: a specparam, a net or a variable by its declared type and none of its value (§11.2.1), an array and a type parameter by their own, a type parameter written with a packed dimension as a packed array of it, and a string value as the packed constant of its characters, one NUL byte for none.
 - A named argument, an omitted one, a `with` clause and a range after an integer atom type are errors at the call or at the argument, in a branch a known condition leaves too.
 - The elaborator no longer reads the family itself.
@@ -165,13 +166,17 @@ table, under a heading that names the row: `What is not elaborated` and
 - The step of a loop generate construct, a compound assignment over the loop index (§27.4, §10.7), is the same operation read over two values.
 - The reduction methods `sum`, `product`, `and`, `or` and `xor` of an unpacked array, with and without a `with` clause (IEEE 1800-2017 §7.12.3), are read by the typing layer's evaluator in a parameter initializer, a range bound and a generate condition, and in a constant function one of these calls: `localparam W = A.sum with (int'(item));` of `localparam bit [3:0] A[2] = '{4'd15, 4'd2};` is 17.
 - An `inside` expression (§11.4.13) and a streaming concatenation (§11.4.14) are read by the typing layer's evaluator wherever elaboration reads a constant, in a parameter initializer, a range bound, a generate condition, a case selector, a loop limit and a defparam value alike (#526): the left operand is compared with each candidate by `==`, a string among them, and the bits are taken in the order the slice size names.
-- A `matches` expression (§11.4.13), an assignment pattern (§10.9) and `type(...)` as a value (§6.23) are refused in that layer's words, in each of those places; `type(...)` is read there as an operand of `==`, `!=`, `===` and `!==` beside another, and as the selector and the items of a `case` that holds nothing else.
+- A `matches` expression (§11.4.13), an assignment pattern that nothing gives a type (§10.9) and `type(...)` as a value (§6.23) are refused in that layer's words, in each of those places, the first as a construct that layer does not read and the other two as errors of the language; `type(...)` is read there as an operand of `==`, `!=`, `===` and `!==` beside another, and as the selector and the items of a `case` that holds nothing else.
 - `new`, an increment and a decrement, and an assertion or a constraint expression are reported by elaboration where they stand.
-- A tagged union expression in a constant expression is the typing layer's to read (IEEE 1800-2017 §11.9): one that no context gives a union, as the value of a parameter written without a type, a range bound, a generate condition or an override, is an error of the design at the expression, reported once. The initializer of an integral parameter is read in the width of its type, so `localparam int Q = tagged Valid 1;` is reported in the same words. In a process expression a tagged union expression is reported by elaboration where it stands.
+- A `tagged` expression needs a tagged union type from its context (IEEE 1800-2017 §11.9). In a constant expression, the typing layer reports a missing union type once at `tagged`. A range bound, a generate condition and an override of an integral or untyped parameter supply no union type. An integral parameter gives its initializer only a width, so `localparam int Q = tagged Valid 1;` gives the same error. In a process expression a tagged union expression is reported by elaboration where it stands.
+- When a parameter declares a tagged union type that elaboration cannot represent, the declaration or typedef reports the unsupported type. A `tagged` initializer, instance override or `defparam` value needs no cast. The declared type reaches through parentheses, both arms of a conditional and each corner of a `min:typ:max` (§10.8).
 
 **Tests**
 
 - `tests/elaboration_coverage.rs::typing`
+- `tests/elaboration.rs::a_tagged_initializer_keeps_the_context_of_an_unsupported_parameter_type`
+- `tests/elaboration.rs::a_tagged_override_of_an_integral_or_inferred_parameter_has_no_union_context`
+- `tests/elaboration.rs::an_unsupported_tagged_parameter_type_still_checks_the_override`
 - `tests/elaboration.rs::a_name_in_a_constant_expression_is_read_by_the_typing_layer`
 - `tests/elaboration.rs::a_select_reports_a_name_that_has_no_value_or_type`
 - `tests/elaboration.rs::a_hierarchical_name_the_typing_evaluator_reaches_is_reported_as_one`
@@ -263,6 +268,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_conditional_with_a_mathematical_function_or_conversion_checks_calls_and_selected_arguments`
 - `tests/elaboration.rs::a_conditional_of_two_array_arms_is_the_array`
 - `tests/elaboration.rs::an_ambiguous_string_conditional_returns_the_common_string_or_the_empty_string`
+- `tests/elaboration.rs::an_ambiguous_array_conditional_keeps_the_elements_that_agree`
 - `tests/elaboration.rs::a_conditional_only_needs_a_string_index_value_in_the_selected_arm`
 - `tests/elaboration.rs::a_string_index_requires_constant_values_only_in_selected_arms`
 - `tests/elaboration.rs::bit_query_requires_constant_values_only_in_selected_arms`
@@ -454,6 +460,70 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_coverage.rs::implicit_nets`
 - `tests/elaboration.rs::implicit_nets_are_declared_where_a_connection_or_an_assignment_needs_one`
 - `tests/elaboration.rs::timescale_and_default_nettype_apply_from_where_they_stand`
+- `tests/elaboration.rs::the_plan_and_connection_use_the_directives_of_their_compilation_unit`
+- `tests/elaboration.rs::an_operand_of_a_connection_or_of_a_driven_concatenation_declares_an_implicit_net`
+- `tests/elaboration.rs::every_use_of_an_implicit_net_names_the_one_net_of_the_default_type`
+- `tests/elaboration.rs::implicit_nets_are_declared_for_operands_and_not_for_selects_or_constants`
+- `tests/elaboration.rs::a_later_declaration_of_an_enclosing_scope_leaves_the_name_to_an_implicit_net`
+- `tests/elaboration.rs::an_earlier_use_cannot_bind_to_a_later_enclosing_declaration`
+- `tests/elaboration.rs::connections_and_reads_skip_a_later_shadowing_declaration`
+- `tests/elaboration.rs::planning_and_lowering_see_the_same_implicit_net`
+- `tests/elaboration.rs::a_port_type_query_uses_only_a_preceding_enclosing_typedef`
+- `tests/elaboration.rs::an_instance_index_in_a_connection_declares_no_net`
+- `tests/elaboration.rs::a_later_name_of_an_enclosing_scope_that_is_no_object_leaves_the_block_its_net`
+- `tests/elaboration.rs::a_connection_reads_a_later_parameter_of_its_own_scope`
+- `tests/elaboration.rs::an_unnamed_generate_block_does_not_take_the_name_of_an_implicit_net`
+- `tests/elaboration.rs::the_index_of_a_named_primitive_output_declares_no_net`
+- `tests/elaboration.rs::a_constant_count_or_width_in_a_connection_has_a_valid_value`
+- `tests/elaboration.rs::a_selected_replication_in_a_connection_needs_a_positive_count`
+- `tests/elaboration.rs::connection_counts_indices_and_bounds_require_integers`
+- `tests/elaboration.rs::a_function_returning_the_time_cannot_supply_a_packed_count`
+- `tests/elaboration.rs::only_a_prior_implicit_declaration_supplies_a_type_to_the_plan`
+- `tests/elaboration.rs::an_array_actual_keeps_the_binding_of_each_implicit_operand`
+- `tests/elaboration.rs::an_implicit_operand_cannot_hide_a_runtime_packed_replication_count`
+- `tests/elaboration.rs::grouped_output_destinations_declare_their_implicit_nets`
+- `tests/elaboration.rs::driven_net_indices_require_constants_even_after_an_implicit_declaration`
+- `tests/elaboration.rs::a_runtime_variable_select_can_be_read_or_written_procedurally`
+- `tests/elaboration.rs::a_string_replication_can_declare_its_count_before_a_type_query`
+- `tests/elaboration.rs::hierarchical_replication_checks_both_count_and_operand_types`
+- `tests/elaboration.rs::a_driven_part_select_cannot_use_an_implicit_net_as_a_bound_or_width`
+- `tests/elaboration.rs::a_hierarchical_type_query_does_not_hide_a_runtime_read_in_a_driven_select`
+- `tests/elaboration.rs::an_unread_constant_function_does_not_hide_a_runtime_packed_count`
+- `tests/elaboration.rs::a_runtime_count_in_a_connection_can_repeat_strings_but_not_bits`
+- `tests/elaboration.rs::a_scalar_select_is_invalid_in_a_process_or_primitive_terminal`
+- `tests/elaboration.rs::implicit_port_connections_only_bind_previously_declared_objects`
+- `tests/elaboration.rs::a_clocking_signal_cannot_use_a_later_enclosing_declaration`
+- `tests/elaboration.rs::a_connection_distinguishes_an_unread_constant_function_from_a_runtime_value`
+- `tests/elaboration.rs::a_read_cannot_select_a_bit_of_an_implicit_or_explicit_scalar`
+- `tests/elaboration.rs::a_continuous_assignment_can_write_a_string_byte_and_its_bits`
+- `tests/elaboration.rs::a_driven_select_declares_no_net_for_its_index`
+- `tests/elaboration.rs::invalid_continuous_assignment_targets_declare_no_nets`
+- `tests/elaboration.rs::default_nettype_none_refuses_each_operand_at_its_name_and_declares_nothing`
+- `tests/elaboration.rs::an_undeclared_name_outside_a_connection_or_a_whole_target_declares_no_net`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::an_operand_of_a_connection_or_of_a_driven_concatenation_is_an_implicit_net_as_the_references_read_it`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_later_declaration_around_a_generate_block_leaves_its_name_to_an_implicit_net_as_icarus_reads_it`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_name_in_the_index_of_a_select_in_a_connection_is_an_implicit_net_as_verilator_reads_it`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_select_a_constant_or_a_read_cannot_use_a_later_enclosing_declaration`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_later_local_wire_does_not_hide_a_visible_port_actual`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::an_implicit_net_is_neither_a_constant_bound_nor_a_vector`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::arrays_and_grouped_destinations_keep_their_implicit_net_operands`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_driven_select_cannot_read_the_value_of_an_implicit_net`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_continuously_driven_variable_requires_a_fixed_destination`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::an_instance_index_declares_no_net_as_verilator_reports`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_later_event_or_specparam_leaves_the_name_to_the_block`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_bound_and_a_count_stay_nonconstant_beside_a_constant_operand`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::type_queries_use_the_implicit_net_in_the_generate_block`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_later_enclosing_gate_leaves_the_name_to_the_block_as_both_references_read_it`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_later_enclosing_block_or_subroutine_leaves_the_name_to_the_block_as_icarus_reads_it`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_connection_reads_a_later_parameter_of_its_scope_as_verilator_does`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::both_references_refuse_an_invalid_constant_count_or_width`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_named_primitive_output_cannot_declare_its_index_as_icarus_reports`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_string_port_accepts_a_runtime_replication_count`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::implicit_port_connections_require_a_previous_declaration`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_later_net_cannot_hide_a_visible_replication_count`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_constant_function_can_supply_a_connection_bound_and_count`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_driven_select_cannot_declare_its_index_as_icarus_reports`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::both_references_refuse_a_replication_or_call_as_a_continuous_assignment_target`
 
 ### Modules, instances and the top-level modules
 
@@ -674,7 +744,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - A parameter declared `real`, `shortreal` or `realtime` keeps its element (IEEE 1800 §6.3.3, §6.20.2): a `shortreal` parameter, a scalar, an element of an array or one typed by a type parameter, by default and from an override, is listed as `shortreal`, matches `type(shortreal)` and holds its value rounded to single precision as a `shortreal` variable does, once from the value it is given, as the cast `shortreal'(...)` rounds it: an integral value or a string is not rounded to a `real` on the way, and an `x` or a `z` bit reads 0, and a `realtime` parameter is listed as `realtime` and matches `type(real)` and `type(realtime)` (§6.22.1);
 - no reference separates the two types, as `docs/typing-coverage.md` records.
 - The typing evaluator reads a parameter's written data type, a type parameter's data type and the unpacked dimensions of an array parameter, as it reads them for a variable of a constant function. A signing cast in a range bound signs the bound alone (IEEE 1800-2017 §6.24.1). An integer atom type, a real and a string take no packed dimension (§7.4.1, Annex A.2.2.1). A type parameter also takes `event` and `type(...)`. A packed range wider than 2^20 bits is refused (§6.9.1).
-- The typing evaluator reads an assignment pattern in the parameter's declared type, including in an instance override.
+- The typing evaluator reads an assignment pattern in the parameter's declared type, including in an instance override: at the top of the value, and in a branch of a conditional or a corner of a `min:typ:max` there (§10.8).
 - An inferred parameter initialized by a typed pattern keeps its element type and packed or fixed unpacked bounds (§6.20.2, §10.9). Generate conditions and the design use those same bounds. An override or `defparam` resolves the prefix in its source scope. See [Assignment patterns with an explicit type](typing-coverage.md#assignment-patterns-with-an-explicit-type).
 - A numeric unpacked parameter table can hold more than 2^20 bits in total, up to 100,000 elements of at most 2^20 bits each in an assignment pattern. The element limit counts the product of all unpacked dimensions, including those inferred from a typed pattern. It applies to the parameter and leaves larger typedefs available for variables.
 - A string array pattern counts the bytes of all its elements toward the 2^20-bit limit.
@@ -1397,6 +1467,8 @@ table, under a heading that names the row: `What is not elaborated` and
 
 - `tests/elaboration_coverage.rs::gates`
 - `tests/elaboration.rs::gates_check_their_terminals_and_keep_their_delay_and_strength`
+- `tests/elaboration_coverage.rs::the_gates_probe_holds_every_gate_under_the_definition_of_its_keyword`
+- `tests/elaboration_coverage.rs::a_gate_type_is_named_by_its_keyword_in_lower_case_alone`
 
 ### User-defined primitives
 
