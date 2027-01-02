@@ -3525,8 +3525,10 @@ variables beside a stream are checked as those of any concatenation are.
 An assignment pattern after its type, `{T'{a, b}, c} = v;`, is a
 `variable_lvalue` too (Annex A.8.5; §10.9), so as an operand it is a gap and
 no error: it is reported as unsupported where the statement runs, and the
-§10.9 row lists it. A pattern without a type has none to take from a
-concatenation, and is an error at the pattern.
+§10.9 row lists it. Verilator 5.054 reads the operand in a constant function
+and Icarus Verilog 13.0 gives a syntax error there (2027-01-02). A pattern
+without a type has none to take from a concatenation, and is an error at the
+pattern.
 
 ### An assignment to a member of a struct in a constant function
 
