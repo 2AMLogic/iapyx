@@ -3631,6 +3631,12 @@ or decrement, including in a `for` header and in a branch the function
 skips. A struct field named `size`, `len` or `next` remains writable, even
 in a queue element.
 
+The parser already rejects a target that ends in a call with an argument
+list or a select of one, such as `q.size()[0]` or `s.toupper().len()`. That
+error stands alone: the typing layer does not report the target again, in a
+concatenation either
+(`tests/elaboration.rs::a_write_to_a_method_result_in_a_constant_function_is_one_error`).
+
 The tests check the diagnostics directly because neither reference
 diagnoses these writes reliably. On 2027-01-02 we tested both references
 with `initial $display("%0d", f());` in place of `localparam int P = f();`.

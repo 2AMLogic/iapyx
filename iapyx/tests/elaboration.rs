@@ -6694,6 +6694,72 @@ fn a_constant_function_that_assigns_a_concatenation_gives_elaboration_its_value(
     }
 }
 
+/// The parser reports a write to the result of a call that has an argument
+/// list, and the constant evaluator reports one without. Either way the
+/// write is one error, whether it runs, is skipped or stands in a function
+/// whose call is skipped (IEEE 1800-2017 Annex A.8.2, A.8.5). Errors of the
+/// functions called in a rejected write are still reported.
+#[test]
+fn a_write_to_a_method_result_in_a_constant_function_is_one_error() {
+    let parsed = "a call result is not a variable";
+    let errors = |guard: &str, statement: &str, call: &str| {
+        let found = systemverilog(&format!(
+            "module top;
+               function automatic int bad();
+                 int q[$];
+                 q.size = 3;
+                 return 1;
+               endfunction
+               function automatic int f();
+                 int q[$], a;
+                 string s;
+                 {guard}{statement}
+                 return 1;
+               endfunction
+               localparam int P = {call};
+             endmodule"
+        ));
+        found
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.clone())
+            .collect::<Vec<_>>()
+    };
+    for (statement, message) in [
+        ("q.size()[0] = 1;", parsed),
+        ("q.size()[0] += 1;", parsed),
+        ("q.size()[0]++;", parsed),
+        ("++q.size()[0];", parsed),
+        ("s.toupper().len() = 3;", parsed),
+        ("{a, q.size()[0]} = 3;", parsed),
+        ("{>>{a, q.size()[0]}} = 3;", parsed),
+        ("for (a = 0; a < 1; q.size()[0] = 1) a++;", parsed),
+        ("for (q.size()[0] = 1; a < 1; a++) ;", parsed),
+        ("q.size[0] = 1;", "`q.size[0]` is not a variable"),
+        (
+            "s.toupper().len[0] = 1;",
+            "`s.toupper().len[0]` is not a variable",
+        ),
+    ] {
+        for (guard, call) in [("", "f()"), ("if (0) ", "f()"), ("", "1 ? 0 : f()")] {
+            assert_eq!(
+                errors(guard, statement, call),
+                [message],
+                "{guard}{statement} {call}"
+            );
+        }
+    }
+    for statement in ["q.size()[bad()] = 1;", "q.size()[0] = bad();"] {
+        for (guard, call) in [("if (0) ", "f()"), ("", "1 ? 0 : f()")] {
+            assert_eq!(
+                errors(guard, statement, call),
+                [parsed, "`q.size` is not a variable"],
+                "{guard}{statement} {call}"
+            );
+        }
+    }
+}
+
 /// An optional fold of a port expression can fail even when its operand
 /// is constant. An array needs the actual width, so its evaluator reports
 /// the unsupported construct. A failed parameter has its own diagnostic.

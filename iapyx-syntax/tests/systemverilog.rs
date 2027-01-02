@@ -12262,6 +12262,24 @@ fn a_write_through_a_call_requires_a_member_that_can_name_a_variable() {
             "{target} {write}"
         );
         assert_eq!(node(&parsed, TASK_ENABLE).text(), "next_stmt();");
+        // The tree answers as the parser did.
+        assert!(
+            ast::Lvalue::from_syntax(node(&parsed, LVALUE)).writes_call_result(),
+            "{target} {write}"
+        );
+    }
+    for target in [
+        "make().x[0]",
+        "make().g()[0].x[f()]",
+        "{a[f()], make().x}",
+        "a[f()[0]]",
+        "{>>{a, make().x}}",
+    ] {
+        let parsed = ok(&format!("module m; initial {target} = 1; endmodule"));
+        assert!(
+            !ast::Lvalue::from_syntax(node(&parsed, LVALUE)).writes_call_result(),
+            "{target}"
+        );
     }
     for body in [
         "initial ++f()[0];",

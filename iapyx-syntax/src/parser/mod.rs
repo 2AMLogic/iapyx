@@ -816,7 +816,7 @@ fn is_unary_keyword(kind: SyntaxKind) -> bool {
 }
 
 /// The alternatives to an identifier in an array method name (§A.8.2).
-fn is_array_method_keyword(kind: SyntaxKind) -> bool {
+pub(crate) fn is_array_method_keyword(kind: SyntaxKind) -> bool {
     matches!(kind, KW_unique | KW_and | KW_or | KW_xor)
 }
 
@@ -840,6 +840,7 @@ fn skip_node(events: &mut core::slice::Iter<'_, Event>) {
 /// A select preserves its receiver's status as a variable (§A.8.5). A
 /// property of a returned handle can name storage, but a method returns a
 /// value. Inspect only the targets, skipping arguments, indices and ranges.
+/// [`crate::ast::Lvalue::writes_call_result`] reads the same from the tree.
 fn writes_call_result(events: &[Event]) -> bool {
     let mut events = events.iter();
     while let Some(event) = events.next() {

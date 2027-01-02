@@ -954,6 +954,9 @@ fn walk_on(
                                 errors.record(checked);
                             }
                         }
+                        // The parser has reported an operand that is the
+                        // result of a call.
+                        Err(_) if ast::Lvalue::from_syntax(node.clone()).writes_call_result() => {}
                         Err(range) => {
                             errors.record(Err(BodyError::Invalid(range, NO_VARIABLE.into())));
                         }

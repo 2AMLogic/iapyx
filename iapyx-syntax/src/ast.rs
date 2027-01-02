@@ -12,6 +12,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::parser::is_array_method_keyword;
 use crate::syntax::{SyntaxElement, SyntaxNode, SyntaxToken};
 use crate::syntax_kind::SyntaxKind::{self, *};
 use crate::text::TextRange;
@@ -2896,6 +2897,35 @@ impl Lvalue {
     /// The expression assigned to.
     pub fn expr(&self) -> Option<SyntaxNode> {
         self.0.children().next()
+    }
+
+    /// Whether the target, or a target inside a concatenation, is the value
+    /// of a call or a select of one (IEEE 1800-2017 §A.8.5). The parser of
+    /// SystemVerilog has reported such a write as an error, and leaves no
+    /// error node in the tree.
+    pub fn writes_call_result(&self) -> bool {
+        let mut pending: Vec<_> = self.0.children().collect();
+        while let Some(node) = pending.pop() {
+            match node.kind() {
+                CALL => return true,
+                EXPR | PAREN_EXPR | SELECT_EXPR | CONCAT | STREAM_CONCAT => {
+                    pending.extend(node.children());
+                }
+                MEMBER_EXPR
+                    if node.children().any(|child| match child.kind() {
+                        ARG_LIST | WITH_CLAUSE => true,
+                        PATH_NAME => child
+                            .first_token()
+                            .is_some_and(|name| is_array_method_keyword(name.kind())),
+                        _ => false,
+                    }) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
     }
 }
 

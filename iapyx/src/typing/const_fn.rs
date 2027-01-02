@@ -1099,6 +1099,16 @@ impl<'a> Evaluator<'a> {
         true
     }
 
+    /// Stops at a write to the result of a call, which the parser has
+    /// reported.
+    fn refuse_call_result(&mut self, lvalue: &ast::Lvalue) -> Result<(), ()> {
+        if lvalue.writes_call_result() {
+            self.diags.encountered_syntax_error = true;
+            return Err(());
+        }
+        Ok(())
+    }
+
     /// A bare method call such as `q.size` or `s.toupper().len`, and any
     /// select or member of a call result, have a type but no storage (IEEE
     /// 1800-2017 Annex A.8.2, A.8.5).
@@ -1193,16 +1203,27 @@ impl<'a> Evaluator<'a> {
 
     /// Check a write and its operator in a function body without running it.
     /// Gives the expressions whose calls are still to be checked: those of a
-    /// write to a concatenation that were not typed, because an operand is
-    /// not read yet or because a `guarded` statement may not run (see [`Self::concat_target`]).
+    /// write the parser rejected, and those of a write to a concatenation
+    /// that were not typed, because an operand is not read yet or because a
+    /// `guarded` statement may not run (see [`Self::concat_target`]).
     fn check_update(&mut self, node: &SyntaxNode, guarded: bool) -> Vec<SyntaxNode> {
         use SyntaxKind::*;
-        let Some(target) = node
-            .child_node(LVALUE)
-            .and_then(|lvalue| ast::Lvalue::from_syntax(lvalue).expr())
-        else {
+        let Some(lvalue) = node.child_node(LVALUE).map(ast::Lvalue::from_syntax) else {
             return Vec::new();
         };
+        let Some(target) = lvalue.expr() else {
+            return Vec::new();
+        };
+        let value = ast::BlockingAssign::cast(node.clone()).and_then(|assign| assign.value());
+        if lvalue.writes_call_result() {
+            // The parser has reported the target. The calls in it and in
+            // the right-hand side are still checked.
+            let indices = concat_target::index_expressions(&target);
+            let mut untyped = indices.patterned;
+            untyped.extend(indices.plain);
+            untyped.extend(value.filter(|value| !has_pattern_or_tagged(value)));
+            return untyped;
+        }
         if ast::PathExpr::cast(target.clone()).is_some_and(|path| !self.check_writable(&path)) {
             return Vec::new();
         }
@@ -1213,7 +1234,6 @@ impl<'a> Evaluator<'a> {
                 DASH2 => Some(DASH),
                 kind => kind.compound_assignment_operator(),
             });
-        let value = ast::BlockingAssign::cast(node.clone()).and_then(|assign| assign.value());
         // A pattern deconstructs the value (§10.9), and has no type for an
         // operator to read.
         if let Some(pattern) = PatternTarget::cast(&target) {
@@ -3107,7 +3127,14 @@ impl Frame<'_> {
                 // A void member or a method result has no storage. Check
                 // the target without reading a tag or running the method.
                 LVALUE if mode == FrameMode::CheckDeclarations => {
-                    if let Some(target) = ast::Lvalue::from_syntax(node.clone()).expr() {
+                    let lvalue = ast::Lvalue::from_syntax(node.clone());
+                    if let Some(target) = lvalue.expr() {
+                        if lvalue.writes_call_result() {
+                            // The parser has reported the target.
+                            let indices = concat_target::index_expressions(&target).plain;
+                            pending.extend(indices.into_iter().rev().map(Visit::Node));
+                            continue;
+                        }
                         if matches!(target.kind(), MEMBER_EXPR | SELECT_EXPR)
                             || dotted_method(&target).is_some()
                         {
@@ -4838,6 +4865,7 @@ impl Frame<'_> {
                 "a timing control on an assignment in a constant function",
             );
         }
+        evaluator.refuse_call_result(&lvalue)?;
         let operator = assignment
             .syntax()
             .children_with_tokens()
@@ -6449,6 +6477,7 @@ impl Frame<'_> {
         kind: SyntaxKind,
         range: TextRange,
     ) -> Ran {
+        evaluator.refuse_call_result(lvalue)?;
         if let Some(concat) = lvalue.expr().and_then(ast::Concat::cast) {
             return self.assign_concat(evaluator, &concat, concat_target::Update::Step(kind));
         }
