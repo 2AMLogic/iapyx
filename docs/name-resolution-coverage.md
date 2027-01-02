@@ -2179,7 +2179,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `declare_bound_instances`
 - `declare_bound_nets`
 - `bound_net`
-- `lookup_connected`
+- `read_name`
 - `check_nested_binds`
 - `check_bind_parameters`
 - `resolve_bind`
@@ -2221,6 +2221,11 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_bound_checker_name_is_visible_only_in_its_targets`
 - `tests/name_resolution.rs::the_connections_of_a_bind_declare_implicit_nets_in_its_target`
 - `tests/name_resolution.rs::an_implicit_net_of_a_bind_is_in_the_instances_it_binds_into`
+- `tests/name_resolution.rs::an_implicit_net_of_a_bind_leaves_the_connections_of_another_instance_undeclared`
+- `tests/name_resolution.rs::a_shorthand_connection_of_a_bind_keeps_what_each_instance_connects`
+- `tests/name_resolution.rs::a_shorthand_connection_of_a_bind_reads_the_interface_of_each_instance`
+- `tests/name_resolution.rs::the_order_of_binds_into_different_instances_does_not_matter`
+- `tests/name_resolution.rs::an_implicit_net_in_a_pattern_branch_of_a_bind_is_read_in_its_target`
 - `tests/name_resolution.rs::an_implicit_net_of_a_bind_is_declared_after_the_names_of_its_target`
 - `tests/name_resolution.rs::default_nettype_applies_to_the_connections_of_a_bind_where_they_are_written`
 - `tests/name_resolution.rs::a_wildcard_import_of_its_target_leaves_a_bind_no_implicit_net`

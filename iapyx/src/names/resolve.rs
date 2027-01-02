@@ -44,7 +44,7 @@ use super::build::{
 };
 use super::instances::{ActiveBody, Declaration};
 use super::path::{Link, Path, Segment};
-use super::patterns::Step;
+use super::patterns::{ScopedChildren, Step};
 use super::symbol::{
     Direction, Element as DesignElement, ElementKind, Export, Instance, Scope, ScopeKind, Symbol,
     SymbolKind, WildcardImport,
@@ -1563,6 +1563,24 @@ enum Lack {
     Neither,
 }
 
+/// What a name is where it is read.
+enum Read {
+    /// The same in every instance that reads it, and no name a `bind`
+    /// directive introduces.
+    Shared(Result<SymbolId, Miss>),
+    /// What it is in each instance that reads it, where a directive
+    /// introduces the name in one of them (IEEE 1800 §23.11).
+    Each(Vec<(InstanceId, Result<SymbolId, Miss>)>),
+}
+
+/// The instances that do not find a name, each with the reason.
+fn missing_reads(found: &[(InstanceId, Result<SymbolId, Miss>)]) -> Vec<(InstanceId, Miss)> {
+    found
+        .iter()
+        .filter_map(|(reader, read)| Some((*reader, read.as_ref().err()?.clone())))
+        .collect()
+}
+
 struct Tables<'a> {
     scopes: &'a [Scope],
     elements: &'a [DesignElement],
@@ -1570,9 +1588,22 @@ struct Tables<'a> {
     /// Whether lookup is reading the actual ports or parameters of a bind
     /// instantiation from the target (IEEE 1800 §23.11).
     hide_unit: bool,
+    /// For a name read in one instance, the names on its scope chain that
+    /// `bind` directives introduce, each with the declaration that instance
+    /// has, if any (§23.11).
+    bound: &'a [(SymbolId, Option<SymbolId>)],
 }
 
 impl Tables<'_> {
+    /// What `scope` itself declares as `name`, in the instance it is read in.
+    fn declared(&self, scope: ScopeId, name: &str) -> Option<SymbolId> {
+        let &symbol = self.scopes[scope].symbols.get(name)?;
+        match self.bound.iter().find(|(shared, _)| *shared == symbol) {
+            Some(&(_, declaration)) => declaration,
+            None => Some(symbol),
+        }
+    }
+
     /// A member of a class, its base classes included.
     fn class_member(&self, element: ElementId, name: &str) -> Option<SymbolId> {
         self.scopes[self.elements[element].scope]
@@ -1749,7 +1780,7 @@ fn lookup_with_net_scope(
             .active_wildcards
             .get(name)
             .filter(|active| used.is_none_or(|used| used >= active.visible_from));
-        if let Some(&symbol) = current.symbols.get(name) {
+        if let Some(symbol) = t.declared(id, name) {
             let explicit = current.explicit_import_sites.contains_key(name)
                 || matches!(t.symbols[symbol].kind, SymbolKind::Imported { .. });
             let visible = if enclosing && !explicit {
@@ -2652,7 +2683,7 @@ pub(super) const MAX_WALK_DEPTH: usize = 256;
 struct Level {
     selector: Option<Box<PatternValues>>,
     conditional: bool,
-    children: super::patterns::ScopedChildren,
+    children: ScopedChildren,
 }
 
 /// Whether a name of `names`, which are in source order, is written under
@@ -2671,6 +2702,7 @@ impl Builder {
             elements: &self.elements,
             symbols: &self.symbols,
             hide_unit: self.in_bind == InBind::Target,
+            bound: &[],
         }
     }
 
@@ -3449,51 +3481,117 @@ impl Builder {
     }
 
     /// Wildcard activation and reference resolution both follow the
-    /// source-order decision made at an implicit-net position (§6.10).
+    /// source-order decision made at an implicit-net position (§6.10). With
+    /// `site`, a name that `bind` directives introduce is the one that
+    /// instance has, and is not found where it has none.
     fn lookup_at(
         &self,
         scope: ScopeId,
         name: &str,
         used: Option<Use>,
+        site: Option<InstanceId>,
     ) -> Result<(SymbolId, Option<WildcardBinding>), Miss> {
         let net_scope = used
             .and_then(|at| self.implicit_net_uses.get(&at))
             .cloned()
             .transpose()?;
-        lookup_with_net_scope(&self.tables(), scope, name, used, net_scope)
+        let bound: Vec<_> = site.map_or_else(Vec::new, |site| {
+            self.bound_names(scope, name)
+                .map(|symbol| (symbol, self.declaration_in(symbol, site)))
+                .collect()
+        });
+        let tables = Tables {
+            bound: &bound,
+            ..self.tables()
+        };
+        lookup_with_net_scope(&tables, scope, name, used, net_scope)
     }
 
     /// The simple name `name` as seen from `scope`; `used` is where, so
     /// that a declaration which follows the use is not found.
     fn lookup(&mut self, scope: ScopeId, name: &str, used: Option<Use>) -> Result<SymbolId, Miss> {
-        let (symbol, wildcard) = self.lookup_at(scope, name, used)?;
+        self.lookup_in(scope, name, used, None)
+    }
+
+    /// [`Self::lookup`] in the instance `site`, when it is given.
+    fn lookup_in(
+        &mut self,
+        scope: ScopeId,
+        name: &str,
+        used: Option<Use>,
+        site: Option<InstanceId>,
+    ) -> Result<SymbolId, Miss> {
+        let (symbol, wildcard) = self.lookup_at(scope, name, used, site)?;
         if let Some(binding) = wildcard {
             self.record_wildcard(name, used.map(|at| (at, at)), symbol, binding);
         }
         Ok(symbol)
     }
 
-    /// The signal `name` that a `.name` or a `.*` connects, which declares
-    /// no net (§6.10). What a `bind` directive declares is found where each
-    /// instance the connection is read in has it (§23.11).
-    fn lookup_connected(
+    /// The symbols `bind` directives introduce as `name` in the scopes
+    /// around a use in `scope`.
+    fn bound_names<'a>(
+        &'a self,
+        scope: ScopeId,
+        name: &'a str,
+    ) -> impl Iterator<Item = SymbolId> + 'a {
+        let start = (!self.bound.is_empty()).then_some(scope);
+        std::iter::successors(start, |&scope| self.scopes[scope].parent)
+            .filter_map(move |scope| self.scopes[scope].symbols.get(name).copied())
+            .filter(|symbol| self.bound.contains_key(symbol))
+    }
+
+    /// The declaration `symbol` stands for in the instance `reader`. A name
+    /// that `bind` directives introduce is declared by the one that binds
+    /// into that instance, and by none in the others (§23.11).
+    fn declaration_in(&self, symbol: SymbolId, reader: InstanceId) -> Option<SymbolId> {
+        match self.bound.get(&symbol) {
+            Some(name) => name
+                .at
+                .get(&self.declaring_instance(symbol, reader))
+                .copied(),
+            None => Some(symbol),
+        }
+    }
+
+    /// Whether a `bind` directive makes the declaration `symbol`.
+    fn is_bound_declaration(&self, symbol: SymbolId) -> bool {
+        let Symbol { scope, name, .. } = &self.symbols[symbol];
+        self.scopes[*scope]
+            .symbols
+            .get(name)
+            .and_then(|shared| self.bound.get(shared))
+            .is_some_and(|name| name.declarations.values().any(|&id| id == symbol))
+    }
+
+    /// The simple name `name` in each instance that reads it in `scope`, or
+    /// in `site` alone. The lookup in one instance does not see what a `bind`
+    /// directive declares in another (§23.11).
+    fn read_name(
         &mut self,
         scope: ScopeId,
         name: &str,
         used: Option<Use>,
-    ) -> Result<SymbolId, Miss> {
-        let symbol = self.lookup(scope, name, used)?;
-        let Some(bound) = self.bound.get(&symbol) else {
-            return Ok(symbol);
-        };
-        let declared: Option<Vec<SymbolId>> = self
-            .reference_sites(scope, &None)
-            .iter()
-            .map(|site| bound.at.get(site).copied())
+        site: Option<InstanceId>,
+    ) -> Read {
+        if self.bound_names(scope, name).next().is_none() {
+            return Read::Shared(self.lookup(scope, name, used));
+        }
+        let sites = self.reference_sites(scope, &site).to_vec();
+        let found: Vec<_> = sites
+            .into_iter()
+            .map(|site| (site, self.lookup_in(scope, name, used, Some(site))))
             .collect();
-        declared
-            .map(|declared| declared.first().copied().unwrap_or(symbol))
-            .ok_or(Miss::NotFound)
+        let shared = match found.first() {
+            Some((_, first)) if found.iter().all(|(_, read)| read == first) => first.clone(),
+            Some(_) => return Read::Each(found),
+            // No instance reads the name.
+            None => self.lookup(scope, name, used),
+        };
+        match shared {
+            Ok(symbol) if self.is_bound_declaration(symbol) => Read::Each(found),
+            shared => Read::Shared(shared),
+        }
     }
 
     /// The class of the built-in package `std` that `name` is, where `miss`
@@ -3631,7 +3729,7 @@ impl Builder {
                                 &name,
                                 Some(used),
                             ),
-                            None => self.lookup_at(scope, &name, Some(used)),
+                            None => self.lookup_at(scope, &name, Some(used), None),
                         };
                         if let Ok((symbol, Some(binding))) = found {
                             self.record_wildcard(&name, Some((used, used)), symbol, binding);
@@ -3906,18 +4004,67 @@ impl Builder {
         )
     }
 
-    fn miss(&mut self, file: FileId, node: &SyntaxNode, name: &str, miss: Miss) {
-        let range = node.text_range();
-        // The names of a directive are read with no position, so the use
-        // that `default_nettype none` forbids a net is looked up here.
-        let miss = match self.implicit_net_uses.get(&Use::at(file, node)) {
+    /// `miss`, or that `default_nettype none` forbids the net the name would
+    /// declare. The names of a directive are read with no position, so the
+    /// lookup does not say it of them.
+    fn miss_of_net(&self, file: FileId, node: &SyntaxNode, miss: Miss) -> Miss {
+        match self.implicit_net_uses.get(&Use::at(file, node)) {
             Some(Err(Miss::ForbiddenNet))
                 if self.in_bind == InBind::Target && matches!(miss, Miss::NotFound) =>
             {
                 Miss::ForbiddenNet
             }
             _ => miss,
-        };
+        }
+    }
+
+    /// Reports the instances in which `name`, written in the path `text`, is
+    /// not found while other instances find it or miss it for another reason,
+    /// once for each reason.
+    fn miss_in(
+        &mut self,
+        file: FileId,
+        node: &SyntaxNode,
+        name: &str,
+        text: &str,
+        missing: Vec<(InstanceId, Miss)>,
+    ) {
+        let mut reasons: Vec<(Miss, Vec<InstanceId>)> = Vec::new();
+        for (reader, miss) in missing {
+            let miss = self.miss_of_net(file, node, miss);
+            match reasons.iter_mut().find(|(reason, _)| *reason == miss) {
+                Some((_, readers)) => readers.push(reader),
+                None => reasons.push((miss, vec![reader])),
+            }
+        }
+        for (miss, readers) in reasons {
+            let place = self.among(&readers);
+            let message = match miss {
+                Miss::NotFound => format!("`{name}` is not declared {place} ({text})"),
+                Miss::ForbiddenNet => format!(
+                    "`{name}` is not declared {place}, and `default_nettype none` forbids an implicit net ({text})"
+                ),
+                Miss::DeclaredLater(symbol) => {
+                    format!("{}, {place} ({text})", self.used_before(symbol, file))
+                }
+                Miss::Ambiguous(packages) => {
+                    let names: Vec<&str> = packages
+                        .iter()
+                        .map(|&package| self.elements[package].name.as_str())
+                        .collect();
+                    format!(
+                        "`{name}` is ambiguous {place}: it is exported by {} ({text})",
+                        join(&names)
+                    )
+                }
+            };
+            self.error(file, node.text_range(), message);
+        }
+    }
+
+    fn miss(&mut self, file: FileId, node: &SyntaxNode, name: &str, miss: Miss) {
+        let range = node.text_range();
+        let miss = self.miss_of_net(file, node, miss);
         match miss {
             Miss::NotFound => {
                 // A package is in a name space of its own (§3.13): it is
@@ -5602,28 +5749,19 @@ impl Builder {
                 let Some(name) = simple_name(&path) else {
                     continue;
                 };
-                // What a directive declares is in the instances it binds
-                // into, and the others read the name without it.
                 let first = self.scopes[body]
                     .symbols
                     .get(&name)
                     .copied()
                     .filter(|first| self.bound.contains_key(first));
-                if first.is_some() {
-                    self.scopes[body].symbols.remove(&name);
-                }
-                let found = lookup(&self.tables(), read_in, &name, None);
-                if let Some(first) = first {
-                    self.scopes[body].symbols.insert(name.clone(), first);
-                }
-                if !matches!(found, Err(Miss::NotFound)) {
-                    continue;
-                }
                 let undeclared: Vec<InstanceId> = parents
                     .iter()
                     .copied()
-                    .filter(|parent| {
-                        first.is_none_or(|first| !self.bound[&first].at.contains_key(parent))
+                    .filter(|&parent| {
+                        matches!(
+                            self.lookup_at(read_in, &name, None, Some(parent)),
+                            Err(Miss::NotFound)
+                        )
                     })
                     .collect();
                 if undeclared.is_empty() {
@@ -9330,14 +9468,26 @@ impl Builder {
         matches!((lexical_head(declared), lexical_head(defined)), (Some(a), Some(b)) if a != b)
     }
 
-    /// Queue the children in source order, including the lexical scopes of
-    /// pattern expressions first encountered outside a statement walk.
-    fn queue(&mut self, pending: &mut Vec<Level>, scope: ScopeId, file: FileId, node: &SyntaxNode) {
+    /// The children of `node`, each in the scope it is read in. A scope of a
+    /// pattern first met here is in the instances of the scope around it.
+    fn indexed_children(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+    ) -> ScopedChildren {
         let before = self.scopes.len();
         let children = self.scoped_children(scope, file, node);
         for inner in before..self.scopes.len() {
             self.index_lexical_scope(inner);
         }
+        children
+    }
+
+    /// Queue the children in source order, including the lexical scopes of
+    /// pattern expressions first encountered outside a statement walk.
+    fn queue(&mut self, pending: &mut Vec<Level>, scope: ScopeId, file: FileId, node: &SyntaxNode) {
+        let children = self.indexed_children(scope, file, node);
         pending.push(Level {
             selector: None,
             conditional: Self::is_generate_conditional(node),
@@ -12903,29 +13053,36 @@ impl Builder {
                 // A defaulted input takes its default where the scope has
                 // no name of the port, and nothing is reported (§23.3.2.4).
                 let defaulted = self.defaulted_ports.contains(&symbol);
-                let target = match self.lookup_connected(scope, &port, used) {
-                    Ok(symbol) => Some(symbol),
-                    Err(Miss::DeclaredLater(symbol)) => {
-                        if !generic {
-                            let message = self.used_before(symbol, file);
-                            self.error(file, wildcard.text_range(), message);
-                        }
-                        None
-                    }
-                    Err(_) => {
-                        if !generic && !defaulted {
-                            self.error(
+                match self.read_name(scope, &port, used, None) {
+                    Read::Shared(found) => {
+                        let target = found.as_ref().ok().copied();
+                        match found {
+                            Err(Miss::DeclaredLater(symbol)) if !generic => {
+                                let message = self.used_before(symbol, file);
+                                self.error(file, wildcard.text_range(), message);
+                            }
+                            Err(_) if !generic && !defaulted => self.error(
                                 file,
                                 wildcard.text_range(),
                                 format!(
                                     "`.*` finds no `{port}` in scope for the port of `{type_name}`"
                                 ),
-                            );
+                            ),
+                            _ => {}
                         }
-                        None
+                        self.connection_reference(scope, file, wildcard.clone(), target);
                     }
-                };
-                self.connection_reference(scope, file, wildcard.clone(), target);
+                    Read::Each(found) => {
+                        if !generic {
+                            let mut missing = missing_reads(&found);
+                            missing.retain(|(_, miss)| {
+                                !defaulted || matches!(miss, Miss::DeclaredLater(_))
+                            });
+                            self.miss_in(file, wildcard, &port, ".*", missing);
+                        }
+                        self.connection_reference_in_each(scope, file, wildcard.clone(), &found);
+                    }
+                }
                 if let Some(port) = interface_port.filter(|_| selected) {
                     self.check_interface_connection(scope, file, &instance, port, wildcard);
                 }
@@ -13963,14 +14120,61 @@ impl Builder {
             uses.push((Use::at(file, &name), OrderedUse::Name(scope, text)));
             return;
         }
-        let target = match self.lookup_connected(scope, &text, self.used(file, &name)) {
-            Ok(symbol) => Some(symbol),
-            Err(miss) => {
+        let target = match self.read_name(scope, &text, self.used(file, &name), None) {
+            Read::Shared(Ok(symbol)) => Some(symbol),
+            Read::Shared(Err(miss)) => {
                 self.miss(file, &name, &text, miss);
                 None
             }
+            Read::Each(found) => {
+                let missing = missing_reads(&found);
+                self.miss_in(file, &name, &text, &text, missing);
+                self.connection_reference_in_each(scope, file, name, &found);
+                return;
+            }
         };
         self.connection_reference(scope, file, name, target);
+    }
+
+    /// The reference of a `.name` or a `.*` to a name that `bind` directives
+    /// introduce, with what it connects in each instance that reads it, as
+    /// the same name written in an expression has.
+    fn connection_reference_in_each(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: SyntaxNode,
+        found: &[(InstanceId, Result<SymbolId, Miss>)],
+    ) {
+        let mut sites: Vec<Site> = found
+            .iter()
+            .map(|&(instance, ref read)| {
+                let symbol = read.as_ref().ok().copied();
+                // An instance a directive binds is named in its parent.
+                let descended = symbol.and_then(|symbol| {
+                    let parent = self.declaring_instance(symbol, instance);
+                    self.instance_children
+                        .contains_key(&(parent, symbol))
+                        .then_some(parent)
+                });
+                Site {
+                    instance,
+                    target: symbol.map(Target::Symbol),
+                    descended,
+                }
+            })
+            .collect();
+        let first = sites.first().copied();
+        let target = first.and_then(|site| site.target);
+        compact_lexical_sites(&mut sites, target);
+        self.references.push(Reference {
+            node,
+            scope,
+            file,
+            target,
+            instance: first.and_then(|site| site.descended),
+            sites,
+        });
     }
 
     fn connection_reference(
@@ -14361,7 +14565,7 @@ impl Builder {
                 TAGGED_EXPR => same(node.children().skip(1).collect()),
                 STREAM_CONCAT => same(scalars_streamed(&ast::StreamConcat::from_syntax(node))),
                 CONDITIONAL_EXPR | MATCHES_EXPR | COND_PREDICATE => self
-                    .scoped_children(scope, file, &node)
+                    .indexed_children(scope, file, &node)
                     .filter_map(|step| match step {
                         Step::Read(read) | Step::Selector(read) => Some(read),
                         Step::Constant(_) | Step::Bind(..) => None,
@@ -15353,8 +15557,8 @@ impl Builder {
             return match first.keyword {
                 Some("this") | Some("super") => Resolved::single(Some(Target::Builtin), None),
                 _ if first.system => Resolved::single(Some(Target::Builtin), None),
-                _ => match self.lookup(scope, &first.text, self.used(file, node)) {
-                    Ok(symbol) if self.bound.contains_key(&symbol) => {
+                _ => match self.read_name(scope, &first.text, self.used(file, node), site) {
+                    Read::Each(_) => {
                         let mut resolved =
                             self.resolve_hierarchical(scope, file, node, parsed, usage, site);
                         // A simple expression names its declaration, including when
@@ -15375,7 +15579,7 @@ impl Builder {
                         }
                         resolved.compact_sites()
                     }
-                    Ok(symbol) => {
+                    Read::Shared(Ok(symbol)) => {
                         self.check_bare_member(scope, file, node, symbol, &first.text);
                         let array = self
                             .cursor_of(symbol, site)
@@ -15431,7 +15635,7 @@ impl Builder {
                         resolved.array = resolved.target.and(array);
                         resolved
                     }
-                    Err(miss) => {
+                    Read::Shared(Err(miss)) => {
                         let call = matches!(usage, PathUse::Call | PathUse::ArrayMethod);
                         if matches!(miss, Miss::NotFound) {
                             if let Some(found) =
@@ -15535,7 +15739,12 @@ impl Builder {
             _ if parsed.links.first() == Some(&Link::Scope) => {
                 Head::Lexical(self.scope_link(scope, file, node, parsed, usage, &text))
             }
-            _ => self.head(scope, file, &text, first, site),
+            _ => {
+                // A name alone is looked up in the scopes around it, and only
+                // a target instance is searched in the enclosing instances.
+                let simple = parsed.segments.len() == 1 && self.in_bind != InBind::Instance;
+                self.head(scope, file, &text, first, site, simple)
+            }
         };
         // Even readers that reach the same declaration can supply different
         // indices, or different type arguments. Keep their results separate
@@ -17296,20 +17505,53 @@ impl Builder {
         text: &str,
         first: &Segment,
         site: Option<InstanceId>,
+        simple: bool,
     ) -> Head {
-        let found = self.lookup(scope, &first.text, self.used(file, &first.node));
+        let used = self.used(file, &first.node);
+        let found = match self.read_name(scope, &first.text, used, site) {
+            Read::Shared(found) => found,
+            // Look for the name a `bind` directive introduces before
+            // searching upward from each reader.
+            Read::Each(read) => {
+                let mut found = Vec::new();
+                let mut missing = Vec::new();
+                for (reader, read) in read {
+                    let cursor = match read {
+                        Ok(symbol) => self
+                            .cursor_of(symbol, Some(reader))
+                            .or(simple.then_some(Cursor::Symbol(symbol)))
+                            .ok_or(Miss::NotFound),
+                        Err(miss) => Err(miss),
+                    };
+                    let starts = match cursor {
+                        Ok(cursor) => one(cursor),
+                        Err(miss) => {
+                            let starts = if simple {
+                                Vec::new()
+                            } else {
+                                self.search_upward(reader, &first.text, used)
+                            };
+                            if starts.is_empty() {
+                                missing.push((reader, miss));
+                            }
+                            starts
+                        }
+                    };
+                    found.push((reader, starts));
+                }
+                self.miss_in(file, &first.node, &first.text, text, missing);
+                return Head::Downward(found);
+            }
+        };
         if let Ok(symbol) = found {
             self.check_bare_member(scope, file, &first.node, symbol, &first.text);
         }
         match found {
-            // A bind or a conditional instantiation of a nested module or program
+            // A conditional instantiation of a nested module or program
             // can leave a child of this name in only some parents. Look
             // for that child before searching upward from each reader.
-            Ok(symbol)
-                if self.bound.contains_key(&symbol)
-                    || matches!(self.symbols[symbol].kind, SymbolKind::Element(id) if self.is_nested(id)) =>
+            Ok(symbol) if matches!(self.symbols[symbol].kind, SymbolKind::Element(id) if self.is_nested(id)) =>
             {
-                let used = self.used(file, &first.node);
                 let mut found = Vec::new();
                 let mut missing = Vec::new();
                 for &reader in self.reference_sites(scope, &site) {
@@ -17710,7 +17952,8 @@ impl Builder {
                 kind: ProblemKind::Implicit,
             });
         }
-        let Ok(symbol) = self.lookup(scope, name, None) else {
+        let parent = self.instances[site].parent;
+        let Ok(symbol) = self.lookup_in(scope, name, None, parent) else {
             return Connection::Unresolved;
         };
         let last = Segment {
@@ -17721,8 +17964,7 @@ impl Builder {
             selects: Vec::new(),
             assignment: None,
         };
-        let mut resolved =
-            Resolved::single(Some(Target::Symbol(symbol)), self.instances[site].parent);
+        let mut resolved = Resolved::single(Some(Target::Symbol(symbol)), parent);
         resolved.array = self.array_at(&Cursor::Symbol(symbol), &last);
         self.classify(port, &last, name, resolved, site, scope)
     }
@@ -18510,8 +18752,13 @@ impl Builder {
             }
             let mut lexical = Some(instance.scope);
             while let Some(id) = lexical {
-                if let Some(&symbol) = self.scopes[id].symbols.get(name).filter(|&symbol| {
-                    current != site || declared_before(&self.tables(), id, *symbol, used)
+                let declared = self.scopes[id].symbols.get(name).and_then(|&symbol| {
+                    instance
+                        .parent
+                        .map_or(Some(symbol), |parent| self.declaration_in(symbol, parent))
+                });
+                if let Some(symbol) = declared.filter(|&symbol| {
+                    current != site || declared_before(&self.tables(), id, symbol, used)
                 }) {
                     if let Some(cursor) = self.cursor_of(symbol, instance.parent) {
                         // The instance itself, found again by its declaration.
@@ -21953,9 +22200,9 @@ impl Builder {
     /// Where a symbol lets a hierarchical name go.
     fn cursor_of(&self, symbol: SymbolId, instance: Option<InstanceId>) -> Option<Cursor> {
         let instance = instance.map(|reader| self.declaring_instance(symbol, reader));
-        let symbol = match (self.bound.get(&symbol), instance) {
-            (Some(name), Some(parent)) => *name.at.get(&parent)?,
-            _ => symbol,
+        let symbol = match instance {
+            Some(parent) => self.declaration_in(symbol, parent)?,
+            None => symbol,
         };
         match &self.symbols[symbol].kind {
             SymbolKind::Instance { .. } => Some(
@@ -22050,6 +22297,7 @@ impl Design {
             elements: &self.elements,
             symbols: &self.symbols,
             hide_unit: false,
+            bound: &[],
         }
     }
 }
