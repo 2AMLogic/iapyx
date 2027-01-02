@@ -29,7 +29,7 @@ use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, Vec
 use crate::typing::declaration::{bind_enum_names, bind_typedef, declares_enum, signing_only};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
-    Context, Evaluated, Evaluator, Options, Spendings, ValueProbe, SELF,
+    Evaluated, Evaluator, Options, PatternOrigin, Spendings, ValueProbe, SELF,
 };
 use crate::typing::expr::{
     contains_call_or, counts_from_last, part_select_operator, position_counts_from_last,
@@ -1524,7 +1524,8 @@ impl<'a> Evaluator<'a> {
                     | SyntaxKind::ASSIGN_PATTERN
                     | SyntaxKind::TAGGED_EXPR
                     | SyntaxKind::MEMBER_EXPR
-            ) || dotted_method(&node).is_some()
+            ) || Self::array_braces(&node)
+                || dotted_method(&node).is_some()
                 || predicate_of(&node).is_some()
                 || ast::CaseStmt::cast(node).is_some_and(|case| case.is_matches())
         }) {
@@ -1801,7 +1802,8 @@ impl<'a> Evaluator<'a> {
         let evaluated = self
             .assignment_pattern(node, Some(ty), want)
             .unwrap_or_else(|| {
-                let evaluated = self.assignment_source(node, Context::of_target(ty), want);
+                let evaluated =
+                    self.assignment_source(node, Some(ty), want, PatternOrigin::Expression);
                 self.only_value(evaluated, node.text_range())
             });
         // A pattern can produce a value without reading every entry (§10.9).
@@ -1811,7 +1813,7 @@ impl<'a> Evaluator<'a> {
         if want
             && evaluated.value.is_some()
             && self.value_probe.is_none()
-            && takes_its_type(node)
+            && needs_target(node, ty)
             && self.skipped_expression(node, Some(ty), &mut Vec::new()).ty == DataType::Error
         {
             return Self::poison();
@@ -2052,7 +2054,8 @@ impl<'a> Evaluator<'a> {
                 frame.bind(declared_name, Local::Variable(binding, None));
                 if let Some(init) = declared.value() {
                     if mode != FrameMode::Execute {
-                        if mode == FrameMode::CheckDeclarations && !takes_its_type(&init) {
+                        if mode == FrameMode::CheckDeclarations && !needs_target(&init, &item_type)
+                        {
                             frame.check_bare_writes(self, &init);
                         } else {
                             frame.read_for_check(self, mode, |inner| {
@@ -2672,7 +2675,7 @@ impl Frame<'_> {
     /// Visit each statement once, including both arms of a branch and the
     /// body of a loop. Blocks and loop headers introduce lexical bindings.
     /// Before execution, check foreach headers, calls used as statements, and
-    /// calls that provide a target type for an assignment pattern.
+    /// expressions that take their type from the target.
     fn check_statement_types(
         &mut self,
         evaluator: &mut Evaluator<'_>,
@@ -2935,10 +2938,13 @@ impl Frame<'_> {
                     self.check_expression_type(evaluator, mode, &node, false);
                     continue;
                 }
-                // Check patterns and tagged values in their assignment or
-                // return context, even in an untaken branch (§10.9, §11.9).
-                BLOCKING_ASSIGN | INC_DEC_STMT | RETURN_STMT
-                    if mode == FrameMode::CheckDeclarations && !takes_its_type(&node) => {}
+                // Check a pattern or an unpacked concatenation in its
+                // assignment context. Other sources still have their calls
+                // checked below, each in its own context.
+                BLOCKING_ASSIGN | INC_DEC_STMT
+                    if mode == FrameMode::CheckDeclarations
+                        && !has_pattern_or_tagged(&node)
+                        && !self.assigns_array_concatenation(&node) => {}
                 // A void member has no storage. Type the destination without
                 // reading the active tag, which depends on execution.
                 LVALUE if mode == FrameMode::CheckDeclarations => {
@@ -2984,7 +2990,9 @@ impl Frame<'_> {
                 RETURN_STMT => {
                     if let Some(value) = ast::ReturnStmt::from_syntax(node.clone()).value() {
                         let target = self.result_type().unwrap_or(DataType::Error);
-                        if target != DataType::Error {
+                        if mode == FrameMode::CheckDeclarations && !needs_target(&value, &target) {
+                            self.check_expression_type(evaluator, mode, &value, false);
+                        } else if target != DataType::Error {
                             self.read_for_check(evaluator, mode, |inner| {
                                 inner.check_assignment(&value, &target);
                             });
@@ -3001,8 +3009,38 @@ impl Frame<'_> {
         Ok(())
     }
 
-    /// A call supplies its own formal types. Check its pattern arguments even
-    /// when another operand prevents typing the enclosing expression on its own.
+    /// A width guard can leave a reversed vector select on either side
+    /// of the write (#1071). Follow declared member and element types
+    /// without reading indices. A slice keeps its dimension, and the
+    /// ordinary update check resolves its bounds if this is an array.
+    fn assigns_array_concatenation(&self, node: &SyntaxNode) -> bool {
+        let Some(assign) = ast::BlockingAssign::cast(node.clone()) else {
+            return false;
+        };
+        assign.value().as_ref().is_some_and(array_source)
+            && assign
+                .lvalue()
+                .and_then(|lhs| self.declared_target(&lhs))
+                .is_some_and(|ty| ty.array().is_some())
+    }
+
+    fn declared_target(&self, lhs: &ast::Lvalue) -> Option<DataType> {
+        let path = ast::PathExpr::cast(lhs.expr()?)?;
+        let mut ty = self.declared(path.name()?)?;
+        for step in value_selections(path.syntax(), 1) {
+            let step = step.ok()?;
+            ty = match step.kind() {
+                SyntaxKind::PATH_NAME => ty.member(step.first_token_text()?)?.ty.clone(),
+                SyntaxKind::SELECT if ast::exprs(&step).count() == 1 => ty.array()?.element_type(),
+                SyntaxKind::SELECT => continue,
+                _ => return None,
+            };
+        }
+        Some(ty)
+    }
+
+    /// A call supplies its own formal types. Check its patterns and unpacked
+    /// concatenations even when the enclosing expression needs no type check.
     fn check_expression_type(
         &self,
         evaluator: &mut Evaluator<'_>,
@@ -3029,12 +3067,20 @@ impl Frame<'_> {
             return;
         }
         let mut check_calls_only = mode == FrameMode::CheckDeclarations;
+        let array_arguments = check_calls_only
+            && expression.language().is_systemverilog()
+            && expression.descendant(CONCAT).is_some();
         let mut calls = Vec::new();
         let mut pending = vec![expression.clone()];
         while let Some(node) = pending.pop() {
             if let Some(call) = ast::Call::cast(node.clone()) {
-                calls.push(call);
-                continue;
+                if has_pattern_or_tagged(&node) {
+                    calls.push(call);
+                    continue;
+                }
+                if !array_arguments || self.check_array_arguments(evaluator, &call, &mut pending) {
+                    continue;
+                }
             }
             check_calls_only |= matches!(
                 node.kind(),
@@ -3043,11 +3089,8 @@ impl Frame<'_> {
             pending.extend(children_in_scope(&node));
         }
         if check_calls_only {
-            // Calls within an argument are checked by the outer call.
             for call in calls.into_iter().rev() {
-                if takes_its_type(call.syntax()) {
-                    self.read_for_check(evaluator, mode, |inner| inner.call(&call, false));
-                }
+                self.read_for_check(evaluator, mode, |inner| inner.call(&call, false));
             }
             self.check_bare_writes(evaluator, expression);
         } else {
@@ -3055,11 +3098,51 @@ impl Frame<'_> {
         }
     }
 
-    /// Validate method names and argument counts during the declaration walk,
+    /// Each actual has its own assignment context (§10.8). Check only
+    /// braces passed to array ports. Keep the other arguments on the walk
+    /// for nested calls. Return false to walk the children as usual.
+    fn check_array_arguments(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        call: &ast::Call,
+        pending: &mut Vec<SyntaxNode>,
+    ) -> bool {
+        let Some(args) = call.args().filter(has_braced_argument) else {
+            return false;
+        };
+        let Some(function) = self.called_function(evaluator, call.callee()) else {
+            return false;
+        };
+        self.read_declarations(evaluator, |inner| {
+            let Some(matched) = inner.match_arguments(
+                &function,
+                function.name().unwrap_or_default(),
+                Some(&args),
+                call.syntax().text_range(),
+            ) else {
+                return;
+            };
+            for (actual, ty) in matched.actuals.into_iter().zip(matched.port_types) {
+                let Some(ast::Expr::Node(expr)) = actual.and_then(|arg| arg.expr()) else {
+                    continue;
+                };
+                let source = expr.syntax();
+                if let Some(ty) = ty
+                    .filter(|ty| ty.array().is_some() && Evaluator::has_array_concatenation(source))
+                {
+                    inner.check_assignment(source, &ty);
+                } else {
+                    pending.push(source.clone());
+                }
+            }
+        });
+        true
+    }
+
+    /// Validate method names, argument counts and unpacked concatenations,
     /// including standalone paths and statements that never run
     /// (IEEE 1800-2017 §6.16, §6.19.5, §7.5, §7.9, §7.10.2).
-    /// For a named receiver, type the path and report its errors without
-    /// reading arguments. Name resolution has already checked the body. A
+    /// Name resolution has already checked the body. A
     /// reduction of an array is typed whole, as its `with` clause gives the
     /// type it combines (§7.12.3).
     /// For an expression receiver, use [`Self::check_expression_method`].
@@ -3183,7 +3266,7 @@ impl Frame<'_> {
                     reduced.ty != DataType::Error
                 }
                 Some(call) => inner
-                    .method_argument_count(method, &receiver.ty, &MethodCall::from(call))
+                    .check_method_actuals(method, &receiver.ty, &MethodCall::from(call))
                     .is_ok(),
                 None => inner.no_arguments(method, &receiver.ty, &name).is_ok(),
             });
@@ -3241,7 +3324,7 @@ impl Frame<'_> {
                 return true;
             }
             if call.args.is_some() {
-                inner.method_argument_count(method, &ty, &call).is_ok()
+                inner.check_method_actuals(method, &ty, &call).is_ok()
             } else {
                 inner.no_arguments(method, &ty, &name).is_ok()
             }
@@ -3320,7 +3403,9 @@ impl Frame<'_> {
             };
             let item_type = self.read(evaluator, |inner| inner.with_dimensions(&ty, &declared));
             let value = match declared.value() {
-                Some(init) if mode == FrameMode::CheckDeclarations && !takes_its_type(&init) => {
+                Some(init)
+                    if mode == FrameMode::CheckDeclarations && !needs_target(&init, &item_type) =>
+                {
                     self.check_expression_type(evaluator, mode, &init, false);
                     None
                 }
@@ -6462,12 +6547,29 @@ fn foreach_dimensions(ty: &DataType) -> Vec<Iterated> {
     dimensions
 }
 
-/// Whether `node` writes a value that takes its type from its context, an
-/// assignment pattern or a tagged union expression, which is checked where
-/// its target is known (IEEE 1800-2017 §10.9, §11.9).
-fn takes_its_type(node: &SyntaxNode) -> bool {
+fn has_pattern_or_tagged(node: &SyntaxNode) -> bool {
     node.descendant(SyntaxKind::ASSIGN_PATTERN).is_some()
         || node.descendant(SyntaxKind::TAGGED_EXPR).is_some()
+}
+
+/// A dynamic array allocation also gives its initializer the target (§7.5.1).
+fn array_source(node: &SyntaxNode) -> bool {
+    Evaluator::has_array_concatenation(node)
+        || whole_expression::<ast::NewExpr>(node)
+            .and_then(|new| new.args())
+            .as_ref()
+            .is_some_and(has_braced_argument)
+}
+
+fn has_braced_argument(args: &ast::ArgList) -> bool {
+    args.exprs()
+        .any(|expr| expr.node().is_some_and(Evaluator::has_array_concatenation))
+}
+
+/// Whether to check the source in its declaration's type even when no
+/// value is read (IEEE 1800-2017 §10.9, §10.10, §11.9).
+fn needs_target(node: &SyntaxNode, ty: &DataType) -> bool {
+    has_pattern_or_tagged(node) || ty.array().is_some() && array_source(node)
 }
 
 /// The selects of the left-hand side of an assignment in a constant
