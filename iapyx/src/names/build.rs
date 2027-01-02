@@ -1227,7 +1227,7 @@ impl Builder {
             }
             ElementKind::Package => {
                 let package = ast::PackageDecl::from_syntax(node);
-                for item in package.items().collect::<Vec<_>>() {
+                for item in package.items() {
                     self.declare_item(scope, file, item);
                 }
             }
@@ -1295,7 +1295,7 @@ impl Builder {
         let Some(header) = header else {
             return;
         };
-        for import in header.imports().collect::<Vec<_>>() {
+        for import in header.imports() {
             self.declare_import(scope, file, &import);
         }
         if let Some(params) = header.params() {
@@ -1795,7 +1795,7 @@ impl Builder {
                 self.declare_subprogram(scope, file, &node, ScopeKind::Task, SymbolKind::Task);
             }
             Item::Generate(region) => {
-                for item in region.items().collect::<Vec<_>>() {
+                for item in region.items() {
                     self.declare_generate_item(scope, file, &item);
                 }
             }
@@ -1805,7 +1805,7 @@ impl Builder {
             Item::Export(node) => self.scopes[scope].exports.push(node),
             Item::Modport(modport) => {
                 if let Some(element) = self.element_of(scope) {
-                    for item in modport.items().collect::<Vec<_>>() {
+                    for item in modport.items() {
                         if let Some(owner) = item.name().and_then(|name| {
                             self.declare(
                                 scope,
@@ -3019,7 +3019,7 @@ impl Builder {
             self.declare_params(scope, file, &params, false);
         }
         let name = class.name().unwrap_or_default();
-        for item in class.items().collect::<Vec<_>>() {
+        for item in class.items() {
             if interface {
                 self.check_interface_class_item(file, name, &item);
             }

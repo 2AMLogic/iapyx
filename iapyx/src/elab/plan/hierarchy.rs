@@ -1356,24 +1356,10 @@ impl Builder {
             ScopeKind::Instance { definition }
         };
         let id = self.push_scope(Scope {
-            name: segment.local_name(),
-            segment,
-            kind,
-            parent,
-            children: Vec::new(),
-            incomplete_generates: Vec::new(),
-            file: design.definitions[definition].file,
-            params: Vec::new(),
-            specparams: Vec::new(),
-            genvars: Vec::new(),
-            declared_names: HashSet::new(),
-            implicit_nets: BTreeMap::new(),
-            string_counts: BTreeSet::new(),
-            processes: Vec::new(),
-            items: Vec::new(),
             instantiation,
             node,
             element,
+            ..Scope::new(segment, kind, parent, design.definitions[definition].file)
         });
         if root {
             self.roots.push(id);
@@ -2118,29 +2104,14 @@ impl Builder {
         let step_value = step.value();
         for _ in 0..MAX_ELEMENTS {
             let segment = ScopeSegment::new(block_name.as_str(), Some(current));
+            let kind = ScopeKind::Generate {
+                construct: GenerateConstruct::For,
+                named,
+                genvar: Some((variable.clone(), current)),
+            };
             let id = self.push_scope(Scope {
-                name: segment.local_name(),
-                segment,
-                kind: ScopeKind::Generate {
-                    construct: GenerateConstruct::For,
-                    named,
-                    genvar: Some((variable.clone(), current)),
-                },
-                parent: Some(scope),
-                children: Vec::new(),
-                incomplete_generates: Vec::new(),
-                file,
-                params: Vec::new(),
-                specparams: Vec::new(),
-                genvars: Vec::new(),
-                declared_names: HashSet::new(),
-                implicit_nets: BTreeMap::new(),
-                string_counts: BTreeSet::new(),
-                processes: Vec::new(),
-                items: Vec::new(),
-                instantiation: None,
                 node: Some(node.clone()),
-                element: None,
+                ..Scope::new(segment, kind, Some(scope), file)
             });
             let active = self.generate_truth(design, id, &condition);
             if active != Ok(true) {
@@ -2349,29 +2320,14 @@ impl Builder {
             name.unwrap_or_else(|| self.implicit_generate_name(parent, number)),
             None,
         );
+        let kind = ScopeKind::Generate {
+            construct,
+            named,
+            genvar: None,
+        };
         let id = self.push_scope(Scope {
-            name: segment.local_name(),
-            segment,
-            kind: ScopeKind::Generate {
-                construct,
-                named,
-                genvar: None,
-            },
-            parent: Some(parent),
-            children: Vec::new(),
-            incomplete_generates: Vec::new(),
-            file: self.file(parent),
-            params: Vec::new(),
-            specparams: Vec::new(),
-            genvars: Vec::new(),
-            declared_names: HashSet::new(),
-            implicit_nets: BTreeMap::new(),
-            string_counts: BTreeSet::new(),
-            processes: Vec::new(),
-            items: Vec::new(),
-            instantiation: None,
             node: Some(node),
-            element: None,
+            ..Scope::new(segment, kind, Some(parent), self.file(parent))
         });
         self.elab_items(design, id, items);
     }
@@ -2763,27 +2719,14 @@ impl Builder {
                 },
             ),
             None => {
+                let kind = ScopeKind::Gate {
+                    kind: target.name.clone(),
+                };
                 self.push_scope(Scope {
-                    name: segment.local_name(),
-                    segment,
-                    kind: ScopeKind::Gate {
-                        kind: target.name.clone(),
-                    },
-                    parent: Some(scope),
-                    children: Vec::new(),
-                    incomplete_generates: Vec::new(),
-                    file: self.file(scope),
-                    params: Vec::new(),
-                    specparams: Vec::new(),
-                    genvars: Vec::new(),
-                    declared_names: HashSet::new(),
-                    implicit_nets: BTreeMap::new(),
-                    string_counts: BTreeSet::new(),
-                    processes: Vec::new(),
-                    items: Vec::new(),
                     instantiation: Some(target.instantiation.clone()),
                     node: Some(node),
                     element,
+                    ..Scope::new(segment, kind, Some(scope), self.file(scope))
                 });
             }
         }

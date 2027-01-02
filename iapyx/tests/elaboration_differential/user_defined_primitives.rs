@@ -90,6 +90,40 @@ fn user_defined_primitives_are_read_as_both_references_read_them() {
             None,
         ),
         (
+            "a closing label naming another primitive",
+            program(
+                &format!("primitive p (output o, input a, input b);\n{COMBINATIONAL}endprimitive : other\n"),
+                "p u1 (o, a, b);\n",
+            ),
+            Language::SystemVerilog,
+            Verdict::Refuses("primitive end label `other` doesn't match primitive name `p`"),
+            Verdict::Refuses("End label 'other' does not match begin label 'p'"),
+            Some("`other` does not name the primitive `p` it closes"),
+        ),
+        // An escaped identifier is one name, whatever it spells (A.5.1).
+        (
+            "a closing label that escapes a keyword",
+            program(
+                &format!("primitive \\new (output o, input a, input b);\n{COMBINATIONAL}endprimitive : \\new \n"),
+                "\\new u1 (o, a, b);\n",
+            ),
+            Language::SystemVerilog,
+            Verdict::Read,
+            Verdict::Read,
+            None,
+        ),
+        (
+            "a closing label that escapes `::`",
+            program(
+                &format!("primitive \\p::other (output o, input a, input b);\n{COMBINATIONAL}endprimitive : \\p::other \n"),
+                "\\p::other u1 (o, a, b);\n",
+            ),
+            Language::SystemVerilog,
+            Verdict::Read,
+            Verdict::Read,
+            None,
+        ),
+        (
             "`reg` declared before `output`",
             program(
                 &format!(
