@@ -979,6 +979,92 @@ fn systemverilog_variable_output_names_keep_unpacked_dimensions() {
 }
 
 #[test]
+fn a_trailing_declaration_comma_leaves_the_semicolon_for_its_caller() {
+    fn check(language: Language, source: &str, names: &[&str]) -> SyntaxNode {
+        let parsed = language.parse(source);
+        let root = parsed.syntax();
+        assert_eq!(root.text(), source);
+        assert!(!root.contains_error_node(), "{}", dump(&root));
+
+        // Only the semicolons after a trailing comma have a space before them.
+        let expected: Vec<_> = source
+            .match_indices(" ;")
+            .map(|(at, _)| TextRange::at(at + 1, 1))
+            .collect();
+        let mut reported = Vec::new();
+        for diagnostic in parsed.diagnostics() {
+            assert_eq!(diagnostic.message, "expected a declaration name after `,`");
+            reported.push(diagnostic.range);
+        }
+        assert_eq!(reported, expected, "{source}\n{}", parsed.render("t"));
+
+        // No empty declaration item stands for the missing name.
+        let items: Vec<_> = root.descendants().filter_map(ast::DeclItem::cast).collect();
+        let read: Vec<_> = items.iter().map(|item| item.name().unwrap()).collect();
+        assert_eq!(read, names, "{}", dump(&root));
+        root
+    }
+
+    let sv = check(
+        Language::SystemVerilog,
+        "module t;
+          int a, ;
+          int b = 1, ;
+          wire w, ;
+          initial begin int c, ; c = 1; end
+          initial for (int i = 0, ; i < 2; i++) a = i;
+        endmodule",
+        &["a", "b", "w", "c", "i"],
+    );
+    let values: Vec<_> = sv
+        .descendants()
+        .filter_map(ast::DeclItem::cast)
+        .filter_map(|item| item.value())
+        .collect();
+    assert_eq!(
+        values.iter().map(SyntaxNode::text).collect::<Vec<_>>(),
+        ["1", "0"]
+    );
+    let loop_stmt = ast::ForStmt::cast(sv.descendant(FOR_STMT).unwrap()).unwrap();
+    let spec = loop_stmt.spec().unwrap();
+    assert_eq!(spec.child_node(EXPR).unwrap().text(), "i < 2");
+    assert_eq!(spec.child_node(BLOCKING_ASSIGN).unwrap().text(), "i++");
+    assert_eq!(loop_stmt.body().unwrap().text(), "a = i;");
+
+    let v = check(
+        Language::Verilog2005,
+        "module t;
+          reg a, ;
+          wire w, ;
+          integer i, ;
+          initial begin : blk reg c, ; c = 1; end
+        endmodule",
+        &["a", "w", "i", "c"],
+    );
+    for root in [sv, v] {
+        assert_eq!(root.descendant(BLOCKING_ASSIGN).unwrap().text(), "c = 1;");
+    }
+
+    check(
+        Language::SystemVerilog,
+        "module t; int a, b, /*missing*/ ; endmodule",
+        &["a", "b"],
+    );
+    check(
+        Language::SystemVerilog,
+        "typedef struct packed { int a, ; bit b; } s_t;",
+        &["a", "b"],
+    );
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        check(
+            language,
+            "module t(a); input a, ; wire b; endmodule",
+            &["a", "b"],
+        );
+    }
+}
+
+#[test]
 fn items_of_a_module_body_and_their_parts() {
     let source = "\
 module m;
