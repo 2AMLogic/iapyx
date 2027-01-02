@@ -15,6 +15,7 @@ use crate::typing::scope::identifier_key;
 
 /// The default net type by byte offset in one file (IEEE 1800 §6.10,
 /// §22.8). `None` records an explicit `` `default_nettype none ``.
+#[derive(Clone)]
 pub(crate) struct NetTypeHistory {
     changes: Vec<(u32, Option<NetType>)>,
 }

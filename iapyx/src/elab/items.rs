@@ -10,7 +10,7 @@ use iapyx_syntax::SyntaxNode;
 use super::array::{self, whole};
 use super::expr::AssignmentKind;
 use super::plan::ArrayElement;
-use super::{Ctx, DefId, Elaborator, PortExpression};
+use super::{Ctx, DefId, Elaborator, ImplicitNets, PortExpression};
 use crate::body_rules::{self, Body};
 use crate::connections::{match_connections, Matched, Reached, Refusal};
 use crate::design::{
@@ -19,6 +19,21 @@ use crate::design::{
     ProcessKind, Section, Select, StmtId, Strength, VectorKind,
 };
 use crate::typing::scope::identifier_key;
+
+/// Output and bidirectional terminals take net destinations (§28).
+pub(super) fn gate_drives(kind: GateKind, index: usize, count: usize) -> bool {
+    match kind {
+        GateKind::Buf | GateKind::Not => index + 1 < count,
+        GateKind::Pullup | GateKind::Pulldown => true,
+        GateKind::Tran
+        | GateKind::Tranif0
+        | GateKind::Tranif1
+        | GateKind::Rtran
+        | GateKind::Rtranif0
+        | GateKind::Rtranif1 => index < 2,
+        _ => index < kind.outputs().0,
+    }
+}
 
 impl Elaborator<'_> {
     /// A continuous assignment: a process with one assignment per `lvalue
@@ -36,7 +51,12 @@ impl Elaborator<'_> {
             else {
                 continue;
             };
-            let lhs = self.assignment_target(ctx, &target, true);
+            let destination = Ctx {
+                implicit_nets: ImplicitNets::Target,
+                fold_selects: true,
+                ..ctx
+            };
+            let lhs = self.assignment_target(destination, &target);
             let rhs = match ast::exprs(&pair).next() {
                 Some(value) => {
                     let rhs = self.lower_expr(ctx, &value);
@@ -333,7 +353,8 @@ impl Elaborator<'_> {
         }
         let expr = match written.node() {
             Some(node) => {
-                let expr = self.lvalue(ctx, node, true);
+                let implicit_nets = ImplicitNets::connection(driven);
+                let expr = self.lower_expr(ctx.with_implicit_nets(implicit_nets), node);
                 if ctx.array_actual {
                     let valid = !self.calls_a_system_task(expr)
                         && self.validate_array_actual(ctx, node, expr);
@@ -477,10 +498,7 @@ impl Elaborator<'_> {
                 let expr = connection.expr().and_then(|written| {
                     let expr = self.connection_expr(ctx, &written, index == 0)?;
                     if index == 0 {
-                        if ctx.array_actual {
-                            return self.driven_actual(ctx, expr, Some(&output?.name));
-                        }
-                        self.check_writable_target(expr);
+                        return self.driven_actual(ctx, expr, Some(&output?.name));
                     }
                     Some(expr)
                 });
@@ -548,16 +566,14 @@ impl Elaborator<'_> {
             let expr = match matched.connection.expr() {
                 Some(written) => self.connection_expr(ctx, &written, driven),
                 None if matched.connection.is_named() && node.child_node(ARG_LIST).is_none() => {
-                    // `.name` stands for `.name(name)`; `.name()` connects
-                    // nothing.
                     let name = matched.connection.name().unwrap_or_default();
-                    match self.resolve(ctx, name, self.name_loc(node)) {
-                        Some(object) => Some(self.builder.add_expr(Expr {
-                            kind: ExprKind::Ref(object),
-                            loc,
-                        })),
-                        None => None,
-                    }
+                    self.implicit_connection(ctx, name, self.name_loc(node), false)
+                        .map(|object| {
+                            self.builder.add_expr(Expr {
+                                kind: ExprKind::Ref(object),
+                                loc,
+                            })
+                        })
                 }
                 None => None,
             };
@@ -571,15 +587,7 @@ impl Elaborator<'_> {
             let loc = self.loc(matched.connections[wildcard.index].connection.syntax());
             for &index in &wildcard.ports {
                 let port = &ports[index];
-                // A defaulted input finds no name: it keeps its default,
-                // and nothing is reported (IEEE 1800 §23.3.2.4).
-                let declared = self.declarations_named(ctx, &port.name).next();
-                let object = match declared {
-                    Some(declaration) => self.referenced_object(declaration, &port.name, loc),
-                    None if port.default => None,
-                    None => self.resolve(ctx, &port.name, loc),
-                };
-                if let Some(object) = object {
+                if let Some(object) = self.implicit_connection(ctx, &port.name, loc, port.default) {
                     let expr = self.builder.add_expr(Expr {
                         kind: ExprKind::Ref(object),
                         loc,
@@ -603,6 +611,24 @@ impl Elaborator<'_> {
                 loc: loc.unwrap_or_else(|| Loc::new(self.unit, 0, 0)),
             })
             .collect()
+    }
+
+    /// Both `.name` and `.*` require a prior declaration, even in the
+    /// instantiating scope. Only a wildcard can leave a missing signal
+    /// to the port's default (IEEE 1800 §23.3.2.3, §23.3.2.4).
+    fn implicit_connection(
+        &mut self,
+        ctx: Ctx,
+        name: &str,
+        loc: Loc,
+        default: bool,
+    ) -> Option<ObjectId> {
+        let (visible, later) = self.visible_value(ctx.connection(false), name, loc);
+        match visible {
+            Some(declaration) => self.referenced_object(declaration, name, loc),
+            None if default => None,
+            None => self.missing_object(ctx, name, loc, later),
+        }
     }
 
     /// A connection the definition cannot take (IEEE 1800 §23.3.2),
@@ -813,7 +839,6 @@ impl Elaborator<'_> {
         };
         let loc = self.name_loc(node);
         let (fewest, most) = kind.terminals();
-        let outputs = kind.outputs().0;
         let Some(list) = instance.connections() else {
             return;
         };
@@ -835,17 +860,7 @@ impl Elaborator<'_> {
         let mut terminals = Vec::new();
         for (index, connection) in connections.iter().enumerate() {
             let loc = self.loc(connection.syntax());
-            let driven = match kind {
-                GateKind::Buf | GateKind::Not => index + 1 < count,
-                GateKind::Pullup | GateKind::Pulldown => true,
-                GateKind::Tran
-                | GateKind::Tranif0
-                | GateKind::Tranif1
-                | GateKind::Rtran
-                | GateKind::Rtranif0
-                | GateKind::Rtranif1 => index < 2,
-                _ => index < outputs,
-            };
+            let driven = gate_drives(kind, index, count);
             terminals.push(Connection {
                 port: Some(index as u32),
                 expr: self.gate_terminal_expr(ctx, kind, connection, loc, driven),

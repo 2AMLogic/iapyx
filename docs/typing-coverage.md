@@ -27,7 +27,8 @@ a status is not one of the three, a row that is done names something not
 done or any other status nothing, a row that reads something names no
 function of the crate and no test that shows it, the totals below
 disagree with the table, or a construct a row lists as not read is not
-reported as unsupported where it is written.
+reported as unsupported where it is written, or, where the parser does
+not read it yet, as a syntax error there.
 
 ## The table
 
@@ -1419,10 +1420,13 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - a keyed pattern counts the values held by slots containing variable-size arrays against one limit of 1048576, including empty associative arrays and copies of whole values;
 - diagnostics locate invalid counts, indices or member names, repeated names, indices or defaults, and missing values, in a nested pattern as at the top of an initializer;
 - a pattern written as an actual argument of a call, as the default value of an omitted argument, or as an argument of a method, has the type of the formal argument it is passed to (§13.5), as an initializer has the type of what it initializes
+- a pattern in a branch of a conditional or in a corner of a `min:typ:max` takes the type of the target of the assignment-like context around it, as a pattern at the top of the right-hand side does (§10.8): in the value of a typed parameter, of an instance override and of a `defparam`, as the value of a positional or a keyed entry of another pattern and of a tagged union expression, and in a constant function in an assignment, the initializer of a local, a `return`, an argument and the default of one. A branch beside a value that has a type of its own takes the target's, and each pattern is checked in it whichever branch the condition selects;
+- a pattern that no assignment-like context gives a type has none (§10.9; §10.8 lists those contexts and admits no other), and is an error at the pattern: the value of a parameter written without a type, an operand of an operator, of `==` beside a value that has a type, of `inside`, of a concatenation, a replication or a stream, of a system function, of a select and of `type`, a condition, the selector and an item of a `case`, the right-hand side of a compound assignment, the operand of a cast, whatever the cast writes, and a branch of a conditional that is the value of a `default` entry, a default correspondence being no assignment-like context (§10.8). A pattern with its type written before it, `T'{...}`, has one wherever it stands;
+- a pattern for a union, unpacked, packed or tagged, is an error at the pattern: it gives values to the elements of an array or to the members of a structure (§10.9.1, §10.9.2), and a union is neither. A `default` that reaches a member that is a union gives it its value as an assignment does, which a packed union takes and an unpacked one does not (§10.9.2)
 
 **What is not done**
 
-- a pattern for a `union` and an unprefixed pattern with `no type from its context`
+- `an assignment pattern as the target` of an assignment, which takes the right-hand side apart into its members (§10.9; Annex A.8.5): the parser reads no statement that opens with a pattern and reports a syntax error there, so nothing of it reaches this layer
 
 **Implemented by**
 
@@ -1448,9 +1452,25 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `assembled`
 - `argument_typed`
 - `bind_arguments`
+- `give_pattern_type`
+- `pattern_type`
+- `pattern_in_expression`
+- `reaches_assignment_pattern`
+- `no_pattern_parts`
 
 **Tests**
 
+- `tests/typing_sv.rs::an_assignment_like_context_reaches_a_pattern_in_a_branch_or_a_corner`
+- `tests/typing_sv.rs::a_pattern_in_a_branch_or_a_corner_is_checked_in_the_type_of_the_target`
+- `tests/typing_sv.rs::an_assignment_pattern_with_no_type_from_its_context_is_an_error`
+- `tests/typing_sv.rs::a_pattern_keeps_the_type_of_its_target_for_one_reading`
+- `tests/typing_sv.rs::an_assignment_pattern_for_a_union_is_an_error`
+- `tests/elaboration.rs::a_typed_parameter_reaches_a_pattern_in_a_branch_or_a_corner`
+- `tests/typing_differential.rs::patterns_in_a_branch_or_a_corner_match_verilator_at_runtime`
+- `tests/typing_differential.rs::verilator_gives_a_pattern_beside_an_equality_the_type_of_the_other_operand`
+- `tests/typing_differential.rs::verilator_refuses_an_assignment_pattern_for_a_union`
+- `tests/typing_differential.rs::verilator_refuses_an_assignment_pattern_that_nothing_gives_a_type`
+- `tests/typing_differential.rs::iverilog_reads_a_positional_pattern_for_a_packed_union_as_one_for_a_structure`
 - `tests/typing_differential.rs::keyed_dynamic_patterns_against_the_pinned_references`
 - `tests/typing_differential.rs::defaults_through_variable_size_dimensions_against_the_pinned_references`
 - `tests/typing_differential.rs::packed_struct_array_defaults_are_matched_member_by_member`
@@ -1513,7 +1533,6 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::keyed_assignment_patterns_charge_an_entry_before_the_next_is_read`
 - `tests/typing_sv.rs::an_unused_default_is_typed_for_an_array_and_not_read_for_a_struct`
 - `tests/typing_sv.rs::the_forms_of_an_assignment_pattern_are_reported_before_its_entries`
-- `tests/typing_sv.rs::the_other_forms_of_assignment_pattern_are_not_read_yet`
 - `tests/typing_sv.rs::type_keys_and_defaults_reach_into_unnamed_array_elements`
 - `tests/typing_sv.rs::type_keys_and_defaults_reach_into_unnamed_struct_members`
 - `tests/typing_sv.rs::type_keys_reach_into_packed_elements_of_array_patterns`
@@ -1698,8 +1717,11 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 **Rules**
 
 - A conditional with equivalent unpacked branch types keeps the aggregate type and reads the branch selected by a known condition.
-- Under an ambiguous condition both arms are read, as the arms of a real or a string conditional are, and compared for logical equality (§11.4.5): two arms of an unpacked type that agree give their common value, and two that differ give what Table 7-1 gives an aggregate, the default of each of its members and elements (Table 6-7), a dynamic array, a queue or an associative array holding none;
-- an arm with an unknown bit compares unknown, which is not equal, so two arms of one value that holds one give the default.
+- Under an ambiguous condition both arms are read, as the arms of a real or a string conditional are, and compared for logical equality (§11.4.5): two arms of an unpacked type that agree give their common value;
+- two arrays that differ, neither associative and both holding the same number of elements, are combined element by element: an element that agrees with the one at its position is kept, and one that does not takes what Table 7-1 gives the type of the element;
+- the elements correspond by position, whatever bounds each array was declared with (§6.22.2), and the element is what one index reads (§7.4.5), so a row of a matrix and a vector are each kept or defaulted as a whole;
+- every other pair of arms that differ gives what Table 7-1 gives the type itself: the default of each member of a struct (Table 6-7), and no element for an associative array and for two dynamic arrays or two queues of different lengths;
+- a part with an unknown bit compares unknown, which is not equal, so two arms of one value that holds one differ, and the element that holds it takes its default.
 - Under an ambiguous condition two string arms give their common value if equal and `""` otherwise (Table 7-1).
 - As an extension, iapyx also converts a bare packed integral arm beside a string before applying this rule.
 - A real that is no number takes the branch a nonzero real takes
@@ -1708,6 +1730,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 - `conditional`
 - `ambiguous_branches`
+- `differing_arms`
 - `arms_agree`
 - `string_branches`
 - `truth`
@@ -1716,6 +1739,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 - `tests/typing_sv.rs::conditional_of_array_values_keeps_the_array_type_in_patterns`
 - `tests/typing_sv.rs::an_ambiguous_condition_with_unpacked_branches_gives_the_common_value_or_the_default`
+- `tests/typing_sv.rs::an_ambiguous_condition_combines_arrays_of_one_length_element_by_element`
+- `tests/typing_sv.rs::an_ambiguous_condition_combines_the_arrays_of_a_constant_function_element_by_element`
 - `tests/typing_sv.rs::an_ambiguous_condition_with_unpacked_branches_is_read_in_a_constant_function`
 - `tests/typing_sv.rs::an_ambiguous_condition_with_unpacked_branches_reads_both_arms`
 - `tests/typing_sv.rs::a_branch_of_the_string_type_makes_a_conditional_a_string`
@@ -2787,23 +2812,53 @@ Measured on 2026-12-20 with `iverilog -g2012` and `vvp -n`, and with
 IEEE 1800-2017 §11.4.11 applies the rule of the string arms to arms of an
 unpacked type: under a predicate that is `x` or `z` both arms are evaluated
 and compared for logical equality (§11.4.5). Arms that agree give their
-common value. Arms that differ give the value Table 7-1 gives an aggregate,
-its default members and elements, which Table 6-7 gives each part: `x` in a
-four-state integral part, 0 in a two-state one, 0.0 in a real, the empty
-string and the first name of an enumeration; a dynamic array, a queue and an
-associative array hold no element. Each pair of parts compares under `==`, so
-an `x` or a `z` bit in either is not equal: for `logic [2]` holding
-`'{1'bx, 1'b0}`, two arms of that value give the default `'{1'bx, 1'bx}`,
-not the value itself. Two associative arrays agree when each key of one
-names an entry of the other whose element agrees, whatever the order of the
-entries.
+common value. What arms that differ give depends on their type.
+
+Two arrays that are not associative and hold the same number of elements
+are combined element by element. An element that matches the one at its
+position is returned, and one that does not gives the value Table 7-1 gives
+the type of the element. For `int D[2]` holding `'{1, 2}` and `E[2]` holding
+`'{1, 4}`, `1'bx ? D : E` is `'{1, 0}`: the first element is kept and the
+second is the default of an `int`. A dynamic array and a queue of those
+values keep both elements too, and two that differ in both positions give
+`'{0, 0}`, of size 2.
+
+The elements correspond by position, whatever bounds each array was
+declared with (§6.22.2). For `logic [3:0] A[2:1]` holding `'{4'hc, 4'ha}`
+and `B[-1:0]` holding `'{4'hd, 4'ha}`, `A[2]` stands beside `B[-1]`, and
+`1'bx ? A : B` is `'{4'hx, 4'ha}`. The element is what one index of the
+array reads (§7.4.5), and it is kept or defaulted as a whole. The vectors
+`4'hc` and `4'hd` differ in one bit and give `4'hx`, not the `4'b110x` that
+Table 11-20 gives two integral arms. Of the matrices `'{'{1, 2}, '{3, 4}}`
+and `'{'{1, 2}, '{3, 5}}` the second row differs, and the result is
+`'{'{1, 2}, '{0, 0}}`: the 3 that agrees is not kept.
+
+Every other pair of arms that differ gives the value Table 7-1 gives the
+type itself. A struct takes the default of each member, which Table 6-7
+gives each part: `x` in a four-state integral part, 0 in a two-state one,
+0.0 in a real, the empty string and the first name of an enumeration. Its
+members are not combined one by one, so two structs that differ in one
+member give the default of every member. An associative array holds no
+element, and neither do two dynamic arrays or two queues of different
+lengths.
+
+Each pair of parts compares under `==`, so an `x` or a `z` bit in either is
+not equal, and two arms of one value that holds such a bit differ. For
+`logic [3:0] W[2]` holding `'{4'b1x00, 4'ha}`, `1'bx ? W : W` is
+`'{4'hx, 4'ha}`: the element with the unknown bit takes its default and the
+other is kept. For `logic U[2]` holding `'{1'bx, 1'b0}` the result is
+`'{1'bx, 1'b0}`: the first element is the default of a `logic` and the
+second is the bit both arms hold. Two associative arrays agree when each key
+of one names an entry of the other whose element agrees, whatever the order
+of the entries.
 
 Both arms are evaluated, as the arms of a real or a string conditional are,
 so an arm that reads a variable, or pops a queue through its index, runs: for
 `int a[2][2]` and `idx` holding `{0, 1}`, `1'bx ? a[idx.pop_front()] :
-a[idx.pop_front()]` leaves `idx` empty and gives two rows that differ, so
-the default, and `1'b1 ? ... : ...` pops once and gives the first row. A
-known predicate reads the arm it selects and types the other alone.
+a[idx.pop_front()]` leaves `idx` empty and gives two rows that differ in
+each element, so `'{0, 0}`, and `1'b1 ? ... : ...` pops once and gives the
+first row. A known predicate reads the arm it selects and types the other
+alone.
 
 | Conditional, of `int D[2] = '{5, 6}` and `E[2] = '{7, 8}` | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
 |---|---|---|---|
@@ -2813,6 +2868,7 @@ known predicate reads the arm it selects and types the other alone.
 | `F = 1'bz ? E : D;` | `error: Array E needs an array index here.` | `%Error-UNSUPPORTED: Unsupported: don't know how to deal with tristate logic in the conditional expression` | `0 0` |
 | the same with a `localparam logic X = 1'bx` for the condition | `error: Array D needs an array index here.` | the same unsupported error | `0 0` |
 | `G = 1'bx ? S : T;`, `s_t` an unpacked struct | `sorry: Unpacked structs not supported.` | the same unsupported error | the default of `s_t` |
+| `g = c ? d : e;` in an initial block, of `logic c = 1'bx`, `int d[2] = '{1, 2}` and `e[2] = '{1, 4}` | `error: Array d needs an array index here.` | `g` is `1 4`, the false arm | `1 0` in a constant function: the element that agrees, and the default of the other |
 
 Verilator 5.054 treats `x` as 0 where both arms are names, as it does for a
 string conditional, and refuses the other forms. For `1'bx ?
@@ -2821,10 +2877,14 @@ row, `5 6`. For arms of a variable-size type it takes the false arm too:
 with `d` a dynamic array of two elements and `e` one of one element,
 `f = 1'bx ? d : e;` gives `f.size()` 1, where this crate gives 0. So the
 values are checked against the standard in `tests/typing_sv.rs` alone, and
-no differential case reads the form.
+no differential case reads the form. The constant function of the last row
+is read through elaboration too, in
+`tests/elaboration.rs::an_ambiguous_array_conditional_keeps_the_elements_that_agree`.
 
 Measured on 2026-12-21 with `iverilog -g2012` and `vvp -n`, and with
-`verilator --binary -Wno-fatal -Wno-lint -Wno-style --Mdir obj_dir`.
+`verilator --binary -Wno-fatal -Wno-lint -Wno-style --Mdir obj_dir`. The row
+of `d` and `e` was measured on 2027-01-01 with `iverilog -g2012` and with
+`verilator --binary -Wno-fatal`.
 
 ### Unpacked tagged unions
 
@@ -2882,6 +2942,72 @@ is reported there in the words above, where this layer, given the
 target, reports
 `` `tagged` makes a value of a tagged union, and the target has type `int` ``.
 Both are errors of the design, and `int` names no union.
+
+### An assignment pattern with no type from its context, and one for a union
+
+IEEE 1800-2017 §10.9 says an assignment pattern has no self-determined
+data type, and can be one of the sides of an assignment-like context when
+the other side has one. With a type written before it, it is an
+assignment pattern expression, which has a self-determined type and is
+not restricted to such a context. §10.8 lists the assignment-like
+contexts and what one reaches through: parentheses, the expressions of a
+`min:typ:max` and the second and third operands of a conditional. It
+says no other context is one, and names a static cast as none.
+
+So this crate reads a pattern in a branch or in a corner in the type of
+the target around it, and reports a pattern that no assignment-like
+context reaches as an error of the language, at the pattern:
+`` an assignment pattern has no type of its own, and nothing here gives it one: write the type before it, as in `T'{...}` ``.
+§10.9.1 and §10.9.2 give a pattern to an array and to a structure. A
+union is neither, so a pattern for one is an error at the pattern too:
+`` an assignment pattern constructs an array or a structure, and `union { int a, bit b }` is neither ``.
+
+| Source | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `localparam int A[2] = 1 ? '{1, 2} : '{3, 4};` | `sorry: unpacked array parameters are not supported yet.` | `A` is `1 2` | `1 2` |
+| `localparam int A[2] = ('{1, 2} : '{3, 4} : '{5, 6});` | the same | `3 4`, the `typ` corner | `3 4` |
+| `localparam int A[2] = 0 ? B : '{3, 4};`, `B` an `int` array of two | the same | `3 4` | `3 4` |
+| `a = c ? '{1, 2} : '{3, 4};` in a function, `a` an `int` array of two | `sorry: I do not know how to elaborate assignment patterns using old method.`, then an internal fault | reads it | reads it |
+| `localparam bit P = (B == '{1, 2});` | `sorry: unpacked array parameters are not supported yet.` | `P` is 1 | the first error |
+| `localparam P = '{1, 2};` | the internal fault | `Unsupported: Assignment pattern applies against non-struct/union data type: 'LOGIC_IMPLICIT'` | the first error |
+| `localparam P = '{1, 2} + a;` | the internal fault | `Unsupported/Illegal: Assignment pattern member not underneath a supported construct: ADD` | the first error |
+| `localparam int P = $bits('{1, 2});` | `P` is 1 | the same, of `ATTROF` | the first error |
+| `localparam a_t A = a_t'('{1, 2});`, `a_t` an `int` array of two | the internal fault | the same, of `CAST` | the first error |
+| `if ('{1, 2}) x = 1;` in an initial block | the internal fault | the same, of `IF` | the first error |
+| `localparam int A[2][2] = '{default: 0 ? '{5, 6} : '{3, 4}};` | a syntax error, as for every keyed pattern | the same, of `COND`, for each branch | the first error, for each branch |
+| `localparam int A[2][2] = '{0: 0 ? '{5, 6} : '{3, 4}, 1: '{7, 8}};` | the same syntax error | `3 4 7 8` | `3 4 7 8` |
+| `localparam u_t U = '{a: 5};`, `u_t` an unpacked union | `sorry: Unpacked structs not supported.` | `Assignment pattern cannot be used for union (IEEE 1800-2023 10.9)` | the second error |
+| `localparam u_t U = '{a: 8'd3};`, `u_t` a packed union of two bytes | a syntax error | the same error | the second error |
+| `localparam u_t U = '{8'd3, 8'd4};`, the same union | `U` is 4, in 8 bits | the same error | the second error |
+| `v = '{a: 5};` in an initial block, `v` an unpacked union | `sorry: Unpacked structs not supported.` | the same error | the second error |
+
+The references part from the standard on two rows. Verilator 5.054 gives
+a pattern beside `==` the type of the other operand, where §10.8 admits
+no operand of a comparison:
+`tests/typing_differential.rs::verilator_gives_a_pattern_beside_an_equality_the_type_of_the_other_operand`
+pins both readings. Icarus Verilog 13.0 reads a positional pattern for a
+packed union as one for a structure of its members and keeps the low
+bits
+(`tests/typing_differential.rs::iverilog_reads_a_positional_pattern_for_a_packed_union_as_one_for_a_structure`),
+and for one value reports `Struct assignment pattern expects 2
+element(s) in this context`. A `default` that reaches a member that is a
+union is no pattern for it: its value is assigned to the member
+(§10.9.2), which a packed union takes and an unpacked one does not.
+
+Elaboration reads the value of a typed parameter in the parameter's type
+where the value reaches a pattern, at its top, in a branch or in a corner,
+so `localparam logic [1:0] Q = 1 ? '{1, 0} : '{0, 1};` is `2'b10` there as
+here, in a default, an instance override and a `defparam`.
+
+A pattern as the target of an assignment, `'{a, b} = c;` (§10.9; Annex
+A.8.5), is not read: this crate's parser reports a syntax error at the
+pattern, as Icarus Verilog 13.0 does (`Syntax in assignment statement
+l-value.`). Verilator 5.054 refuses it without a type (`Assignment pattern
+member not underneath a supported construct: ASSIGN`) and reads it with
+one: `U'{a, b} = c;` gives `a` and `b` the elements of `c`.
+
+Measured on 2027-01-01 with `iverilog -g2012` and `vvp -n`, and with
+`verilator --binary -Wno-fatal`.
 
 ### Equality of unpacked values
 
@@ -3572,8 +3698,10 @@ do not know how to elaborate assignment_pattern expressions for ... type
 yet`. For `string S = '{"a"}`, measured on 2026-12-31, Verilator 5.054
 reports `Unsupported: Assignment pattern applies against non-struct/union data
 type: 'string'` and Icarus Verilog 13.0 `sorry: I don't know how to elaborate
-assignment_pattern expressions for string type yet`. A pattern for a union
-is still reported as unsupported where it is written.
+assignment_pattern expressions for string type yet`. A union is neither an
+array nor a structure, and a pattern for one is an error at the pattern
+too: see "An assignment pattern with no type from its context, and one for
+a union".
 
 ### An array assigned to an array of other bounds
 

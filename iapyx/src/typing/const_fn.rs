@@ -566,6 +566,13 @@ impl Resolver for SignatureScope<'_> {
         }
     }
 
+    fn constant_name_at(&self, name: &str, at: TextRange) -> ConstantName {
+        match self.local(name) {
+            Some(_) => self.constant_name(name),
+            None => self.parent.constant_name_at(name, at),
+        }
+    }
+
     fn is_hierarchical_receiver(&self, name: &str) -> bool {
         self.local(name).is_none() && self.parent.is_hierarchical_receiver(name)
     }

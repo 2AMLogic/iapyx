@@ -185,6 +185,32 @@ impl Operand<'_> {
     }
 }
 
+/// The error of a concatenation that holds nothing but replications with a
+/// count of zero (IEEE 1800-2017 §11.4.12.1).
+pub(crate) const NO_POSITIVE_OPERAND: &str =
+    "a replication with a count of zero shall appear only in a concatenation with an operand of \
+     a positive size";
+
+/// Why a value cannot be the count of a packed replication (IEEE 1800-2017
+/// §11.4.12.1); `None` for a valid one and for one with an error of its own.
+/// An operand of a concatenation alone can be repeated zero times. One rule
+/// for the typing layer and for lowering.
+pub(crate) fn replication_count_error(count: &Index, zero: bool) -> Option<&'static str> {
+    match count {
+        Index::Known { number } if *number < 0 => Some("a replication count shall not be negative"),
+        Index::Known { number: 0 } if !zero => Some("a replication count shall be positive"),
+        Index::Known { .. } | Index::Broken => None,
+        Index::Unknown => Some("a replication count shall be constant"),
+    }
+}
+
+/// A select reads the replication before its enclosing concatenation can
+/// ignore a zero-width operand (IEEE 1800-2017 §11.4.12.1).
+pub(crate) fn zero_count_select(count: &Index, node: &SyntaxNode) -> Option<&'static str> {
+    (matches!(count, Index::Known { number: 0 }) && node.child_node(SyntaxKind::SELECT).is_some())
+        .then_some("a select of a replication with a zero count")
+}
+
 impl Evaluator<'_> {
     // ---- unary (IEEE 1364-2005 §5.1.1, §5.1.6, §5.1.7; IEEE 1800-2017 §11.4.2, §11.4.6, §11.4.8) ----
 
@@ -949,8 +975,9 @@ impl Evaluator<'_> {
     /// are of two-state types, and gives a two-state type to the expression
     /// it stands in when each of the three gives it one. Under an ambiguous
     /// condition, arms of an unpacked type give their common value when they
-    /// agree and the default of the type otherwise (IEEE 1800-2017 §11.4.11,
-    /// Table 7-1).
+    /// agree. Arms that differ are combined element by element when they are
+    /// arrays of one length, and give the default of the type otherwise
+    /// (IEEE 1800-2017 §11.4.11, Table 7-1).
     pub(crate) fn conditional(
         &mut self,
         conditional: &ast::ConditionalExpr,
@@ -1248,10 +1275,8 @@ impl Evaluator<'_> {
     /// condition (IEEE 1800-2017 §11.4.11): both are read, as the arms of a
     /// real or a string conditional are, and compared for logical equality
     /// (§11.4.5). Arms that agree give their common value; arms that differ
-    /// give what Table 7-1 gives an aggregate, the default of each of its
-    /// members and elements (Table 6-7), a variable-size dimension holding
-    /// none. A condition that is no constant, or an arm that is one, gives
-    /// no value.
+    /// give what [`differing_arms`] combines them to. A condition that is no
+    /// constant, or an arm that is one, gives no value.
     fn ambiguous_branches(
         &mut self,
         node: &SyntaxNode,
@@ -1277,8 +1302,8 @@ impl Evaluator<'_> {
         if condition.is_none() {
             return Evaluated::new(ty.clone(), None);
         }
-        match Value::checked_initial(ty) {
-            Ok(default) => Evaluated::new(ty.clone(), Some(default)),
+        match differing_arms(ty, left, right) {
+            Ok(combined) => Evaluated::new(ty.clone(), Some(combined)),
             Err(message) => self.error(node.text_range(), message),
         }
     }
@@ -1348,11 +1373,7 @@ impl Evaluator<'_> {
             return self.selected(joined, node, ctx, want);
         }
         if width == 0 && ignored {
-            return self.error(
-                node.text_range(),
-                "a replication with a count of zero shall appear only in a concatenation with \
-                 an operand of a positive size",
-            );
+            return self.error(node.text_range(), NO_POSITIVE_OPERAND);
         }
         let packed = self.concatenated(read, width);
         self.selected(packed, node, ctx, want)
@@ -1533,6 +1554,35 @@ impl Evaluator<'_> {
         )
     }
 
+    /// Whether a replication of this concatenation permits a runtime
+    /// count (§6.16). A list of string literals becomes a string in that
+    /// case even though the concatenation alone has a packed type.
+    pub(crate) fn allows_runtime_count(&mut self, inner: &SyntaxNode) -> bool {
+        let operands = operands_of(inner);
+        string_literals(inner, &operands)
+            || operands
+                .iter()
+                .any(|part| self.element_type(part) == DataType::String)
+    }
+
+    /// The constant count of a packed replication, as
+    /// [`Self::constant_position`] reads it. A string repeats by a rule of
+    /// its own (§6.16) and gives `None`.
+    pub(crate) fn packed_count(
+        &mut self,
+        count: &SyntaxNode,
+        inner: &SyntaxNode,
+    ) -> Result<Option<Index>, String> {
+        let operands = operands_of(inner);
+        if operands
+            .iter()
+            .any(|part| self.element_type(part) == DataType::String)
+        {
+            return Ok(None);
+        }
+        self.constant_position(count)
+    }
+
     /// `{i {j, ..., k}}`: the count and the operands are self-determined; the
     /// width is the count times the concatenation's (Table 5-22). A list of
     /// the string type gives its characters `i` times over, as one string
@@ -1563,8 +1613,7 @@ impl Evaluator<'_> {
         // With literal operands the count determines the type: a constant
         // count gives a packed vector, a runtime count a string (§6.16).
         let literal_list = operands_of(&inner);
-        let literals =
-            node.language().is_systemverilog() && literal_list.iter().all(is_string_literal);
+        let literals = string_literals(&inner, &literal_list);
         let constant_count = if literals {
             match self.probe_constant(|probe| probe.index_element(count)) {
                 Ok(value) => value,
@@ -1587,30 +1636,19 @@ impl Evaluator<'_> {
         }
         let count_index =
             constant_count.unwrap_or_else(|| self.in_constant_scope().index_element(count));
-        let count = match count_index {
-            Index::Known { number, .. } if number >= 0 => number,
-            Index::Known { .. } => {
-                return self.error(
-                    count.text_range(),
-                    "a replication count shall not be negative",
-                );
-            }
-            Index::Unknown => {
-                return self.error(count.text_range(), "a replication count shall be constant");
-            }
-            Index::Broken => return Self::poison(),
+        if let Some(message) = replication_count_error(&count_index, ctx.zero_replication) {
+            let at = match count_index {
+                Index::Known { number: 0 } => node.text_range(),
+                _ => count.text_range(),
+            };
+            return self.error(at, message);
+        }
+        if let Some(message) = zero_count_select(&count_index, node) {
+            return self.unsupported(node.text_range(), message);
+        }
+        let Index::Known { number: count } = count_index else {
+            return Self::poison();
         };
-        if count == 0 && !ctx.zero_replication {
-            return self.error(node.text_range(), "a replication count shall be positive");
-        }
-        // A replication of zero width is ignored in its concatenation and
-        // names no bit a select could read (IEEE 1800-2017 §11.4.12.1).
-        if count == 0 && node.child_node(SyntaxKind::SELECT).is_some() {
-            return self.unsupported(
-                node.text_range(),
-                "a select of a replication with a zero count",
-            );
-        }
         let DataType::Vector(unit) = inner.ty else {
             return Self::poison();
         };
@@ -1799,6 +1837,37 @@ fn arms_agree(left: &Value, right: &Value) -> bool {
     logical_equality(left, right) == Bit::One
 }
 
+/// What two arms of the type `ty` that differ give under an ambiguous
+/// condition (IEEE 1800-2017 §11.4.11). Two arrays that are not associative
+/// and hold the same number of elements are combined element by element, in
+/// order, whatever bounds each was declared with (§6.22.2): an element that
+/// agrees with the one at its position is kept, and one that does not takes
+/// what Table 7-1 gives the type of the element. The element is what one
+/// index of the array reads (§7.4.5), so a row of a matrix is kept or
+/// defaulted as a whole, and a vector that differs in one bit loses the bits
+/// that agree with it. Every other pair gives what Table 7-1 gives the type
+/// itself: the default of each member of a struct, and no element for an
+/// associative array and for two variable-size arrays of different lengths.
+/// The message of an error is that of a default that is not constructed.
+fn differing_arms(ty: &DataType, left: Value, right: Value) -> Result<Value, String> {
+    match (ty, left, right) {
+        (DataType::Array(array), Value::Array(left), Value::Array(right))
+            if left.len() == right.len() =>
+        {
+            let absent = Value::checked_initial(&array.element_type())?;
+            let combined = left.into_iter().zip(right).map(|(left, right)| {
+                if arms_agree(&left, &right) {
+                    left
+                } else {
+                    absent.clone()
+                }
+            });
+            Ok(Value::Array(combined.collect()))
+        }
+        _ => Value::checked_initial(ty),
+    }
+}
+
 /// String ordering permits a string on both sides, or a string and a string literal.
 pub(super) fn can_order_strings(
     lhs: &SyntaxElement,
@@ -1829,6 +1898,10 @@ pub(super) fn is_unbounded_endpoint(bound: &SyntaxElement) -> bool {
             Some(ast::Expr::Token(token)) if token.kind() == SyntaxKind::DOLLAR
         ),
     }
+}
+
+fn string_literals(node: &SyntaxNode, operands: &[SyntaxElement]) -> bool {
+    node.language().is_systemverilog() && operands.iter().all(is_string_literal)
 }
 
 /// A string literal, including one surrounded by grouping parentheses.

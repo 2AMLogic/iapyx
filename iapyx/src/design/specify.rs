@@ -91,53 +91,31 @@ pub struct PulseLimits {
     pub error: ExprId,
 }
 
-/// What a pulse style or a showcancelled declaration has the outputs it
-/// names do (IEEE 1800 §30.7.4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PulseStyle {
-    /// `pulsestyle_onevent`: a pulse filtered to `x` is an `x` from the time
-    /// its leading edge is scheduled for. The default.
-    OnEvent,
-    /// `pulsestyle_ondetect`: the `x` starts when the pulse is detected.
-    OnDetect,
-    /// `showcancelled`: a pulse whose trailing edge is scheduled before its
-    /// leading one is an `x`.
-    ShowCancelled,
-    /// `noshowcancelled`: such a pulse leaves nothing. The default.
-    NoShowCancelled,
+spelled_enum! {
+    /// What a pulse style or a showcancelled declaration has the outputs it
+    /// names do (IEEE 1800 §30.7.4).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum PulseStyle: keyword, pub from_keyword {
+        /// `pulsestyle_onevent`: a pulse filtered to `x` is an `x` from the time
+        /// its leading edge is scheduled for. The default.
+        OnEvent => "pulsestyle_onevent",
+        /// `pulsestyle_ondetect`: the `x` starts when the pulse is detected.
+        OnDetect => "pulsestyle_ondetect",
+        /// `showcancelled`: a pulse whose trailing edge is scheduled before its
+        /// leading one is an `x`.
+        ShowCancelled => "showcancelled",
+        /// `noshowcancelled`: such a pulse leaves nothing. The default.
+        NoShowCancelled => "noshowcancelled",
+    }
 }
 
 impl PulseStyle {
-    pub const ALL: [PulseStyle; 4] = [
-        PulseStyle::OnEvent,
-        PulseStyle::OnDetect,
-        PulseStyle::ShowCancelled,
-        PulseStyle::NoShowCancelled,
-    ];
-
-    /// The keyword of the declaration.
-    pub fn keyword(self) -> &'static str {
-        match self {
-            PulseStyle::OnEvent => "pulsestyle_onevent",
-            PulseStyle::OnDetect => "pulsestyle_ondetect",
-            PulseStyle::ShowCancelled => "showcancelled",
-            PulseStyle::NoShowCancelled => "noshowcancelled",
-        }
-    }
-
     /// The subclause of IEEE 1800 that defines the declaration.
     pub fn clause(self) -> &'static str {
         match self {
             PulseStyle::OnEvent | PulseStyle::OnDetect => "§30.7.4.1",
             PulseStyle::ShowCancelled | PulseStyle::NoShowCancelled => "§30.7.4.2",
         }
-    }
-
-    /// The style a keyword declares.
-    pub fn from_keyword(keyword: &str) -> Option<PulseStyle> {
-        Self::ALL
-            .into_iter()
-            .find(|style| style.keyword() == keyword)
     }
 }
 
@@ -208,21 +186,23 @@ impl ModulePath {
     }
 }
 
-/// Which system timing check a [`TimingCheck`] is (IEEE 1800 §31.2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TimingCheckKind {
-    Setup,
-    Hold,
-    SetupHold,
-    Recovery,
-    Removal,
-    RecRem,
-    Skew,
-    TimeSkew,
-    FullSkew,
-    Period,
-    Width,
-    NoChange,
+spelled_enum! {
+    /// Which system timing check a [`TimingCheck`] is (IEEE 1800 §31.2).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum TimingCheckKind: name, pub from_name {
+        Setup => "$setup",
+        Hold => "$hold",
+        SetupHold => "$setuphold",
+        Recovery => "$recovery",
+        Removal => "$removal",
+        RecRem => "$recrem",
+        Skew => "$skew",
+        TimeSkew => "$timeskew",
+        FullSkew => "$fullskew",
+        Period => "$period",
+        Width => "$width",
+        NoChange => "$nochange",
+    }
 }
 
 /// What an argument of a system timing check is, by its position (IEEE 1800
@@ -281,39 +261,6 @@ impl TimingCheckArgument {
 }
 
 impl TimingCheckKind {
-    pub const ALL: [TimingCheckKind; 12] = [
-        TimingCheckKind::Setup,
-        TimingCheckKind::Hold,
-        TimingCheckKind::SetupHold,
-        TimingCheckKind::Recovery,
-        TimingCheckKind::Removal,
-        TimingCheckKind::RecRem,
-        TimingCheckKind::Skew,
-        TimingCheckKind::TimeSkew,
-        TimingCheckKind::FullSkew,
-        TimingCheckKind::Period,
-        TimingCheckKind::Width,
-        TimingCheckKind::NoChange,
-    ];
-
-    /// The name as it is written, `$setup`.
-    pub fn name(self) -> &'static str {
-        match self {
-            TimingCheckKind::Setup => "$setup",
-            TimingCheckKind::Hold => "$hold",
-            TimingCheckKind::SetupHold => "$setuphold",
-            TimingCheckKind::Recovery => "$recovery",
-            TimingCheckKind::Removal => "$removal",
-            TimingCheckKind::RecRem => "$recrem",
-            TimingCheckKind::Skew => "$skew",
-            TimingCheckKind::TimeSkew => "$timeskew",
-            TimingCheckKind::FullSkew => "$fullskew",
-            TimingCheckKind::Period => "$period",
-            TimingCheckKind::Width => "$width",
-            TimingCheckKind::NoChange => "$nochange",
-        }
-    }
-
     /// The subclause of IEEE 1800 that defines the check.
     pub fn clause(self) -> &'static str {
         match self {
@@ -330,11 +277,6 @@ impl TimingCheckKind {
             TimingCheckKind::Period => "§31.4.5",
             TimingCheckKind::NoChange => "§31.4.6",
         }
-    }
-
-    /// The check a name written with its `$` calls.
-    pub fn from_name(name: &str) -> Option<TimingCheckKind> {
-        Self::ALL.into_iter().find(|kind| kind.name() == name)
     }
 
     /// The arguments of the check in the order they are written (IEEE 1800

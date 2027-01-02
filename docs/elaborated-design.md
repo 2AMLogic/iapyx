@@ -261,21 +261,96 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
 - **Connections.** Connections bind by order or by name, and the two are
   not mixed in one instantiation: the first connection written in the
   other form than the first is an error (IEEE 1800 §23.3.2). `.name`
-  stands for `.name(name)` and `.name()` connects nothing; `.*` connects
-  every port left to the object of its name (IEEE 1800 clause 23). Mixed
+  connects the object of that name and `.name()` connects nothing.
+  The wildcard `.*` makes an implicit named connection for each remaining
+  port. [Both forms](elaboration-coverage/disagreements/1458-implicit-port-connections.md)
+  require a previous declaration, even in the instantiating scope
+  (IEEE 1800 §23.3.2.3, §23.3.2.4). Neither declares a net. Mixed
   forms, more connections than ports, a port the module does not have, a
   port connected twice, and something that cannot take a value connected
   to an `output` or `inout` port are reported, as both references report
   them. Which port a connection reaches, and each of these refusals, are
   read once for elaboration and for name resolution.
-- **Implicit nets.** A name nothing declares in a port expression or on
-  the left of a continuous assignment is declared a scalar net of the
-  `` `default_nettype `` in force there (IEEE 1364-2005 clause 3; IEEE
-  1800 §6.10); after `` `default_nettype none `` it is an error. The
-  directive can be used only outside of design elements (IEEE 1800
+- **Implicit nets.** An undeclared identifier in a port connection, gate
+  or user-defined primitive terminal, or continuous assignment target can
+  declare a scalar net (IEEE 1364-2005 §4.5, IEEE 1800 §6.10). The net
+  takes the `` `default_nettype `` in force at the identifier. Under
+  `` `default_nettype none `` elaboration reports the directive at that
+  identifier and declares nothing.
+
+  The directive can be used only outside of design elements (IEEE 1800
   §22.8), and of module definitions in Verilog-2005 (IEEE 1364-2005
-  §19.2): one written inside is an error at the directive, and the type
+  §19.2). One written inside is an error at the directive, and the type
   in force before it stays in force.
+
+  An input expression can declare a net for a bare name or an operand of
+  an operator, concatenation, replication, call or select index. For
+  example, `leaf u(.p(~x));` declares `x` and `leaf v(.p(w[i]));` can
+  declare `i` if `w` is a declared vector. A continuous assignment, output
+  or inout can declare the destination itself or the destinations in a
+  concatenation such as `assign {x, y} = 2;`. A call or replication is
+  invalid as a continuous assignment target. A [driven net select](elaboration-coverage/disagreements/1458-a-name-in-the-index-of-a-select-in-a-connection.md)
+  needs a constant index, so `assign w[i] = 1;` and a gate driving
+  `w[i]` cannot declare `i`, and neither can the output of a [primitive
+  connected by name](elaboration-coverage/disagreements/1458-the-index-of-a-named-primitive-output.md).
+
+  A [continuously driven variable](elaboration-coverage/disagreements/1458-selects-of-continuously-driven-variables.md)
+  also needs a fixed destination. IEEE 1800-2017 §10.2 Table 10-1 requires
+  constant bit and part selects of packed variables, including those in
+  concatenations. This covers the base in `assign w[n +: 2] = 3;` and
+  applies to output connections through §23.3.3. The table does not list
+  unpacked element or string byte selects as continuous targets. iapyx
+  accepts these writes at a constant index (§6.5, §7.4.6, §6.16) and
+  requires the destination to stay fixed. Reads and procedural writes can
+  use a runtime index.
+
+  A selected name, a part-select bound or width,
+  a packed replication count, a delay, a hierarchical name, an assignment
+  value and a procedural assignment also declare nothing. Neither does the
+  [index of an instance](elaboration-coverage/disagreements/1458-an-undeclared-name-in-an-instance-index.md)
+  in `u[i].w`, which is a constant (IEEE 1800 §23.6). A net cannot
+  supply a [constant index or base](elaboration-coverage/disagreements/1458-implicit-net-index-on-a-driven-wire.md), bound or width, even when an
+  earlier operand of the same concatenation declares it. A type query
+  such as `$bits(n)` or `$bits(top.n)` can supply the index without reading
+  the net's value. Select positions and packed replication counts must be
+  integral. A function that returns `$time` or `$time()` cannot supply a
+  constant. Indexed widths must be positive. A packed replication count
+  may be zero only when the concatenation can ignore that operand beside
+  one of positive size. A select on the replication itself needs a bit to
+  read, so `{x, {0{x}}[0]}` fails even though `{x, {0{x}}}` is legal
+  (IEEE 1800 §11.4.12.1, §11.5.1). A [string replication](elaboration-coverage/disagreements/1458-string-replication-in-a-port.md)
+  can use an integral runtime count (IEEE 1800 §6.16). If either the
+  count or the operand names an object through the hierarchy, elaboration
+  checks both types once the names resolve. Grouping parentheses keep a
+  destination writable, as in the output connection `.p({(x), y})`.
+
+  Connections, assignments and procedural reads look up objects in
+  declaration order. A [later local wire](elaboration-coverage/disagreements/1458-declaration-order-in-connections.md)
+  leaves an earlier enclosing wire visible to `.p`, `.p(p)` and `.*`
+  alike. If no enclosing declaration is visible, using the wire before
+  its declaration in the same scope is an error. A module port is visible
+  from the header.
+
+  A [later declaration](elaboration-coverage/disagreements/1458-a-later-declaration-around-a-generate-block.md)
+  of `wire x;` in the module leaves `assign x = 1;` in block `g` driving
+  its own implicit `g.x`, and so does a later `event x;` or a specparam
+  `x` of the module body. So does any [other name](elaboration-coverage/disagreements/1458-a-later-name-around-a-generate-block.md)
+  the module declares later: a gate, an instance, a block, a subroutine, a
+  genvar or a type. A connection reads a [later parameter of its own scope](elaboration-coverage/disagreements/1458-a-later-parameter-of-the-same-scope.md)
+  and declares no net. An unnamed generate block takes `genblk01` where
+  `genblk1` is an implicit net (IEEE 1800 §27.6). A later [`$bits(x)`](elaboration-coverage/disagreements/1458-implicit-net-width-in-a-generate-block.md) in that block reads the
+  same one-bit net in a parameter, a declaration bound or a generate
+  condition. The query in `leaf u(.p($bits(x)));` can itself declare
+  that net before a [later enclosing typedef](elaboration-coverage/disagreements/1458-type-query-before-a-typedef.md).
+  Each operand of an instance array connection is typed at
+  its own position, so `{~x, x}` and `{x, ~x}` both use that one net.
+
+  In `{x[0], x}` above a later module declaration
+  of `x`, the first use fails because a select needs an existing object.
+  The second can declare a local net. In the opposite order, a select of
+  the new scalar is an error, including in a procedural expression or
+  primitive terminal. A declared one-bit vector such as `wire [0:0] x;`
+  allows `x[0]`.
 - **Literals.** An integer literal's bits, width and signedness are read
   from its size, base and digits (IEEE 1364-2005 §2.5): a sized literal is
   extended with zeros, or with `x` or `z` when its leftmost digit is one
@@ -575,7 +650,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   Elaboration checks the default even when explicit keys fill every slot.
   An index outside the range, one given twice and an element left with no
   `default` are errors. A type key and a pattern of both forms are not read
-  yet. Grouping parentheses preserve the target type of a pattern.
+  yet. Grouping parentheses preserve the target type of a pattern, and so
+  do a branch of a conditional and a corner of a `min:typ:max` (IEEE
+  1800-2017 §10.8): `parameter int A[2] = W ? '{1, 2} : '{3, 4}`.
   A packed vector or an integer atom type takes one value per bit, starting
   at the declared left bound, with each value converted to one bit of its
   element type. A scalar `logic` or `bit` declaration cannot take an

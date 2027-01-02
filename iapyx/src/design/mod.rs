@@ -26,6 +26,54 @@
 //! assert_eq!(design.processes_of(top).count(), 1);
 //! ```
 
+/// Declares an enum whose every variant has one spelling, once. The header
+/// gives the enum with its doc comment and derives, and names its two
+/// lookups: the first takes a variant and returns its spelling, and is
+/// public; the second takes a spelling and returns the variant it names,
+/// when it is one, with the visibility the header gives. The rows give each
+/// variant, with its doc comment and its spelling, and nothing else names a
+/// variant: the enum, the list of every variant and both lookups all come
+/// from the rows, so a variant is left out of none of them. The order of
+/// the rows is the order of the variants and of the list.
+macro_rules! spelled_enum {
+    (
+        $(#[$attr:meta])*
+        $vis:vis enum $name:ident: $spelling:ident, $from_vis:vis $from:ident
+        {
+            $($(#[$variant_doc:meta])* $variant:ident => $text:literal,)*
+        }
+    ) => {
+        $(#[$attr])*
+        $vis enum $name {
+            $($(#[$variant_doc])* $variant,)*
+        }
+
+        impl $name {
+            /// Every variant, in the order declared.
+            pub const ALL: &'static [$name] = &[$($name::$variant,)*];
+
+            /// The spelling of the variant.
+            pub fn $spelling(self) -> &'static str {
+                match self {
+                    $($name::$variant => $text,)*
+                }
+            }
+
+            /// The variant a spelling names, when it is one of them.
+            // A spelling given to two variants names the first alone, so
+            // the arm of the second can never be reached. A repeated
+            // spelling is an error here, where it is otherwise a warning.
+            #[deny(unreachable_patterns)]
+            $from_vis fn $from(spelling: &str) -> Option<$name> {
+                Some(match spelling {
+                    $($text => $name::$variant,)*
+                    _ => return None,
+                })
+            }
+        }
+    };
+}
+
 pub mod clocking;
 pub mod diagnostic;
 pub mod expr;
@@ -153,72 +201,40 @@ pub enum DefKind {
     Udp,
 }
 
-/// Declares each gate and switch type once, with its keyword, and emits the
-/// type, the lookups in both directions between a type and its keyword, and
-/// the list of every type. The order here is the order of the variants and of
-/// that list, which is the order elaboration defines the types in and so the
-/// order of their definitions in a design.
-macro_rules! gate_kinds {
-    ($($kind:ident => $keyword:literal,)*) => {
-        /// A gate or switch type (IEEE 1364-2005 clause 7; IEEE 1800 clause 28).
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub enum GateKind {
-            $($kind,)*
-        }
-
-        impl GateKind {
-            /// Every gate type, in the order declared.
-            pub(crate) const ALL: &[GateKind] = &[$(GateKind::$kind,)*];
-
-            /// Every gate type, by its keyword.
-            // A keyword given to two types names the first alone, and a gate
-            // of the first is held under the definition of the second. A
-            // repeated keyword is an error here, where it is otherwise a
-            // warning.
-            #[deny(unreachable_patterns)]
-            pub fn from_name(name: &str) -> Option<GateKind> {
-                Some(match name {
-                    $($keyword => GateKind::$kind,)*
-                    _ => return None,
-                })
-            }
-
-            pub fn name(self) -> &'static str {
-                match self {
-                    $(GateKind::$kind => $keyword,)*
-                }
-            }
-        }
-    };
-}
-
-gate_kinds! {
-    And => "and",
-    Nand => "nand",
-    Or => "or",
-    Nor => "nor",
-    Xor => "xor",
-    Xnor => "xnor",
-    Buf => "buf",
-    Not => "not",
-    Bufif0 => "bufif0",
-    Bufif1 => "bufif1",
-    Notif0 => "notif0",
-    Notif1 => "notif1",
-    Nmos => "nmos",
-    Pmos => "pmos",
-    Cmos => "cmos",
-    Rnmos => "rnmos",
-    Rpmos => "rpmos",
-    Rcmos => "rcmos",
-    Tran => "tran",
-    Tranif0 => "tranif0",
-    Tranif1 => "tranif1",
-    Rtran => "rtran",
-    Rtranif0 => "rtranif0",
-    Rtranif1 => "rtranif1",
-    Pullup => "pullup",
-    Pulldown => "pulldown",
+spelled_enum! {
+    /// A gate or switch type (IEEE 1364-2005 clause 7; IEEE 1800 clause 28).
+    /// The order of the rows is the order of [`GateKind::ALL`], which is the
+    /// order elaboration defines the types in and so the order of their
+    /// definitions in a design.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum GateKind: name, pub from_name {
+        And => "and",
+        Nand => "nand",
+        Or => "or",
+        Nor => "nor",
+        Xor => "xor",
+        Xnor => "xnor",
+        Buf => "buf",
+        Not => "not",
+        Bufif0 => "bufif0",
+        Bufif1 => "bufif1",
+        Notif0 => "notif0",
+        Notif1 => "notif1",
+        Nmos => "nmos",
+        Pmos => "pmos",
+        Cmos => "cmos",
+        Rnmos => "rnmos",
+        Rpmos => "rpmos",
+        Rcmos => "rcmos",
+        Tran => "tran",
+        Tranif0 => "tranif0",
+        Tranif1 => "tranif1",
+        Rtran => "rtran",
+        Rtranif0 => "rtranif0",
+        Rtranif1 => "rtranif1",
+        Pullup => "pullup",
+        Pulldown => "pulldown",
+    }
 }
 
 impl GateKind {
