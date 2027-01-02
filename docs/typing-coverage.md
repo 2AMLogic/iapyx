@@ -2186,6 +2186,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::writes_to_struct_members_report_their_target`
 - `tests/typing_sv.rs::struct_member_writes_check_assignment_compatibility`
 - `tests/typing_sv.rs::constant_function_writes_reject_method_results`
+- `tests/typing_sv.rs::constant_function_writes_index_with_method_results`
 - `tests/typing_sv.rs::constant_function_writes_to_fields_named_like_methods`
 - `tests/typing_sv.rs::constant_array_writes_diagnose_values_above_the_allocation_limit`
 - `tests/typing_differential.rs::struct_member_assignments_match_both_references`
@@ -3422,8 +3423,10 @@ member is counted in the size of its struct.
 
 In IEEE 1800-2017 Annex A.8.2, `q.size`, `s.len` and `e.next` call methods
 even without parentheses. Neither the result nor a select of it such as
-`q.size[0]` is a `variable_lvalue` (A.8.5). The typing layer reports one
-error at the whole target of an assignment, compound assignment, increment
+`q.size[0]` is a `variable_lvalue` (A.8.5). The same holds for a method,
+member or select that follows a call, as in `s.toupper().len[0]`. An index
+only reads its value, so `v[s.toupper().len]` remains writable. The typing
+layer reports one error at the whole target of an assignment, compound assignment, increment
 or decrement, including in a `for` header and in a branch the function
 skips. A struct field named `size`, `len` or `next` remains writable, even
 in a queue element.

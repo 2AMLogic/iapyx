@@ -832,8 +832,16 @@ impl Evaluator<'_> {
                 self.braces(braces.syntax(), ctx, want, array)
             }
             Some(ExprKind::Call(call)) => self.call_in_expression(call, ctx, want),
-            Some(ExprKind::Member(member)) => self.member_of_value(member, ctx, want, false),
-            Some(ExprKind::Select(select)) => self.select_of_value(select, ctx, want),
+            // A path holds the members and selects of a variable. These
+            // follow the value of another expression.
+            Some(ExprKind::Member(member)) => Evaluated {
+                method_result: true,
+                ..self.member_of_value(member, ctx, want, false)
+            },
+            Some(ExprKind::Select(select)) => Evaluated {
+                method_result: true,
+                ..self.select_of_value(select, ctx, want)
+            },
             Some(ExprKind::Paren(paren)) => match paren.inner() {
                 Some(inner) => self.eval_in(&inner, ctx, want, array),
                 None => self.error(paren.syntax().text_range(), "the parentheses are empty"),

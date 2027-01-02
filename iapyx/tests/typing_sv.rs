@@ -8066,7 +8066,11 @@ fn constant_function_writes_reject_method_results() {
     let check = |statement: &str, at: &str, message: &str| {
         for (guard, call) in [("", "f()"), ("if (0) ", "f()"), ("", "1 ? 0 : f()")] {
             let (scope, diagnostics, source) = scope_reporting(&format!(
-                "function automatic int f();
+                "typedef struct {{ int x; }} r_t;
+                 function automatic r_t g();
+                   return '{{5}};
+                 endfunction
+                 function automatic int f();
                    int q[$], d[], i;
                    string s, qs[$];
                    enum {{E0, E1}} e;
@@ -8107,7 +8111,20 @@ fn constant_function_writes_reject_method_results() {
         ("e.next[0] = 1;", "e.next[0]"),
         ("st.q.size = 3;", "st.q.size"),
         ("qs[0].len = 3;", "qs[0].len"),
+        ("s.toupper().len = 3;", "s.toupper().len"),
+        ("s.toupper().len += 1;", "s.toupper().len"),
+        ("s.toupper().len++;", "s.toupper().len"),
+        ("--s.toupper().len;", "s.toupper().len"),
+        ("s.toupper().len[0] = 1;", "s.toupper().len[0]"),
+        ("s.toupper().len[3:0] += 1;", "s.toupper().len[3:0]"),
+        ("e.next().name.len = 3;", "e.next().name.len"),
+        ("g().x = 3;", "g().x"),
+        ("g().x[0] = 1;", "g().x[0]"),
         ("for (q.size = 3; 0; i++) ;", "q.size"),
+        (
+            "for (i = 0; i < 1; s.toupper().len[0] = 1) i++;",
+            "s.toupper().len[0]",
+        ),
         ("for (i = 0; i < 1; q.size = 3) i++;", "q.size"),
     ] {
         check(statement, target, &format!("`{target}` is not a variable"));
@@ -8117,6 +8134,28 @@ fn constant_function_writes_reject_method_results() {
         "bogus",
         "`bogus` is not a method of a value of type `int $ [$]`",
     );
+}
+
+/// A call result in an index is read, so the target around it is still a
+/// variable (IEEE 1800-2017 Annex A.8.5).
+#[test]
+fn constant_function_writes_index_with_method_results() {
+    let scope = scope_of_sv(
+        "typedef struct { int x; } r_t;
+         function automatic int f();
+           int v[4] = '{0, 0, 0, 0};
+           r_t r[4];
+           string s = \"ab\";
+           v[s.toupper().len] = 7;
+           v[s.toupper().len]++;
+           v[s.toupper().len[1:0] - 1] += 3;
+           r[s.toupper().len].x = 1;
+           if (0) v[s.toupper().len] = 9;
+           return 100*r[2].x + 10*v[1] + v[2];
+         endfunction
+         localparam int P = f();",
+    );
+    assert_eq!(eval_sv(&scope, "P").to_i128(), Some(138));
 }
 
 #[test]

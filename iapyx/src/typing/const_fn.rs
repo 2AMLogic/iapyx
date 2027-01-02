@@ -1097,8 +1097,9 @@ impl<'a> Evaluator<'a> {
         true
     }
 
-    /// A bare method call such as `q.size` and any select of its result have
-    /// a type but no storage (IEEE 1800-2017 Annex A.8.2, A.8.5).
+    /// A bare method call such as `q.size` or `s.toupper().len`, and any
+    /// select or member of a call result, have a type but no storage (IEEE
+    /// 1800-2017 Annex A.8.2, A.8.5).
     fn update_target_type(&mut self, target: &SyntaxNode) -> DataType {
         let typed = self.type_with_array_target(target, None);
         if typed.ty != DataType::Error && typed.method_result {
@@ -2980,7 +2981,9 @@ impl Frame<'_> {
                 // the target without reading a tag or running the method.
                 LVALUE if mode == FrameMode::CheckDeclarations => {
                     if let Some(target) = ast::Lvalue::from_syntax(node.clone()).expr() {
-                        if target.kind() == MEMBER_EXPR || dotted_method(&target).is_some() {
+                        if matches!(target.kind(), MEMBER_EXPR | SELECT_EXPR)
+                            || dotted_method(&target).is_some()
+                        {
                             self.read_declarations(evaluator, |inner| {
                                 inner.update_target_type(&target)
                             });
