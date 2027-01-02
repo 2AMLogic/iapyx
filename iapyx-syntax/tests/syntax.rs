@@ -1556,6 +1556,53 @@ endmodule";
     assert_eq!(par.statements().count(), 1);
 }
 
+/// Each branch of an `if` is a statement or a null statement (IEEE
+/// 1364-2005 §9.4, Annex A.6.6): a lone `;` holds its position, so the
+/// statement after `else` is the else branch, and a branch that is not
+/// written is not a null statement.
+#[test]
+fn a_null_branch_of_an_if_holds_its_position() {
+    let shape = |branch: Option<Stmt>| match branch {
+        None => "absent".to_owned(),
+        Some(branch) => match branch.kind() {
+            StmtKind::Null => format!("null `{}`", branch.syntax().text()),
+            StmtKind::If(_) => "if".to_owned(),
+            _ => branch.syntax().text().to_owned(),
+        },
+    };
+    for (written, then_branch, else_branch) in [
+        ("if (c) ; else f = 9;", "null `;`", "f = 9;"),
+        ("if (c) f = 9; else ;", "f = 9;", "null `;`"),
+        ("if (c) ;", "null `;`", "absent"),
+        ("if (c) f = 9;", "f = 9;", "absent"),
+        ("if (c) ; else ;", "null `;`", "null `;`"),
+        ("if (c) begin end else f = 9;", "begin end", "f = 9;"),
+        (
+            "if (c) (* keep *) ; else f = 9;",
+            "null `(* keep *) ;`",
+            "f = 9;",
+        ),
+        ("if (a) if (b) ; else f = 9;", "if", "absent"),
+    ] {
+        let source = format!("module m; initial {written} endmodule");
+        let parse = ok(&source);
+        let conditional = ast::IfStmt::cast(parse.syntax().descendant(IF_STMT).unwrap()).unwrap();
+        assert_eq!(shape(conditional.then_branch()), then_branch, "{written}");
+        assert_eq!(shape(conditional.else_branch()), else_branch, "{written}");
+    }
+    // The `else` belongs to the nearest `if`, whose first branch is the `;`.
+    let parse = ok("module m; initial if (a) if (b) ; else f = 9; endmodule");
+    let inner = parse
+        .syntax()
+        .descendants()
+        .filter_map(ast::IfStmt::cast)
+        .nth(1)
+        .unwrap();
+    assert_eq!(inner.condition().unwrap().text(), "b");
+    assert_eq!(shape(inner.then_branch()), "null `;`");
+    assert_eq!(shape(inner.else_branch()), "f = 9;");
+}
+
 #[test]
 fn primitives_configurations_and_delays() {
     let udp = "\
