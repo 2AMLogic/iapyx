@@ -1508,14 +1508,26 @@ fn bit_stream_casts_take_the_size_of_a_stream_from_its_value() {
     }
 }
 
-/// A difference in size is an error as soon as the sizes can be compared
-/// (§6.24.3). A string variable has no value where only the type of the
-/// cast is asked for, and neither has a stream that reads one, so nothing
-/// shows a difference: the cast is reported as one that is not evaluated.
+/// A type query checks every known width, including that of a nested
+/// stream, without running the calls in it (§6.24.3, §20.6.2). Only the
+/// value of a string would settle its width.
 #[test]
-fn a_bit_stream_cast_of_an_unknown_size_is_reported_as_unsupported() {
-    let scope = scope_of_sv(&format!("{STREAM_TARGETS} string s;"));
-    for expression in ["b_t'(s)", "d_t'(s)", "m_t'(s)", "b_t'({>>{s}})"] {
+fn a_bit_stream_cast_checks_known_widths_without_reading_operands() {
+    let scope = scope_of_sv(&format!(
+        "{STREAM_TARGETS} string s; shortint h; \
+         function automatic string unread(); return s; endfunction \
+         function automatic shortint half(); return h; endfunction"
+    ));
+    for expression in [
+        "b_t'(s)",
+        "d_t'(s)",
+        "m_t'(s)",
+        "b_t'({>>{s}})",
+        "b_t'({>>{unread()}})",
+        "b_t'({>>{h, ({<<{unread()}})}})",
+        "b_t'({>>{h, ({<<{half()}})}})",
+        "b_t'({>>{32'h1234, {>>{EMPTY}}}})",
+    ] {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
             typed_sv_diags(&scope, expression, &mut diagnostics),
@@ -1535,8 +1547,17 @@ fn a_bit_stream_cast_of_an_unknown_size_is_reported_as_unsupported() {
         );
         assert_eq!(reported_text(expression, report.range), expression);
     }
-    // The destination itself is an error whatever the size of the stream.
-    for expression in ["a_t'(s)", "r_t'(s)"] {
+    for expression in [
+        // The destination itself is an error whatever the size of the stream.
+        "a_t'(s)",
+        "r_t'(s)",
+        // A fixed width is known even when the function is never called.
+        "b_t'({>>{half()}})",
+        "b_t'({>>{({<<{half()}})}})",
+        "w_t'({>>{({<<{h}})}})",
+        // The empty stream's placeholder bit cannot supply the flag.
+        "flagged_t'({>>{EMPTY}})",
+    ] {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
             typed_sv_diags(&scope, expression, &mut diagnostics),
@@ -1550,6 +1571,10 @@ fn a_bit_stream_cast_of_an_unknown_size_is_reported_as_unsupported() {
         let [error] = diagnostics.errors() else {
             panic!("{expression}: {diagnostics:?}");
         };
+        assert!(
+            error.message.starts_with("a value cannot be cast to"),
+            "{error:?}"
+        );
         assert_eq!(reported_text(expression, error.range), expression);
     }
 }

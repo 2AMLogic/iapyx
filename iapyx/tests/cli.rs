@@ -317,6 +317,14 @@ fn a_bit_stream_cast_of_a_dynamic_size_reports_only_the_cast() {
 fn a_bit_stream_cast_that_cannot_fit_is_rejected() {
     let sources = Sources::new("bit-stream-cast-fit");
     let sized = |declaration, operand, result| local_cast_module(declaration, operand, result);
+    let queried = |operand: &str| {
+        format!(
+            "module top;
+  typedef byte b_t[4];
+  localparam int P = $bits(b_t'({operand}));
+endmodule\n",
+        )
+    };
     for (source, location) in [
         // An associative array is illegal as a destination.
         (sized("byte b_t[int]", "32'h12345678", "b.size()"), "4:13"),
@@ -331,6 +339,23 @@ fn a_bit_stream_cast_that_cannot_fit_is_rejected() {
             string_cast_module("abc", "localparam b_t X = b_t'(S);"),
             "4:22",
         ),
+        // A type query still checks a stream of known width.
+        (queried("{>>{16'h1234}}"), "3:28"),
+        (queried("{>>{64'h1234}}"), "3:28"),
+        // The conditional types both arms before reading the selected one.
+        (
+            "module top;
+  function automatic int f();
+    typedef int b_t[];
+    b_t z;
+    b_t b = 1 ? b_t'({>>{16'h1234}}) : z;
+    return b.size();
+  endfunction
+  localparam int P = f();
+endmodule\n"
+                .to_owned(),
+            "5:17",
+        ),
     ] {
         let run = sources.write("cast.sv", &source).iapyx(&["cast.sv"]);
         assert_eq!(run.status, REJECTED, "{source}{}", run.stderr);
@@ -343,6 +368,50 @@ fn a_bit_stream_cast_that_cannot_fit_is_rejected() {
             run.stderr
         );
         assert!(!run.stderr.contains(" [typing]"), "{}", run.stderr);
+    }
+    sources.write("fits.sv", &queried("{>>{32'h1234}}"));
+    assert_only_the_cast_is_unsupported(&sources, "fits.sv", "3:28");
+}
+
+/// The return type of `g` supplies the width in both forms. A constant
+/// initializer also needs its value, so an illegal read in `g` is the
+/// diagnostic even though the evaluator cannot perform the cast.
+#[test]
+fn a_bit_stream_cast_checks_its_constant_operand() {
+    let sources = Sources::new("bit-stream-cast-operand");
+    for operand in ["g()", "{>>{g()}}", "forward()", "{>>{forward()}}"] {
+        let module = |value: &str| {
+            format!(
+                "module top;
+  int runtime_value;
+  function automatic int g();
+    return {value};
+  endfunction
+  function automatic int forward();
+    return g();
+  endfunction
+  function automatic int f();
+    typedef byte b_t[];
+    b_t b = b_t'({operand});
+    return b.size();
+  endfunction
+  localparam int P = f();
+endmodule\n",
+            )
+        };
+        let run = sources
+            .write("read.sv", &module("runtime_value"))
+            .iapyx(&["read.sv"]);
+        assert_eq!(run.status, REJECTED, "{operand}: {}", run.stderr);
+        assert_eq!(run.lines().len(), 1, "{operand}: {}", run.stderr);
+        assert!(
+            run.stderr
+                .starts_with("read.sv:4:12: error: `runtime_value` is a variable"),
+            "{operand}: {}",
+            run.stderr
+        );
+        sources.write("constant.sv", &module("42"));
+        assert_only_the_cast_is_unsupported(&sources, "constant.sv", "11:13");
     }
 }
 

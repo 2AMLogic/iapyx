@@ -961,7 +961,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - A fixed-size bit-stream cast (§6.24.3) from an integral value requires an equal number of bits in the target. Every array element and struct member must have a bit-stream type.
 - A target with a dynamically sized part (§6.24.3) takes the bits of its fixed-size parts first. Its first dynamic array, queue or string, which the cast reads as a dynamic array of bytes, takes what they leave in whole elements, and the ones after it stay empty. A stream too short for the fixed-size parts, or one that leaves part of an element, is an error at the cast.
 - An associative array is illegal as the target of a bit-stream cast, alone or as a part of one (§6.24.3).
-- A string operand gives eight bits for each character of its value, and a streaming concatenation the bits its value holds, none where its operands are empty. Until a value gives the size there is no difference to report.
+- A string contributes eight bits per character. A streaming concatenation contributes the sum of its operand widths, including nested streams. An empty stream contributes zero bits.
+- A type query checks known widths without running the operands. An unread operand of dynamic size leaves the stream width unknown. When a constant value is required, the evaluator checks the operand for errors even if its type already gives the width.
 
 **What is not done**
 
@@ -991,11 +992,12 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::bit_stream_casts_from_strings_are_reported`
 - `tests/typing_sv.rs::bit_stream_casts_take_the_size_of_a_stream_from_its_value`
 - `tests/typing_sv.rs::bit_stream_casts_that_cannot_fit_are_language_errors`
-- `tests/typing_sv.rs::a_bit_stream_cast_of_an_unknown_size_is_reported_as_unsupported`
+- `tests/typing_sv.rs::a_bit_stream_cast_checks_known_widths_without_reading_operands`
 - `tests/typing_sv.rs::casting_an_aggregate_is_reported`
 - `tests/cli.rs::a_bit_stream_cast_to_an_unpacked_type_reports_only_the_cast`
 - `tests/cli.rs::a_bit_stream_cast_of_a_dynamic_size_reports_only_the_cast`
 - `tests/cli.rs::a_bit_stream_cast_that_cannot_fit_is_rejected`
+- `tests/cli.rs::a_bit_stream_cast_checks_its_constant_operand`
 - `tests/cli.rs::a_string_cast_to_an_integral_type_is_accepted`
 - `tests/typing_sv.rs::the_size_of_a_size_cast_is_a_constant_expression`
 - `tests/typing_sv.rs::a_string_cast_to_an_integral_type_keeps_its_low_bytes`

@@ -182,6 +182,10 @@ pub(crate) enum OperandState {
     /// whose operands hold no bit, which a stream around it ignores alike
     /// (§11.4.14.1).
     Ignored,
+    /// A streaming concatenation with an unread dynamically sized operand
+    /// (§11.4.14). Its vector type accounts for only the known parts, so
+    /// a cast or an enclosing stream cannot use it as the full width.
+    IncompleteStream,
 }
 
 /// What an expression is: its self-determined type, and its value when it
@@ -232,7 +236,9 @@ impl Evaluated {
     pub(crate) fn operand_two_state(&self) -> bool {
         let known = self.value.as_ref().is_none_or(|value| !value.is_unknown());
         match self.state {
-            OperandState::Typed => self.ty.is_integral() && self.ty.is_two_state() && known,
+            OperandState::Typed | OperandState::IncompleteStream => {
+                self.ty.is_integral() && self.ty.is_two_state() && known
+            }
             OperandState::Literal => known,
             OperandState::Computed(two_state) => two_state && known,
             OperandState::Ignored => true,

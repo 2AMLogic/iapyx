@@ -12,8 +12,8 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, ArrayType, DataType, Range, StructType};
 use crate::typing::evaluator::{
-    checked_width, stream_at, ArrayTarget, Context, Evaluated, Evaluator, OperandState,
-    PatternOrigin, SharedReads, Unwrapped, SELF,
+    checked_width, ArrayTarget, Context, Evaluated, Evaluator, OperandState, PatternOrigin,
+    SharedReads, Unwrapped, SELF,
 };
 use crate::typing::expr::{
     contains_call, counts_from_last, index_number, integral_bits, last_index, operands,
@@ -84,11 +84,19 @@ struct StreamTarget {
 }
 
 impl StreamTarget {
-    /// Whether a stream of `bits` bits fills the destination: a difference
-    /// in size is an error (§6.24.3). The fixed parts take exactly their
-    /// bits, and what is left is a whole number of elements of the first
-    /// dynamically sized part.
-    fn takes(&self, bits: u128) -> bool {
+    /// Whether an integral or string operand can fill the destination
+    /// (§6.24.3). A type query can rule out a known width, even for a
+    /// nested stream. An unread string or an incomplete stream leaves
+    /// the question open until evaluation.
+    fn takes(&self, operand: &Evaluated) -> bool {
+        let bits = match (operand.state, operand.ty.bit_width(), &operand.value) {
+            (OperandState::IncompleteStream, ..) => return true,
+            // The one zero bit of an empty stream is only a placeholder.
+            (OperandState::Ignored, ..) => 0,
+            (_, Some(width), _) => u128::from(width),
+            (_, None, Some(Value::Str(bytes))) => bytes.len() as u128 * 8,
+            (_, None, _) => return true,
+        };
         match (bits.checked_sub(self.fixed), self.element) {
             (None, _) => false,
             (Some(left), None) => left == 0,
@@ -387,13 +395,13 @@ impl Evaluator<'_> {
                 ev.with_stream_source(&inner, |ev| ev.value_of_node(&inner, ctx, want))
             }
         };
-        let operand_type = cast_operand(self, SELF, false).ty;
-        if operand_type == DataType::Error {
+        let operand = cast_operand(self, SELF, false);
+        if operand.ty == DataType::Error {
             return Self::poison();
         }
         let written_type = match written_type {
             Some(written) => Ok(written),
-            None => self.cast_type(cast, &operand_type, &expression, size),
+            None => self.cast_type(cast, &operand.ty, &expression, size),
         };
         let (cast_type, signing) = match written_type {
             Ok(cast) => cast,
@@ -412,56 +420,44 @@ impl Evaluator<'_> {
             }
             return Evaluated::new(DataType::Void, None);
         }
-        if let Some(message) = cast_type.cast_operand_error(&operand_type) {
+        if let Some(message) = cast_type.cast_operand_error(&operand.ty) {
             return self.error(inner.text_range(), message);
         }
         if matches!(&cast_type, DataType::Struct(record) if record.tagged && !record.packed)
-            && cast_type.matches_type(&operand_type)
+            && cast_type.matches_type(&operand.ty)
         {
             return read(self, SELF);
         }
-        if operand_type.is_aggregate() {
+        if operand.ty.is_aggregate() {
             // Streaming an aggregate into an integral type is not read yet;
             // it would otherwise keep its aggregate value under the scalar
             // type.
             return self.unsupported(node.text_range(), "a cast of an unpacked array or struct");
         }
-        // A bit-stream cast fills an unpacked array or struct from the bits
-        // of an integral value or of a string (§6.24.3). It is legal where
-        // the stream fits the destination, and it is not evaluated yet. A
-        // stream that does not fit is an error of the cast below, as a
-        // destination the stream cannot fill and an operand that gives no
-        // stream are.
-        if cast_type.is_aggregate()
-            && (operand_type.is_integral() || operand_type == DataType::String)
+        // A bit-stream cast to an unpacked array or struct (§6.24.3).
+        // Invalid destinations and width mismatches reach the error below.
+        if cast_type.is_aggregate() && (operand.ty.is_integral() || operand.ty == DataType::String)
         {
             if let Some(target) = stream_target(&cast_type) {
-                // The type of an integral operand gives its bits. The value
-                // alone gives those of a string, eight for each character,
-                // and those of a streaming concatenation, whose type lacks
-                // the operands it has not read and stands as one zero bit
-                // where it holds none. Without that value there is no size
-                // to compare, and no difference to report yet.
-                let typed = operand_type.bit_width().map(u128::from);
-                let bits = if typed.is_some() && stream_at(&inner).is_none() {
-                    typed
-                } else {
+                // Reject a known mismatch before running the operand. Where
+                // a value is required, check the constant expression even
+                // if its type already gave the width (§13.4.3).
+                let mut fits = target.takes(&operand);
+                if fits && want {
+                    // A failed function body can still give its return type.
+                    let errors = self.diags.error_count();
                     let evaluated = read(self, SELF);
-                    if evaluated.ty == DataType::Error {
+                    if evaluated.ty == DataType::Error || self.diags.error_count() != errors {
                         return Self::poison();
                     }
-                    match &evaluated.value {
-                        Some(_) if evaluated.state == OperandState::Ignored => Some(0),
-                        Some(Value::Int(bits, _)) => Some(bits.width().into()),
-                        Some(Value::Str(bytes)) => (bytes.len() as u128).checked_mul(8),
-                        _ => None,
-                    }
-                };
-                let source = match typed {
-                    Some(_) => "an integral value",
-                    None => "a string",
-                };
-                if bits.is_none_or(|bits| target.takes(bits)) {
+                    fits = target.takes(&evaluated);
+                }
+                if fits {
+                    let source = if operand.ty.is_integral() {
+                        "an integral value"
+                    } else {
+                        "a string"
+                    };
                     let sized = match target.element {
                         Some(_) => "a dynamically sized unpacked array or struct",
                         None => "an unpacked array or struct",
@@ -842,9 +838,7 @@ impl Evaluator<'_> {
             None => 1,
         };
         let placed = self.stream_source == Some(node.text_range());
-        // Whether an operand gave no value and no type gives its width. The
-        // type is then one bit for want of the width: what encloses a placed
-        // stream gives the result its type, and takes none from this one.
+        // Whether an operand gave no value and no type gives its width.
         let mut unread = false;
         let mut parts: Vec<Vec4> = Vec::new();
         let mut total = 0u128;
@@ -861,12 +855,12 @@ impl Evaluator<'_> {
                 return Self::poison();
             }
             // A stream inside this one that holds no bit adds none: the zero
-            // bit it stands for is that of a whole value alone. One that gave
-            // no value leaves the width of this one open too.
+            // bit it stands for is that of a whole value alone. A nested
+            // stream need not have a value for its width to be known.
             if evaluated.state == OperandState::Ignored {
                 continue;
             }
-            unread |= evaluated.value.is_none() && stream_at(&expression).is_some();
+            unread |= evaluated.state == OperandState::IncompleteStream;
             // An integral operand is one part. An unpacked array or struct
             // of a fixed width is the parts of its elements, from the left
             // bound, and of its members, in the order declared (§11.4.14.1).
@@ -941,7 +935,12 @@ impl Evaluator<'_> {
             DataType::vector(total, Sign::Unsigned),
             (want && !unread).then_some(Value::Int(value, Sign::Unsigned)),
         );
-        if empty && evaluated.value.is_some() {
+        if unread {
+            Evaluated {
+                state: OperandState::IncompleteStream,
+                ..evaluated
+            }
+        } else if empty {
             evaluated.ignored()
         } else {
             evaluated
