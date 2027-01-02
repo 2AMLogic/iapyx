@@ -15849,38 +15849,72 @@ fn an_untaken_constant_call_checks_referenced_function_bodies() {
     );
 }
 
+fn loop_call_source(statements: &str, callee: &str) -> String {
+    format!(
+        "module top;
+           function automatic int {callee} endfunction
+           function automatic int f();
+             int v = 7;
+             {statements}
+             return v;
+           endfunction
+           localparam int P = f();
+           wire [P-1:0] result;
+         endmodule"
+    )
+}
+
+fn check_loop_result(statements: &str, callee: &str, expected: u64) {
+    let found = systemverilog(&loop_call_source(statements, callee));
+    assert!(
+        found.diagnostics.is_empty(),
+        "{statements}: {}",
+        found.render()
+    );
+    assert_eq!(
+        top_parameter(&found, "P"),
+        Some(Const::int(expected, 32, true)),
+        "{statements}"
+    );
+    let result = found.design.object(object(&found, "top.result"));
+    assert_eq!(
+        found.design.r#type(result.ty).packed,
+        [Dim::new(expected as i64 - 1, 0)],
+        "{statements}"
+    );
+}
+
+fn check_skipped_loop_call(statements: &str, signature: &str, recursive_call: &str) {
+    let text = loop_call_source(
+        statements,
+        &format!("{signature}; const int c = 0; c = 3; return 9;"),
+    );
+    let found = systemverilog(&text);
+    let [error] = found.diagnostics.as_slice() else {
+        panic!("{statements}: {}", found.render());
+    };
+    assert_eq!(error.severity, Severity::Error, "{statements}");
+    assert_eq!(
+        error.message, "cannot assign to const variable `c`",
+        "{statements}"
+    );
+    let at = text.find("c = 3").unwrap();
+    assert_eq!(
+        error.loc,
+        Some(iapyx::design::Loc::new(0, at, at + 1)),
+        "{statements}"
+    );
+
+    // Executing the call would recurse instead of leaving v unchanged.
+    check_loop_result(
+        statements,
+        &format!("{signature}; return {recursive_call};"),
+        7,
+    );
+}
+
 #[test]
 fn zero_iteration_loops_check_the_callee_body_without_running_it() {
-    let source = |guard: &str, body: &str| {
-        format!(
-            "module top;
-               function automatic int bad(); {body} endfunction
-               function automatic int f();
-                 int v = 7;
-                 {guard} v = bad();
-                 return v;
-               endfunction
-               localparam int P = f();
-               wire [P-1:0] result;
-             endmodule"
-        )
-    };
-    let check_result = |guard: &str, body: &str, expected: u64| {
-        let found = systemverilog(&source(guard, body));
-        assert!(found.diagnostics.is_empty(), "{guard}: {}", found.render());
-        assert_eq!(
-            top_parameter(&found, "P"),
-            Some(Const::int(expected, 32, true)),
-            "{guard}"
-        );
-        let result = found.design.object(object(&found, "top.result"));
-        assert_eq!(
-            found.design.r#type(result.ty).packed,
-            [Dim::new(expected as i64 - 1, 0)],
-            "{guard}"
-        );
-    };
-
     for guard in [
         "if (0)",
         "repeat (0)",
@@ -15888,26 +15922,35 @@ fn zero_iteration_loops_check_the_callee_body_without_running_it() {
         "while (0)",
         "for (int i = 0; i < 0; i++)",
     ] {
-        let text = source(guard, "const int c = 0; c = 3; return 9;");
-        let found = systemverilog(&text);
-        let [error] = found.diagnostics.as_slice() else {
-            panic!("{guard}: {}", found.render());
-        };
-        assert_eq!(error.severity, Severity::Error, "{guard}");
-        assert_eq!(
-            error.message, "cannot assign to const variable `c`",
-            "{guard}"
-        );
-        let at = text.find("c = 3").unwrap();
-        assert_eq!(
-            error.loc,
-            Some(iapyx::design::Loc::new(0, at, at + 1)),
-            "{guard}"
-        );
-
-        check_result(guard, "return bad();", 7);
+        check_skipped_loop_call(&format!("{guard} v = bad();"), "bad()", "bad()");
     }
-    check_result("for (int i = 0; i < 1; i++)", "return 9;", 9);
+    check_loop_result(
+        "for (int i = 0; i < 1; i++) v = bad();",
+        "bad(); return 9;",
+        9,
+    );
+}
+
+#[test]
+fn empty_foreach_bodies_and_skipped_for_steps_check_callees_in_loop_scope() {
+    for statements in [
+        "int q[$]; foreach (q[i]) v = probe(i);",
+        "int d[]; foreach (d[i]) v = probe(i);",
+        "int a[int]; foreach (a[i]) v = probe(i);",
+        "int d[2][]; foreach (d[i,j]) v = probe(j);",
+        "for (int i = 0; i < 0; i = probe(i)) v = 1;",
+        "for (int i = 0; i < 0; i++, v = probe(i)) v = 1;",
+        "for (int i = 0; i < 1; i = probe(i)) break;",
+    ] {
+        check_skipped_loop_call(statements, "probe(input int x)", "probe(x)");
+    }
+    for statements in [
+        "int q[$] = '{1}; foreach (q[i]) v = probe(i);",
+        "int d[] = new[1]; foreach (d[i]) v = probe(i);",
+        "int i; for (i = 0; i < 1; i = probe(i)) v = 1; v = i;",
+    ] {
+        check_loop_result(statements, "probe(input int x); return x + 9;", 9);
+    }
 }
 
 /// A `new` in a body a call does not run is typed against the left-hand side

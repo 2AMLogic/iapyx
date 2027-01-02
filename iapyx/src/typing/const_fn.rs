@@ -3924,8 +3924,9 @@ impl Frame<'_> {
         self.conditional_loop(evaluator, range, condition, statement.body(), &steps)
     }
 
-    /// A `while` or a `for` after its initializer. Only a failed first
-    /// test leaves the entire body unchecked by execution.
+    /// A `while` or a `for` after its initializer. A failed first test
+    /// skips the body and the steps. An exit from the first pass of the
+    /// body can also leave the steps unchecked by execution.
     fn conditional_loop(
         &mut self,
         evaluator: &mut Evaluator<'_>,
@@ -3934,31 +3935,35 @@ impl Frame<'_> {
         body: Option<ast::Stmt>,
         steps: &[SyntaxNode],
     ) -> Ran {
-        let mut entered = false;
-        loop {
+        let mut completed_pass = false;
+        let flow = loop {
             if let Some(condition) = &condition {
-                match self.truth_of(evaluator, condition)? {
-                    Some(true) => {}
-                    _ => break,
+                if self.truth_of(evaluator, condition)? != Some(true) {
+                    if !completed_pass {
+                        self.check_skipped_statement(evaluator, body)?;
+                    }
+                    break Flow::Next;
                 }
             }
-            entered = true;
             self.step(evaluator, range)?;
             if let Some(body) = &body {
                 match self.execute(evaluator, body)? {
-                    Flow::Broken => break,
-                    exit @ (Flow::Returned | Flow::Disabled(_)) => return Ok(exit),
+                    Flow::Broken => break Flow::Next,
+                    exit @ (Flow::Returned | Flow::Disabled(_)) => break exit,
                     Flow::Next | Flow::Continued => {}
                 }
             }
             for step in steps {
                 self.step_of(evaluator, step)?;
             }
+            completed_pass = true;
+        };
+        if !completed_pass {
+            for step in steps {
+                self.check_skipped_calls(evaluator, step)?;
+            }
         }
-        if !entered {
-            self.check_skipped_statement(evaluator, body)?;
-        }
-        Ok(Flow::Next)
+        Ok(flow)
     }
 
     /// Execute a postfix method call in a statement and discard its result.
@@ -4251,23 +4256,22 @@ impl Frame<'_> {
                 Some(ArrayDimension::Any) | None => return Err(()),
             }
         }
-        if holds_none
-            || !slots.iter().any(|slot| {
-                matches!(
-                    slot,
-                    Slot::Variable(..) | Slot::Elements(..) | Slot::Key(..)
-                )
-            })
-        {
-            return Ok(Flow::Next);
-        }
         let loops = Loops {
             statement,
             array: path.syntax().clone(),
             slots,
             range,
+            entered: Cell::new(false),
         };
-        match self.foreach_level(evaluator, &loops, 0)? {
+        let flow = if holds_none || loops.slots.iter().all(|slot| matches!(slot, Slot::Skipped)) {
+            Flow::Next
+        } else {
+            self.foreach_level(evaluator, &loops, 0)?
+        };
+        if !loops.entered.get() {
+            self.check_skipped_statement(evaluator, statement.body())?;
+        }
+        match flow {
             Flow::Broken => Ok(Flow::Next),
             other => Ok(other),
         }
@@ -4285,6 +4289,7 @@ impl Frame<'_> {
         let slot = match loops.slots.get(level) {
             None => {
                 self.step(evaluator, loops.range)?;
+                loops.entered.set(true);
                 return self.body(evaluator, loops.statement.body());
             }
             Some(Slot::Skipped) => return self.foreach_level(evaluator, loops, level + 1),
@@ -6728,6 +6733,9 @@ struct Loops<'a> {
     /// One slot of the header, in order.
     slots: Vec<Slot>,
     range: TextRange,
+    /// An outer dimension can have elements while every inner row is empty.
+    /// Check a skipped body once, only if no pass reached it.
+    entered: Cell<bool>,
 }
 
 /// A slot of the header of a `foreach` as it is run.
