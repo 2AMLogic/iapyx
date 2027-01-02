@@ -254,6 +254,9 @@ pub struct Scope {
     pub(crate) active_wildcards: BTreeMap<String, super::resolve::ActiveWildcard>,
     /// Actual imports by immediate source package, for export declarations.
     pub(crate) imported: BTreeMap<ElementId, BTreeMap<String, SymbolId>>,
+    /// The implicit nets `bind` directives declare here, at the very end of
+    /// the scope (§23.11): no other simple name of the scope refers to one.
+    pub(crate) bound_nets: BTreeSet<SymbolId>,
     /// The `export` declarations of a package.
     pub exports: Vec<SyntaxNode>,
     /// The coverage items a covergroup declares, its coverpoints and its

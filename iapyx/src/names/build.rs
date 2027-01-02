@@ -939,6 +939,7 @@ impl Builder {
             symbols: BTreeMap::new(),
             wildcard_imports: Vec::new(),
             explicit_import_sites: BTreeMap::new(),
+            bound_nets: BTreeSet::new(),
             active_wildcards: BTreeMap::new(),
             imported: BTreeMap::new(),
             exports: Vec::new(),

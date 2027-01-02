@@ -54,6 +54,7 @@ use super::{
     SymbolId, Target, TextRange, ROOT,
 };
 use crate::connections::{match_connections, Matches, Reached, Wildcard};
+use crate::design::NetType;
 use crate::directives::NetTypeHistory;
 use crate::elab::plan::IndexRead;
 use crate::lvalue::destination_paths;
@@ -1621,6 +1622,11 @@ fn declared_before(t: &Tables, scope: ScopeId, symbol: SymbolId, used: Option<Us
     let Some(used) = used else {
         return true;
     };
+    // A net a `bind` directive declares is at the very end of its target
+    // scope, wherever the directive is written (§23.11).
+    if t.scopes[scope].bound_nets.contains(&symbol) {
+        return false;
+    }
     let declaration = &t.symbols[symbol];
     if let Some((file, node)) = t.scopes[scope].explicit_import_sites.get(&declaration.name) {
         return used.follows(*file, node);
@@ -1749,6 +1755,7 @@ fn lookup_with_net_scope(
             let visible = if enclosing && !explicit {
                 let (file, node) = t.symbols[symbol].declared_from();
                 used.is_none_or(|at| at.follows(file, node))
+                    && !current.bound_nets.contains(&symbol)
             } else {
                 declared_before(t, id, symbol, used)
             };
@@ -2134,9 +2141,19 @@ fn connected(connection: &ast::PortConnection) -> impl Iterator<Item = SyntaxNod
         .filter(|child| !matches!(child.kind(), NAME | ATTRIBUTE | ARG_LIST))
 }
 
+/// The name `path` writes when it can be that of an implicit net: one
+/// identifier, neither a system name nor a keyword, with no select.
+fn simple_name(path: &SyntaxNode) -> Option<String> {
+    let parsed = path::parse(path);
+    let [name] = parsed.segments.as_slice() else {
+        return None;
+    };
+    (!name.system && name.keyword.is_none() && name.selects.is_empty()).then(|| name.text.clone())
+}
+
 /// What the files say of implicit nets (IEEE 1800 §6.10) before any is
 /// declared.
-struct ImplicitNetRules {
+pub(super) struct ImplicitNetRules {
     /// The `default_nettype` history of each file.
     defaults: Vec<NetTypeHistory>,
     /// The scope each construct is the scope of.
@@ -2737,7 +2754,7 @@ impl Builder {
         // The tree of the design stands before the instances the `bind`
         // directives declare are placed in it: a directive may name, as
         // the instance it binds into, any instance of the design (§23.11).
-        self.build_instances();
+        self.build_instances(&nets);
         // A function can read its module's parameter before the ordinary name
         // walk reaches the instance supplying it. Resolve the overrides first.
         for (scope, file, element, inst) in parameterized {
@@ -3456,6 +3473,29 @@ impl Builder {
         Ok(symbol)
     }
 
+    /// The signal `name` that a `.name` or a `.*` connects, which declares
+    /// no net (§6.10). What a `bind` directive declares is found where each
+    /// instance the connection is read in has it (§23.11).
+    fn lookup_connected(
+        &mut self,
+        scope: ScopeId,
+        name: &str,
+        used: Option<Use>,
+    ) -> Result<SymbolId, Miss> {
+        let symbol = self.lookup(scope, name, used)?;
+        let Some(bound) = self.bound.get(&symbol) else {
+            return Ok(symbol);
+        };
+        let declared: Option<Vec<SymbolId>> = self
+            .reference_sites(scope, &None)
+            .iter()
+            .map(|site| bound.at.get(site).copied())
+            .collect();
+        declared
+            .map(|declared| declared.first().copied().unwrap_or(symbol))
+            .ok_or(Miss::NotFound)
+    }
+
     /// The class of the built-in package `std` that `name` is, where `miss`
     /// says nothing else is, in a file `file` whose language has the
     /// package. The package is imported by wildcard into every compilation
@@ -3868,6 +3908,16 @@ impl Builder {
 
     fn miss(&mut self, file: FileId, node: &SyntaxNode, name: &str, miss: Miss) {
         let range = node.text_range();
+        // The names of a directive are read with no position, so the use
+        // that `default_nettype none` forbids a net is looked up here.
+        let miss = match self.implicit_net_uses.get(&Use::at(file, node)) {
+            Some(Err(Miss::ForbiddenNet))
+                if self.in_bind == InBind::Target && matches!(miss, Miss::NotFound) =>
+            {
+                Miss::ForbiddenNet
+            }
+            _ => miss,
+        };
         match miss {
             Miss::NotFound => {
                 // A package is in a name space of its own (§3.13): it is
@@ -5275,7 +5325,11 @@ impl Builder {
     /// written in an element that only a directive instantiates is placed
     /// once the instance it is written in exists, and one that no instance
     /// reads, as in a generate block that is not elaborated, binds nothing.
-    pub(super) fn place_bound_instances(&mut self, bodies: &BTreeMap<ElementId, ActiveBody>) {
+    pub(super) fn place_bound_instances(
+        &mut self,
+        bodies: &BTreeMap<ElementId, ActiveBody>,
+        nets: &ImplicitNetRules,
+    ) {
         // Before reordering, each scope's sites grow by appending new IDs.
         // A bound subtree can add readers even to a directive already read.
         let mut seen = vec![(0, BTreeSet::new()); self.binds.len()];
@@ -5310,6 +5364,7 @@ impl Builder {
                             &instantiation,
                             bodies,
                         );
+                        self.declare_bound_nets(bind, element, &parents, &instantiation, nets);
                     }
                 }
             }
@@ -5513,6 +5568,121 @@ impl Builder {
                 );
             }
         }
+    }
+
+    /// Declares the implicit nets of the connections of the directive in
+    /// its target, in each instance of `parents`. A bound instance stands at
+    /// the very end of the target scope (IEEE 1800 §23.11), so a name of its
+    /// connections that nothing declares there is a net of that scope
+    /// (§6.10), of the default net type in effect where the directive writes
+    /// the name (§22.8). A name of `$unit` can be referenced from the target
+    /// and declares no net, though the directive does not see it: the walk of
+    /// the references reports it.
+    fn declare_bound_nets(
+        &mut self,
+        bind: usize,
+        element: ElementId,
+        parents: &[InstanceId],
+        instantiation: &SyntaxNode,
+        rules: &ImplicitNetRules,
+    ) {
+        let file = self.binds[bind].file;
+        let body = self.elements[element].scope;
+        let connections: Vec<SyntaxNode> = instantiation
+            .child_nodes(INSTANCE)
+            .filter_map(|instance| ast::Instance::from_syntax(instance).connections())
+            .flat_map(|connections| connections.connections())
+            .flat_map(|connection| connected(&connection))
+            .collect();
+        for written in connections {
+            self.in_bind = InBind::Target;
+            let names = self.names_used_in(body, file, written, rules);
+            self.in_bind = InBind::None;
+            for (read_in, path) in names {
+                let Some(name) = simple_name(&path) else {
+                    continue;
+                };
+                // What a directive declares is in the instances it binds
+                // into, and the others read the name without it.
+                let first = self.scopes[body]
+                    .symbols
+                    .get(&name)
+                    .copied()
+                    .filter(|first| self.bound.contains_key(first));
+                if first.is_some() {
+                    self.scopes[body].symbols.remove(&name);
+                }
+                let found = lookup(&self.tables(), read_in, &name, None);
+                if let Some(first) = first {
+                    self.scopes[body].symbols.insert(name.clone(), first);
+                }
+                if !matches!(found, Err(Miss::NotFound)) {
+                    continue;
+                }
+                let undeclared: Vec<InstanceId> = parents
+                    .iter()
+                    .copied()
+                    .filter(|parent| {
+                        first.is_none_or(|first| !self.bound[&first].at.contains_key(parent))
+                    })
+                    .collect();
+                if undeclared.is_empty() {
+                    continue;
+                }
+                let used = Use::at(file, &path);
+                let Some(net) = rules.defaults[file].at(used.start.as_u32()) else {
+                    self.implicit_net_uses.insert(used, Err(Miss::ForbiddenNet));
+                    continue;
+                };
+                let symbol = self.bound_net(body, file, &path, &name, net, first);
+                let bound = self
+                    .bound
+                    .get_mut(&first.unwrap_or(symbol))
+                    .expect("registered bound name");
+                bound
+                    .at
+                    .extend(undeclared.into_iter().map(|parent| (parent, symbol)));
+            }
+        }
+    }
+
+    /// The implicit net the name `path` of a `bind` directive declares in
+    /// the scope `body` of its target: one declaration for every instance,
+    /// whenever the directive reaches it.
+    fn bound_net(
+        &mut self,
+        body: ScopeId,
+        file: FileId,
+        path: &SyntaxNode,
+        name: &str,
+        net: NetType,
+        first: Option<SymbolId>,
+    ) -> SymbolId {
+        let key = (file, path.text_range());
+        if let Some(&id) = first.and_then(|id| self.bound.get(&id)?.declarations.get(&key)) {
+            return id;
+        }
+        let id = self.symbols.len();
+        self.symbols.push(Symbol {
+            name: name.to_owned(),
+            scope: body,
+            net_type: Some(net),
+            node: path.clone(),
+            file,
+            kind: SymbolKind::Net,
+            forward: None,
+            members: None,
+            array: false,
+        });
+        let scope = &mut self.scopes[body];
+        scope.bound_nets.insert(id);
+        let first = *scope.symbols.entry(name.to_owned()).or_insert(id);
+        self.bound
+            .entry(first)
+            .or_default()
+            .declarations
+            .insert(key, id);
+        id
     }
 
     /// Each source declaration has its own type and connections. The first
@@ -12733,7 +12903,7 @@ impl Builder {
                 // A defaulted input takes its default where the scope has
                 // no name of the port, and nothing is reported (§23.3.2.4).
                 let defaulted = self.defaulted_ports.contains(&symbol);
-                let target = match self.lookup(scope, &port, used) {
+                let target = match self.lookup_connected(scope, &port, used) {
                     Ok(symbol) => Some(symbol),
                     Err(Miss::DeclaredLater(symbol)) => {
                         if !generic {
@@ -13793,7 +13963,7 @@ impl Builder {
             uses.push((Use::at(file, &name), OrderedUse::Name(scope, text)));
             return;
         }
-        let target = match self.lookup(scope, &text, self.used(file, &name)) {
+        let target = match self.lookup_connected(scope, &text, self.used(file, &name)) {
             Ok(symbol) => Some(symbol),
             Err(miss) => {
                 self.miss(file, &name, &text, miss);
@@ -13834,8 +14004,8 @@ impl Builder {
     /// `default_nettype none` is in effect, none is declared and the use is
     /// reported there: a directive reaches the files after its own, which
     /// are of one compilation unit here (IEEE 1364-2005 clause 19).
-    /// The instantiation of a `bind` directive is read in its target
-    /// (§23.11) and declares nothing here.
+    /// The instantiation of a `bind` directive declares its nets in its
+    /// target (§23.11), once that is known ([`Self::declare_bound_nets`]).
     fn declare_implicit_nets(&mut self, scopes: &[ScopeId], rules: &ImplicitNetRules) {
         let ImplicitNetRules {
             defaults, owners, ..
@@ -14221,15 +14391,11 @@ impl Builder {
         path: SyntaxNode,
         defaults: &NetTypeHistory,
     ) {
-        let parsed = path::parse(&path);
-        let [name] = parsed.segments.as_slice() else {
+        let Some(name) = simple_name(&path) else {
             return;
         };
-        if name.system || name.keyword.is_some() || !name.selects.is_empty() {
-            return;
-        }
         let used = Use::at(file, &path);
-        match lookup_with_net_scope(&self.tables(), read_in, &name.text, Some(used), Some(scope)) {
+        match lookup_with_net_scope(&self.tables(), read_in, &name, Some(used), Some(scope)) {
             // A local declaration wins under either lookup rule.
             Ok((symbol, _)) if self.symbols[symbol].scope == scope => return,
             Ok(_) | Err(Miss::Ambiguous(_)) => {
@@ -14237,14 +14403,14 @@ impl Builder {
                 return;
             }
             // A later explicit import already occupies the local slot.
-            Err(Miss::NotFound) if !self.scopes[scope].symbols.contains_key(&name.text) => {}
+            Err(Miss::NotFound) if !self.scopes[scope].symbols.contains_key(&name) => {}
             Err(miss) => {
                 self.implicit_net_uses.insert(used, Err(miss));
                 return;
             }
         }
         if let Some(net) = defaults.at(used.start.as_u32()) {
-            if let Some(symbol) = self.declare(scope, &name.text, SymbolKind::Net, path, file) {
+            if let Some(symbol) = self.declare(scope, &name, SymbolKind::Net, path, file) {
                 self.symbols[symbol].net_type = Some(net);
             }
         } else {
@@ -21737,7 +21903,15 @@ impl Builder {
     ) -> Option<Cursor> {
         let cursor = self.cursor_of(symbol, instance);
         if let Some(id) = instance.filter(|_| cursor.is_none()) {
-            if self.bound.contains_key(&symbol) {
+            if self.scopes[self.symbols[symbol].scope]
+                .bound_nets
+                .contains(&symbol)
+            {
+                self.error(file, segment.node.text_range(), format!(
+                    "`{}` is not declared in `{}`: it is an implicit net of the instances a `bind` directive names ({text})",
+                    segment.text, self.instances[id].name
+                ));
+            } else if self.bound.contains_key(&symbol) {
                 self.error(file, segment.node.text_range(), format!(
                     "`{}` is not an instance in `{}`: a `bind` directive binds it into the instances it names ({text})",
                     segment.text, self.instances[id].name

@@ -225,7 +225,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A connection and a terminal declare a net for each simple name their expression uses: an operand, an argument of a function, an element of a concatenation, of a replication, of a stream or of an assignment pattern, the operand of a cast and the index of a select of a value, and for each name of an event or a sequence that a static checker instance connects. A variable a pattern binds (§12.6) is none of them, and neither is an argument a call binds: the iterator of an array method with a `with` clause (§7.12) and the variables `randomize` names (§18.11, §18.12).
 - Names in pattern constants (§12.6) and the bounds of a cycle delay or a sequence repetition (§16.9) declare no implicit nets. In `x [*n]` only the operand `x` can declare a net.
 - The implicit net is a scalar, so a name that is selected declares none, and neither does a name within a constant: a repeat count, the bounds or the width of a part-select, a size of a cast or of a stream, the index of an instance array, of a loop generate or of an array of interfaces (§23.6, §27.4), and an index on the left of a continuous assignment (§10.3.1). A `with` range of a stream selects too (§11.4.14.4). Icarus Verilog 13.0 and Verilator 5.054 refuse `x[0]`, `y[x:0]` and `{x{1'b1}}` in a connection, and the resolver reports `x`.
-- A hierarchical name, a system name, a `.name` connection, a `.*`, a procedural assignment, a procedural continuous assignment, a checker instance in procedural code (§17.3) and an instantiation of a `bind` directive (§23.11) declare none.
+- A hierarchical name, a system name, a `.name` connection, a `.*`, a procedural assignment, a procedural continuous assignment, and a checker instance in procedural code (§17.3) declare none.
+- The connections of a `bind` directive declare their nets in its target, at the very end of it (§23.11). See that row.
 - The net is declared in the scope the identifier is written in, a generate block, a single item of a conditional or of a loop, the body of a loop generate and the body of a checker included, where a hierarchical name reaches it (§23.6); from outside that scope the name declares nothing there, and a block and the module around it each declare their own net of one name.
 - The net is declared where its identifier stands, in source order: a use in one of the three positions before another makes the two one net, and a use elsewhere before the position that declares it is a use before its declaration (§6.5). A declaration of the name written later in the same scope does not stand in the way of the report of the earlier use; one written later in an enclosing scope is no previous declaration, so the block declares its own net: `if (1) begin : g assign x = 1; end wire x;` has `g.x` and `x`, and so it has where the later declaration is one that a use otherwise finds before it: a parameter, an enumeration name, an event, a genvar, an instance, a generate block, a named block, a task, a function or a type.
 - An interface port connects to an instance of its interface and to no net (§25.3), so a connection in a block names an interface instance that an enclosing scope declares later: `if (1) begin : g leaf u(i); end ibus i();` connects `i`, as Verilator 5.054 reads it.
@@ -245,7 +246,6 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 **What is not resolved**
 
 - Icarus Verilog 13.0 and Verilator 5.054 accept a `default_nettype` inside a package, a primitive and a configuration, which Icarus Verilog 13.0 skips, and after the attribute instances of a module, and read it from where it stands; §22.8 with §3.2 refuses each, and the resolver reports the directive and leaves the default as it was. Icarus Verilog 13.0 reads no checker, and Verilator 5.054 accepts the directive inside one. `default_nettype_inside_the_other_design_elements_follows_the_standard` holds each to its verdict.
-- The instantiation of a `bind` directive declares no implicit net in its target (§23.11); Verilator 5.054 declares it in the scope the directive is written in, which §23.11 does not read, so that form has no agreeing reference.
 - The index of a name that the scopes do not find, before the last name of a hierarchical name in a connection, `.p(a.b[x].c)`, is read as that of an instance array, and declares no net.
 - A name other than that of a net or a variable that the scope of the use itself declares later is read there and declares no net: a parameter, an enumeration name or an event, `leaf u(x); localparam x = 1;`, which Icarus Verilog 13.0 and Verilator 5.054 accept; a genvar, which is then reported as one outside its loop (§27.4), as Verilator 5.054 reports it; and an instance, a generate block, a named block, a task, a function or a type, `assign x = 1; leaf x(a);`, which Icarus Verilog 13.0 accepts and Verilator 5.054 refuses, except for the instance of a gate.
 - An interface instance that an enclosing scope declares later is read in a connection to a port that is no interface port as well, `if (1) begin : g leaf u(i); end ibus i();` with `input p` for the port, where Icarus Verilog 13.0 declares a net and Verilator 5.054 refuses the connection.
@@ -2144,6 +2144,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - the order of declarations does not apply;
 - a wildcard import of the target is visible without the directive making it locally visible;
 - and the declarations of `$unit` are not seen, which is said at the name.
+- A name of the connections that nothing declares in the target is an implicit net there (§6.10), since the instance is as if present at the very end of the target scope: `bind cpu sub s(q);` declares `cpu.q`, whatever the scope of the directive calls `q`. The same uses declare a net as in any connection, and a name that `$unit` declares is reported and declares none.
+- The net is in each instance the directive binds into and in no other, where a hierarchical name that looks for it is refused. Its type is the default in effect where the directive writes the name (§22.8), and `default_nettype none` there forbids it.
+- A name the target itself writes does not refer to that net: it is used before its declaration (§6.5), wherever the directive is written. A bound instance of the name of such a net clashes with it.
 - A package is none of them: the package name space is apart from that of the compilation-unit scope (§3.13), so the directive names a package before `::` and reads a value, a type or a port connection through it (§26.3).
 - What the directive gives the parameters of the instance it binds is read before the names of the design are, so a hierarchical name reads a variable of that instance with the type the directive gives its type parameter wherever the name is written, before the directive as after it (§23.6).
 - The connections are checked as those of any instantiation (§23.3.2, §23.10), and a checker is bound as a checker is instantiated (§17.3), its instance not in the static instance tree.
@@ -2163,6 +2166,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - An indexed bind target, including an index on an enclosing path segment, reports the unsupported selection and places no child for that target.
 - Names in its selectors are resolved at the directive.
 - A user-defined type that overrides a type parameter is read in the target only, not also in the scope of the directive.
+- Verilator 5.054 accepts an undeclared name in the connections of a directive, and refuses it under `default_nettype none`, as the resolver does. It reads `c.q` where the target has one instance and refuses it where the target has two, and it accepts a read of `q` in the target itself. `bind_disagreements_with_verilator_follow_the_standard` in `tests/name_resolution_differential.rs` holds it to those verdicts.
 
 **Read by**
 
@@ -2173,6 +2177,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `instances_named`
 - `instances_to_bind`
 - `declare_bound_instances`
+- `declare_bound_nets`
+- `bound_net`
+- `lookup_connected`
 - `check_nested_binds`
 - `check_bind_parameters`
 - `resolve_bind`
@@ -2212,6 +2219,11 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::repeated_bind_targets_place_each_child_once`
 - `tests/name_resolution.rs::an_indexed_bind_target_reports_the_select_without_placing_a_child`
 - `tests/name_resolution.rs::a_bound_checker_name_is_visible_only_in_its_targets`
+- `tests/name_resolution.rs::the_connections_of_a_bind_declare_implicit_nets_in_its_target`
+- `tests/name_resolution.rs::an_implicit_net_of_a_bind_is_in_the_instances_it_binds_into`
+- `tests/name_resolution.rs::an_implicit_net_of_a_bind_is_declared_after_the_names_of_its_target`
+- `tests/name_resolution.rs::default_nettype_applies_to_the_connections_of_a_bind_where_they_are_written`
+- `tests/name_resolution.rs::a_wildcard_import_of_its_target_leaves_a_bind_no_implicit_net`
 
 ### §33.2, §33.2.1, §33.3.1, §33.4.1, §33.4.2, §33.4.3
 
@@ -4308,6 +4320,9 @@ Verilator agrees with the resolver on these probes:
 | A checker and an interface bound into every instance of their target | A checker is bound as it is instantiated (§17.3); an interface is bound an interface (Syntax 23-9). | Accept |
 | `bind cpu sub s1(a), s2(a)`, and the directive written before its target and before the instantiated element, or in a module | The order of declarations does not apply to the target name; the directive can be in a module. | Accept |
 | `bind cpu sub s(.y(a))`, `s(a, a)`, `s(a, .y(a))` and `sub #(.Z(1))` | The connections are checked as those of any instantiation (§23.3.2, §23.10). | Reject, `Pin not found: 'y'`, `'__pinNumber2'`, `Mixing positional and .*/named instantiation connection` and `Parameter not found: 'Z'` |
+| `bind cpu sub s(q), t(.x(~q))` where `cpu` declares no `q` | The instance is as at the very end of the target scope, so `q` is an implicit net (§23.11, §6.10). | Accept |
+| `bind cpu sub s(q)` where `cpu` declares no `q` and has one instance, `c`, and `top` reads `c.q`, and where `top` holds the directive and reads `q` | The net is declared in the target and not in the scope of the directive (§23.11, §6.10). | Accept; reject, `Can't find definition of variable: 'q'` |
+| The first of these under `default_nettype none` | No implicit net is declared (§22.8). | Reject, `Signal definition not found, and implicit disabled with` |
 | `bind cpu nosuch s(a)` | The instantiation names an element. | Reject, `Cannot find file containing module: 'nosuch'` |
 | An instance name that clashes with a variable of the target, and one two directives introduce | An instance name shall not clash with another name in the module name space of the target (§23.11). | Reject, `Instance has the same name as variable: 's'` and `Duplicate declaration of instance: 's'` |
 | `bind cpu1 fpu_props fpu_rules_1(a, b, c)` written in `top`, which instantiates `cpu` as `cpu1` and `cpu2` | The second form names the instance its name resolves to, and binds into that one (§23.11). | Accept |
@@ -4319,13 +4334,15 @@ standard:
 | Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
 |---|---|---|
 | `bind cpu sub s(q)` where `$unit` declares the variable `q`, and `bind cpu sub #(.U(t_t)) s()` where it declares the typedef `t_t` | "Declarations present or imported into $unit are not visible in the bind statement" (§23.11). | Accept |
+| `bind cpu sub s(q)` where `cpu` declares no `q` and has two instances, and `top` reads `c.q` | The net is declared in the target (§23.11, §6.10), where a hierarchical name reaches it. | Reject, `Can't find definition of 'q' in dotted variable/method: 'c.q'` |
+| `bind cpu sub s(q)` where `cpu` writes `assign y = q;` and declares no `q` | The net is at the very end of the target, so `q` is used before its declaration (§6.5). | Accept |
 | `bind prog sub s(a)` and `bind pk sub s(a)` for a program and a package | "A bind target scope shall be a module or an interface" (§23.11). | Accept |
 | `bind nosuch sub s(a)` and `bind v sub s(1)` for a variable `v` | An unknown target is reported at its name. The compilation-unit variable is visible there but cannot be a target instance (§23.8, §23.11). | Accept |
 | `bind bus sub s(a)` binding a module into an interface `bus` | The instantiation shall be an interface or a checker instantiation (Syntax 23-9). | Accept |
 | `bind cpu: c1, c2 sub s(a);` | "If a bind_target_instance_list is present, the bind_instantiation is only inserted into the specified instances of the target scope" (§23.11). | Reject, `Unsupported: Bind with instance list` |
 | `bind $root.top.c1 sub s(a);` | A target instance is a `hierarchical_identifier constant_bit_select` (Syntax 23-9), read as any hierarchical name is. | Reject, `syntax error` |
 | `bind c9 sub s(a)` and `bind q sub s(a)` for a variable `q`, written in `top` | "A bind target instance shall be an instance of a module or an interface" (§23.11). | Accept |
-| `bind c1 sub s(q)` where `q` is declared in `top` and not in `cpu` | "All actual ports and parameters in the bind_instantiation refer to objects from the viewpoint of the bind_target_instance" (§23.11). | Accept |
+| `bind c1 sub s(q[0])` where `q` is declared in `top` and not in `cpu` | "All actual ports and parameters in the bind_instantiation refer to objects from the viewpoint of the bind_target_instance" (§23.11). | Accept |
 | `bind c1 sub s(a)` where `cpu` declares `s`, and `bind c1 sub s(.y(a))` | The name space of the target and the connections of the instantiation are checked as for any target (§23.11, §23.3.2). | Accept |
 
 Verilator 5.054 reads nothing of a directive that names its target by an

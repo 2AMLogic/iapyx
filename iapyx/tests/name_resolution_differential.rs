@@ -12145,6 +12145,50 @@ fn bind_directives_agree_with_verilator() {
                 verilator: "Duplicate declaration of instance: 's'",
                 ours: &["`s` clashes with an instance in the module name space of `cpu`"],
             },
+            Port {
+                name: "an_implicit_net_in_a_connection",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu sub s(q), t(.x(~q));\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "an_implicit_net_read_in_the_one_instance_of_the_target",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; endmodule\n",
+                    "module top; cpu c(); initial $display(c.q); endmodule\n",
+                    "bind cpu sub s(q);\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "an_implicit_net_read_in_the_scope_of_the_directive",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; endmodule\n",
+                    "module top; cpu c(); bind cpu sub s(q); initial $display(q); endmodule\n",
+                ),
+                verilator: "Can't find definition of variable: 'q'",
+                ours: &["`q` is not declared"],
+            },
+            Port {
+                name: "an_implicit_net_that_default_nettype_none_forbids",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "`default_nettype none\n",
+                    "bind cpu sub s(q);\n",
+                ),
+                verilator: "implicit disabled with `default_nettype: 'q'",
+                ours: &["`q` is not declared, and `default_nettype none` forbids an implicit net"],
+            },
         ],
     );
 }
@@ -12164,7 +12208,10 @@ fn bind_directives_agree_with_verilator() {
 /// identifier with a syntax error, and of the second form, `bind c1 sub
 /// s(a)`, it reads nothing at all: it accepts a target instance that is
 /// not declared or that names a variable, a name of the instantiation the
-/// instance does not declare, and an instance name that clashes there. The
+/// instance does not declare, and an instance name that clashes there. An
+/// undeclared name of a connection is an implicit net at the very end of the
+/// target (§6.10), which Verilator 5.054 finds through `c.q` only when the
+/// target has one instance, and lets the target read before it. The
 /// resolver follows the standard.
 #[test]
 fn bind_disagreements_with_verilator_follow_the_standard() {
@@ -12299,10 +12346,32 @@ fn bind_disagreements_with_verilator_follow_the_standard() {
                 program: concat!(
                     "module sub(input x); endmodule\n",
                     "module cpu; endmodule\n",
-                    "module top; cpu c1(), c2(); logic q; bind c1 sub s(q); endmodule\n",
+                    "module top; cpu c1(), c2(); logic q; bind c1 sub s(q[0]); endmodule\n",
                 ),
                 verilator: "",
                 ours: &["`q` is not declared: a `bind` directive reads its names in its target scope"],
+            },
+            Port {
+                name: "the_implicit_net_of_a_bind_read_in_one_of_two_instances",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; endmodule\n",
+                    "module top; cpu c(), d(); initial $display(c.q); endmodule\n",
+                    "bind cpu sub s(q);\n",
+                ),
+                verilator: "Can't find definition of 'q' in dotted variable/method: 'c.q'",
+                ours: &[],
+            },
+            Port {
+                name: "a_name_of_the_target_that_a_bind_declares_a_net_for",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; wire y; assign y = q; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu sub s(q);\n",
+                ),
+                verilator: "",
+                ours: &["`q` is used before its declaration"],
             },
             Port {
                 name: "an_instance_name_that_clashes_in_the_target_of_one_instance",
