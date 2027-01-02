@@ -38861,6 +38861,10 @@ fn a_skipped_concatenation_target_reports_what_it_may_not_name() {
         ("{2{a}} += 1;", "{2{a}}", NO_VARIABLE),
         ("{2{a}}++;", "{2{a}}", NO_VARIABLE),
         ("{b, {2{a}}} = 1;", "{2{a}}", NO_VARIABLE),
+        // A select of a concatenation is a value (Annex A.8.4).
+        ("{{a, b}[3:0], a} = 8'hcd;", "{a, b}[3:0]", NO_VARIABLE),
+        ("{a, {b, {a, b}[0]}} += 1;", "{a, b}[0]", NO_VARIABLE),
+        ("{{a}[3:0], b}++;", "{a}[3:0]", NO_VARIABLE),
         ("{P, {>>{a}}} = 1;", "P, {>>", NOT_ITS_OWN),
         ("{{>>{a}}, P} = 1;", "P} = 1", NOT_ITS_OWN),
         ("{{>>{a}}, 2'b00} = 1;", "2'b00", NO_VARIABLE),
@@ -38906,6 +38910,185 @@ fn a_skipped_concatenation_target_reports_what_it_may_not_name() {
                 1,
                 "{operand} {call}: {:?}",
                 diagnostics.messages()
+            );
+        }
+    }
+}
+
+/// An operand of a concatenation that is assigned in a branch that is not
+/// taken is checked by its declared type: the value of a method is no
+/// variable (IEEE 1800-2017 Annex A.8.5) and a type that is not integral
+/// has no bits to take (§11.4.12), whatever the right-hand side is. A
+/// member named as a method is a variable. No index is read, as the
+/// condition can guard the indices too.
+#[test]
+fn an_untaken_concatenation_target_is_checked_by_the_types_of_its_operands() {
+    const NOT_A_VARIABLE: &str = "the assignment target shall be a variable";
+    let declarations = "typedef enum logic [1:0] { A, B } e_t; \
+                        typedef struct packed { logic [3:0] size; e_t e; } p_t; \
+                        function automatic int never(); return never(); endfunction";
+    let locals = "byte q[$]; byte qq[2][$]; string str; e_t e; e_t [1:0] es; real x; \
+                  struct { bit size; byte q[$]; } s; p_t p; p_t [1:0] ps; p_t m[2]; \
+                  logic [3:0] b;";
+    for (statement, expected) in [
+        ("{q.size, b} = 1;", Some(NOT_A_VARIABLE)),
+        ("{b, q.size} = '{default: 1};", Some(NOT_A_VARIABLE)),
+        ("{b, {q.size}} += 1;", Some(NOT_A_VARIABLE)),
+        ("{q.size, b}++;", Some(NOT_A_VARIABLE)),
+        ("{str.len, b} = 1;", Some(NOT_A_VARIABLE)),
+        ("{e.num, b} = 1;", Some(NOT_A_VARIABLE)),
+        ("{qq[1].size, b} = 1;", Some(NOT_A_VARIABLE)),
+        ("{s.q.size, b} = 1;", Some(NOT_A_VARIABLE)),
+        ("{p.e.num, b} = 1;", Some(NOT_A_VARIABLE)),
+        ("{es[1].num, b} = 1;", Some(NOT_A_VARIABLE)),
+        ("{q[0:1].size, b} = 1;", Some(NOT_A_VARIABLE)),
+        (
+            "{x, b} = 1;",
+            Some(
+                "an operand of a concatenation that is assigned shall be of an integral type, \
+                 and `x` has type `real`",
+            ),
+        ),
+        (
+            "{s.size, p.size, ps[1].size[3:2], m[0].e, m[never()].size, s.q[0], str[0], b} = 1;",
+            None,
+        ),
+        ("{q[never()], b[0:3], b[7:4]} = 1;", None),
+    ] {
+        for body in [
+            format!("if (0) {statement}"),
+            format!("if (1) b = 0; else begin {statement} end"),
+        ] {
+            let (value, diagnostics) =
+                concat_target_call(declarations, "int", &format!("{locals} {body} return 42;"));
+            match expected {
+                Some(message) => {
+                    assert_eq!(value, None, "{body}");
+                    assert_eq!(diagnostics.messages(), [message], "{body}");
+                }
+                None => {
+                    assert!(
+                        diagnostics.is_empty(),
+                        "{body}: {:?}",
+                        diagnostics.messages()
+                    );
+                    assert_eq!(value.and_then(|value| value.to_i128()), Some(42), "{body}");
+                }
+            }
+        }
+    }
+}
+
+/// An operator and a step read an operand that names no element as an
+/// expression reads it: an unknown key of an associative array reads the
+/// `default` an assignment pattern gave the array (IEEE 1800-2017 §7.8,
+/// §10.9), so a carry out of it reaches the operand before it. The write
+/// through the key does nothing (§7.4.6).
+#[test]
+fn a_concatenation_target_reads_the_default_of_an_unknown_key() {
+    for (declarations, operand) in [
+        ("bit [3:0] aa[integer] = '{default: 4'hf};", "aa[k]"),
+        ("bit [7:0] aa[integer] = '{default: 8'hf0};", "aa[k][7:4]"),
+        (
+            "bit [3:0] aa[integer] = '{1: 4'h2, default: 4'hf};",
+            "aa[k]",
+        ),
+        (
+            "bit [3:0] aa[integer][2] = '{default: '{4'h0, 4'hf}};",
+            "aa[k][1]",
+        ),
+        ("rec_t aa[integer] = '{default: '{4'hf, 0}};", "aa[k].x"),
+        // Without a `default` the element reads as that of its type.
+        ("bit [3:0] aa[integer];", "aa[k]"),
+        ("bit [3:0] aa[2] = '{4'hf, 4'hf};", "aa[k]"),
+        ("bit [3:0] aa[$] = '{4'hf};", "aa[7]"),
+    ] {
+        for key in ["'x", "'z"] {
+            for (update, sum) in [
+                (format!("{{a, {operand}}} += 1;"), "+ 1"),
+                (format!("{{a, {operand}}}++;"), "+ 1"),
+                (format!("--{{a, {operand}}};"), "- 1"),
+            ] {
+                let call = |update: &str| {
+                    let body = format!(
+                        "bit [3:0] a = 3; {declarations} integer k = {key}; {update} \
+                         return {{a, {operand}}};"
+                    );
+                    let (value, diagnostics) =
+                        concat_target_call(CONCAT_TARGET_TYPES, "int", &body);
+                    assert!(
+                        diagnostics.is_empty(),
+                        "{body}: {:?}",
+                        diagnostics.messages()
+                    );
+                    value.and_then(|value| value.to_i128()).expect("a value")
+                };
+                assert_eq!(
+                    call(&update),
+                    call(&format!("{{a, {operand}}} = {{a, {operand}}} {sum};")),
+                    "{declarations} {update}"
+                );
+            }
+        }
+    }
+    let (value, diagnostics) = concat_target_call(
+        "",
+        "int",
+        "bit [3:0] a = 0; bit [3:0] aa[integer] = '{default: 4'hf}; integer k = 'x; \
+         {a, aa[k]} += 1; return a * 10 + aa.num();",
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+    assert_eq!(value.and_then(|value| value.to_i128()), Some(10));
+}
+
+/// A concatenation that is assigned is two-state where each of its operands
+/// is, as the same concatenation is where it is read (IEEE 1800-2017
+/// §11.4.12), so a type key of an assignment pattern names the same bits in
+/// both (§10.9.1). One four-state operand makes it four-state.
+#[test]
+fn a_concatenation_target_has_the_state_type_of_its_operands() {
+    let types = "typedef enum bit [3:0] { A } e_t; typedef struct packed { bit [1:0] x, y; } p_t; \
+                 typedef struct packed { bit [1:0] x; logic [1:0] y; } mixed_t;";
+    for (a, b, expected) in [
+        ("bit [3:0]", "bit [3:0]", 0xff),
+        ("bit [3:0]", "e_t", 0xff),
+        ("p_t", "bit signed [3:0]", 0xff),
+        ("bit [3:0]", "logic [3:0]", 0),
+        ("logic [3:0]", "bit [3:0]", 0),
+        ("mixed_t", "bit [3:0]", 0),
+        ("logic [3:0]", "logic [3:0]", 0),
+    ] {
+        let body = format!(
+            "{a} a; {b} b; var type({{a, b}}) t; t = '{{bit: 1, default: 0}}; \
+             {{a, b}} = '{{bit: 1, default: 0}}; return {{t, a, b}};"
+        );
+        let (value, diagnostics) = concat_target_call(types, "int", &body);
+        assert!(
+            diagnostics.is_empty(),
+            "{body}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(
+            value.and_then(|value| value.to_i128()),
+            Some(expected << 8 | expected),
+            "{body}"
+        );
+    }
+    // The type is the same where the statement is typed and not run.
+    for (state, ty) in [("bit", "bit [7:0]"), ("logic", "logic [7:0]")] {
+        for call in ["f()", "0 && f()"] {
+            let source = format!(
+                "module m; function automatic int f(); {state} [3:0] a; bit [3:0] b; string s; \
+                 {{a, b}} = s; return a; endfunction endmodule"
+            );
+            let (scope, mut diagnostics) = module_reporting_sv(&source);
+            assert_eq!(eval_sv_diags(&scope, call, &mut diagnostics), None);
+            assert_eq!(
+                diagnostics.messages(),
+                [format!(
+                    "`s` is a value of type `string`, and the target has type `{ty}`"
+                )],
+                "{source} {call}"
             );
         }
     }

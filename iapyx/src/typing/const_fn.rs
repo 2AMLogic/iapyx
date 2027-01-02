@@ -1106,6 +1106,7 @@ impl<'a> Evaluator<'a> {
             }
         };
         let mut total = 0u64;
+        let mut two_state = true;
         for operand in &operands.variables {
             if !self.check_writable(operand) {
                 return None;
@@ -1123,6 +1124,7 @@ impl<'a> Evaluator<'a> {
                 return None;
             };
             total += u64::from(width);
+            two_state &= ty.is_two_state();
         }
         // A stream among the operands is reported where the statement runs,
         // as a stream that is the whole target is. The width it takes is
@@ -1131,7 +1133,9 @@ impl<'a> Evaluator<'a> {
             return None;
         }
         match u32::try_from(total) {
-            Ok(total) if total <= MAX_WIDTH => Some(concat_target::concat_target_type(total)),
+            Ok(total) if total <= MAX_WIDTH => {
+                Some(concat_target::concat_target_type(total, two_state))
+            }
             _ => {
                 self.diags
                     .error(concat.syntax().text_range(), concat_target::too_wide(total));
@@ -3008,6 +3012,11 @@ impl Frame<'_> {
                     if let Some(target) = ast::Lvalue::from_syntax(node.clone()).expr() {
                         if target.kind() == MEMBER_EXPR || dotted_method(&target).is_some() {
                             self.read_declarations(evaluator, |inner| inner.type_of(&target));
+                            continue;
+                        }
+                        if ast::Concat::cast(target).is_some_and(|concat| {
+                            self.check_concat_types(evaluator, &concat).is_err()
+                        }) {
                             continue;
                         }
                     }

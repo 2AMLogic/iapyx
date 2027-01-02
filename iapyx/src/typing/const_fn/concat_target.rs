@@ -11,7 +11,11 @@
 
 use super::{report, whole_expression, Flow, Frame, Part, Ran, Target};
 use crate::typing::{
-    evaluator::Unwrapped, literal::MAX_WIDTH, operators::Operand, DataType, Evaluator, Sign, Value,
+    evaluator::Unwrapped,
+    expr::{part_select_operator, value_selections, Selected},
+    literal::MAX_WIDTH,
+    operators::Operand,
+    DataType, Evaluator, Sign, Value,
 };
 use iapyx_syntax::{
     ast::{self, AstNode},
@@ -44,14 +48,12 @@ pub(crate) struct Operands {
 /// The variables a concatenation on the left-hand side names, a
 /// concatenation among its operands giving its own (Annex A.8.5). A
 /// replication, a literal, a call or any other expression names no variable
-/// to assign, and is the error given with its place.
+/// to assign, and is the error given with its place. So does a select of a
+/// concatenation, `{a, b}[3:0]`, which is a value (IEEE 1800-2017 Annex
+/// A.8.4).
 pub(crate) fn concat_target_operands(concat: &ast::Concat) -> Result<Operands, TextRange> {
     let mut operands = Operands::default();
-    let mut pending: Vec<SyntaxNode> = concat.operands().collect();
-    if pending.is_empty() {
-        return Err(concat.syntax().text_range());
-    }
-    pending.reverse();
+    let mut pending = vec![concat.syntax().clone()];
     while let Some(operand) = pending.pop() {
         // The operand as it is written: parentheses around a name are no
         // part of a left-hand side (Annex A.8.5).
@@ -63,7 +65,7 @@ pub(crate) fn concat_target_operands(concat: &ast::Concat) -> Result<Operands, T
         } else if let Some(nested) = ast::Concat::cast(inner.clone()) {
             let start = pending.len();
             pending.extend(nested.operands());
-            if pending.len() == start {
+            if pending.len() == start || inner.child_node(SyntaxKind::SELECT).is_some() {
                 return Err(operand.text_range());
             }
             pending[start..].reverse();
@@ -95,10 +97,11 @@ pub(crate) fn too_wide(total: u64) -> String {
 }
 
 /// The vector a concatenation of `width` bits is as a target: unsigned, and
-/// of a four-state type, so that each operand converts the bits it takes to
-/// its own state.
-pub(crate) fn concat_target_type(width: u32) -> DataType {
-    DataType::vector(width, Sign::Unsigned)
+/// of a two-state type where every operand is of one, as the concatenation
+/// is where it is read (§11.4.12). The type decides which type key of an
+/// assignment pattern on the right-hand side names its bits (§10.9.1).
+pub(crate) fn concat_target_type(width: u32, two_state: bool) -> DataType {
+    DataType::vector_of(width, Sign::Unsigned, two_state)
 }
 
 /// What an assignment gives its concatenation.
@@ -139,8 +142,8 @@ impl Frame<'_> {
     ///
     /// An operand whose index names no element takes nothing, and the bits
     /// that were its own are dropped: a write through an invalid index does
-    /// nothing (IEEE 1800-2017 §7.4.6). For an operator or a step it reads
-    /// as the default of its type.
+    /// nothing (IEEE 1800-2017 §7.4.6). An operator or a step reads it as
+    /// an expression does.
     pub(super) fn assign_concat(
         &mut self,
         evaluator: &mut Evaluator<'_>,
@@ -186,7 +189,7 @@ impl Frame<'_> {
             Ok(total) if total <= MAX_WIDTH => total,
             _ => return report(evaluator, at, too_wide(total)),
         };
-        let whole = concat_target_type(total);
+        let whole = concat_target_type(total, pieces.iter().all(|piece| piece.ty.is_two_state()));
         if !plain {
             self.refit_pieces(evaluator, &mut pieces)?;
         }
@@ -269,6 +272,60 @@ impl Frame<'_> {
         Ok(Flow::Next)
     }
 
+    /// Checks the operands of a concatenation that is assigned in a
+    /// statement that may not run, by their declared types alone: no index
+    /// is read, since a condition that guards the statement can guard its
+    /// indices too. Each operand shall be of an integral type, and a name
+    /// after a `.` in it shall be a member and not a method, whose value is
+    /// no variable. `Err` when an operand was reported.
+    pub(super) fn check_concat_types(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        concat: &ast::Concat,
+    ) -> Result<(), ()> {
+        // What names no variable was reported with the names of the body.
+        let operands = concat_target_operands(concat).map_err(|_| ())?;
+        for operand in &operands.variables {
+            let range = operand.syntax().text_range();
+            // `None` once a select has taken bits or a slice, of which no
+            // name selects a member.
+            let mut ty = operand.name().and_then(|name| self.declared(name));
+            if ty.is_none() {
+                continue;
+            }
+            for step in value_selections(operand.syntax(), 1) {
+                let step = step.map_err(|_| ())?;
+                let one_index =
+                    ast::exprs(&step).count() == 1 && part_select_operator(&step).is_none();
+                ty = match (step.kind(), ty) {
+                    (
+                        SyntaxKind::PATH_NAME,
+                        None | Some(DataType::String | DataType::Enum(_) | DataType::Array(_)),
+                    ) => {
+                        return report(
+                            evaluator,
+                            range,
+                            "the assignment target shall be a variable",
+                        );
+                    }
+                    (SyntaxKind::PATH_NAME, Some(ty)) => {
+                        match evaluator.member_selection(&ty, &step).map_err(|_| ())? {
+                            Selected::Member(_, member) | Selected::Bits(_, member) => Some(member),
+                            _ => None,
+                        }
+                    }
+                    (_, Some(DataType::Array(array))) if one_index => Some(array.element_type()),
+                    (_, Some(DataType::PackedArray(array))) if one_index => Some(array.row()),
+                    _ => None,
+                };
+            }
+            if let Some(ty) = ty.filter(|ty| *ty != DataType::Error && !ty.is_integral()) {
+                return report(evaluator, range, not_integral(operand.syntax().text(), &ty));
+            }
+        }
+        Ok(())
+    }
+
     /// Fits every operand to the arrays the variables hold now.
     fn refit_pieces(&self, evaluator: &mut Evaluator<'_>, pieces: &mut [Piece]) -> Result<(), ()> {
         for piece in pieces {
@@ -312,23 +369,15 @@ impl Frame<'_> {
     ) -> Result<Value, ()> {
         let mut parts = Vec::with_capacity(pieces.len());
         for piece in pieces {
-            let value = if piece.width == 0 {
+            if piece.width == 0 {
                 // An operand that holds no bits gives none.
                 continue;
-            } else if piece.path.reaches() {
-                self.selected_value(evaluator, &piece.name, &piece.path, piece.range)?
-            } else if let Some(default) = Value::initial(&piece.ty) {
-                // An invalid array index reads the element type's default.
-                default
-            } else {
-                return report(
-                    evaluator,
-                    piece.range,
-                    "the left-hand side of the assignment is not a value",
-                );
-            };
+            }
+            // An index that names no element reads a default: the one a
+            // pattern gave an associative array, or that of the type.
+            let value = self.selected_value(evaluator, &piece.name, &piece.path, piece.range)?;
             let bits = value
-                .convert_to(&concat_target_type(piece.width))
+                .convert_to(&concat_target_type(piece.width, false))
                 .bits()
                 .cloned()
                 .ok_or(())?;

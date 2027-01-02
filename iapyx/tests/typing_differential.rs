@@ -11001,9 +11001,10 @@ fn iverilog_refusal(dir: &Scratch, name: &str, items: &str) -> Option<String> {
 
 /// What a concatenation assigns is a variable, a select of one or a
 /// concatenation of these (IEEE 1364-2005 and IEEE 1800-2017 Annex A.8.5,
-/// `variable_lvalue`), so this crate reports a literal and a parenthesized
-/// name among the operands as one error at the operand. Both references
-/// refuse the literal where a constant is needed, Icarus Verilog 13.0 as
+/// `variable_lvalue`), so this crate reports a literal, a select of a
+/// concatenation and a parenthesized name among the operands as one error
+/// at the operand. Both references refuse the select, and the literal where
+/// a constant is needed, Icarus Verilog 13.0 as
 /// `Constant values not allowed in l-value expressions` and Verilator as a
 /// function it cannot determine a constant for, and both read the
 /// parenthesized name, which the grammar does not give. A postfix increment
@@ -11028,6 +11029,13 @@ fn the_references_part_from_the_grammar_of_a_concatenation_target() {
     // reference reads the module.
     for (name, body, at, iverilog_reads, verilator_reads) in [
         ("literal", "{a, 2'b00} = 8'h12;", "2'b00", false, false),
+        (
+            "selected",
+            "{{a, b}[3:0], a} = 8'hcd;",
+            "{a, b}[3:0]",
+            false,
+            false,
+        ),
         ("parenthesized", "{(a), b} = 8'h12;", "(a)", true, true),
     ] {
         let items = function(body);

@@ -3260,6 +3260,7 @@ Measured on 2027-01-02 with the pinned pair, Icarus Verilog 13.0
 | `{a, b}++` | the same `sorry` | a syntax error | the value |
 | `{a, b} = '{1, 0, 1, 0, 1, 0, 1, 1}`, `{a, b} = '{default: 1}` | a syntax error, or `sorry: I do not know how to elaborate assignment patterns using old method` | `8'hab`, `8'hff` | the same values |
 | `{a, 2'b00} = 8'h12` | `Constant values not allowed in l-value expressions` | `Expecting expression to be constant, but can't determine constant` for the call | an error at `2'b00` |
+| `{{a, b}[3:0], a} = 8'hcd` | refused | refused | an error at `{a, b}[3:0]` |
 | `{(a), b} = 8'h12` | read | read | an error at `(a)` |
 | `{a, x} = 8'h12` with `real x` | `concatenation operand can not be real` | `Expected integral input to CONCAT` | an error at `x` |
 | `{a, P} = 8'h12` with a parameter `P`, `{a, c}` with a `const` variable `c` | refused | refused | an error at the operand |
@@ -3321,12 +3322,24 @@ does (§7.3.2). It takes none, and the other operands take theirs.
 operands that append with Verilator 5.054 at run time.
 
 What a concatenation may not name is an error in a statement that does not
-run too: a literal or a replication among the operands, a replication
-`{2{a}}` in place of the concatenation, a constant of the scope, and the
-value of a method, as `q.size`. Both references refuse `{2{a}} = 1;`.
+run too: a literal, a replication or a select of a concatenation among the
+operands, a replication `{2{a}}` in place of the concatenation, a constant
+of the scope, the value of a method, as `q.size`, and an operand whose type
+is not integral. Both references refuse `{2{a}} = 1;`. In a branch that is
+not taken the operands are checked by their declared types and no index is
+read, as the condition can guard the indices too.
 
 An assignment pattern on the right-hand side is one for a vector of the
-width of the concatenation (§10.9), as Verilator reads it.
+width of the concatenation (§10.9), as Verilator reads it. The vector is
+two-state where every operand is and four-state otherwise, as the type of
+the concatenation is where it is read (§11.4.12), so `{a, b} = '{bit: 1,
+default: 0}` sets every bit of two `bit` vectors. Neither reference reads a
+type key there.
+
+An operator and a step read an operand whose index names no element as an
+expression reads it. An unknown key of an associative array reads the
+`default` a pattern gave the array, so `{a, aa[k]} += 1` carries into `a`
+where that default is all ones, and the write through the key does nothing.
 
 A streaming concatenation on the left-hand side (§11.4.14.3) is not read,
 alone or as an operand of a concatenation; the §11.4.14 row lists it. The
