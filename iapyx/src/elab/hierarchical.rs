@@ -2450,7 +2450,7 @@ impl Elaborator<'_> {
             self.report_resolved(loc, &found);
             return None;
         }
-        let (in_operands, aggregates) = self.type_operands(ctx, value, loc, lowered);
+        let (in_operands, aggregates) = self.type_operands(ctx, value, loc, lowered, false);
         self.report_resolved(loc, &in_operands);
         for aggregate in aggregates {
             if !self.reported_around(aggregate.loc) {

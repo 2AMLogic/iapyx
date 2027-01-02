@@ -50418,6 +50418,76 @@ fn a_long_binary_chain_checks_hierarchical_operands_on_a_small_stack() {
     });
 }
 
+/// The target of a net assignment can be a hierarchical name, and the
+/// predicate of `?:` can reach the depth limit before that name resolves.
+/// The results of `?:` still take the target (§10.8, §10.10), and the
+/// predicate does not.
+#[test]
+fn a_long_predicate_leaves_empty_braces_to_a_hierarchical_target() {
+    on_small_stack(|| {
+        let head = concat!(
+            "module leaf;\n",
+            "  wire [7:0] a [2]; wire x;\n",
+            "endmodule\n",
+            "module top(input d);\n",
+            "  leaf u(); wire [7:0] a [2];\n",
+        );
+        let array =
+            "an unpacked array concatenation (IEEE 1800 clause 10, §11.4.1) is not elaborated yet";
+        // The target, the results of `?:` and the error at a marked place:
+        // `None` marks the whole value.
+        let rows = [
+            ("u.a", "{} : a", vec![(None, array)]),
+            ("u.a", "a : {}", vec![(None, array)]),
+            ("u.a", "({}) : a", vec![(None, array)]),
+            ("u.a", "(d ? {} : a) : a", vec![(None, array)]),
+            ("u.a", "({} : a : a) : a", vec![(None, array)]),
+            ("u.missing", "{} : a", vec![]),
+            ("u.x", "{} : d", vec![(Some("{}"), EMPTY_BRACES)]),
+            ("u.x", "d : ({})", vec![(Some("{}"), EMPTY_BRACES)]),
+            ("u.x", "d : {d, {}}", vec![(Some("{}"), EMPTY_BRACES)]),
+        ];
+        for (target, results, errors) in rows {
+            for operators in [0, 198, 199, 200, 256] {
+                // Braces inside the predicate never take the target.
+                for first in ["d", "$bits({})"] {
+                    let start = format!("  assign {target} = ");
+                    let predicate = format!("{first}{}", "^d".repeat(operators));
+                    let found = systemverilog(&format!(
+                        "{head}{start}{predicate} ? {results};\nendmodule\n"
+                    ));
+                    let results_at = start.len() + predicate.len() + " ? ".len();
+                    let mut expected: Vec<String> = errors
+                        .iter()
+                        .map(|&(at, message)| {
+                            let column =
+                                at.map_or(start.len(), |at| results_at + results.find(at).unwrap());
+                            format!("top.sv:6:{}: error: {message}", column + 1)
+                        })
+                        .collect();
+                    if first != "d" {
+                        let column = start.len() + first.find("{}").unwrap() + 1;
+                        expected.push(format!("top.sv:6:{column}: error: {EMPTY_BRACES}"));
+                    }
+                    expected.sort();
+                    let rendered = found.render();
+                    let mut lines: Vec<&str> = rendered.lines().collect();
+                    if target == "u.missing" {
+                        let count = lines.len();
+                        lines.retain(|line| !line.contains("missing"));
+                        assert_eq!(lines.len() + 1, count, "{rendered}");
+                    }
+                    lines.sort_unstable();
+                    assert_eq!(
+                        lines, expected,
+                        "`{target}` = `{first}` and {operators} operators ? `{results}`"
+                    );
+                }
+            }
+        }
+    });
+}
+
 /// A chain keeps the grouping it is written with, and what elaboration does
 /// not read in it is reported in the order it is written.
 #[test]

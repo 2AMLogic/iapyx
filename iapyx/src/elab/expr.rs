@@ -1817,7 +1817,7 @@ impl Elaborator<'_> {
             if !self.reported_in_apart_from_selects(loc) {
                 retype = self.retype_assignment(ctx, rhs, value, by_operand);
             }
-            let (found, aggregates) = self.type_operands(ctx, value, loc, lowered);
+            let (found, aggregates) = self.type_operands(ctx, value, loc, lowered, pending);
             self.report_in_value(loc, &found);
             for aggregate in aggregates {
                 self.report(aggregate);
@@ -1907,19 +1907,22 @@ impl Elaborator<'_> {
     /// frame per operator. Gives what the evaluator finds in them, and the
     /// errors of the unpacked aggregates among them: one is no operand of an
     /// operator other than an equality (§11.2.2). The resolved names of
-    /// `lowered` are in the order of the source.
+    /// `lowered` are in the order of the source. With `before_target`, the
+    /// target has yet to resolve, and the empty braces it reaches through
+    /// the results of `?:` are left to the check that waits (§10.8).
     pub(super) fn type_operands(
         &self,
         ctx: Ctx,
         value: &SyntaxNode,
         loc: Loc,
         lowered: plan::Lowered<'_>,
+        before_target: bool,
     ) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
         let mut operands = Vec::new();
-        let mut pending = vec![(value.clone(), false)];
-        while let Some((node, numeric)) = pending.pop() {
+        let mut pending = vec![(value.clone(), false, before_target)];
+        while let Some((node, numeric, before_target)) = pending.pop() {
             if !is_grouping(&node) && !is_operation(&node) {
-                operands.push((node, numeric));
+                operands.push((node, numeric, before_target));
                 continue;
             }
             let numeric_operands = match node.kind() {
@@ -1937,9 +1940,13 @@ impl Elaborator<'_> {
                 .enumerate()
             {
                 // The condition of `?:` is numeric, and its two values are
-                // what the whole expression is.
+                // what the whole expression is. They alone take its target.
                 let condition = node.kind() == CONDITIONAL_EXPR && position == 0;
-                pending.push((child, numeric_operands.unwrap_or(condition || numeric)));
+                pending.push((
+                    child,
+                    numeric_operands.unwrap_or(condition || numeric),
+                    before_target && numeric_operands.is_none() && !condition,
+                ));
             }
             // Diagnostics come in the order of the source.
             pending[from..].reverse();
@@ -1957,11 +1964,15 @@ impl Elaborator<'_> {
                     let hierarchical = evaluator.hierarchical;
                     let before =
                         |at| hierarchical.partition_point(|(name, _)| name.text_range().start < at);
-                    for (node, _) in &operands {
+                    for (node, _, before_target) in &operands {
                         let range = node.text_range();
                         evaluator.hierarchical =
                             &hierarchical[before(range.start)..before(range.end)];
-                        types.push(evaluator.type_of(node));
+                        types.push(if *before_target {
+                            evaluator.type_before_target(node)
+                        } else {
+                            evaluator.type_of(node)
+                        });
                     }
                 },
             )
@@ -1969,8 +1980,8 @@ impl Elaborator<'_> {
         let aggregates = operands
             .iter()
             .zip(types)
-            .filter(|((_, numeric), ty)| *numeric && ty.is_aggregate())
-            .map(|((node, _), ty)| {
+            .filter(|((_, numeric, _), ty)| *numeric && ty.is_aggregate())
+            .map(|((node, ..), ty)| {
                 Diagnostic::error(
                     Code::Assignment,
                     self.loc(node),
