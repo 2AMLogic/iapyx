@@ -133,6 +133,15 @@ pub(crate) enum Index {
     Broken,
 }
 
+/// A missing type already has its own diagnostic. A known nonintegral
+/// type is invalid even if the value of the index cannot be evaluated.
+fn index_type(ty: &DataType) -> Result<(), String> {
+    if *ty != DataType::Error && !ty.is_integral() {
+        return Err(format!("`{ty}` is not an integer"));
+    }
+    Ok(())
+}
+
 impl Index {
     /// A directly written decimal position uses the full design index after
     /// the expression has been checked. Operators keep their ordinary sizing.
@@ -1072,11 +1081,8 @@ impl Evaluator<'_> {
         if evaluated.ty == DataType::Error {
             return Ok(Index::Broken);
         }
-        if !evaluated.ty.is_integral() {
-            self.diags.error(
-                node.text_range(),
-                format!("`{}` is not an integer", evaluated.ty),
-            );
+        if let Err(message) = index_type(&evaluated.ty) {
+            self.diags.error(node.text_range(), message);
             return Ok(Index::Broken);
         }
         let Some(value) = evaluated.value else {
@@ -2150,21 +2156,12 @@ impl Evaluator<'_> {
                 }
             },
             ([base, len], Some(kind)) => {
-                let width = match self.range_bound(len) {
-                    Index::Known { number } if number > 0 => number,
-                    Index::Known { .. } => {
-                        return Err(self.error(
-                            select.text_range(),
-                            "the width of an indexed part-select shall be positive",
-                        ));
-                    }
-                    Index::Unknown => {
-                        return Err(self.error(
-                            select.text_range(),
-                            "the width of an indexed part-select shall be constant",
-                        ));
-                    }
-                    Index::Broken => return Err(Self::poison()),
+                let written = self.range_bound(len);
+                if let Some(message) = indexed_width_error(&written) {
+                    return Err(self.error(select.text_range(), message));
+                }
+                let Index::Known { number: width } = written else {
+                    return Err(Self::poison());
                 };
                 let span = width - 1;
                 let plus = kind == SyntaxKind::PLUS_COLON;
@@ -2382,22 +2379,68 @@ impl Evaluator<'_> {
         })
     }
 
+    /// Distinguish a runtime read from a failed constant evaluation when
+    /// the types of hierarchical operands have become available. The read
+    /// counts even where another operand fails for a reason of its own.
+    pub(crate) fn reads_runtime_value(&mut self, node: &SyntaxNode) -> bool {
+        self.probe(|probe| probe.evaluate_whole(node))
+            .1
+            .needs_runtime_value()
+    }
+
+    /// An index or bound has an integral type even on a runtime read.
+    pub(crate) fn check_index_type(&mut self, node: &SyntaxNode) -> Result<(), String> {
+        index_type(&self.type_of(node))
+    }
+
+    /// A failed fold alone says nothing about the validity of the source.
+    /// Recover the type independently in that case so that a nonintegral
+    /// operand cannot pass as an unavailable constant.
+    pub(crate) fn constant_position(&mut self, node: &SyntaxNode) -> Result<Option<Index>, String> {
+        let element = SyntaxElement::Node(node.clone());
+        let (index, diagnostics) = self.probe(|probe| probe.index_element(&element));
+        if diagnostics.is_empty() && !diagnostics.needs_runtime_value() && index != Index::Broken {
+            Ok(Some(index.into_position(node)))
+        } else {
+            self.check_index_type(node)?;
+            Ok(None)
+        }
+    }
+
     /// Try a declaration-time value when the type of an expression depends
     /// on whether it is constant. Only a runtime read permits a fallback.
     pub(super) fn probe_constant<T>(
         &mut self,
         read: impl FnOnce(&mut Evaluator<'_>) -> T,
     ) -> Result<Option<T>, Evaluated> {
-        let mut diagnostics = Diagnostics::new();
-        let mut probe = self.in_constant_scope();
-        probe.value_probe = Some(ValueProbe::DeclarationConstant);
-        probe.diags = &mut diagnostics;
-        let result = read(&mut probe);
+        let (result, diagnostics) = self.probe(read);
         if diagnostics.failed_constant_probe() {
             self.diags.extend(diagnostics);
             return Err(Self::poison());
         }
         Ok(diagnostics.is_empty().then_some(result))
+    }
+
+    /// Read a declaration-time value with the diagnostics kept apart.
+    fn probe<T>(&mut self, read: impl FnOnce(&mut Evaluator<'_>) -> T) -> (T, Diagnostics) {
+        let mut diagnostics = Diagnostics::new();
+        let mut probe = self.in_constant_scope();
+        probe.value_probe = Some(ValueProbe::DeclarationConstant);
+        probe.diags = &mut diagnostics;
+        let result = read(&mut probe);
+        (result, diagnostics)
+    }
+}
+
+/// Why a width cannot be the one of an indexed part-select (IEEE
+/// 1800-2017 §11.5.1); `None` for a valid one and for one with an error of
+/// its own. One rule for the typing layer and for lowering.
+pub(crate) fn indexed_width_error(width: &Index) -> Option<&'static str> {
+    match width {
+        Index::Known { number } if *number > 0 => None,
+        Index::Known { .. } => Some("the width of an indexed part-select shall be positive"),
+        Index::Unknown => Some("the width of an indexed part-select shall be constant"),
+        Index::Broken => None,
     }
 }
 

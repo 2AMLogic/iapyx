@@ -995,6 +995,8 @@ impl Evaluator<'_> {
             let message = format!("`${name}` is not a constant system function");
             if self.value_probe.is_some() && ty.is_some() {
                 self.diags.runtime_value_error(range, message);
+            } else if ty.is_some() {
+                self.diags.nonconstant_call(range, message);
             } else {
                 self.diags.error(range, message);
             }

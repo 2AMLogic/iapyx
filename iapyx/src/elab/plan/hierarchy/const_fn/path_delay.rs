@@ -133,7 +133,7 @@ impl<'v> PathDelay<'v> {
     ) -> Initializer<'a, 'b> {
         Initializer {
             scopes: Scopes {
-                site_declaration: &|_| None,
+                site_declaration: &|_, _| None,
                 reference: None,
                 read_at: None,
                 allow_specparam_values,

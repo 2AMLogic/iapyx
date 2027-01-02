@@ -371,7 +371,7 @@ impl Section {
             Section::Arrays => "IEEE 1364-2005 clause 3; IEEE 1800 §6.7",
             Section::DynamicArrays => "IEEE 1800 §6.7",
             Section::AggregateTypes => "IEEE 1800 clause 6",
-            Section::ImplicitNets => "IEEE 1364-2005 clause 3; IEEE 1800 §6.10",
+            Section::ImplicitNets => "IEEE 1364-2005 §4.5, IEEE 1800 §6.10",
             Section::Hierarchy => "IEEE 1364-2005 §12.1; IEEE 1800 clause 23",
             Section::InstanceArrays => {
                 "IEEE 1364-2005 clauses 7, 8, §12.1; IEEE 1800 clauses 23, 28, 29"
