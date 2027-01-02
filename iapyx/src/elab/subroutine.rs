@@ -107,6 +107,8 @@ struct Formal {
 /// The arguments of a subroutine declared so far, in order.
 #[derive(Default)]
 struct Formals {
+    /// Whether the subroutine is `automatic`, and each argument with it.
+    automatic: bool,
     arguments: Vec<Argument>,
     /// The default values the header writes, each with the position of its
     /// argument. They are lowered once the body's variables are declared.
@@ -254,7 +256,7 @@ fn body_names(node: &SyntaxNode) -> HashSet<String> {
 }
 
 /// The variable a declaration of the body declares with the type of `view`.
-fn variable(ctx: Ctx, name: &str, view: &View) -> Object {
+fn variable(ctx: Ctx, name: &str, view: &View, automatic: bool) -> Object {
     Object {
         name: name.to_owned(),
         scope: ctx.scope,
@@ -262,7 +264,7 @@ fn variable(ctx: Ctx, name: &str, view: &View) -> Object {
         ty: view.ty,
         port: None,
         implicit: false,
-        automatic: false,
+        automatic,
         net: None,
         loc: view.loc,
     }
@@ -595,7 +597,22 @@ impl Elaborator<'_> {
             in_process: true,
             ..ctx
         };
-        let mut formals = Formals::default();
+        let def = self.design().instance(ctx.instance).def;
+        let inherited = header.lifetime.is_none()
+            && self.modules[def.index()]
+                .as_ref()
+                .and_then(ast::ModuleDecl::header)
+                .is_some_and(|header| {
+                    header
+                        .syntax()
+                        .children_with_tokens()
+                        .any(|part| part.kind() == KW_automatic)
+                });
+        let automatic = inherited || header.lifetime == Some("automatic");
+        let mut formals = Formals {
+            automatic,
+            ..Formals::default()
+        };
         let unread = match &header.ports {
             Some(list) => {
                 self.header_arguments(inner, list, &mut formals);
@@ -614,25 +631,13 @@ impl Elaborator<'_> {
                     ty: view.ty,
                     port: None,
                     implicit: false,
-                    automatic: false,
+                    automatic,
                     net: None,
                     loc,
                 })
             });
             SubroutineKind::Function { returns }
         };
-        let def = self.design().instance(ctx.instance).def;
-        let inherited = header.lifetime.is_none()
-            && self.modules[def.index()]
-                .as_ref()
-                .and_then(ast::ModuleDecl::header)
-                .is_some_and(|header| {
-                    header
-                        .syntax()
-                        .children_with_tokens()
-                        .any(|part| part.kind() == KW_automatic)
-                });
-        let automatic = inherited || header.lifetime == Some("automatic");
         let signature_diagnostics = self.held_diagnostics();
         let returns = match kind {
             SubroutineKind::Function { returns } => returns,
@@ -696,8 +701,14 @@ impl Elaborator<'_> {
         // passes it, whatever the direction of the argument (§13.5.3);
         // the checks of an actual of an `output`, an `inout` or a `ref`
         // argument are made where the call passes it (`bind_arguments`).
+        // A default is the source of an assignment to its argument, and is
+        // typed as one here, once, where it is declared: two calls that
+        // use it read the same expression.
         for (index, default) in defaults {
-            arguments[index].default = Some(self.lower_expr(inner, &default));
+            let expr = self.lower_expr(inner, &default);
+            let target = self.object_type(arguments[index].object);
+            self.check_value(inner, &default, expr, Some(&target), Code::Assignment);
+            arguments[index].default = Some(expr);
         }
         self.builder.sort_scope(own);
         self.subroutine_nodes.insert(id, node.clone());
@@ -1095,7 +1106,7 @@ impl Elaborator<'_> {
             ty: completed.unwrap_or(view.ty),
             port: Some(direction),
             implicit: false,
-            automatic: false,
+            automatic: formals.automatic,
             net: None,
             loc,
         });
@@ -1461,6 +1472,12 @@ impl Elaborator<'_> {
                     let explicit_static = decl
                         .children_with_tokens()
                         .any(|part| part.kind() == KW_static);
+                    let variable_decl = ast::VarDecl::from_syntax(decl.clone());
+                    let stored = match variable_decl.lifetime() {
+                        Some("automatic") => true,
+                        Some("static") => false,
+                        _ => automatic,
+                    };
                     let views = self.declaration_views(ctx, &decl);
                     for (name, view) in views {
                         let written = decl
@@ -1505,7 +1522,7 @@ impl Elaborator<'_> {
                                 Some(object)
                             }
                             None => {
-                                let object = self.declare(variable(ctx, &name, &view));
+                                let object = self.declare(variable(ctx, &name, &view, stored));
                                 declared_variables.extend(object);
                                 object
                             }
@@ -1529,7 +1546,7 @@ impl Elaborator<'_> {
                         declarations.extend(diagnostics);
                     }
                 }
-                EVENT_DECL => self.declare_event(ctx, None, &decl, false),
+                EVENT_DECL => self.declare_event(ctx, None, &decl, automatic),
                 PARAM_DECL => {
                     self.declare_block_parameters(ctx, &decl);
                     declarations.extend(self.take_diagnostics_from(held));
@@ -1733,6 +1750,7 @@ impl Elaborator<'_> {
             scope: own,
             in_process: true,
             body: body_kind,
+            function: Some(id),
             ..ctx
         };
         let statements: Vec<ast::Stmt> = node.children().filter_map(ast::Stmt::cast).collect();
@@ -2184,12 +2202,39 @@ impl Elaborator<'_> {
                 );
                 continue;
             };
+            // An input actual is the source of an assignment to its
+            // argument (IEEE 1800 §13.5.1), typed in the scope of the call
+            // as the value of an assignment is. A default the call passes
+            // was typed where it was declared. An argument whose type is
+            // not elaborated, or whose array is not of a fixed size, says
+            // nothing of its actual: the typing layer reads that type where
+            // the call is resolved.
+            let node = actual
+                .filter(|_| supplied.is_some())
+                .and_then(|actual| actual.argument.as_ref())
+                .and_then(|arg| arg.expr())
+                .and_then(|written| written.node().cloned());
+            if argument.direction == Direction::Input {
+                let target = self.object_type(argument.object);
+                let unread = target == DataType::Error
+                    || matches!(
+                        &target,
+                        DataType::Array(array) if !matches!(array.dims.first(), Some(ArrayDimension::Fixed(_)))
+                    );
+                if let (Some(node), false) = (&node, unread) {
+                    self.check_value(ctx, node, expr, Some(&target), Code::Assignment);
+                }
+            }
             // The actual of an `output`, an `inout` or a `ref` argument is
             // checked as §13.5 gives it, the one the call writes and the
             // default the call passes alike: the compiler inserts the
             // default where the call leaves the argument out (§13.5.3).
             if !self.check_driven_actual(ctx, argument, expr, supplied.is_some(), the, name) {
                 valid = false;
+            } else if let (true, Some(node)) = (argument.direction != Direction::Input, &node) {
+                // The actual stands as a destination, and an index in it is
+                // a value, as the index of any destination is.
+                self.check_value(ctx, node, expr, None, Code::Range);
             }
             ordered.push(expr);
         }
@@ -2400,7 +2445,18 @@ impl Elaborator<'_> {
             _ => {}
         }
         let statement = ast::ReturnStmt::from_syntax(node.clone());
-        let value = statement.value().map(|value| self.lower_expr(ctx, &value));
+        let value = statement.value().map(|value| {
+            let expr = self.lower_expr(ctx, &value);
+            // The value a function returns is the source of an assignment
+            // to its result (IEEE 1800 §13.4.1); a task returns none.
+            let target = self
+                .bodies
+                .last()
+                .and_then(|&id| self.function_result(id))
+                .map(|result| self.object_type(result));
+            self.check_value(ctx, &value, expr, target.as_ref(), Code::Assignment);
+            expr
+        });
         match rules.iter().find(|rule| !placement(rule)) {
             Some(Rule::ReturnsWithValue) => {
                 let task = self

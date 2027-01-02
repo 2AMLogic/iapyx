@@ -7,7 +7,7 @@ use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::{self, *};
 use iapyx_syntax::SyntaxNode;
 
-use super::array::{self, whole};
+use super::array::{self, whole, PortShape};
 use super::expr::AssignmentKind;
 use super::hierarchical::Check;
 use super::plan::ArrayElement;
@@ -19,6 +19,7 @@ use crate::design::{
     Expr, ExprId, ExprKind, GateKind, Instance, InstanceId, Loc, NetProps, NetType, ObjKind,
     ObjectId, Port, Process, ProcessKind, Section, Select, StmtId, Strength, VectorKind,
 };
+use crate::typing::data_type::DataType;
 use crate::typing::scope::identifier_key;
 
 /// Output and bidirectional terminals take net destinations (§28).
@@ -403,13 +404,29 @@ impl Elaborator<'_> {
     /// Validate an output or inout before distributing it across an array.
     /// A single output retains the written expression for error recovery.
     /// An inout with an invalid destination cannot form a net connection.
-    fn driven_actual(&mut self, ctx: Ctx, expr: ExprId, port: Option<&Port>) -> Option<ExprId> {
+    /// `written` is where the expression was written, when it has a node.
+    fn driven_actual(
+        &mut self,
+        ctx: Ctx,
+        expr: ExprId,
+        written: Option<&SyntaxNode>,
+        port: Option<&Port>,
+    ) -> Option<ExprId> {
         if self.check_writable_target(expr) {
             if self.is_lvalue(expr) {
                 // The operands are those of a concatenation that is
                 // assigned to (IEEE 1800 §11.4.12, §23.3.3).
                 self.check_concatenation_target(ctx, expr);
                 return Some(expr);
+            }
+            // A concatenation with an operand no destination takes, a number
+            // or a `real` among them, is read as a value first: what is
+            // wrong with the operand is the one error of the connection.
+            if let (true, Some(node)) = (
+                matches!(self.design().expr(expr).kind, ExprKind::Concat(_)),
+                written,
+            ) {
+                self.check_value(ctx, node, expr, None, Code::Assignment);
             }
             let text = self.design().expr_text(expr);
             let message = match port {
@@ -420,6 +437,20 @@ impl Elaborator<'_> {
         }
         let inout = port.is_some_and(|port| port.direction == Some(Direction::Inout));
         (!ctx.array_actual && !inout).then_some(expr)
+    }
+
+    /// A terminal a gate or a user-defined primitive reads is a value (IEEE
+    /// 1800 §28.3.6, clause 29), typed where it is written.
+    fn input_terminal(
+        &mut self,
+        ctx: Ctx,
+        written: &ast::Expr,
+        expr: Option<ExprId>,
+    ) -> Option<ExprId> {
+        if let (Some(expr), Some(node)) = (expr, written.node()) {
+            self.check_value(ctx, node, expr, None, Code::Assignment);
+        }
+        expr
     }
 
     /// The terminals of an instance of a user-defined primitive, one for
@@ -500,9 +531,9 @@ impl Elaborator<'_> {
                 let expr = connection.expr().and_then(|written| {
                     let expr = self.connection_expr(ctx, &written, index == 0)?;
                     if index == 0 {
-                        return self.driven_actual(ctx, expr, Some(output?));
+                        return self.driven_actual(ctx, expr, written.node(), Some(output?));
                     }
-                    Some(expr)
+                    self.input_terminal(ctx, &written, Some(expr))
                 });
                 Connection {
                     port: Some(index as u32),
@@ -565,8 +596,18 @@ impl Elaborator<'_> {
             let driven = ports[index]
                 .direction
                 .is_some_and(|direction| direction.is_driven());
-            let expr = match matched.connection.expr() {
-                Some(written) => self.connection_expr(ctx, &written, driven),
+            let written = matched.connection.expr();
+            let expr = match written.as_ref() {
+                Some(written) => {
+                    let node = written.node().cloned();
+                    let expr = self.connection_expr(ctx, written, driven);
+                    // The port's type is known once the instance's ports are
+                    // bound; the actual is typed there, as a value.
+                    if let (false, Some(expr), Some(node)) = (driven, expr, node) {
+                        self.input_sites.insert(expr, (node, ctx));
+                    }
+                    expr
+                }
                 None if matched.connection.is_named() && node.child_node(ARG_LIST).is_none() => {
                     let name = matched.connection.name().unwrap_or_default();
                     self.implicit_connection(ctx, name, self.name_loc(node), false)
@@ -580,9 +621,10 @@ impl Elaborator<'_> {
                 None => None,
             };
             located[index] = Some(loc);
+            let written = written.as_ref().and_then(|written| written.node());
             found[index] = match expr {
-                Some(expr) if driven => self.driven_actual(ctx, expr, Some(&ports[index])),
-                _ => expr,
+                Some(expr) if driven => self.driven_actual(ctx, expr, written, Some(&ports[index])),
+                expr => expr,
             };
         }
         if let Some(wildcard) = matched.connecting_wildcard() {
@@ -595,7 +637,7 @@ impl Elaborator<'_> {
                         loc,
                     });
                     found[index] = if port.direction.is_some_and(Direction::is_driven) {
-                        self.driven_actual(ctx, expr, Some(port))
+                        self.driven_actual(ctx, expr, None, Some(port))
                     } else {
                         Some(expr)
                     };
@@ -668,6 +710,46 @@ impl Elaborator<'_> {
         self.error(Code::Connection, loc, message);
     }
 
+    /// Types each actual an input port connects, as the value of an
+    /// assignment to the port is typed (IEEE 1800 §23.3.3, §10.8, §10.10):
+    /// the port's type, which the instance's parameters complete, is known
+    /// here and nowhere before, and it decides what empty braces are. The
+    /// ports are split first, so that an actual the split refuses says
+    /// nothing more of itself.
+    fn type_inputs(&mut self, ctx: Ctx, def: DefId, ports: &[Port]) {
+        let inputs: Vec<_> = ports
+            .iter()
+            .enumerate()
+            .filter(|(_, port)| {
+                !port
+                    .direction
+                    .is_some_and(|direction| direction.is_driven())
+                    && port.direction != Some(Direction::Ref)
+            })
+            .filter_map(|(index, port)| {
+                let expr = self
+                    .design()
+                    .instance(ctx.instance)
+                    .connections
+                    .get(index)
+                    .and_then(|connection| connection.expr)?;
+                let (node, site) = self.input_sites.get(&expr).cloned()?;
+                let target = match self.port_shape(ctx, def, index, port) {
+                    Ok(PortShape::Unpacked(array)) => Some(DataType::Array(array)),
+                    _ => None,
+                };
+                Some((node, site, expr, target))
+            })
+            .collect();
+        // The ports are those of the child, and each actual stands in the
+        // parent, which another source unit can hold.
+        for (node, site, expr, target) in inputs {
+            self.in_unit(self.unit_of(site), |elaborator| {
+                elaborator.check_value(site, &node, expr, target.as_ref(), Code::Assignment);
+            });
+        }
+    }
+
     /// Bind in the child scope once its formal types include the instance's
     /// parameter values. Connection expressions already refer to parent objects.
     pub(super) fn bind_ports(&mut self, ctx: Ctx, def: DefId, ports: &[Port]) {
@@ -703,6 +785,7 @@ impl Elaborator<'_> {
         }
         self.split_array_ports(ctx, def, ports);
         self.check_input_drivers(ctx.instance, ports);
+        self.type_inputs(ctx, def, ports);
         // Several slots can bind one formal. Publish their bindings only
         // after comparing the ultimate storage owners of all valid actuals.
         let mut owners = HashMap::new();
@@ -771,8 +854,17 @@ impl Elaborator<'_> {
         while let Some(part) = pending.pop() {
             let base = self.select_base(part);
             match &self.design().expr(base).kind {
-                ExprKind::Concat(parts) => pending.extend(parts.iter().rev().copied()),
-                ExprKind::Ref(id) if matches!(self.design().object(*id).kind, ObjKind::Net(_)) => {}
+                ExprKind::Concat(parts) if !parts.is_empty() => {
+                    pending.extend(parts.iter().rev().copied());
+                    continue;
+                }
+                // The destination check already reports empty braces and
+                // real operands, including names resolved through a hierarchy.
+                ExprKind::Concat(_) => {}
+                ExprKind::Ref(_) if part != actual && self.real_target_operand(part).is_some() => {}
+                ExprKind::Ref(id) if matches!(self.design().object(*id).kind, ObjKind::Net(_)) => {
+                    continue;
+                }
                 _ if self.is_name_reference(base) => {
                     self.check_later(ctx, Check::Inout { ctx, index });
                     return;
@@ -792,15 +884,12 @@ impl Elaborator<'_> {
                         self.design().expr(part).loc,
                         format!("{port} requires a net lvalue, but `{text}` is a variable"),
                     );
-                    self.builder.set_connection(ctx.instance, index, None);
-                    return;
                 }
-                _ => {
-                    // Resolution already diagnosed the missing or read-only name.
-                    self.builder.set_connection(ctx.instance, index, None);
-                    return;
-                }
+                // Resolution already diagnosed the missing or read-only name.
+                _ => {}
             }
+            self.builder.set_connection(ctx.instance, index, None);
+            return;
         }
     }
 
@@ -1043,9 +1132,9 @@ impl Elaborator<'_> {
         } else if let Some(written) = connection.expr() {
             let expr = self.connection_expr(ctx, &written, driven)?;
             return if driven {
-                self.driven_actual(ctx, expr, None)
+                self.driven_actual(ctx, expr, written.node(), None)
             } else {
-                Some(expr)
+                self.input_terminal(ctx, &written, Some(expr))
             };
         } else {
             "requires an expression for each terminal"

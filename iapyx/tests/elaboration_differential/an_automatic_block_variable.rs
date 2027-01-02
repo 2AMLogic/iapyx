@@ -82,7 +82,15 @@ const SUBROUTINES: Program = Program {
             "#2 $display(\"b k=%0d i=%0d\", k, i); join"
         ),
     ],
-    automatic: &["top.f.b.i", "top.t.b.i", "top.w.f.i"],
+    automatic: &[
+        "top.f.b.i",
+        "top.f.f",
+        "top.f.k",
+        "top.t.b.i",
+        "top.t.k",
+        "top.w.f.i",
+        "top.w.k",
+    ],
 };
 
 /// Both references read a variable of a block in an `automatic` module as
@@ -377,7 +385,7 @@ fn a_join_none_child_keeps_its_enclosing_call_as_verilator_runs_it() {
     endmodule"#;
     let (held, automatic, diagnostics) = holds(program);
     assert!(diagnostics.is_empty(), "{diagnostics}");
-    assert_eq!(automatic, ["top.t.outer.saved"]);
+    assert_eq!(automatic, ["top.t.k", "top.t.outer.saved"]);
     assert!(held.iter().any(|body| body
         == r#"begin : outer saved = k; fork #1 $display("saved=%0d", saved); join_none end"#));
 

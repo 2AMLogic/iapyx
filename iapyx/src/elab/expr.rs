@@ -10,7 +10,7 @@ use iapyx_syntax::SyntaxKind::{self, *};
 use iapyx_syntax::{SyntaxNode, SyntaxToken};
 use iapyx_value::{Bit, Sign, Vec4};
 
-use super::hierarchical::{Braces, Check, HierarchicalNames, Typed};
+use super::hierarchical::{Braces, Check, HierarchicalNames, Retype, Typed};
 use super::subroutine::CallSite;
 use super::{plan, Ctx, Elaborator, ImplicitNets};
 use crate::design::{
@@ -26,8 +26,17 @@ use crate::typing::system::{
 };
 use crate::typing::{
     indexed_width_error, operands as written_operands, replication_count_error, zero_count_select,
-    Evaluator, Index, WrittenCast, NO_POSITIVE_OPERAND, UNREAD_AGGREGATE_CAST,
+    Evaluator, Index, WrittenCast, EMPTY_BRACES, NO_POSITIVE_OPERAND, UNREAD_AGGREGATE_CAST,
 };
+
+/// How an expression is read as the source of an assignment (IEEE 1800
+/// §10.8, §10.10): on its own, in the type of a target, or as a value whose
+/// target has yet to resolve.
+enum Read<'a> {
+    Alone,
+    BeforeTarget,
+    In(&'a DataType),
+}
 
 /// The assignment rules to apply now or once a hierarchical name resolves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,7 +114,7 @@ impl Elaborator<'_> {
             destination: ctx.destination
                 && matches!(
                     node.kind(),
-                    EXPR | PAREN_EXPR | CONCAT | ASSIGN_PATTERN | TYPED_ASSIGN_PATTERN
+                    EXPR | PAREN_EXPR | CONCAT | PATH_EXPR | ASSIGN_PATTERN | TYPED_ASSIGN_PATTERN
                 ),
             ..ctx
         };
@@ -932,6 +941,12 @@ impl Elaborator<'_> {
         // Instance arrays check the folded destination before splitting
         // it and report an unknown index at the whole select.
         let driven = ctx.implicit_nets == ImplicitNets::Target && !ctx.array_actual;
+        let destination = driven || ctx.destination;
+        // A bound of a destination is a value, not a destination itself.
+        let ctx = Ctx {
+            destination: false,
+            ..ctx
+        };
         let ctx = if ctx.implicit_nets == ImplicitNets::Target {
             ctx.with_implicit_nets(ImplicitNets::None)
         } else {
@@ -985,6 +1000,11 @@ impl Elaborator<'_> {
                         let runtime = self.fold_operand(ctx, &bound, expr);
                         if ctx.fold_selects && (!keyed || driven) {
                             self.validate_position(ctx, &bound, expr, runtime, kind);
+                        }
+                        if destination {
+                            // The bounds of a destination are no operand of
+                            // a value a rule reads, so each is typed here.
+                            self.check_value(ctx, &bound, expr, None, Code::Range);
                         }
                         expr
                     }
@@ -1408,6 +1428,13 @@ impl Elaborator<'_> {
             }
         }
         let expr = self.written(ctx, written);
+        // An argument of a system task or function is a value the task
+        // reads (IEEE 1800 A.2.2.2); a string literal carries no node. The
+        // condition of a timing check compares named events as the check
+        // reads them, apart from the typing layer.
+        if let Some(node) = written.node().filter(|_| !ctx.specify_block()) {
+            self.check_value(ctx, node, expr, None, Code::Assignment);
+        }
         if writes_argument(name, position) {
             self.check_writable_target(expr);
         }
@@ -1769,6 +1796,27 @@ impl Elaborator<'_> {
                 .is_some_and(|deferred| deferred.iter().any(within))
     }
 
+    /// Whether lowering reported an error inside `loc`, held back for a call
+    /// or not. What the typing layer found in an expression read as a value
+    /// ([`Self::report_in_value`]) is not lowering's: a value typed as one
+    /// is read again by the check of the assignment it stands in, which
+    /// finds that error again and what stands beside it.
+    pub(super) fn reported_by_lowering_in(&self, loc: Loc) -> bool {
+        let within = |diagnostic: &Diagnostic| {
+            diagnostic.severity == Severity::Error
+                && diagnostic.loc.is_some_and(|at| loc.contains(at))
+                && !self.is_reversed_part_select(diagnostic)
+                && !diagnostic
+                    .loc
+                    .is_some_and(|at| self.typed_errors.contains(&at))
+        };
+        self.diagnostics.iter().any(within)
+            || self
+                .deferring
+                .as_ref()
+                .is_some_and(|deferred| deferred.iter().any(within))
+    }
+
     /// Whether `diagnostic` is a reversed part select lowering reported.
     fn is_reversed_part_select(&self, diagnostic: &Diagnostic) -> bool {
         diagnostic
@@ -1815,60 +1863,29 @@ impl Elaborator<'_> {
             concatenation,
             ..Braces::default()
         };
-        if pending && !self.reported_in_apart_from_selects(loc) {
+        if pending && !self.reported_by_lowering_in(loc) {
             braces.empty = Evaluator::empty_braces_of(value)
                 .map(|node| self.loc(&node))
                 .collect();
         }
-        let lowered = self.lowered();
-        let mut depth_limited = false;
-        let queried = self.with_expression_site(ctx, loc, |site| {
-            plan::query_expression_resolved(
-                self.hierarchy,
-                ctx.plan_scope,
-                site,
-                lowered,
-                |evaluator| {
-                    let ty = if pending {
-                        evaluator.type_before_target(value)
-                    } else {
-                        evaluator.type_of(value)
-                    };
-                    depth_limited = evaluator.depth_limited();
-                    ty
-                },
-            )
-        });
         // Lowering reads a long chain of operators iteratively (§11.3.2),
         // and the evaluator stops at its depth limit. The operands of a
         // net's value are then typed one by one, so that the limit alone
         // rejects nothing and an error in an operand is still found.
         // A hierarchical name hides what stands beside it from either read,
         // so both leave the value to be read again once the name resolves.
-        let by_operand = kind == AssignmentKind::Net && is_operation(value);
-        let mut retype = None;
-        if depth_limited && by_operand {
-            if !self.reported_in_apart_from_selects(loc) {
-                retype = self.retype_assignment(ctx, rhs, value, by_operand);
-            }
-            let (found, aggregates) = self.type_operands(ctx, value, loc, lowered, pending);
-            self.report_in_value(loc, &found);
-            for aggregate in aggregates {
-                self.report(aggregate);
-            }
-        } else if let Err(found) = &queried {
-            // Lowering reports an unknown name or an unread construct
-            // itself. The evaluator types fixed slices and checks the
-            // other operands alongside them.
-            if !self.reported_in_apart_from_selects(loc) {
-                self.report_in_value(loc, found);
-                // A fallback type, such as a function's return type, says
-                // nothing about operands the query could not reach.
-                if !depth_limited {
-                    retype = self.retype_assignment(ctx, rhs, value, by_operand);
-                }
-            }
-        }
+        let (queried, retype) = self.type_value(
+            ctx,
+            value,
+            rhs,
+            if pending {
+                Read::BeforeTarget
+            } else {
+                Read::Alone
+            },
+            kind == AssignmentKind::Net,
+            Code::Assignment,
+        );
         // Do not compare a type recovered from an invalid select.
         let source = queried.ok().or_else(|| {
             let ty = self.stored_type(rhs)?;
@@ -1884,17 +1901,151 @@ impl Elaborator<'_> {
         self.finish_assignment(ctx, target, source, braces, value, retype);
     }
 
+    /// Reads the type of `value`, lowered as `expr`, through the typing
+    /// layer in the scope of `ctx`, and reports what the layer finds in the
+    /// value, under `code`. `read` says whether the value stands on its own,
+    /// as the source of an assignment to a target of a known type (§10.10),
+    /// or as one whose target has yet to resolve (§10.8). With
+    /// `operands_at_limit`, a value that stops at the evaluator's depth
+    /// limit has its operands typed one by one, so that the limit alone
+    /// rejects nothing and an error in an operand is still found; without
+    /// it, what the layer reports of the whole value stands. Lowering
+    /// reports an unknown name or an unread construct itself, so the layer's
+    /// findings are reported only where lowering reported no error. A
+    /// hierarchical name hides what stands beside it from the read, so the
+    /// second half of the result is what it takes to type the value again
+    /// once the name resolves.
+    fn type_value(
+        &mut self,
+        ctx: Ctx,
+        value: &SyntaxNode,
+        expr: ExprId,
+        read: Read<'_>,
+        operands_at_limit: bool,
+        code: Code,
+    ) -> (Result<DataType, Vec<Diagnostic>>, Option<Retype>) {
+        let loc = self.loc(value);
+        let lowered = self.lowered();
+        let mut depth_limited = false;
+        let queried = self.with_expression_site(ctx, loc, |site| {
+            plan::query_expression_resolved(
+                self.hierarchy,
+                ctx.plan_scope,
+                site,
+                lowered,
+                |evaluator| {
+                    let ty = match read {
+                        Read::BeforeTarget => evaluator.type_before_target(value),
+                        Read::In(target) => evaluator.type_in_target(value, Some(target)),
+                        Read::Alone => evaluator.type_in_target(value, None),
+                    };
+                    depth_limited = evaluator.depth_limited();
+                    ty
+                },
+            )
+        });
+        let by_operand = operands_at_limit && is_operation(value);
+        let mut retype = None;
+        if depth_limited && by_operand {
+            if !self.reported_by_lowering_in(loc) {
+                retype = self.retype_assignment(ctx, expr, value, by_operand);
+            }
+            let (found, aggregates) =
+                self.type_operands(ctx, value, loc, lowered, matches!(read, Read::BeforeTarget));
+            self.report_in_value(loc, &found, code);
+            for aggregate in aggregates {
+                self.report(aggregate);
+            }
+        } else if let Err(found) = &queried {
+            // The evaluator types fixed slices and checks the other
+            // operands alongside them.
+            if !self.reported_by_lowering_in(loc) {
+                self.report_in_value(loc, found, code);
+                // A fallback type, such as a function's return type, says
+                // nothing about operands the query could not reach.
+                if !depth_limited {
+                    retype = self.retype_assignment(ctx, expr, value, by_operand);
+                }
+            }
+        }
+        (queried, retype)
+    }
+
+    /// Types an expression of a process that a rule of the language reads
+    /// as a value, and reports what the typing layer finds in it, as
+    /// [`Self::check_assignment_type`] reads the value of an assignment: a
+    /// condition, a count, a delay, an argument, a connection or the operand
+    /// of an operator assignment. `target` is the type the expression is the
+    /// source of an assignment to, which decides what empty braces are (IEEE
+    /// 1800 §10.8, §10.10); `None` reads the expression on its own. What
+    /// the layer finds is reported under `code`. A hierarchical name inside
+    /// the expression hides what stands beside it from the first read, so
+    /// the expression is typed again once the name resolves.
+    pub(super) fn check_value(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        lowered: ExprId,
+        target: Option<&DataType>,
+        code: Code,
+    ) {
+        if matches!(self.design().expr(lowered).kind, ExprKind::Unsupported)
+            && !self.is_reference(lowered)
+        {
+            return;
+        }
+        let (_, retype) = self.type_value(
+            ctx,
+            node,
+            lowered,
+            target.map_or(Read::Alone, Read::In),
+            true,
+            code,
+        );
+        let retype = retype.or_else(|| self.retype_later(ctx, lowered, node));
+        if let Some(retype) = retype {
+            self.check_later(
+                ctx,
+                Check::Value {
+                    retype,
+                    target: target.cloned(),
+                    code,
+                },
+            );
+        }
+    }
+
+    /// Lowers an expression of a process that a rule of the language reads
+    /// as a value on its own, and types it ([`Self::check_value`]).
+    pub(super) fn lower_value(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        let expr = self.lower_expr(ctx, node);
+        self.check_value(ctx, node, expr, None, Code::Assignment);
+        expr
+    }
+
     /// Reports each `real` operand of a concatenation that is assigned to,
     /// at the operand (IEEE 1800 §11.4.12). The operands are read one by
     /// one: what one of them is does not wait for the others. A
-    /// hierarchical name is checked once it resolves.
+    /// hierarchical name is checked once it resolves. Braces with no
+    /// operand in them are no destination any target takes: an unpacked
+    /// array concatenation is not elaborated, and a vector concatenation
+    /// has at least one operand (§10.10, §11.4.12; Annex A.8.5).
     pub(super) fn check_concatenation_target(&mut self, ctx: Ctx, lhs: ExprId) {
         let ExprKind::Concat(parts) = &self.design().expr(lhs).kind else {
             return;
         };
+        if parts.is_empty() {
+            let loc = self.design().expr(lhs).loc;
+            self.error(Code::Assignment, loc, EMPTY_BRACES.to_owned());
+            return;
+        }
         let mut pending: Vec<ExprId> = parts.iter().rev().copied().collect();
         while let Some(part) = pending.pop() {
             match &self.design().expr(part).kind {
+                ExprKind::Concat(parts) if parts.is_empty() => {
+                    let loc = self.design().expr(part).loc;
+                    self.error(Code::Assignment, loc, EMPTY_BRACES.to_owned());
+                }
                 ExprKind::Concat(parts) => pending.extend(parts.iter().rev().copied()),
                 _ if self.awaits_type(part) => self.check_later(ctx, Check::TargetOperand(part)),
                 _ => self.check_target_operand(part),
@@ -1902,12 +2053,14 @@ impl Elaborator<'_> {
         }
     }
 
+    /// A real operand invalidates a concatenation even if it names a net.
+    pub(super) fn real_target_operand(&self, operand: ExprId) -> Option<DataType> {
+        self.stored_type(operand).filter(DataType::is_real)
+    }
+
     /// Reports the operand of a concatenation target if it is a `real`.
     pub(super) fn check_target_operand(&mut self, operand: ExprId) {
-        let Some(ty) = self.stored_type(operand) else {
-            return;
-        };
-        if ty.is_real() {
+        if let Some(ty) = self.real_target_operand(operand) {
             let loc = self.design().expr(operand).loc;
             self.error(
                 Code::Assignment,
@@ -1917,10 +2070,12 @@ impl Elaborator<'_> {
         }
     }
 
-    /// Reports errors inside the value at `loc`. A later query can reach
-    /// new operands as well as old ones. [`Self::report`] deduplicates the
-    /// individual diagnostics from the two reads.
-    pub(super) fn report_in_value(&mut self, loc: Loc, found: &[Diagnostic]) {
+    /// Reports errors inside the value at `loc`, under `code`: what a rule
+    /// of the language finds in an expression it reads, reported as that
+    /// rule's. A later query can reach new operands as well as old ones, and
+    /// a rule can read a value inside the value another reads, an argument
+    /// in an index: what an earlier read reported stands, under its code.
+    pub(super) fn report_in_value(&mut self, loc: Loc, found: &[Diagnostic], code: Code) {
         for diagnostic in found {
             // A call the evaluator reads as a constant function reports what
             // the callee declares; that is the callee's, where the callee
@@ -1932,9 +2087,26 @@ impl Elaborator<'_> {
                 continue;
             }
             if let Some(at) = diagnostic.loc.filter(|at| loc.contains(*at)) {
-                self.error(Code::Assignment, at, diagnostic.message.clone());
+                self.typed_errors.insert(at);
+                if !self.reports_already(at, &diagnostic.message) {
+                    self.error(code, at, diagnostic.message.clone());
+                }
             }
         }
+    }
+
+    /// Whether an error at `at` says `message` under any code, among what
+    /// is reported or what is held back with the subroutine being lowered.
+    /// What is held for another subroutine may never be reported.
+    fn reports_already(&self, at: Loc, message: &str) -> bool {
+        self.diagnostics
+            .iter()
+            .chain(self.deferring.iter().flatten())
+            .any(|prior| {
+                prior.severity == Severity::Error
+                    && prior.loc == Some(at)
+                    && prior.message == message
+            })
     }
 
     /// Types each operand of a chain of operators on its own, without a

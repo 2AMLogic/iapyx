@@ -9,6 +9,7 @@
 //! of a budget, so a loop that never ends is reported, not waited for.
 
 mod case_matches;
+mod concat_target;
 mod formals;
 mod validate;
 
@@ -25,6 +26,7 @@ use iapyx_value::{Bit, Sign};
 
 use crate::body_rules::{self, Rule};
 use crate::typing::case::{CaseComparison, DontCares};
+use crate::typing::const_fn::concat_target::TargetType;
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, VectorType};
 use crate::typing::declaration::{bind_enum_names, bind_typedef, declares_enum, signing_only};
 use crate::typing::diagnostics::Diagnostics;
@@ -1097,17 +1099,97 @@ impl<'a> Evaluator<'a> {
         true
     }
 
+    /// The type of a concatenation that is assigned, in a statement that is
+    /// typed and not run: each operand names a variable the function may
+    /// assign, of an integral type, and the whole is one unsigned vector of
+    /// their widths. `Err` when an operand was reported. A stream or a
+    /// pattern among the operands is not read yet and leaves the width
+    /// unknown.
+    ///
+    /// A condition can guard the indices and the bounds of a `guarded`
+    /// statement, so the declared types alone give the widths there.
+    fn concat_target(&mut self, concat: &ast::Concat, guarded: bool) -> Result<TargetType, ()> {
+        let operands = match concat_target::concat_target_operands(concat) {
+            Ok(operands) => operands,
+            Err(range) => {
+                self.diags.error(range, concat_target::NO_VARIABLE);
+                return Err(());
+            }
+        };
+        let mut sized = true;
+        let mut total = 0u64;
+        let mut two_state = true;
+        for operand in &operands.variables {
+            if !self.check_writable(operand) {
+                return Err(());
+            }
+            // The rules of a statement that may not run hold here too, so
+            // the right-hand side does not decide which of them reports.
+            let declared = match operand.name().and_then(|name| self.scope.lookup(&[name])) {
+                Some(Binding::Value { ty, .. }) => Some(self.check_concat_operand(operand, ty)?),
+                _ => None,
+            };
+            let ty = if guarded {
+                let (ty, known) = declared.ok_or(())?;
+                if !known {
+                    // The operands after this one are still checked.
+                    sized = false;
+                    total += 1;
+                    two_state &= ty.is_two_state();
+                    continue;
+                }
+                ty
+            } else {
+                self.type_of_write_target(operand)
+            };
+            if ty == DataType::Error {
+                return Err(());
+            }
+            let Some(width) = ty.bit_width().filter(|_| ty.is_integral()) else {
+                self.diags.error(
+                    operand.syntax().text_range(),
+                    concat_target::not_integral(operand.syntax().text(), &ty),
+                );
+                return Err(());
+            };
+            total += u64::from(width);
+            two_state &= ty.is_two_state();
+        }
+        // A stream or a pattern among the operands is reported where the
+        // statement runs, as a stream that is the whole target is. Its width
+        // is not known, and the concatenation is integral all the same.
+        if !sized || !operands.unread.is_empty() {
+            return Ok(TargetType::Unsized {
+                bit: concat_target::concat_target_type(1, two_state),
+                at_least: u32::try_from(total).unwrap_or(u32::MAX),
+            });
+        }
+        match u32::try_from(total) {
+            Ok(total) if total <= MAX_WIDTH => Ok(TargetType::Sized(
+                concat_target::concat_target_type(total, two_state),
+            )),
+            _ => {
+                self.diags
+                    .error(concat.syntax().text_range(), concat_target::too_wide(total));
+                Err(())
+            }
+        }
+    }
+
     /// Check a write and its operator in a function body without running it.
-    fn check_update(&mut self, node: &SyntaxNode) {
+    /// Gives the expressions whose calls are still to be checked: those of a
+    /// write to a concatenation that were not typed, because an operand is
+    /// not read yet or because a `guarded` statement may not run (see [`Self::concat_target`]).
+    fn check_update(&mut self, node: &SyntaxNode, guarded: bool) -> Vec<SyntaxNode> {
         use SyntaxKind::*;
         let Some(target) = node
             .child_node(LVALUE)
             .and_then(|lvalue| ast::Lvalue::from_syntax(lvalue).expr())
         else {
-            return;
+            return Vec::new();
         };
         if ast::PathExpr::cast(target.clone()).is_some_and(|path| !self.check_writable(&path)) {
-            return;
+            return Vec::new();
         }
         let operator = node
             .children_with_tokens()
@@ -1126,11 +1208,54 @@ impl<'a> Evaluator<'a> {
             } else {
                 self.check_pattern_target(&pattern, value.as_ref());
             }
-            return;
+            return Vec::new();
         }
-        let ty = self.type_of(&target);
+        let mut untyped = Vec::new();
+        // A concatenation is one unsigned vector of the variables it names
+        // (IEEE 1364-2005 §9.2; IEEE 1800-2017 §10.4.1, §11.4.12).
+        let ty = match ast::Concat::cast(target.clone()) {
+            Some(concat) => {
+                let Ok(ty) = self.concat_target(&concat, guarded) else {
+                    return untyped;
+                };
+                if guarded {
+                    let indices = concat_target::index_expressions(&target);
+                    self.check_patterned_indices(&indices.patterned);
+                    untyped = indices.plain;
+                    // A pattern in an index is no reason to type a source
+                    // that needs no target, whose bounds can be guarded too.
+                    if value
+                        .as_ref()
+                        .is_some_and(|value| !has_pattern_or_tagged(value))
+                    {
+                        untyped.extend(value);
+                        return untyped;
+                    }
+                } else if let Ok(operands) = concat_target::concat_target_operands(&concat) {
+                    // The other operands were typed with their indices.
+                    for (operand, _) in &operands.unread {
+                        let indices = concat_target::index_expressions(operand);
+                        untyped.extend(indices.patterned);
+                        untyped.extend(indices.plain);
+                    }
+                }
+                match (ty, operator, &value) {
+                    (TargetType::Sized(ty), ..) => ty,
+                    (TargetType::Unsized { bit, .. }, Some(operator), Some(value)) => {
+                        self.check_unsized_operator(operator, &target, value, &bit);
+                        return untyped;
+                    }
+                    (TargetType::Unsized { bit, at_least }, None, Some(value)) => {
+                        self.check_unsized_assignment(value, &bit, at_least);
+                        return untyped;
+                    }
+                    (TargetType::Unsized { .. }, _, None) => return untyped,
+                }
+            }
+            None => self.type_of(&target),
+        };
         if ty == DataType::Error {
-            return;
+            return untyped;
         }
         match (operator, value) {
             (Some(operator), Some(value)) => {
@@ -1146,6 +1271,7 @@ impl<'a> Evaluator<'a> {
             (None, Some(value)) => self.check_assignment(&value, &ty),
             (None, None) => {}
         }
+        untyped
     }
 
     /// Check each referenced body once, including calls reached through
@@ -1542,6 +1668,7 @@ impl<'a> Evaluator<'a> {
                     | SyntaxKind::TAGGED_EXPR
                     | SyntaxKind::MEMBER_EXPR
             ) || Self::array_braces(&node)
+                || assigns_concatenation(&node)
                 || dotted_method(&node).is_some()
                 || predicate_of(&node).is_some()
                 || ast::CaseStmt::cast(node).is_some_and(|case| case.is_matches())
@@ -2970,10 +3097,21 @@ impl Frame<'_> {
                             self.read_declarations(evaluator, |inner| inner.type_of(&target));
                             continue;
                         }
+                        if let Some(concat) = ast::Concat::cast(target.clone()) {
+                            if self.check_concat_types(evaluator, &concat).is_ok() {
+                                // A statement with a pattern does not come here.
+                                let indices = concat_target::index_expressions(&target).plain;
+                                pending.extend(indices.into_iter().rev().map(Visit::Node));
+                            }
+                            continue;
+                        }
                     }
                 }
                 BLOCKING_ASSIGN | INC_DEC_STMT => {
-                    self.read_declarations(evaluator, |inner| inner.check_update(&node));
+                    let guarded = mode == FrameMode::CheckDeclarations;
+                    let untyped = self
+                        .read_declarations(evaluator, |inner| inner.check_update(&node, guarded));
+                    pending.extend(untyped.into_iter().rev().map(Visit::Node));
                     continue;
                 }
                 IF_STMT if evaluator.skipped_reads.is_some() => {
@@ -4503,9 +4641,30 @@ impl Frame<'_> {
             );
         }
         let Some(path) = ast::PathExpr::cast(expression.clone()) else {
+            // A concatenation is assigned by `assign_concat`, which the
+            // callers reach before this. A stream takes the right-hand side
+            // apart by its own rules (IEEE 1800-2017 §11.4.14.3).
+            if expression.kind() == SyntaxKind::STREAM_CONCAT {
+                evaluator
+                    .diags
+                    .unsupported(expression.text_range(), concat_target::STREAM_TARGET);
+                return Err(());
+            }
+            // A replication repeats values and names no variable (Annex
+            // A.8.5).
+            if expression.kind() == SyntaxKind::REPLICATION {
+                return report(
+                    evaluator,
+                    expression.text_range(),
+                    concat_target::NO_VARIABLE,
+                );
+            }
+            // What is left is a member or a select of the value of an
+            // expression, which the step of a `for` can write.
             evaluator.diags.unsupported(
                 expression.text_range(),
-                "an assignment to a concatenation in a constant function",
+                "an assignment to a member or a select of the value of an expression in a \
+                 constant function",
             );
             return Err(());
         };
@@ -4665,6 +4824,15 @@ impl Frame<'_> {
             .children_with_tokens()
             .filter_map(|element| element.into_token())
             .find_map(|token| token.kind().compound_assignment_operator());
+        // A concatenation gives the value out among its operands (IEEE
+        // 1364-2005 §9.2; IEEE 1800-2017 §10.4.1, §11.4.12).
+        if let Some(concat) = lvalue.expr().and_then(ast::Concat::cast) {
+            let update = match operator {
+                Some(operator) => concat_target::Update::Operator(operator, &value),
+                None => concat_target::Update::Plain(&value),
+            };
+            return self.assign_concat(evaluator, &concat, update);
+        }
         if operator.is_none() {
             if let Some(pattern) = PatternTarget::of_lvalue(lvalue.syntax()) {
                 return self.assign_to_pattern(evaluator, &pattern, &value);
@@ -5908,11 +6076,7 @@ impl Frame<'_> {
         for (position, step) in steps.iter().enumerate() {
             let member = step.kind() == SyntaxKind::PATH_NAME;
             if bit && !member {
-                return report(
-                    evaluator,
-                    step.text_range(),
-                    "a bit select reads one bit, which no select writes again",
-                );
+                return report(evaluator, step.text_range(), REPEATED_BIT_SELECT);
             }
             bit = false;
             let packed = ty.is_integral() && !member;
@@ -6052,6 +6216,20 @@ impl Frame<'_> {
         steps: &[SyntaxNode],
         path: &mut Target,
     ) -> Result<(), ()> {
+        self.fit(evaluator, name, steps, path, true)
+    }
+
+    /// Fit every position of the destination to the arrays the variable
+    /// holds, as `refit` does. An index computed from `$` is read again
+    /// only where `recount` is set, and otherwise keeps the position it has.
+    fn fit(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        name: &str,
+        steps: &[SyntaxNode],
+        path: &mut Target,
+        recount: bool,
+    ) -> Result<(), ()> {
         let mut ty = self.declared(name).ok_or(())?;
         let mut counts = path.counted.iter_mut().peekable();
         for (depth, step) in steps.iter().take(path.parts.len()).enumerate() {
@@ -6078,6 +6256,10 @@ impl Frame<'_> {
             let len = self.variable_array_len(evaluator, name, &path.parts[..depth])?;
             let part = &mut path.parts[depth];
             while let Some(count) = counts.next_if(|count| count.depth == depth) {
+                if !recount {
+                    count.len = len;
+                    continue;
+                }
                 if count.len.is_some() && count.len == len {
                     // The first read stands, and so does what it reported.
                     if let Some(failure) = count.failure.take() {
@@ -6248,6 +6430,9 @@ impl Frame<'_> {
         kind: SyntaxKind,
         range: TextRange,
     ) -> Ran {
+        if let Some(concat) = lvalue.expr().and_then(ast::Concat::cast) {
+            return self.assign_concat(evaluator, &concat, concat_target::Update::Step(kind));
+        }
         let (name, steps) = self.target(evaluator, lvalue)?;
         let (ty, path) = self.read(evaluator, |inner| {
             self.selection_path(inner, &name, &steps, false)
@@ -6877,6 +7062,17 @@ fn predicate_of(node: &SyntaxNode) -> Option<Vec<case_matches::Term>> {
 /// an array before the name (IEEE 1800-2017 Annex A.8.2).
 fn bare_write(node: &SyntaxNode) -> Option<ast::PathExpr> {
     ast::PathExpr::cast(node.clone()).filter(|path| bare_write_name(path).is_some())
+}
+
+/// The error for a select of the one bit a bit select leaves, in what a
+/// statement writes.
+const REPEATED_BIT_SELECT: &str = "a bit select reads one bit, which no select writes again";
+
+/// Whether `node` is a left-hand side that is a concatenation, whose
+/// operands shall be of integral types in either language (IEEE 1364-2005
+/// §5.1.14; IEEE 1800-2017 §11.4.12), which their declarations tell.
+fn assigns_concatenation(node: &SyntaxNode) -> bool {
+    node.kind() == SyntaxKind::LVALUE && node.child_node(SyntaxKind::CONCAT).is_some()
 }
 
 /// A possible method on a named receiver (IEEE 1800-2017 Annex A.8.2).

@@ -696,6 +696,12 @@ impl SkippedReads {
 pub(super) enum PatternOrigin {
     Expression,
     Parameter,
+    /// The source of a vector whose width is not read, where the statement
+    /// may not run. The target is the type of one bit, and how many bits
+    /// the pattern shall give is not checked. It is at least `at_least`.
+    UnreadWidth {
+        at_least: u32,
+    },
 }
 
 impl PatternOrigin {
@@ -799,6 +805,17 @@ pub struct Evaluator<'a> {
     /// gives it: it lowers that branch knowing it cannot run, so what the
     /// branch selects is never read.
     pub(crate) untaken: Option<TextRange>,
+    /// The expression is read as the design runs, by a process, a
+    /// continuous assignment or a connection: a value its type does not
+    /// depend on need not be constant. Elaboration sets it for the
+    /// expression itself. A constant expression inside it, and the body or
+    /// a default of a function it calls, is read without it.
+    pub(crate) at_run_time: bool,
+    /// Set while the target of an assignment that may not run is typed: a
+    /// condition can guard the bounds of its part selects, and the sizes
+    /// and counts written in its indices, so one that is not written in
+    /// numbers alone is typed and not read.
+    pub(super) unread_bounds: bool,
     /// Set only while an index or a slice bound of a queue is read: what
     /// `$` stands for there, the index of the last element the queue holds,
     /// -1 for an empty one (IEEE 1800-2017 §7.10.1), and `None` inside
@@ -879,6 +896,8 @@ impl<'a> Evaluator<'a> {
             skipped_call_probe: None,
             in_type_reference: false,
             untaken: None,
+            at_run_time: false,
+            unread_bounds: false,
             queue_last: None,
             queue_constant: false,
             initializer_calls: None,
@@ -917,6 +936,26 @@ impl<'a> Evaluator<'a> {
     pub(crate) fn type_before_target(&mut self, expr: &SyntaxNode) -> DataType {
         self.type_with_array_target(expr, Some(ArrayTarget::Pending))
             .ty
+    }
+
+    /// [`Self::type_of`] of `expr` read as the source of an assignment to a
+    /// target of `target` (IEEE 1800-2017 §10.8, §10.10): an unpacked array
+    /// target makes braces an unpacked array concatenation, and a target
+    /// whose type failed gives no sizing rule. `None` reads it on its own.
+    pub(crate) fn type_in_target(
+        &mut self,
+        expr: &SyntaxNode,
+        target: Option<&DataType>,
+    ) -> DataType {
+        let array = match target {
+            Some(ty @ DataType::Array(_)) => Some(ArrayTarget::Known {
+                ty,
+                origin: PatternOrigin::Expression,
+            }),
+            Some(DataType::Error) => Some(ArrayTarget::Failed),
+            _ => None,
+        };
+        self.type_with_array_target(expr, array).ty
     }
 
     /// Keep the expression's other properties for checks on assignment targets.
@@ -1297,6 +1336,8 @@ impl<'a> Evaluator<'a> {
             in_type_reference: false,
             // A body is read as it stands, wherever a call of it is written.
             untaken: None,
+            at_run_time: false,
+            unread_bounds: false,
             queue_last: None,
             queue_constant: false,
             initializer_calls: self.initializer_calls,
@@ -1334,6 +1375,7 @@ impl<'a> Evaluator<'a> {
         let shared_reads = self.shared_reads.clone();
         let (queue_last, queue_constant) = (self.queue_last, self.queue_constant);
         let (value_probe, untaken) = (self.value_probe, self.untaken);
+        let at_run_time = self.at_run_time;
         let (pops, iterator) = (self.pops, self.iterator);
         let (hierarchical, fixed_slices) = (self.hierarchical, self.fixed_slices);
         let (lowered_formals, recover_index_types) =
@@ -1341,6 +1383,7 @@ impl<'a> Evaluator<'a> {
         let in_elaboration_constant = self.in_elaboration_constant;
         let in_type_reference = self.in_type_reference;
         let pattern_origin = self.pattern_origin;
+        let unread_bounds = self.unread_bounds;
         let mut inner = self.in_scope(scope);
         inner.constant_scope = constant_scope;
         inner.shared_reads = shared_reads;
@@ -1348,6 +1391,7 @@ impl<'a> Evaluator<'a> {
         inner.queue_constant = queue_constant;
         inner.value_probe = value_probe;
         inner.untaken = untaken;
+        inner.at_run_time = at_run_time;
         inner.pops = pops;
         inner.iterator = iterator;
         inner.hierarchical = hierarchical;
@@ -1357,6 +1401,7 @@ impl<'a> Evaluator<'a> {
         inner.in_elaboration_constant = in_elaboration_constant;
         inner.in_type_reference = in_type_reference;
         inner.pattern_origin = pattern_origin;
+        inner.unread_bounds = unread_bounds;
         body(&mut inner)
     }
 

@@ -158,7 +158,7 @@ impl Elaborator<'_> {
         let statement = ast::DoWhileStmt::from_syntax(node.clone());
         let body = self.body(ctx, node);
         let cond = match statement.condition() {
-            Some(condition) => self.lower_expr(ctx, &condition),
+            Some(condition) => self.lower_value(ctx, &condition),
             None => self.unread_expr(self.loc(node)),
         };
         StmtKind::DoWhile { cond, body }
@@ -834,7 +834,7 @@ impl Elaborator<'_> {
             let item = ast::CaseItem::from_syntax(arm.clone());
             let mut patterns = Vec::new();
             for pattern in item.patterns() {
-                patterns.push(self.lower_expr(ctx, &pattern));
+                patterns.push(self.lower_value(ctx, &pattern));
             }
             for range in arm.child_nodes(VALUE_RANGE) {
                 let loc = self.loc(&range);
@@ -931,7 +931,7 @@ impl Elaborator<'_> {
                         if clause == 0 && matches!(child.kind(), VAR_DECL | ERROR) => {}
                     SyntaxElement::Node(child) => {
                         if clause == 1 && cond.is_none() && ast::is_expr(&child) {
-                            cond = Some(self.lower_expr(ctx, &child));
+                            cond = Some(self.lower_value(ctx, &child));
                         } else if child.kind() == BLOCKING_ASSIGN && matches!(clause, 0 | 2) {
                             let assignments = if clause == 0 { &mut inits } else { &mut steps };
                             assignments.push(self.assignment(ctx, &child, true));
@@ -1168,15 +1168,15 @@ impl Elaborator<'_> {
     }
 
     /// The count of a cycle delay (IEEE 1800 §14.13): a number, a name or
-    /// an expression in parentheses (A.6.2), lowered in the scope the
-    /// statement stands in.
+    /// an expression in parentheses (A.6.2), lowered and typed in the scope
+    /// the statement stands in.
     fn cycle_count(&mut self, ctx: Ctx, control: &SyntaxNode) -> ExprId {
         let count = match ast::CycleDelay::from_syntax(control.clone()).count() {
             Some(ast::Expr::Node(count)) => Some(count.syntax().clone()),
             _ => ast::exprs(control).next(),
         };
         match count {
-            Some(count) => self.lower_expr(ctx, &count),
+            Some(count) => self.lower_value(ctx, &count),
             None => self.unread_expr(self.loc(control)),
         }
     }
@@ -1221,7 +1221,7 @@ impl Elaborator<'_> {
         // The expression is lowered before the statements, as it is
         // written first.
         let cond = match ast::exprs(node).next() {
-            Some(expression) => self.lower_expr(ctx, &expression),
+            Some(expression) => self.lower_value(ctx, &expression),
             None => self.unread_expr(loc),
         };
         // A `cover` holds its statement directly: no action block, and
@@ -1355,36 +1355,30 @@ impl Elaborator<'_> {
         }
     }
 
-    /// Only the storage written by a nonblocking assignment must outlive it.
-    /// Index expressions, the RHS and the delay can read automatic variables.
-    fn check_nonblocking_target_lifetime(&mut self, target: ExprId) {
-        let mut pending = vec![target];
-        while let Some(expr) = pending.pop() {
-            let expr = self.design().expr(expr);
-            match &expr.kind {
-                ExprKind::Select { base, .. } => pending.push(*base),
-                ExprKind::Concat(parts) => pending.extend(parts.iter().rev().copied()),
-                _ => {
-                    if let Some(error) = self.automatic_operand_error(
-                        expr,
-                        Code::Assignment,
-                        "a nonblocking assignment",
-                    ) {
-                        self.report(error);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Procedural continuous assignments and monitor tasks retain their
-    /// operands (§6.21). Walk the bound expressions, including target
-    /// indices and the actual arguments of calls through the hierarchy.
-    pub(super) fn check_retained_operands(&mut self) {
+    /// Reports the automatic variables named where IEEE 1800 §6.21 forbids
+    /// one: in the storage a nonblocking assignment writes, and in any
+    /// operand of a procedural continuous assignment or a monitor task,
+    /// target indices and the actual arguments of calls included. Runs on
+    /// the bound statements, after hierarchical calls resolve and the other
+    /// errors are known. A statement that already has an error at its
+    /// start, such as one a constant function cannot contain, keeps that
+    /// error alone.
+    pub(super) fn check_automatic_operands(&mut self) {
         let design = self.design();
         let mut errors = Vec::new();
         for stmt in design.stmts() {
+            if self.errors_at.contains(&(stmt.loc.unit, stmt.loc.start)) {
+                continue;
+            }
             let (code, what) = match &stmt.kind {
+                StmtKind::Assign {
+                    blocking: false,
+                    lhs,
+                    ..
+                } => {
+                    errors.extend(self.nonblocking_target_errors(*lhs));
+                    continue;
+                }
                 StmtKind::ProceduralAssign { kind, .. } => (
                     Code::Assignment,
                     format!("a procedural `{}`", kind.keyword()),
@@ -1418,6 +1412,26 @@ impl Elaborator<'_> {
         }
     }
 
+    /// Only the storage written by a nonblocking assignment must outlive it.
+    /// Index expressions, the RHS and the delay can read automatic variables.
+    fn nonblocking_target_errors(&self, target: ExprId) -> Vec<Diagnostic> {
+        let mut errors = Vec::new();
+        let mut pending = vec![target];
+        while let Some(expr) = pending.pop() {
+            let expr = self.design().expr(expr);
+            match &expr.kind {
+                ExprKind::Select { base, .. } => pending.push(*base),
+                ExprKind::Concat(parts) => pending.extend(parts.iter().rev().copied()),
+                _ => errors.extend(self.automatic_operand_error(
+                    expr,
+                    Code::Assignment,
+                    "a nonblocking assignment",
+                )),
+            }
+        }
+        errors
+    }
+
     fn automatic_operand_error(&self, expr: &Expr, code: Code, what: &str) -> Option<Diagnostic> {
         let ExprKind::Ref(id) = expr.kind else {
             return None;
@@ -1446,7 +1460,11 @@ impl Elaborator<'_> {
             _ => ProcdAssignKind::Assign,
         };
         let lhs = self.lvalue_of(ctx, node);
-        let rhs = statement.value().map(|value| self.lower_expr(ctx, &value));
+        let rhs = statement.value().map(|value| {
+            let rhs = self.lower_expr(ctx, &value);
+            self.check_assignment_type(ctx, AssignmentKind::Procedural, lhs, &value, rhs);
+            rhs
+        });
         StmtKind::ProceduralAssign { kind, lhs, rhs }
     }
 
@@ -1530,7 +1548,6 @@ impl Elaborator<'_> {
                 }
             }
             self.drive_reference(lhs, drive);
-            self.check_nonblocking_target_lifetime(lhs);
         }
         let kind = StmtKind::Assign {
             blocking,
@@ -1598,7 +1615,7 @@ impl Elaborator<'_> {
         }
         let current = self.lvalue_value(ctx, node);
         let rhs = match value {
-            Some(value) => self.lower_expr(ctx, &value),
+            Some(value) => self.lower_value(ctx, &value),
             None => self.one(operator),
         };
         let rhs = self.builder.add_expr(Expr {
@@ -1672,10 +1689,10 @@ impl Elaborator<'_> {
     // ---- parts of statements --------------------------------------------
 
     /// The single expression a statement is about: its condition, its
-    /// count or its selector.
+    /// count or its selector, typed as a value.
     fn condition(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
         match ast::exprs(node).next() {
-            Some(condition) => self.lower_expr(ctx, &condition),
+            Some(condition) => self.lower_value(ctx, &condition),
             None => self.unread_expr(self.loc(node)),
         }
     }
@@ -1748,10 +1765,11 @@ impl Elaborator<'_> {
     }
 
     /// A delay: one value, or the rise, fall and turn-off values, each an
-    /// expression of any kind or a `min:typ:max` (Annex A A.2.2.3).
+    /// expression of any kind or a `min:typ:max` (Annex A A.2.2.3), typed
+    /// as a value.
     pub(crate) fn delay(&mut self, ctx: Ctx, node: &SyntaxNode) -> Delay {
         let values: Vec<ExprId> = ast::exprs(node)
-            .map(|value| self.lower_expr(ctx, &value))
+            .map(|value| self.lower_value(ctx, &value))
             .collect();
         if values.is_empty() || values.len() > 3 {
             self.unsupported(Section::ContinuousAssign, self.loc(node), "a delay");
@@ -1813,8 +1831,12 @@ impl Elaborator<'_> {
                 self.event_item(expr, edge);
                 if let Some(edge) = edge {
                     self.check_edge_operand(ctx, edge, &item.expr, expr);
+                } else {
+                    // The item waits for a change of the expression, which
+                    // is a value whatever its type (IEEE 1800 §9.4.2).
+                    self.check_value(ctx, &item.expr, expr, None, Code::EventControl);
                 }
-                let cond = item.cond.map(|cond| self.lower_expr(ctx, &cond));
+                let cond = item.cond.map(|cond| self.lower_value(ctx, &cond));
                 items.push(Sensitivity { edge, expr, cond });
             }
         }
