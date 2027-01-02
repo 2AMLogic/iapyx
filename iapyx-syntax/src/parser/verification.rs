@@ -956,7 +956,6 @@ impl<'s> Parser<'s> {
         let list = self.start(ARG_LIST);
         self.expect(LPAREN);
         while !self.at_any(&[RPAREN, EOF]) {
-            let before = self.raw();
             self.reset_suppress();
             let port = self.start(TF_PORT);
             self.attributes();
@@ -973,7 +972,7 @@ impl<'s> Parser<'s> {
                 self.assertion_expr(context);
             }
             self.complete(port);
-            if !self.eat(COMMA) || self.raw() == before {
+            if !self.eat(COMMA) {
                 break;
             }
         }
@@ -1926,7 +1925,6 @@ impl<'s> Parser<'s> {
         let list = self.start(ARG_LIST);
         self.expect(LPAREN);
         while !self.at_any(&[RPAREN, EOF]) {
-            let before = self.raw();
             self.reset_suppress();
             let port = self.start(TF_PORT);
             self.attributes();
@@ -1947,7 +1945,7 @@ impl<'s> Parser<'s> {
             }
             self.complete(item);
             self.complete(port);
-            if !self.eat(COMMA) || self.raw() == before {
+            if !self.eat(COMMA) {
                 break;
             }
             if self.at(RPAREN) {
@@ -2162,10 +2160,9 @@ impl<'s> Parser<'s> {
                 self.covergroup_sample();
             }
             while !self.at_any(&[RPAREN, EOF]) {
-                let before = self.raw();
                 self.reset_suppress();
                 self.sv_tf_port(true);
-                if !self.eat(COMMA) || self.raw() == before {
+                if !self.eat(COMMA) {
                     break;
                 }
             }

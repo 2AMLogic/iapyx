@@ -670,9 +670,8 @@ impl<'s> Parser<'s> {
         }
         self.expect(LBRACE);
         while !self.at_any(&[RBRACE, EOF]) {
-            let before = self.raw();
             self.enum_name();
-            if !self.eat(COMMA) || self.raw() == before {
+            if !self.eat(COMMA) {
                 break;
             }
         }
@@ -919,7 +918,6 @@ impl<'s> Parser<'s> {
         let list = self.start(ARG_LIST);
         self.expect(LPAREN);
         while !self.at_any(&[RPAREN, EOF]) {
-            let before = self.raw();
             self.reset_suppress();
             let port = self.start(TF_PORT);
             self.attributes();
@@ -950,7 +948,7 @@ impl<'s> Parser<'s> {
             }
             self.complete(item);
             self.complete(port);
-            if !self.eat(COMMA) || self.raw() == before {
+            if !self.eat(COMMA) {
                 break;
             }
         }
@@ -1821,13 +1819,12 @@ impl<'s> Parser<'s> {
     /// Only the step list admits a function call (IEEE 1800-2017 A.6.8).
     pub(super) fn for_assignment_list(&mut self, clause: ForClause) {
         loop {
-            let before = self.raw();
             if clause == ForClause::Step && !self.at_any(&[PLUS2, DASH2, LBRACE]) {
                 self.for_step_or_call();
             } else {
                 self.for_header_assignment(clause, Self::lvalue);
             }
-            if !self.eat(COMMA) || self.raw() == before {
+            if !self.eat(COMMA) {
                 break;
             }
             self.reset_suppress();
@@ -2127,7 +2124,7 @@ impl<'s> Parser<'s> {
                 self.retype(mark, ERROR);
             }
             self.complete(item);
-            if !self.eat(COMMA) || self.raw() == before {
+            if !self.eat(COMMA) {
                 break;
             }
         }
