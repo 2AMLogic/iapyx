@@ -81,6 +81,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 | 1800-2017 | §7.8, §7.9 | done |
 | 1800-2017 | §7.12.3, §7.12.4 | done |
 | 1800-2017 | §10.9 | partial |
+| 1800-2017 | §10.10, §7.10.4 | done |
 | 1800-2017 | §20.7 | done |
 | 1800-2017 | §21.3.3 | done |
 | 1800-2017 | §11.5.1 | done |
@@ -1206,6 +1207,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::dynamic_arrays_and_queues_have_values`
 - `tests/typing_sv.rs::constant_functions_read_and_write_elements_of_dynamic_arrays_and_queues`
 - `tests/typing_differential.rs::dynamic_arrays_and_queues_match_verilator_at_runtime`
+- `tests/typing_sv.rs::queue_bounds_apply_on_assignment`
+- `tests/typing_sv.rs::queue_bounds_inside_an_array_do_not_change_element_equivalence`
+- `tests/typing_differential.rs::queue_bounds_match_verilator_at_runtime`
 - `tests/typing_sv.rs::methods_write_a_queue_and_a_dynamic_array_in_a_constant_function`
 - `tests/typing_sv.rs::methods_that_write_an_array_report_what_is_not_read`
 - `tests/typing_sv.rs::methods_that_write_an_array_do_not_write_a_const_variable`
@@ -1580,6 +1584,41 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::an_assignment_pattern_as_an_argument_reports_what_breaks_a_rule`
 - `tests/typing_sv.rs::an_assignment_pattern_as_an_argument_is_typed_where_no_value_is_read`
 - `tests/typing_differential.rs::assignment_patterns_as_call_arguments_match_verilator_at_runtime`
+
+### 1800-2017 §10.10, §7.10.4
+
+**Rules**
+
+- A fixed-size unpacked array, a dynamic array or a queue as the target of an assignment makes `{...}` an unpacked array concatenation. This includes initializers, parameter overrides, returns, arguments and their defaults, tagged union payloads and nondefault pattern entries (§10.8). The initializer in `new[n](...)` takes the dynamic array type (§7.5.1).
+- Parentheses, the result arms of `?:` and the alternatives of `min:typ:max` pass the target on. A cast, a pattern's `default` key and the items inside the braces give no array context.
+- A constant function checks unpacked concatenations even in a branch it skips. Each argument takes its own port's type. A vector concatenation alone triggers no such check, so a width guard can leave a reversed part select in it ([#1071](elaboration-coverage/disagreements/1071-reversed-select-untaken-branch.md)).
+- Each item is read once at its own width. A value assignable to one element gives one element, including an entire row or associative array. An array of compatible elements gives its elements in order. Conversion follows evaluation.
+- An associative source contributes its stored entries in index order (§7.8). A wildcard index orders keys as unsigned. Neither the keys nor a `default` value contribute elements.
+- An empty list gives zero elements. Queue slices can supply the parts before and after an insertion or deletion. A bounded queue keeps the leading elements that fit (§7.10.3).
+- Each concatenation in a conditional arm converts its elements and applies the destination bound before comparison, even in a replicated or type-keyed pattern entry. Under an ambiguous condition, arms of equal length combine element by element and queues of different lengths give an empty queue (§11.4.11).
+- An associative target, a replication, an item without a self-determined type, an incompatible item and a wrong count for a fixed-size target are errors. Retained values count against the constant width limit.
+
+**Implemented by**
+
+- `assignment_source`
+- `eval_in`
+- `result_operand`
+- `unpacked_concatenation`
+
+**Tests**
+
+- `tests/typing_sv.rs::unpacked_concatenations_join_elements_and_arrays_in_order`
+- `tests/typing_sv.rs::unpacked_concatenations_keep_queue_bounds_in_shared_pattern_entries`
+- `tests/typing_sv.rs::unpacked_concatenations_splice_associative_entries_in_key_order`
+- `tests/typing_sv.rs::unpacked_concatenations_convert_self_determined_items`
+- `tests/typing_sv.rs::unpacked_concatenations_take_their_assignment_context`
+- `tests/typing_sv.rs::skipped_vector_concatenations_keep_their_vector_context`
+- `tests/typing_sv.rs::unpacked_concatenations_are_checked_without_execution`
+- `tests/typing_sv.rs::unpacked_concatenations_diagnose_the_item_or_the_braces`
+- `tests/typing_sv.rs::unpacked_concatenations_charge_retained_elements_to_the_width_limit`
+- `tests/elaboration.rs::unpacked_concatenations_initialize_parameters_and_overrides`
+- `tests/elaboration.rs::guarded_vector_concatenations_in_constant_functions`
+- `tests/typing_differential.rs::unpacked_concatenations_match_verilator`
 
 ### 1800-2017 §20.7
 
@@ -2179,7 +2218,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 ## Totals
 
-59 rows: 52 done, 4 partial, 3 not started.
+60 rows: 53 done, 4 partial, 3 not started.
 
 ## Reference disagreements
 
@@ -3034,9 +3073,10 @@ Measured on 2027-01-01 with `iverilog -g2012` and `vvp -n`, and with
 
 ### Equality of unpacked values
 
-IEEE 1800-2017 §11.2.2 lets the equality operators, `==`, `!=`, `===` and
-`!==`, compare two values of one unpacked type, and the operands shall be of equivalent types (§6.22.2), as
-Verilator 5.054 requires. Each pair of elements or members compares under
+IEEE 1800-2017 §11.2.2 lets the equality operators `==`, `!=`, `===` and
+`!==` compare unpacked values of equivalent types (§6.22.2). Queue bounds
+do not affect equivalence, even when the queues are array elements.
+Each pair of elements or members compares under
 `==`, and the results combine as `&&` combines them: a pair that differs
 gives `0`, and otherwise a pair that is ambiguous gives `x`, so an `x` or a
 `z` bit in either operand is not equal to itself. A fixed dimension
@@ -3059,14 +3099,15 @@ and wildcard operators take no unpacked operand.
 | `L === Z` and `L !== Z`, `Z[2] = '{1'b0, 1'b0}` | the same as the arrays | `1` and `0`: it reads `x` as 0 | `0` and `1` |
 | `D < F` | the same | `%Error: Operator LTS expects a numeric LHS operand, but it has data type 'int$[0:1]'` | an error: `` `<` needs integral or real operands `` |
 | `int d[] = '{1, 2}`, `e[] = '{1, 2}`, `f[] = '{1}`, `q[$] = '{1, 2}`, `r[$] = '{1, 2}` and `a[string]`, `b[string]` each holding `k` in an initial block: `d == e`, `d == f`, `q == r`, `a == b`, and `a == b` after `b["j"] = 2` | not measured: it stops on the dynamic array declarations, `error: Type names are not valid expressions here.` | `1`, `0`, `1`, `1`, `0` | the same |
-| `d == D`, `d == q`, `L == bit G[2]`, `D == byte G[2]`, `D == 5`, `D == S`, `int q[$:3] == r[$:5]` | not measured: it stops on the declarations, as in the rows above | `Comparison requires matching data types` for each but the last; for the last the C++ build fails, no `operator==` for `VlQueue<unsigned int, 4>` and `VlQueue<unsigned int, 6>` | an error at the comparison for each |
+| `d == D`, `d == q`, `L == bit G[2]`, `D == byte G[2]`, `D == 5`, `D == S` | it stops on the declarations, as in the rows above | `Comparison requires matching data types` | an error at the comparison for each |
+| `q == r` for `int q[$:3]` and `int r[$:5]` both holding `'{1, 2}`, also for `[$:1]` and `[$]` alone or inside `[2]` | the compiler aborts on queue equality and rejects a queue as an array element | the C++ build fails for all three comparisons because it has no matching `operator==` | `1` for equal contents under both `==` and `===` (§6.22.2, §11.2.2). Queues of different lengths differ. |
 | `$typename(D == F)`, `$typename(l == l)` of two `logic` arrays | not measured | `bit`, `logic` | `bit`, `logic` |
 
-Verilator 5.054 reads the form with the rules of a two-state simulator, and
-this crate follows it on the values and on the types it requires; where it
-holds `x`, the standard's rule decides here. The case equality is read on
-unpacked values, their string and real parts comparing as under `==`. The rows
-of `===` and `!==` were measured on 2026-12-28.
+Verilator 5.054 reads the form with the rules of a two-state simulator.
+This crate follows the four-state rules above for `x` and `z`. Case equality
+compares string and real parts of unpacked values as under `==`. The rows
+of `===` and `!==` were measured on 2026-12-28. The comparisons across
+queue bounds were checked on 2027-01-02.
 
 The regressions are
 `tests/typing_sv.rs::equality_of_unpacked_values_compares_each_part`,
@@ -3824,6 +3865,31 @@ bound, whichever bounds it declares, as a matching type takes an assignment
 (`tests/typing_sv.rs::a_constant_function_reads_an_element_of_an_array`).
 That copy is not in the differential test, which passes an array to a port
 of its own bounds and compares the element read alone.
+
+### Queues with different bounds
+
+A queue's bound limits writes (§7.10.5). Two queue dimensions match and
+are equivalent regardless of the bound (§6.22.1(f), §6.22.2(a) and (e)).
+For `int a[2][$:1]` and `int b[2][$]` with `b[0]` holding `'{1, 2, 3}`,
+`a = b` keeps `'{1, 2}` in `a[0]`. So does passing `b` to an
+`input int x[2][$:1]`. Copying back to an unbounded queue leaves room for
+a third element. The conditional `c ? a : b` preserves all three elements
+when it selects `b`. Only a bounded destination drops the third.
+
+Measured on 2027-01-02 with `iverilog -g2012` and
+`verilator --binary -Wno-fatal`. Icarus Verilog 13.0 rejects queues as
+array elements. Verilator 5.054 agrees on the fixed arrays above at run
+time and warns on overflow. It differs in two cases, in addition to
+[queue equality](#equality-of-unpacked-values).
+
+- With `int b[2][]`, Verilator accepts `a = b`. This crate rejects it.
+  Only the outer dimension can change array kind on assignment (§7.6).
+  A dynamic array and a queue are different kinds (§6.22.2(e)).
+  Both tools reject `byte b[2][$]` because the element widths differ.
+- With `[$]` or `[int]` in place of `[2]` on both sides, Verilator's C++
+  build fails for lack of a matching `operator=`. The queue elements
+  remain equivalent (§6.22.2(e), §7.6), so this crate keeps the first two
+  elements in each bounded queue (§7.10.5).
 
 ### Unknown bits assigned to an array of two-state packed structs
 
@@ -4950,6 +5016,42 @@ or argument of a constant function. An index of a string
 parameter it reads in a parameter initializer as one bit of the vector of
 the characters, where the standard reads a byte, so those calls are
 compared with Verilator alone.
+
+### Unpacked array concatenations
+
+For an empty queue `int q[$]`, the assignments `q = {q, 7}` and
+`q = {3, q}` leave 3 and 7 in that order (§7.10.4). On 2027-01-01
+Icarus Verilog 13.0 rejected the queue operand and could not elaborate
+`a = {1, 2}` for a fixed-size array in a constant function. Verilator
+5.054 evaluated the fixed-size array and rejected a constant call that
+constructs a queue. The test `unpacked_concatenations_match_verilator`
+compares fixed-size arrays in constant expressions and runs the queue
+and dynamic array functions in Verilator at run time. iapyx evaluates
+all of them as constants. Elaboration of a run-time assignment remains
+separate (see [elaboration coverage](elaboration-coverage.md)).
+
+Given `localparam int A[3] = {257, 2, 3}`, `localparam int C[3] = {4, 5, 6}`
+and `typedef byte triple_t [3];`, iapyx and slang 12.3.0 evaluate
+`localparam triple_t D = {1'b1} ? {A} : {C};` to 1, 2 and 3.
+Each splice converts the elements individually (§10.10). Verilator 5.054
+reports missing elements 1 and 2.
+Icarus Verilog 13.0 rejects the unpacked array parameters. With braces
+only in the condition, `{1'b1} ? A : C` gives a whole array whose `int`
+elements are not equivalent to `byte` (§7.6). Both iapyx and slang reject
+that assignment.
+
+For `{'1, 1'b1}` assigned to either `int A[2]` or `int q[$]`, iapyx gives
+1 and 1. Each item is self-determined (§10.10), so the unbased unsized
+literal is one unsigned bit (§5.7.1) before conversion to `int`. Verilator
+5.054 fills the first element with ones and gives −1 and 1 in both cases.
+The test `unpacked_concatenations_convert_self_determined_items` covers both.
+
+For `int aa[int]` with `aa[3] = 1` and `aa[1] = 2`, `q = {aa}` contributes
+2 then 1 (§7.8, §10.10). Icarus Verilog 13.0 rejects the associative
+declaration. Verilator 5.054 accepts the assignment but the generated
+model fails to compile. The differential test uses
+`foreach (aa[k]) q.push_back(aa[k]);` in Verilator for these nonnegative
+keys and evaluates the direct concatenation in iapyx.
 
 ### Dynamic arrays and queues
 

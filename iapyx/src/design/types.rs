@@ -305,64 +305,28 @@ impl fmt::Display for Direction {
     }
 }
 
-/// The type of a net (IEEE 1364-2005 clause 3, clause 7).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum NetType {
-    Wire,
-    Tri,
-    Tri0,
-    Tri1,
-    Wand,
-    Wor,
-    Triand,
-    Trior,
-    Supply0,
-    Supply1,
-    Trireg,
-    Uwire,
-    /// The `interconnect` of IEEE 1800.
-    Interconnect,
+spelled_enum! {
+    /// The type of a net (IEEE 1364-2005 clause 3, clause 7).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum NetType: name, pub(crate) parse {
+        Wire => "wire",
+        Tri => "tri",
+        Tri0 => "tri0",
+        Tri1 => "tri1",
+        Wand => "wand",
+        Wor => "wor",
+        Triand => "triand",
+        Trior => "trior",
+        Supply0 => "supply0",
+        Supply1 => "supply1",
+        Trireg => "trireg",
+        Uwire => "uwire",
+        /// The `interconnect` of IEEE 1800.
+        Interconnect => "interconnect",
+    }
 }
 
 impl NetType {
-    /// A net type keyword.
-    pub(crate) fn parse(word: &str) -> Option<Self> {
-        Some(match word {
-            "wire" => NetType::Wire,
-            "tri" => NetType::Tri,
-            "tri0" => NetType::Tri0,
-            "tri1" => NetType::Tri1,
-            "wand" => NetType::Wand,
-            "wor" => NetType::Wor,
-            "triand" => NetType::Triand,
-            "trior" => NetType::Trior,
-            "supply0" => NetType::Supply0,
-            "supply1" => NetType::Supply1,
-            "trireg" => NetType::Trireg,
-            "uwire" => NetType::Uwire,
-            "interconnect" => NetType::Interconnect,
-            _ => return None,
-        })
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            NetType::Wire => "wire",
-            NetType::Tri => "tri",
-            NetType::Tri0 => "tri0",
-            NetType::Tri1 => "tri1",
-            NetType::Wand => "wand",
-            NetType::Wor => "wor",
-            NetType::Triand => "triand",
-            NetType::Trior => "trior",
-            NetType::Supply0 => "supply0",
-            NetType::Supply1 => "supply1",
-            NetType::Trireg => "trireg",
-            NetType::Uwire => "uwire",
-            NetType::Interconnect => "interconnect",
-        }
-    }
-
     /// Whether the net keeps a charge, as a `trireg` does.
     pub fn has_charge(self) -> bool {
         matches!(self, NetType::Trireg)
@@ -388,44 +352,21 @@ pub enum Charge {
     Large,
 }
 
-/// A unit of time as a time scale or a time literal writes it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum TimeUnit {
-    S,
-    Ms,
-    Us,
-    Ns,
-    Ps,
-    Fs,
+spelled_enum! {
+    /// A unit of time as a time scale or a time literal writes it: `s`, `ms`,
+    /// `us`, `ns`, `ps` or `fs`, in lower case only.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub enum TimeUnit: name, pub(crate) parse {
+        S => "s",
+        Ms => "ms",
+        Us => "us",
+        Ns => "ns",
+        Ps => "ps",
+        Fs => "fs",
+    }
 }
 
 impl TimeUnit {
-    pub fn name(self) -> &'static str {
-        match self {
-            TimeUnit::S => "s",
-            TimeUnit::Ms => "ms",
-            TimeUnit::Us => "us",
-            TimeUnit::Ns => "ns",
-            TimeUnit::Ps => "ps",
-            TimeUnit::Fs => "fs",
-        }
-    }
-
-    /// The unit a time literal, a `timescale` directive or a `timeunit`
-    /// declaration writes: `s`, `ms`, `us`, `ns`, `ps` or `fs`, in lower
-    /// case only.
-    pub(crate) fn parse(name: &str) -> Option<Self> {
-        Some(match name {
-            "s" => TimeUnit::S,
-            "ms" => TimeUnit::Ms,
-            "us" => TimeUnit::Us,
-            "ns" => TimeUnit::Ns,
-            "ps" => TimeUnit::Ps,
-            "fs" => TimeUnit::Fs,
-            _ => return None,
-        })
-    }
-
     /// The unit's power of ten: `-9` for `ns`.
     pub fn exponent(self) -> i32 {
         match self {
