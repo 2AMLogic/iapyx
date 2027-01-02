@@ -15952,7 +15952,7 @@ fn the_pulse_styles_of_a_specify_block_are_held_by_each_instance() {
         expr(&found, first.outputs[0]).kind,
         Ref(object(&found, "top.u.y"))
     );
-    for style in PulseStyle::ALL {
+    for &style in PulseStyle::ALL {
         assert_eq!(PulseStyle::from_keyword(style.keyword()), Some(style));
     }
     assert_eq!(PulseStyle::from_keyword("specparam"), None);
@@ -17086,7 +17086,7 @@ fn the_timing_checks_of_a_specify_block_are_held_by_each_instance() {
     let position = design.position(held[0].loc).unwrap().to_string();
     assert_eq!(position, "top.v:12:5");
     // Every check of the language is among them.
-    for kind in TimingCheckKind::ALL {
+    for &kind in TimingCheckKind::ALL {
         assert!(held.iter().any(|check| check.kind == kind), "{kind:?}");
     }
 
