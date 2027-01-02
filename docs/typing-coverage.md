@@ -3498,8 +3498,21 @@ is not, also where `v` has one bit, and an assignment pattern is checked for
 the width of the concatenation. A width that a parameter or a call gives, and
 the bounds of a reversed select, are left to where the statement runs, with an
 assignment pattern on the right-hand side as with any other source: `if (0)
-{a[0+:width()], b} = '{default: 1};` does not call `width`. Of the pattern only
-the calls in it are checked then. In a call that is not evaluated, as in
+{a[0+:width()], b} = '{default: 1};` does not call `width`. The indices and the
+bounds are checked for the calls and the patterns in them, each on its own, so
+neither `b[idx_t'{1, 0}]` among the operands nor the member in
+`p[0+:width()][0].x` has a bound read
+(`a_guarded_bound_beside_an_index_of_a_typed_pattern_is_not_read`).
+
+The concatenation is integral whatever its width, so a source with a pattern in
+it is checked for that where the width is not known too: `{a[0+:W], b} =
+type(r)'{1, 2};` and the same with `+=` are errors where `r` is an unpacked
+array. The values of a pattern without a type are checked as single bits, and
+so are its keys, except that how many bits it gives and whether an index is past
+the last one are left to where the statement runs. A source without a pattern
+has only its calls checked in such a branch, as that of any assignment has.
+
+In a call that is not evaluated, as in
 `0 && f()`, the bounds are read, as those of every assignment in the function
 are. `the_width_of_a_part_select_in_a_concatenation_target_is_the_one_written`
 compares the written widths with both references: Verilator refuses

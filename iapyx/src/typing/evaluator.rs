@@ -696,6 +696,10 @@ impl SkippedReads {
 pub(super) enum PatternOrigin {
     Expression,
     Parameter,
+    /// The source of a vector whose width is not read, where the statement
+    /// may not run. The target is the type of one bit, and how many bits
+    /// the pattern shall give is not checked.
+    UnreadWidth,
 }
 
 impl PatternOrigin {

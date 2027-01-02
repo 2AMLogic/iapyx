@@ -26,6 +26,7 @@ use iapyx_value::{Bit, Sign};
 
 use crate::body_rules::{self, Rule};
 use crate::typing::case::{CaseComparison, DontCares};
+use crate::typing::const_fn::concat_target::TargetType;
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, VectorType};
 use crate::typing::declaration::{bind_enum_names, bind_typedef, declares_enum, signing_only};
 use crate::typing::diagnostics::Diagnostics;
@@ -1106,12 +1107,7 @@ impl<'a> Evaluator<'a> {
     ///
     /// A condition can guard the indices and the bounds of a `guarded`
     /// statement, so the declared types alone give the widths there.
-    /// `None` where they do not.
-    fn concat_target(
-        &mut self,
-        concat: &ast::Concat,
-        guarded: bool,
-    ) -> Result<Option<DataType>, ()> {
+    fn concat_target(&mut self, concat: &ast::Concat, guarded: bool) -> Result<TargetType, ()> {
         let operands = match concat_target::concat_target_operands(concat) {
             Ok(operands) => operands,
             Err(range) => {
@@ -1129,15 +1125,17 @@ impl<'a> Evaluator<'a> {
             // The rules of a statement that may not run hold here too, so
             // the right-hand side does not decide which of them reports.
             let declared = match operand.name().and_then(|name| self.scope.lookup(&[name])) {
-                Some(Binding::Value { ty, .. }) => self.check_concat_operand(operand, ty)?,
+                Some(Binding::Value { ty, .. }) => Some(self.check_concat_operand(operand, ty)?),
                 _ => None,
             };
             let ty = if guarded {
-                // The operands after this one are still checked.
-                let Some(ty) = declared else {
+                let (ty, known) = declared.ok_or(())?;
+                if !known {
+                    // The operands after this one are still checked.
                     sized = false;
+                    two_state &= ty.is_two_state();
                     continue;
-                };
+                }
                 ty
             } else {
                 self.type_of_write_target(operand)
@@ -1162,12 +1160,14 @@ impl<'a> Evaluator<'a> {
             return Err(());
         }
         if !sized {
-            return Ok(None);
+            return Ok(TargetType::Unsized(concat_target::concat_target_type(
+                1, two_state,
+            )));
         }
         match u32::try_from(total) {
-            Ok(total) if total <= MAX_WIDTH => {
-                Ok(Some(concat_target::concat_target_type(total, two_state)))
-            }
+            Ok(total) if total <= MAX_WIDTH => Ok(TargetType::Sized(
+                concat_target::concat_target_type(total, two_state),
+            )),
             _ => {
                 self.diags
                     .error(concat.syntax().text_range(), concat_target::too_wide(total));
@@ -1219,15 +1219,29 @@ impl<'a> Evaluator<'a> {
                     return untyped;
                 };
                 if guarded {
-                    untyped.push(target.clone());
+                    untyped = concat_target::index_expressions(&target);
+                    // A pattern in an index is no reason to type a source
+                    // that needs no target, whose bounds can be guarded too.
+                    if value
+                        .as_ref()
+                        .is_some_and(|value| !has_pattern_or_tagged(value))
+                    {
+                        untyped.extend(value);
+                        return untyped;
+                    }
                 }
-                let Some(ty) = ty else {
-                    // Without its width a pattern has no type to be checked
-                    // in. It is checked in full where the statement runs.
-                    untyped.extend(value);
-                    return untyped;
-                };
-                ty
+                match (ty, operator, &value) {
+                    (TargetType::Sized(ty), ..) => ty,
+                    (TargetType::Unsized(bit), Some(operator), Some(value)) => {
+                        self.check_unsized_operator(operator, &target, value, &bit);
+                        return untyped;
+                    }
+                    (TargetType::Unsized(bit), None, Some(value)) => {
+                        self.check_unsized_assignment(value, &bit);
+                        return untyped;
+                    }
+                    (TargetType::Unsized(_), _, None) => return untyped,
+                }
             }
             None => self.type_of(&target),
         };
@@ -3074,9 +3088,11 @@ impl Frame<'_> {
                             self.read_declarations(evaluator, |inner| inner.type_of(&target));
                             continue;
                         }
-                        if ast::Concat::cast(target).is_some_and(|concat| {
-                            self.check_concat_types(evaluator, &concat).is_err()
-                        }) {
+                        if let Some(concat) = ast::Concat::cast(target.clone()) {
+                            if self.check_concat_types(evaluator, &concat).is_ok() {
+                                let indices = concat_target::index_expressions(&target);
+                                pending.extend(indices.into_iter().rev().map(Visit::Node));
+                            }
                             continue;
                         }
                     }

@@ -11,7 +11,7 @@
 
 use super::{report, whole_expression, Flow, Frame, Part, Ran, Target, REPEATED_BIT_SELECT};
 use crate::typing::{
-    evaluator::Unwrapped,
+    evaluator::{PatternOrigin, Unwrapped},
     expr::{names_method, selects_one_bit, value_selections, DeclaredSelection, Selected},
     literal::MAX_WIDTH,
     operators::Operand,
@@ -120,6 +120,36 @@ pub(crate) fn concat_target_type(width: u32, two_state: bool) -> DataType {
     DataType::vector_of(width, Sign::Unsigned, two_state)
 }
 
+/// The type of a concatenation that is assigned in a statement that is
+/// typed and not run.
+pub(super) enum TargetType {
+    Sized(DataType),
+    /// A bound that is not read gives the width. The type is that of one
+    /// of its bits.
+    Unsized(DataType),
+}
+
+/// The indices and the bounds written in a left-hand side, which hold the
+/// calls and the patterns to check where the statement may not run. The
+/// selects themselves are not typed, since that reads their bounds.
+pub(super) fn index_expressions(target: &SyntaxNode) -> Vec<SyntaxNode> {
+    let mut found = Vec::new();
+    let mut pending = vec![target.clone()];
+    while let Some(node) = pending.pop() {
+        if node.kind() == SyntaxKind::SELECT {
+            found.extend(node.children());
+        } else if ast::Call::cast(node.clone()).is_some() {
+            // The size of the slices of a stream can call a function.
+            found.push(node);
+        } else {
+            let start = pending.len();
+            pending.extend(node.children());
+            pending[start..].reverse();
+        }
+    }
+    found
+}
+
 /// What an assignment gives its concatenation.
 pub(super) enum Update<'a> {
     /// `{a, b} = value`.
@@ -147,13 +177,13 @@ impl Evaluator<'_> {
     /// variable and of an integral type. The declared types alone decide
     /// it: no index is read, since a condition that guards the statement
     /// can guard its indices too. Gives the type of what the operand takes,
-    /// or `None` where only a bound that is not read gives its width. `Err`
-    /// when the operand was reported.
+    /// and whether its width is known, which it is not where only a bound
+    /// that is not read gives it. `Err` when the operand was reported.
     pub(super) fn check_concat_operand(
         &mut self,
         operand: &ast::PathExpr,
         mut ty: DataType,
-    ) -> Result<Option<DataType>, ()> {
+    ) -> Result<(DataType, bool), ()> {
         let range = operand.syntax().text_range();
         // A bit select leaves one bit, which no select writes again. A slice
         // has no member, and one of a queue is a value of its own, of which
@@ -201,7 +231,61 @@ impl Evaluator<'_> {
         if ty != DataType::Error && !ty.is_integral() {
             return report(self, range, not_integral(operand.syntax().text(), &ty));
         }
-        Ok((sized && ty != DataType::Error).then_some(ty))
+        Ok((ty, sized))
+    }
+
+    /// Checks the source of an assignment to a concatenation whose width is
+    /// not read. The target is integral at every width, so a source of
+    /// another kind of type is an error here too. `bit` is the type of one
+    /// bit of the target.
+    pub(super) fn check_unsized_assignment(&mut self, value: &SyntaxNode, bit: &DataType) {
+        let origin = PatternOrigin::UnreadWidth;
+        self.query(|this| {
+            if this
+                .assignment_pattern_in(value, Some(bit), false, origin)
+                .is_some()
+            {
+                return;
+            }
+            let ty = this.assignment_source(value, Some(bit), false, origin).ty;
+            if bit.incompatible_assignment_from(&ty) {
+                let text = value.text();
+                this.diags.error(
+                    value.text_range(),
+                    format!(
+                        "`{text}` is a value of type `{ty}`, and the target is a concatenation, \
+                         which has an integral type"
+                    ),
+                );
+            }
+        });
+    }
+
+    /// [`Self::check_unsized_assignment`] for `{a, b} op= value`.
+    pub(super) fn check_unsized_operator(
+        &mut self,
+        operator: SyntaxKind,
+        target: &SyntaxNode,
+        value: &SyntaxNode,
+        bit: &DataType,
+    ) {
+        let ty = self.type_of(value);
+        if ty == DataType::Error {
+            return;
+        }
+        if !ty.is_integral() && !ty.is_real() {
+            self.diags.error(
+                target.text_range().cover(value.text_range()),
+                format!(
+                    "{} needs integral or real operands, not a concatenation and `{ty}`",
+                    operator.name()
+                ),
+            );
+            return;
+        }
+        let left = Operand::Value(bit, None, target.text_range());
+        let right = Operand::Value(&ty, None, value.text_range());
+        let _ = self.assignment_operator(operator, left, right, bit, false);
     }
 }
 

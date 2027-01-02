@@ -41016,6 +41016,142 @@ fn a_guarded_bound_in_a_concatenation_target_is_not_read() {
     assert_eq!(messages_of(statement), [COUNT]);
 }
 
+/// An index that needs a check of its own, a pattern or a call, has no part
+/// in whether the bounds beside it are read, and neither has a member
+/// selected after a guarded bound: in a statement that may not run none of
+/// them is (IEEE 1800-2017 §11.5.1, §13.4.3). The indices themselves are
+/// still checked.
+#[test]
+fn an_index_in_a_concatenation_target_leaves_guarded_bounds_unread() {
+    let declarations = "localparam int W = 1; typedef bit [1:0] idx_t; \
+         function automatic int width_of(input int n); if (n == 0) return 2; \
+         return width_of(n - 1); endfunction";
+    let locals = "logic [W-1:0] a; logic [3:0] b, c; int q[$]; \
+                  struct packed { bit [3:0] x, y; } [3:0] p;";
+    let messages_of = |body: &str| {
+        let (value, diagnostics) =
+            concat_target_call(declarations, "int", &format!("{locals} {body} return 42;"));
+        let value = value.and_then(|value| value.to_i128());
+        assert_eq!(value, diagnostics.is_empty().then_some(42), "{body}");
+        diagnostics.messages()
+    };
+    for target in [
+        "{a[W-2:0], b[2]}",
+        "{a[W-2:0], b[idx_t'{1, 0}]}",
+        "{b[idx_t'{1, 0}], a[W-2:0]}",
+        "{a[0+:width_of(65)], b[idx_t'{1, 0}]}",
+        "{p[0+:width_of(65)][0].x, b}",
+        "{p[0+:width_of(65)][0].x, b[idx_t'{1, 0}]}",
+        "{{p[0+:width_of(65)][0].x, b[q.size()]}, c}",
+    ] {
+        for update in [
+            " = 0",
+            " = '{default: 1}",
+            " = c[W-2:0]",
+            " += 1",
+            " += idx_t'{1, 0}",
+            "++",
+        ] {
+            let body = format!("if (W > 1) {target}{update};");
+            assert!(
+                messages_of(&body).is_empty(),
+                "{body}: {:?}",
+                messages_of(&body)
+            );
+        }
+    }
+    for (index, expected) in [
+        (
+            "idx_t'{1, 0, 1}",
+            "the assignment pattern has 3 values, and `bit [1:0]` has 2 elements",
+        ),
+        ("width_of(1, 2)", "`width_of` takes at most 1 argument"),
+        (
+            "q.sizee()",
+            "`sizee` is not a method of a value of type `int $ [$]`",
+        ),
+        (
+            "q.size(1)",
+            "the `size` method of a dynamic array or a queue takes no arguments, not 1",
+        ),
+    ] {
+        for value in ["0", "'{default: 1}"] {
+            let body = format!("if (W > 1) {{p[0+:width_of(65)][0].x, b[{index}]}} = {value};");
+            assert_eq!(messages_of(&body), [expected], "{body}");
+        }
+    }
+}
+
+/// A concatenation is integral at every width, so a statement that may not
+/// run reports a source of another kind of type where only a parameter
+/// gives the width too (IEEE 1800-2017 §6.22, §10.9, §11.4.12). How many
+/// bits a pattern shall give is left to where the statement runs.
+#[test]
+fn a_concatenation_target_of_unread_width_checks_its_source() {
+    let declarations = "localparam int W = 2; typedef logic [5:0] six_t;";
+    let locals = "int r[2]; logic [3:0] a, b; string s;";
+    let messages_of = |statement: &str| {
+        let body = format!("{locals} if (0) {statement} return 42;");
+        let (value, diagnostics) = concat_target_call(declarations, "int", &body);
+        let value = value.and_then(|value| value.to_i128());
+        assert_eq!(value, diagnostics.is_empty().then_some(42), "{body}");
+        diagnostics.messages()
+    };
+    let integral = "and the target is a concatenation, which has an integral type";
+    let operands = "needs integral or real operands, not a concatenation and `int $ [0:1]`";
+    let untyped = "an assignment pattern has no type of its own";
+    for (update, expected) in [
+        ("= type(r)'{1, 2}", integral),
+        ("= (type(r)'{1, 2})", integral),
+        ("+= type(r)'{1, 2}", operands),
+        ("<<= type(r)'{1, 2}", operands),
+        ("+= '{1, 2}", untyped),
+        ("= 1 ? '{1, 2} : type(r)'{1, 2}", "the branches of `?:` are"),
+        (
+            "= '{default: type(r)'{1, 2}}",
+            "this element of the assignment pattern has type `logic`",
+        ),
+        (
+            "= '{logic: type(r)'{1, 2}}",
+            "this element of the assignment pattern has type `logic`",
+        ),
+        (
+            "= '{s, s}",
+            "`s` is a value of type `string`, and this element",
+        ),
+        (
+            "= '{'{1, 0}, 1}",
+            "an assignment pattern constructs an array or a structure",
+        ),
+        ("= '{0: 1, 0: 1, default: 0}", "give a value to element `0`"),
+        ("= '{-1: 1, default: 0}", "the index `-1` names no bit"),
+        ("= '{1'bx: 1, default: 0}", "has an `x` or a `z`"),
+    ] {
+        let messages = messages_of(&format!("{{a[0+:W], b}} {update};"));
+        assert_eq!(messages.len(), 1, "{update}: {messages:?}");
+        assert!(messages[0].contains(expected), "{update}: {messages:?}");
+        // The width written in numbers is no different in being an error.
+        let sized = messages_of(&format!("{{a[0+:2], b}} {update};"));
+        assert_eq!(sized.len(), 1, "{update}: {sized:?}");
+    }
+    for update in [
+        "= six_t'{default: 1}",
+        "+= six_t'{default: 1}",
+        "= '{1, 1}",
+        "= '{3{1'b0, 1'b1}}",
+        "= '{5: 1, default: 0}",
+        "= '{0: 1, 1: 1}",
+        "= '{logic: 1}",
+        "= '{default: six_t'{default: 1}}",
+        "= 1 ? '{default: 1} : six_t'{default: 0}",
+        "= 1 ? '{1, 1} : '{default: 0}",
+    ] {
+        let statement = format!("{{a[0+:W], b}} {update};");
+        let messages = messages_of(&statement);
+        assert!(messages.is_empty(), "{statement}: {messages:?}");
+    }
+}
+
 /// An operator and a step read an operand that names no element as an
 /// expression reads it: an unknown key of an associative array reads the
 /// `default` an assignment pattern gave the array (IEEE 1800-2017 §7.8,

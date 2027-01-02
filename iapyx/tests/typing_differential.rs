@@ -11681,6 +11681,40 @@ fn the_references_part_from_the_grammar_of_a_concatenation_target() {
     }
 }
 
+/// A condition that guards a bound in a concatenation that is assigned does
+/// so whatever index stands beside it, and a source of an unpacked type is
+/// refused though only a parameter gives the width (IEEE 1800-2017 §6.22,
+/// §11.4.12). Verilator reads both alike. Icarus Verilog 13.0 parses neither
+/// typed pattern.
+#[test]
+fn a_guarded_bound_beside_an_index_of_a_typed_pattern_is_not_read() {
+    let needs_verilator = "the run compares guarded bounds of a concatenation target";
+    let have_verilator = have_reference("verilator", needs_verilator);
+    let dir = Scratch::new("iapyx-typing-differential", "concat-guarded-bound");
+    for (name, statement, refused) in [
+        ("index", "if (W > 1) {a[W-2:0], b[idx_t'{1,0}]} = 0;", false),
+        ("source", "if (W > 1) {b[0+:W], c} = type(r)'{1,2};", true),
+    ] {
+        let items = format!(
+            "localparam int W = 1; typedef bit [1:0] idx_t; function automatic int f(); \
+             int r[2]; logic [W-1:0] a; logic [3:0] b, c; {statement} return 42; endfunction \
+             localparam int P = f();"
+        );
+        if refused {
+            let (message, at) = one_pattern_error(name, &items);
+            assert!(message.contains("is a value of type `int $ [0:1]`"));
+            assert_eq!(at, "type(r)'{1,2}");
+        } else {
+            let scope = typing_common::scope_of_sv(&items);
+            assert_eq!(typing_common::eval_sv(&scope, "P").to_i128(), Some(42));
+        }
+        if have_verilator {
+            let refusal = verilator_refusal(&dir, name, &items);
+            assert_eq!(refusal.is_some(), refused, "{name}: {refusal:?}");
+        }
+    }
+}
+
 /// A part select among the operands of a concatenation that is assigned is
 /// as wide as it is written (IEEE 1800-2017 §11.5.1), which decides whether
 /// a select of it is one of a single bit. Verilator refuses a second select

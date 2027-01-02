@@ -2425,6 +2425,16 @@ impl Evaluator<'_> {
         let keyed = items
             .first()
             .is_some_and(|item| !matches!(key_of(item), Key::Positional));
+        if matches!(self.pattern_origin, PatternOrigin::UnreadWidth) {
+            // The entries stand for bits, whose width is known.
+            self.pattern_origin = PatternOrigin::Expression;
+            return if keyed {
+                self.keyed_bits(pattern, target, &items)
+            } else {
+                let bits = std::iter::repeat(target);
+                self.positional_pattern(pattern, target, None, bits, &items, false)
+            };
+        }
         match target {
             DataType::Array(array) => match array.dims.first() {
                 Some(ArrayDimension::Fixed(range)) => {
@@ -2685,6 +2695,60 @@ impl Evaluator<'_> {
                 .collect()
         });
         Evaluated::new(target.clone(), assembled(target, values))
+    }
+
+    /// Types a keyed assignment pattern for a vector of elements of type
+    /// `bit` whose width is not read ([`PatternOrigin::UnreadWidth`]): the
+    /// rules of [`Self::keyed_pattern`] that hold at every width. Whether an
+    /// index is past the last bit and whether every bit has a value is left
+    /// to where the statement runs.
+    fn keyed_bits(
+        &mut self,
+        pattern: &ast::AssignPattern,
+        bit: &DataType,
+        items: &[ast::PatternItem],
+    ) -> Evaluated {
+        let mut named = Vec::new();
+        let keyed = self.keyed_entries(pattern, bit, items, 0, false, |this, key, _| {
+            if let Some(ty) = this.named_type_key(key)? {
+                return Ok(ResolvedKey::Type(ty));
+            }
+            let text = key.text();
+            let problem = match this.pattern_key(key) {
+                Index::Known { number } if number < 0 => {
+                    format!("the index `{number}` names no bit of a concatenation")
+                }
+                Index::Known { number } if named.contains(&number) => format!(
+                    "two entries of the assignment pattern give a value to element `{number}`"
+                ),
+                Index::Known { number } => {
+                    named.push(number);
+                    return Ok(ResolvedKey::UnknownIndex(bit));
+                }
+                Index::Unknown => format!(
+                    "the index `{text}` of an entry of an assignment pattern has an `x` or a `z`"
+                ),
+                Index::Broken => return Err(Self::poison()),
+            };
+            Err(this.error(key.text_range(), problem))
+        });
+        let mut keyed = match keyed {
+            Ok(keyed) => keyed,
+            Err(reported) => return reported,
+        };
+        // Of the type keys the last that matches gives the bits its value.
+        let mut typed = keyed.typed.iter().rev();
+        let typed = typed.find(|(ty, _)| bit.matches_type(ty));
+        for item in typed
+            .map(|(_, item)| *item)
+            .into_iter()
+            .chain(keyed.default)
+        {
+            if let Err(reported) = keyed.cache.read(self, item, bit, false) {
+                return reported;
+            }
+        }
+        Evaluated::new(bit.clone(), None)
     }
 
     /// For a dynamic array or queue the largest explicit index determines the
