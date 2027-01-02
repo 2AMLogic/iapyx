@@ -57,6 +57,7 @@ impl Ctx {
             array_actual: false,
             fold_selects: false,
             implicit_nets: ImplicitNets::None,
+            destination: false,
             initializer: None,
             names: HierarchicalNames::Read,
             body: crate::body_rules::Body::Process,

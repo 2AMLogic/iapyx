@@ -113,6 +113,12 @@ const PROBES: &[Probe] = &[
         source: "specparam PATHPULSE$ = (1, 2);",
     },
     Probe {
+        section: "§10.9",
+        construct: "concatenation as a target",
+        source: "function automatic int f(); shortint a, b; int d; int c[2] = '{1, 2}; \
+                 '{{a, b}, d} = c; return d; endfunction localparam P = f();",
+    },
+    Probe {
         section: "§6.24",
         construct: "bit-stream cast from an integral value",
         source: "typedef byte b_t[4]; localparam b_t X = b_t'(32'h12345678);",
@@ -229,13 +235,11 @@ const HEADER_PROBES: &[Probe] = &[];
 /// the body of a module it is written in is a syntax error inside the
 /// probe, so nothing of the construct reaches the typing layer, which has
 /// no diagnostic of its own to give. The probe fails when the parser reads
-/// the construct: the row then says what the typing layer makes of it.
-const UNPARSED_PROBES: &[Probe] = &[Probe {
-    section: "§10.9",
-    construct: "an assignment pattern as the target",
-    source: "function automatic int f(); int a, b; int c[2] = '{3, 4}; '{a, b} = c; return a; \
-             endfunction localparam P = f();",
-}];
+/// the construct: the row then says what the typing layer makes of it. No
+/// row lists one at present: the parser reads an assignment pattern as the
+/// target of an assignment, the one construct this list held, and §10.9
+/// says what the typing layer makes of it.
+const UNPARSED_PROBES: &[Probe] = &[];
 
 /// Where a probe stands, and so how it is read.
 #[derive(Clone, Copy, PartialEq)]

@@ -161,6 +161,9 @@ pub(crate) struct Ctx {
     fold_selects: bool,
     /// Which undeclared names can introduce nets in this expression.
     implicit_nets: ImplicitNets,
+    /// The expression is the left-hand side of an assignment, or an operand
+    /// of the concatenation that is one.
+    destination: bool,
     /// The enclosing subroutine while lowering a declaration initializer.
     initializer: Option<SubroutineId>,
     /// What a hierarchical name of the expression being lowered stands for.
@@ -2244,6 +2247,15 @@ impl Elaborator<'_> {
         self.builder.add_type(Type::of(element))
     }
 
+    /// The left-hand side of an assignment as an expression of the design.
+    pub(crate) fn lower_destination(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        let ctx = Ctx {
+            destination: true,
+            ..ctx
+        };
+        self.lower_expr(ctx, node)
+    }
+
     pub(crate) fn assignment_target(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
         let loc = self.loc(node);
         if ctx.implicit_nets == ImplicitNets::Target
@@ -2251,7 +2263,7 @@ impl Elaborator<'_> {
         {
             return self.unread_expr(loc);
         }
-        let expr = self.lower_expr(ctx, node);
+        let expr = self.lower_destination(ctx, node);
         self.check_writable_target(expr);
         self.check_select_dimensions(expr);
         self.check_concatenation_target(ctx, expr);

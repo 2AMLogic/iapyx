@@ -436,6 +436,31 @@ fn connections_to_nested_declarations_create_implicit_nets_in_the_parent() {
 }
 
 #[test]
+fn a_pattern_connected_to_a_nested_output_declares_its_implicit_nets() {
+    // The members of a pattern target are targets themselves (IEEE 1800
+    // A.8.5), also where the instance it connects is not built.
+    let body = "module top;\n  typedef logic [1:0] pair_t;\n  \
+                module inner(output pair_t o); endmodule\n  \
+                inner u(.o(pair_t'{a, b}));\n";
+    let found = systemverilog(&format!(
+        "{body}  if ($bits(a) == 1) begin : live wire w; end\n  wire y = a & b;\nendmodule\n"
+    ));
+    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+    assert!(found.render().contains("the nested module `inner`"));
+    for name in ["top.a", "top.b"] {
+        assert!(found.design.object(object(&found, name)).implicit);
+    }
+    object(&found, "top.live.w");
+
+    let found = systemverilog(&format!("`default_nettype none\n{body}endmodule\n"));
+    assert_eq!(found.diagnostics.len(), 3, "{}", found.render());
+    for (name, column) in [("a", 22), ("b", 25)] {
+        let report = format!("top.sv:5:{column}: error: `{name}` is not declared, and");
+        assert!(found.render().contains(&report), "{}", found.render());
+    }
+}
+
+#[test]
 fn a_nested_connection_uses_the_local_direction_and_the_enclosing_nettype() {
     // The later local declaration wins even inside g. Only the local
     // input direction lets the operand of ~ declare a net.
@@ -3622,6 +3647,7 @@ fn a_streaming_target_declares_implicit_nets_for_reads_and_type_queries() {
         "{>>{(a), b, d}}",
         "{<<{{>>{a, b}}, d}}",
         "{<<{{a, b}, d}}",
+        "{>>{type(c[1:0])'{a, (b)}, d}}",
         "{a, b, d}",
     ] {
         let elaborate_target = |after: &str| {
@@ -36251,6 +36277,179 @@ fn streaming_slice_size_cannot_skip_a_nonconstant_read() {
             found.render()
         );
     }
+}
+
+/// An assignment pattern as the target of an assignment, bare or after its
+/// type (IEEE 1800-2017 §10.9, Annex A.8.5), deconstructs the value into
+/// its members, which the design does not hold yet. Each write is reported
+/// once, as a pattern target, at the pattern: it is not dropped, and
+/// neither the braces nor the type before them are read as something else,
+/// a concatenation of bits or the call of a task.
+#[test]
+fn a_pattern_target_is_reported_where_it_stands_and_never_dropped() {
+    let variables = "typedef int a_t[2]; int a, b; int c[2];";
+    let nets = "typedef logic [31:0] a_t [2]; wire [31:0] a, b; wire [31:0] c[2];";
+    let pair = "typedef logic [1:0] pair_t; wire [2:0] c;";
+    for (declarations, write, target) in [
+        (variables, "initial '{a, b} = c;", "'{a, b}"),
+        (variables, "initial a_t'{a, b} = c;", "a_t'{a, b}"),
+        (variables, "initial '{a, b} <= c;", "'{a, b}"),
+        (variables, "initial a_t'{a, b} <= c;", "a_t'{a, b}"),
+        (variables, "initial begin a_t'{b, a} = c; end", "a_t'{b, a}"),
+        (variables, "always @(c[0]) '{b, a} = c;", "'{b, a}"),
+        (variables, "initial force a_t'{a, b} = c;", "a_t'{a, b}"),
+        (nets, "assign a_t'{a, b} = c;", "a_t'{a, b}"),
+        (nets, "assign '{a, b} = c;", "'{a, b}"),
+        // Later reads see the implicit nets declared by the target (§6.10).
+        (
+            "logic w[2];",
+            "assign '{a, b} = w; wire z = a & b;",
+            "'{a, b}",
+        ),
+        (
+            "typedef logic row_t[2]; row_t w[1];",
+            "assign type(w)'{row_t'{a, b}} = w; localparam N = $bits(a); wire z = a & b;",
+            "type(w)'{row_t'{a, b}}",
+        ),
+        // An operand of a concatenation is a target as the whole is.
+        (
+            "logic a, b, d; logic [2:0] c;",
+            "initial {type(c[1:0])'{a, b}, d} = c;",
+            "type(c[1:0])'{a, b}",
+        ),
+        (
+            pair,
+            "logic a, b, d; initial {pair_t'{a, b}, d} <= c;",
+            "pair_t'{a, b}",
+        ),
+        (
+            pair,
+            "logic a, b, d; initial {pair_t'{a, b}, d} += c;",
+            "pair_t'{a, b}",
+        ),
+        (
+            pair,
+            "assign {pair_t'{a, b}, d} = c; localparam W = $bits(a); wire z = a & b & d;",
+            "pair_t'{a, b}",
+        ),
+        (
+            pair,
+            "assign {d, {'{a, b}}} = c; wire z = a & b & d;",
+            "'{a, b}",
+        ),
+        (
+            pair,
+            "assign pair_t'{{>>{(a)}}, b} = c[1:0]; localparam W = $bits(a); wire z = a & b;",
+            "pair_t'{{>>{(a)}}, b}",
+        ),
+        // So is the actual of an output port (§23.3.3).
+        (
+            pair,
+            "leaf u(.o({pair_t'{a, b}, d})); wire z = a & b & d;",
+            "pair_t'{a, b}",
+        ),
+    ] {
+        let text = format!(
+            "module top;\n  {declarations}\n  {write}\nendmodule\n\
+             module leaf(output [2:0] o);\nendmodule\n"
+        );
+        let found = systemverilog(&text);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{write}: {}", found.render())
+        };
+        assert_eq!(diagnostic.code, Code::Unsupported, "{write}");
+        assert_eq!(diagnostic.section, Some(Section::SvExpressions), "{write}");
+        assert!(
+            diagnostic
+                .message
+                .starts_with("an assignment pattern as the target of an assignment "),
+            "{write}: {}",
+            diagnostic.message
+        );
+        let loc = diagnostic.loc.unwrap();
+        assert_eq!(
+            &text[loc.start as usize..loc.end as usize],
+            target,
+            "{write}"
+        );
+        for misread in ["concatenation", "packed", "call", "task", "undeclared"] {
+            assert!(
+                !found.render().contains(misread),
+                "{write}: {}",
+                found.render()
+            );
+        }
+    }
+    // A pattern in the index of a target is read for its value.
+    let found = systemverilog(
+        "module top;\n  typedef logic [1:0] pair_t;\n  logic a, b;\n  logic [3:0] m;\n  \
+         initial {m[pair_t'{a, b}], a} = 1;\nendmodule\n",
+    );
+    let [diagnostic] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render())
+    };
+    assert!(
+        diagnostic.message.starts_with("an assignment pattern ("),
+        "{}",
+        diagnostic.message
+    );
+    // The statements of a function a process calls are lowered as those of
+    // the process are, and the two targets of one body are two reports.
+    let text = "module top;\n  typedef int a_t[2];\n  int v;\n  function automatic int f(input int n);\n    \
+                int a, b;\n    int c[2];\n    c[0] = n;\n    c[1] = n + 1;\n    a_t'{a, b} = c;\n    \
+                '{b, a} = c;\n    return 10*a+b;\n  endfunction\n  initial v = f(v);\nendmodule\n";
+    let found = systemverilog(text);
+    let reported: Vec<&str> = found
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
+            let loc = diagnostic.loc.unwrap();
+            &text[loc.start as usize..loc.end as usize]
+        })
+        .collect();
+    assert_eq!(reported, ["a_t'{a, b}", "'{b, a}"], "{}", found.render());
+}
+
+/// A constant function deconstructs a value through a pattern target in
+/// the typing layer (IEEE 1800-2017 §10.9, §13.4.3), so a parameter takes
+/// the value the function returns: 34 for the targets in the order of the
+/// elements and 43 for them reversed, with the type written or without.
+#[test]
+fn a_constant_function_writes_through_a_pattern_target() {
+    for (write, expected) in [
+        ("a_t'{a, b} = c;", 34),
+        ("'{a, b} = c;", 34),
+        ("a_t'{b, a} = c;", 43),
+        ("'{b, a} = c;", 43),
+        ("a_t'{a, b} = '{3, 4};", 34),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  typedef int a_t[2];\n  function automatic int f();\n    int a, b;\n    \
+             int c[2] = '{{3, 4}};\n    {write}\n    return 10*a+b;\n  endfunction\n  \
+             localparam int P = f();\nendmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{write}: {}", found.render());
+        assert_eq!(
+            parameter_value(&found, "top.P"),
+            int_const(expected),
+            "{write}"
+        );
+    }
+    // What §10.9 refuses is an error of the design at the member.
+    let text =
+        "module top;\n  typedef int a_t[2];\n  function automatic int f();\n    int a;\n    \
+                byte b;\n    int c[2] = '{3, 4};\n    if (0) a_t'{a, b} = c;\n    return a;\n  \
+                endfunction\n  localparam int P = f();\nendmodule\n";
+    let found = systemverilog(text);
+    let reported = problems(&found, Severity::Error);
+    let [diagnostic] = reported.as_slice() else {
+        panic!("{}", found.render())
+    };
+    assert!(
+        diagnostic.starts_with("top.sv:7:20: `b` has 8 bits"),
+        "{diagnostic}"
+    );
 }
 
 /// A `matches` expression (IEEE 1800-2017 §11.4.13), an assignment pattern

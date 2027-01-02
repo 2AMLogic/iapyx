@@ -98,6 +98,7 @@ impl<'s> Parser<'s> {
                 | PLUS2
                 | DASH2
         ) || self.kind().is_verification_end()
+            || self.at_pattern_type()
     }
 
     /// Whether the keyword starts a primary of IEEE 1800 (§A.8.1):
@@ -1330,6 +1331,9 @@ impl<'s> Parser<'s> {
             self.pos = self.index_after_attributes();
         }
         let start = match self.kind() {
+            // `int'{a, b} = c;` and `type(c)'{a, b} = c;` are statements,
+            // whose target is an assignment pattern of that type (A.8.5).
+            _ if self.at_pattern_type() => None,
             KW_input | KW_output | KW_inout | KW_ref if allow_ports => Some(Port),
             KW_const if allow_ports && self.nth(1) == KW_ref => Some(Port),
             KW_parameter | KW_localparam => Some(Parameter),
@@ -1835,7 +1839,9 @@ impl<'s> Parser<'s> {
         match self.kind() {
             KW_var => true,
             IDENT | ESCAPED_IDENT | SYSTEM_IDENT => self.sv_at_declaration(),
-            _ => self.sv_at_data_type(),
+            // `int'{a, b} = c` and `type(c)'{a, b} = c` assign to a
+            // pattern, including after a comma (A.6.8, A.8.5).
+            _ => self.sv_at_data_type() && !self.at_pattern_type(),
         }
     }
 
@@ -1909,7 +1915,9 @@ impl<'s> Parser<'s> {
                 self.for_variable_declarations(ERROR);
                 break;
             }
-            if clause == ForClause::Step && !self.at_any(&[PLUS2, DASH2, LBRACE]) {
+            // A braced list and a pattern without a type are targets alone.
+            // A pattern after its type can be the receiver of a method too.
+            if clause == ForClause::Step && !self.at_any(&[PLUS2, DASH2, LBRACE, APOSTROPHE]) {
                 self.for_step_or_call();
             } else {
                 self.for_header_assignment(clause, Self::lvalue);
@@ -1921,14 +1929,15 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// A name can start either a call or an assignment. Read the path
-    /// once, then use the following operator or delimiter to distinguish them.
+    /// A name or a typed assignment pattern can start either a call or an
+    /// assignment. Read the primary once, then use the following operator or
+    /// delimiter to distinguish them.
     fn for_step_or_call(&mut self) {
         self.flush_trivia();
         let start = self.events.len();
         let target = self.range();
         let system = self.at(SYSTEM_IDENT) && !self.at_unit_scope() && self.text() != "$root";
-        if self.at_unit_scope() {
+        if self.at_unit_scope() && !self.at_pattern_type() {
             self.path_from(PathStart::UnitScope, true);
         } else {
             self.primary_with_suffixes(start);
@@ -1949,10 +1958,20 @@ impl<'s> Parser<'s> {
             }
             return;
         }
+        // A pattern is the whole target: a member or a select of one names
+        // no variable (A.8.5).
+        let base = self.events[start..]
+            .iter()
+            .find(|event| !matches!(event, Event::Start(MEMBER_EXPR | SELECT_EXPR)));
+        let suffixed_pattern = matches!(root, Some(Event::Start(MEMBER_EXPR | SELECT_EXPR)))
+            && matches!(base, Some(Event::Start(TYPED_ASSIGN_PATTERN)));
         if system
+            || suffixed_pattern
             || !matches!(
                 root,
-                Some(Event::Start(PATH_EXPR | MEMBER_EXPR | SELECT_EXPR | CALL))
+                Some(Event::Start(
+                    PATH_EXPR | MEMBER_EXPR | SELECT_EXPR | CALL | TYPED_ASSIGN_PATTERN
+                ))
             )
         {
             self.error_at(target, "expected a variable in the for step assignment");
@@ -2140,7 +2159,34 @@ impl<'s> Parser<'s> {
         self.tokens[end].kind == APOSTROPHE && self.tokens[self.after(end)].kind == LBRACE
     }
 
+    /// Whether an assignment pattern opens here as the target of an
+    /// assignment: `'{` alone, or after the type that
+    /// `assignment_pattern_expression_type` admits (IEEE 1800-2017
+    /// A.6.7.1, A.8.5). IEEE 1364-2005 has no such target.
+    pub(super) fn at_pattern_lvalue(&self) -> bool {
+        self.is_sv() && (self.at_pattern_type() || self.at(APOSTROPHE) && self.nth(1) == LBRACE)
+    }
+
+    /// The assignment pattern of a left-hand side, with its type when one
+    /// is written. The pattern is the whole target: a member or a select
+    /// after it is no `variable_lvalue` (A.8.5), so none is read here.
+    pub(super) fn pattern_lvalue(&mut self) {
+        if self.at(APOSTROPHE) {
+            self.assign_pattern(false);
+        } else {
+            self.typed_pattern();
+        }
+    }
+
     fn typed_assign_pattern(&mut self) {
+        if let Some(mark) = self.typed_pattern() {
+            self.primary_suffixes(mark);
+        }
+    }
+
+    /// A type and the assignment pattern it is written before. Returns
+    /// where the node starts when the pattern closed on its `}`.
+    fn typed_pattern(&mut self) -> Option<usize> {
         let mark = self.start(TYPED_ASSIGN_PATTERN);
         if self.kind().is_integer_atom_type() {
             let ty = self.start(DATA_TYPE);
@@ -2151,9 +2197,7 @@ impl<'s> Parser<'s> {
         }
         let closed = self.assign_pattern(false);
         self.complete(mark);
-        if closed {
-            self.primary_suffixes(mark);
-        }
+        closed.then_some(mark)
     }
 
     /// `'{ element {, element} }`, an assignment pattern (§A.8.1, §5.10):

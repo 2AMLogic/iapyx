@@ -214,6 +214,9 @@ pub(crate) struct Evaluated {
     pub is_type: bool,
     /// Whether the value was obtained by a final packed bit select.
     pub bit_selected: bool,
+    /// Whether a path names a method, as `q.size` does, or a part of what
+    /// one gives: a value that no variable holds, so nothing writes it.
+    pub method_result: bool,
     /// How the state of the type reads where the expression stands as an
     /// operand.
     pub state: OperandState,
@@ -226,6 +229,7 @@ impl Evaluated {
             value,
             is_type: false,
             bit_selected: false,
+            method_result: false,
             state: OperandState::Typed,
         }
     }
@@ -294,9 +298,10 @@ impl Evaluated {
         if target.incompatible_assignment_from(&self.ty) {
             return true;
         }
-        want && self.value.as_ref().is_some_and(|value| {
-            (target.is_aggregate() || value.is_aggregate()) && !value.fits(target)
-        })
+        want && self
+            .value
+            .as_ref()
+            .is_some_and(|value| value.misfits_aggregate(target))
     }
 
     pub(crate) fn error() -> Self {
@@ -904,27 +909,29 @@ impl<'a> Evaluator<'a> {
     /// [`DataType::Error`] when it reports a diagnostic, but for a legal cast
     /// whose value iapyx does not give: the cast writes its type.
     pub fn type_of(&mut self, expr: &SyntaxNode) -> DataType {
-        self.type_with_array_target(expr, None)
+        self.type_with_array_target(expr, None).ty
     }
 
     /// A hierarchical target has yet to resolve. Check the operands now
     /// and leave its empty braces to the assignment check after resolution.
     pub(crate) fn type_before_target(&mut self, expr: &SyntaxNode) -> DataType {
         self.type_with_array_target(expr, Some(ArrayTarget::Pending))
+            .ty
     }
 
-    fn type_with_array_target(
+    /// Keep the expression's other properties for checks on assignment targets.
+    pub(super) fn type_with_array_target(
         &mut self,
         expr: &SyntaxNode,
         array: Option<ArrayTarget<'_>>,
-    ) -> DataType {
+    ) -> Evaluated {
         let met = self.diags.undetermined_met();
-        let ty = self.query(|this| this.eval_in(expr, SELF, false, array).ty);
+        let typed = self.query(|this| this.eval_in(expr, SELF, false, array));
         if self.diags.undetermined_met() != met {
             self.check_parameter_reads(expr, None, false);
-            return DataType::Error;
+            return Self::poison();
         }
-        ty
+        typed
     }
 
     /// Whether a walk of this evaluator stopped at the depth limit.
@@ -1113,17 +1120,36 @@ impl<'a> Evaluator<'a> {
     /// the target declares for them, and a `new` with a size at its top
     /// has its size and its value in parentheses typed.
     pub fn check_assignment(&mut self, expr: &SyntaxNode, target: &DataType) {
-        self.query(|this| this.type_assignment(expr, target));
+        self.checked_assignment_source(expr, target, false);
     }
 
-    fn type_assignment(&mut self, expr: &SyntaxNode, target: &DataType) {
-        if self.pattern_or_new(expr, Some(target), false).is_some() {
-            return;
+    /// Read the source in its assignment context, before the final conversion.
+    /// A pattern target needs the complete value to check its size (§10.9),
+    /// even when a queue bound or a stream width is known only at the write.
+    pub(super) fn checked_assignment_source(
+        &mut self,
+        expr: &SyntaxNode,
+        target: &DataType,
+        want: bool,
+    ) -> Evaluated {
+        let met = self.diags.undetermined_met();
+        let source = self.query(|this| {
+            if let Some(result) = this.pattern_or_new(expr, Some(target), want) {
+                return result;
+            }
+            let result =
+                this.assignment_source(expr, Some(target), want, PatternOrigin::Expression);
+            if result.incompatible_assignment(target, want) {
+                this.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
+                return Self::poison();
+            }
+            result
+        });
+        if want && self.diags.undetermined_met() != met {
+            self.check_parameter_reads(expr, Some(target), true);
+            return Self::poison();
         }
-        let result = self.assignment_source(expr, Some(target), false, PatternOrigin::Expression);
-        if result.incompatible_assignment(target, false) {
-            self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
-        }
+        source
     }
 
     /// Report an incompatible assignment at its right-hand side.
