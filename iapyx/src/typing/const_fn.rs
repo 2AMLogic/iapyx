@@ -9,6 +9,7 @@
 //! of a budget, so a loop that never ends is reported, not waited for.
 
 mod case_matches;
+mod concat_target;
 mod formals;
 mod validate;
 
@@ -1091,6 +1092,50 @@ impl<'a> Evaluator<'a> {
         true
     }
 
+    /// The type of a concatenation that is assigned, in a statement that is
+    /// typed and not run: each operand names a variable the function may
+    /// assign, of an integral type, and the whole is one unsigned vector of
+    /// their widths. `None` when an operand was reported, or is a stream,
+    /// which is not read yet.
+    fn concat_target(&mut self, concat: &ast::Concat) -> Option<DataType> {
+        let operands = match concat_target::concat_target_operands(concat) {
+            Ok(operands) => operands,
+            Err(concat_target::Refused::Error(range, message)) => {
+                self.diags.error(range, message);
+                return None;
+            }
+            // A stream among the operands is reported where the statement
+            // runs, as a stream that is the whole target is.
+            Err(concat_target::Refused::Unsupported(..)) => return None,
+        };
+        let mut total = 0u64;
+        for operand in &operands {
+            if !self.check_writable(operand) {
+                return None;
+            }
+            let ty = self.type_of(operand.syntax());
+            if ty == DataType::Error {
+                return None;
+            }
+            let Some(width) = ty.bit_width().filter(|_| ty.is_integral()) else {
+                self.diags.error(
+                    operand.syntax().text_range(),
+                    concat_target::not_integral(operand.syntax().text(), &ty),
+                );
+                return None;
+            };
+            total += u64::from(width);
+        }
+        match u32::try_from(total) {
+            Ok(total) if total <= MAX_WIDTH => Some(concat_target::concat_target_type(total)),
+            _ => {
+                self.diags
+                    .error(concat.syntax().text_range(), concat_target::too_wide(total));
+                None
+            }
+        }
+    }
+
     /// Check a write and its operator in a function body without running it.
     fn check_update(&mut self, node: &SyntaxNode) {
         use SyntaxKind::*;
@@ -1103,7 +1148,15 @@ impl<'a> Evaluator<'a> {
         if ast::PathExpr::cast(target.clone()).is_some_and(|path| !self.check_writable(&path)) {
             return;
         }
-        let ty = self.type_of(&target);
+        // A concatenation is one unsigned vector of the variables it names
+        // (IEEE 1364-2005 §9.2; IEEE 1800-2017 §10.4.1, §11.4.12).
+        let ty = match ast::Concat::cast(target.clone()) {
+            Some(concat) => match self.concat_target(&concat) {
+                Some(ty) => ty,
+                None => return,
+            },
+            None => self.type_of(&target),
+        };
         if ty == DataType::Error {
             return;
         }
@@ -4392,9 +4445,30 @@ impl Frame<'_> {
             );
         };
         let Some(path) = ast::PathExpr::cast(expression.clone()) else {
+            // A concatenation is assigned by `assign_concat`, which the
+            // callers reach before this. A stream takes the right-hand side
+            // apart by its own rules (IEEE 1800-2017 §11.4.14.3).
+            if expression.kind() == SyntaxKind::STREAM_CONCAT {
+                evaluator
+                    .diags
+                    .unsupported(expression.text_range(), concat_target::STREAM_TARGET);
+                return Err(());
+            }
+            // A replication repeats values and names no variable (Annex
+            // A.8.5).
+            if expression.kind() == SyntaxKind::REPLICATION {
+                return report(
+                    evaluator,
+                    expression.text_range(),
+                    concat_target::NO_VARIABLE,
+                );
+            }
+            // What is left is a member or a select of the value of an
+            // expression, which the step of a `for` can write.
             evaluator.diags.unsupported(
                 expression.text_range(),
-                "an assignment to a concatenation in a constant function",
+                "an assignment to a member or a select of the value of an expression in a \
+                 constant function",
             );
             return Err(());
         };
@@ -4464,12 +4538,21 @@ impl Frame<'_> {
                 "a timing control on an assignment in a constant function",
             );
         }
-        let (name, steps) = self.target(evaluator, &lvalue)?;
         let operator = assignment
             .syntax()
             .children_with_tokens()
             .filter_map(|element| element.into_token())
             .find_map(|token| token.kind().compound_assignment_operator());
+        // A concatenation gives the value out among its operands (IEEE
+        // 1364-2005 §9.2; IEEE 1800-2017 §10.4.1, §11.4.12).
+        if let Some(concat) = lvalue.expr().and_then(ast::Concat::cast) {
+            let update = match operator {
+                Some(operator) => concat_target::Update::Operator(operator, &value),
+                None => concat_target::Update::Plain(&value),
+            };
+            return self.assign_concat(evaluator, &concat, update);
+        }
+        let (name, steps) = self.target(evaluator, &lvalue)?;
         let (ty, mut path) = self.read(evaluator, |inner| {
             self.selection_path(inner, &name, &steps, operator.is_none())
         })?;
@@ -6047,6 +6130,9 @@ impl Frame<'_> {
         kind: SyntaxKind,
         range: TextRange,
     ) -> Ran {
+        if let Some(concat) = lvalue.expr().and_then(ast::Concat::cast) {
+            return self.assign_concat(evaluator, &concat, concat_target::Update::Step(kind));
+        }
         let (name, steps) = self.target(evaluator, lvalue)?;
         let (ty, path) = self.read(evaluator, |inner| {
             self.selection_path(inner, &name, &steps, false)

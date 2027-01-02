@@ -445,6 +445,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 **Rules**
 
 - Constant functions: arguments, local variables, assignments, a whole array, an element of a fixed-size array at the index the declared range names, with a select inside the element, by a compound assignment or `++`, `if`, `case`, the loops, the function's name, calls of other constant functions, an element of an array read, and what such a function may not contain;
+- a concatenation on the left-hand side of an assignment (§9.2; Annex A.8.5): its operands, each a variable of the function, the function's name, a bit select or a part select of one, or a concatenation of these, are one unsigned vector as wide as the sum of their widths, the right-hand side is read in that width, extended by its own sign or truncated, as that of any assignment is (§5.4.1, §5.5.1), the first operand takes the most significant bits and the last the least, and a clause of a `for` assigns one as a statement does;
+- the operands of such a concatenation are resolved before the right-hand side is read and written in source order after it, so the right-hand side reads what the operands held, and where two operands name the same bits the one written later holds them, which the standard leaves open and the references give two values for;
+- an operand that names no variable, a literal, a parenthesized name, an operator, a call or a replication, is an error at the operand wherever the statement stands, as a name the function may not assign is, and an operand of a type that is not integral is an error where the statement runs and where its function is typed without being run;
 - an index of a path in a statement the call does not run is checked for the names in it, and needs a constant value where the statement runs;
 - the name of a supported constant system function written in another case is reported in an index whether or not the statement runs, and a runtime system function in one is accepted where the statement does not run;
 - an index outside the declared range, or one with an `x` or a `z`, gives no element a value;
@@ -455,6 +458,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 **Implemented by**
 
 - `call_function`
+- `assign_concat`
+- `concat_target_operands`
 
 **Tests**
 
@@ -467,6 +472,13 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::a_constant_function_reads_an_element_of_an_array`
 - `tests/typing_sv.rs::a_constant_function_assigns_an_element_of_an_array`
 - `tests/typing_differential.rs::array_element_assignments_match_both_references`
+- `tests/typing.rs::a_constant_function_assigns_a_concatenation`
+- `tests/typing.rs::a_concatenation_target_writes_its_operands_in_source_order`
+- `tests/typing.rs::a_concatenation_target_reports_what_it_may_not_name`
+- `tests/elaboration.rs::a_constant_function_that_assigns_a_concatenation_gives_elaboration_its_value`
+- `tests/typing_differential.rs::concatenation_targets_match_both_references`
+- `tests/typing_differential.rs::overlapping_concatenation_targets_differ_between_the_references`
+- `tests/typing_differential.rs::the_references_part_from_the_grammar_of_a_concatenation_target`
 - `tests/typing_sv.rs::an_index_in_an_untaken_branch_is_checked_for_names_alone`
 - `tests/typing_sv.rs::an_unknown_name_in_an_index_is_reported_whatever_ends_the_path`
 - `tests/typing_sv.rs::an_index_of_a_statement_a_constant_call_runs_needs_a_constant_value`
@@ -1810,7 +1822,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 **What is not done**
 
 - A `dynamically sized bit-stream operand` in a stream that stands anywhere else, an operand with a range after it among them, which is reported at the operand.
-- A `stream as the target of an assignment` in a constant function (§11.4.14.3), which would take the stream apart into its operands, one with a range after it among them.
+- A `stream as the target of an assignment` in a constant function (§11.4.14.3), which would take the stream apart into its operands, one with a range after it among them. It is reported where it stands, alone and as an operand of a concatenation that is assigned.
 - `a $ in a range that holds a call`, after an operand that holds one too or where the call changes the length the queue is counted from.
 
 **Implemented by**
@@ -1839,6 +1851,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/sdf_annotate.rs::an_increment_starts_from_the_converted_value_at_each_corner`
 - `tests/typing_sv.rs::a_stream_is_left_justified_in_a_wider_assignment_target`
 - `tests/typing_sv.rs::streaming_operands_that_are_not_read_are_reported_at_the_operand`
+- `tests/typing_sv.rs::a_stream_as_the_target_of_an_assignment_is_reported_where_it_stands`
 - `tests/typing_differential.rs::streams_of_unpacked_operands_match_verilator`
 - `tests/typing_differential.rs::streams_of_dynamically_sized_operands_match_verilator`
 - `tests/typing_sv.rs::a_with_range_gives_a_stream_the_elements_it_names`
@@ -1961,6 +1974,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 - Constant functions support ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, and `return`.
 - In a default argument, an earlier formal hides a declaration of the same name in the enclosing scope (§13.5.3, §23.9, §6.5). A constant call can use the formal's type in `$bits(P)`. Reading the formal's value in the default produces a diagnostic at the name (§13.4.3, §11.2.1), in a call that supplies the argument and in the operand of `&&`, `||` or `->` that is not read as well. A call in a function body that is typed but not run checks its defaults as a direct call does.
+- a concatenation that is assigned (§10.4.1, §11.4.12; Annex A.8.5) gives each operand its bits as an assignment to the operand alone converts them: a two-state operand takes `0` for an `x` or a `z`, a signed one its bits, and an enum the bits of its base type without a cast, as an enum in an expression is of that type (§6.19.4); an operand is a variable, an element of a fixed-size array, of a dynamic array, of a queue or of an associative array, a member of a struct or of a tagged union, a byte of a string, or a select of one of these, and an index that names no element takes nothing while the bits that were its own are dropped;
+- such a concatenation is the left operand of an assignment operator and of `++` and `--`, written before it or after it (§11.4.1, §11.4.2; Annex A.6.2): it is read as one unsigned vector of its operands before the right-hand side is, the operator is applied in its width, and the result is given out as an assignment gives it;
+- the right-hand side of such an assignment is one for a vector of the width of the concatenation: a real is rounded, an assignment pattern is one for that vector, and a string variable or an unpacked value is an error at the right-hand side; an operand that is a real, a string, an unpacked array or struct or a slice of a queue is an error at the operand, and so is a `const` variable;
 - an assignment to a member of a local struct, to a member of a struct that is an element of an array, to a member of a packed struct as a part select of its bits, to a member nested in either, with a select inside the member, by a compound assignment or `++`, and with a whole struct assigned before or after;
 - an index before the member that names no element gives no member a value, and the right-hand side is still read in the member's type;
 - a `foreach`: each loop variable takes, in nested loops, the indices of one dimension of an array the function names, from the left bound of its range to its right bound, over a fixed-size unpacked array of one or more dimensions, over an argument, over a constant of the scope, over a member of a struct or an element of an array a path names, and over the packed dimensions of an integral value, an integer atom type having the implicit range of its width and an enum the range of its base;
@@ -2013,6 +2029,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `value_method_statement`
 - `name_alone`
 - `value_alone`
+- `assign_concat`
+- `concat_value`
 
 **Tests**
 
@@ -2033,6 +2051,11 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::struct_member_writes_check_assignment_compatibility`
 - `tests/typing_sv.rs::constant_array_writes_diagnose_values_above_the_allocation_limit`
 - `tests/typing_differential.rs::struct_member_assignments_match_both_references`
+- `tests/typing_sv.rs::a_concatenation_target_gives_each_operand_the_bits_of_its_type`
+- `tests/typing_sv.rs::a_concatenation_target_takes_an_operator_and_a_step`
+- `tests/typing_sv.rs::a_concatenation_target_reports_an_operand_or_a_source_it_cannot_take`
+- `tests/typing_sv.rs::a_concatenation_target_is_typed_in_a_function_that_does_not_run`
+- `tests/typing_differential.rs::concatenation_targets_under_an_operator_match_verilator`
 - `tests/typing_sv.rs::a_constant_function_iterates_with_foreach`
 - `tests/typing_differential.rs::foreach_loops_match_both_references`
 - `tests/typing_differential.rs::foreach_loops_of_several_dimensions_match_verilator`
@@ -3149,6 +3172,93 @@ The differential cases use SystemVerilog syntax.
 `tests/typing.rs::a_constant_function_local_keeps_its_unpacked_range`
 checks that a write to a local declared as `integer L[0:2]` produces the
 same value in Verilog-2005 and SystemVerilog.
+
+### A concatenation as the target of an assignment in a constant function
+
+IEEE 1364-2005 Annex A.8.5 and IEEE 1800-2017 Annex A.8.5 give a
+`variable_lvalue` as a variable with its selects or as a concatenation of
+`variable_lvalue`s in braces, and §9.2 of the first and §10.4.1 of the
+second assign one with `=`. The concatenation is one unsigned vector
+(§5.1.14; §11.4.12), so the right-hand side is read in the sum of the
+widths of the operands, as that of any assignment is read in the width of
+its target (§5.4.1; §11.6.1), and the first operand takes the most
+significant bits. `{c, s} = a + b` keeps the carry of two four-bit operands
+in `c` for that reason. The text of the two standards was not at hand when
+this was written: the clauses are cited as the grammar annex and this
+crate's other rows cite them.
+
+Before this was read, `{r, q} = a;` in a constant function was reported as
+`an assignment to a concatenation in a constant function is not supported
+yet`, in Verilog-2005 as in IEEE 1800, and no row listed it.
+
+Measured on 2027-01-02 with Icarus Verilog 13.0 (`iverilog -g2012`, `vvp
+-n`), which is the pin, and with the Verilator 5.050 on the host
+(`verilator --binary -Wno-fatal`), which is older than the pinned 5.054;
+the check of the pinned pair runs the differential tests named here. Each
+form is a statement of a constant function a `localparam` calls:
+
+| Form | Icarus Verilog 13.0 | Verilator 5.050 | iapyx |
+|---|---|---|---|
+| `{r, q} = a`, a narrower or a wider right-hand side, a signed one, `{c, s} = a + b`, `{v[5:2], {n, b}} = ...`, the name of the function as an operand, `x` and `z` bits, `{hi, lo} = {lo, hi}` | the value | the same value | the same value |
+| an element of an array, a member of a packed struct, an enum, `byte` and `shortint`, `int` and `integer` as operands | the value | the same value | the same value |
+| `{v, v} = 8'h5c`, then `v` | `5`: the first operand is written last | `12`: the last operand is written last | `12` |
+| `{v[5:2], v[3:0]} = 8'b1111_0000` with `v` zero before | `60` | `48` | `48` |
+| `{m[5], a} = 8'h9c` with `m` of two elements holding `1` and `2` | `m` as it was and `a` is `c`, with `ignoring out of bounds l-value array access` | `m[1]` is `9` | `m` as it was |
+| `{a, b} += 1`, `-=`, `<<=`, `>>=`, `^=`, `*=`, `++{a, b}`, `--{a, b}` | `sorry: Assignment operators inside a constant function are not currently supported if the LHS is a concatenation` | the value | the same value |
+| `{a, b}++` | the same `sorry` | a syntax error | the value |
+| `{a, b} = '{1, 0, 1, 0, 1, 0, 1, 1}`, `{a, b} = '{default: 1}` | a syntax error, or `sorry: I do not know how to elaborate assignment patterns using old method` | `8'hab`, `8'hff` | the same values |
+| `{a, 2'b00} = 8'h12` | `Constant values not allowed in l-value expressions` | `Expecting expression to be constant, but can't determine constant` for the call | an error at `2'b00` |
+| `{(a), b} = 8'h12` | read | read | an error at `(a)` |
+| `{a, x} = 8'h12` with `real x` | `concatenation operand can not be real` | `Expected integral input to CONCAT` | an error at `x` |
+| `{a, P} = 8'h12` with a parameter `P`, `{a, c}` with a `const` variable `c` | refused | refused | an error at the operand |
+| an element of a queue or a byte of a string as an operand | an internal fault, or another value | `can't determine constant` | the value |
+
+Where the pair differs, or differs from this crate:
+
+- **Two operands that name the same bits.** The standards give one
+  assignment and say nothing of an order among its operands. This crate
+  writes them in source order, as it reads the operands of an expression,
+  which is the order Verilator writes them in; Icarus Verilog writes from
+  the right. `overlapping_concatenation_targets_differ_between_the_references`
+  holds the three readings.
+- **An operand whose index names no element.** A write through an invalid
+  index does nothing (IEEE 1800-2017 §7.4.6), so the operand takes nothing
+  and the bits that were its own are dropped, here and in Icarus Verilog.
+  Verilator writes them into another element of the array, where it
+  ignores the same index in an assignment to the element alone. The same
+  test holds the three readings.
+- **A parenthesized name among the operands.** Annex A.8.5 gives a
+  `variable_lvalue` no parentheses. `(a) = 1;` is a syntax error in both
+  references and `a parenthesized expression is not a left-hand side` in
+  this crate's parser, so parentheses around an operand are an error here
+  too. Both references read `{(a), b} = 8'h12;`.
+- **A postfix `++` or `--`.** Annex A.6.2 gives `variable_lvalue
+  inc_or_dec_operator`, and a concatenation is a `variable_lvalue`, so
+  this crate reads `{a, b}++` as it reads `++{a, b}`. Neither reference
+  reads the postfix form of a concatenation.
+  `the_references_part_from_the_grammar_of_a_concatenation_target` holds
+  this and the item before it.
+- **An enum among the operands.** Both references give the enum its bits
+  without a cast, where both refuse `e = 2'b01` for want of one (§6.19.3).
+  The operand of a concatenation is an expression, in which an enum is of
+  its base type (§6.19.4), so this crate gives it the bits too.
+
+Two readings are this crate's own, for want of a reference that
+evaluates the form where a constant is needed:
+
+- the operands are resolved, each index read, before the right-hand side
+  is, as the left-hand side of any assignment is here, and an index
+  computed from `$` is fitted to the queue a pop on the right-hand side
+  leaves (§7.10.1, §7.10.2);
+- an index that is the size of a queue appends the element (§7.10.1), an
+  element of a dynamic array or a key of an associative array is written
+  as an assignment to it alone writes it, and so is a byte of a string.
+
+An assignment pattern on the right-hand side is one for a vector of the
+width of the concatenation (§10.9), as Verilator reads it.
+
+A streaming concatenation on the left-hand side (§11.4.14.3) is not read,
+alone or as an operand of a concatenation; the §11.4.14 row lists it.
 
 ### An assignment to a member of a struct in a constant function
 

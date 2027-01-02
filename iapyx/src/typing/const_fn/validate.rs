@@ -8,6 +8,7 @@ use iapyx_syntax::{SyntaxElement, SyntaxKind::*, SyntaxNode};
 
 use crate::body_rules::{self, Body, Refusal, Refusals, Rule, Timing};
 use crate::typing::const_fn::case_matches::predicate_terms;
+use crate::typing::const_fn::concat_target::{concat_target_operands, Refused};
 use crate::typing::data_type::DataType;
 use crate::typing::declaration::{declares_enum, enum_member_names, name_range};
 use crate::typing::diagnostics::Diagnostics;
@@ -933,6 +934,29 @@ fn walk_on(
                 if let Some(path) = node.child_node(PATH_EXPR) {
                     let checked = check_path(&path, Access::Write, &locals, scope, at_site);
                     errors.record(checked);
+                } else if let Some(concat) = node.child_node(CONCAT).and_then(ast::Concat::cast) {
+                    // Each variable a concatenation names is assigned, and
+                    // an operand that names none is an error wherever the
+                    // statement stands (IEEE 1364-2005 Annex A.8.5). A
+                    // stream among them is reported where it would run.
+                    match concat_target_operands(&concat) {
+                        Ok(operands) => {
+                            for path in operands {
+                                let checked = check_path(
+                                    path.syntax(),
+                                    Access::Write,
+                                    &locals,
+                                    scope,
+                                    at_site,
+                                );
+                                errors.record(checked);
+                            }
+                        }
+                        Err(Refused::Error(range, message)) => {
+                            errors.record(Err(BodyError::Invalid(range, message.into())));
+                        }
+                        Err(Refused::Unsupported(..)) => {}
+                    }
                 }
             }
             _ => {}

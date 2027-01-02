@@ -37839,3 +37839,393 @@ fn a_projected_reduction_counts_against_the_step_limit() {
         assert_eq!(diagnostics.errors().len(), errors, "{diagnostics:?}");
     }
 }
+
+// ---- a concatenation as the target of an assignment (IEEE 1800-2017 §10.4.1, §11.4.12) ----
+
+/// The value a constant function of no arguments returns, with what the
+/// module and the call report. `declarations` stand before the function.
+fn concat_target_call(
+    declarations: &str,
+    result: &str,
+    body: &str,
+) -> (Option<Value>, Diagnostics) {
+    let source = format!(
+        "module m; {declarations} function automatic {result} f(); {body} endfunction endmodule"
+    );
+    let (scope, mut diagnostics) = module_reporting_sv(&source);
+    let value = eval_sv_diags(&scope, "f()", &mut diagnostics);
+    (value, diagnostics)
+}
+
+/// The types the concatenation tests declare their operands with.
+const CONCAT_TARGET_TYPES: &str =
+    "typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t; \
+     typedef struct { logic [3:0] x; int y; } rec_t; \
+     typedef enum logic [1:0] { A, B, C } e_t; \
+     typedef union tagged { int Word; shortint Half; } tu_t;";
+
+/// Each operand of a concatenation that is assigned takes its bits as an
+/// assignment to it alone would (IEEE 1800-2017 §10.4.1, §11.4.12; Annex
+/// A.8.5): a two-state operand takes `0` for an `x` or a `z`, a signed one
+/// its bits, and an enum the bits of its base type, which an enum is cast
+/// to where it stands in an expression (§6.19.4). An operand is a variable,
+/// an element of an array, a member of a struct or of a tagged union, a
+/// byte of a string, or a select of one of these. Icarus Verilog 13.0 and
+/// Verilator give the values of the forms they read
+/// (`concatenation_targets_match_both_references`).
+#[test]
+fn a_concatenation_target_gives_each_operand_the_bits_of_its_type() {
+    for (result, body, expected) in [
+        // `a` is two-state and takes `0100`; `b` keeps each unknown bit.
+        (
+            "logic [7:0]",
+            "bit [3:0] a; logic [3:0] b; {a, b} = 8'bx1x0_x1x0; return {a, b};",
+            "8'b0100x1x0",
+        ),
+        // The bits of a signed operand are the bits of the value.
+        (
+            "int",
+            "byte signed a; shortint b; {a, b} = 24'hff_8001; return a + b;",
+            "32'hffff8000",
+        ),
+        (
+            "longint",
+            "int a; integer b; {a, b} = 64'h0000_0001_0000_0002; return {a, b};",
+            "64'h0000000100000002",
+        ),
+        // A member of an unpacked struct, two elements of an array and a
+        // member of a packed struct, which is a part select of its bits.
+        (
+            "int",
+            "logic [3:0] m [2]; rec_t r; pair_t p; p = 0; {r.x, m[1], m[0], p.hi} = 16'h1234; \
+             return {r.x, m[1], m[0], p};",
+            "32'h00012340",
+        ),
+        // An enum takes the bits without a cast: `2'b01` is `B`.
+        (
+            "int",
+            "e_t e; logic b; {e, b} = 3'b011; return {e == B, e, b};",
+            "32'h0000000b",
+        ),
+        // An element of a queue, `$` naming its last, and an index that is
+        // the size of the queue, which appends an element (§7.10.1).
+        (
+            "int",
+            "byte q[$] = '{1, 2, 3}; {q[0], q[$]} = 16'h0a0b; return {q[0], q[1], q[2]};",
+            "32'h000a020b",
+        ),
+        (
+            "int",
+            "byte q[$] = '{1, 2, 3}; byte a; {q[3], a} = 16'h0908; \
+             return {4'(q.size()), q[3], a};",
+            "32'h00040908",
+        ),
+        // An element of a dynamic array and an entry of an associative
+        // array, which the write creates (§7.8.6).
+        (
+            "int",
+            "byte d[] = '{1, 2}; int aa[int]; logic [7:0] a; \
+             {d[1], aa[3][7:0], a} = 24'h112233; return {d[1], aa[3][7:0], a};",
+            "32'h00112233",
+        ),
+        // An index that names no element takes nothing (§7.4.6), and the
+        // bits that were its own are dropped: `a` still takes the last four.
+        (
+            "int",
+            "logic [3:0] m [2]; logic [3:0] a; m[0] = 1; m[1] = 2; {m[5], a} = 8'h9c; \
+             return {m[0], m[1], a};",
+            "32'h0000012c",
+        ),
+        // A byte of a string (§6.16).
+        (
+            "int",
+            "string s; logic [7:0] a; s = \"ab\"; {s[0], a} = 16'h4142; \
+             return {s[0], s[1], a};",
+            "32'h00416242",
+        ),
+        // A select of the member a tagged union holds (§7.3.2).
+        (
+            "int",
+            "tu_t t; logic [7:0] a; t = tagged Word 5; {t.Word[15:0], a} = 24'h123456; \
+             return {t.Word[15:0], a};",
+            "32'h00123456",
+        ),
+        // The operands are resolved before the right-hand side is read, and
+        // fitted to the queue a pop there leaves (§7.10.2): `$` names the
+        // last of the two elements left.
+        (
+            "int",
+            "byte q[$] = '{1, 2, 3}; byte a; {q[$], a} = {8'h07, q.pop_back()}; \
+             return {q.size() == 2, q[0], q[1], a};",
+            "32'h01010703",
+        ),
+        // The right-hand side is read as one for a vector of the width of
+        // the concatenation: a real is rounded (§6.12.1), a call is run
+        // once, and an assignment pattern is one for that vector (§10.9).
+        (
+            "int",
+            "logic [3:0] a, b; {a, b} = 18.7; return {a, b};",
+            "32'h00000013",
+        ),
+        (
+            "int",
+            "logic [3:0] a, b; logic [7:0] c; c = 8'h21; {a, b} = c + one(); return {a, b};",
+            "32'h00000022",
+        ),
+        (
+            "int",
+            "logic [3:0] a, b; {a, b} = '{1, 0, 1, 0, 1, 0, 1, 1}; return {a, b};",
+            "32'h000000ab",
+        ),
+    ] {
+        let declarations =
+            format!("{CONCAT_TARGET_TYPES} function automatic int one(); return 1; endfunction");
+        let (value, diagnostics) = concat_target_call(&declarations, result, body);
+        assert!(
+            diagnostics.is_empty(),
+            "{body}: {:?}",
+            diagnostics.messages()
+        );
+        let value = value.unwrap_or_else(|| panic!("{body}: no value"));
+        let printed = if expected.contains("'b") {
+            value.to_string()
+        } else {
+            hex(&value)
+        };
+        assert_eq!(printed, expected, "{body}");
+    }
+}
+
+/// A concatenation is the left operand of an assignment operator and of an
+/// increment or a decrement as any left-hand side is (IEEE 1800-2017
+/// §11.4.1, §11.4.2; Annex A.6.2, A.8.5): it is read as one unsigned vector
+/// of its operands, the operator is applied in its width, and the result is
+/// given out as an assignment gives it. Verilator gives the values of
+/// the operators and of the prefix form
+/// (`concatenation_targets_under_an_operator_match_verilator`); Icarus
+/// Verilog 13.0 reports `Assignment operators inside a constant function
+/// are not currently supported if the LHS is a concatenation`.
+#[test]
+fn a_concatenation_target_takes_an_operator_and_a_step() {
+    for (body, expected) in [
+        // 8'h1f + 1: the carry out of `b` reaches `a`.
+        ("a = 4'h1; b = 4'hf; {a, b} += 1;", 0x20),
+        ("a = 4'h1; b = 4'hf; {a, b} -= 8'h20;", 0xff),
+        ("a = 4'h1; b = 4'hf; {a, b} <<= 2;", 0x7c),
+        ("a = 4'h1; b = 4'hf; {a, b} >>= 1;", 0x0f),
+        ("a = 4'h1; b = 4'hf; {a, b} ^= 8'hff;", 0xe0),
+        ("a = 4'h1; b = 4'hf; {a, b} *= 2;", 0x3e),
+        ("a = 4'h1; b = 4'hf; {a, b}++;", 0x20),
+        ("a = 4'h1; b = 4'h0; {a, b}--;", 0x0f),
+        ("a = 4'h1; b = 4'hf; ++{a, b};", 0x20),
+        ("a = 4'h0; b = 4'h0; --{a, b};", 0xff),
+        // The concatenation is read before the call on the right runs.
+        ("a = 4'h1; b = 4'hf; {a, b} += one();", 0x20),
+        // A step of a `for` is a statement too.
+        (
+            "int n; n = 0; for ({a, b} = 0; {a, b} < 3; {a, b}++) n++; {a, b} = n + 8'h40;",
+            0x43,
+        ),
+    ] {
+        let body = format!("logic [3:0] a, b; {body} return {{a, b}};");
+        let (value, diagnostics) = concat_target_call(
+            "function automatic int one(); return 1; endfunction",
+            "int",
+            &body,
+        );
+        assert!(
+            diagnostics.is_empty(),
+            "{body}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(
+            value.and_then(|value| value.to_i128()),
+            Some(expected),
+            "{body}"
+        );
+    }
+    // An operand with an unknown bit makes the sum unknown, as it makes
+    // any sum (§11.4.2).
+    let (value, diagnostics) = concat_target_call(
+        "",
+        "logic [7:0]",
+        "logic [3:0] a, b; b = 4'h1; {a, b} += 1; return {a, b};",
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+    assert_eq!(
+        value.map(|value| value.to_string()).as_deref(),
+        Some("8'bxxxxxxxx")
+    );
+}
+
+/// An operand of a concatenation that is assigned shall be of an integral
+/// type: a real, a string, an unpacked array or struct and a slice of a
+/// queue have no bits for it to take (IEEE 1800-2017 §11.4.12), and a
+/// `const` variable is not assigned (§6.20.6). The right-hand side is one
+/// for a vector, so a string variable and an unpacked array are not
+/// assignment compatible with it (§6.22.3). Each is one error at the
+/// operand or at the right-hand side.
+#[test]
+fn a_concatenation_target_reports_an_operand_or_a_source_it_cannot_take() {
+    let not_integral = |text: &str, ty: &str| {
+        format!(
+            "an operand of a concatenation that is assigned shall be of an integral type, and \
+             `{text}` has type `{ty}`"
+        )
+    };
+    for (body, expected) in [
+        (
+            "int m[2]; {a, m} = 8'h12;",
+            not_integral("m", "int $ [0:1]"),
+        ),
+        ("string s; {a, s} = 8'h12;", not_integral("s", "string")),
+        ("real x; {a, x} = 8'h12;", not_integral("x", "real")),
+        (
+            "rec_t r; {a, r} = 8'h12;",
+            not_integral("r", "struct { logic [3:0] x, int y }"),
+        ),
+        (
+            "byte q[$] = '{1, 2, 3}; {q[0:1], a} = 24'h0908;",
+            not_integral("q[0:1]", "byte $ [$]"),
+        ),
+        (
+            "const logic [3:0] c = 1; {a, c} = 8'h12;",
+            "cannot assign to const variable `c`".to_owned(),
+        ),
+        (
+            "tu_t t; t = tagged Word 5; {t.Half, a} = 24'h123456;",
+            "the tagged union holds another member".to_owned(),
+        ),
+        (
+            "string s = \"a\"; {a, b} = s;",
+            "`s` is a value of type `string`, and the target has type `logic [7:0]`".to_owned(),
+        ),
+        (
+            "int m[2]; {a, b} = m;",
+            "`m` is a value of type `int $ [0:1]`, and the target has type `logic [7:0]`"
+                .to_owned(),
+        ),
+    ] {
+        let body = format!("logic [3:0] a, b; {body} return a;");
+        let (value, diagnostics) = concat_target_call(CONCAT_TARGET_TYPES, "int", &body);
+        assert_eq!(value, None, "{body}");
+        assert_eq!(diagnostics.messages(), [expected], "{body}");
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{body}");
+    }
+}
+
+/// A streaming concatenation on the left-hand side takes the right-hand
+/// side apart by rules of its own (IEEE 1800-2017 §11.4.14.3), which are
+/// not read yet: it is reported as unsupported where it stands, alone and
+/// as an operand of a concatenation that is assigned.
+#[test]
+fn a_stream_as_the_target_of_an_assignment_is_reported_where_it_stands() {
+    for (body, at) in [
+        ("{>>{a, b}} = 8'h12;", "{>>{a, b}}"),
+        ("{a, {>>{b}}} = 8'h12;", "{>>{b}}"),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); logic [3:0] a, b; {body} return a; \
+             endfunction endmodule"
+        );
+        let (scope, mut diagnostics) = module_reporting_sv(&source);
+        assert_eq!(
+            eval_sv_diags(&scope, "f()", &mut diagnostics),
+            None,
+            "{body}"
+        );
+        assert!(
+            diagnostics.errors().is_empty(),
+            "{:?}",
+            diagnostics.messages()
+        );
+        let [unsupported] = diagnostics.unsupported_constructs() else {
+            panic!("{body}: {:?}", diagnostics.messages());
+        };
+        assert_eq!(
+            unsupported.message,
+            "a streaming concatenation as the target of an assignment in a constant function \
+             is not supported yet"
+        );
+        let start = source.find(at).expect("the stream");
+        assert_eq!(
+            (
+                unsupported.range.start.as_usize(),
+                unsupported.range.end.as_usize()
+            ),
+            (start, start + at.len()),
+            "{body}"
+        );
+    }
+}
+
+/// A function that is typed and not run, one a branch that is not taken or
+/// an operand that is not read calls, has its concatenation targets typed
+/// as its other statements are (IEEE 1800-2017 §13.4.3): an operand that
+/// names no variable, one of a type that is not integral, a `const`
+/// variable and a right-hand side the vector cannot take are each one
+/// error, and a concatenation that breaks no rule reports nothing. A stream
+/// among the operands is reported where the statement runs, as a stream
+/// that is the whole target is.
+#[test]
+fn a_concatenation_target_is_typed_in_a_function_that_does_not_run() {
+    for (body, expected) in [
+        (
+            "real x; {a, x} = 8'h12;",
+            Some(
+                "an operand of a concatenation that is assigned shall be of an integral type, \
+                 and `x` has type `real`",
+            ),
+        ),
+        (
+            "const logic [3:0] c = 1; {a, c} = 8'h12;",
+            Some("cannot assign to const variable `c`"),
+        ),
+        (
+            "{a, 2'b00} = 8'h12;",
+            Some(
+                "what a concatenation assigns shall be a variable, a select of one or a \
+                 concatenation of these",
+            ),
+        ),
+        (
+            "string s; {a, b} = s;",
+            Some("`s` is a value of type `string`, and the target has type `logic [7:0]`"),
+        ),
+        (
+            "string s; {a, b} += s;",
+            Some("`+` needs integral or real operands, not `logic [7:0]` and `string`"),
+        ),
+        ("{a, b} = 8'h12; {a, b} += 1; {a, b}++; --{a, {b}};", None),
+        ("{a, b} = '{default: 1};", None),
+        ("{a, {>>{b}}} = 8'h12;", None),
+        ("{>>{a, b}} = 8'h12;", None),
+    ] {
+        for (outer, result) in [("if (0) return g(); return 1;", 1), ("return 0 && g();", 0)] {
+            let source = format!(
+                "module m; function automatic int g(); logic [3:0] a, b; {body} return a; \
+                 endfunction function automatic int outer(); {outer} endfunction endmodule"
+            );
+            let (scope, mut diagnostics) = module_reporting_sv(&source);
+            let value = eval_sv_diags(&scope, "outer()", &mut diagnostics);
+            match expected {
+                Some(message) => {
+                    assert_eq!(value, None, "{body}");
+                    assert_eq!(diagnostics.messages(), [message], "{body}");
+                }
+                None => {
+                    assert!(
+                        diagnostics.is_empty(),
+                        "{body}: {:?}",
+                        diagnostics.messages()
+                    );
+                    assert_eq!(
+                        value.and_then(|value| value.to_i128()),
+                        Some(result),
+                        "{body}"
+                    );
+                }
+            }
+        }
+    }
+}

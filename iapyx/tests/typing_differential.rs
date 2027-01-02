@@ -10612,3 +10612,311 @@ fn functions_that_return_an_aggregate_match_verilator_at_runtime() {
         &cases,
     );
 }
+
+/// Constant functions that assign a concatenation (IEEE 1364-2005 §9.2,
+/// Annex A.8.5; IEEE 1800-2017 §10.4.1, §11.4.12), in the forms both
+/// references read where a constant is needed: operands that are variables,
+/// bit and part selects, elements of an array, a member of a packed struct,
+/// an enum and the name of the function, a nested concatenation, and
+/// right-hand sides narrower and wider than the concatenation, signed and
+/// unsigned, with an `x` and a `z`. The forms one reference alone reads are
+/// in [`CONCAT_TARGET_OPERATORS`], and those the references give two values
+/// for in `overlapping_concatenation_targets_differ_between_the_references`.
+const CONCAT_TARGETS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "typedef struct packed { logic [3:0] hi; logic [3:0] lo; } ct_pair_t; \
+                   typedef enum logic [1:0] { CT_A, CT_B, CT_C } ct_enum_t;",
+    functions: "function automatic int ct_split(input int a); logic [1:0] r, q; {r, q} = a; return {r, 2'b00, q}; endfunction \
+                function automatic int ct_signed(); logic [3:0] hi, lo; {hi, lo} = 4'sb1010; return {hi, lo}; endfunction \
+                function automatic int ct_unsigned(); logic [3:0] hi, lo; {hi, lo} = 4'b1010; return {hi, lo}; endfunction \
+                function automatic int ct_carry(input logic [3:0] a, b); logic c; logic [3:0] s; {c, s} = a + b; return {c, s}; endfunction \
+                function automatic int ct_nested(); logic [7:0] v; logic [3:0] n; logic b; v = 8'h00; \
+                {v[5:2], {n, b}} = 9'b1_0110_1101; return {v, n, b}; endfunction \
+                function automatic int ct_truncated(); logic [3:0] hi, lo; {hi, lo} = 12'hABC; return {hi, lo}; endfunction \
+                function automatic logic [7:0] ct_result(input int a); logic [3:0] hi; {hi, ct_result} = 12'hABC; \
+                ct_result = ct_result + hi; endfunction \
+                function automatic logic [7:0] ct_unknown(); logic [3:0] hi, lo; {hi, lo} = 8'b1x0z_01xz; return {lo, hi}; endfunction \
+                function automatic int ct_swapped(); logic [3:0] hi, lo; hi = 4'h3; lo = 4'h9; {hi, lo} = {lo, hi}; return {hi, lo}; endfunction \
+                function automatic longint ct_wide(); int a; integer b; {a, b} = 64'h0000_0001_0000_0002; return {a, b}; endfunction \
+                function automatic int ct_signed_operands(); byte signed a; shortint b; {a, b} = 24'hff_8001; return a + b; endfunction \
+                function automatic int ct_elements(); logic [3:0] m [2]; {m[1], m[0]} = 8'h12; return {m[0], m[1]}; endfunction \
+                function automatic int ct_member(); ct_pair_t p; logic [3:0] a; p = 0; {p.hi, a} = 8'h12; return {a, p}; endfunction \
+                function automatic int ct_enum(); ct_enum_t e; logic b; {e, b} = 3'b011; return {e, b}; endfunction \
+                function automatic int ct_step(); logic [3:0] a, b; int n; a = 0; b = 0; \
+                for (n = 0; {a, b} < 3; {a, b} = {a, b} + 1) n++; return n; endfunction \
+                function automatic int ct_outside(); logic [3:0] a; logic [3:0] m [2]; m[0] = 1; m[1] = 2; \
+                {m[5], a} = 8'h9c; return {m[0], m[1], a}; endfunction",
+};
+
+/// The calls of the constant functions of [`CONCAT_TARGETS`].
+fn concat_target_cases() -> Vec<Case> {
+    [
+        "ct_split(13)",
+        "ct_split(6)",
+        "ct_signed()",
+        "ct_unsigned()",
+        "ct_carry(4'd9, 4'd8)",
+        "ct_carry(4'd3, 4'd4)",
+        "ct_nested()",
+        "ct_truncated()",
+        "ct_result(0)",
+        "ct_unknown()",
+        "ct_swapped()",
+        "ct_wide()",
+        "ct_signed_operands()",
+        "ct_elements()",
+        "ct_member()",
+        "ct_enum()",
+        "ct_step()",
+        "ct_outside()",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(id, text)| Case {
+        id,
+        text: text.to_string(),
+    })
+    .collect()
+}
+
+#[test]
+fn concatenation_targets_match_both_references() {
+    let needs_both =
+        "the run compares constant functions that assign a concatenation with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "concat-targets");
+    let cases = concat_target_cases();
+    let source = module(&CONCAT_TARGETS, &cases);
+    // Two cases are compared with Icarus Verilog alone. Verilator gives
+    // `ct_unknown()` the bits this crate and Icarus Verilog give it,
+    // `01xz1x0z`, and prints `0` for `< 0` of them where the comparison is
+    // `x` (IEEE 1800-2017 §11.4.4). And it writes the operand `m[5]` of
+    // `ct_outside()`, whose index names no element, into `m[1]`, where a
+    // write through an invalid index does nothing (§7.4.6):
+    // `overlapping_concatenation_targets_differ_between_the_references`
+    // holds its value.
+    let known: Vec<Case> = concat_target_cases()
+        .into_iter()
+        .filter(|case| !["ct_unknown()", "ct_outside()"].contains(&case.text.as_str()))
+        .collect();
+    assert_eq!(known.len() + 2, cases.len());
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, compared, output) in [
+        ("iverilog", &cases, run_iverilog(&dir, "targets", &source)),
+        ("verilator", &known, run_verilator(&dir, "targets", &source)),
+    ] {
+        let (found, count) = compare(name, &CONCAT_TARGETS, compared, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of constant functions that assign a concatenation, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
+/// Constant functions that give a concatenation an assignment operator, a
+/// prefix increment or decrement, or an assignment pattern (IEEE 1800-2017
+/// §11.4.1, §11.4.2, §10.9; Annex A.6.2). Verilator reads each. Icarus
+/// Verilog 13.0 reports `Assignment operators inside a constant function
+/// are not currently supported if the LHS is a concatenation` for the
+/// operators and the steps, and reads no assignment pattern there.
+const CONCAT_TARGET_OPERATORS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "",
+    functions: "function automatic int co_add(); logic [3:0] a, b; a = 4'h1; b = 4'hf; {a, b} += 1; return {a, b}; endfunction \
+                function automatic int co_sub(); logic [3:0] a, b; a = 4'h1; b = 4'hf; {a, b} -= 8'h20; return {a, b}; endfunction \
+                function automatic int co_shl(); logic [3:0] a, b; a = 4'h1; b = 4'hf; {a, b} <<= 2; return {a, b}; endfunction \
+                function automatic int co_shr(); logic [3:0] a, b; a = 4'h1; b = 4'hf; {a, b} >>= 1; return {a, b}; endfunction \
+                function automatic int co_xor(); logic [3:0] a, b; a = 4'h1; b = 4'hf; {a, b} ^= 8'hff; return {a, b}; endfunction \
+                function automatic int co_mul(); logic [3:0] a, b; a = 4'h1; b = 4'hf; {a, b} *= 2; return {a, b}; endfunction \
+                function automatic int co_inc(); logic [3:0] a, b; a = 4'h1; b = 4'hf; ++{a, b}; return {a, b}; endfunction \
+                function automatic int co_dec(); logic [3:0] a, b; a = 4'h0; b = 4'h0; --{a, b}; return {a, b}; endfunction \
+                function automatic int co_pattern(); logic [3:0] a, b; {a, b} = '{1, 0, 1, 0, 1, 0, 1, 1}; return {a, b}; endfunction \
+                function automatic int co_default(); logic [3:0] a, b; {a, b} = '{default: 1}; return {a, b}; endfunction",
+};
+
+#[test]
+fn concatenation_targets_under_an_operator_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 reads no assignment operator on a concatenation in a constant function",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "concat-operators");
+    let cases: Vec<Case> = [
+        "co_add()",
+        "co_sub()",
+        "co_shl()",
+        "co_shr()",
+        "co_xor()",
+        "co_mul()",
+        "co_inc()",
+        "co_dec()",
+        "co_pattern()",
+        "co_default()",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(id, text)| Case {
+        id,
+        text: text.to_string(),
+    })
+    .collect();
+    let source = module(&CONCAT_TARGET_OPERATORS, &cases);
+    let output = run_verilator(&dir, "operators", &source);
+    let (mismatches, comparisons) = compare(
+        "verilator",
+        &CONCAT_TARGET_OPERATORS,
+        &cases,
+        &source,
+        &output,
+        true,
+    );
+    eprintln!(
+        "{comparisons} comparisons of an operator on a concatenation in a constant function, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// Where two operands of a concatenation that is assigned name the same
+/// bits, the references give two values: Verilator writes the operands in
+/// source order, so the one written later holds the bits, and Icarus
+/// Verilog 13.0 writes them from the right, so the one written first does.
+/// The standards give one assignment and no order among its operands (IEEE
+/// 1364-2005 §9.2; IEEE 1800-2017 §10.4.1). This crate writes in source
+/// order, as it reads the operands of every expression, and so gives what
+/// Verilator gives.
+///
+/// An operand whose index names no element is the other way about: a
+/// write through an invalid index does nothing (IEEE 1800-2017 §7.4.6), so
+/// `{m[5], a} = 8'h9c` leaves the two elements of `m` as they were, here
+/// and in Icarus Verilog, which warns of it. Verilator writes the bits of
+/// that operand into `m[1]`.
+#[test]
+fn overlapping_concatenation_targets_differ_between_the_references() {
+    let needs_both = "the run pins the order each reference writes the operands of a \
+                      concatenation in";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    let functions = "function automatic int twice(); logic [3:0] v; {v, v} = 8'h5c; return v; endfunction \
+                     function automatic int overlap(); logic [7:0] v; v = 0; {v[5:2], v[3:0]} = 8'b1111_0000; \
+                     return v; endfunction \
+                     function automatic int outside(); logic [3:0] a; logic [3:0] m [2]; m[0] = 1; m[1] = 2; \
+                     {m[5], a} = 8'h9c; return {m[0], m[1], a}; endfunction";
+    let scope = typing_common::scope_of_sv(functions);
+    let own = ["twice()", "overlap()", "outside()"]
+        .map(|call| typing_common::eval_sv(&scope, call).to_i128());
+    assert_eq!(own, [Some(0xc), Some(0b0011_0000), Some(0x12c)]);
+    let source = format!(
+        "module top; {functions} localparam int T = twice(); localparam int O = overlap(); \
+         localparam int U = outside(); \
+         initial begin $display(\"%0d %0d %0h\", T, O, U); $finish; end endmodule\n"
+    );
+    let dir = Scratch::new("iapyx-typing-differential", "concat-overlap");
+    if have_verilator {
+        let output = run_verilator(&dir, "overlap", &source);
+        assert_eq!(output.lines().next(), Some("12 48 19c"), "{output}");
+    }
+    if have_iverilog {
+        let output = run_iverilog(&dir, "overlap", &source);
+        assert_eq!(output.lines().next(), Some("5 60 12c"), "{output}");
+    }
+}
+
+/// What Icarus Verilog says of the module `items` make the body of when it
+/// refuses it, and `None` when it reads it.
+fn iverilog_refusal(dir: &Scratch, name: &str, items: &str) -> Option<String> {
+    let file = dir.path().join(format!("{name}.sv"));
+    std::fs::write(&file, format!("module m;\n{items}\nendmodule\n")).unwrap();
+    let out = std::process::Command::new("iverilog")
+        .args(["-g2012", "-o"])
+        .arg(dir.path().join(format!("{name}.vvp")))
+        .arg(&file)
+        .current_dir(dir.path())
+        .output()
+        .expect("run iverilog");
+    (!out.status.success()).then(|| String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// What a concatenation assigns is a variable, a select of one or a
+/// concatenation of these (IEEE 1364-2005 and IEEE 1800-2017 Annex A.8.5,
+/// `variable_lvalue`), so this crate reports a literal and a parenthesized
+/// name among the operands as one error at the operand. Both references
+/// refuse the literal where a constant is needed, Icarus Verilog 13.0 as
+/// `Constant values not allowed in l-value expressions` and Verilator as a
+/// function it cannot determine a constant for, and both read the
+/// parenthesized name, which the grammar does not give. A postfix increment
+/// of a concatenation is the other way about: Annex A.6.2 gives
+/// `variable_lvalue inc_or_dec_operator`, this crate reads it, and both
+/// references refuse it, Verilator as a syntax error and Icarus as an
+/// assignment operator it does not evaluate there.
+#[test]
+fn the_references_part_from_the_grammar_of_a_concatenation_target() {
+    let needs_both = "the run pins what each reference makes of an operand of a concatenation \
+                      target the grammar does not give";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    let dir = Scratch::new("iapyx-typing-differential", "concat-grammar");
+    let function = |body: &str| {
+        format!(
+            "function automatic int f(); logic [3:0] a, b; a = 4'h1; b = 4'hf; {body} \
+             return {{a, b}}; endfunction localparam int P = f();"
+        )
+    };
+    // The statement, the operand this crate reports, and whether each
+    // reference reads the module.
+    for (name, body, at, iverilog_reads, verilator_reads) in [
+        ("literal", "{a, 2'b00} = 8'h12;", "2'b00", false, false),
+        ("parenthesized", "{(a), b} = 8'h12;", "(a)", true, true),
+    ] {
+        let items = function(body);
+        let (message, reported) = one_pattern_error(name, &items);
+        assert!(
+            message.contains("what a concatenation assigns shall be a variable"),
+            "{name}: {message}"
+        );
+        assert_eq!(reported, at, "{name}");
+        if have_iverilog {
+            let refusal = iverilog_refusal(&dir, &format!("iv_{name}"), &items);
+            assert_eq!(refusal.is_none(), iverilog_reads, "{name}: {refusal:?}");
+        }
+        if have_verilator {
+            let refusal = verilator_refusal(&dir, &format!("vl_{name}"), &items);
+            assert_eq!(refusal.is_none(), verilator_reads, "{name}: {refusal:?}");
+        }
+    }
+    let items = function("{a, b}++;");
+    let scope = typing_common::scope_of_sv(&items);
+    assert_eq!(typing_common::eval_sv(&scope, "P").to_i128(), Some(0x20));
+    if have_iverilog {
+        let refusal = iverilog_refusal(&dir, "iv_postfix", &items).expect("Icarus refuses it");
+        assert!(refusal.contains("concatenation"), "{refusal}");
+    }
+    if have_verilator {
+        let refusal = verilator_refusal(&dir, "vl_postfix", &items).expect("Verilator refuses it");
+        assert!(refusal.contains("syntax error"), "{refusal}");
+    }
+}
