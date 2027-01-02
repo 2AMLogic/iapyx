@@ -209,8 +209,8 @@ impl Elaborator<'_> {
     /// Holds nothing for a target that is in error. One that nothing was
     /// reported for is a gap of elaboration, and is never dropped silently.
     pub(super) fn drop_pattern_target(&mut self, lhs: ExprId, target: Loc, value: Loc) {
-        if !self.reported_in_apart_from_selects(target)
-            && !self.reported_in_apart_from_selects(value)
+        if !self.reported_in(target)
+            && !self.reported_in(value)
             && !self.reported_around(Some(target))
         {
             self.unsupported_pattern_target(target);

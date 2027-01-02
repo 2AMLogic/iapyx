@@ -1744,22 +1744,30 @@ impl Elaborator<'_> {
     }
 
     /// Whether an error was reported inside `loc`, held back for a call or
-    /// not, apart from a reversed part select lowering reported
-    /// ([`Self::refuse_reversed_part_select`]): that one is the typing
-    /// layer's own finding in the value of an assignment, at the same
+    /// not.
+    pub(super) fn reported_in(&self, loc: Loc) -> bool {
+        self.errors_in(loc).next().is_some()
+    }
+
+    /// [`Self::reported_in`] apart from a reversed part select lowering
+    /// reported ([`Self::refuse_reversed_part_select`]): that one is the
+    /// typing layer's own finding in the value of an assignment, at the same
     /// place, so it is neither reported again from there nor a reason to
     /// hold back the rest of what the layer found.
     pub(super) fn reported_in_apart_from_selects(&self, loc: Loc) -> bool {
-        let within = |diagnostic: &Diagnostic| {
-            diagnostic.severity == Severity::Error
-                && diagnostic.loc.is_some_and(|at| loc.contains(at))
-                && !self.is_reversed_part_select(diagnostic)
-        };
-        self.diagnostics.iter().any(within)
-            || self
-                .deferring
-                .as_ref()
-                .is_some_and(|deferred| deferred.iter().any(within))
+        self.errors_in(loc)
+            .any(|diagnostic| !self.is_reversed_part_select(diagnostic))
+    }
+
+    /// The errors reported inside `loc`, with those held back for a call.
+    fn errors_in(&self, loc: Loc) -> impl Iterator<Item = &Diagnostic> {
+        self.diagnostics
+            .iter()
+            .chain(self.deferring.iter().flatten())
+            .filter(move |diagnostic| {
+                diagnostic.severity == Severity::Error
+                    && diagnostic.loc.is_some_and(|at| loc.contains(at))
+            })
     }
 
     /// Whether `diagnostic` is a reversed part select lowering reported.

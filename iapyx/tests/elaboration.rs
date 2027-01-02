@@ -36960,6 +36960,32 @@ fn a_pattern_target_in_error_is_reported_at_the_member_the_pattern_or_the_value(
             assert_ne!(code, Code::Unsupported, "{write}");
         }
     }
+    // Lowering reports a reversed part-select of the target or of the value,
+    // and nothing adds to it. One in a statement that cannot run is not
+    // refused, as in any other write.
+    for (write, at) in [
+        ("'{v[0:31], b} = c;", "[0:31]"),
+        ("'{v[0:31], b} = u.c;", "[0:31]"),
+        ("a_t'{a, b} = c3[v[0:1] +: 2];", "[0:1]"),
+        ("'{a, b} = u.c[v[0:1] +: 2];", "[0:1]"),
+    ] {
+        for before in ["initial", "assign"] {
+            let (found, location, code) = pattern_error(&format!("{before} {write}"));
+            assert!(
+                found.contains("the wrong side"),
+                "{before} {write}: {found}"
+            );
+            assert_eq!(location, at, "{before} {write}: {found}");
+            assert_eq!(code, Code::Assignment, "{before} {write}");
+        }
+        let untaken = format!(
+            "module leaf;\n  int c[2];\nendmodule\nmodule top;\n  typedef int a_t[2];\n  \
+             int a, b, c[2], c3[3];\n  logic [31:0] v;\n  leaf u();\n  \
+             initial if (0) {write}\nendmodule\n"
+        );
+        let found = systemverilog(&untaken);
+        assert!(found.diagnostics.is_empty(), "{write}: {}", found.render());
+    }
     // The body of a function a process calls is read as the process is.
     for (write, at, message) in [
         ("a_t'{p, q} = c;", "q", "`q` has 8 bits"),
