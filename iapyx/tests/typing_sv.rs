@@ -4286,6 +4286,8 @@ fn packed_pattern_targets_give_their_values_a_context() {
         ("('{4'h1, 4'h2} : '{4'h3, 4'h4} : '{4'h5, 4'h6})", 0x34),
         ("'1", 0xff),
         ("('0)", 0),
+        ("1 ? '1 : '0", 0xff),
+        ("(8'h00 : '1 : 8'h00)", 0xff),
     ] {
         let scope = scope_of_sv(&format!(
             "typedef logic [1:0][3:0] pair_t;
@@ -4336,6 +4338,11 @@ fn pattern_target_errors_locate_the_member_the_pattern_or_the_value() {
         ("a_t'{a, b} = '{3, 4, 5};", "'{3, 4, 5}", "2 elements"),
         ("pair_t'{n, n} = 16'h1234;", "16'h1234", "has 16 bits"),
         ("pair_t'{n, n} = 1'b1;", "1'b1", "has 1 bit,"),
+        (
+            "pair_t'{n, n} = 1 ? '1 : 1'b0;",
+            "1 ? '1 : 1'b0",
+            "has 1 bit,",
+        ),
         (
             "pair_t'{n, n} = 1 ? '{4'h1, 4'h2} : 16'h1234;",
             "1 ? '{4'h1, 4'h2} : 16'h1234",

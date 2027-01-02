@@ -198,19 +198,18 @@ impl Evaluator<'_> {
         // Keep the context that supplied the types of any patterns (§10.8).
         // An unbased unsized literal fills the target (§5.7.1), even though
         // its self-determined type has only one bit.
-        if ty.is_integral() && from.is_integral() && !Self::is_unbased_in_context(value) {
-            if let (Some(have), Some(take)) = (from.bit_width(), ty.bit_width()) {
-                if have != take {
-                    self.diags.error(
-                        value.text_range(),
-                        format!(
-                            "`{}` has {}, and the type `{ty}` of the pattern has {take}",
-                            value.text(),
-                            bits(have.into()),
-                        ),
-                    );
-                    return None;
-                }
+        if let (Some(have), Some(take)) = (from.bit_width(), ty.bit_width()) {
+            if have != take && ty.is_integral() && from.is_integral() && !self.unbased_result(value)
+            {
+                self.diags.error(
+                    value.text_range(),
+                    format!(
+                        "`{}` has {}, and the type `{ty}` of the pattern has {take}",
+                        value.text(),
+                        bits(have.into()),
+                    ),
+                );
+                return None;
             }
         }
         Some(ty)

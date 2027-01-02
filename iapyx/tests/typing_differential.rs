@@ -3496,7 +3496,9 @@ const PATTERN_TARGETS: Fixture = Fixture {
                 function automatic int pt_conditional(); logic x, y; \
                 bits_t'{x, y} = 1 ? '{1'b1, 1'b0} : '{1'b0, 1'b1}; return 10*x+y; endfunction \
                 function automatic int pt_fill(); logic [3:0] x, y; \
-                rows_t'{x, y} = '1; return 16*x+y; endfunction",
+                rows_t'{x, y} = '1; return 16*x+y; endfunction \
+                function automatic int pt_choose_fill(input bit s); logic [3:0] x, y; \
+                rows_t'{x, y} = s ? '1 : '0; return 16*x+y; endfunction",
 };
 
 #[test]
@@ -3511,12 +3513,17 @@ fn typed_pattern_targets_match_verilator_at_runtime() {
         "pt_forward() - pt_reverse()",
         "pt_conditional()",
         "pt_fill()",
+        "pt_choose_fill(1)",
+        "pt_choose_fill(0)",
     ]);
     // The two orders of the targets give 34 and 43 here, whatever a
     // reference prints.
     let (scope, expressions, _) =
         read_module(&module(&PATTERN_TARGETS, &cases), PATTERN_TARGETS.language);
-    for (case, expected) in cases.iter().zip([34, 43, 34, 43, 27, 43, -9, 10, 255]) {
+    for (case, expected) in cases
+        .iter()
+        .zip([34, 43, 34, 43, 27, 43, -9, 10, 255, 255, 0])
+    {
         let mut diagnostics = Diagnostics::new();
         let value = Evaluator::new(&scope, &mut diagnostics).evaluate(&expressions[&case.id], None);
         assert_eq!(

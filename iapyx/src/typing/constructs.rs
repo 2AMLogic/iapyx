@@ -24,7 +24,7 @@ use crate::typing::methods::compare_assoc_keys;
 use crate::typing::operators::{
     can_order_strings, compare_strings, is_unbounded_endpoint, operands_of, string_of,
 };
-use crate::typing::scope::{Binding, LocalNames};
+use crate::typing::scope::{Binding, DelayCorner, LocalNames};
 use crate::typing::value::{AggregateSize, Value};
 
 /// A one-bit result: the type of a comparison, a reduction or a logical
@@ -1468,8 +1468,12 @@ impl Evaluator<'_> {
 
     /// The expressions an assignment-like context reaches, in source order
     /// (§10.8). In particular it reaches the results of a conditional, but
-    /// stops before its predicate or the arguments of a call.
-    fn context_leaves(operand: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
+    /// stops before its predicate or the arguments of a call. All corners
+    /// are checked, but only the selected corner gives the result its width.
+    fn context_leaves(
+        operand: &SyntaxNode,
+        corner: Option<DelayCorner>,
+    ) -> impl Iterator<Item = SyntaxNode> {
         let mut pending = vec![SyntaxElement::Node(operand.clone())];
         std::iter::from_fn(move || {
             while let Some(element) = pending.pop() {
@@ -1483,6 +1487,10 @@ impl Evaluator<'_> {
                 if parts.is_empty() {
                     return Some(node);
                 }
+                if let Some(corner) = corner.filter(|_| node.kind() == SyntaxKind::MIN_TYP_MAX) {
+                    pending.extend(corner.select(&parts).cloned());
+                    continue;
+                }
                 pending.extend(parts.into_iter().rev());
             }
             None
@@ -1491,7 +1499,14 @@ impl Evaluator<'_> {
 
     /// Every expression of `kind` reached by the assignment context (§10.8).
     fn reached(operand: &SyntaxNode, kind: SyntaxKind) -> impl Iterator<Item = SyntaxNode> {
-        Self::context_leaves(operand).filter(move |node| node.kind() == kind)
+        Self::context_leaves(operand, None).filter(move |node| node.kind() == kind)
+    }
+
+    /// An unbased unsized literal fills the target (§5.7.1). The same
+    /// holds for a conditional when neither result arm supplies a width.
+    pub(super) fn unbased_result(&self, operand: &SyntaxNode) -> bool {
+        let mut results = Self::context_leaves(operand, Some(self.scope.delay_corner())).peekable();
+        results.peek().is_some() && results.all(|node| Self::is_unbased_in_context(&node))
     }
 
     /// Whether the type of an assignment or cast reaches a tagged union
@@ -1513,7 +1528,7 @@ impl Evaluator<'_> {
     /// Whether an array parameter must supply its type before its source
     /// can be evaluated, including for an override in the parent scope.
     pub(crate) fn has_array_concatenation(operand: &SyntaxNode) -> bool {
-        Self::context_leaves(operand).any(|node| Self::array_braces(&node))
+        Self::context_leaves(operand, None).any(|node| Self::array_braces(&node))
     }
 
     /// Whether an assignment-like context `expr` is the right-hand side of

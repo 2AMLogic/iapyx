@@ -1486,6 +1486,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `check_pattern_target`
 - `pattern_target_source`
 - `checked_assignment_type`
+- `unbased_result`
 - `pattern_target_elements`
 - `pattern_target_member`
 - `pattern_elements`
@@ -3729,6 +3730,13 @@ what it refuses), with `typedef int a_t[2]; int a, b; int c[2] = '{3, 4};`:
 | `a_t'{a, y} = c;` with `byte y` | syntax error | reads it, with the warning `WIDTHEXPAND` at `y` | an error at `y`: it has 8 bits and the element it takes has 32 | §10.9 requires of each member as many bits as the element it takes has |
 | `a_t'{a, b} <= c;` | syntax error | prints `3 4` | parsed; a constant function has no nonblocking assignment (§13.4.3), and elaboration reports the target as not elaborated yet | |
 | `assign a_t'{a, b} = c;` and `assign '{a, b} = c;` for nets, `typedef logic [31:0] a_t [2]; wire [31:0] a, b; wire [31:0] c[2];` | syntax error | syntax error at the type, and at `'{` | parsed; elaboration reports the target as not elaborated yet | A.8.5 gives `net_lvalue` the pattern |
+
+On 2027-01-02, Verilator 5.054 at run time and iapyx in a constant
+function agreed on packed targets. For a two-bit target,
+`bits_t'{x, y} = 1 ? '{1'b1, 1'b0} : '{1'b0, 1'b1};` gave `10*x+y` the
+value 10. For two four-bit rows, `rows_t'{x, y} = '1;` gave `16*x+y` the
+value 255. With `s ? '1 : '0` on the right the result was 255 for
+`s = 1` and 0 for `s = 0`. Both literals take the target width (§5.7.1).
 
 The typing layer checks the rules of §10.9 where it types the statements
 of a function body. Elaboration does not lower a pattern target yet: in a
