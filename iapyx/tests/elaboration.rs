@@ -32519,11 +32519,13 @@ fn a_for_header_requires_its_initializers_where_the_loop_is_not_lowered() {
 /// without an error, and so did an enum with a comma after its last name.
 #[test]
 fn a_malformed_type_in_a_for_header_is_an_error_in_a_constant_function() {
+    // An enum is given one of its names, and another type a number.
     let constant = |ty: &str| {
+        let value = if ty.starts_with("enum") { "C" } else { "2" };
         systemverilog(&format!(
             "module top;\n\
              \x20 function automatic int f();\n\
-             \x20   for (int i = 0, {ty} k = 2; i < 1; i++)\n\
+             \x20   for (int i = 0, {ty} k = {value}; i < 1; i++)\n\
              \x20     return $bits(k);\n\
              \x20   return -1;\n\
              \x20 endfunction\n\
