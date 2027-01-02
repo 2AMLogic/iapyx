@@ -15386,6 +15386,67 @@ fn an_untaken_constant_call_checks_referenced_function_bodies() {
     );
 }
 
+#[test]
+fn zero_iteration_loops_check_the_callee_body_without_running_it() {
+    let source = |guard: &str, body: &str| {
+        format!(
+            "module top;
+               function automatic int bad(); {body} endfunction
+               function automatic int f();
+                 int v = 7;
+                 {guard} v = bad();
+                 return v;
+               endfunction
+               localparam int P = f();
+               wire [P-1:0] result;
+             endmodule"
+        )
+    };
+    let check_result = |guard: &str, body: &str, expected: u64| {
+        let found = systemverilog(&source(guard, body));
+        assert!(found.diagnostics.is_empty(), "{guard}: {}", found.render());
+        assert_eq!(
+            top_parameter(&found, "P"),
+            Some(Const::int(expected, 32, true)),
+            "{guard}"
+        );
+        let result = found.design.object(object(&found, "top.result"));
+        assert_eq!(
+            found.design.r#type(result.ty).packed,
+            [Dim::new(expected as i64 - 1, 0)],
+            "{guard}"
+        );
+    };
+
+    for guard in [
+        "if (0)",
+        "repeat (0)",
+        "repeat (-1)",
+        "while (0)",
+        "for (int i = 0; i < 0; i++)",
+    ] {
+        let text = source(guard, "const int c = 0; c = 3; return 9;");
+        let found = systemverilog(&text);
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{guard}: {}", found.render());
+        };
+        assert_eq!(error.severity, Severity::Error, "{guard}");
+        assert_eq!(
+            error.message, "cannot assign to const variable `c`",
+            "{guard}"
+        );
+        let at = text.find("c = 3").unwrap();
+        assert_eq!(
+            error.loc,
+            Some(iapyx::design::Loc::new(0, at, at + 1)),
+            "{guard}"
+        );
+
+        check_result(guard, "return bad();", 7);
+    }
+    check_result("for (int i = 0; i < 1; i++)", "return 9;", 9);
+}
+
 /// A `new` in a body a call does not run is typed against the left-hand side
 /// it is assigned to (IEEE 1800-2017 §7.5.1), as it is when the call runs.
 #[test]
