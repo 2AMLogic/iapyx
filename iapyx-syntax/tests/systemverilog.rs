@@ -10627,6 +10627,58 @@ fn for_step_calls_are_confined_to_procedural_systemverilog_steps() {
 }
 
 #[test]
+fn a_concatenation_can_be_an_assignment_target_but_cannot_stand_alone() {
+    use Language::{SystemVerilog, Verilog2005};
+
+    for (language, target, kind) in [
+        (Verilog2005, "{a, b}", CONCAT),
+        (SystemVerilog, "{a, b}", CONCAT),
+        (SystemVerilog, "{<<{a, b}}", STREAM_CONCAT),
+        (SystemVerilog, "{>>{a, b}}", STREAM_CONCAT),
+    ] {
+        let source = format!("module m; reg a, b; initial begin {target}; a = b; end endmodule");
+        let parsed = language.parse(&source);
+        assert_eq!(parsed.syntax().text(), source);
+        assert_eq!(
+            parsed.render("test.v"),
+            format!(
+                "test.v:1:{}: error: a concatenation cannot be a statement\n",
+                position(&source, "; a = b").1
+            ),
+            "{language:?} {source}"
+        );
+        assert!(parsed.syntax().descendant(TASK_ENABLE).is_none());
+        let statements: Vec<_> = node(&parsed, SEQ_BLOCK).child_nodes(STMT).collect();
+        assert_eq!(statements.len(), 2);
+        let error = statements[0].child_node(ERROR).unwrap();
+        assert_eq!(error.text(), format!("{target};"));
+        assert_eq!(error.child_node(kind).unwrap().text(), target);
+        assert_eq!(
+            statements[1].child_node(BLOCKING_ASSIGN).unwrap().text(),
+            "a = b;"
+        );
+
+        let source = format!(
+            "module m; reg a, b; reg [1:0] c; initial begin \
+             {target} = c; {target} <= c; ping; end endmodule"
+        );
+        let parsed = language.parse(&source);
+        assert!(
+            parsed.is_ok(),
+            "{language:?} {source}\n{}",
+            parsed.render("test.v")
+        );
+        for (operator, assignment) in [("=", BLOCKING_ASSIGN), ("<=", NONBLOCKING_ASSIGN)] {
+            let statement = node(&parsed, assignment);
+            assert_eq!(statement.text(), format!("{target} {operator} c;"));
+            let lvalue = statement.child_node(LVALUE).unwrap();
+            assert_eq!(lvalue.child_node(kind).unwrap().text(), target);
+        }
+        assert_eq!(node(&parsed, TASK_ENABLE).text(), "ping;");
+    }
+}
+
+#[test]
 fn a_call_result_select_can_be_a_value_or_receiver_but_cannot_stand_alone() {
     for value in [
         "f()[0]",
