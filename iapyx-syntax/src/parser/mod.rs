@@ -1836,6 +1836,20 @@ impl<'s> Parser<'s> {
     /// `name [range] [= expression] {, ...}`: a declaration's name list
     /// (§A.2.1.2 `list_of_variable_identifiers`).
     fn decl_items(&mut self, initializer: fn(&mut Self)) {
+        self.decl_items_until(initializer, Self::at_comma_before_type_keyword);
+    }
+
+    /// Whether the comma here is followed by `var` or by a data type that is
+    /// one word, which no declared name is: the list of an ordinary
+    /// declaration ends before it.
+    fn at_comma_before_type_keyword(&mut self) -> bool {
+        self.is_sv() && (self.nth(1) == KW_var || self.nth(1).is_data_type_keyword())
+    }
+
+    /// The name list of a declaration, which ends before a comma that
+    /// `ends_list` says another declaration follows. The header of a `for`
+    /// tells that apart from the next name by more than a keyword (§A.6.8).
+    fn decl_items_until(&mut self, initializer: fn(&mut Self), ends_list: fn(&mut Self) -> bool) {
         loop {
             let before = self.raw();
             let item = self.start(DECL_ITEM);
@@ -1858,10 +1872,7 @@ impl<'s> Parser<'s> {
                 self.complete(item);
                 break;
             }
-            if self.at(COMMA)
-                && self.is_sv()
-                && (self.nth(1) == KW_var || self.nth(1).is_data_type_keyword())
-            {
+            if self.at(COMMA) && ends_list(self) {
                 // Another declaration with its own type follows, as in the
                 // header of a `for` (§A.6.8).
                 break;

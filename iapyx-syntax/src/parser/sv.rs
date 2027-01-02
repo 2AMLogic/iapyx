@@ -743,7 +743,9 @@ impl<'s> Parser<'s> {
     /// The data declaration without the `;` that ends it. A `var` may
     /// stand without a data type, which is then implicit (§A.2.1.1
     /// `var_data_type`), in a body. The header of a `for` requires a data
-    /// type and an expression for the initializer (§12.7.1, Annex A.6.8).
+    /// type and an expression for the initializer, and its list of names
+    /// ends before a comma that the next declaration of the header follows
+    /// (§12.7.1, Annex A.6.8).
     pub(super) fn sv_data_declaration_body(&mut self, in_body: bool) {
         let mut var = false;
         while self.at_any(&[KW_const, KW_var]) || self.kind().is_lifetime() {
@@ -755,11 +757,11 @@ impl<'s> Parser<'s> {
         } else {
             self.sv_data_type();
         }
-        self.decl_items(if in_body {
-            Self::variable_initializer
+        if in_body {
+            self.decl_items(Self::variable_initializer);
         } else {
-            Self::expr
-        });
+            self.decl_items_until(Self::expr, Self::at_comma_before_for_variable_declaration);
+        }
     }
 
     /// A declaration whose type is named by an identifier: `pkg::type
@@ -1788,28 +1790,71 @@ impl<'s> Parser<'s> {
     /// The first clause of a `for` header (§A.6.8, §12.7.1): variable
     /// declarations or a list of `variable_lvalue = expression` assignments.
     pub(super) fn for_init(&mut self) {
-        if self.at(KW_var) || self.kind().is_data_type_keyword() || self.sv_at_declaration() {
-            // Several declarations, each with its own type: `for (int i =
-            // 0, bit c = 1; ...)` (§A.6.8 `for_variable_declaration`).
-            loop {
-                let mark = self.start(VAR_DECL);
-                self.sv_data_declaration_body(false);
-                self.complete(mark);
-                if !self.at(COMMA) || !(self.nth(1) == KW_var || self.nth(1).is_data_type_keyword())
-                {
-                    break;
-                }
-                self.bump();
-            }
+        if self.at_for_variable_declaration() {
+            self.for_variable_declarations(VAR_DECL);
             return;
         }
         self.for_assignment_list(ForClause::Initialization);
     }
 
+    /// `for_variable_declaration { , for_variable_declaration }` (§A.6.8):
+    /// several declarations, each with its own type and each a node of
+    /// `kind`, as in `for (int i = 0, bit c = 1, word_t w = 2; ...)`. The
+    /// comma between two of them stands between their nodes.
+    fn for_variable_declarations(&mut self, kind: SyntaxKind) {
+        loop {
+            let mark = self.start(kind);
+            self.sv_data_declaration_body(false);
+            self.complete(mark);
+            if !self.at(COMMA) || !self.at_comma_before_for_variable_declaration() {
+                break;
+            }
+            self.bump();
+        }
+    }
+
+    /// Whether a `for_variable_declaration` starts here (§A.6.8): `[ var ]
+    /// data_type variable_identifier`. The data type is any of §A.2.2.1: one
+    /// that a keyword opens, `type ( ... )`, or a name, scoped or
+    /// specialized, which is a type only when the declared name stands after
+    /// it. Alone, a name is the target of an assignment or the next variable
+    /// of the declaration before it.
+    fn at_for_variable_declaration(&self) -> bool {
+        match self.kind() {
+            KW_var => true,
+            IDENT | ESCAPED_IDENT | SYSTEM_IDENT => self.sv_at_declaration(),
+            _ => self.sv_at_data_type(),
+        }
+    }
+
+    /// Whether the comma here separates two declarations of a `for` header
+    /// rather than two variables of one: `, word_t k = 2` declares with a
+    /// type of its own, and `, m = 3` goes on with the type before it
+    /// (§A.6.8).
+    pub(super) fn at_comma_before_for_variable_declaration(&mut self) -> bool {
+        debug_assert!(self.at(COMMA));
+        let saved = self.pos;
+        self.pos = self.raw() + 1;
+        let declares = self.at_for_variable_declaration();
+        self.pos = saved;
+        declares
+    }
+
     /// Only the step list admits a function call (IEEE 1800-2017 A.6.8).
+    /// The initialization either assigns or declares: a declaration after
+    /// an assignment, `i = 0, word_t k = 2`, is reported once where it
+    /// starts and read as an error node, so that the rest of the header is
+    /// read in its place and nothing lowers it.
     pub(super) fn for_assignment_list(&mut self, clause: ForClause) {
         loop {
             let before = self.raw();
+            if clause == ForClause::Initialization && self.at_for_variable_declaration() {
+                self.error(
+                    "a declaration cannot follow an assignment in the initialization of a `for` header (IEEE 1800 Annex A.6.8)",
+                );
+                self.for_variable_declarations(ERROR);
+                break;
+            }
             if clause == ForClause::Step && !self.at_any(&[PLUS2, DASH2, LBRACE]) {
                 self.for_step_or_call();
             } else {

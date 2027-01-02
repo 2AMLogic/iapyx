@@ -10599,6 +10599,341 @@ fn for_step_calls_are_confined_to_procedural_systemverilog_steps() {
     }
 }
 
+/// A name a `for` header declares, with its initializer.
+type HeaderName = (String, Option<String>);
+
+/// A declaration of a `for` header: the text before its first name, which
+/// is its `var` and its type, and its names.
+type HeaderDeclaration = (String, Vec<HeaderName>);
+
+/// The declarations of the first clause of a `for` header, in order: the
+/// text of each before its first name, which is its `var` and its type, and
+/// each name with its initializer. A declaration is a child of the header,
+/// so one read inside another, or inside an error node, is not listed.
+fn header_declarations(spec: &SyntaxNode) -> Vec<HeaderDeclaration> {
+    spec.child_nodes(VAR_DECL)
+        .map(|node| {
+            let text = node.text();
+            let first = node.child_node(DECL_ITEM).unwrap();
+            let offset = first.text_range().as_usize().0 - node.text_range().as_usize().0;
+            let decl = ast::VarDecl::cast(node.clone()).unwrap();
+            let names = decl
+                .names()
+                .iter()
+                .map(|item| {
+                    (
+                        item.name().unwrap().to_owned(),
+                        item.value().map(|value| value.text().to_owned()),
+                    )
+                })
+                .collect();
+            (text[..offset].trim_end().to_owned(), names)
+        })
+        .collect()
+}
+
+/// A name with its initializer, as [`header_declarations`] gives it.
+fn initialized(name: &str, value: &str) -> HeaderName {
+    (name.to_owned(), Some(value.to_owned()))
+}
+
+/// The header of a `for` holds several declarations, each with a type of
+/// its own (IEEE 1800-2017 §12.7.1, Annex A.6.8 `for_initialization`,
+/// `for_variable_declaration`). After a comma, a data type of A.2.2.1 with
+/// the declared name after it starts the next declaration, with `var` or
+/// without it, and a name alone goes on with the declaration before it. A
+/// type that is a name was read as the next variable of the declaration
+/// before it, and the declared name after it was a syntax error (#1510).
+#[test]
+fn a_for_header_declares_with_a_type_of_its_own_after_a_comma() {
+    let parsed = ok(concat!(
+        "module t;\n",
+        "  typedef int row_t[2];\n",
+        "  typedef byte b_t;\n",
+        "  initial begin\n",
+        "    for (int i = 0, b_t k = 2; i < 2; i++) $display(\"%0d %0d\", i, k);\n",
+        "    for (int i = 0, row_t r = '{1, 2}; i < 1; i++) $display(\"%0d %0d\", r[0], r[1]);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let headers: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == FOR_SPEC)
+        .map(|spec| header_declarations(&spec))
+        .collect();
+    assert_eq!(
+        headers,
+        [
+            [
+                ("int".to_owned(), vec![initialized("i", "0")]),
+                ("b_t".to_owned(), vec![initialized("k", "2")]),
+            ],
+            // The comma of the pattern stays in the initializer.
+            [
+                ("int".to_owned(), vec![initialized("i", "0")]),
+                ("row_t".to_owned(), vec![initialized("r", "'{1, 2}")]),
+            ],
+        ]
+    );
+
+    // Each form of a data type, after a comma and as the first declaration,
+    // keeps its whole type, its name and its initializer. The last four
+    // were read before: `var` or a type that is one keyword opened the
+    // next declaration, and a name its first.
+    for (declaration, ty, value) in [
+        ("b_t k = 2", "b_t", "2"),
+        ("row_t k = '{1, 2}", "row_t", "'{1, 2}"),
+        ("pkg::t k = 2", "pkg::t", "2"),
+        ("C#(int)::t k = 2", "C#(int)::t", "2"),
+        ("pkg::C#(int, 4)::t k = 2", "pkg::C#(int, 4)::t", "2"),
+        ("$unit::b_t k = 2", "$unit::b_t", "2"),
+        ("type(seed) k = 2", "type(seed)", "2"),
+        ("type(seed) [1:0] k = 2", "type(seed) [1:0]", "2"),
+        ("b_t [3:0] k = 2", "b_t [3:0]", "2"),
+        ("\\b_t k = 2", "\\b_t", "2"),
+        (
+            "struct packed { bit a, b; } k = '{1, 0}",
+            "struct packed { bit a, b; }",
+            "'{1, 0}",
+        ),
+        (
+            "union packed { bit a; bit b; } k = 1",
+            "union packed { bit a; bit b; }",
+            "1",
+        ),
+        ("enum { A, B } k = B", "enum { A, B }", "B"),
+        ("virtual bus k = null", "virtual bus", "null"),
+        ("var b_t k = 2", "var b_t", "2"),
+        ("var type(seed) k = 2", "var type(seed)", "2"),
+        ("bit c = 1", "bit", "1"),
+        ("logic signed [3:0] k = 2", "logic signed [3:0]", "2"),
+    ] {
+        let name = declaration[ty.len()..].split_whitespace().next().unwrap();
+        let this = (ty.to_owned(), vec![initialized(name, value)]);
+        let int = ("int".to_owned(), vec![initialized("i", "0")]);
+
+        let source =
+            format!("module m; initial for (int i = 0, {declaration}; i < 2; i++) ; endmodule");
+        let parsed = ok(&source);
+        let spec = node(&parsed, FOR_SPEC);
+        assert_eq!(
+            header_declarations(&spec),
+            [int.clone(), this.clone()],
+            "{source}"
+        );
+        // The comma between two declarations stands between their nodes,
+        // and the comma inside a type or an initializer inside its own.
+        let between: Vec<_> = spec
+            .children_with_tokens()
+            .take_while(|element| element.kind() != SEMI)
+            .filter(|element| !element.kind().is_trivia())
+            .map(|element| element.kind())
+            .collect();
+        assert_eq!(between, [VAR_DECL, COMMA, VAR_DECL], "{source}");
+
+        let source =
+            format!("module m; initial for ({declaration}, int i = 0; i < 2; i++) ; endmodule");
+        let parsed = ok(&source);
+        assert_eq!(
+            header_declarations(&node(&parsed, FOR_SPEC)),
+            [this, int],
+            "{source}"
+        );
+    }
+}
+
+/// A name after a comma goes on with the declaration before it, and a type
+/// with its name starts the next: `int i = 0, j = 1, b_t k = 2, m = 3, bit
+/// c = 1` is three declarations of two, two and one variables (IEEE
+/// 1800-2017 Annex A.6.8 `for_variable_declaration`).
+#[test]
+fn a_for_header_groups_its_variables_by_the_type_before_them() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  initial for (int i = 0, j = 1, b_t k = 2, m = 3, bit c = 1; i < 1; i++) ;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        header_declarations(&node(&parsed, FOR_SPEC)),
+        [
+            (
+                "int".to_owned(),
+                vec![initialized("i", "0"), initialized("j", "1")]
+            ),
+            (
+                "b_t".to_owned(),
+                vec![initialized("k", "2"), initialized("m", "3")]
+            ),
+            ("bit".to_owned(), vec![initialized("c", "1")]),
+        ]
+    );
+
+    // What is no type with a declared name after it is the next variable:
+    // a name with its own dimension, and a name whose initializer is
+    // missing. The parser reads a variable without an initializer, which
+    // elaboration reports (§12.7.1).
+    for (header, declarations) in [
+        (
+            "int i = 0, j [2] = '{1, 2}",
+            vec![(
+                "int",
+                vec![initialized("i", "0"), initialized("j", "'{1, 2}")],
+            )],
+        ),
+        (
+            "int i = 0, j",
+            vec![("int", vec![initialized("i", "0"), ("j".to_owned(), None)])],
+        ),
+        (
+            "int i = 0, b_t k",
+            vec![
+                ("int", vec![initialized("i", "0")]),
+                ("b_t", vec![("k".to_owned(), None)]),
+            ],
+        ),
+        (
+            "int i = 0, b_t k, m = 3",
+            vec![
+                ("int", vec![initialized("i", "0")]),
+                ("b_t", vec![("k".to_owned(), None), initialized("m", "3")]),
+            ],
+        ),
+        (
+            "var int i = 0, var b_t k = 2",
+            vec![
+                ("var int", vec![initialized("i", "0")]),
+                ("var b_t", vec![initialized("k", "2")]),
+            ],
+        ),
+    ] {
+        let source = format!("module m; initial for ({header}; i < 2; i++) ; endmodule");
+        let parsed = ok(&source);
+        let wanted: Vec<_> = declarations
+            .into_iter()
+            .map(|(ty, names)| (ty.to_owned(), names))
+            .collect();
+        assert_eq!(
+            header_declarations(&node(&parsed, FOR_SPEC)),
+            wanted,
+            "{source}"
+        );
+    }
+
+    // A header that assigns is as it was: each assignment a child of the
+    // header, and no declaration.
+    let parsed =
+        ok("module m; initial for (i = 0, j = 1, a[0] = 2, p::v = 3; i < 2; i++) ; endmodule");
+    let spec = node(&parsed, FOR_SPEC);
+    assert!(header_declarations(&spec).is_empty());
+    let assigned: Vec<_> = spec
+        .child_nodes(BLOCKING_ASSIGN)
+        .map(|assign| assign.text().to_owned())
+        .collect();
+    assert_eq!(assigned, ["i = 0", "j = 1", "a[0] = 2", "p::v = 3", "i++"]);
+}
+
+/// The initialization of a `for` header either assigns or declares (IEEE
+/// 1800-2017 Annex A.6.8 `for_initialization`): a declaration after an
+/// assignment is one error where the declaration starts, and the rest of
+/// the header is read. The declaration is an error node, so that nothing
+/// reads it as a declaration of the loop.
+#[test]
+fn a_declaration_after_an_assignment_in_a_for_header_is_one_error() {
+    for declaration in [
+        "b_t k = 2",
+        "int k = 2",
+        "var int k = 2",
+        "pkg::t k = 2",
+        "type(i) k = 2",
+        "b_t k = 2, m = 3",
+        "b_t k = 2, bit c = 1",
+    ] {
+        let source =
+            format!("module m; initial for (i = 0, {declaration}; i < 2; i++) j = k; endmodule");
+        let parsed = round_trip(&source);
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!(
+                "test.sv:1:{}: error: a declaration cannot follow an assignment in the \
+                 initialization of a `for` header (IEEE 1800 Annex A.6.8)\n",
+                position(&source, declaration).1
+            ),
+            "{source}"
+        );
+        let spec = node(&parsed, FOR_SPEC);
+        assert!(header_declarations(&spec).is_empty(), "{source}");
+        let kinds: Vec<_> = spec.children().map(|child| child.kind()).collect();
+        assert_eq!(kinds[0], BLOCKING_ASSIGN, "{source}");
+        assert_eq!(kinds[1], ERROR, "{source}");
+        assert_eq!(
+            spec.children()
+                .filter(|child| child.kind() == ERROR)
+                .map(|child| child.text().to_owned())
+                .collect::<Vec<_>>()
+                .join(", "),
+            declaration,
+            "{source}"
+        );
+        // The condition, the step and the body are read in their places.
+        assert_eq!(
+            kinds[kinds.len() - 2..],
+            [EXPR, BLOCKING_ASSIGN],
+            "{source}"
+        );
+        let r#for = ast::ForStmt::cast(node(&parsed, FOR_STMT)).unwrap();
+        assert_eq!(r#for.body().unwrap().text(), "j = k;", "{source}");
+    }
+}
+
+/// What the header of a `for` read before a type of its own after a comma
+/// is as it was: an ordinary declaration takes one type, so a second type
+/// in its list is the error it was, where it was; and a header read as
+/// Verilog-2005 declares nothing (IEEE 1364-2005 Annex A.6.8).
+#[test]
+fn a_type_after_a_comma_starts_a_declaration_in_a_for_header_only() {
+    for (declaration, at, message) in [
+        ("int a, b_t k;", "k;", "expected `;`, found `k`"),
+        ("int a = 0, b_t k = 2;", "k =", "expected `;`, found `k`"),
+        ("int a, pkg::t k;", "::", "expected `;`, found `::`"),
+        ("int a, bit c;", ", bit", "expected `;`, found `,`"),
+        ("int a, var b_t k;", ", var", "expected `;`, found `,`"),
+    ] {
+        for source in [
+            format!("module m; {declaration} endmodule"),
+            format!("module m; initial begin {declaration} end endmodule"),
+        ] {
+            let parsed = round_trip(&source);
+            assert!(
+                parsed.render("test.sv").starts_with(&format!(
+                    "test.sv:1:{}: error: {message}\n",
+                    position(&source, at).1
+                )),
+                "{source}\n{}",
+                parsed.render("test.sv")
+            );
+        }
+    }
+    ok("module m; int a, b = 2, c [2]; initial begin int d = 0, e; end endmodule");
+
+    for header in [
+        "integer i = 0",
+        "integer i = 0, reg c = 1",
+        "i = 0, integer k = 2",
+        "reg [3:0] k = 0",
+    ] {
+        let source =
+            format!("module m; integer i; initial for ({header}; i < 2; i = i + 1) ; endmodule");
+        let parsed = Language::Verilog2005.parse(&source);
+        assert!(!parsed.is_ok(), "{source}");
+        assert_eq!(parsed.syntax().text(), source.as_str());
+        assert!(
+            node(&parsed, FOR_SPEC).child_node(VAR_DECL).is_none(),
+            "{source}"
+        );
+    }
+}
+
 #[test]
 fn a_call_result_select_can_be_a_value_or_receiver_but_cannot_stand_alone() {
     for value in [

@@ -31833,6 +31833,200 @@ fn a_for_header_variable_requires_an_initializer() {
     assert!(found.design.is_complete());
 }
 
+/// The declarations of a `for` header each have a type of their own (IEEE
+/// 1800-2017 §12.7.1, Annex A.6.8 `for_variable_declaration`): a type with
+/// its name after a comma starts the next declaration, and a name alone is
+/// the next variable of the one before it. The loop declares each variable
+/// once, in the order written and with the type of its own declaration,
+/// automatic as a loop variable is (§6.21), and its initializer is the one
+/// blocking assignment it stands for. A type that is a name was read as a
+/// variable of the declaration before it (#1510).
+#[test]
+fn a_for_header_declares_variables_of_several_types() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  typedef byte b_t;\n",
+        "  typedef int row_t[2];\n",
+        "  row_t src;\n",
+        "  int s;\n",
+        "  initial begin\n",
+        "    for (int i = 0, j = 1, b_t k = 2, m = 3, bit c = 1; i < 1; i++) s = j + k + m + c;\n",
+        "    for (int i = 0, row_t r = src; i < 1; i++) s = r[0] + r[1];\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (_, body) = procedural(&found, "top", 0);
+    assert_eq!(
+        statements_of(&found, body),
+        [
+            "for (begin i = 0; j = 1; k = 2; m = 3; c = 1; end; i < 1; i = i + 1) s = j + k + m + c;",
+            "for (begin i = 0; r = src; end; i < 1; i = i + 1) s = r[0] + r[1];",
+        ]
+    );
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a sequential block");
+    };
+    // The variable each initializer of a loop assigns, and the value.
+    let initialized = |id: StmtId| -> Vec<(iapyx::design::ObjectId, String)> {
+        let StmtKind::For { init, .. } = &stmt(&found, id).kind else {
+            panic!("a for statement");
+        };
+        let StmtKind::Block {
+            name: None,
+            stmts: initializers,
+        } = &stmt(&found, init.unwrap()).kind
+        else {
+            panic!("the initializers of a loop are a block without a name");
+        };
+        initializers
+            .iter()
+            .map(|id| {
+                let StmtKind::Assign { lhs, rhs, .. } = &stmt(&found, *id).kind else {
+                    panic!("an assignment");
+                };
+                let Ref(object) = expr(&found, *lhs).kind else {
+                    panic!("a name");
+                };
+                (object, found.design.expr_text(*rhs))
+            })
+            .collect()
+    };
+
+    let first = initialized(stmts[0]);
+    let scope = found.design.object(first[0].0).scope;
+    assert_eq!(declared(&found, scope), ["i", "j", "k", "m", "c"]);
+    assert!(found.design.scope(scope).name.is_empty());
+    let mut held = Vec::new();
+    for (object, value) in &first {
+        let object = found.design.object(*object);
+        assert_eq!(object.scope, scope, "{}", object.name);
+        assert!(object.automatic, "{}", object.name);
+        let ty = found.design.r#type(object.ty);
+        assert!(ty.unpacked.is_empty(), "{}", object.name);
+        held.push((
+            object.name.as_str(),
+            ty.width().unwrap(),
+            ty.signed,
+            value.as_str(),
+        ));
+    }
+    assert_eq!(
+        held,
+        [
+            ("i", 32, true, "0"),
+            ("j", 32, true, "1"),
+            ("k", 8, true, "2"),
+            ("m", 8, true, "3"),
+            ("c", 1, false, "1"),
+        ]
+    );
+
+    // An unpacked array type named by a typedef is the type of the second
+    // declaration alone: two `int` elements, indexed 0 and 1.
+    let second = initialized(stmts[1]);
+    let loop_scope = found.design.object(second[0].0).scope;
+    assert_ne!(loop_scope, scope);
+    assert_eq!(declared(&found, loop_scope), ["i", "r"]);
+    let [(i, zero), (r, value)] = second.as_slice() else {
+        panic!("two initializers");
+    };
+    assert_eq!((zero.as_str(), value.as_str()), ("0", "src"));
+    let i = found.design.r#type(found.design.object(*i).ty);
+    assert_eq!((i.name(), i.elements()), ("int".to_owned(), Some(1)));
+    let r = found.design.object(*r);
+    assert!(r.automatic);
+    let ty = found.design.r#type(r.ty);
+    assert_eq!(ty.name(), "int [0:1]");
+    assert_eq!((ty.width(), ty.elements()), (Some(32), Some(2)));
+    assert_eq!(
+        found.design.r#type(r.ty),
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.src")).ty)
+    );
+}
+
+/// Every variable of every declaration of a `for` header takes its first
+/// value from its initializer (IEEE 1800-2017 §12.7.1, Annex A.6.8): one
+/// without it is an error at the variable, in a declaration after the first
+/// as in the first, and the variables after it are still declared.
+#[test]
+fn a_later_declaration_of_a_for_header_requires_its_initializer() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  typedef byte b_t;\n",
+        "  int s;\n",
+        "  initial for (int i = 0, b_t k, m = 3; i < 2; i++) s = k + m;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:4:31: a variable declared in a `for` header requires an initializer \
+          (IEEE 1800 §12.7.1)"
+                .to_owned()
+        ],
+        "{}",
+        found.render()
+    );
+    let (_, body) = procedural(&found, "top", 0);
+    assert_eq!(
+        found.design.stmt_text(body),
+        "for (begin i = 0; m = 3; end; i < 2; i = i + 1) s = k + m;"
+    );
+}
+
+/// The initialization of a `for` header either assigns or declares (IEEE
+/// 1800-2017 Annex A.6.8 `for_initialization`). A declaration after an
+/// assignment is the parser's one error, where the declaration starts, and
+/// elaboration declares nothing for it and lowers no initializer of it, so
+/// a name of it is not declared in the loop.
+#[test]
+fn a_declaration_after_an_assignment_in_a_for_header_declares_nothing() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  typedef byte b_t;\n",
+        "  int i, j;\n",
+        "  initial for (i = 0, b_t k = 2; i < 2; i++) j = k;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:4:23: a declaration cannot follow an assignment in the initialization of \
+             a `for` header (IEEE 1800 Annex A.6.8)",
+            "top.sv:4:50: nothing declares `k`",
+        ],
+        "{}",
+        found.render()
+    );
+    let (_, body) = procedural(&found, "top", 0);
+    assert!(
+        found
+            .design
+            .stmt_text(body)
+            .starts_with("for (i = 0; i < 2; i = i + 1) "),
+        "{}",
+        found.design.stmt_text(body)
+    );
+
+    // Read as Verilog-2005, a header declares nothing: the type is not the
+    // target of an assignment, and the parser says so where it stands.
+    let found = plain(concat!(
+        "module top;\n",
+        "  integer i;\n",
+        "  initial for (i = 0, integer k = 2; i < 2; i = i + 1) ;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        problems(&found, Severity::Error).contains(&"top.v:3:23: expected a name".to_owned()),
+        "{}",
+        found.render()
+    );
+}
+
 /// A block without a name that declares is no segment of a path, and the
 /// named block inside it is found by the path it is rendered with.
 #[test]

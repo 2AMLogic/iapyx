@@ -450,6 +450,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - an index outside the declared range, or one with an `x` or a `z`, gives no element a value;
 - the rules of the body that need neither a type nor a scope, decided once for this reader and for elaboration: a `break` and a `continue` outside a loop and a `return` without a value are errors where they stand, in a statement that does not run and in a call that is not made;
 - a label before a statement names a block around it, and a `disable` of the name ends the statement, whatever its kind (IEEE 1800-2017 §9.3.5, §9.6.2);
+- the header of a `for` holds several declarations, each with a data type of its own, one named by a typedef as one that is a keyword (IEEE 1800-2017 §12.7.1, Annex A.6.8): every variable takes the type of its own declaration, a name alone after a comma the type before it, and the initializers run once, in the order written, a later one reading an earlier variable;
 - the name of a block is declared in the scope the block stands in, for the whole of that scope, before the block as after it (IEEE 1800-2017 §3.13 f), §23.9): a read of the name as a value is an error at the read wherever the statement stands, and so is a call through it; a `begin ... end` without a name opens one only where it declares something (§9.3.4), and a `for` only where its header declares its variable, as elaboration reads them; the names come from the one collection elaboration declares them from, a name the scope declares beside a block is reported once at the label of the block, the name of a type in a data declaration is still the type where a block of the scope is named the same, a `disable` of a block that does not enclose the statement is refused, and the header of the function reads the names as the body does: the default of an argument, the range of an argument the header writes or the body declares and the range of the type the function returns are errors at the name of a block of the body, and still name a type
 
 **Implemented by**
@@ -479,6 +480,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing.rs::a_block_name_is_declared_for_the_whole_of_its_scope_in_a_constant_function`
 - `tests/typing_sv.rs::a_header_of_a_constant_function_reads_the_name_of_a_block_of_its_body_as_the_body_does`
 - `tests/typing_differential.rs::a_disable_of_a_labelled_statement_matches_verilator_at_runtime`
+- `tests/typing_differential.rs::for_headers_that_declare_several_types_match_verilator_at_runtime`
 
 ### 1364-2005 §17.11, §4.8.2
 
