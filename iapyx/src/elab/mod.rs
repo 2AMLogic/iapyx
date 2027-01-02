@@ -1430,22 +1430,7 @@ impl Elaborator<'_> {
                     objects: Vec::new(),
                     loc,
                 });
-                (
-                    Ctx {
-                        instance: parent.instance,
-                        scope: block,
-                        plan_scope: id,
-                        in_process: false,
-                        array_actual: false,
-                        fold_selects: false,
-                        implicit_nets: ImplicitNets::None,
-                        destination: false,
-                        initializer: None,
-                        names: HierarchicalNames::Read,
-                        body: crate::body_rules::Body::Process,
-                    },
-                    None,
-                )
+                (Ctx::new(parent.instance, block, id), None)
             }
             plan::ScopeKind::Gate { kind } => {
                 let parent = parent.expect("gate has an enclosing scope");
@@ -1527,19 +1512,7 @@ impl Elaborator<'_> {
                     objects: Vec::new(),
                     loc: self.loc(module.syntax()),
                 });
-                let ctx = Ctx {
-                    instance,
-                    scope: own_scope,
-                    plan_scope: id,
-                    in_process: false,
-                    array_actual: false,
-                    fold_selects: false,
-                    implicit_nets: ImplicitNets::None,
-                    destination: false,
-                    initializer: None,
-                    names: HierarchicalNames::Read,
-                    body: crate::body_rules::Body::Process,
-                };
+                let ctx = Ctx::new(instance, own_scope, id);
                 self.builder.set_scope(instance, own_scope);
                 self.builder.set_time_scale(instance, definition.time_scale);
                 for diagnostic in &definition.time_diagnostics {

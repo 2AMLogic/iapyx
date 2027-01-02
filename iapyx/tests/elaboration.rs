@@ -2188,6 +2188,102 @@ fn invalid_default_nettypes_leave_the_previous_type_in_force() {
     }
 }
 
+/// `default_nettype` can be used only outside of a module definition (IEEE
+/// 1364-2005 §19.2) and of a design element (IEEE 1800-2017 §22.8). One
+/// inside a module is reported at the directive, and the type before it
+/// stays in force there and in the modules after it.
+#[test]
+fn a_default_nettype_inside_a_module_is_reported_and_changes_nothing() {
+    let text = concat!(
+        "`default_nettype tri\n",
+        "module a;\n",
+        "  `default_nettype none\n",
+        "  assign x = 1;\n",
+        "endmodule\n",
+        "module b; assign y = 1; endmodule\n",
+        "module c; wire w; `default_nettype wand\n",
+        "endmodule `default_nettype wor\n",
+        "module d; assign z = 1; endmodule\n",
+    );
+    for (found, file) in [(plain(text), "top.v"), (systemverilog(text), "top.sv")] {
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [
+                format!("{file}:3:3: `default_nettype` is not allowed inside the module `a`"),
+                format!("{file}:7:19: `default_nettype` is not allowed inside the module `c`"),
+            ]
+        );
+        assert!(found
+            .diagnostics
+            .iter()
+            .all(|d| d.code == Code::Syntax && d.section == Some(Section::ImplicitNets)));
+        for (path, net) in [
+            ("a.x", NetType::Tri),
+            ("b.y", NetType::Tri),
+            ("d.z", NetType::Wor),
+        ] {
+            assert_eq!(
+                found.design.object(object(&found, path)).kind,
+                ObjKind::Net(net),
+                "{file}: {path}"
+            );
+        }
+    }
+}
+
+/// A missing name in a header cannot come from a port or closing label.
+/// The directive is still reported alongside the syntax error.
+#[test]
+fn a_default_nettype_inside_an_element_without_a_name_is_reported() {
+    for (text, element) in [
+        ("module ;\n`default_nettype none\nendmodule\n", "a module"),
+        (
+            "package ;\n`default_nettype none\nendpackage\n",
+            "a package",
+        ),
+        (
+            "primitive (output o, input i); table 0 : 1; endtable endprimitive\n`default_nettype none\n: inv\n",
+            "a primitive",
+        ),
+    ] {
+        let found = systemverilog(text);
+        let expected = format!("top.sv:2:1: `default_nettype` is not allowed inside {element}");
+        assert!(
+            problems(&found, Severity::Error).contains(&expected),
+            "{}",
+            found.render()
+        );
+    }
+}
+
+/// A primitive is a design element of IEEE 1800-2017 (§3.2), which keeps
+/// `default_nettype` outside of each (§22.8). IEEE 1364-2005 §19.2 names
+/// the module definition alone, so a Verilog-2005 file reads the directive
+/// inside a primitive, from where it stands.
+#[test]
+fn a_default_nettype_inside_a_primitive_is_reported_in_systemverilog_alone() {
+    let text = concat!(
+        "primitive inv(o, i); output o; input i;\n",
+        "`default_nettype none\n",
+        "table 0 : 1; 1 : 0; endtable\n",
+        "endprimitive\n",
+        "module top; assign x = 1; endmodule\n",
+    );
+    assert_eq!(
+        problems(&plain(text), Severity::Error),
+        ["top.v:5:20: `x` is not declared, and `default_nettype none` forbids an implicit net"]
+    );
+    let found = systemverilog(text);
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:2:1: `default_nettype` is not allowed inside the primitive `inv`"]
+    );
+    assert_eq!(
+        found.design.object(object(&found, "top.x")).kind,
+        ObjKind::Net(NetType::Wire)
+    );
+}
+
 #[test]
 fn the_plan_and_connection_use_the_directives_of_their_compilation_unit() {
     let leaf = "`default_nettype none\nmodule leaf(input wire p); endmodule";
@@ -3671,6 +3767,9 @@ fn the_index_of_a_named_primitive_output_declares_no_net() {
     let primitives = [
         "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive",
         "primitive inv(output o, input i); table 0 : 1; 1 : 0; endtable endprimitive",
+        // The closing label is not a port in either form of the header.
+        "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive : inv",
+        "primitive inv(output o, input i); table 0 : 1; 1 : 0; endtable endprimitive : inv",
     ];
     for primitive in primitives {
         for (connections, declares) in [
@@ -26970,6 +27069,125 @@ fn size_casts_are_read_by_the_typing_layer_where_a_constant_is_read() {
     }
     assert!(found.design.find("top.taken").is_some());
     assert!(found.design.find("top.skipped").is_none());
+}
+
+/// A cast of an unpacked array or struct to a type that matches its own or
+/// is equivalent to it is read where a constant expression stands, through
+/// the typing layer (IEEE 1800 §6.22.2, §6.24.1): the cast gives what a
+/// variable of its type holds once assigned the operand. In a constant
+/// function `type(a)` or a typedef of the function names the type; in the
+/// value of a parameter the cast's type gives the bounds, so `$left` and
+/// `$right` of the cast are its own and the elements keep their order.
+/// Neither reference reads the cast, so each value is what the plain
+/// assignment gives
+/// (`tests/typing_sv.rs::a_cast_to_an_equivalent_unpacked_type_gives_what_an_assignment_gives`
+/// records what each reference reports).
+///
+/// A cast to a type of another number of elements is no assignment, and the
+/// bit-stream cast it would be (§6.24.3) is not read yet: it is reported at
+/// the cast and the parameter takes no value. In a process, a cast to an
+/// unpacked typedef and a `const'` cast of a local array are each reported
+/// as not elaborated at the cast.
+#[test]
+fn a_cast_to_an_equivalent_unpacked_type_is_read_where_a_constant_is_read() {
+    for (body, expected) in [
+        (
+            concat!(
+                "    int b[2] = '{1, 2};\n",
+                "    int a[2];\n",
+                "    a = type(a)'(b);\n",
+                "    return a[0] * 10 + a[1];\n",
+            ),
+            12,
+        ),
+        (
+            concat!(
+                "    typedef struct { int x; int y; } s_t;\n",
+                "    s_t b = '{3, 4};\n",
+                "    s_t a;\n",
+                "    a = s_t'(b);\n",
+                "    return 10 * a.x + a.y;\n",
+            ),
+            34,
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  function automatic int f();\n{body}  endfunction\n  \
+             localparam int P = f();\nendmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{body}\n{}", found.render());
+        assert_eq!(
+            top_parameter(&found, "P"),
+            Some(int_const(expected)),
+            "{body}"
+        );
+    }
+
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  typedef int a_t[2];\n",
+        "  localparam a_t B = '{1, 2};\n",
+        "  localparam a_t A = a_t'(B);\n",
+        "  localparam int A0 = A[0], A1 = A[1];\n",
+        "  typedef int low_t[0:1];\n",
+        "  localparam int HIGH[3:2] = '{7, 9};\n",
+        "  localparam low_t LOW = low_t'(HIGH);\n",
+        "  localparam int LEFT = $left(low_t'(HIGH)), RIGHT = $right(low_t'(HIGH));\n",
+        "  localparam int LOW0 = LOW[0], LOW1 = LOW[1];\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("A0", 1),
+        ("A1", 2),
+        ("LEFT", 0),
+        ("RIGHT", 1),
+        ("LOW0", 7),
+        ("LOW1", 9),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(int_const(expected)),
+            "top.{name}"
+        );
+    }
+
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  typedef int three_t[3];\n",
+        "  localparam int B[2] = '{7, 9};\n",
+        "  localparam three_t C = three_t'(B);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        errors_of(&found),
+        [concat!(
+            "top.sv:4:26: a cast of an unpacked array or struct to a type that is not ",
+            "equivalent to its own (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not ",
+            "elaborated yet"
+        )]
+    );
+    assert_eq!(found.unsupported().collect::<Vec<_>>(), [Section::Typing]);
+    assert_eq!(top_parameter(&found, "C"), None);
+
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  typedef int a_t[2];\n",
+        "  int a[2], b[2];\n",
+        "  initial a = a_t'(b);\n",
+        "  initial a = const'(b);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        errors_of(&found),
+        [
+            "top.sv:4:15: a cast to `a_t` (IEEE 1800 clause 11, clause 16) is not elaborated yet",
+            concat!(
+                "top.sv:5:15: a `const` cast of an unpacked array or struct (IEEE 1800 ",
+                "clause 11, clause 16) is not elaborated yet"
+            ),
+        ]
+    );
 }
 
 /// A cast to an integer type of a string literal, a cast of a `string`

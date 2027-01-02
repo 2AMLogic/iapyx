@@ -5919,23 +5919,24 @@ impl Builder {
     /// The label after the keyword that closes a declaration, `endmodule : m`,
     /// `endfunction : f` and `endgroup : cg`, and after the `end` of a
     /// generate block, is the name of what the construct declares (IEEE 1800
-    /// A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.6.11). A mismatched
+    /// A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.5.1, A.6.11). A mismatched
     /// label is reported at the label. A match refers to the declaration.
     /// The label of `endconfig` is read with its configuration (A.1.5).
     /// The parser checks the label of a named procedural block (A.6.3).
     fn check_end_labels(&mut self) {
         let mut closed = Vec::new();
         for (element, declaration) in self.elements.iter().enumerate() {
-            let (what, end) = match declaration.kind {
-                ElementKind::Module | ElementKind::Macromodule => ("module", KW_endmodule),
-                ElementKind::Interface => ("interface", KW_endinterface),
-                ElementKind::Program => ("program", KW_endprogram),
-                ElementKind::Package => ("package", KW_endpackage),
-                ElementKind::Class => ("class", KW_endclass),
-                ElementKind::Checker => ("checker", KW_endchecker),
+            let (what, end, clause) = match declaration.kind {
+                ElementKind::Module | ElementKind::Macromodule => ("module", KW_endmodule, "A.1.2"),
+                ElementKind::Interface => ("interface", KW_endinterface, "A.1.2"),
+                ElementKind::Program => ("program", KW_endprogram, "A.1.2"),
+                ElementKind::Package => ("package", KW_endpackage, "A.1.2"),
+                ElementKind::Class => ("class", KW_endclass, "A.1.2"),
+                ElementKind::Checker => ("checker", KW_endchecker, "A.1.2"),
+                ElementKind::Primitive => ("primitive", KW_endprimitive, "A.5.1"),
                 _ => continue,
             };
-            let Some(node) = Self::end_label(&declaration.node, end) else {
+            let Some(node) = ast::end_label(&declaration.node, end) else {
                 continue;
             };
             let declared_in = self.scopes[declaration.scope].parent;
@@ -5949,7 +5950,7 @@ impl Builder {
                 node,
                 what,
                 name: declaration.name.clone(),
-                rule: format!("the label of `end{what}` is the name of the {what} (A.1.2)"),
+                rule: format!("the label of `end{what}` is the name of the {what} ({clause})"),
                 symbol,
             });
         }
@@ -5967,7 +5968,7 @@ impl Builder {
                 }
                 _ => continue,
             };
-            if let Some(node) = Self::end_label(&declaration.node, end) {
+            if let Some(node) = ast::end_label(&declaration.node, end) {
                 closed.push(ClosedLabel {
                     scope: declaration.scope,
                     file: declaration.file,
@@ -6011,7 +6012,7 @@ impl Builder {
             {
                 continue;
             }
-            let Some(label) = Self::end_label(&node, KW_end) else {
+            let Some(label) = ast::end_label(&node, KW_end) else {
                 continue;
             };
             let range = label.text_range();
@@ -6048,7 +6049,7 @@ impl Builder {
             ScopeKind::Task => ("task", KW_endtask, "A.2.4"),
             _ => ("function", KW_endfunction, "A.2.3"),
         };
-        if let Some(node) = Self::end_label(node, end) {
+        if let Some(node) = ast::end_label(node, end) {
             self.closed_label(ClosedLabel {
                 scope,
                 file,
@@ -6081,19 +6082,6 @@ impl Builder {
         }
         let symbol = named.then_some(label.symbol).flatten();
         self.connection_reference(label.scope, label.file, label.node, symbol);
-    }
-
-    /// The `NAME` after the keyword `end` that closes `node`, when a label
-    /// follows it. This assumes nested declarations have their own nodes.
-    /// Parser recovery can expose a nested closing keyword as a direct child.
-    fn end_label(node: &SyntaxNode, end: iapyx_syntax::SyntaxKind) -> Option<SyntaxNode> {
-        node.children_with_tokens()
-            .skip_while(|element| element.kind() != end)
-            .filter_map(|element| match element {
-                SyntaxElement::Node(node) if node.kind() == NAME => Some(node),
-                _ => None,
-            })
-            .next()
     }
 
     /// The names of one configuration. iapyx reads no library map file, so
@@ -8993,10 +8981,8 @@ impl Builder {
         if self.scopes[scope].kind == ScopeKind::Unit {
             for file in 0..self.files.len() {
                 let root = self.files[file].parse.syntax();
-                for item in root.children().collect::<Vec<_>>() {
-                    if item.kind() == MODULE_ITEM {
-                        self.walk(self.unit, file, &item);
-                    }
+                for item in root.child_nodes(MODULE_ITEM) {
+                    self.walk(self.unit, file, &item);
                 }
             }
             return;

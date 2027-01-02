@@ -130,6 +130,12 @@ const PROBES: &[Probe] = &[
                  localparam word_t W = word_t'(A);",
     },
     Probe {
+        section: "§6.24",
+        construct: "between kinds of array",
+        source: "typedef int queue_t[$]; localparam int B[2] = '{7, 9}; \
+                 localparam queue_t Q = queue_t'(B);",
+    },
+    Probe {
         section: "§7.5, §7.8, §7.10",
         construct: "a slice on the left-hand side",
         source: "function automatic int f(); int q[$] = '{3, 7, 9}; q[1:3] = '{7, 8, 9}; return 1; endfunction \
