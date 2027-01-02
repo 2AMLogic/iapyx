@@ -1168,9 +1168,8 @@ impl<'s> Parser<'s> {
         }
         let mut type_param = false;
         while !self.at_any(&[RPAREN, EOF]) {
-            let before = self.raw();
             self.param_decl_or_assign(&mut type_param);
-            if !self.eat(COMMA) || self.raw() == before {
+            if !self.eat(COMMA) {
                 break;
             }
             if self.at(RPAREN) {
@@ -1340,7 +1339,6 @@ impl<'s> Parser<'s> {
             if self.at(RPAREN) && (!after_comma || !non_ansi) {
                 break;
             }
-            let before = self.raw();
             self.reset_suppress();
             if non_ansi && self.at_any(&[COMMA, RPAREN]) {
                 empty_slot.get_or_insert(self.range());
@@ -1351,7 +1349,7 @@ impl<'s> Parser<'s> {
             } else {
                 self.port_or_decl(&mut verilog_ports);
             }
-            if !self.eat(COMMA) || self.raw() == before {
+            if !self.eat(COMMA) {
                 break;
             }
             after_comma = true;
@@ -1814,9 +1812,8 @@ impl<'s> Parser<'s> {
     /// `name = expression {, name = expression}`.
     fn param_assigns(&mut self) {
         loop {
-            let before = self.raw();
             self.param_assign(false);
-            if !self.eat(COMMA) || self.raw() == before {
+            if !self.eat(COMMA) {
                 break;
             }
             if self.at_any(&[SEMI, EOF]) {
@@ -1954,7 +1951,6 @@ impl<'s> Parser<'s> {
         ends_list: fn(&mut Self) -> bool,
     ) {
         loop {
-            let before = self.raw();
             let item = self.start(DECL_ITEM);
             self.operand_attributes();
             if self.at_any(&[IDENT, ESCAPED_IDENT]) {
@@ -1972,7 +1968,7 @@ impl<'s> Parser<'s> {
                 // header of a `for` (§A.6.8).
                 break;
             }
-            if !self.eat(COMMA) || self.raw() == before {
+            if !self.eat(COMMA) {
                 break;
             }
             if self.at(SEMI) {
@@ -2508,13 +2504,12 @@ impl<'s> Parser<'s> {
     /// `instance {, instance}`, each `[name [range]] ( connections )`.
     fn instances(&mut self, mut primitive: bool) {
         loop {
-            let before = self.raw();
             // The first instance with too few terminals is the one report.
             primitive &= !self.instance(Self::expr, primitive);
             if !self.eat(COMMA) {
                 break;
             }
-            if self.raw() == before || self.at(SEMI) {
+            if self.at(SEMI) {
                 break;
             }
         }
@@ -2711,10 +2706,9 @@ impl<'s> Parser<'s> {
         let list = self.start(ARG_LIST);
         self.expect(LPAREN);
         while !self.at_any(&[RPAREN, EOF]) {
-            let before = self.raw();
             self.reset_suppress();
             self.tf_port(true);
-            if !self.eat(COMMA) || self.raw() == before {
+            if !self.eat(COMMA) {
                 break;
             }
         }
@@ -3432,10 +3426,9 @@ impl<'s> Parser<'s> {
             }
         } else {
             while !self.at_any(&[RPAREN, EOF]) {
-                let before = self.raw();
                 self.reset_suppress();
                 self.udp_port_decl();
-                if !self.eat(COMMA) || self.raw() == before {
+                if !self.eat(COMMA) {
                     break;
                 }
             }
