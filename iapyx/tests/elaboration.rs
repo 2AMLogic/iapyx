@@ -401,6 +401,10 @@ fn connections_to_nested_declarations_create_implicit_nets_in_the_parent() {
             ("module inner(input wire a); endmodule", "inner i(x);"),
             ("module inner(a); input a; endmodule", "inner i(.a(~x));"),
             (
+                "module inner(output wire a); endmodule",
+                r"inner i(.a({>>{(\x )}}));",
+            ),
+            (
                 "interface inner(input wire a); endinterface",
                 "inner i(.a(x));",
             ),
@@ -3606,6 +3610,202 @@ fn an_operand_of_a_connection_or_of_a_driven_concatenation_declares_an_implicit_
             );
         }
     }
+}
+
+/// A streaming target still declares its scalar destinations (§6.10,
+/// §11.4.14.3) even while the stream itself is unsupported. Compare with
+/// the same assignment through an ordinary concatenation.
+#[test]
+fn a_streaming_target_declares_implicit_nets_for_reads_and_type_queries() {
+    for target in [
+        "{>>{a, b, d}}",
+        "{>>{(a), b, d}}",
+        "{<<{{>>{a, b}}, d}}",
+        "{<<{{a, b}, d}}",
+        "{a, b, d}",
+    ] {
+        let elaborate_target = |after: &str| {
+            let found = systemverilog(&format!(
+                "module top;\n  wire [2:0] c;\n  assign {target} = c;\n  {after}\nendmodule\n"
+            ));
+            if target == "{a, b, d}" {
+                assert!(found.diagnostics.is_empty(), "{}", found.render());
+            } else {
+                let [error] = &found.diagnostics[..] else {
+                    panic!("{target}: {}", found.render());
+                };
+                assert_eq!(error.code, Code::Unsupported);
+                assert_eq!(error.section, Some(Section::SvExpressions));
+                assert_eq!(
+                    found.design.sources().text(error.loc.unwrap()),
+                    Some(target)
+                );
+            }
+            found
+        };
+
+        let found = elaborate_target("wire z = a & b;");
+        let design = &found.design;
+        let [a, b, d] = ["top.a", "top.b", "top.d"].map(|path| object(&found, path));
+        let implicit: Vec<_> = design
+            .objects_of(instance(&found, "top"))
+            .iter()
+            .copied()
+            .filter(|&id| design.object(id).implicit)
+            .collect();
+        assert_eq!(implicit, [a, b, d], "{target}");
+        for id in implicit {
+            let net = design.object(id);
+            assert_eq!(net.kind, ObjKind::Net(NetType::Wire));
+            let ty = design.r#type(net.ty);
+            assert_eq!(ty.width(), Some(1));
+            assert!(ty.packed.is_empty() && ty.unpacked.is_empty());
+        }
+        let [_, (z, rhs)] = assigns(&found, "top")[..] else {
+            panic!("{target}: expected the assignment and the initializer");
+        };
+        assert_eq!(expr(&found, z).kind, Ref(object(&found, "top.z")));
+        assert_eq!(operands(&found, rhs), [a, b]);
+
+        let found = elaborate_target(
+            "localparam A = $bits(a), B = $bits(b), D = $bits(d);
+             if (A == 1 && B == 1 && D == 1) begin : one wire ok; end",
+        );
+        for path in ["top.A", "top.B", "top.D"] {
+            assert_eq!(
+                parameter_value(&found, path),
+                Const::int(1, 32, true),
+                "{target}: {path}"
+            );
+        }
+        object(&found, "top.one.ok");
+    }
+}
+
+/// Lowering reports the read and planning reports the `$bits` argument.
+fn assert_undeclared_read_and_query(errors: &[String], name: &str) {
+    assert!(
+        has(errors, &format!("nothing declares `{name}`")),
+        "{errors:?}"
+    );
+    assert!(
+        has(errors, &format!("`{name}` is not a name this scope knows")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn a_rejected_assignment_target_declares_no_nets_for_reads_or_type_queries() {
+    for target in ["{>>{a, f(c[0])}}", "{a, f(c[0])}"] {
+        let found = systemverilog(&format!(
+            "module top;
+               wire [1:0] c;
+               function f(input x); f = x; endfunction
+               assign {target} = c;
+               wire z = a;
+               if ($bits(a) == 1) begin : one wire ok; end
+             endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 3, "{target}: {errors:?}");
+        assert!(
+            has(&errors, "a call result is not a variable"),
+            "{errors:?}"
+        );
+        assert_undeclared_read_and_query(&errors, "a");
+        assert_eq!(found.design.find("top.a"), None);
+        assert_eq!(found.design.find("top.one.ok"), None);
+    }
+}
+
+#[test]
+fn a_streaming_target_distinguishes_keywords_from_escaped_identifiers() {
+    let elaborate = |target: &str| {
+        systemverilog(&format!(
+            r"module top;
+                wire [2:0] c;
+                assign {target} = c;
+                wire z = \this & \super & d;
+                localparam A = $bits(\this ), B = $bits(\super );
+              endmodule"
+        ))
+    };
+    for target in ["{>>{this, super, d}}", "{this, super, d}"] {
+        let found = elaborate(target);
+        let errors = problems(&found, Severity::Error);
+        for name in ["this", "super"] {
+            assert_eq!(found.design.find(&format!("top.{name}")), None);
+            assert_undeclared_read_and_query(&errors, &format!("\\{name}"));
+        }
+        assert_eq!(
+            operands(&found, assigns(&found, "top")[1].1),
+            [object(&found, "top.d")]
+        );
+    }
+
+    let found = elaborate(r"{>>{\this , \super , d}}");
+    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+    assert_eq!(found.diagnostics[0].code, Code::Unsupported);
+    let nets = ["top.this", "top.super", "top.d"].map(|path| object(&found, path));
+    assert!(nets.iter().all(|&net| found.design.object(net).implicit));
+    assert_eq!(operands(&found, assigns(&found, "top")[1].1), nets);
+    for path in ["top.A", "top.B"] {
+        assert_eq!(parameter_value(&found, path), Const::int(1, 32, true));
+    }
+}
+
+#[test]
+fn a_streaming_target_excludes_the_slice_size_selects_and_with_ranges() {
+    let found = systemverilog(
+        "module top;
+           wire [2:0] c;
+           assign {<<size{x[i], y with [j], d}} = c;
+           wire z = size & x & i & y & j & d;
+           localparam S = $bits(size), X = $bits(x), I = $bits(i),
+                      Y = $bits(y), J = $bits(j), D = $bits(d);
+         endmodule",
+    );
+    let d = object(&found, "top.d");
+    assert!(found.design.object(d).implicit);
+    assert_eq!(operands(&found, assigns(&found, "top")[1].1), [d]);
+    assert_eq!(parameter_value(&found, "top.D"), Const::int(1, 32, true));
+    let errors = problems(&found, Severity::Error);
+    let excluded = ["size", "x", "i", "y", "j"];
+    assert_eq!(errors.len(), 1 + 2 * excluded.len(), "{}", found.render());
+    for name in excluded {
+        assert_eq!(found.design.find(&format!("top.{name}")), None);
+        assert_undeclared_read_and_query(&errors, name);
+    }
+}
+
+#[test]
+fn a_streaming_target_respects_default_nettype_none() {
+    let found = systemverilog(
+        "`default_nettype none
+         module top;
+           wire [2:0] c;
+           assign {>>{a, b, d}} = c;
+           wire z = a & b;
+           localparam D = $bits(d);
+         endmodule",
+    );
+    for name in ["a", "b", "d"] {
+        assert_eq!(found.design.find(&format!("top.{name}")), None);
+        assert!(
+            found.diagnostics.iter().any(|error| {
+                error.code == Code::Undeclared
+                    && found.design.sources().text(error.loc.unwrap()) == Some(name)
+                    && error.message.contains("default_nettype none")
+            }),
+            "{}",
+            found.render()
+        );
+    }
+    let errors = problems(&found, Severity::Error);
+    assert!(
+        has(&errors, "`d` is not a name this scope knows"),
+        "{errors:?}"
+    );
 }
 
 /// Each use of an undeclared name in one scope is the one net, of the

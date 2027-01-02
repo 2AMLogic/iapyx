@@ -86,6 +86,16 @@ impl SourceFile {
             .clone()
             .unwrap_or_else(|| SourceUnit::file(&self.name, self.parse.source().into()))
     }
+
+    /// A write to a call result, even inside a concatenation, gives a parser
+    /// error at the start of the target without an error node. Planning and
+    /// lowering must both skip that target.
+    fn rejects_assignment_target(&self, target: &SyntaxNode) -> bool {
+        let start = target.text_range().start;
+        self.parse.diagnostics().iter().any(|diagnostic| {
+            diagnostic.severity == iapyx_syntax::Severity::Error && diagnostic.range.start == start
+        })
+    }
 }
 
 impl Diagnostic {
@@ -2235,18 +2245,9 @@ impl Elaborator<'_> {
     }
 
     pub(crate) fn assignment_target(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
-        // SystemVerilog diagnoses a write to a call result at the start
-        // of the target, including a call nested in a concatenation.
         let loc = self.loc(node);
         if ctx.implicit_nets == ImplicitNets::Target
-            && self.hierarchy.files[self.unit as usize]
-                .parse
-                .diagnostics()
-                .iter()
-                .any(|diagnostic| {
-                    diagnostic.severity == iapyx_syntax::Severity::Error
-                        && diagnostic.range.start == node.text_range().start
-                })
+            && self.hierarchy.files[self.unit as usize].rejects_assignment_target(node)
         {
             return self.unread_expr(loc);
         }
