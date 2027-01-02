@@ -23,8 +23,8 @@ use super::{
 };
 use crate::design::{
     Code, Const, Design, Diagnostic, Dim, Direction, Element, Expr, ExprId, ExprKind, Loc,
-    NetProps, NetType, ObjKind, Object, ObjectId, ParameterOrigin, Port, Section, Severity,
-    SubroutineKind, Type, TypeId,
+    NetProps, NetType, ObjKind, Object, ObjectId, ParameterOrigin, Port, ScopeKind, Section,
+    Severity, SubroutineKind, Type, TypeId,
 };
 use crate::typing::data_type::{ArrayDimension, DataType};
 use crate::typing::scope::{identifier_key, DelayCorner};
@@ -1834,10 +1834,30 @@ impl Elaborator<'_> {
                 }
                 matches!(object.kind, ObjKind::Var | ObjKind::Net(_) | ObjKind::Event).then(|| {
                     let ty = super::plan::data_type(declared);
-                    if ctx.initializer.is_some_and(|owner| matches!(
-                        design.subroutine(owner).kind, SubroutineKind::Function { returns: Some(result) } if result == id
-                    )) {
-                        super::plan::Declaration::FunctionResult(ty)
+                    let owner = ctx.initializer.or(ctx.function);
+                    if owner.is_some_and(|owner| {
+                        matches!(
+                            design.subroutine(owner).kind,
+                            SubroutineKind::Function { returns: Some(result) } if result == id
+                        )
+                    }) {
+                        return super::plan::Declaration::FunctionResult(ty);
+                    }
+                    // A variable of a subroutine, in its own scope or in a
+                    // block of it, has its value from a call.
+                    let mut scope = object.scope;
+                    let local = loop {
+                        match design.scope(scope).kind {
+                            ScopeKind::Subroutine => break true,
+                            ScopeKind::Instance | ScopeKind::Generate => break false,
+                            _ => match design.scope(scope).parent {
+                                Some(parent) => scope = parent,
+                                None => break false,
+                            },
+                        }
+                    };
+                    if local {
+                        super::plan::Declaration::Local(ty)
                     } else {
                         super::plan::Declaration::LoweredVariable(ty)
                     }

@@ -59,6 +59,7 @@ impl Ctx {
             implicit_nets: ImplicitNets::None,
             destination: false,
             initializer: None,
+            function: None,
             names: HierarchicalNames::Read,
             body: crate::body_rules::Body::Process,
         }
@@ -91,6 +92,11 @@ impl Ctx {
             Section::Specify,
             "a hierarchical name in a specify block",
         ))
+    }
+
+    /// Whether this is the scope of an expression of a specify block.
+    pub(super) fn specify_block(&self) -> bool {
+        matches!(self.names, HierarchicalNames::Unread(Section::Specify, _))
     }
 
     /// A connection of an instance, split between the elements of an array
@@ -373,6 +379,15 @@ pub(super) enum Check {
     },
     /// An operand of a concatenation target is no `real`.
     TargetOperand(ExprId),
+    /// An expression a rule of the language reads as a value, typed again
+    /// once the hierarchical names inside it resolve: what it takes to type
+    /// it, the type it is the source of an assignment to, if any, and the
+    /// code its errors are reported under.
+    Value {
+        retype: Retype,
+        target: Option<DataType>,
+        code: Code,
+    },
     /// Check a select's type and any constant requirement after its
     /// hierarchical names resolve (IEEE 1800-2017 §11.5.1, §10.2).
     SelectOperand {
@@ -1275,7 +1290,7 @@ impl Elaborator<'_> {
         }
     }
 
-    /// Reports what `run` finds, unless it was held back for a call of the
+    /// Reports what `run` finds in the source unit of `scope`, unless it was held back for a call of the
     /// subroutine around `scope` and none reaches it.
     fn in_scope_of(
         &mut self,
@@ -1288,8 +1303,16 @@ impl Elaborator<'_> {
             && self
                 .subroutine_around(tree, scope)
                 .is_some_and(|id| !self.called.contains(&id));
+        // What waited is read where it was written, whichever source unit
+        // was lowered last.
+        let unit = self
+            .scopes_around(scope)
+            .find_map(|scope| self.plan_scopes.get(&scope))
+            .map_or(self.unit, |&planned| {
+                self.hierarchy.scopes[planned].file as u32
+            });
         self.deferring = uncalled.then(Vec::new);
-        run(self);
+        self.in_unit(unit, run);
         self.deferring = None;
     }
 
@@ -2358,6 +2381,20 @@ impl Elaborator<'_> {
                 }
             }
             Check::TargetOperand(operand) => self.check_target_operand(operand),
+            Check::Value {
+                retype,
+                target,
+                code,
+            } => {
+                let loc = self.loc(&retype.value);
+                self.retyped_by(
+                    retype,
+                    loc,
+                    met,
+                    |evaluator, value| evaluator.type_in_target(value, target.as_ref()),
+                    code,
+                );
+            }
             Check::ReplicationCount {
                 replication,
                 needs_runtime,
@@ -2479,6 +2516,25 @@ impl Elaborator<'_> {
     /// The type of a value, read with what each hierarchical name inside it
     /// turned out to hold. A name that leads nowhere leaves it unknown.
     fn retyped(&mut self, retype: Retype, loc: Loc, met: &[Reference]) -> Option<DataType> {
+        self.retyped_by(
+            retype,
+            loc,
+            met,
+            |evaluator, value| evaluator.type_of(value),
+            Code::Assignment,
+        )
+    }
+
+    /// [`Self::retyped`] reading the value through `read`, in the type of a
+    /// target or on its own, and reporting what it finds under `code`.
+    fn retyped_by(
+        &mut self,
+        retype: Retype,
+        loc: Loc,
+        met: &[Reference],
+        read: impl FnOnce(&mut Evaluator<'_>, &SyntaxNode) -> DataType,
+        code: Code,
+    ) -> Option<DataType> {
         let Retype {
             ctx,
             fixed_slices,
@@ -2512,7 +2568,7 @@ impl Elaborator<'_> {
                 site,
                 lowered,
                 |evaluator| {
-                    let ty = evaluator.type_of(value);
+                    let ty = read(evaluator, value);
                     depth_limited = evaluator.depth_limited();
                     ty
                 },
@@ -2523,11 +2579,11 @@ impl Elaborator<'_> {
             Err(found) => found,
         };
         if !(depth_limited && by_operand) {
-            self.report_resolved(loc, &found);
+            self.report_resolved(loc, &found, code);
             return None;
         }
         let (in_operands, aggregates) = self.type_operands(ctx, value, loc, lowered, false);
-        self.report_resolved(loc, &in_operands);
+        self.report_resolved(loc, &in_operands, code);
         for aggregate in aggregates {
             if !self.reported_around(aggregate.loc) {
                 self.report(aggregate);
@@ -2541,7 +2597,7 @@ impl Elaborator<'_> {
                     .loc
                     .is_some_and(|at| self.reported_in_apart_from_selects(at))
             {
-                self.report_resolved(loc, std::slice::from_ref(diagnostic));
+                self.report_resolved(loc, std::slice::from_ref(diagnostic), code);
             }
         }
         None
@@ -2550,20 +2606,24 @@ impl Elaborator<'_> {
     /// Reports what a read with resolved names finds in the value at `loc`.
     /// Resolution checks casts and clockvar selects itself: their
     /// diagnostics stand, and a different operand is still reported.
-    fn report_resolved(&mut self, loc: Loc, found: &[Diagnostic]) {
+    fn report_resolved(&mut self, loc: Loc, found: &[Diagnostic], code: Code) {
         for diagnostic in found {
             if !self.reported_around(diagnostic.loc) {
-                self.report_in_value(loc, std::slice::from_ref(diagnostic));
+                self.report_in_value(loc, std::slice::from_ref(diagnostic), code);
             }
         }
     }
 
-    /// Whether an error was reported at a place that holds `at`.
+    /// Whether an error was reported at a place that holds `at`, or at one
+    /// `at` holds: what the layer found of an operand says nothing new
+    /// beside the error lowering reported in it.
     fn reported_around(&self, at: Option<Loc>) -> bool {
         at.is_some_and(|at| {
             self.diagnostics.iter().any(|prior| {
                 prior.severity == crate::design::Severity::Error
-                    && prior.loc.is_some_and(|reported| reported.contains(at))
+                    && prior
+                        .loc
+                        .is_some_and(|reported| reported.contains(at) || at.contains(reported))
             })
         })
     }

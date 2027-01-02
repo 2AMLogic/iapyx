@@ -20,7 +20,7 @@ use crate::typing::value::convert_string_bits;
 use crate::typing::{ArrayDimension, ArrayType, DataType, Range};
 
 /// The type the bound port expression receives from each instance's share.
-enum PortShape {
+pub(super) enum PortShape {
     Packed(u64),
     Unpacked(ArrayType),
 }
@@ -697,7 +697,7 @@ impl Elaborator<'_> {
 
     /// A non-ANSI select or concatenation receives a packed value of the
     /// bound expression's width, even if its object has a different width.
-    fn port_shape(
+    pub(super) fn port_shape(
         &self,
         ctx: Ctx,
         def: DefId,
@@ -1065,7 +1065,11 @@ impl Elaborator<'_> {
                 }
                 (Ok(PortShape::Packed(width)), None) => {
                     let share = self.array_share(actual, width, element, loc);
-                    if let Share::Mismatch(found) = share {
+                    // A destination was checked where it was written: the
+                    // width of one in error says nothing more.
+                    let refused = port.direction.is_some_and(super::Direction::is_driven)
+                        && self.reported_in_apart_from_selects(self.design().expr(actual).loc);
+                    if let (Share::Mismatch(found), false) = (&share, refused) {
                         let text = self.design().expr_text(actual);
                         let port = port_description(port);
                         self.error(

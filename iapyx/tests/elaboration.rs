@@ -7135,6 +7135,68 @@ fn a_constant_function_that_assigns_a_concatenation_gives_elaboration_its_value(
     }
 }
 
+/// The parameter a constant function gives through a concatenation it
+/// assigns declares the range of a net: the sum is read in the five bits of
+/// `{c, s}` (IEEE 1364-2005 §5.4.1, §9.2), so 9 + 8 keeps its carry.
+#[test]
+fn a_range_reads_the_carry_a_constant_function_assigns_to_a_concatenation() {
+    let text = "module top;
+           function automatic [4:0] add(input [3:0] a, input [3:0] b);
+             reg c; reg [3:0] s;
+             begin {c, s} = a + b; add = {c, s}; end
+           endfunction
+           localparam P = add(4'd9, 4'd8);
+           wire [P-1:0] result;
+         endmodule";
+    for (language, found) in both_languages(text) {
+        assert_eq!(lines(&found), [""; 0], "{language}");
+        assert_eq!(
+            top_parameter(&found, "P"),
+            Some(Const::int(17, 5, false)),
+            "{language}"
+        );
+        let result = found.design.object(object(&found, "top.result"));
+        assert_eq!(
+            found.design.r#type(result.ty).packed,
+            [Dim::new(16, 0)],
+            "{language}"
+        );
+    }
+}
+
+/// The result of a string method is no `variable_lvalue` (IEEE 1800-2017
+/// Annex A.8.2, A.8.5), so as an operand of a concatenation a constant
+/// function assigns it is one error that stands at the operand: where the
+/// write runs, where `if (0)` guards it and where the only call of the
+/// function is in the arm of a conditional that is not selected.
+#[test]
+fn a_string_method_in_a_concatenation_target_is_one_error_at_the_operand() {
+    for (operand, message) in [
+        ("s.len", "the assignment target shall be a variable"),
+        (
+            "s.toupper().len",
+            "what a concatenation assigns shall be a variable, a select of one or a \
+             concatenation of these",
+        ),
+    ] {
+        for (guard, value) in [("", "f()"), ("if (0) ", "f()"), ("", "1 ? 0 : f()")] {
+            let text = format!(
+                "module top;
+                   function automatic int f();
+                     string s;
+                     int i;
+                     {guard}{{{operand}, i}} = 3;
+                     return 1;
+                   endfunction
+                   localparam int P = {value};
+                 endmodule"
+            );
+            let found = systemverilog(&text);
+            assert_eq!(errors_at(&found), [(operand, message)], "{text}");
+        }
+    }
+}
+
 /// An optional fold of a port expression can fail even when its operand
 /// is constant. An array needs the actual width, so its evaluator reports
 /// the unsupported construct. A failed parameter has its own diagnostic.
@@ -10209,12 +10271,21 @@ fn an_unpacked_slice_with_unknown_bounds_is_still_an_array_at_a_terminal() {
   buf b(y, d[1:X]);
 endmodule\n";
     for found in [plain(text), systemverilog(text)] {
-        assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
-        let diagnostic = &found.diagnostics[0];
-        assert_eq!(diagnostic.code, Code::Connection);
-        assert_eq!(diagnostic.severity, Severity::Error);
+        // The terminal refuses the array, and the terminal is typed as a
+        // value, which refuses a slice whose bound is unknown (§11.5.1).
+        assert_eq!(found.diagnostics.len(), 2, "{}", found.render());
+        let [bounds, terminal] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render())
+        };
+        assert_eq!(bounds.code, Code::Assignment);
+        assert_eq!(
+            bounds.message,
+            "the bounds and the width of a slice shall be known constants"
+        );
+        assert_eq!(terminal.code, Code::Connection);
+        assert_eq!(terminal.severity, Severity::Error);
         assert!(
-            diagnostic.message.contains("`d[1:X]` has `[?:?][4:3]`"),
+            terminal.message.contains("`d[1:X]` has `[?:?][4:3]`"),
             "{}",
             found.render()
         );
@@ -10256,8 +10327,26 @@ fn terminal_diagnostics_keep_reversed_and_out_of_range_slice_bounds() {
   buf t(b, d[2:9]);
 endmodule\n";
     for found in [plain(text), systemverilog(text)] {
-        assert_eq!(found.diagnostics.len(), 2, "{}", found.render());
-        for (diagnostic, bounds) in found.diagnostics.iter().zip(["[2:1]", "[2:9]"]) {
+        // Each terminal refuses the array, and the terminal typed as a
+        // value refuses the reversed slice as any read does (§11.5.1);
+        // a slice past the declared bound is the terminal's error alone.
+        assert_eq!(found.diagnostics.len(), 3, "{}", found.render());
+        let reversed = found
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code != Code::Connection);
+        assert_eq!(
+            reversed.map(|diagnostic| diagnostic.message.as_str()),
+            Some("the slice reverses the declared array direction"),
+            "{}",
+            found.render()
+        );
+        for (diagnostic, bounds) in found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == Code::Connection)
+            .zip(["[2:1]", "[2:9]"])
+        {
             let detail = format!("`d{bounds}` has `{bounds}`");
             assert_eq!(diagnostic.code, Code::Connection);
             assert!(diagnostic.message.contains(&detail), "{}", found.render());
@@ -14019,6 +14108,376 @@ fn array_arguments_keep_the_formal_type_after_hierarchical_resolution() {
     }
 }
 
+const REAL_OPERAND: &str = "an operand of a concatenation shall be integral, and this is a real";
+
+/// An expression of a process that a rule of the language reads as a value
+/// is typed as the value of an assignment is (#1475): a condition, a count,
+/// a delay, an event control, an argument, a return, a default, a
+/// connection, a terminal and the index of a destination report a `real`
+/// operand of a concatenation (IEEE 1800-2017 §11.4.12) and the empty
+/// braces that no unpacked array takes (§10.10) once, at the operand. A
+/// `§` marks the operand. A hierarchical name hides what stands beside it
+/// from the first read, and the expression is typed again once the name
+/// resolves (§23.6); a path that leads nowhere is the one error of its
+/// expression. A default is typed once, where it is declared, however many
+/// calls use it.
+#[test]
+fn a_value_of_a_process_is_typed_and_typed_again_once_its_hierarchical_name_resolves() {
+    // The module around `body`, with the one `§` of `body` marking an
+    // operand: where the mark stands, and what elaboration reports.
+    let read = |body: &str| {
+        let text = format!(
+            "module leaf(input logic [7:0] a);\n  logic [7:0] p;\n  real r;\nendmodule\n\
+             module sink(input logic [7:0] a);\nendmodule\n\
+             module top;\n  leaf u();\n  sink v();\n  int x;\n  logic [7:0] w;\n  \
+             wire c, d;\n  real r;\n{body}\nendmodule\n"
+        );
+        let at = text.find('§').map(|at| {
+            let line = text[..at].matches('\n').count() + 1;
+            let column = at - text[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
+            format!("top.sv:{line}:{column}")
+        });
+        (at, systemverilog(&text.replacen('§', "", 1)))
+    };
+    let braces: &str = EMPTY_BRACES;
+    let real: &str = REAL_OPERAND;
+    for (body, message, code, valid) in [
+        // Conditions and counts.
+        ("  initial if ({u.p, §{}}) x = 1;", braces, Code::Assignment, "  initial if ({u.p, 1'b0}) x = 1;"),
+        ("  initial if ({§u.r, 1'b0}) x = 1;", real, Code::Assignment, "  initial if ({1'b0, 1'b0}) x = 1;"),
+        ("  initial while ({u.p, §{}}) x = 1;", braces, Code::Assignment, "  initial while ({u.p, 1'b0}) x = 1;"),
+        ("  initial do x = 1; while ({u.p, §{}});", braces, Code::Assignment, "  initial do x = 1; while ({u.p, 1'b0});"),
+        ("  initial for (x = 0; {u.p, §{}}; x++) x = 1;", braces, Code::Assignment, "  initial for (x = 0; {u.p, 1'b0}; x++) x = 1;"),
+        ("  initial wait ({u.p, §{}}) x = 1;", braces, Code::Assignment, "  initial wait ({u.p, 1'b0}) x = 1;"),
+        ("  initial assert ({u.p, §{}}) x = 1;", braces, Code::Assignment, "  initial assert ({u.p, 1'b0}) x = 1;"),
+        ("  initial repeat ({u.p, §{}}) x = 1;", braces, Code::Assignment, "  initial repeat ({u.p, 1'b0}) x = 1;"),
+        ("  initial case ({u.p, §{}}) 1: x = 1; endcase", braces, Code::Assignment, "  initial case ({u.p, 1'b0}) 1: x = 1; endcase"),
+        ("  initial case (x) {u.p, §{}}: x = 1; endcase", braces, Code::Assignment, "  initial case (x) {u.p, 1'b0}: x = 1; endcase"),
+        // Timing.
+        ("  initial #({u.p, §{}}) x = 1;", braces, Code::Assignment, "  initial #({u.p, 1'b0}) x = 1;"),
+        ("  initial @({u.p, §{}}) x = 1;", braces, Code::EventControl, "  initial @({u.p, 1'b0}) x = 1;"),
+        ("  initial @(posedge w iff ({u.p, §{}})) x = 1;", braces, Code::Assignment, "  initial @(posedge w iff ({u.p, 1'b0})) x = 1;"),
+        // The operand of an operator assignment and the index of a destination.
+        ("  initial x += {u.p, §{}};", braces, Code::Assignment, "  initial x += {u.p, 1'b0};"),
+        ("  initial w[{u.p, §{}}] = 1;", braces, Code::Range, "  initial w[{u.p, 1'b0}] = 1;"),
+        ("  initial assign w[{§u.r, 1'b0}] = 1;", real, Code::Range, "  initial assign w[{1'b0, 1'b0}] = 1;"),
+        // An operator assignment reads its destination too: one error for both.
+        ("  initial w[{u.p, §{}}] += 1;", braces, Code::Range, "  initial w[{u.p, 1'b0}] += 1;"),
+        ("  initial {w[{u.p, §{}}], x} = 1;", braces, Code::Range, "  initial {w[{u.p, 1'b0}], x} = 1;"),
+        // System task arguments.
+        ("  initial $display({u.p, §{}});", braces, Code::Assignment, "  initial $display({u.p, 1'b0});"),
+        ("  initial $display(\"%p\", {§u.r, 1'b0});", real, Code::Assignment, "  initial $display(\"%p\", {1'b0, 1'b0});"),
+        // Arguments, returns and defaults.
+        (
+            "  task automatic t(input int a); endtask\n  initial t({u.p, §{}});",
+            braces,
+            Code::Assignment,
+            "  task automatic t(input int a); endtask\n  initial t({u.p, 1'b0});",
+        ),
+        (
+            "  function automatic void f(input int a); endfunction\n  initial f({u.p, §{}});",
+            braces,
+            Code::Assignment,
+            "  function automatic void f(input int a); endfunction\n  initial f({u.p, 1'b0});",
+        ),
+        (
+            "  function automatic int g(); return {u.p, §{}}; endfunction\n  initial x = g();",
+            braces,
+            Code::Assignment,
+            "  function automatic int g(); return {u.p, 1'b0}; endfunction\n  initial x = g();",
+        ),
+        (
+            "  function automatic int h(input int a = {u.p, §{}}); return a; endfunction\n  initial x = h();",
+            braces,
+            Code::Assignment,
+            "  function automatic int h(input int a = {u.p, 1'b0}); return a; endfunction\n  initial x = h();",
+        ),
+        (
+            "  function automatic int h(input int a = {u.p, §{}}); return a; endfunction\n  initial x = h();\n  initial x = h();",
+            braces,
+            Code::Assignment,
+            "  function automatic int h(input int a = {u.p, 1'b0}); return a; endfunction\n  initial x = h();\n  initial x = h();",
+        ),
+        // Terminals and connections.
+        ("  and g(c, {u.p, §{}}, d);", braces, Code::Assignment, "  and g(c, {u.p, 1'b0}, d);"),
+        ("  sink s(.a({u.p, §{}}));", braces, Code::Assignment, "  sink s(.a({u.p, 1'b0}));"),
+        ("  sink s({u.p, §{}});", braces, Code::Assignment, "  sink s({u.p, 1'b0});"),
+        // Braces before the name are read at once, and a name that is a
+        // `real` once it resolves is read then.
+        ("  initial if ({{§{}, u.p}}) x = 1;", braces, Code::Assignment, "  initial if ({u.p, u.p}) x = 1;"),
+        ("  initial if ({1'b0, §u.r}) x = 1;", real, Code::Assignment, "  initial if ({1'b0, 1'b0}) x = 1;"),
+    ] {
+        let (at, found) = read(body);
+        let at = at.expect("a mark");
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{body}: {}", found.render());
+        };
+        assert_eq!(diagnostic.code, code, "{body}");
+        assert_eq!(diagnostic.message, message, "{body}");
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("{at}: {message}")],
+            "{body}"
+        );
+        assert!(found.design.is_complete(), "{body}");
+        // The same with an integral operand where the name stands, and the
+        // braces holding an operand, is read with no diagnostic.
+        let (_, found) = read(valid);
+        assert!(found.diagnostics.is_empty(), "{valid}: {}", found.render());
+        assert!(found.design.is_complete(), "{valid}");
+    }
+    // A path that leads nowhere is the one error of its expression.
+    let (at, found) = read("  initial if ({u.§missing, {}}) x = 1;");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!(
+            "{}: the module `leaf` declares no `missing`",
+            at.unwrap()
+        )]
+    );
+    // Two places report two errors, in source order.
+    let found = systemverilog(
+        "module top; int x; initial if ({1.5, 2'b10}) x = 1; initial x = {1.5, 2'b10}; endmodule",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            format!("top.sv:1:33: {REAL_OPERAND}"),
+            format!("top.sv:1:66: {REAL_OPERAND}"),
+        ]
+    );
+    // A function that calls itself is typed without refusing the call, and
+    // a default may read the argument declared before it.
+    for text in [
+        "module top; int x;\n  function automatic int fact(input int n); if (n <= 1) return 1; \
+         return n * fact(n - 1); endfunction\n  initial x = fact(3);\nendmodule",
+        "module top; int q[3][4];\n  function automatic int f(input int a, input int b = \
+         $size(q, a)); return b; endfunction\n  int z = f(1);\n  initial $display(f(2));\n\
+         endmodule",
+    ] {
+        let found = systemverilog(text);
+        assert!(found.diagnostics.is_empty(), "{text}: {}", found.render());
+    }
+}
+
+/// A dimension of an array query is any expression (IEEE 1800-2017 §20.7,
+/// Syntax 20-8), so a value the design reads as it runs may take it from a
+/// variable or a hierarchical name. A constant expression may not, one
+/// written inside such a value among them, and what is wrong with the
+/// dimension itself is still one error.
+#[test]
+fn a_dimension_that_runs_is_typed_and_one_in_a_constant_is_refused() {
+    let read = |item: &str| {
+        systemverilog(&format!(
+            "module leaf(input int a); int p; endmodule\nmodule top;\n  int q[3][4]; int d = 1; \
+             int x; logic [7:0] v; wire [31:0] n; real r; leaf u();\n  {item}\nendmodule\n"
+        ))
+    };
+    for query in [
+        "$size(q, d)",
+        "$size(q, u.p)",
+        "$left(q, d + 1)",
+        "$low(q, v[d])",
+        "$increment(q, $size(q, d))",
+        "$size(q, $urandom)",
+    ] {
+        for item in [
+            "initial for (int i = 1; i <= @; i++) x = 1;",
+            "initial if (@) x = 1;",
+            "initial x = @;",
+            "initial x += @;",
+            "initial v[@] = 1;",
+            "initial #(@) $display(\"%0d\", {@, 1'b0});",
+            "assign n = @;",
+            "leaf y(.a(@));",
+            "task t(input int a); endtask initial t(@);",
+            "function automatic int g(input int a = @); return a + @; endfunction initial x = g();",
+        ] {
+            let item = item.replace('@', query);
+            let found = read(&item);
+            assert!(found.diagnostics.is_empty(), "{item}: {}", found.render());
+        }
+    }
+    let constant = "`d` is a variable: a constant expression may only read parameters, \
+                    localparams, specparams, genvars and the members of enums";
+    let positive = "the dimension shall be a positive constant";
+    for (item, message) in [
+        ("localparam int P = $size(q, §d);", constant),
+        ("logic [$size(q, §d):0] w;", constant),
+        ("if ($size(q, §d)) begin end", constant),
+        ("initial x = {$size(q, §d){1'b1}};", constant),
+        ("initial if (v[0 +: $size(q, §d)]) x = 1;", constant),
+        ("initial if ($size(q, §0)) x = 1;", positive),
+        ("initial if ($size(q, §r)) x = 1;", positive),
+        ("initial if ($size(q, d + $size(q, §0))) x = 1;", positive),
+        ("initial if ($size(q, {§1.5, 1'b1})) x = 1;", REAL_OPERAND),
+        ("initial if ($size(q, {u.p, §{}})) x = 1;", EMPTY_BRACES),
+    ] {
+        let column = item.find('§').expect("the operand") + 3;
+        let found = read(&item.replacen('§', "", 1));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:4:{column}: {message}")],
+            "{item}"
+        );
+    }
+}
+
+/// A destination an instance array splits says once that it is none.
+#[test]
+fn empty_braces_an_output_of_an_instance_array_connects_are_one_error() {
+    let found = systemverilog(
+        "module leaf(output logic [7:0] a); endmodule\n\
+         module top; leaf y[1:0](.a({})); endmodule",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!("top.sv:2:28: {EMPTY_BRACES}")]
+    );
+    let found = systemverilog(
+        "module leaf(output logic [7:0] a); endmodule\n\
+         module top; wire [2:0] w; leaf y[1:0](.a(w)); endmodule",
+    );
+    let errors = problems(&found, Severity::Error);
+    assert!(
+        matches!(&errors[..], [error] if error.contains("takes `8` bits")),
+        "{errors:?}"
+    );
+}
+
+/// A value is read where it was written, whichever source unit was lowered
+/// last: an input actual, which waits for the ports of the child, and a
+/// value that waits for a hierarchical name.
+#[test]
+fn a_value_that_waits_is_typed_in_the_source_unit_it_was_written_in() {
+    let parse = |text: &str| Language::SystemVerilog.parse(text);
+    for (first, second, expected) in [
+        (
+            ("leaf.sv", "module leaf(input [3:0] a); endmodule"),
+            (
+                "top.sv",
+                "module top; leaf u(.a({1.5, 2'b10})); leaf v({}); endmodule",
+            ),
+            vec![
+                format!("top.sv:1:24: {REAL_OPERAND}"),
+                format!("top.sv:1:46: {EMPTY_BRACES}"),
+            ],
+        ),
+        (
+            (
+                "mid.sv",
+                "module child; real r; endmodule\n\
+                 module mid; child u(); int x; initial if ({u.r, 1'b0}) x = 1; endmodule",
+            ),
+            ("top.sv", "module top; mid m(); endmodule"),
+            vec![format!("mid.sv:2:44: {REAL_OPERAND}")],
+        ),
+        // The resolved call types its actual where the call stands.
+        (
+            (
+                "leaf.sv",
+                "module leaf; task automatic t(input int a); endtask endmodule",
+            ),
+            (
+                "top.sv",
+                "module top; leaf u(); initial u.t({1.5, 2'b10}); endmodule",
+            ),
+            vec![format!("top.sv:1:36: {REAL_OPERAND}")],
+        ),
+    ] {
+        for files in [[first, second], [second, first]] {
+            let files = files.map(|(name, text)| SourceFile::new(name, parse(text)));
+            let found = elaborate(files.into(), None);
+            assert_eq!(problems(&found, Severity::Error), expected);
+        }
+    }
+}
+
+/// A rule can read a value inside the value another reads: each invalid
+/// operand is one error, and two operands are two.
+#[test]
+fn an_operand_two_rules_read_is_reported_once() {
+    for (body, marks) in [
+        ("initial v[$clog2(§{})] = 1;", vec![EMPTY_BRACES]),
+        (
+            "initial @($clog2({§1.5, 2'b10})) v = 1;",
+            vec![REAL_OPERAND],
+        ),
+        (
+            "initial v[$clog2(§{}) + $clog2({§1.5, 1'b1})] = 1;",
+            vec![EMPTY_BRACES, REAL_OPERAND],
+        ),
+        (
+            "task automatic t(); v[$clog2(§{})] = 1; endtask initial t();",
+            vec![EMPTY_BRACES],
+        ),
+        // No call reaches the body, and what it holds hides nothing of the
+        // process beside it.
+        (
+            "task automatic t(); v[$clog2({})] = 1; endtask initial v[$clog2(§{})] = 1;",
+            vec![EMPTY_BRACES],
+        ),
+    ] {
+        let found = one_error_at_each_mark(body, &marks);
+        assert!(found.design.is_complete(), "{body}");
+    }
+}
+
+/// The index of a written actual is a value, as the index of any
+/// destination is (IEEE 1800-2017 §13.5.1).
+#[test]
+fn an_index_of_a_written_actual_is_typed() {
+    for direction in ["output", "inout"] {
+        let task = format!("task automatic t({direction} logic a); a = 1; endtask");
+        for (call, marks) in [
+            ("t(v[§{}]);", vec![EMPTY_BRACES]),
+            ("t(.a(v[{§1.5, 2'b10}]));", vec![REAL_OPERAND]),
+            ("t(v[$clog2(§{})]);", vec![EMPTY_BRACES]),
+            ("t(v[{1'b1, 2'b10}]);", vec![]),
+        ] {
+            one_error_at_each_mark(&format!("{task} initial {call}"), &marks);
+        }
+    }
+}
+
+/// Elaborates a module of an 8-bit `v` around `body`, which reports one
+/// error at each `§`, with the message of `marks` in its place.
+fn one_error_at_each_mark(body: &str, marks: &[&str]) -> Elaborated {
+    let marked = format!("module top; logic [7:0] v; {body} endmodule");
+    let mut text = String::new();
+    let mut expected = Vec::new();
+    for (index, part) in marked.split('§').enumerate() {
+        if index > 0 {
+            expected.push(format!("top.sv:1:{}: {}", text.len() + 1, marks[index - 1]));
+        }
+        text.push_str(part);
+    }
+    assert_eq!(expected.len(), marks.len(), "{body}");
+    let found = systemverilog(&text);
+    let mut reported = problems(&found, Severity::Error);
+    reported.sort();
+    expected.sort();
+    assert_eq!(reported, expected, "{body}");
+    found
+}
+
+/// A query of an aggregate with a part whose type failed adds nothing to
+/// the error of the declaration.
+#[test]
+fn a_query_of_an_aggregate_with_a_failed_part_reports_the_declaration_alone() {
+    for declaration in ["t m [0:1];", "t m [0:1][0:2];", "struct { int a; t b; } m;"] {
+        for query in ["$bits(m)", "$typename(m)"] {
+            let found = systemverilog(&format!(
+                "module top; typedef logic [3:0] t; if (1) begin : g\n{declaration}\n\
+                 typedef logic [7:0] t; initial $display({query});\nend endmodule"
+            ));
+            let errors = problems(&found, Severity::Error);
+            assert_eq!(errors.len(), 1, "{declaration} {query}: {errors:?}");
+            assert!(errors[0].starts_with("top.sv:2:"), "{errors:?}");
+        }
+    }
+}
+
 /// A formal whose type could not be elaborated gives no vector sizing
 /// rules to its actual. The items themselves are still expressions.
 #[test]
@@ -14031,7 +14490,11 @@ fn an_unresolved_array_formal_does_not_require_sized_items() {
                  endmodule
                  module top; leaf u(); int z = u.f({value}); endmodule"
             ));
-            let (first, rest) = found.diagnostics.split_first().expect("unsupported array");
+            // In source order: the unsupported type is declared in `leaf`,
+            // and read once the call through the hierarchy resolves.
+            let mut diagnostics: Vec<_> = found.diagnostics.iter().collect();
+            diagnostics.sort_by_key(|diagnostic| diagnostic.loc.map(|loc| (loc.unit, loc.start)));
+            let (first, rest) = diagnostics.split_first().expect("unsupported array");
             assert_eq!(first.code, Code::Unsupported, "{}", found.render());
             if value.contains("{}") {
                 let [error] = rest else {
@@ -15825,6 +16288,67 @@ fn an_untaken_constant_call_checks_referenced_function_bodies() {
         "{}",
         found.render()
     );
+}
+
+#[test]
+fn zero_iteration_loops_check_the_callee_body_without_running_it() {
+    let source = |guard: &str, body: &str| {
+        format!(
+            "module top;
+               function automatic int bad(); {body} endfunction
+               function automatic int f();
+                 int v = 7;
+                 {guard} v = bad();
+                 return v;
+               endfunction
+               localparam int P = f();
+               wire [P-1:0] result;
+             endmodule"
+        )
+    };
+    let check_result = |guard: &str, body: &str, expected: u64| {
+        let found = systemverilog(&source(guard, body));
+        assert!(found.diagnostics.is_empty(), "{guard}: {}", found.render());
+        assert_eq!(
+            top_parameter(&found, "P"),
+            Some(Const::int(expected, 32, true)),
+            "{guard}"
+        );
+        let result = found.design.object(object(&found, "top.result"));
+        assert_eq!(
+            found.design.r#type(result.ty).packed,
+            [Dim::new(expected as i64 - 1, 0)],
+            "{guard}"
+        );
+    };
+
+    for guard in [
+        "if (0)",
+        "repeat (0)",
+        "repeat (-1)",
+        "while (0)",
+        "for (int i = 0; i < 0; i++)",
+    ] {
+        let text = source(guard, "const int c = 0; c = 3; return 9;");
+        let found = systemverilog(&text);
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{guard}: {}", found.render());
+        };
+        assert_eq!(error.severity, Severity::Error, "{guard}");
+        assert_eq!(
+            error.message, "cannot assign to const variable `c`",
+            "{guard}"
+        );
+        let at = text.find("c = 3").unwrap();
+        assert_eq!(
+            error.loc,
+            Some(iapyx::design::Loc::new(0, at, at + 1)),
+            "{guard}"
+        );
+
+        check_result(guard, "return bad();", 7);
+    }
+    check_result("for (int i = 0; i < 1; i++)", "return 9;", 9);
 }
 
 /// A `new` in a body a call does not run is typed against the left-hand side

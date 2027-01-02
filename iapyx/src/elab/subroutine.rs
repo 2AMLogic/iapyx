@@ -678,8 +678,14 @@ impl Elaborator<'_> {
         // passes it, whatever the direction of the argument (§13.5.3);
         // the checks of an actual of an `output`, an `inout` or a `ref`
         // argument are made where the call passes it (`bind_arguments`).
+        // A default is the source of an assignment to its argument, and is
+        // typed as one here, once, where it is declared: two calls that
+        // use it read the same expression.
         for (index, default) in defaults {
-            arguments[index].default = Some(self.lower_expr(inner, &default));
+            let expr = self.lower_expr(inner, &default);
+            let target = self.object_type(arguments[index].object);
+            self.check_value(inner, &default, expr, Some(&target), Code::Assignment);
+            arguments[index].default = Some(expr);
         }
         self.builder.sort_scope(own);
         self.subroutine_nodes.insert(id, node.clone());
@@ -1718,6 +1724,7 @@ impl Elaborator<'_> {
             scope: own,
             in_process: true,
             body: body_kind,
+            function: Some(id),
             ..ctx
         };
         let statements: Vec<ast::Stmt> = node.children().filter_map(ast::Stmt::cast).collect();
@@ -2169,12 +2176,39 @@ impl Elaborator<'_> {
                 );
                 continue;
             };
+            // An input actual is the source of an assignment to its
+            // argument (IEEE 1800 §13.5.1), typed in the scope of the call
+            // as the value of an assignment is. A default the call passes
+            // was typed where it was declared. An argument whose type is
+            // not elaborated, or whose array is not of a fixed size, says
+            // nothing of its actual: the typing layer reads that type where
+            // the call is resolved.
+            let node = actual
+                .filter(|_| supplied.is_some())
+                .and_then(|actual| actual.argument.as_ref())
+                .and_then(|arg| arg.expr())
+                .and_then(|written| written.node().cloned());
+            if argument.direction == Direction::Input {
+                let target = self.object_type(argument.object);
+                let unread = target == DataType::Error
+                    || matches!(
+                        &target,
+                        DataType::Array(array) if !matches!(array.dims.first(), Some(ArrayDimension::Fixed(_)))
+                    );
+                if let (Some(node), false) = (&node, unread) {
+                    self.check_value(ctx, node, expr, Some(&target), Code::Assignment);
+                }
+            }
             // The actual of an `output`, an `inout` or a `ref` argument is
             // checked as §13.5 gives it, the one the call writes and the
             // default the call passes alike: the compiler inserts the
             // default where the call leaves the argument out (§13.5.3).
             if !self.check_driven_actual(ctx, argument, expr, supplied.is_some(), the, name) {
                 valid = false;
+            } else if let (true, Some(node)) = (argument.direction != Direction::Input, &node) {
+                // The actual stands as a destination, and an index in it is
+                // a value, as the index of any destination is.
+                self.check_value(ctx, node, expr, None, Code::Range);
             }
             ordered.push(expr);
         }
@@ -2385,7 +2419,18 @@ impl Elaborator<'_> {
             _ => {}
         }
         let statement = ast::ReturnStmt::from_syntax(node.clone());
-        let value = statement.value().map(|value| self.lower_expr(ctx, &value));
+        let value = statement.value().map(|value| {
+            let expr = self.lower_expr(ctx, &value);
+            // The value a function returns is the source of an assignment
+            // to its result (IEEE 1800 §13.4.1); a task returns none.
+            let target = self
+                .bodies
+                .last()
+                .and_then(|&id| self.function_result(id))
+                .map(|result| self.object_type(result));
+            self.check_value(ctx, &value, expr, target.as_ref(), Code::Assignment);
+            expr
+        });
         match rules.iter().find(|rule| !placement(rule)) {
             Some(Rule::ReturnsWithValue) => {
                 let task = self
