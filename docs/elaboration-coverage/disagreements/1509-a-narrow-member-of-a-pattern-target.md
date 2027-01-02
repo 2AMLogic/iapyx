@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| A target of a pattern with fewer bits than its element: `a_t'{a, y} = c;` with `typedef int a_t[2]; int a, c[2]; byte y;` in a process | `syntax error` | reads it with a width warning | an error at `y`: it has 8 bits, and the element it takes has 32 | IEEE 1800-2017 §10.9 requires of each target as many bits as the element it takes has. Measured on 2027-01-02. The regression is `tests/elaboration_differential/a_pattern_as_the_target_of_an_assignment.rs::a_narrow_member_of_a_pattern_target_is_refused_where_verilator_reads_it` |

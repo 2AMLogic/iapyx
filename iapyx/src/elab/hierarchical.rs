@@ -19,6 +19,7 @@ use iapyx_syntax::{SyntaxNode, TextRange};
 use super::clocking::Binding;
 use super::decl::ConstantSite;
 use super::expr::SelectOperand;
+use super::pattern_target::PatternAssignment;
 use super::stmt::{
     foreach_dimensions, foreach_no_dimension, foreach_past_dimensions, EventOperand,
 };
@@ -377,6 +378,13 @@ pub(super) enum Check {
         /// Reads the value again where its type or its operands are unknown.
         retype: Option<Box<Retype>>,
     },
+    /// An assignment pattern that is the target of an assignment follows
+    /// the rules of IEEE 1800-2017 §10.9, and its targets take their
+    /// elements.
+    PatternAssignment {
+        write: PatternAssignment,
+        retype: Box<Retype>,
+    },
     /// An operand of a concatenation target is no `real`.
     TargetOperand(ExprId),
     /// An expression a rule of the language reads as a value, typed again
@@ -618,6 +626,9 @@ impl Elaborator<'_> {
             match &self.design().expr(expr).kind {
                 ExprKind::Select { base, .. } => pending.push(*base),
                 ExprKind::Concat(parts) => pending.extend(parts.iter().rev().copied()),
+                ExprKind::PatternTarget { elements, .. } => {
+                    pending.extend(elements.iter().rev().map(|element| element.target));
+                }
                 _ => {
                     if let Some(&index) = self.references.by_expr.get(&expr) {
                         let reference = &mut self.references.met[index];
@@ -717,6 +728,32 @@ impl Elaborator<'_> {
             references,
             by_operand: false,
         })
+    }
+
+    /// What it takes to check a write to an assignment pattern once the
+    /// hierarchical names of both its sides are resolved; `None` where
+    /// neither holds one.
+    pub(super) fn retype_pattern(&self, write: &PatternAssignment) -> Option<Retype> {
+        let target = self.retype_later(write.ctx, write.lhs, &write.target);
+        let value = self.retype_later(write.ctx, write.rhs, &write.value);
+        match (target, value) {
+            (Some(mut target), Some(value)) => {
+                target.references.extend(value.references);
+                target.formals.extend(value.formals);
+                Some(target)
+            }
+            (target, value) => target.or(value),
+        }
+    }
+
+    pub(super) fn check_pattern_later(&mut self, write: PatternAssignment, retype: Retype) {
+        self.check_later(
+            write.ctx,
+            Check::PatternAssignment {
+                write,
+                retype: Box::new(retype),
+            },
+        );
     }
 
     /// Assignments and declaration initializers can wait for either
@@ -2380,6 +2417,24 @@ impl Elaborator<'_> {
                     self.compare_assigned(&target, &source, loc, value.text());
                 }
             }
+            Check::PatternAssignment { write, retype } => {
+                match self.resolved_types(&retype.references, met) {
+                    Some(hierarchical) => {
+                        let lowered = plan::Lowered {
+                            hierarchical: &hierarchical,
+                            fixed_slices: &retype.fixed_slices,
+                            formals: &retype.formals,
+                            untaken: retype.untaken,
+                        };
+                        self.finish_pattern_assignment(&write, lowered);
+                    }
+                    // A name that leads nowhere was reported where it stands.
+                    None => {
+                        let (target, value) = (self.loc(&write.target), self.loc(&write.value));
+                        self.drop_pattern_target(write.lhs, target, value);
+                    }
+                }
+            }
             Check::TargetOperand(operand) => self.check_target_operand(operand),
             Check::Value {
                 retype,
@@ -2513,6 +2568,26 @@ impl Elaborator<'_> {
             .collect()
     }
 
+    /// What each of the references holds, and the formal type of each input
+    /// a call among them takes, in the order of the source. `None` where a
+    /// name leads nowhere.
+    fn resolved_types(
+        &self,
+        references: &[usize],
+        met: &[Reference],
+    ) -> Option<Vec<(SyntaxNode, DataType)>> {
+        let mut hierarchical = Vec::new();
+        for &index in references {
+            let reference = &met[index];
+            hierarchical.push(self.resolved_reference_type(reference)?);
+            if let Referred::Call(held) = &reference.kind {
+                self.resolved_inputs(reference.expr, held, &mut hierarchical);
+            }
+        }
+        hierarchical.sort_by_key(|(node, _)| node.text_range().start);
+        Some(hierarchical)
+    }
+
     /// The type of a value, read with what each hierarchical name inside it
     /// turned out to hold. A name that leads nowhere leaves it unknown.
     fn retyped(&mut self, retype: Retype, loc: Loc, met: &[Reference]) -> Option<DataType> {
@@ -2545,15 +2620,7 @@ impl Elaborator<'_> {
             ref value,
             ..
         } = retype;
-        let mut hierarchical = Vec::new();
-        for index in references {
-            let reference = &met[index];
-            hierarchical.push(self.resolved_reference_type(reference)?);
-            if let Referred::Call(held) = &reference.kind {
-                self.resolved_inputs(reference.expr, held, &mut hierarchical);
-            }
-        }
-        hierarchical.sort_by_key(|(node, _)| node.text_range().start);
+        let hierarchical = self.resolved_types(&references, met)?;
         let lowered = plan::Lowered {
             hierarchical: &hierarchical,
             fixed_slices: &fixed_slices,
@@ -2585,7 +2652,7 @@ impl Elaborator<'_> {
         let (in_operands, aggregates) = self.type_operands(ctx, value, loc, lowered, false);
         self.report_resolved(loc, &in_operands, code);
         for aggregate in aggregates {
-            if !self.reported_around(aggregate.loc) {
+            if !self.reported_around_or_in(aggregate.loc) {
                 self.report(aggregate);
             }
         }
@@ -2608,24 +2675,31 @@ impl Elaborator<'_> {
     /// diagnostics stand, and a different operand is still reported.
     fn report_resolved(&mut self, loc: Loc, found: &[Diagnostic], code: Code) {
         for diagnostic in found {
-            if !self.reported_around(diagnostic.loc) {
+            if !self.reported_around_or_in(diagnostic.loc) {
                 self.report_in_value(loc, std::slice::from_ref(diagnostic), code);
             }
         }
     }
 
+    /// Whether an error was reported, held back for a call or not, at a
+    /// place that holds `at`.
+    pub(super) fn reported_around(&self, at: Option<Loc>) -> bool {
+        at.is_some_and(|at| {
+            self.diagnostics
+                .iter()
+                .chain(self.deferring.iter().flatten())
+                .any(|prior| {
+                    prior.severity == crate::design::Severity::Error
+                        && prior.loc.is_some_and(|reported| reported.contains(at))
+                })
+        })
+    }
+
     /// Whether an error was reported at a place that holds `at`, or at one
     /// `at` holds: what the layer found of an operand says nothing new
     /// beside the error lowering reported in it.
-    fn reported_around(&self, at: Option<Loc>) -> bool {
-        at.is_some_and(|at| {
-            self.diagnostics.iter().any(|prior| {
-                prior.severity == crate::design::Severity::Error
-                    && prior
-                        .loc
-                        .is_some_and(|reported| reported.contains(at) || at.contains(reported))
-            })
-        })
+    fn reported_around_or_in(&self, at: Option<Loc>) -> bool {
+        self.reported_around(at) || at.is_some_and(|at| self.reported_in(at))
     }
 
     /// Binding has put the actuals in formal order. Match them back to

@@ -1548,6 +1548,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `reaches_assignment_pattern`
 - `no_pattern_parts`
 - `check_pattern_target`
+- `check_lowered_pattern_target`
 - `pattern_target_source`
 - `checked_assignment_source`
 - `unbased_result`
@@ -4064,8 +4065,8 @@ and `--lint-only` for what it refuses), with `typedef int a_t[2]; int a, b; int 
 | `a_t'{a, b};` and `'{a, b};` as statements | syntax error | syntax error at `;` | syntax error at `;` | a pattern calls no subroutine, so it is a statement only as the target of a write (A.6.2, A.6.9) |
 | `for (; 0; type(q)'{4, 5}.size()) ;` with `int q[$];` | syntax error | syntax error at the pattern | parsed as a method call | a step takes a `function_subroutine_call` (A.6.8), and a typed pattern is a primary a method is called on (A.8.2, A.8.4) |
 | `{pair_t'{a, b}, d} = c;` with `typedef logic [1:0] pair_t; logic a, b, d; logic [2:0] c = 3'b101;` in a process | syntax error | prints `1 0 1` | parsed; elaboration reports the pattern, as a target, as not elaborated yet | an operand of a concatenation target is a `variable_lvalue` (A.8.5) |
-| `a_t'{a, b} <= c;` | syntax error | prints `3 4` | parsed; a constant function has no nonblocking assignment (§13.4.3), and elaboration reports the target as not elaborated yet | |
-| `assign a_t'{a, b} = c;` and `assign '{a, b} = c;` for nets, `typedef logic [31:0] a_t [2]; wire [31:0] a, b; wire [31:0] c[2];` | syntax error | syntax error at the type, and at `'{` | parsed; elaboration reports the target as not elaborated yet | A.8.5 gives `net_lvalue` the pattern |
+| `a_t'{a, b} <= c;` | syntax error | prints `3 4` | a constant function has no nonblocking assignment (§13.4.3), and elaboration holds it with `a` and `b` taking elements 0 and 1 | as Verilator 5.054 |
+| `assign a_t'{a, b} = c;` and `assign '{a, b} = c;` for nets, `typedef logic [31:0] a_t [2]; wire [31:0] a, b; wire [31:0] c[2];` | syntax error | syntax error at the type, and at `'{` | elaboration holds each with `a` and `b` taking elements 0 and 1 | A.8.5 gives `net_lvalue` the pattern |
 
 On 2027-01-02, Verilator 5.054 at run time and iapyx in a constant
 function agreed on packed targets. For a two-bit target,
@@ -4075,10 +4076,12 @@ value 255. With `s ? '1 : '0` on the right the result was 255 for
 `s = 1` and 0 for `s = 0`. Both literals take the target width (§5.7.1).
 
 The typing layer checks the rules of §10.9 where it types the statements
-of a function body. Elaboration does not lower a pattern target yet: in a
-process and in a continuous assignment it reports the target where it
-stands ([elaboration coverage](elaboration-coverage.md)), so no write is
-dropped and none is read as a concatenation of bits.
+of a function body. Elaboration asks it for the same rules in a process and
+in a continuous assignment, where it reads what may be written from the
+objects of the design, and holds a pattern target that takes the elements
+of a fixed unpacked array. It reports one over a packed value or a struct
+where it stands ([elaboration coverage](elaboration-coverage.md)), so no
+write is dropped and none is read as a concatenation of bits.
 
 ### A pattern for a packed value
 

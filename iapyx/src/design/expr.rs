@@ -182,6 +182,16 @@ pub enum Select {
     Down { base: ExprId, width: ExprId },
 }
 
+/// One target of an assignment pattern, and the element it takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PatternElement {
+    /// The index of the element in the first unpacked dimension of the type
+    /// the pattern takes apart, within its declared bounds.
+    pub index: i64,
+    /// What the element is written to.
+    pub target: ExprId,
+}
+
 /// What a call names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Callee {
@@ -278,6 +288,25 @@ pub enum ExprKind {
         callee: Callee,
         args: Box<[ExprId]>,
     },
+    /// An assignment pattern as the whole left-hand side of an assignment,
+    /// `'{a, b} = c;` or `T'{a, b} = c;`, or as a target of another one
+    /// (IEEE 1800-2017 §10.9, A.8.5). It is no value.
+    ///
+    /// The right-hand side is evaluated once, whole, as a value of `ty`,
+    /// before any target is written: a blocking assignment writes the
+    /// elements of that value (§10.4.1), and a nonblocking one keeps the
+    /// value it had when the statement ran (§10.4.2). Each target then takes
+    /// its element, in the order written. A whole array is assigned by
+    /// position, the left bound first (§7.6), so the bounds of the value may
+    /// differ from those of `ty`.
+    PatternTarget {
+        /// The unpacked array type taken apart: the one written before the
+        /// pattern, or else that of the value.
+        ty: super::TypeId,
+        /// One entry for each element of the first dimension of `ty`, from
+        /// its left bound to its right.
+        elements: Box<[PatternElement]>,
+    },
     /// An argument of a system task left out, `$display(a,,b)` and the one
     /// after the comma that ends a list, `$display(a,)` (IEEE 1364-2005
     /// §17.1.1; IEEE 1800 §21.2.1, A.8.2). It has no value, and it holds
@@ -325,6 +354,9 @@ impl Expr {
                 otherwise,
             } => vec![*cond, *then, *otherwise],
             ExprKind::Concat(parts) => parts.to_vec(),
+            ExprKind::PatternTarget { elements, .. } => {
+                elements.iter().map(|element| element.target).collect()
+            }
             ExprKind::Replicate { count, parts } => {
                 let mut operands = vec![*count];
                 operands.extend_from_slice(parts);
