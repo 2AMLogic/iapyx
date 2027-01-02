@@ -328,6 +328,8 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
         depth: 0,
         ran: HashSet::new(),
         reads: Vec::new(),
+        string_counts: BTreeSet::new(),
+        awaited_counts: Vec::new(),
     };
     builder.pass(design, roots);
     if !builder.defparams.is_empty() {
@@ -864,6 +866,14 @@ struct Builder {
     ran: HashSet<Loc>,
     /// The parameters read while the hierarchy is built, by scope and index.
     reads: Vec<(ScopeId, usize)>,
+    /// The replications found to repeat a string a hierarchical name holds,
+    /// by the scope each stands in and where it is written, kept from pass
+    /// to pass: the pass after the one that finds it reads its count where
+    /// it is written (`implicit`).
+    string_counts: BTreeSet<(Vec<ScopeSegment>, Loc)>,
+    /// The replications of this pass whose repeated value holds a
+    /// hierarchical name, each with the scope of its connection.
+    awaited_counts: Vec<(ScopeId, SyntaxNode)>,
 }
 
 impl Builder {
@@ -887,10 +897,28 @@ impl Builder {
         })
     }
 
+    /// Builds the hierarchy, and builds it again while a replication that
+    /// waited for it declares a net through its count (`implicit`). The net
+    /// is then declared where it is written, before the type queries that
+    /// read it. Each repeat adds a replication to `string_counts`, and the
+    /// hierarchy holds only so many, which bounds the repeats.
     fn pass(&mut self, design: &super::Plan, roots: &[usize]) {
+        loop {
+            self.build(design, roots);
+            if !self.settle_string_counts(design) {
+                break;
+            }
+            self.diagnostics.clear();
+            self.ran.clear();
+            self.applied.clear();
+        }
+    }
+
+    fn build(&mut self, design: &super::Plan, roots: &[usize]) {
         self.scopes.clear();
         self.roots.clear();
         self.active_defparams.clear();
+        self.awaited_counts.clear();
         self.pending_defparam = None;
         for defparam in &mut self.defparams {
             defparam.gone = true;
@@ -1338,6 +1366,7 @@ impl Builder {
             genvars: Vec::new(),
             declared_names: HashSet::new(),
             implicit_nets: BTreeMap::new(),
+            string_counts: BTreeSet::new(),
             processes: Vec::new(),
             items: Vec::new(),
             instantiation,
@@ -2104,6 +2133,7 @@ impl Builder {
                 genvars: Vec::new(),
                 declared_names: HashSet::new(),
                 implicit_nets: BTreeMap::new(),
+                string_counts: BTreeSet::new(),
                 processes: Vec::new(),
                 items: Vec::new(),
                 instantiation: None,
@@ -2334,6 +2364,7 @@ impl Builder {
             genvars: Vec::new(),
             declared_names: HashSet::new(),
             implicit_nets: BTreeMap::new(),
+            string_counts: BTreeSet::new(),
             processes: Vec::new(),
             items: Vec::new(),
             instantiation: None,
@@ -2745,6 +2776,7 @@ impl Builder {
                     genvars: Vec::new(),
                     declared_names: HashSet::new(),
                     implicit_nets: BTreeMap::new(),
+                    string_counts: BTreeSet::new(),
                     processes: Vec::new(),
                     items: Vec::new(),
                     instantiation: Some(target.instantiation.clone()),

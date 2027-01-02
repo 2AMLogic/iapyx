@@ -473,6 +473,14 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_runtime_variable_select_can_be_read_or_written_procedurally`
 - `tests/elaboration.rs::a_string_replication_can_declare_its_count_before_a_type_query`
 - `tests/elaboration.rs::hierarchical_replication_checks_both_count_and_operand_types`
+- `tests/elaboration.rs::a_hierarchical_string_replication_declares_its_count_before_a_type_query`
+- `tests/elaboration.rs::a_hierarchical_string_replication_binds_a_declared_count`
+- `tests/elaboration.rs::a_hierarchical_packed_replication_declares_no_count`
+- `tests/elaboration.rs::default_nettype_none_refuses_the_count_of_a_hierarchical_string_replication`
+- `tests/elaboration.rs::a_type_query_finds_no_count_that_a_hierarchical_replication_did_not_declare`
+- `tests/elaboration.rs::the_built_hierarchy_types_the_string_a_hierarchical_replication_repeats`
+- `tests/elaboration.rs::the_count_of_a_hierarchical_string_replication_is_declared_where_it_is_written`
+- `tests/elaboration.rs::a_defparam_keeps_the_count_of_a_hierarchical_string_replication`
 - `tests/elaboration.rs::a_driven_part_select_cannot_use_an_implicit_net_as_a_bound_or_width`
 - `tests/elaboration.rs::a_hierarchical_type_query_does_not_hide_a_runtime_read_in_a_driven_select`
 - `tests/elaboration.rs::an_unread_constant_function_does_not_hide_a_runtime_packed_count`
@@ -511,6 +519,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::a_constant_function_can_supply_a_connection_bound_and_count`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::a_driven_select_cannot_declare_its_index_as_icarus_reports`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::both_references_refuse_a_replication_or_call_as_a_continuous_assignment_target`
+- `tests/elaboration_differential/the_count_of_a_hierarchical_replication.rs::an_undeclared_count_of_a_hierarchical_replication_is_a_net_for_a_string_alone`
+- `tests/elaboration_differential/the_count_of_a_hierarchical_replication.rs::a_type_query_reads_the_count_of_a_hierarchical_string_replication_as_verilator_reads_it`
 
 ### Modules, instances and the top-level modules
 

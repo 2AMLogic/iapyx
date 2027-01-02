@@ -1272,6 +1272,27 @@ pub(super) fn type_in_building<T>(
     type_read(scopes, cx.scope, node, read)
 }
 
+/// What the evaluator reads in the scopes being built, where the expression
+/// stands in the scope `cx` and `hierarchical` gives the types of the
+/// hierarchical names in it. What it reports is dropped: the read asks what
+/// an expression is, and lowering reports what is wrong with it.
+pub(super) fn inspect_in_building<T>(
+    cx: &mut Context<'_>,
+    hierarchical: &[(SyntaxNode, DataType)],
+    read: impl FnOnce(&mut Evaluator<'_>) -> T,
+) -> T {
+    let builder = RefCell::new(&mut *cx.builder);
+    let scopes = Scopes::building(cx.design, &builder, cx.in_specparam);
+    let evaluation = Evaluation {
+        lowered: Lowered {
+            hierarchical,
+            ..Lowered::default()
+        },
+        ..Evaluation::default()
+    };
+    scopes.with_evaluator(cx.scope, &evaluation, &mut Diagnostics::new(), read)
+}
+
 /// [`type_read`] in a finished plan, where the declaration stands in `site`.
 pub(in crate::elab) fn type_resolved<T>(
     plan: &Plan,

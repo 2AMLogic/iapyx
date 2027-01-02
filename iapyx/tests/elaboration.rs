@@ -4104,6 +4104,311 @@ fn hierarchical_replication_checks_both_count_and_operand_types() {
     }
 }
 
+/// A module `top` around `body`, beside a `source` that holds a string and
+/// a bit for a hierarchical name to reach and a `leaf` with a string input,
+/// under `directive`.
+fn hierarchical_count_program(directive: &str, body: &str) -> String {
+    format!(
+        "{directive}module source; string s; wire b; endmodule\n\
+         module leaf(input var string p); endmodule\n\
+         module top; source child(); string s; {body} endmodule\n"
+    )
+}
+
+/// The two type queries of #1483, a parameter and a generate condition,
+/// which read the count `m` after the connection that writes it.
+const COUNT_QUERIES: &str = "localparam int W = $bits(m);
+    if ($bits(m) == 1) begin : one wire y; end";
+
+/// Whether `path` names an implicit scalar `wire`, and the one object of
+/// that name in the design.
+fn is_the_implicit_wire(found: &Elaborated, path: &str) -> bool {
+    let design = &found.design;
+    let net = design.object(object(found, path));
+    let named = design.objects().iter().filter(|o| o.name == net.name);
+    net.implicit
+        && net.kind == ObjKind::Net(NetType::Wire)
+        && design.r#type(net.ty).width() == Some(1)
+        && named.count() == 1
+}
+
+/// The errors of an elaboration in the order of the source, each as the
+/// text it stands at and its message.
+fn errors_at(found: &Elaborated) -> Vec<(&str, &str)> {
+    let mut errors: Vec<_> = found.diagnostics.iter().collect();
+    errors.sort_by_key(|error| error.loc.unwrap().start);
+    errors
+        .into_iter()
+        .map(|error| {
+            let at = found.design.sources().text(error.loc.unwrap()).unwrap();
+            (at, error.message.as_str())
+        })
+        .collect()
+}
+
+/// A replication that repeats a string declares an implicit net for an
+/// undeclared count (IEEE 1800-2017 §6.10, §6.16), also where a
+/// hierarchical name holds the string, whose type only the built hierarchy
+/// gives. The net stands where it is written, so a parameter and a
+/// generate condition after it read its type (#1483).
+#[test]
+fn a_hierarchical_string_replication_declares_its_count_before_a_type_query() {
+    let text = hierarchical_count_program(
+        "",
+        &format!("leaf u(.p({{n{{s}}}})); leaf v(.p({{m{{child.s}}}})); {COUNT_QUERIES}"),
+    );
+    let found = systemverilog(&text);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(is_the_implicit_wire(&found, "top.n"));
+    assert!(is_the_implicit_wire(&found, "top.m"));
+    let actual = found.design.instance(instance(&found, "top.v")).connections[0]
+        .expr
+        .unwrap();
+    assert_eq!(
+        operands(&found, actual),
+        ["top.m", "top.child.s"].map(|path| object(&found, path))
+    );
+    assert_eq!(value_of(&found, "top.W"), Some(int_const(1)));
+    assert!(found.design.find("top.one.y").is_some());
+}
+
+/// A declared count is the one `m` of the scope: the replication binds to
+/// it and declares nothing.
+#[test]
+fn a_hierarchical_string_replication_binds_a_declared_count() {
+    let text = hierarchical_count_program(
+        "",
+        &format!("wire m; leaf v(.p({{m{{child.s}}}})); {COUNT_QUERIES}"),
+    );
+    let found = systemverilog(&text);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let count = object(&found, "top.m");
+    assert!(!found.design.object(count).implicit);
+    let named = found.design.objects().iter().filter(|o| o.name == "m");
+    assert_eq!(named.count(), 1);
+    let actual = found.design.instance(instance(&found, "top.v")).connections[0]
+        .expr
+        .unwrap();
+    assert_eq!(
+        operands(&found, actual),
+        [count, object(&found, "top.child.s")]
+    );
+    assert_eq!(value_of(&found, "top.W"), Some(int_const(1)));
+    assert!(found.design.find("top.one.y").is_some());
+}
+
+/// A packed replication takes a constant count (IEEE 1800-2017
+/// §11.4.12.1), which declares no net: a hierarchical name that holds a
+/// bit leaves an undeclared count undeclared, and a declared net is no
+/// constant.
+#[test]
+fn a_hierarchical_packed_replication_declares_no_count() {
+    let packed = "leaf v(.p({m{child.b}}));";
+    let found = systemverilog(&hierarchical_count_program("", packed));
+    assert_eq!(errors_at(&found), [("m", "nothing declares `m`")]);
+    assert_eq!(found.diagnostics[0].code, Code::Undeclared);
+    assert_eq!(found.diagnostics[0].loc.unwrap().start as usize, {
+        let text = hierarchical_count_program("", packed);
+        text.find("{m{").unwrap() + 1
+    });
+    assert!(found.design.find("top.m").is_none());
+
+    let found = systemverilog(&hierarchical_count_program(
+        "",
+        &format!("wire m; {packed}"),
+    ));
+    assert_eq!(
+        errors_at(&found),
+        [("m", "a constant expression is required here")]
+    );
+    assert_eq!(found.diagnostics[0].code, Code::Range);
+}
+
+/// Under `` `default_nettype none `` the count of a string replication is
+/// the one name the directive refuses (IEEE 1800-2017 §22.8), reported as
+/// such also where a hierarchical name holds the string.
+#[test]
+fn default_nettype_none_refuses_the_count_of_a_hierarchical_string_replication() {
+    let found = systemverilog(&hierarchical_count_program(
+        "`default_nettype none\n",
+        "leaf v(.p({m{child.s}}));",
+    ));
+    assert_eq!(
+        errors_at(&found),
+        [(
+            "m",
+            "`m` is not declared, and `default_nettype none` forbids an implicit net"
+        )]
+    );
+    assert!(found.design.find("top.m").is_none());
+}
+
+/// Where the count declares no net, a packed operand or `` `default_nettype
+/// none ``, the type queries after it find no `m` either.
+#[test]
+fn a_type_query_finds_no_count_that_a_hierarchical_replication_did_not_declare() {
+    let unknown = "`m` is not a name this scope knows";
+    for (directive, value, refused) in [
+        ("", "child.b", "nothing declares `m`"),
+        (
+            "`default_nettype none\n",
+            "child.s",
+            "`m` is not declared, and `default_nettype none` forbids an implicit net",
+        ),
+    ] {
+        let text = hierarchical_count_program(
+            directive,
+            &format!("leaf v(.p({{m{{{value}}}}})); {COUNT_QUERIES}"),
+        );
+        let found = systemverilog(&text);
+        assert_eq!(
+            errors_at(&found),
+            [("m", refused), ("m", unknown), ("m", unknown)],
+            "{value}"
+        );
+        let count = text.find("{m{").unwrap() + 1;
+        let queries = text.match_indices("$bits(m").map(|(at, _)| at + 6);
+        let mut reported: Vec<usize> = found
+            .diagnostics
+            .iter()
+            .map(|error| error.loc.unwrap().start as usize)
+            .collect();
+        reported.sort_unstable();
+        let wanted: Vec<usize> = std::iter::once(count).chain(queries).collect();
+        assert_eq!(reported, wanted, "{value}");
+        assert!(found.design.find("top.m").is_none(), "{value}");
+        assert_eq!(value_of(&found, "top.W"), None, "{value}");
+        assert!(found.design.find("top.one.y").is_none(), "{value}");
+    }
+}
+
+/// The hierarchy the pass built gives the type of the name: through an
+/// element of an instance array, a generate block, the module around the
+/// name, `$root`, an instance written after the connection and a type
+/// parameter the instance overrides. A nested concatenation, a word of an
+/// array of strings and a call of a function that returns a string repeat
+/// a string as well; a byte of a string and a function of another type do
+/// not.
+#[test]
+fn the_built_hierarchy_types_the_string_a_hierarchical_replication_repeats() {
+    let leaf = "module leaf(input var string p); endmodule";
+    let child = "source child();";
+    for (source, instance, value, after) in [
+        ("string s;", "source child[1:0]();", "child[1].s", ""),
+        (
+            "string s;",
+            "if (1) begin : blk source child(); end",
+            "blk.child.s",
+            "",
+        ),
+        (
+            "string s;",
+            "for (genvar i = 0; i < 2; i++) begin : blk source child(); end",
+            "blk[1].child.s",
+            "",
+        ),
+        ("string s;", child, "top.child.s", ""),
+        ("string s;", child, "$root.top.child.s", ""),
+        ("string s;", "", "child.s", child),
+        ("string s;", child, r#"{child.s, "x"}"#, ""),
+        ("string s [2];", child, "child.s[1]", ""),
+        ("T s;", "source #(.T(string)) child();", "child.s", ""),
+        (
+            r#"function string f(); return "ab"; endfunction"#,
+            child,
+            "child.f()",
+            "",
+        ),
+    ] {
+        let text = format!(
+            "module source #(parameter type T = logic); {source} endmodule
+             {leaf}
+             module top;
+               {instance} leaf v(.p({{m{{{value}}}}})); {after} {COUNT_QUERIES}
+             endmodule"
+        );
+        let found = systemverilog(&text);
+        assert!(found.diagnostics.is_empty(), "{text}: {}", found.render());
+        assert!(is_the_implicit_wire(&found, "top.m"), "{text}");
+        assert_eq!(value_of(&found, "top.W"), Some(int_const(1)), "{text}");
+        assert!(found.design.find("top.one.y").is_some(), "{text}");
+    }
+    for (source, value) in [
+        ("T s;", "child.s"),
+        ("string s;", "child.s[0]"),
+        ("function int f(); return 2; endfunction", "child.f()"),
+    ] {
+        let text = format!(
+            "module source #(parameter type T = logic); {source} endmodule
+             {leaf}
+             module top; source child(); leaf v(.p({{m{{{value}}}}})); endmodule"
+        );
+        let found = systemverilog(&text);
+        assert_eq!(errors_at(&found), [("m", "nothing declares `m`")], "{text}");
+    }
+}
+
+/// The net a count declares stands where the count is written: a query
+/// before the connection does not read it, and one in a generate block
+/// belongs to the block. A branch that a query of the net selects can
+/// hold a replication that declares a net of its own, which the queries of
+/// that branch read in turn.
+#[test]
+fn the_count_of_a_hierarchical_string_replication_is_declared_where_it_is_written() {
+    let found = systemverilog(&hierarchical_count_program(
+        "",
+        "localparam int W = $bits(m); leaf v(.p({m{child.s}}));",
+    ));
+    assert_eq!(
+        errors_at(&found),
+        [("m", "`m` is not a name this scope knows")]
+    );
+
+    let found = systemverilog(&hierarchical_count_program(
+        "",
+        "if (1) begin : g leaf v(.p({m{child.s}})); localparam int W = $bits(m); end",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(is_the_implicit_wire(&found, "top.g.m"));
+    assert!(found.design.find("top.m").is_none());
+    assert_eq!(value_of(&found, "top.g.W"), Some(int_const(1)));
+
+    let found = systemverilog(&hierarchical_count_program(
+        "",
+        "leaf v(.p({m{child.s}}));
+         if ($bits(m) == 1) begin : one
+           leaf w(.p({k{child.s}}));
+           if ($bits(k) == 1) begin : two wire y; end
+         end",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(is_the_implicit_wire(&found, "top.m"));
+    assert!(is_the_implicit_wire(&found, "top.one.k"));
+    assert!(found.design.find("top.one.two.y").is_some());
+}
+
+/// A defparam is applied over several passes of the hierarchy (IEEE
+/// 1364-2005 §12.2.1), each of which declares the net of the count where
+/// it is written.
+#[test]
+fn a_defparam_keeps_the_count_of_a_hierarchical_string_replication() {
+    let found = systemverilog(&format!(
+        "module source #(parameter P = 1); string s;
+           if (P == 2) begin : two wire y; end
+         endmodule
+         module leaf(input var string p); endmodule
+         module top;
+           source child(); defparam child.P = 2;
+           leaf v(.p({{m{{child.s}}}})); {COUNT_QUERIES}
+         endmodule"
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(is_the_implicit_wire(&found, "top.m"));
+    assert_eq!(value_of(&found, "top.W"), Some(int_const(1)));
+    assert!(found.design.find("top.one.y").is_some());
+    assert!(found.design.find("top.child.two.y").is_some());
+}
+
 /// Every use in the block sees the same enclosing declarations. A select,
 /// a constant operand or a read cannot introduce a net and cannot borrow
 /// the name from a later declaration either (IEEE 1800 §6.10).

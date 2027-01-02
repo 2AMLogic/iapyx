@@ -316,8 +316,16 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   (IEEE 1800 §11.4.12.1, §11.5.1). A [string replication](elaboration-coverage/disagreements/1458-string-replication-in-a-port.md)
   can use an integral runtime count (IEEE 1800 §6.16). If either the
   count or the operand names an object through the hierarchy, elaboration
-  checks both types once the names resolve. Grouping parentheses keep a
-  destination writable, as in the output connection `.p({(x), y})`.
+  checks both types once the names resolve. An undeclared count of a
+  string replication declares a net where it is written, so a later
+  `$bits(m)` reads it. This holds also where a
+  [hierarchical name](elaboration-coverage/disagreements/1483-the-count-of-a-hierarchical-replication.md)
+  holds the string, as in `leaf v(.p({m{child.s}}));`. Only the built
+  hierarchy gives the type of `child.s`, so elaboration reads it there and
+  builds the hierarchy again with the net declared, which the parameters
+  and generate conditions after the connection then read. Grouping
+  parentheses keep a destination writable, as in the output connection
+  `.p({(x), y})`.
 
   Connections, assignments and procedural reads look up objects in
   declaration order. A [later local wire](elaboration-coverage/disagreements/1458-declaration-order-in-connections.md)
