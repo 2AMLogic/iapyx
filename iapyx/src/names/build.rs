@@ -3405,11 +3405,7 @@ impl Builder {
                 self.generate_block(scope, file, &block, &mut BTreeMap::new());
             }
             GenerateKind::If(_) | GenerateKind::Case(_) | GenerateKind::For(_) => {
-                if let Some(node) = item
-                    .syntax()
-                    .children()
-                    .find(|child| child.kind() != ATTRIBUTE)
-                {
+                if let Some(node) = item.syntax().child_after_attributes() {
                     self.declare_generate(scope, file, &node);
                 }
             }

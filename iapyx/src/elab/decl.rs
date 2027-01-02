@@ -1397,7 +1397,7 @@ impl Elaborator<'_> {
         if expr.kind() == EXPR {
             // A string literal is a token directly inside EXPR. Let the
             // constant evaluator read its packed value.
-            if let Some(inner) = expr.children().find(|child| child.kind() != ATTRIBUTE) {
+            if let Some(inner) = expr.child_after_attributes() {
                 return self.bound_as(ctx, &inner, site, what);
             }
         }
