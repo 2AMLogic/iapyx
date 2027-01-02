@@ -4523,7 +4523,12 @@ impl Frame<'_> {
                 inner.check_pattern_target(pattern, Some(value))
             })
             .ok_or(())?;
-        let new = self.value_of(evaluator, value, Some(&write.source))?;
+        let read_as = write.whole.as_ref().unwrap_or(&write.source);
+        let mut new = self.value_of(evaluator, value, Some(read_as))?;
+        if write.whole.is_some() {
+            new = pattern_target::as_many_bits(&write.source, &new, "the value")
+                .or_else(|message| report(evaluator, value.text_range(), message))?;
+        }
         self.store_elements(evaluator, &write, &new)
     }
 
@@ -4550,11 +4555,8 @@ impl Frame<'_> {
         for (member, element) in write.members.iter().zip(elements) {
             match member {
                 pattern_target::Member::Pattern(inner) => {
-                    if element.misfits_aggregate(&inner.source) {
-                        let message = pattern_target::misfit(&inner.source, &element);
-                        return report(evaluator, inner.at, message);
-                    }
-                    let element = element.convert_to(&inner.source);
+                    let element = pattern_target::element_for(&inner.source, &element)
+                        .or_else(|message| report(evaluator, inner.at, message))?;
                     self.store_elements(evaluator, inner, &element)?;
                 }
                 pattern_target::Member::Variable(path) => {
@@ -4563,12 +4565,10 @@ impl Frame<'_> {
                         self.selection_path(inner, &name, &steps, true)
                     })?;
                     let range = path.syntax().text_range();
-                    if element.misfits_aggregate(&ty) {
-                        let message = pattern_target::misfit(&ty, &element);
-                        return report(evaluator, range, message);
-                    }
+                    let element = pattern_target::element_for(&ty, &element)
+                        .or_else(|message| report(evaluator, range, message))?;
                     if target.reaches() {
-                        self.store(evaluator, &name, &target, element.convert_to(&ty), range)?;
+                        self.store(evaluator, &name, &target, element, range)?;
                     }
                 }
             }

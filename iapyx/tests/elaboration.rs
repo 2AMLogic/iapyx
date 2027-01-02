@@ -33327,6 +33327,7 @@ fn streaming_slice_size_cannot_skip_a_nonconstant_read() {
 fn a_pattern_target_is_reported_where_it_stands_and_never_dropped() {
     let variables = "typedef int a_t[2]; int a, b; int c[2];";
     let nets = "typedef logic [31:0] a_t [2]; wire [31:0] a, b; wire [31:0] c[2];";
+    let pair = "typedef logic [1:0] pair_t; wire [2:0] c;";
     for (declarations, write, target) in [
         (variables, "initial '{a, b} = c;", "'{a, b}"),
         (variables, "initial a_t'{a, b} = c;", "a_t'{a, b}"),
@@ -33348,8 +33349,43 @@ fn a_pattern_target_is_reported_where_it_stands_and_never_dropped() {
             "assign type(w)'{row_t'{a, b}} = w; localparam N = $bits(a); wire z = a & b;",
             "type(w)'{row_t'{a, b}}",
         ),
+        // An operand of a concatenation is a target as the whole is.
+        (
+            "logic a, b, d; logic [2:0] c;",
+            "initial {type(c[1:0])'{a, b}, d} = c;",
+            "type(c[1:0])'{a, b}",
+        ),
+        (
+            pair,
+            "logic a, b, d; initial {pair_t'{a, b}, d} <= c;",
+            "pair_t'{a, b}",
+        ),
+        (
+            pair,
+            "logic a, b, d; initial {pair_t'{a, b}, d} += c;",
+            "pair_t'{a, b}",
+        ),
+        (
+            pair,
+            "assign {pair_t'{a, b}, d} = c; localparam W = $bits(a); wire z = a & b & d;",
+            "pair_t'{a, b}",
+        ),
+        (
+            pair,
+            "assign {d, {'{a, b}}} = c; wire z = a & b & d;",
+            "'{a, b}",
+        ),
+        // So is the actual of an output port (§23.3.3).
+        (
+            pair,
+            "leaf u(.o({pair_t'{a, b}, d})); wire z = a & b & d;",
+            "pair_t'{a, b}",
+        ),
     ] {
-        let text = format!("module top;\n  {declarations}\n  {write}\nendmodule\n");
+        let text = format!(
+            "module top;\n  {declarations}\n  {write}\nendmodule\n\
+             module leaf(output [2:0] o);\nendmodule\n"
+        );
         let found = systemverilog(&text);
         let [diagnostic] = found.diagnostics.as_slice() else {
             panic!("{write}: {}", found.render())
@@ -33377,6 +33413,19 @@ fn a_pattern_target_is_reported_where_it_stands_and_never_dropped() {
             );
         }
     }
+    // A pattern in the index of a target is read for its value.
+    let found = systemverilog(
+        "module top;\n  typedef logic [1:0] pair_t;\n  logic a, b;\n  logic [3:0] m;\n  \
+         initial {m[pair_t'{a, b}], a} = 1;\nendmodule\n",
+    );
+    let [diagnostic] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render())
+    };
+    assert!(
+        diagnostic.message.starts_with("an assignment pattern ("),
+        "{}",
+        diagnostic.message
+    );
     // The statements of a function a process calls are lowered as those of
     // the process are, and the two targets of one body are two reports.
     let text = "module top;\n  typedef int a_t[2];\n  int v;\n  function automatic int f(input int n);\n    \

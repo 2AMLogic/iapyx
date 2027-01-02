@@ -152,6 +152,9 @@ pub(crate) struct Ctx {
     fold_selects: bool,
     /// Which undeclared names can introduce nets in this expression.
     implicit_nets: ImplicitNets,
+    /// The expression is the left-hand side of an assignment, or an operand
+    /// of the concatenation that is one.
+    destination: bool,
     /// The enclosing subroutine while lowering a declaration initializer.
     initializer: Option<SubroutineId>,
     /// What a hierarchical name of the expression being lowered stands for.
@@ -1436,6 +1439,7 @@ impl Elaborator<'_> {
                         array_actual: false,
                         fold_selects: false,
                         implicit_nets: ImplicitNets::None,
+                        destination: false,
                         initializer: None,
                         names: HierarchicalNames::Read,
                         body: crate::body_rules::Body::Process,
@@ -1531,6 +1535,7 @@ impl Elaborator<'_> {
                     array_actual: false,
                     fold_selects: false,
                     implicit_nets: ImplicitNets::None,
+                    destination: false,
                     initializer: None,
                     names: HierarchicalNames::Read,
                     body: crate::body_rules::Body::Process,
@@ -2215,12 +2220,17 @@ impl Elaborator<'_> {
     /// deconstructs the value into its members, which the design does not
     /// hold yet. It is reported where it stands, as a target, so that the
     /// write is neither dropped nor read as a concatenation of bits or as
-    /// the call its type would be alone. `None` for any other target.
-    pub(crate) fn pattern_target(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<ExprId> {
+    /// the call its type would be alone. `None` for a pattern that is read
+    /// for its value.
+    fn pattern_target(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<ExprId> {
+        let driven = ctx.implicit_nets == ImplicitNets::Target;
+        if !driven && !ctx.destination {
+            return None;
+        }
         let pattern = PatternTarget::cast(node)?;
         // A continuous assignment still declares its implicit nets (§6.10)
         // even though the write itself cannot be lowered yet.
-        if ctx.implicit_nets == ImplicitNets::Target {
+        if driven {
             for path in pattern.paths() {
                 if let Some(name) = expr::implicit_name(&path) {
                     self.expression_object(ctx, name, self.loc(&path), true);
@@ -2236,10 +2246,16 @@ impl Elaborator<'_> {
         Some(self.unread_expr(loc))
     }
 
+    /// The left-hand side of an assignment as an expression of the design.
+    pub(crate) fn lower_destination(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        let ctx = Ctx {
+            destination: true,
+            ..ctx
+        };
+        self.lower_expr(ctx, node)
+    }
+
     pub(crate) fn assignment_target(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
-        if let Some(unread) = self.pattern_target(ctx, node) {
-            return unread;
-        }
         // SystemVerilog diagnoses a write to a call result at the start
         // of the target, including a call nested in a concatenation.
         let loc = self.loc(node);
@@ -2255,7 +2271,7 @@ impl Elaborator<'_> {
         {
             return self.unread_expr(loc);
         }
-        let expr = self.lower_expr(ctx, node);
+        let expr = self.lower_destination(ctx, node);
         self.check_writable_target(expr);
         self.check_select_dimensions(expr);
         self.check_concatenation_target(ctx, expr);

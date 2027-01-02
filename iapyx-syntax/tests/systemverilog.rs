@@ -10963,6 +10963,62 @@ fn for_step_calls_are_confined_to_procedural_systemverilog_steps() {
     }
 }
 
+/// A `for` step takes a method call on a typed assignment pattern (IEEE
+/// 1800-2017 A.6.8, A.8.2) and a write to one (A.8.5). The pattern alone is
+/// neither, and a member or a select of one is no variable.
+#[test]
+fn a_for_step_tells_a_call_on_a_typed_pattern_from_a_write_to_one() {
+    for (step, kind) in [
+        ("type(q)'{4, 5}.size()", MEMBER_EXPR),
+        ("row_t'{4, 5}.sum()", MEMBER_EXPR),
+        ("row_t'{4, 5}.sum", MEMBER_EXPR),
+        ("row_t'{4, 5}.sum() with (item)", MEMBER_EXPR),
+        ("row_t'{a, b}[0].m()", MEMBER_EXPR),
+        ("pkg::row_t'{4, 5}.sum()", MEMBER_EXPR),
+        ("$unit::row_t'{4, 5}.sum()", MEMBER_EXPR),
+        ("C#(int)::row_t'{4, 5}.sum()", MEMBER_EXPR),
+        ("row_t'{a, b} = c", BLOCKING_ASSIGN),
+        ("$unit::row_t'{a, b} = c", BLOCKING_ASSIGN),
+        ("type(c)'{a, b} = c", BLOCKING_ASSIGN),
+        ("'{a, b} = c", BLOCKING_ASSIGN),
+    ] {
+        for (steps, kinds) in [
+            (step.to_owned(), vec![kind]),
+            (
+                format!("a++, {step}, f()"),
+                vec![BLOCKING_ASSIGN, kind, CALL],
+            ),
+        ] {
+            let source = format!("module m; initial for (; a < 3; {steps}) ; endmodule");
+            let parsed = ok(&source);
+            let found: Vec<_> = node(&parsed, FOR_SPEC)
+                .children()
+                .skip(1)
+                .map(|child| child.kind())
+                .collect();
+            assert_eq!(found, kinds, "{source}");
+        }
+    }
+    for (step, at) in [
+        ("row_t'{a, b}", "row_t"),
+        ("'{a, b}", ")"),
+        ("row_t'{a, b}[0]", "row_t"),
+        ("row_t'{a, b}[0] = 1", "row_t"),
+        ("row_t'{a, b}.x = 1", "row_t"),
+        ("row_t'{a, b}.x[0] = 1", "row_t"),
+        ("row_t'{a, b}.sum() = 1", "row_t"),
+        ("'{a, b}.size()", "."),
+    ] {
+        let source = format!("module m; initial for (; a < 3; {step}) ; endmodule");
+        let parsed = round_trip(&source);
+        let first = parsed
+            .diagnostics()
+            .first()
+            .unwrap_or_else(|| panic!("{source}"));
+        assert_eq!(parsed.syntax().text_at(first.range), at, "{source}");
+    }
+}
+
 #[test]
 fn a_call_result_select_can_be_a_value_or_receiver_but_cannot_stand_alone() {
     for value in [

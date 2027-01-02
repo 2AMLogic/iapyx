@@ -1817,11 +1817,9 @@ impl<'s> Parser<'s> {
     pub(super) fn for_assignment_list(&mut self, clause: ForClause) {
         loop {
             let before = self.raw();
-            // A braced list and an assignment pattern are targets alone.
-            if clause == ForClause::Step
-                && !self.at_any(&[PLUS2, DASH2, LBRACE])
-                && !self.at_pattern_lvalue()
-            {
+            // A braced list and a pattern without a type are targets alone.
+            // A pattern after its type can be the receiver of a method too.
+            if clause == ForClause::Step && !self.at_any(&[PLUS2, DASH2, LBRACE, APOSTROPHE]) {
                 self.for_step_or_call();
             } else {
                 self.for_header_assignment(clause, Self::lvalue);
@@ -1833,14 +1831,15 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// A name can start either a call or an assignment. Read the path
-    /// once, then use the following operator or delimiter to distinguish them.
+    /// A name or a typed assignment pattern can start either a call or an
+    /// assignment. Read the primary once, then use the following operator or
+    /// delimiter to distinguish them.
     fn for_step_or_call(&mut self) {
         self.flush_trivia();
         let start = self.events.len();
         let target = self.range();
         let system = self.at(SYSTEM_IDENT) && !self.at_unit_scope() && self.text() != "$root";
-        if self.at_unit_scope() {
+        if self.at_unit_scope() && !self.at_pattern_type() {
             self.path_from(PathStart::UnitScope, true);
         } else {
             self.primary_with_suffixes(start);
@@ -1861,10 +1860,20 @@ impl<'s> Parser<'s> {
             }
             return;
         }
+        // A pattern is the whole target: a member or a select of one names
+        // no variable (A.8.5).
+        let base = self.events[start..]
+            .iter()
+            .find(|event| !matches!(event, Event::Start(MEMBER_EXPR | SELECT_EXPR)));
+        let suffixed_pattern = matches!(root, Some(Event::Start(MEMBER_EXPR | SELECT_EXPR)))
+            && matches!(base, Some(Event::Start(TYPED_ASSIGN_PATTERN)));
         if system
+            || suffixed_pattern
             || !matches!(
                 root,
-                Some(Event::Start(PATH_EXPR | MEMBER_EXPR | SELECT_EXPR | CALL))
+                Some(Event::Start(
+                    PATH_EXPR | MEMBER_EXPR | SELECT_EXPR | CALL | TYPED_ASSIGN_PATTERN
+                ))
             )
         {
             self.error_at(target, "expected a variable in the for step assignment");

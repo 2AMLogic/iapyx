@@ -6,7 +6,8 @@
   one, each member taking the element at its position, and the typing layer
   reports what §10.9 refuses at the member, the pattern or the value: a key,
   a replication, an empty list, another count, a member that is no variable
-  or has no bit-stream type, one that cannot take its element or has another
-  number of bits, and a value the type before the pattern cannot take.
+  or has no bit-stream type, one that cannot take its element, has another
+  number of bits or would drop some of them, and a value the type before the
+  pattern cannot take.
   Elaboration reports a pattern target in a process or a continuous
   assignment as not elaborated yet, at the pattern.

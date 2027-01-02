@@ -95,7 +95,15 @@ impl Elaborator<'_> {
         if node.contains_error_node() {
             return self.unread_expr(loc);
         }
-        let ctx = ctx.with_implicit_nets(ctx.implicit_nets.operand(node.kind()));
+        let ctx = Ctx {
+            implicit_nets: ctx.implicit_nets.operand(node.kind()),
+            destination: ctx.destination
+                && matches!(
+                    node.kind(),
+                    EXPR | CONCAT | ASSIGN_PATTERN | TYPED_ASSIGN_PATTERN
+                ),
+            ..ctx
+        };
         match node.kind() {
             EXPR => {
                 let Some(inner) = node
@@ -200,6 +208,9 @@ impl Elaborator<'_> {
                 self.builder.add_expr(Expr { kind, loc })
             }
             kind => {
+                if let Some(target) = self.pattern_target(ctx, node) {
+                    return target;
+                }
                 let (section, what) = unread_expression(kind);
                 self.unsupported(section, loc, what);
                 self.unread_expr(loc)

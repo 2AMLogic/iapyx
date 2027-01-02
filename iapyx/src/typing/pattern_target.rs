@@ -81,6 +81,9 @@ pub(crate) enum Member {
 pub(crate) struct PatternWrite {
     pub(crate) at: TextRange,
     pub(crate) source: DataType,
+    /// The type the value is read in before `source` takes it, where
+    /// `source` could drop a part of a value that has a type of its own.
+    pub(crate) whole: Option<DataType>,
     pub(crate) members: Vec<Member>,
 }
 
@@ -103,9 +106,10 @@ impl Evaluator<'_> {
         value: Option<&SyntaxNode>,
     ) -> Option<PatternWrite> {
         let members = self.pattern_target_items(&target.pattern)?;
-        let source = self.pattern_target_source(target, value)?;
+        let (source, whole) = self.pattern_target_source(target, value)?;
         let at = target.pattern.syntax().text_range();
-        self.pattern_target_members(at, &members, source)
+        let write = self.pattern_target_members(at, &members, source)?;
+        Some(PatternWrite { whole, ..write })
     }
 
     /// The members of a pattern target: at least one, each at its position
@@ -164,12 +168,13 @@ impl Evaluator<'_> {
 
     /// The type whose elements the members take: the one written before the
     /// apostrophe, which the whole right-hand side is assigned to, or else
-    /// the type the right-hand side has of its own (§10.9).
+    /// the type the right-hand side has of its own (§10.9). With it the
+    /// type of [`PatternWrite::whole`].
     fn pattern_target_source(
         &mut self,
         target: &PatternTarget,
         value: Option<&SyntaxNode>,
-    ) -> Option<DataType> {
+    ) -> Option<(DataType, Option<DataType>)> {
         let Some(written) = &target.written else {
             let value = value?;
             if whole_expression::<ast::AssignPattern>(value).is_some() {
@@ -181,14 +186,14 @@ impl Evaluator<'_> {
                 return None;
             }
             let ty = self.type_of(value);
-            return (ty != DataType::Error).then_some(ty);
+            return (ty != DataType::Error).then_some((ty, None));
         };
         let ty = self.data_type(written);
         if ty == DataType::Error {
             return None;
         }
         let Some(value) = value else {
-            return Some(ty);
+            return Some((ty, None));
         };
         let reported = self.diags.error_count();
         let from = self.checked_assignment_type(value, &ty);
@@ -225,7 +230,25 @@ impl Evaluator<'_> {
                 return None;
             }
         }
-        Some(ty)
+        // A value typed by the pattern has that type. Any other has as many
+        // bits as it, which a bounded queue can keep fewer of (§7.10.3).
+        let whole = (from != ty)
+            .then(|| unbounded(&ty))
+            .filter(|all| *all != ty);
+        if let Some(has) = stream_bits(&from).filter(|has| whole.is_some() && !can_have(&ty, *has))
+        {
+            self.diags.error(
+                value.text_range(),
+                format!(
+                    "`{}` has {}, and a value of the type `{ty}` of the pattern cannot have as \
+                     many",
+                    value.text(),
+                    bits(has),
+                ),
+            );
+            return None;
+        }
+        Some((ty, whole))
     }
 
     /// Checks each member against the element of `source` at its position.
@@ -248,6 +271,7 @@ impl Evaluator<'_> {
         valid.then_some(PatternWrite {
             at,
             source,
+            whole: None,
             members: written,
         })
     }
@@ -417,7 +441,8 @@ impl Evaluator<'_> {
     /// `element`, cannot be assigned to, or that has another number of bits
     /// (§10.9). A real is no bit stream (§6.24.3), so it has no number of
     /// bits for a member to match. Sizes that only a value has, those of a
-    /// string or of a dynamic array, are left to the write.
+    /// string or of a dynamic array, are left to the write
+    /// ([`element_for`]), unless no value of the type has the size.
     fn cannot_take_element(
         &mut self,
         at: TextRange,
@@ -450,6 +475,17 @@ impl Evaluator<'_> {
                         "`{text}` has {}, and the element it takes, of type `{element}`, has \
                          {take}",
                         bits(have),
+                    ),
+                );
+                true
+            }
+            (None, Some(take)) if !can_have(ty, take) => {
+                self.diags.error(
+                    at,
+                    format!(
+                        "`{text}` has type `{ty}`, and no value of it has {}, as the element it \
+                         takes, of type `{element}`, has",
+                        bits(take),
                     ),
                 );
                 true
@@ -489,10 +525,78 @@ fn stream_bits(ty: &DataType) -> Option<u128> {
     }
 }
 
+/// Whether a value of `ty`, a type that fixes no size, can have `bits` bits:
+/// a string is whole bytes (IEEE 1800-2017 §6.16), and a bounded queue holds
+/// no element past its bound (§7.10.3).
+fn can_have(ty: &DataType, bits: u128) -> bool {
+    match ty {
+        DataType::String => bits.is_multiple_of(8),
+        DataType::Array(array) => match array.dims.first() {
+            Some(ArrayDimension::Queue { bound: Some(bound) }) => {
+                let most = ArrayDimension::bounded_queue_capacity(*bound) as u128;
+                stream_bits(&array.element_type())
+                    .is_none_or(|element| bits <= element.saturating_mul(most))
+            }
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+/// `ty` with no bound on its queues, which holds every element of a value
+/// that is assignment compatible with `ty`.
+fn unbounded(ty: &DataType) -> DataType {
+    let mut ty = ty.clone();
+    if let DataType::Array(array) = &mut ty {
+        for dim in &mut array.dims {
+            if let ArrayDimension::Queue { bound } = dim {
+                *bound = None;
+            }
+        }
+    }
+    ty
+}
+
+/// The bits `value` has as a bit stream (IEEE 1800-2017 §6.24.3): `None`
+/// when a part of it is no bit stream.
+fn held_bits(value: &Value) -> Option<u128> {
+    match value {
+        Value::Int(packed, _) => Some(packed.width().into()),
+        Value::Str(bytes) => Some(bytes.len() as u128 * 8),
+        Value::Array(values) | Value::Struct(values) => values.iter().map(held_bits).sum(),
+        Value::Assoc(entries, _) => entries.iter().map(|(_, value)| held_bits(value)).sum(),
+        Value::Real(_) | Value::Tagged(..) => None,
+    }
+}
+
+/// `value` converted to `ty`, or the error of a conversion that changes its
+/// number of bits: an ordinary assignment drops the elements past the bound
+/// of a queue (IEEE 1800-2017 §7.10.3) and the zero bytes of a string
+/// (§6.16), and §10.9 asks for as many bits. `what` names the value.
+pub(crate) fn as_many_bits(ty: &DataType, value: &Value, what: &str) -> Result<Value, String> {
+    let converted = value.convert_to(ty);
+    match (held_bits(value), held_bits(&converted)) {
+        (Some(has), Some(keeps)) if has != keeps => Err(format!(
+            "{what} has {}, and the type `{ty}` that takes it holds {keeps} of it",
+            bits(has),
+        )),
+        _ => Ok(converted),
+    }
+}
+
+/// The value a member of type `ty` takes of `element`, or why it takes none:
+/// it does not fit, or it has another number of bits there.
+pub(crate) fn element_for(ty: &DataType, element: &Value) -> Result<Value, String> {
+    if element.misfits_aggregate(ty) {
+        return Err(misfit(ty, element));
+    }
+    as_many_bits(ty, element, "the element")
+}
+
 /// The error of `element`, a value that does not fit the member of type `ty`
 /// that takes it: types that are assignment compatible leave the number of
 /// elements of a queue or a dynamic array to its value (IEEE 1800-2017 §7.6).
-pub(crate) fn misfit(ty: &DataType, element: &Value) -> String {
+fn misfit(ty: &DataType, element: &Value) -> String {
     let held = match element {
         Value::Array(elements) => format!(
             "holds {} element{}",

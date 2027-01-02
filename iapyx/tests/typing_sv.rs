@@ -4486,6 +4486,96 @@ fn a_pattern_target_member_takes_as_many_elements_as_it_has() {
     }
 }
 
+/// A member has as many bits as the element it takes (§10.9) where the size
+/// is in the value too: a conversion that drops the elements past the bound
+/// of a queue (§7.10.3) or changes the bits of a string (§6.16) is an error
+/// at the member. An ordinary assignment converts the same values.
+#[test]
+fn a_pattern_target_member_keeps_every_bit_of_its_element() {
+    let function = |write: &str| {
+        format!(
+            "function automatic int f();
+               int q[$:1], n[2][$:1], x, y;
+               string s;
+               int three[1][$] = '{{'{{11, 22, 33}}}};
+               int two[1][$] = '{{'{{11, 22}}}};
+               int fixed[1][3] = '{{'{{11, 22, 33}}}};
+               int nested[1][2][$] = '{{'{{'{{1, 2}}, '{{3, 4, 5}}}}}};
+               int popped[$][$] = '{{'{{1, 2, 3}}}};
+               bit one[1] = '{{1'b1}};
+               byte zero[1] = '{{0}};
+               byte letter[1] = '{{8'h41}};
+               string word[1] = '{{\"abc\"}};
+               {write}
+               return 100*q.size + (q.size > 1 ? q[1] : 0) + 10*x + y + $bits(s);
+             endfunction
+             localparam int P = f();"
+        )
+    };
+    // `always`: the types alone show that no value has the size.
+    for (target, value, always, message) in [
+        ("q", "three", false, "the element has 96 bits"),
+        ("n", "nested", false, "the element has 160 bits"),
+        ("type(q)'{x, y}", "three", false, "the element has 96 bits"),
+        ("s", "zero", false, "the element has 8 bits"),
+        ("s", "one", true, "no value of it has 1 bit"),
+        ("q", "fixed", true, "no value of it has 96 bits"),
+        (
+            "type(q)'{x, y}",
+            "fixed",
+            true,
+            "no value of it has 96 bits",
+        ),
+    ] {
+        for prefix in ["'".to_owned(), format!("type({value})'")] {
+            let write = format!("{prefix}{{{target}}} = {value};");
+            let (actual, location) = one_diagnostic(&function(&write));
+            assert!(actual.contains(message), "{write}: {actual}");
+            assert!(target.ends_with(&location), "{write}: {location}");
+            let skipped = function(&format!("if (0) {write}"));
+            if always {
+                assert!(one_diagnostic(&skipped).0.contains(message), "{write}");
+            } else {
+                assert_eq!(eval_sv(&scope_of_sv(&skipped), "P").to_i128(), Some(0));
+            }
+        }
+    }
+    for (target, value, expected) in [
+        ("q", "two", 222),
+        ("type(q)'{x, y}", "two", 132),
+        ("s", "letter", 8),
+        ("s", "word", 24),
+    ] {
+        for prefix in ["'".to_owned(), format!("type({value})'")] {
+            let write = format!("{prefix}{{{target}}} = {value};");
+            let scope = scope_of_sv(&function(&write));
+            assert_eq!(eval_sv(&scope, "P").to_i128(), Some(expected), "{write}");
+        }
+    }
+    // The type before a pattern takes the whole value, which has as many
+    // bits as it. A value with no type of its own is read in that type.
+    for (value, at) in [
+        ("three[0]", "three[0]"),
+        ("popped.pop_front()", "popped.pop_front()"),
+        ("fixed[0]", "fixed[0]"),
+    ] {
+        let write = format!("type(q)'{{x, y}} = {value};");
+        let (actual, location) = one_diagnostic(&function(&write));
+        assert!(actual.contains("has 96 bits"), "{write}: {actual}");
+        assert_eq!(location, at, "{write}: {actual}");
+    }
+    for (write, expected) in [
+        ("type(q)'{x, y} = two[0];", 132),
+        ("type(q)'{x, y} = '{11, 22};", 132),
+        ("type(q)'{x, y} = {11, 22, 33};", 132),
+        ("q = three[0];", 222),
+        ("s = one[0];", 8),
+    ] {
+        let scope = scope_of_sv(&function(write));
+        assert_eq!(eval_sv(&scope, "P").to_i128(), Some(expected), "{write}");
+    }
+}
+
 /// What a method gives is no variable, with or without parentheses (§10.9,
 /// Annex A.8.2, A.8.5), and a member of a struct of the same name is one.
 #[test]
