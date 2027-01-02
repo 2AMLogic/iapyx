@@ -8997,10 +8997,8 @@ impl Builder {
         if self.scopes[scope].kind == ScopeKind::Unit {
             for file in 0..self.files.len() {
                 let root = self.files[file].parse.syntax();
-                for item in root.children().collect::<Vec<_>>() {
-                    if item.kind() == MODULE_ITEM {
-                        self.walk(self.unit, file, &item);
-                    }
+                for item in root.child_nodes(MODULE_ITEM) {
+                    self.walk(self.unit, file, &item);
                 }
             }
             return;
