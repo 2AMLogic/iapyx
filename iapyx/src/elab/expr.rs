@@ -508,9 +508,13 @@ impl Elaborator<'_> {
         };
         // A hierarchical part can still turn out to be a string. Allow
         // its count to resolve too, without declaring an implicit net for
-        // an unknown packed count.
+        // an unknown packed count. The built hierarchy already holds the
+        // type of such a part of a connection: where it is a string, the
+        // count is the runtime operand it is beside a local string.
         let string = self.string_count_type(ctx, &count, operand.syntax(), &[]);
-        let count_ctx = if string.is_some() {
+        let count_ctx = if string.is_some()
+            || self.hierarchy.scopes[ctx.plan_scope].repeats_hierarchical_string(loc)
+        {
             ctx
         } else if ctx.fold_selects && node.language().is_systemverilog() {
             ctx.with_implicit_nets(ImplicitNets::None)
