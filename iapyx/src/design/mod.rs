@@ -97,7 +97,7 @@ pub use clocking::{
 };
 pub use diagnostic::{render_all, Code, Diagnostic, Note, Section, Severity};
 pub use expr::{BinaryOp, Callee, CastForm, CastTarget, Const, Expr, ExprKind, Select, UnaryOp};
-pub(crate) use ports::PortBinding;
+pub(crate) use ports::{PortBinding, PortSelect};
 pub use source::{Expansion, Loc, Place, Position, SourceUnit, Sources};
 pub use specify::{
     DataSource, EdgeTransition, ModulePath, PathCondition, PathConnection, Polarity, PulseLimits,
@@ -368,7 +368,7 @@ pub struct Def {
 pub struct Connection {
     /// The port, by its index in the definition's list.
     pub port: Option<u32>,
-    /// The expression; `None` for an unconnected port or a rejected ref actual.
+    /// The expression, or `None` for an open or disconnected port.
     /// Where the elements of an instance array reach one [`ExprId`] that
     /// calls a function, it is one evaluation, whose result they share.
     pub expr: Option<ExprId>,

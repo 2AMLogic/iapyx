@@ -1446,18 +1446,22 @@ fn nochange_annotates_each_offset_with_its_own_value() {
     }
 }
 
+fn sv_design(text: &str) -> SdfElaboration {
+    let parse = iapyx_syntax::Language::SystemVerilog.parse(text);
+    assert!(parse.is_ok(), "{}", parse.render("t.sv"));
+    let input = elaborate_for_sdf(vec![SourceFile::new("t.sv", parse)], None);
+    assert!(!input.has_errors(), "{}", input.render());
+    input
+}
+
 fn explicit_ports() -> SdfElaboration {
-    let parse = iapyx_syntax::Language::SystemVerilog.parse(concat!(
+    sv_design(concat!(
         "`timescale 1ps/1ps\n",
         "module gate(input .A(x[0]), input .B(x[1]), input .C({p,q}), output y);\n",
         "  wire [1:0] x; wire p, q;\n",
         "  specify (x[0] => y) = 1; (x[1] => y) = 2; endspecify endmodule\n",
         "module top; wire a, b, y; gate u(a, b, {a,b}, y); endmodule\n",
-    ));
-    assert!(parse.is_ok(), "{}", parse.render("t.sv"));
-    let input = elaborate_for_sdf(vec![SourceFile::new("t.sv", parse)], None);
-    assert!(!input.has_errors(), "{}", input.render());
-    input
+    ))
 }
 
 #[test]
@@ -1500,14 +1504,88 @@ fn explicit_ansi_port_iopath_only_updates_the_aliased_bit() {
 }
 
 #[test]
+fn explicit_ansi_port_path_entries_require_the_named_direction() {
+    let input = sv_design(concat!(
+        "`timescale 1ps/1ps\n",
+        "module gate(input .A(x), output .B(x), input .C(y), output .Y(y));\n",
+        "  wire x,y; specify (x => y) = 1; endspecify endmodule\n",
+        "module top; wire a,b,c,d; gate u(a,b,c,d); endmodule",
+    ));
+    let top = instance(&input, "top");
+    let id = path(&input, instance(&input, "top.u"), "(x => y)");
+    for entry in ["(IOPATH B Y (8))", "(IOPATH A C (8))", "(DEVICE C (4))"] {
+        let found = annotate(&input, &file(GATE_U, entry, ""), top, Corner::Typ);
+        assert_eq!(found.path(id).delay[T], Some(1_000), "{entry}");
+        assert_eq!(found.warnings.len(), 1, "{entry}");
+        assert_eq!(found.counts.iopath + found.counts.device, 0);
+    }
+    for entry in ["(IOPATH A Y (5))", "(DEVICE Y (5))", "(IOPATH x y (5))"] {
+        let found = annotate(&input, &file(GATE_U, entry, ""), top, Corner::Typ);
+        assert_eq!(found.warnings, [], "{entry}");
+        assert_eq!(found.path(id).delay[T], Some(5_000), "{entry}");
+    }
+    let pulses = read_clean(&format!(
+        "(DELAYFILE (SDFVERSION \"3.0\") (TIMESCALE 1ps) (CELL {GATE_U}\n\
+         (DELAY (PATHPULSE A Y (2)) (PATHPULSE B Y (3)) (PATHPULSEPERCENT A C (40)))))"
+    ));
+    let found = annotate(&input, &pulses, top, Corner::Typ);
+    assert_eq!(found.warnings.len(), 2, "{:?}", warnings(&found));
+    assert_eq!(found.path(id).reject[T], Some(2_000));
+    assert_eq!(found.path(id).reject_percent[T], None);
+}
+
+#[test]
+fn explicit_ansi_port_timing_checks_exclude_ref_aliases() {
+    let input = sv_design(concat!(
+        "`timescale 1ps/1ps\n",
+        "module gate(input a, output logic y, ref .R(y));\n",
+        "  specify $setup(y, posedge a, 2); endspecify endmodule\n",
+        "module top; logic b; wire a,c; gate u(a,c,b); endmodule",
+    ));
+    let id = check(&input, instance(&input, "top.u"), "$setup");
+    let found = annotate(
+        &input,
+        &file(
+            GATE_U,
+            "",
+            "(SETUP y (posedge a) (3)) (SETUP R (posedge a) (4))",
+        ),
+        instance(&input, "top"),
+        Corner::Typ,
+    );
+    assert_eq!(found.warnings.len(), 1, "{:?}", warnings(&found));
+    assert_eq!(found.check(id).limits, [Some(3_000)]);
+}
+
+#[test]
+fn explicit_ansi_port_subscripts_distinguish_a_slice_from_a_row() {
+    let input = sv_design(concat!(
+        "module gate(input .A(x[3:3]), input .B(x[2])); wire [3:0][1:0] x; endmodule\n",
+        "module top; wire [1:0] w; gate u(w,w); endmodule",
+    ));
+    let found = annotate(
+        &input,
+        &file(
+            GATE_U,
+            "(PORT A[0] (5)) (PORT A[1] (6)) (PORT B[0] (7))",
+            "",
+        ),
+        instance(&input, "top"),
+        Corner::Typ,
+    );
+    assert_eq!(found.warnings.len(), 2, "{:?}", warnings(&found));
+    assert_eq!(found.counts.port, 1);
+    assert_eq!(found.interconnects[0].load.select, Some((3, 3)));
+    assert_eq!(found.interconnects[0].delay[T], Some(5_000));
+}
+
+#[test]
 fn explicit_ansi_port_subscripts_are_relative_to_the_selected_part() {
-    let parse = iapyx_syntax::Language::SystemVerilog.parse(concat!(
+    let input = sv_design(concat!(
         "module gate(input .A(x[6:4]), output .Y(x[2:0]), input .p(p[2:4]));\n",
         "  wire [6:0] x; wire [0:7] p; endmodule\n",
         "module top; wire [2:0] a, b, c; gate u(a, b, c); endmodule\n",
     ));
-    let input = elaborate_for_sdf(vec![SourceFile::new("t.sv", parse)], None);
-    assert!(!input.has_errors(), "{}", input.render());
     let top = instance(&input, "top");
     let found = annotate(
         &input,

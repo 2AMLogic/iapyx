@@ -24756,6 +24756,131 @@ fn an_explicit_ansi_port_binds_a_part_and_a_concatenation() {
 }
 
 #[test]
+fn explicit_ansi_input_ports_check_single_drivers_per_instance() {
+    for kind in ["uwire", "logic", "wire"] {
+        let found = systemverilog(&format!(
+            "module leaf #(parameter I=1) (input .A(r[2:1]), input .B(r[I:0]));\n\
+               {kind} [2:0] r; endmodule\n\
+             module top; wire [1:0] a, b; leaf u(a,b), v(,b), w(a,); leaf #(0) d(a,b[0]); endmodule"
+        ));
+        if kind == "wire" {
+            assert!(found.diagnostics.is_empty(), "{}", found.render());
+            assert_eq!(connected(&found, "top.u"), ["a", "b"]);
+        } else {
+            let [error] = found.diagnostics.as_slice() else {
+                panic!("{kind}: {}", found.render());
+            };
+            assert_eq!(error.code, Code::Connection);
+            assert!(error.message.contains("driver"), "{}", found.render());
+            assert!(error.message.contains("r[1]"), "{}", found.render());
+            assert_eq!(connected(&found, "top.u"), ["a", "<unconnected>"]);
+        }
+        assert_eq!(connected(&found, "top.v"), ["<unconnected>", "b"]);
+        assert_eq!(connected(&found, "top.w"), ["a", "<unconnected>"]);
+        assert_eq!(connected(&found, "top.d"), ["a", "b[0]"]);
+    }
+}
+
+#[test]
+fn explicit_ansi_input_ports_respect_a_default_driver_in_a_nested_module() {
+    for (header, slot) in [
+        ("input var logic r = 0, input .B(r)", 0),
+        ("input .B(r), input var logic r = 0", 1),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; module leaf({header}); endmodule\n\
+             wire a; leaf bad(.B(a)), good(.r(a)); endmodule"
+        ));
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{header}: {}", found.render());
+        };
+        assert_eq!(error.code, Code::Connection);
+        assert!(error.message.contains("`r` more than one driver"));
+        assert_eq!(connections(&found, "top.bad"), [None, None]);
+        assert_eq!(connected(&found, "top.good")[slot], "a");
+    }
+}
+
+#[test]
+fn explicit_ansi_input_ports_check_each_concatenation_member() {
+    // Rejecting B must not reserve q and thereby displace C.
+    for header in [
+        "input .A(r[0:1]), input .B({q,r[1]}), input .C(q)",
+        "input .A(r[0:1]), input .B({q,q}), input .C(q)",
+        "input .A({r[0],r[1]}), input .B(r), input .C(q)",
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf({header}); logic [0:1] r; uwire q; endmodule\n\
+             module top; wire [1:0] A, B; wire C; leaf u(.*); endmodule"
+        ));
+        assert_eq!(found.diagnostics.len(), 1, "{header}: {}", found.render());
+        assert_eq!(found.diagnostics[0].code, Code::Connection);
+        assert_eq!(connected(&found, "top.u"), ["A", "<unconnected>", "C"]);
+    }
+}
+
+#[test]
+fn explicit_ansi_inout_ports_require_net_actuals() {
+    for header in ["inout .A(x)); wire x;", "inout A);", ".A(x)); inout x;"] {
+        for actual in ["A", "a[1]", "{w, a[0]}", ".A", ".*"] {
+            let found = systemverilog(&format!(
+                "module leaf({header} endmodule\n\
+                 module top; wire w; logic A; logic [1:0] a; leaf u({actual}); endmodule"
+            ));
+            let [error] = found.diagnostics.as_slice() else {
+                panic!("{header} {actual}: {}", found.render());
+            };
+            assert_eq!(error.code, Code::Connection);
+            assert!(
+                error.message.contains("inout port `A`"),
+                "{}",
+                found.render()
+            );
+            assert!(error.message.contains("net"), "{}", found.render());
+            assert_eq!(connections(&found, "top.u"), [None]);
+        }
+    }
+    let found = systemverilog(concat!(
+        "module leaf(inout .A(x), output .Y(y)); wire [1:0] x,y; endmodule\n",
+        "module top; wire [1:0] A; logic [1:0] Y;\n",
+        "  leaf u({A[0],A[1]},Y), v(.*); endmodule",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(connected(&found, "top.u"), ["{A[0], A[1]}", "Y"]);
+    assert_eq!(connected(&found, "top.v"), ["A", "Y"]);
+}
+
+#[test]
+fn explicit_ansi_inout_ports_report_each_invalid_connection_once() {
+    let found = systemverilog(concat!(
+        "module leaf(inout .A(x), inout .B(y)); wire x,y; endmodule\n",
+        "module top; logic A,B; wire w; leaf u(.*), v({w,1'b0},w); endmodule",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 3, "{}", found.render());
+    assert!(has(&errors, "inout port `A` requires a net"));
+    assert!(has(&errors, "inout port `B` requires a net"));
+    assert!(has(&errors, "cannot take the value of the port `A`"));
+    assert_eq!(connections(&found, "top.u"), [None, None]);
+    assert_eq!(connected(&found, "top.v"), ["<unconnected>", "w"]);
+}
+
+#[test]
+fn explicit_ansi_inout_ports_check_arrays_and_hierarchical_actuals() {
+    let found = systemverilog(concat!(
+        "module leaf(inout .A(x)); wire x; endmodule\n",
+        "module signals; wire w; logic v; endmodule\n",
+        "module top; wire w; logic v; leaf a[1:0]({w,v});\n",
+        "  leaf b(s.w), c(s.v); signals s(); endmodule",
+    ));
+    assert_eq!(found.diagnostics.len(), 2, "{}", found.render());
+    for path in ["top.a[0]", "top.a[1]", "top.c"] {
+        assert_eq!(connections(&found, path), [None], "{path}");
+    }
+    assert_eq!(connected(&found, "top.b"), ["s.w"]);
+}
+
+#[test]
 fn explicit_ansi_port_selects_keep_the_width_of_each_packed_row() {
     let found = systemverilog(concat!(
         "module leaf(input .A(v[1]), input .B({v[2:1], v[0]})); wire [2:0][3:0] v; endmodule\n",

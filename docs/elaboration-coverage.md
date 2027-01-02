@@ -756,6 +756,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - An explicit ANSI port `input .EXT(sig)` binds the `sig` the body declares as any net or variable, without a direction there (IEEE 1800 §23.2.2.1/2). An instance connects it as `EXT`, by order, by name and with `.*`. The parentheses take a name, a constant bit or part select, `input .LO(r[3:0])`, or a concatenation of these, each read with the parameters of the instance. Several ports can bind one object, which is `Inout` where some are inputs and some are outputs. An `inout` port binds a net and a `ref` port binds a variable. A name that is no net or variable of the module is an error at the port. [The record](elaboration-coverage/disagreements/178-an-explicit-port-of-an-ansi-header.md) has the refusals of both references.
 - External port names must be distinct. Each port keeps its own direction, and the object combines the directions of its valid bindings, including an ordinary ANSI declaration. A `ref` port can share the storage of a named event. A nonintegral member of a packed port concatenation is an error at the member in each instance where its type fails the check.
 - A body declaration cannot override an ANSI port direction. A select of a packed row keeps its full width when splitting an actual across an instance array. A specify terminal needs a valid port direction for every selected bit. The SDF annotator uses the alias's selected bits and warns when a concatenation cannot be represented by a single port reference.
+- In each instance, a variable or [`uwire`](elaboration-coverage/disagreements/178-uwire-inputs.md) permits one input driver per bit, including members of concatenations (IEEE 1800 §6.5, §6.6.2). Resolved wires may have overlapping drivers. An [`inout` actual](elaboration-coverage/disagreements/178-inout-net-actual.md) must be a net lvalue (§23.3.3).
+- SDF `IOPATH`, `DEVICE` and named pulse limits check the direction of the named port even when another port binds the same bits. A one-row part select preserves its outer dimension for an SDF subscript.
 - A port with an empty pair of parentheses, `.E()` in a header of names and `input .E()` in an ANSI-style one, connects to nothing inside the module (IEEE 1364-2005 §12.3.2; IEEE 1800 §23.2.2.1). An instance connects it by order or as `E`, and each element of an instance array keeps the actual whole. Both references refuse it, as [the record](elaboration-coverage/disagreements/178-a-port-with-an-empty-pair-of-parentheses.md) gives.
 - A bit or part select of a non-ANSI header port, `bus[1]`, `bus[3:0]` or `.SEL(bus[1])`, binds the port to that part of the object: the object is declared whole, and each instance reads the index or the bounds with its own parameters, as a range bound;
 - they shall be known integers within the range of the declaration, a part select shall run as the range does, and an indexed part select and a second select are errors, as both references refuse them.
@@ -824,6 +826,14 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential.rs::an_output_of_an_integer_or_a_time_type_is_read_as_the_references_read_it_in_verilog_2005`
 - `tests/elaboration.rs::an_explicit_ansi_port_binds_the_object_the_body_declares`
 - `tests/elaboration.rs::an_explicit_ansi_port_binds_a_part_and_a_concatenation`
+- `tests/elaboration.rs::explicit_ansi_input_ports_check_single_drivers_per_instance`
+- `tests/elaboration.rs::explicit_ansi_input_ports_respect_a_default_driver_in_a_nested_module`
+- `tests/elaboration.rs::explicit_ansi_input_ports_check_each_concatenation_member`
+- `tests/elaboration.rs::explicit_ansi_inout_ports_require_net_actuals`
+- `tests/elaboration.rs::explicit_ansi_inout_ports_report_each_invalid_connection_once`
+- `tests/elaboration.rs::explicit_ansi_inout_ports_check_arrays_and_hierarchical_actuals`
+- `tests/elaboration_differential/an_explicit_port_of_an_ansi_header.rs::input_ports_drive_disjoint_parts_of_a_uwire`
+- `tests/elaboration_differential/an_explicit_port_of_an_ansi_header.rs::an_inout_port_requires_a_net_in_the_parent`
 - `tests/elaboration.rs::explicit_ansi_port_selects_keep_the_width_of_each_packed_row`
 - `tests/elaboration.rs::explicit_ansi_ports_check_unpacked_shape_independently_of_packed_width`
 - `tests/elaboration.rs::explicit_ansi_port_aliases_keep_header_directions_after_a_body_redeclaration`
@@ -834,6 +844,9 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::explicit_ansi_port_with_an_empty_ref_has_no_storage_to_alias`
 - `tests/sdf_annotate.rs::explicit_ansi_port_delays_keep_the_bits_of_each_alias`
 - `tests/sdf_annotate.rs::explicit_ansi_port_iopath_only_updates_the_aliased_bit`
+- `tests/sdf_annotate.rs::explicit_ansi_port_path_entries_require_the_named_direction`
+- `tests/sdf_annotate.rs::explicit_ansi_port_timing_checks_exclude_ref_aliases`
+- `tests/sdf_annotate.rs::explicit_ansi_port_subscripts_distinguish_a_slice_from_a_row`
 - `tests/sdf_annotate.rs::explicit_ansi_port_subscripts_are_relative_to_the_selected_part`
 - `tests/sdf_annotate.rs::explicit_ansi_port_delays_skip_unrepresentable_bindings`
 - `tests/elaboration.rs::explicit_ansi_ports_require_distinct_external_names`

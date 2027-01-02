@@ -1,4 +1,4 @@
-//! Port bindings as seen by specify terminals and SDF entries. A slot
+//! Port bindings as seen by drivers, specify terminals and SDF entries. A slot
 //! names a whole object, a selected range or a concatenation in the
 //! instance. Several slots can name different parts of the same object.
 
@@ -9,6 +9,25 @@ use super::{
 pub(crate) enum PortBinding {
     Whole(ObjectId),
     Expression(ExprId),
+}
+
+/// Indexing removes a packed dimension. A slice preserves it even when
+/// it contains just one row (IEEE 1800 §7.4.6).
+#[derive(Clone, Copy)]
+pub(crate) enum PortSelect {
+    Whole,
+    Bit(i64),
+    Part(Dim),
+}
+
+impl PortSelect {
+    pub(crate) fn bounds(self) -> Option<Dim> {
+        match self {
+            Self::Whole => None,
+            Self::Bit(bit) => Some(Dim::new(bit, bit)),
+            Self::Part(range) => Some(range),
+        }
+    }
 }
 
 impl Design {
@@ -26,9 +45,9 @@ impl Design {
 
     /// A single reference in a port expression or connection. The bounds
     /// are declared indices, before conversion to offsets in a packed value.
-    pub(crate) fn port_reference(&self, expr: ExprId) -> Option<(ObjectId, Option<Dim>)> {
+    pub(crate) fn port_reference(&self, expr: ExprId) -> Option<(ObjectId, PortSelect)> {
         let (base, select) = match &self.expr(expr).kind {
-            ExprKind::Ref(id) => return Some((*id, None)),
+            ExprKind::Ref(id) => return Some((*id, PortSelect::Whole)),
             ExprKind::Select { base, select } => (*base, select),
             _ => return None,
         };
@@ -51,12 +70,11 @@ impl Design {
             };
             i64::try_from(value.to_i128()?).ok()
         };
-        let range = match select {
-            Select::Bit(bit) => {
-                let bit = index(*bit)?;
-                Dim::new(bit, bit)
+        let selected = match select {
+            Select::Bit(bit) => PortSelect::Bit(index(*bit)?),
+            Select::Part { left, right } => {
+                PortSelect::Part(Dim::new(index(*left)?, index(*right)?))
             }
-            Select::Part { left, right } => Dim::new(index(*left)?, index(*right)?),
             Select::Up { base, width } | Select::Down { base, width } => {
                 let base = index(*base)?;
                 let span = index(*width)?.checked_sub(1).filter(|span| *span >= 0)?;
@@ -65,10 +83,34 @@ impl Design {
                 } else {
                     base.checked_sub(span)?
                 };
-                Dim::new(base, other)
+                PortSelect::Part(Dim::new(base, other))
             }
         };
-        Some((object, Some(range)))
+        Some((object, selected))
+    }
+
+    /// Each whole object or selected range bound by the slot, including
+    /// repeated references within a concatenation, in written order.
+    pub(crate) fn port_parts(
+        &self,
+        instance: InstanceId,
+        slot: usize,
+    ) -> impl Iterator<Item = (ObjectId, PortSelect)> + '_ {
+        let mut parts = &[][..];
+        let single = match self.port_binding(instance, slot) {
+            Some(PortBinding::Whole(object)) => Some((object, PortSelect::Whole)),
+            Some(PortBinding::Expression(expr)) => match &self.expr(expr).kind {
+                ExprKind::Concat(members) => {
+                    parts = members.as_ref();
+                    None
+                }
+                _ => self.port_reference(expr),
+            },
+            None => None,
+        };
+        single
+            .into_iter()
+            .chain(parts.iter().filter_map(|&part| self.port_reference(part)))
     }
 
     /// Whether ports of the requested directions cover every index of a
@@ -93,25 +135,13 @@ impl Design {
             {
                 continue;
             }
-            match self.port_binding(instance, slot) {
-                Some(PortBinding::Whole(id)) if object == id => return true,
-                Some(PortBinding::Expression(expr)) => {
-                    let parts = match &self.expr(expr).kind {
-                        ExprKind::Concat(parts) => parts.as_ref(),
-                        _ => std::slice::from_ref(&expr),
+            for (id, selected) in self.port_parts(instance, slot) {
+                if id == object {
+                    let Some(range) = selected.bounds() else {
+                        return true;
                     };
-                    for &part in parts {
-                        let Some((id, range)) = self.port_reference(part) else {
-                            continue;
-                        };
-                        if id != object {
-                            continue;
-                        }
-                        let Some(range) = range else { return true };
-                        spans.push(range.range().into_inner());
-                    }
+                    spans.push(range.range().into_inner());
                 }
-                _ => {}
             }
         }
         let Some(wanted) = select.or_else(|| self.r#type(declared.ty).select_range()) else {

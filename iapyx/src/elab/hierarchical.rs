@@ -394,6 +394,8 @@ pub(super) enum Check {
     Edge { edge: Edge, expr: ExprId, loc: Loc },
     /// A gate or primitive terminal cannot take an unpacked array.
     Terminal { instance: InstanceId, index: usize },
+    /// An inout port can only connect to a net.
+    Inout { ctx: Ctx, index: usize },
     /// A weight of a `randcase` is an integral expression.
     Weight { expr: ExprId, loc: Loc },
     /// An event trigger, or an event of a `wait_order`, names a named event.
@@ -2403,6 +2405,7 @@ impl Elaborator<'_> {
                 }
             }
             Check::Terminal { instance, index } => self.check_terminal(instance, index, None),
+            Check::Inout { ctx, index } => self.check_inout_actual(ctx, index),
             Check::Weight { expr, loc } => {
                 if let Some(ty) = self.stored_type(expr) {
                     self.check_weight_type(loc, &ty);

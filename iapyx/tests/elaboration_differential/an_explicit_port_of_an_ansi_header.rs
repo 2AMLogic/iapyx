@@ -120,6 +120,76 @@ fn an_explicit_port_binds_what_the_header_of_names_binds() {
     }
 }
 
+/// Icarus reads these selects in a header of names (§23.2.2.1).
+/// A uwire requires one driver per bit (§6.6.2), unlike a resolved wire.
+#[test]
+fn input_ports_drive_disjoint_parts_of_a_uwire() {
+    let work = Scratch::new("iapyx-elab", "uwire-inputs");
+    let source = work.path().join("top.sv");
+    let references = references();
+    for (net, part, actual, conflict) in [
+        ("uwire", "1:0", "2'b00", true),
+        ("uwire", "0", "1'b0", false),
+        ("wire", "1:0", "2'b00", false),
+    ] {
+        let body =
+            format!("{net} [2:0] r; endmodule\nmodule top; leaf u(2'b01, {actual}); endmodule");
+        let names = format!("module leaf(.A(r[2:1]), .B(r[{part}])); input {body}");
+        let ansi = format!("module leaf(input .A(r[2:1]), input .B(r[{part}])); {body}");
+        for program in [&names, &ansi] {
+            let errors = errors_without_notes(program, Language::SystemVerilog).unwrap();
+            assert_eq!(errors.len(), usize::from(conflict), "{program}: {errors:?}");
+            if conflict {
+                assert!(errors[0].1.contains("`r[1]` more than one driver"));
+            }
+        }
+        fs::write(&source, &names).unwrap();
+        for (simulator, _, version) in &references {
+            let (accepted, printed) = read_by(simulator, Language::SystemVerilog, &source);
+            if *simulator == "iverilog" {
+                assert_eq!(accepted, !conflict, "{version}: {names}: {printed}");
+                if conflict {
+                    assert!(printed.contains("single driver"), "{version}: {printed}");
+                }
+            } else {
+                assert!(
+                    !accepted && printed.contains("Unsupported: complex ports"),
+                    "{version}: {printed}"
+                );
+            }
+        }
+    }
+}
+
+/// Check the parent-side rule on an ordinary inout, which both tools
+/// parse. Only Icarus rejects the variable (§23.3.3).
+#[test]
+fn an_inout_port_requires_a_net_in_the_parent() {
+    let work = Scratch::new("iapyx-elab", "inout-net");
+    let source = work.path().join("top.sv");
+    let references = references();
+    for kind in ["logic", "wire"] {
+        let program = format!(
+            "module leaf(inout x); endmodule\n\
+             module top; {kind} a; leaf u(a); endmodule"
+        );
+        let errors = errors_without_notes(&program, Language::SystemVerilog).unwrap();
+        assert_eq!(errors.is_empty(), kind == "wire", "{program}: {errors:?}");
+        fs::write(&source, &program).unwrap();
+        for (simulator, _, version) in &references {
+            let (accepted, printed) = read_by(simulator, Language::SystemVerilog, &source);
+            assert_eq!(
+                accepted,
+                kind == "wire" || *simulator == "verilator",
+                "{version}: {program}: {printed}"
+            );
+            if !accepted {
+                assert!(printed.contains("Inout port expression"), "{printed}");
+            }
+        }
+    }
+}
+
 /// A port with an empty pair of parentheses connects to nothing inside the
 /// module. Both references refuse it with a syntax error, in a header of
 /// names and in an ANSI-style one, and elaboration reads it.

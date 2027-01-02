@@ -199,8 +199,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   as in a header of names. An index into a packed array selects the entire
   row, including when it contributes to the width of a concatenation.
   A specify terminal needs a suitable port direction on every bit it names.
-  An SDF entry naming an alias uses the selection in that instance. If the
-  alias binds a concatenation, the annotator warns and skips the entry.
+  An SDF entry naming an alias uses its direction and selection in that
+  instance. A subscript on a slice counts from its right bound, so for
+  `input .A(x[3:3])`, `A[0]` means row 3. If the alias binds a concatenation
+  or faces the wrong way for a path, the annotator warns and skips the entry.
   Inside the module, a reference to `EXT` needs its own declaration. A bare
   port following `input .EXT(sig)` inherits its direction and default type.
   A direction in the body cannot replace a direction in an ANSI header.
@@ -284,6 +286,13 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   to an `output` or `inout` port are reported, as both references report
   them. Which port a connection reaches, and each of these refusals, are
   read once for elaboration and for name resolution.
+  An [inout connection](elaboration-coverage/disagreements/178-inout-net-actual.md)
+  requires a net on both sides, including every member of a concatenation.
+  An output may drive a variable. Within one instance, two input ports may
+  drive the same bit of a resolved wire. For a variable or
+  [`uwire`](elaboration-coverage/disagreements/178-uwire-inputs.md), their
+  driven ranges must be disjoint (IEEE 1800 §6.5, §6.6.2, §23.3.3).
+  An open input contributes a driver only if it has a default.
 - **Implicit nets.** An undeclared identifier in a port connection, gate
   or user-defined primitive terminal, or continuous assignment target can
   declare a scalar net (IEEE 1364-2005 §4.5, IEEE 1800 §6.10). The net

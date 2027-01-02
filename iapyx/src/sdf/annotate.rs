@@ -56,8 +56,8 @@ use iapyx_value::Bit;
 
 use crate::design::{
     Const, Design, Dim, Direction, ExprId, ExprKind, InstanceId, ModulePath, ObjKind, ObjectId,
-    PathCondition as DesignCondition, PathConnection, PathId, PortBinding, ScopeId, TimeUnit,
-    TimingCheckEdge, TimingCheckEvent, TimingCheckId, TimingCheckKind,
+    PathCondition as DesignCondition, PathConnection, PathId, PortBinding, PortSelect, ScopeId,
+    TimeUnit, TimingCheckEdge, TimingCheckEvent, TimingCheckId, TimingCheckKind,
 };
 use crate::elab::reevaluate::{Amount, Reevaluation};
 use crate::elab::SdfElaboration;
@@ -785,9 +785,22 @@ impl Annotator<'_> {
             return self.warn(position, format!("{keyword} gives no limit"));
         }
         let mut found = false;
+        let mut reason = None;
         for instance in instances {
+            let pair = match &pulse.path {
+                Some((input, output)) => match self.path_ports(*instance, input, output) {
+                    Ok(pair) => Some(pair),
+                    Err(why) => {
+                        reason.get_or_insert(why);
+                        continue;
+                    }
+                },
+                None => None,
+            };
             for id in self.design.paths_of(*instance) {
-                let arcs = self.path_pair_arcs(id, &pulse.path);
+                let arcs = pair.map_or(Arcs::All, |(from, to)| {
+                    self.arcs(self.design.path(id), Some(from), Some(to))
+                });
                 if matches!(arcs, Arcs::None) {
                     continue;
                 }
@@ -806,29 +819,17 @@ impl Annotator<'_> {
                 });
             }
         }
-        self.count_or_warn(found, position, keyword, |counts| {
-            if percent {
-                counts.path_pulse_percent += 1;
-            } else {
-                counts.path_pulse += 1;
-            }
-        });
-    }
-
-    /// The arcs of a path a `PATHPULSE` names: those between its two ports,
-    /// or all of them.
-    fn path_pair_arcs(&self, id: PathId, pair: &Option<(Path, Path)>) -> Arcs {
-        let Some((input, output)) = pair else {
-            return Arcs::All;
-        };
-        let path = self.design.path(id);
-        let (Ok(input), Ok(output)) = (
-            self.resolve_port(path.instance, input),
-            self.resolve_port(path.instance, output),
-        ) else {
-            return Arcs::None;
-        };
-        self.arcs(path, Some(input), Some(output))
+        if !found {
+            let message = match reason {
+                Some(why) => format!("{keyword}: {why}"),
+                None => format!("{keyword} matched no module path"),
+            };
+            self.warn(position, message);
+        } else if percent {
+            self.counts.path_pulse_percent += 1;
+        } else {
+            self.counts.path_pulse += 1;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -843,12 +844,14 @@ impl Annotator<'_> {
         position: Position,
     ) {
         let mut found = false;
+        let mut reason = None;
         for instance in instances {
-            let (Ok(from), Ok(to)) = (
-                self.resolve_port(*instance, &input.port),
-                self.resolve_port(*instance, output),
-            ) else {
-                continue;
+            let (from, to) = match self.path_ports(*instance, &input.port, output) {
+                Ok(pair) => pair,
+                Err(why) => {
+                    reason.get_or_insert(why);
+                    continue;
+                }
             };
             for id in self.design.paths_of(*instance) {
                 let path = self.design.path(id);
@@ -870,45 +873,22 @@ impl Annotator<'_> {
                 PathCondition::CondElse => " under CONDELSE".to_owned(),
                 PathCondition::Cond(condition) => format!(" under COND {}", condition.text),
             };
-            return self.warn(
-                position,
-                self.unmatched(instances, input, output, &format!("IOPATH{condition}")),
-            );
-        }
-        self.counts.iopath += 1;
-    }
-
-    /// Why an entry that names two ports matched nothing: the first port
-    /// that is missing, or else that no path joins them. `first` is written
-    /// with its edge, `negedge clk`.
-    fn unmatched(
-        &self,
-        instances: &[InstanceId],
-        first: &PortSpec,
-        second: &Path,
-        keyword: &str,
-    ) -> String {
-        let missing = |path: &Path| {
-            instances.iter().find_map(|instance| {
-                self.resolve_port_or_net(*instance, path, true)
-                    .err()
-                    .map(|reason| format!("{keyword}: {reason}"))
-            })
-        };
-        missing(&first.port)
-            .or_else(|| missing(second))
-            .unwrap_or_else(|| {
-                format!(
-                    "{keyword} {} -> {} matched no module path of {}",
-                    port_text(first),
-                    path_text(second),
+            let message = match reason {
+                Some(why) => format!("IOPATH{condition}: {why}"),
+                None => format!(
+                    "IOPATH{condition} {} -> {} matched no module path of {}",
+                    port_text(input),
+                    path_text(output),
                     instances
                         .iter()
                         .map(|instance| self.design.instance_path(*instance))
                         .collect::<Vec<_>>()
                         .join(", ")
-                )
-            })
+                ),
+            };
+            return self.warn(position, message);
+        }
+        self.counts.iopath += 1;
     }
 
     /// The arcs of a module path from a bit of the input to a bit of the
@@ -1027,14 +1007,15 @@ impl Annotator<'_> {
         let mut found = false;
         let mut reason = None;
         for instance in instances {
-            let output = match port.map(|port| self.resolve_port(*instance, port)) {
-                Some(Err(why)) => {
-                    reason.get_or_insert(format!("DEVICE: {why}"));
-                    continue;
-                }
-                Some(Ok(output)) => Some(output),
-                None => None,
-            };
+            let output =
+                match port.map(|port| self.path_endpoint(*instance, port, Direction::Output)) {
+                    Some(Err(why)) => {
+                        reason.get_or_insert(format!("DEVICE: {why}"));
+                        continue;
+                    }
+                    Some(Ok(output)) => Some(output),
+                    None => None,
+                };
             let mut any = false;
             for id in self.design.paths_of(*instance) {
                 let path = self.design.path(id);
@@ -1449,10 +1430,10 @@ impl Annotator<'_> {
         qualified: bool,
         role: &str,
     ) -> Result<(), String> {
-        let resolved = self
-            .resolve_port(instance, &port.port.port)
+        let (resolved, direction) = self
+            .resolve_port_or_net(instance, &port.port.port, true)
             .map_err(|why| format!("{role} port: {why}"))?;
-        if !self.names(event.signal, resolved) {
+        if direction == Some(Direction::Ref) || !self.names(event.signal, resolved) {
             return Err(format!(
                 "{role} port {} is not the check's",
                 path_text(&port.port.port)
@@ -1534,23 +1515,33 @@ impl Annotator<'_> {
         }
     }
 
-    fn count_or_warn(
-        &mut self,
-        found: bool,
-        position: Position,
-        keyword: &str,
-        count: impl FnOnce(&mut Counts),
-    ) {
-        if found {
-            count(&mut self.counts);
-        } else {
-            self.warn(position, format!("{keyword} matched no module path"));
-        }
+    /// IOPATH and named pulse limits identify the same pair of terminals.
+    fn path_ports(
+        &self,
+        instance: InstanceId,
+        input: &Path,
+        output: &Path,
+    ) -> Result<(PortRef, PortRef), String> {
+        Ok((
+            self.path_endpoint(instance, input, Direction::Input)?,
+            self.path_endpoint(instance, output, Direction::Output)?,
+        ))
     }
 
-    fn resolve_port(&self, instance: InstanceId, path: &Path) -> Result<PortRef, String> {
-        self.resolve_port_or_net(instance, path, true)
-            .map(|(port, _)| port)
+    /// Check the direction of the named slot before matching arcs by object
+    /// and bits. Another slot on the same bits may face the other way.
+    fn path_endpoint(
+        &self,
+        instance: InstanceId,
+        path: &Path,
+        required: Direction,
+    ) -> Result<PortRef, String> {
+        let (port, direction) = self.resolve_port_or_net(instance, path, true)?;
+        if direction == Some(required) || direction == Some(Direction::Inout) {
+            Ok(port)
+        } else {
+            Err(format!("`{}` is not an {required} port", path_text(path)))
+        }
     }
 
     /// The port a path names: the instances it walks and the port, or the
@@ -1579,7 +1570,7 @@ impl Annotator<'_> {
             .filter(|_| instance.scope == Some(scope) && (port_only || local.is_none()));
         let (object, bound, direction) = if let Some((slot, port)) = external {
             let (object, bound) = match self.design.port_binding(holder, slot) {
-                Some(PortBinding::Whole(id)) => (id, None),
+                Some(PortBinding::Whole(id)) => (id, PortSelect::Whole),
                 Some(PortBinding::Expression(expr)) => {
                     self.design.port_reference(expr).ok_or_else(|| {
                         format!("cannot annotate the concatenation bound to port `{name}` as a single object")
@@ -1602,26 +1593,23 @@ impl Annotator<'_> {
                         self.design.instance_path(holder)
                     )
                 })?;
-            (object, None, self.design.object(object).port)
+            (object, PortSelect::Whole, self.design.object(object).port)
         };
         let select = match last.select {
-            None => bound.map(|range| (range.left, range.right)),
+            None => bound.bounds().map(|range| (range.left, range.right)),
             Some(select) => {
                 let (left, right) = match select {
                     SdfSelect::Bit(bit) => (bit, bit),
                     SdfSelect::Range(left, right) => (left, right),
                 };
                 let ty = self.design.r#type(self.design.object(object).ty);
-                let index = |index| {
-                    if let Some(bound) = bound {
-                        // An SDF subscript on a part select is relative to
-                        // its right bound. A further select within one row
-                        // cannot be expressed by a single PortRef.
-                        if bound.left == bound.right {
-                            return None;
-                        }
-                        bound.index_from_right(index)
-                    } else {
+                let index = |index| match bound {
+                    // A subscript on a slice counts from its right bound.
+                    PortSelect::Part(range) => range.index_from_right(index),
+                    // A further select inside a row needs a second dimension
+                    // that a PortRef cannot express.
+                    PortSelect::Bit(_) => None,
+                    PortSelect::Whole => {
                         let index = i64::try_from(index).ok()?;
                         ty.select_range()?.range().contains(&index).then_some(index)
                     }
@@ -2455,7 +2443,7 @@ fn bits_of(design: &Design, expr: ExprId) -> Option<Vec<NetBit>> {
         ExprKind::Select { .. } => {
             let (object, selected) = design.port_reference(expr)?;
             let ty = design.r#type(design.object(object).ty);
-            let (start, count) = ty.selected_bits(selected?)?;
+            let (start, count) = ty.selected_bits(selected.bounds()?)?;
             Some((start..start + count).map(|bit| (object, bit)).collect())
         }
         _ => None,
