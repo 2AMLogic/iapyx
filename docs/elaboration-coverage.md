@@ -524,6 +524,9 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_hierarchical_replication_finds_a_local_of_a_subroutine`
 - `tests/elaboration.rs::a_hierarchical_replication_types_every_variable_of_a_subroutine`
 - `tests/elaboration.rs::a_hierarchical_replication_reads_a_subroutine_argument_in_source_order`
+- `tests/elaboration.rs::a_hierarchical_replication_reads_the_type_declarators_share_once`
+- `tests/elaboration.rs::a_hierarchical_replication_reads_the_variables_of_an_enclosing_loop`
+- `tests/elaboration.rs::a_hierarchical_replication_reads_no_type_from_a_name_without_one`
 - `tests/elaboration.rs::a_hierarchical_replication_skips_a_later_declaration_around_a_subroutine`
 - `tests/elaboration.rs::a_hierarchical_replication_cannot_read_an_automatic_local`
 - `tests/elaboration.rs::a_hierarchical_replication_searches_past_an_enclosing_subroutine`

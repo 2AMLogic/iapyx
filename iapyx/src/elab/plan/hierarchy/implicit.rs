@@ -23,6 +23,7 @@ use super::{
     Context, DefinitionKind, IndexRead, Plan, Scope, ScopeId, ScopeKind, ScopeSegment,
     StringCounts,
 };
+use crate::body_rules::{loop_variables, Rule};
 use crate::connections::{match_connections, Reached};
 use crate::design::{GateKind, Loc, Port};
 use crate::elab::decl::automatic_lifetime;
@@ -525,25 +526,29 @@ fn return_variable(function: &ast::FunctionDecl) -> Option<&str> {
 fn block_declares(block: &SyntaxNode, key: &str) -> bool {
     subroutine(block)
         .is_some_and(|function| return_variable(&function).map(identifier_key) == Some(key))
-        || block_items(block)
-            .any(|(_, item)| item.child_text(NAME).map(identifier_key) == Some(key))
+        || block_declarations(block)
+            .flat_map(|decl| declared_items(&decl))
+            .any(|item| item.child_text(NAME).map(identifier_key) == Some(key))
 }
 
-/// Walk the header and body in source order. A single direction declaration
-/// can contain several TF_PORTs. Verilog-2005 writes the name directly on
-/// the port, SystemVerilog inside its declarator.
-fn block_items(block: &SyntaxNode) -> impl Iterator<Item = (SyntaxNode, SyntaxNode)> + '_ {
+/// The declarations of a scope in source order: those of the header of a
+/// subroutine or of a `for` loop (IEEE 1800 §12.7.1), then those of the body.
+fn block_declarations(block: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + '_ {
     block
         .child_nodes(ARG_LIST)
+        .chain(block.child_nodes(FOR_SPEC))
         .chain(block.child_nodes(BLOCK_ITEM))
         .flat_map(|item| item.children())
-        .flat_map(|decl| {
-            let bare = decl.kind() == TF_PORT && decl.child_node(NAME).is_some();
-            decl.child_nodes(DECL_ITEM)
-                .chain(decl.child_nodes(PARAM_ASSIGN))
-                .chain(bare.then(|| decl.clone()))
-                .map(move |item| (decl.clone(), item))
-        })
+}
+
+/// The declarators of one declaration. A single direction declaration can
+/// contain several TF_PORTs. Verilog-2005 writes the name directly on the
+/// port, SystemVerilog inside its declarator.
+fn declared_items(decl: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
+    let bare = decl.kind() == TF_PORT && decl.child_node(NAME).is_some();
+    decl.child_nodes(DECL_ITEM)
+        .chain(decl.child_nodes(PARAM_ASSIGN))
+        .chain(bare.then(|| decl.clone()))
 }
 
 struct BlockNames<'a> {
@@ -563,26 +568,50 @@ impl Resolver for BlockNames<'_> {
 
 /// Read a local in the hierarchy evaluator so that a reference to an
 /// enclosing name uses the position of the reference (IEEE 1800 §23.9).
-fn local_binding(evaluator: &mut Evaluator<'_>, decl: SyntaxNode, item: &SyntaxNode) -> Binding {
-    let ty = evaluator.type_in(&decl);
-    match decl.kind() {
-        VAR_DECL => Binding::variable(evaluator.with_dimensions(
-            &ty.unwrap_or_else(DataType::logic),
-            &ast::DeclItem::from_syntax(item.clone()),
-        )),
-        PARAM_DECL => {
+/// `base` is the type a variable declaration writes for all its names.
+fn local_binding(
+    evaluator: &mut Evaluator<'_>,
+    decl: &SyntaxNode,
+    base: Option<&DataType>,
+    item: &SyntaxNode,
+) -> Binding {
+    match (decl.kind(), base) {
+        (VAR_DECL, Some(base)) => Binding::variable(
+            evaluator.with_dimensions(base, &ast::DeclItem::from_syntax(item.clone())),
+        ),
+        (PARAM_DECL, _) => {
+            let ty = evaluator.type_in(decl);
             let assign = ast::ParamAssign::from_syntax(item.clone());
             evaluator
                 .parameter(
                     &assign,
                     ty.as_ref(),
                     None,
-                    ast::ParamDecl::from_syntax(decl).is_type(),
+                    ast::ParamDecl::from_syntax(decl.clone()).is_type(),
                 )
                 .map(|(_, binding)| binding)
                 .unwrap_or_else(|| Binding::variable(DataType::Error))
         }
         _ => Binding::variable(DataType::Error),
+    }
+}
+
+/// Bind the loop variables of a `foreach`, each an `int` of the scope of the
+/// loop (IEEE 1800 §12.7.3). As in lowering, one with a name of the path of
+/// the array declares nothing.
+fn bind_foreach_variables(block: &SyntaxNode, locals: &mut MapScope) {
+    let Some(written) = ast::ForeachStmt::cast(block.clone()) else {
+        return;
+    };
+    let slots = written.loop_variable_slots();
+    let refused = loop_variables(written.array().as_ref(), &slots);
+    for name in slots.iter().flatten() {
+        let of_array = refused
+            .iter()
+            .any(|(at, rule)| at == name && matches!(rule, Rule::LoopVariableOfArray));
+        if !of_array {
+            locals.insert(&name.text().to_string(), Binding::variable(DataType::int()));
+        }
     }
 }
 
@@ -625,31 +654,56 @@ fn block_value_type(
                 scope.locals.insert(name, Binding::variable(ty));
             }
         }
-        for (decl, item) in block_items(block) {
-            let Some(name) = item.child_text(NAME) else {
-                continue;
-            };
-            // A second declaration completes an argument or the result.
-            // An inner block can shadow either of them.
-            if routine.is_some() && scope.locals.get(name).is_some() {
-                continue;
+        // The name of a block stands for the whole scope (§3.13), so it
+        // hides an enclosing object even from what is written above it.
+        for (_, label) in ast::block_names(block) {
+            if let Some(name) = label.first_token_text() {
+                let unread = Binding::variable(DataType::Error);
+                scope.locals.insert(name, unread);
             }
-            let target = identifier_key(name) == key && Some(block) == blocks.last();
-            let binding = if let Some(ty) = arguments.remove(identifier_key(name)) {
-                Binding::variable(ty)
-            } else {
-                if target
-                    && decl.kind() == VAR_DECL
-                    && automatic_lifetime(&decl).unwrap_or(automatic)
-                {
-                    return None;
+        }
+        bind_foreach_variables(block, &mut scope.locals);
+        for decl in block_declarations(block) {
+            // The declarators share one type, read before any of them is
+            // declared: `var type(a) a[2], s;` gives `s` the type of the
+            // enclosing `a`.
+            let base = (decl.kind() == VAR_DECL).then(|| {
+                outer
+                    .in_scope(&scope)
+                    .type_in(&decl)
+                    .unwrap_or_else(DataType::logic)
+            });
+            for item in declared_items(&decl) {
+                let Some(name) = item.child_text(NAME) else {
+                    continue;
+                };
+                // A second declaration completes an argument or the result.
+                // An inner block can shadow either of them.
+                if routine.is_some() && scope.locals.get(name).is_some() {
+                    continue;
                 }
-                local_binding(&mut outer.in_scope(&scope), decl, &item)
-            };
-            if target {
-                return binding.ty().cloned();
+                let target = identifier_key(name) == key && Some(block) == blocks.last();
+                let binding = if let Some(ty) = arguments.remove(identifier_key(name)) {
+                    Binding::variable(ty)
+                } else {
+                    if target
+                        && decl.kind() == VAR_DECL
+                        && automatic_lifetime(&decl).unwrap_or(automatic)
+                    {
+                        return None;
+                    }
+                    if decl.kind() == PARAM_DECL {
+                        // Lowering refuses a parameter its own type names.
+                        let unread = Binding::variable(DataType::Error);
+                        scope.locals.insert(name, unread);
+                    }
+                    local_binding(&mut outer.in_scope(&scope), &decl, base.as_ref(), &item)
+                };
+                if target {
+                    return binding.ty().cloned();
+                }
+                scope.locals.insert(name, binding);
             }
-            scope.locals.insert(name, binding);
         }
     }
     None

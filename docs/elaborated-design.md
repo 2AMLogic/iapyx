@@ -337,6 +337,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   checks local instances, [tasks and functions](elaboration-coverage/disagreements/1552-the-count-of-a-replication-of-a-subroutine-local.md)
   and named procedural blocks before searching upward for the whole path.
   The type of a local or argument uses the names visible at its declaration.
+  The declarators of one declaration share its type, and the variables of
+  an enclosing `for` or `foreach` header hide outer names
+  (§12.7.1, §12.7.3).
   A non-ANSI argument has its completed type from its first declaration
   (§13.3, §23.9). An [automatic local](elaboration-coverage/disagreements/1552-an-automatic-string-of-a-static-task.md)
   hides an enclosing match but cannot supply a type through a hierarchical

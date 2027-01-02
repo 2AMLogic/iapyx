@@ -5898,7 +5898,10 @@ fn check_shadowed_count(found: &Elaborated, scope: &str, operand: &str, string: 
         assert_eq!(width, Some(int_const(1)));
         assert!(generated.is_some());
     } else {
-        assert_eq!(element, Element::Logic, "{operand}");
+        assert!(
+            matches!(element, Element::Logic | Element::Int),
+            "{operand}"
+        );
         let unknown = "`m` is not a name this scope knows";
         assert_eq!(
             errors_at(found),
@@ -6090,6 +6093,134 @@ fn a_hierarchical_replication_reads_a_subroutine_argument_in_source_order() {
             ));
             let string = (if local { inner } else { outer }) == "string";
             check_shadowed_count(&found, "top", "top.child.s", string);
+        }
+    }
+}
+
+/// The declarators of one declaration share the type it writes, read before
+/// any of them is declared, and each has its own dimensions (IEEE 1800
+/// §6.8, §23.9).
+#[test]
+fn a_hierarchical_replication_reads_the_type_declarators_share_once() {
+    for declarators in ["a[2], s", "s, a[2]"] {
+        for (outer, select, string) in [
+            ("string", "", true),
+            ("string", "[0]", false),
+            ("logic", "", false),
+        ] {
+            for block in [
+                "task child; LOCAL endtask",
+                "initial begin : child LOCAL end",
+            ] {
+                let local = format!("var type(a) {declarators};");
+                let found = systemverilog(&format!(
+                    "module leaf(input var string p); endmodule
+                     module top;
+                       {outer} a;
+                       {}
+                       leaf v(.p({{m{{child.s{select}}}}}));
+                       {COUNT_QUERIES}
+                     endmodule",
+                    block.replace("LOCAL", &local)
+                ));
+                let context = format!("{outer} {declarators}{select}: {}", found.render());
+                for (name, dimensions) in [("a", 1), ("s", 0)] {
+                    let local = found
+                        .design
+                        .object(object(&found, &format!("top.child.{name}")));
+                    let ty = found.design.r#type(local.ty);
+                    assert_eq!(ty.element == Element::String, outer == "string");
+                    assert_eq!(ty.unpacked.len(), dimensions, "{name}: {context}");
+                }
+                if select.is_empty() {
+                    check_shadowed_count(&found, "top", "top.child.s", string);
+                } else {
+                    // A byte of a string is packed, so its count is constant.
+                    assert!(found.design.find("top.m").is_none(), "{context}");
+                    assert_eq!(value_of(&found, "top.W"), None, "{context}");
+                    assert_eq!(errors_at(&found)[0], ("m", "nothing declares `m`"));
+                }
+            }
+        }
+    }
+}
+
+/// The header of a `for` or `foreach` loop declares its variables in a scope
+/// around the body (IEEE 1800 §12.7.1, §12.7.3), so they hide the names of
+/// the module from a named block inside the loop.
+#[test]
+fn a_hierarchical_replication_reads_the_variables_of_an_enclosing_loop() {
+    let strings = "for (string i = \"\"; i == \"\"; i = \"x\")";
+    for (outer, header, element) in [
+        ("string", "for (int i = 0; i < 1; i++)", Element::Int),
+        ("string", "for (int k = 0, i = 0; i < 1; i++)", Element::Int),
+        ("string", "for (int k = 0; k < 1; k++)", Element::String),
+        ("logic", strings, Element::String),
+        (
+            "logic",
+            &format!("{strings} foreach (x[k])"),
+            Element::String,
+        ),
+        ("string", &format!("{strings} foreach (x[i])"), Element::Int),
+        ("string", "foreach (x[i])", Element::Int),
+        ("string", "foreach (x[, i])", Element::Int),
+        ("string", "foreach (x[k])", Element::String),
+    ] {
+        for (path, process) in [
+            ("child.b.s", "task child; LOOP endtask initial child();"),
+            ("b.s", "initial LOOP"),
+        ] {
+            let body = format!("{header} begin : b var type(i) s; end");
+            let found = systemverilog(&format!(
+                "module leaf(input var string p); endmodule
+                 module top;
+                   {outer} i;
+                   int x[2][2];
+                   {}
+                   leaf v(.p({{m{{{path}}}}}));
+                   {COUNT_QUERIES}
+                 endmodule",
+                process.replace("LOOP", &body)
+            ));
+            let operand = format!("top.{path}");
+            let local = found.design.object(object(&found, &operand));
+            let ty = found.design.r#type(local.ty);
+            assert_eq!(ty.element, element, "{header}");
+            assert!(ty.unpacked.is_empty(), "{header}");
+            check_shadowed_count(&found, "top", &operand, element == Element::String);
+        }
+    }
+}
+
+/// A block name of the scope (IEEE 1800 §3.13, §23.9) and a parameter
+/// whose own type names it hide the enclosing string, and neither has a
+/// type to give.
+#[test]
+fn a_hierarchical_replication_reads_no_type_from_a_name_without_one() {
+    for (body, at) in [
+        ("var type(a) s; begin : a end", "a"),
+        (r#"localparam type(a) a = ""; var type(a) s;"#, "a"),
+        (r#"localparam type(a) a = "", b = ""; var type(b) s;"#, "a"),
+    ] {
+        for call in ["", "initial child();"] {
+            let found = systemverilog(&format!(
+                "module leaf(input var string p); endmodule
+                 module top;
+                   string a;
+                   task child; {body} endtask
+                   {call}
+                   leaf v(.p({{m{{child.s}}}}));
+                   localparam int W = $bits(m);
+                 endmodule"
+            ));
+            let context = format!("{body} {call}: {}", found.render());
+            assert!(found.design.find("top.m").is_none(), "{context}");
+            assert_eq!(value_of(&found, "top.W"), None, "{context}");
+            let errors = errors_at(&found);
+            assert!(errors.contains(&("m", "nothing declares `m`")), "{context}");
+            if !call.is_empty() {
+                assert!(errors.iter().any(|error| error.0 == at), "{context}");
+            }
         }
     }
 }
